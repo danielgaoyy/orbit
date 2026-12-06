@@ -1017,6 +1017,7 @@ struct OrbitSidebarConversationRow {
 
 @ComponentV2
 export struct FleetSidebar {
+  @Param topBarRowHeightVp: number = OrbitTokens.TOP_BAR_HEIGHT;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   @Local private shellStore: OrbitShellStore = orbitRuntime().shellStore;
@@ -1760,9 +1761,15 @@ export struct FleetSidebar {
     .alignItems(HorizontalAlign.Start)
   }
 
+  private resolvedHeaderRowMinHeightVp(): number {
+    const paramH = Number.isFinite(this.topBarRowHeightVp) ? this.topBarRowHeightVp : 0;
+    const storeH = Number.isFinite(this.shellStore.topBarRowHeightVp) ? this.shellStore.topBarRowHeightVp : 0;
+    return Math.max(OrbitTokens.TOP_BAR_HEIGHT, Math.max(paramH, storeH));
+  }
+
   build() {
     Column() {
-      // 1. Search + New Conversation Row (locked to exact 56vp TOP_BAR_HEIGHT datum matching Stage Header)
+      // 1. Search + New Conversation Row (aligned with Stage Header topBarRowHeightVp datum across font scales)
       Row({ space: OrbitTokens.HEADER_BUTTON_GAP }) {
         Search({
           value: this.store.sidebarSearchQuery,
@@ -1820,7 +1827,7 @@ export struct FleetSidebar {
         })
       }
       .width('100%')
-      .constraintSize({ minHeight: OrbitTokens.TOP_BAR_HEIGHT })
+      .constraintSize({ minHeight: this.resolvedHeaderRowMinHeightVp() })
       .padding({
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG

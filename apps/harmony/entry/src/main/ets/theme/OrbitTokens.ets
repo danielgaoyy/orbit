@@ -136,7 +136,7 @@ export class OrbitTokens {
   public static readonly FONT_SUBHEAD: number = 14;
   public static readonly FONT_META: number = 12;
 
-  // Calibrated Reading & Prose Line Heights (vp) — matches Desktop 1.6–1.65x reading cadence
+  // Calibrated Reading & Prose Line Heights (fp) — matches Desktop 1.6–1.65x reading cadence
   public static readonly LINE_HEIGHT_PROSE: number = 24;
   public static readonly LINE_HEIGHT_BUBBLE: number = 23;
   public static readonly LINE_HEIGHT_HEADING: number = 24;
@@ -214,6 +214,12 @@ export class OrbitTokens {
   public static readonly SHADOW_DOCKED_RADIUS_DARK_VP: number = 12;
   public static readonly SHADOW_DOCKED_OFFSET_Y_LIGHT_VP: number = 1;
   public static readonly SHADOW_DOCKED_OFFSET_Y_DARK_VP: number = 2;
+  public static readonly SHADOW_FAB_RADIUS_LIGHT_VP: number = 14;
+  public static readonly SHADOW_FAB_RADIUS_DARK_VP: number = 16;
+  public static readonly SHADOW_FAB_OFFSET_Y_LIGHT_VP: number = 3;
+  public static readonly SHADOW_FAB_OFFSET_Y_DARK_VP: number = 4;
+  public static readonly SHADOW_POPOVER_RADIUS_VP: number = 16;
+  public static readonly SHADOW_POPOVER_OFFSET_Y_VP: number = 6;
 
   // HarmonyOS Corner Radius Scale ($r('sys.float.corner_radius_level*'))
   public static readonly RADIUS_XS: Resource = $r('sys.float.corner_radius_level2');  // 4vp
@@ -302,6 +308,12 @@ export interface OrbitThemePalette {
   unreadBadge: ResourceColor;
   scrim: ResourceColor;
   overlayPillBg: ResourceColor;
+  tableStripe: ResourceColor;
+  blockquoteBar: ResourceColor;
+  shadowRaised: Resource;
+  shadowDocked: Resource;
+  shadowFab: Resource;
+  shadowPopover: Resource;
   // Raw hex strings strictly for non-Resource APIs (drawing.ColorFilter / system bar tint)
   tintPrimaryHex: string;
   tintMutedHex: string;
@@ -360,6 +372,12 @@ const SHARED_NATIVE_COLORS_LIGHT: OrbitThemePalette = {
   unreadBadge: $r('app.color.orbit_badge_unread'),
   scrim: $r('app.color.orbit_scrim'),
   overlayPillBg: $r('app.color.orbit_overlay_pill_bg'),
+  tableStripe: $r('app.color.orbit_table_stripe'),
+  blockquoteBar: $r('app.color.orbit_blockquote_bar'),
+  shadowRaised: $r('app.color.orbit_shadow_raised'),
+  shadowDocked: $r('app.color.orbit_shadow_docked'),
+  shadowFab: $r('app.color.orbit_shadow_fab'),
+  shadowPopover: $r('app.color.orbit_shadow_popover'),
   tintPrimaryHex: '#FF14161D',
   tintMutedHex: '#FF6E7487',
   tintDirectHex: '#FF0F7B55',
@@ -424,6 +442,12 @@ const SHARED_NATIVE_COLORS_DARK: OrbitThemePalette = {
   unreadBadge: $r('app.color.orbit_badge_unread'),
   scrim: $r('app.color.orbit_scrim'),
   overlayPillBg: $r('app.color.orbit_overlay_pill_bg'),
+  tableStripe: $r('app.color.orbit_table_stripe'),
+  blockquoteBar: $r('app.color.orbit_blockquote_bar'),
+  shadowRaised: $r('app.color.orbit_shadow_raised'),
+  shadowDocked: $r('app.color.orbit_shadow_docked'),
+  shadowFab: $r('app.color.orbit_shadow_fab'),
+  shadowPopover: $r('app.color.orbit_shadow_popover'),
   tintPrimaryHex: '#FFF1F2F7',
   tintMutedHex: '#FF83889C',
   tintDirectHex: '#FF3ED598',

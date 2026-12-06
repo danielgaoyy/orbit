@@ -2429,7 +2429,7 @@ export default function orbitPr2Test(): void {
 
     it('enforces Mobile Header v2 silent-when-healthy, blank draft, subagent back, and never leaks tilde (P1-15)', 0, () => {
       for (const emptyCwd of ['', '~']) {
-        // 1. Draft session keeps header middle blank & hides scroll divider
+        // 1. Draft session keeps header middle blank & allows scroll veil when welcome Scroll moves (M5 #8)
         const draft = resolveTopBarDisplayModel({
           hasPairedHosts: true,
           isShowingPaSetup: false,
@@ -2446,7 +2446,7 @@ export default function orbitPr2Test(): void {
         });
         expect(draft.mode).assertEqual('draft');
         expect(draft.subtitleKind).assertEqual('none');
-        expect(draft.allowsScrollDivider).assertFalse();
+        expect(draft.allowsScrollDivider).assertTrue();
         expect(draft.showsOverviewButton).assertFalse();
         expect(draft.titleText.indexOf('~')).assertEqual(-1);
 

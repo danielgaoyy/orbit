@@ -1,6 +1,7 @@
 import {
   ContextOccupancyBreakdownDto,
-  ContextOccupancySegmentDto
+  ContextOccupancySegmentDto,
+  isHostConnectionOnline
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
@@ -277,6 +278,13 @@ export struct ContextOccupancyMenuSection {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
 
+          if (this.store.contextOccupancyBusy) {
+            OrbitSpinner({
+              spinnerSize: 11,
+              tone: 'muted'
+            })
+          }
+
           Text(`${this.roundedPercent}%`)
             .attributeModifier(
               orbitTextMono(
@@ -316,19 +324,31 @@ export struct ContextOccupancyMenuSection {
             enableSmoothEffect: !this.store.shellStore.reducedMotion
           })
 
-        Text(
-          $r(
-            'app.string.context_occupancy_tokens_ratio',
-            formatCompactTokens(this.occupancy.total_used_tokens),
-            formatCompactTokens(this.occupancy.context_window_tokens)
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          Text(
+            $r(
+              'app.string.context_occupancy_tokens_ratio',
+              formatCompactTokens(this.occupancy.total_used_tokens),
+              formatCompactTokens(this.occupancy.context_window_tokens)
+            )
           )
-        )
-          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
-          .fontFeature('"tnum" 1')
-          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
+            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+            .fontFeature('"tnum" 1')
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+
+          if (this.store.contextOccupancyStale) {
+            Text($r('app.string.context_occupancy_stale'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+              .flexShrink(0)
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         if (this.showBreakdownInline && this.visibleSegments.length > 0) {
           Column({ space: OrbitTokens.SPACE_XS }) {
@@ -377,6 +397,60 @@ export struct ContextOccupancyMenuSection {
       .alignItems(HorizontalAlign.Start)
       .accessibilityGroup(true)
       .accessibilityText($r('app.string.a11y_context_occupancy', this.roundedPercent))
+    } else if (this.store.contextOccupancyBusy) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        OrbitSpinner({
+          spinnerSize: 12,
+          tone: 'muted'
+        })
+        Text($r('app.string.context_occupancy_loading'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.MENU_TELEMETRY_PAD_Y,
+        bottom: OrbitTokens.MENU_TELEMETRY_PAD_Y
+      })
+      .alignItems(VerticalAlign.Center)
+      .accessibilityGroup(true)
+      .accessibilityText($r('app.string.context_occupancy_loading'))
+    } else if (
+      !this.store.isNewSessionDraft &&
+      this.store.selectedHostId.length > 0 &&
+      this.store.selectedAgentId.length > 0
+    ) {
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        Text($r('app.string.context_occupancy_unavailable'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        if (this.showChevron) {
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(12)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontWeight(FontWeight.Medium)
+            .fontColor([ORBIT_COLOR.fgFaint])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .flexShrink(0)
+        }
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.MENU_TELEMETRY_PAD_Y,
+        bottom: OrbitTokens.MENU_TELEMETRY_PAD_Y
+      })
+      .alignItems(VerticalAlign.Center)
+      .accessibilityGroup(true)
+      .accessibilityText($r('app.string.context_occupancy_unavailable'))
     }
   }
 }
@@ -478,6 +552,41 @@ export struct ContextOccupancyDetailSheet {
   }
 
   @Computed
+  get isConnectionHealthy(): boolean {
+    if (this.store.isNetworkOffline) {
+      return false;
+    }
+    const targetHostId = this.effectiveHostId;
+    if (targetHostId.length === 0) {
+      return false;
+    }
+    const rev = this.store.fleetStore.hostDetailRevision;
+    if (rev < 0) {
+      return false;
+    }
+    const detail = this.store.currentHostDetail;
+    if (detail !== null && detail.host.host_id === targetHostId) {
+      return isHostConnectionOnline(detail.host.connection_state);
+    }
+    const hosts = this.store.hosts;
+    for (let i = 0; i < hosts.length; i++) {
+      if (hosts[i].host_id === targetHostId) {
+        return isHostConnectionOnline(hosts[i].connection_state);
+      }
+    }
+    return false;
+  }
+
+  @Computed
+  get canTriggerCompact(): boolean {
+    return (
+      !this.store.compactContextBusy &&
+      this.matchesSelectedSession &&
+      this.isConnectionHealthy
+    );
+  }
+
+  @Computed
   get sheetSubtitle(): string {
     if (this.occupancy !== null && this.occupancy.model.trim().length > 0) {
       return this.occupancy.model.trim();
@@ -508,7 +617,11 @@ export struct ContextOccupancyDetailSheet {
   private triggerCompact(): void {
     const targetHostId = this.effectiveHostId;
     const targetAgentId = this.effectiveAgentId;
-    if (targetHostId.length === 0 || targetAgentId.length === 0 || this.store.compactContextBusy) {
+    if (
+      targetHostId.length === 0 ||
+      targetAgentId.length === 0 ||
+      !this.canTriggerCompact
+    ) {
       return;
     }
     void this.store.compactActiveAgentContext(targetHostId, targetAgentId).then((ok: boolean): void => {
@@ -563,18 +676,27 @@ export struct ContextOccupancyDetailSheet {
                 .alignItems(VerticalAlign.Center)
                 .layoutWeight(1)
 
-                Text(
-                  $r(
-                    'app.string.context_occupancy_tokens_ratio',
-                    formatCompactTokens(this.occupancy.total_used_tokens),
-                    formatCompactTokens(this.occupancy.context_window_tokens)
+                Column({ space: 2 }) {
+                  Text(
+                    $r(
+                      'app.string.context_occupancy_tokens_ratio',
+                      formatCompactTokens(this.occupancy.total_used_tokens),
+                      formatCompactTokens(this.occupancy.context_window_tokens)
+                    )
                   )
-                )
-                  .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
-                  .fontFeature('"tnum" 1')
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                  .maxLines(1)
-                  .flexShrink(0)
+                    .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                    .fontFeature('"tnum" 1')
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .maxLines(1)
+                  if (this.store.contextOccupancyStale) {
+                    Text($r('app.string.context_occupancy_stale'))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(1)
+                  }
+                }
+                .alignItems(HorizontalAlign.End)
+                .flexShrink(0)
               }
               .width('100%')
               .alignItems(VerticalAlign.Center)
@@ -697,6 +819,10 @@ export struct ContextOccupancyDetailSheet {
             .alignItems(HorizontalAlign.Center)
           } else {
             Column({ space: OrbitTokens.SPACE_MD }) {
+              Text($r('app.string.context_occupancy_error_hint'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .textAlign(TextAlign.Center)
+                .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
               Button($r('app.string.common_retry'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(
                   orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
@@ -761,8 +887,8 @@ export struct ContextOccupancyDetailSheet {
                 ? Color.Transparent
                 : ORBIT_COLOR.hairline
           })
-          .enabled(!this.store.compactContextBusy && this.matchesSelectedSession)
-          .opacity(this.store.compactContextBusy || !this.matchesSelectedSession ? 0.6 : 1)
+          .enabled(this.canTriggerCompact)
+          .opacity(this.canTriggerCompact ? 1 : 0.55)
           .onClick((): void => {
             this.triggerCompact();
           })

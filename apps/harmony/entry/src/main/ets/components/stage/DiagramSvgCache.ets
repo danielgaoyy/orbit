@@ -1,11 +1,15 @@
 import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { orbitLogWarn } from '../../model/OrbitLogger';
 
 export const DIAGRAM_SVG_CACHE_MAX_ENTRIES: number = 48;
 export const DIAGRAM_SVG_CACHE_MEMORY_TRIM_TARGET: number = 8;
 export const DIAGRAM_SVG_CACHE_MAX_FILE_BYTES: number = 2 * 1024 * 1024;
 export const DIAGRAM_SVG_CACHE_MAX_TOTAL_BYTES: number = 16 * 1024 * 1024;
+
+const SHA1_SEP_ZERO_BYTE: Uint8Array = new Uint8Array([0]);
+const SHA1_HEX_DIGITS: string = '0123456789abcdef';
 
 let sharedUtf8Encoder: util.TextEncoder | null = null;
 
@@ -145,6 +149,45 @@ function computeSha1HexFromBytes(primary: Uint8Array, suffix?: Uint8Array): stri
   );
 }
 
+function bytesToHexLower(bytes: Uint8Array): string {
+  let out: string = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const b: number = bytes[i];
+    out += SHA1_HEX_DIGITS.charAt((b >>> 4) & 0x0f);
+    out += SHA1_HEX_DIGITS.charAt(b & 0x0f);
+  }
+  return out;
+}
+
+/**
+ * Offloads SHA-1 hashing of `primary` (optionally joined with `0x00` + `suffix`) to native
+ * `@kit.CryptoArchitectureKit` when available, falling back to `computeSha1HexFromBytes`.
+ */
+async function computeSha1HexFromBytesAsync(
+  primary: Uint8Array,
+  suffix?: Uint8Array
+): Promise<string> {
+  try {
+    const md: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+    if (primary.byteLength > 0) {
+      await md.update({ data: primary });
+    }
+    if (suffix !== undefined) {
+      await md.update({ data: SHA1_SEP_ZERO_BYTE });
+      if (suffix.byteLength > 0) {
+        await md.update({ data: suffix });
+      }
+    }
+    const digestBlob: cryptoFramework.DataBlob = await md.digest();
+    if (digestBlob.data.byteLength === 20) {
+      return bytesToHexLower(digestBlob.data);
+    }
+  } catch (_err) {
+    // Fall back to deterministic pure-ArkTS SHA-1 in restricted/test environments
+  }
+  return computeSha1HexFromBytes(primary, suffix);
+}
+
 /**
  * Pure-ArkTS SHA-1 hex digest used to key on-disk diagram SVG files
  * (`sha1(svg + theme)`). Deterministic and testable in both runtime & Hypium.
@@ -155,6 +198,10 @@ export function computeSha1Hex(input: string): string {
 
 export function diagramSvgCacheKey(svg: string, theme: string): string {
   return computeSha1HexFromBytes(utf8BytesOf(svg), utf8BytesOf(theme));
+}
+
+export async function diagramSvgCacheKeyAsync(svg: string, theme: string): Promise<string> {
+  return await computeSha1HexFromBytesAsync(utf8BytesOf(svg), utf8BytesOf(theme));
 }
 
 export interface DiagramCacheEntry {
@@ -416,6 +463,10 @@ export class OrbitDiagramSvgCache {
   private indexFlushTimerId: number = -1;
   private inFlightIndexFlush: Promise<void> | null = null;
   private indexRetryFailures: number = 0;
+  private initGeneration: number = 0;
+  private inFlightInit: Promise<void> | null = null;
+  private inFlightReconcile: Promise<void> | null = null;
+  private pendingReconcileLimit: number | null = null;
 
   public static getInstance(): OrbitDiagramSvgCache {
     if (OrbitDiagramSvgCache.instance === null) {
@@ -430,10 +481,40 @@ export class OrbitDiagramSvgCache {
       return;
     }
     const normalized = trimmed.endsWith('/') ? trimmed.substring(0, trimmed.length - 1) : trimmed;
-    this.diagramsDir = `${normalized}/diagrams`;
+    const targetDir = `${normalized}/diagrams`;
+    this.diagramsDir = targetDir;
     this.dirReady = false;
-    this.ensureDirExists(this.diagramsDir);
-    this.reconcileDirectoryWithLimit(DIAGRAM_SVG_CACHE_MAX_ENTRIES);
+    this.initGeneration += 1;
+    const generation = this.initGeneration;
+    this.pendingReconcileLimit = null;
+
+    let finished = false;
+    let initTask: Promise<void> | null = null;
+    initTask = (async (): Promise<void> => {
+      try {
+        await this.ensureDirExistsAsync(targetDir);
+        if (generation !== this.initGeneration || this.diagramsDir !== targetDir) {
+          return;
+        }
+        await this.scheduleReconcileAsync(DIAGRAM_SVG_CACHE_MAX_ENTRIES, targetDir, generation);
+      } catch (err) {
+        orbitLogWarn('OrbitDiagramSvgCache', 'Async init reconcile failed', err as Object);
+      } finally {
+        finished = true;
+        if (initTask !== null && this.inFlightInit === initTask) {
+          this.inFlightInit = null;
+        }
+      }
+    })();
+    if (!finished) {
+      this.inFlightInit = initTask;
+    }
+  }
+
+  public async waitForInitAsync(): Promise<void> {
+    if (this.inFlightInit !== null) {
+      await this.inFlightInit;
+    }
   }
 
   public hasCachedFile(path: string): boolean {
@@ -454,6 +535,12 @@ export class OrbitDiagramSvgCache {
     if (svg.trim().length === 0 || this.diagramsDir.length === 0) {
       return null;
     }
+    if (this.inFlightInit !== null) {
+      await this.inFlightInit;
+    }
+    if (this.diagramsDir.length === 0) {
+      return null;
+    }
     const svgBytes = utf8BytesOf(svg);
     if (svgBytes.byteLength > DIAGRAM_SVG_CACHE_MAX_FILE_BYTES) {
       orbitLogWarn(
@@ -462,7 +549,7 @@ export class OrbitDiagramSvgCache {
       );
       return null;
     }
-    const hash = computeSha1HexFromBytes(svgBytes, utf8BytesOf(theme));
+    const hash = await computeSha1HexFromBytesAsync(svgBytes, utf8BytesOf(theme));
     const peekedPath = this.lru.peek(hash);
     if (peekedPath !== null) {
       if (await this.fileExistsAsync(peekedPath)) {
@@ -550,22 +637,26 @@ export class OrbitDiagramSvgCache {
     const removedPath = this.lru.remove(hash);
     this.forgetEntrySize(hash);
     if (removedPath !== null) {
-      this.tryUnlink(removedPath);
+      void this.tryUnlinkAsync(removedPath);
       this.schedulePersistIndexAsync();
     } else if (this.diagramsDir.length > 0) {
-      this.tryUnlink(`${this.diagramsDir}/${hash}.svg`);
+      void this.tryUnlinkAsync(`${this.diagramsDir}/${hash}.svg`);
     }
   }
 
   public trimOnMemoryPressure(): void {
     this.trimEpoch += 1;
     if (this.diagramsDir.length > 0) {
-      this.reconcileDirectoryWithLimit(DIAGRAM_SVG_CACHE_MEMORY_TRIM_TARGET);
+      void this.scheduleReconcileAsync(
+        DIAGRAM_SVG_CACHE_MEMORY_TRIM_TARGET,
+        this.diagramsDir,
+        this.initGeneration
+      );
       return;
     }
     const evicted = this.lru.trimTo(DIAGRAM_SVG_CACHE_MEMORY_TRIM_TARGET);
     this.forgetEvictedSizes(evicted);
-    this.unlinkEntries(evicted);
+    void this.unlinkEntriesAsync(evicted);
   }
 
   public dispose(): void {
@@ -681,16 +772,16 @@ export class OrbitDiagramSvgCache {
     return `${this.diagramsDir}/index.json`;
   }
 
-  private readIndexKeysSync(): string[] {
-    if (this.diagramsDir.length === 0) {
+  private async readIndexKeysAsync(targetDir: string): Promise<string[]> {
+    if (targetDir.length === 0) {
       return [];
     }
-    const idxPath = this.indexFilePath();
-    if (!this.fileExists(idxPath)) {
+    const idxPath = `${targetDir}/index.json`;
+    if (!(await this.fileExistsAsync(idxPath))) {
       return [];
     }
     try {
-      const raw = fileIo.readTextSync(idxPath);
+      const raw = await fileIo.readText(idxPath);
       const parsed = JSON.parse(raw) as string[];
       if (Array.isArray(parsed)) {
         const out: string[] = [];
@@ -707,29 +798,145 @@ export class OrbitDiagramSvgCache {
     return [];
   }
 
-  private reconcileDirectoryWithLimit(maxEntries: number): void {
-    if (this.diagramsDir.length === 0) {
+  private async scheduleReconcileAsync(
+    maxEntries: number,
+    targetDir: string,
+    generation: number
+  ): Promise<void> {
+    if (targetDir.length === 0 || generation !== this.initGeneration || this.diagramsDir !== targetDir) {
+      return;
+    }
+    if (this.inFlightReconcile !== null) {
+      this.pendingReconcileLimit = this.pendingReconcileLimit === null
+        ? maxEntries
+        : Math.min(this.pendingReconcileLimit, maxEntries);
+      await this.inFlightReconcile;
+      return;
+    }
+
+    let finished = false;
+    let task: Promise<void> | null = null;
+    task = (async (): Promise<void> => {
+      let nextLimit: number | null = maxEntries;
+      try {
+        while (nextLimit !== null) {
+          const runLimit = nextLimit;
+          nextLimit = null;
+          if (generation !== this.initGeneration || this.diagramsDir !== targetDir) {
+            return;
+          }
+          await this.reconcileDirectoryWithLimitAsync(runLimit, targetDir, generation);
+          if (this.pendingReconcileLimit !== null) {
+            nextLimit = this.pendingReconcileLimit;
+            this.pendingReconcileLimit = null;
+          }
+        }
+      } finally {
+        finished = true;
+        if (task !== null && this.inFlightReconcile === task) {
+          this.inFlightReconcile = null;
+        }
+      }
+    })();
+
+    if (!finished) {
+      this.inFlightReconcile = task;
+    }
+    await task;
+  }
+
+  private async reconcileDirectoryWithLimitAsync(
+    maxEntries: number,
+    targetDir: string,
+    generation: number
+  ): Promise<void> {
+    if (targetDir.length === 0) {
       return;
     }
     let diskNames: string[] = [];
     try {
-      diskNames = fileIo.listFileSync(this.diagramsDir);
+      diskNames = await fileIo.listFile(targetDir);
     } catch (_err) {
       return;
     }
-    const currentKeys = this.lru.size() > 0 ? this.lru.keysOldestFirst() : this.readIndexKeysSync();
+    if (generation !== this.initGeneration || this.diagramsDir !== targetDir) {
+      return;
+    }
+    const currentKeys = this.lru.size() > 0
+      ? this.lru.keysOldestFirst()
+      : await this.readIndexKeysAsync(targetDir);
+    if (generation !== this.initGeneration || this.diagramsDir !== targetDir) {
+      return;
+    }
     const plan = reconcileDiskSvgFiles(currentKeys, diskNames, maxEntries, this.inFlightTmpNames);
     for (let i = 0; i < plan.evictFilenames.length; i++) {
-      this.tryUnlink(`${this.diagramsDir}/${plan.evictFilenames[i]}`);
+      const name = plan.evictFilenames[i];
+      if (name.endsWith('.svg') && name.length > 4) {
+        const key = name.substring(0, name.length - 4);
+        if (this.inFlightWrites.has(key)) {
+          continue;
+        }
+        this.lru.remove(key);
+        this.forgetEntrySize(key);
+      } else if (this.inFlightTmpNames.has(name)) {
+        continue;
+      }
+      await this.tryUnlinkAsync(`${targetDir}/${name}`);
     }
+    if (generation !== this.initGeneration || this.diagramsDir !== targetDir) {
+      return;
+    }
+    const keptSizes: Map<string, number> = new Map<string, number>();
+    const keptSet: Set<string> = new Set<string>();
+    for (let i = 0; i < plan.keptKeysOldestFirst.length; i++) {
+      const key = plan.keptKeysOldestFirst[i];
+      keptSet.add(key);
+      const path = `${targetDir}/${key}.svg`;
+      keptSizes.set(key, await this.readFileSizeAsync(path));
+    }
+    if (generation !== this.initGeneration || this.diagramsDir !== targetDir) {
+      return;
+    }
+
+    // Preserve any SVG writes that finished concurrently while awaiting listFile/readText/stat.
+    const concurrentKeys: string[] = [];
+    const concurrentSizes: Map<string, number> = new Map<string, number>();
+    const liveKeys = this.lru.keysOldestFirst();
+    for (let i = 0; i < liveKeys.length; i++) {
+      const key = liveKeys[i];
+      if (!keptSet.has(key)) {
+        concurrentKeys.push(key);
+        const liveSize = this.entrySizes.get(key);
+        concurrentSizes.set(key, liveSize !== undefined ? liveSize : 0);
+      }
+    }
+
     this.lru.trimTo(0);
     this.entrySizes.clear();
     this.totalCachedBytes = 0;
     for (let i = 0; i < plan.keptKeysOldestFirst.length; i++) {
       const key = plan.keptKeysOldestFirst[i];
-      const path = `${this.diagramsDir}/${key}.svg`;
+      const path = `${targetDir}/${key}.svg`;
       this.lru.put(key, path);
-      this.recordEntrySize(key, this.readFileSizeSync(path));
+      const sz = keptSizes.get(key);
+      this.recordEntrySize(key, sz !== undefined ? sz : 0);
+    }
+    const extraEvicted: DiagramCacheEntry[] = [];
+    for (let i = 0; i < concurrentKeys.length; i++) {
+      const key = concurrentKeys[i];
+      const path = `${targetDir}/${key}.svg`;
+      const overflow = this.lru.put(key, path);
+      for (let j = 0; j < overflow.length; j++) {
+        this.forgetEntrySize(overflow[j].key);
+        extraEvicted.push(overflow[j]);
+      }
+      const sz = concurrentSizes.get(key);
+      this.recordEntrySize(key, sz !== undefined ? sz : 0);
+    }
+    const trimmed = this.lru.trimTo(maxEntries);
+    for (let i = 0; i < trimmed.length; i++) {
+      this.forgetEntrySize(trimmed[i].key);
+      extraEvicted.push(trimmed[i]);
     }
     while (this.totalCachedBytes > DIAGRAM_SVG_CACHE_MAX_TOTAL_BYTES && this.lru.size() > 0) {
       const extra = this.lru.evictOldest();
@@ -737,7 +944,10 @@ export class OrbitDiagramSvgCache {
         break;
       }
       this.forgetEntrySize(extra.key);
-      this.tryUnlink(extra.filePath);
+      extraEvicted.push(extra);
+    }
+    if (extraEvicted.length > 0) {
+      void this.unlinkEntriesAsync(extraEvicted);
     }
     this.schedulePersistIndexAsync();
   }
@@ -766,31 +976,12 @@ export class OrbitDiagramSvgCache {
     }
   }
 
-  private readFileSizeSync(path: string): number {
+  private async readFileSizeAsync(path: string): Promise<number> {
     try {
-      const st = fileIo.statSync(path);
+      const st = await fileIo.stat(path);
       return st.size > 0 ? st.size : 0;
     } catch (_err) {
       return 0;
-    }
-  }
-
-  private ensureDirExists(dirPath: string): void {
-    if (this.dirReady) {
-      return;
-    }
-    try {
-      if (!fileIo.accessSync(dirPath)) {
-        fileIo.mkdirSync(dirPath);
-      }
-      this.dirReady = true;
-    } catch (_err) {
-      try {
-        fileIo.mkdirSync(dirPath);
-        this.dirReady = true;
-      } catch (_mkdirErr) {
-        // Ignore if already created concurrently
-      }
     }
   }
 
@@ -836,25 +1027,9 @@ export class OrbitDiagramSvgCache {
     }
   }
 
-  private unlinkEntries(entries: DiagramCacheEntry[]): void {
-    for (let i = 0; i < entries.length; i++) {
-      this.tryUnlink(entries[i].filePath);
-    }
-  }
-
   private async unlinkEntriesAsync(entries: DiagramCacheEntry[]): Promise<void> {
     for (let i = 0; i < entries.length; i++) {
       await this.tryUnlinkAsync(entries[i].filePath);
-    }
-  }
-
-  private tryUnlink(path: string): void {
-    try {
-      if (fileIo.accessSync(path)) {
-        fileIo.unlinkSync(path);
-      }
-    } catch (_err) {
-      // Ignore cleanup race
     }
   }
 

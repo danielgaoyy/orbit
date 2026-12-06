@@ -10,7 +10,6 @@ import {
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
-  orbitButtonSubhead,
   orbitInputMono,
   orbitSearchIcons,
   orbitSpanMonoFont,
@@ -299,7 +298,12 @@ export struct FileExplorerSheet {
           Column() {
             RichMarkdownView({
               blocks: view.markdown_blocks,
-              fallbackText: view.content
+              fallbackText: view.content,
+              turnIndex: -1,
+              hostId: this.store.selectedHostId,
+              cwd: this.store.activeCwd,
+              baseFilePath: view.path,
+              inSheet: true
             })
           }
           .width('100%')

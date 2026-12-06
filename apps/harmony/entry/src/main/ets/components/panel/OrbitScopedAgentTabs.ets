@@ -59,6 +59,32 @@ const SCOPED_STEER_INPUT_MOD: OrbitInputModifier = orbitInputSubhead(
   ORBIT_COLOR.recessed
 );
 
+function computeScopedGateMaxCardHeightVp(
+  windowHeightVp: number,
+  safeTopVp: number,
+  safeBottomVp: number,
+  keyboardHeightVp: number,
+  compactSheetMode: boolean,
+  hasInlineComposer: boolean
+): number {
+  const safeWinH = Number.isFinite(windowHeightVp) && windowHeightVp > 0 ? windowHeightVp : 844;
+  const safeTop = Math.max(0, safeTopVp);
+  const safeBottom = Math.max(0, safeBottomVp);
+  const kbH = Math.max(0, keyboardHeightVp);
+  // SheetSize.LARGE occupies ~88% of (windowHeight - safeTop) with drag bar + sheet header (~72vp).
+  // Inline split panel spans windowHeight - safeTop minus top bar & panel tab bar (~44vp).
+  const surfaceH = compactSheetMode
+    ? Math.max(280, Math.floor((safeWinH - safeTop) * 0.88) - 72)
+    : Math.max(280, Math.floor(safeWinH - safeTop - OrbitTokens.TOP_BAR_HEIGHT - 44));
+  const tabHeaderReserve = compactSheetMode ? 44 : 56;
+  const composerReserve = hasInlineComposer ? 56 : 0;
+  const bottomInset = kbH > 0 ? OrbitTokens.SPACE_SM : Math.max(OrbitTokens.SPACE_MD, safeBottom);
+  const minTimelineReserve = kbH > 0 ? 88 : 140;
+  const available = surfaceH - tabHeaderReserve - composerReserve - bottomInset - kbH - minTimelineReserve;
+  const maxShare = Math.floor(surfaceH * (kbH > 0 ? 0.52 : 0.62));
+  return Math.max(120, Math.min(460, Math.min(maxShare, available)));
+}
+
 interface ScopedBriefingListItem {
   readonly key: string;
   readonly kind: string; // 'decision' | 'workers_header' | 'worker'
@@ -196,16 +222,53 @@ export struct OrbitScopedSubagentTabView {
   private lastProviderDescriptorFp: string = '';
   private lastProviderSubRev: number = -1;
   private didRetryEmptyProviderSub: boolean = false;
+  private isAlive: boolean = false;
+  private activeRunningTickKey: string = '';
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
 
   aboutToAppear(): void {
+    this.isAlive = true;
     this.rebindToCurrentTarget();
   }
 
   aboutToDisappear(): void {
+    this.isAlive = false;
+    this.clearRunningTickRegistration();
     this.store.shellStore.setTextInputFocused(false);
     this.unpinBoundSession();
+  }
+
+  private clearRunningTickRegistration(): void {
+    if (this.activeRunningTickKey.length > 0) {
+      this.store.setScopedRunningTickActive(this.activeRunningTickKey, false);
+      this.activeRunningTickKey = '';
+    }
+  }
+
+  private syncRunningTickRegistration(): void {
+    if (!this.isAlive) {
+      this.clearRunningTickRegistration();
+      return;
+    }
+    const nextKey = this.currentTargetKey.trim().length > 0
+      ? `subagent_tab:${this.currentTargetKey}`
+      : '';
+    const isRunning = this.resolvedStatus === 'running';
+    if (this.activeRunningTickKey.length > 0 && this.activeRunningTickKey !== nextKey) {
+      this.store.setScopedRunningTickActive(this.activeRunningTickKey, false);
+      this.activeRunningTickKey = '';
+    }
+    if (nextKey.length === 0) {
+      return;
+    }
+    this.store.setScopedRunningTickActive(nextKey, isRunning);
+    this.activeRunningTickKey = isRunning ? nextKey : '';
+  }
+
+  @Monitor('resolvedStatus', 'currentTargetKey')
+  onRunningTickChanged(_mon: IMonitor): void {
+    this.syncRunningTickRegistration();
   }
 
   private unpinBoundSession(): void {
@@ -517,6 +580,28 @@ export struct OrbitScopedSubagentTabView {
     return _rev >= 0 && session.stageRows.length > 0;
   }
 
+  @Computed
+  get isSubagentTimelineLoading(): boolean {
+    if (this.resolvedStatus === 'running') {
+      return true;
+    }
+    if (this.boundSession !== null) {
+      return this.boundSession.revision === 0;
+    }
+    return false;
+  }
+
+  private scopedGateMaxCardHeightVp(hasInlineComposer: boolean): number {
+    return computeScopedGateMaxCardHeightVp(
+      this.store.windowHeightVp,
+      this.store.safeTopVp,
+      this.store.safeBottomVp,
+      this.store.keyboardHeightVp,
+      this.compactSheetMode,
+      hasInlineComposer
+    );
+  }
+
   private computeTargetKey(): string {
     return encodeSidePanelKeyTuple([
       'subagent',
@@ -561,11 +646,10 @@ export struct OrbitScopedSubagentTabView {
         this.store.stageStore.pinSession(bound.key);
       }
       syncManagedSessionActiveTurn(this.boundSession, this.childAgentCard);
-      return;
-    }
-    if (this.effectiveProviderSubagentId !== null) {
+    } else if (this.effectiveProviderSubagentId !== null) {
       this.reloadProviderTurns(true);
     }
+    this.syncRunningTickRegistration();
   }
 
   private reloadProviderTurns(subscribe: boolean): void {
@@ -882,7 +966,7 @@ export struct OrbitScopedSubagentTabView {
         } else {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Blank()
-            if (this.resolvedStatus === 'running') {
+            if (this.isSubagentTimelineLoading) {
               OrbitSpinner({ spinnerSize: 18, tone: 'muted' })
             } else {
               SymbolGlyph($r('sys.symbol.person_2'))
@@ -897,7 +981,9 @@ export struct OrbitScopedSubagentTabView {
             Text(
               this.resolvedStatus === 'running'
                 ? $r('app.string.stage_working')
-                : $r('app.string.subagent_empty_events')
+                : (this.isSubagentTimelineLoading
+                  ? $r('app.string.common_loading')
+                  : $r('app.string.subagent_empty_events'))
             )
               .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
               .textAlign(TextAlign.Center)
@@ -924,7 +1010,13 @@ export struct OrbitScopedSubagentTabView {
                 : Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)),
             allowInterrupt: this.effectiveChildAgentId !== null,
             crewHostId: this.effectiveChildAgentId !== null ? this.effectiveHostId : this.directParentHostId,
-            crewAgentId: this.effectiveChildAgentId !== null ? this.effectiveChildAgentId : this.directParentAgentId
+            crewAgentId: this.effectiveChildAgentId !== null ? this.effectiveChildAgentId : this.directParentAgentId,
+            inSheet: this.compactSheetMode,
+            jumpButtonBottomOffsetVp: this.effectiveChildAgentId === null
+              ? (this.store.keyboardHeightVp > 0
+                ? OrbitTokens.SPACE_SM
+                : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp + OrbitTokens.SPACE_XS))
+              : 0
           })
         }
         .width('100%')
@@ -937,31 +1029,44 @@ export struct OrbitScopedSubagentTabView {
           scopedSession: this.boundSession,
           scopedHostId: this.tab.hostId.trim(),
           scopedAgentId: this.effectiveChildAgentId,
-          scopedCwd: this.effectiveScopedCwd
+          scopedCwd: this.effectiveScopedCwd,
+          maxCardHeightVp: this.scopedGateMaxCardHeightVp(true)
         })
-        StickyDecisionDock({
-          scopedSession: this.boundSession,
-          scopedHostId: this.tab.hostId.trim(),
-          scopedAgentId: this.effectiveChildAgentId,
-          scopedCwd: this.effectiveScopedCwd
-        })
+        if (this.boundSession.pendingPlanApproval === null) {
+          StickyDecisionDock({
+            scopedSession: this.boundSession,
+            scopedHostId: this.tab.hostId.trim(),
+            scopedAgentId: this.effectiveChildAgentId,
+            scopedCwd: this.effectiveScopedCwd,
+            maxCardHeightVp: this.scopedGateMaxCardHeightVp(true)
+          })
+        }
       } else if (this.parentFallbackSession !== null) {
         // Desktop parity: active provider-native subagents surface their direct parent's pending gates.
         PlanReviewCard({
           scopedSession: this.parentFallbackSession,
           scopedHostId: this.directParentHostId,
           scopedAgentId: this.directParentAgentId,
-          scopedCwd: this.effectiveScopedCwd
+          scopedCwd: this.effectiveScopedCwd,
+          maxCardHeightVp: this.scopedGateMaxCardHeightVp(false)
         })
-        StickyDecisionDock({
-          scopedSession: this.parentFallbackSession,
-          scopedHostId: this.directParentHostId,
-          scopedAgentId: this.directParentAgentId,
-          scopedCwd: this.effectiveScopedCwd
-        })
+        if (this.parentFallbackSession.pendingPlanApproval === null) {
+          StickyDecisionDock({
+            scopedSession: this.parentFallbackSession,
+            scopedHostId: this.directParentHostId,
+            scopedAgentId: this.directParentAgentId,
+            scopedCwd: this.effectiveScopedCwd,
+            maxCardHeightVp: this.scopedGateMaxCardHeightVp(false)
+          })
+        }
       }
 
       if (this.effectiveChildAgentId !== null) {
+        Divider()
+          .strokeWidth(OrbitTokens.HAIRLINE)
+          .color(ORBIT_COLOR.hairline)
+          .width('100%')
+
         Row({ space: OrbitTokens.SPACE_XS }) {
           TextInput({ placeholder: $r('app.string.subagent_steer_placeholder'), text: this.steerText })
             .attributeModifier(SCOPED_STEER_INPUT_MOD)
@@ -1038,16 +1143,53 @@ export struct OrbitScopedPeerTabView {
   private loadSeq: number = 0;
   private lastTargetKey: string = '';
   private pinnedSessionKey: string = '';
+  private isAlive: boolean = false;
+  private activeRunningTickKey: string = '';
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
 
   aboutToAppear(): void {
+    this.isAlive = true;
     this.rebindPeer();
   }
 
   aboutToDisappear(): void {
+    this.isAlive = false;
+    this.clearRunningTickRegistration();
     this.store.shellStore.setTextInputFocused(false);
     this.unpinPeerSession();
+  }
+
+  private clearRunningTickRegistration(): void {
+    if (this.activeRunningTickKey.length > 0) {
+      this.store.setScopedRunningTickActive(this.activeRunningTickKey, false);
+      this.activeRunningTickKey = '';
+    }
+  }
+
+  private syncRunningTickRegistration(): void {
+    if (!this.isAlive) {
+      this.clearRunningTickRegistration();
+      return;
+    }
+    const nextKey = this.currentTargetKey.trim().length > 0
+      ? `peer_tab:${this.currentTargetKey}`
+      : '';
+    const isRunning = this.isPeerRunning;
+    if (this.activeRunningTickKey.length > 0 && this.activeRunningTickKey !== nextKey) {
+      this.store.setScopedRunningTickActive(this.activeRunningTickKey, false);
+      this.activeRunningTickKey = '';
+    }
+    if (nextKey.length === 0) {
+      return;
+    }
+    this.store.setScopedRunningTickActive(nextKey, isRunning);
+    this.activeRunningTickKey = isRunning ? nextKey : '';
+  }
+
+  @Monitor('isPeerRunning', 'currentTargetKey')
+  onPeerRunningTickChanged(_mon: IMonitor): void {
+    this.syncRunningTickRegistration();
   }
 
   private unpinPeerSession(): void {
@@ -1144,16 +1286,16 @@ export struct OrbitScopedPeerTabView {
 
     const host = this.tab.hostId.trim();
     const agent = this.tab.agentId !== null ? this.tab.agentId.trim() : '';
-    if (host.length === 0 || agent.length === 0) {
-      return;
+    if (host.length > 0 && agent.length > 0) {
+      const bound = this.store.bindScopedManagedSession(host, agent);
+      this.boundSession = bound;
+      if (bound !== null) {
+        this.pinnedSessionKey = bound.key;
+        this.store.stageStore.pinSession(bound.key);
+      }
+      syncManagedSessionActiveTurn(this.boundSession, this.peerAgentCard);
     }
-    const bound = this.store.bindScopedManagedSession(host, agent);
-    this.boundSession = bound;
-    if (bound !== null) {
-      this.pinnedSessionKey = bound.key;
-      this.store.stageStore.pinSession(bound.key);
-    }
-    syncManagedSessionActiveTurn(this.boundSession, this.peerAgentCard);
+    this.syncRunningTickRegistration();
   }
 
   @Computed
@@ -1173,6 +1315,22 @@ export struct OrbitScopedPeerTabView {
     }
     const card = this.peerAgentCard;
     return card !== null && mapAgentCardToListStatus(card) === 'running';
+  }
+
+  @Computed
+  get isPeerTimelineLoading(): boolean {
+    return this.isPeerRunning || (this.boundSession !== null && this.boundSession.revision === 0);
+  }
+
+  private scopedGateMaxCardHeightVp(): number {
+    return computeScopedGateMaxCardHeightVp(
+      this.store.windowHeightVp,
+      this.store.safeTopVp,
+      this.store.safeBottomVp,
+      this.store.keyboardHeightVp,
+      this.compactSheetMode,
+      true
+    );
   }
 
   private sendToPeer(): void {
@@ -1245,12 +1403,32 @@ export struct OrbitScopedPeerTabView {
       if (!this.hasPeerRows || this.boundSession === null) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          Text($r('app.string.peer_empty_messages'))
+          if (this.isPeerTimelineLoading) {
+            OrbitSpinner({ spinnerSize: 18, tone: 'muted' })
+          } else {
+            SymbolGlyph($r('sys.symbol.person_2'))
+              .fontSize(28)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontWeight(FontWeight.Normal)
+              .fontColor([ORBIT_COLOR.fgMuted])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .accessibilityLevel('no')
+          }
+          Text(
+            this.isPeerRunning
+              ? $r('app.string.stage_working')
+              : (this.isPeerTimelineLoading
+                ? $r('app.string.common_loading')
+                : $r('app.string.peer_empty_messages'))
+          )
             .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
+            .textAlign(TextAlign.Center)
           Blank()
         }
         .width('100%')
         .layoutWeight(1)
+        .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
         .alignItems(HorizontalAlign.Center)
       } else {
         Column() {
@@ -1261,7 +1439,8 @@ export struct OrbitScopedPeerTabView {
             agentId: this.tab.agentId !== null ? this.tab.agentId.trim() : '',
             cwd: this.effectiveScopedCwd,
             isGenerating: this.isPeerRunning,
-            bottomInsetVp: OrbitTokens.SPACE_MD
+            bottomInsetVp: OrbitTokens.SPACE_MD,
+            inSheet: this.compactSheetMode
           })
         }
         .width('100%')
@@ -1273,15 +1452,24 @@ export struct OrbitScopedPeerTabView {
           scopedSession: this.boundSession,
           scopedHostId: this.tab.hostId.trim(),
           scopedAgentId: this.tab.agentId.trim(),
-          scopedCwd: this.effectiveScopedCwd
+          scopedCwd: this.effectiveScopedCwd,
+          maxCardHeightVp: this.scopedGateMaxCardHeightVp()
         })
-        StickyDecisionDock({
-          scopedSession: this.boundSession,
-          scopedHostId: this.tab.hostId.trim(),
-          scopedAgentId: this.tab.agentId.trim(),
-          scopedCwd: this.effectiveScopedCwd
-        })
+        if (this.boundSession.pendingPlanApproval === null) {
+          StickyDecisionDock({
+            scopedSession: this.boundSession,
+            scopedHostId: this.tab.hostId.trim(),
+            scopedAgentId: this.tab.agentId.trim(),
+            scopedCwd: this.effectiveScopedCwd,
+            maxCardHeightVp: this.scopedGateMaxCardHeightVp()
+          })
+        }
       }
+
+      Divider()
+        .strokeWidth(OrbitTokens.HAIRLINE)
+        .color(ORBIT_COLOR.hairline)
+        .width('100%')
 
       Row({ space: OrbitTokens.SPACE_XS }) {
         TextInput({ placeholder: $r('app.string.peer_message_placeholder'), text: this.draftMsg })

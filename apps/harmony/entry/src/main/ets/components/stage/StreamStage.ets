@@ -1,7 +1,8 @@
-import { FrameCallback, UIUtils, curves } from '@kit.ArkUI';
+import { FrameCallback, UIUtils } from '@kit.ArkUI';
 import {
   HostCardDto,
   LaunchpadProjectDto,
+  SessionSubagentEntryDto,
   basenameOfPath,
   cwdPathsEquivalent,
   isHostConnectionOnline,
@@ -15,7 +16,7 @@ import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitTheme } from '../../theme/OrbitTheme';
+import { OrbitTheme, resolveJumpToLatestTransition } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
   OrbitTokens,
@@ -56,8 +57,27 @@ import {
   resolveActiveTurnKeyFromState
 } from './StageFoldLogic';
 import {
-  StageRowItemView
+  StageMarkdownCodeRow,
+  StageMarkdownPlainRow,
+  StageMarkdownRichRow,
+  StageMarkdownTableRow,
+  StageNoticeDividerRow,
+  StagePromptRow,
+  StageRowItemView,
+  StageStepGroupRow,
+  StageTurnMetaRow,
+  resolvePlainRowReuseId,
+  resolveRichRowReuseId,
+  resolveStepGroupReuseId,
+  resolveTurnMetaReuseId
 } from './StageRowViews';
+
+const USER_UPWARD_BREAK_VP: number = 8;
+const JUMP_BTN_SHOW_DISTANCE_VP: number = 64;
+const JUMP_BTN_HIDE_DISTANCE_VP: number = 24;
+const HEADER_SCROLL_ENTER_OFFSET_VP: number = 8;
+const HEADER_SCROLL_EXIT_OFFSET_VP: number = 2;
+const WAVE_VISIBLE_AREA_RATIOS: number[] = [0.0, 0.01];
 
 class OlderAnchorFrameCallback extends FrameCallback {
   private readonly runner: () => void;
@@ -76,56 +96,291 @@ interface StageActivityWaveSummary {
   hasContent: boolean;
   isWarning: boolean;
   openSubagents: boolean;
+  awaitingSubagentCount: number;
+  firstAwaitingSubagent: SessionSubagentEntryDto | null;
+  leadingSymbol: Resource | null;
   label: Resource | null;
+}
+
+const EMPTY_ACTIVITY_WAVE_SUMMARY: StageActivityWaveSummary = {
+  hasContent: false,
+  isWarning: false,
+  openSubagents: false,
+  awaitingSubagentCount: 0,
+  firstAwaitingSubagent: null,
+  leadingSymbol: null,
+  label: null
+};
+
+@ComponentV2
+struct StageActivityWaveRow {
+  @Param @Require label: Resource;
+  @Param @Require leadingSymbol: Resource;
+  @Param isWarning: boolean = false;
+  @Param shouldShimmer: boolean = false;
+  @Param appBackgroundSeq: number = 0;
+  @Param isModalOpen: boolean = false;
+  @Event onAction: () => void = (): void => {};
+
+  @Local private shimmerOpacity: number = 0.95;
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private isAttached: boolean = false;
+  private isVisibleOnScreen: boolean = true;
+  private shimmerRunning: boolean = false;
+  private shimmerTimerId: number = -1;
+  private pausedByBackgroundSeq: number = -1;
+
+  aboutToAppear(): void {
+    this.isAttached = true;
+    this.scheduleShimmerSync();
+  }
+
+  aboutToDisappear(): void {
+    this.isAttached = false;
+    this.stopShimmerDirect();
+  }
+
+  @Monitor('shouldShimmer', 'isModalOpen')
+  onShimmerGateChanged(_mon: IMonitor): void {
+    if (this.shouldShimmer && !this.isModalOpen && !this.store.isInBackgroundMode()) {
+      this.pausedByBackgroundSeq = -1;
+    }
+    this.scheduleShimmerSync();
+  }
+
+  @Monitor('appBackgroundSeq')
+  onAppBackgroundSeqChanged(_mon: IMonitor): void {
+    this.pausedByBackgroundSeq = this.appBackgroundSeq;
+    this.stopShimmerDirect();
+  }
+
+  private clearShimmerTimer(): void {
+    if (this.shimmerTimerId !== -1) {
+      clearTimeout(this.shimmerTimerId);
+      this.shimmerTimerId = -1;
+    }
+  }
+
+  private isShimmerEligible(): boolean {
+    return (
+      this.isAttached &&
+      this.isVisibleOnScreen &&
+      this.shouldShimmer &&
+      !this.isWarning &&
+      !this.isModalOpen &&
+      !this.store.isInBackgroundMode() &&
+      this.pausedByBackgroundSeq !== this.appBackgroundSeq
+    );
+  }
+
+  private stopShimmerDirect(): void {
+    this.clearShimmerTimer();
+    this.shimmerRunning = false;
+    if (this.shimmerOpacity !== 0.95) {
+      this.shimmerOpacity = 0.95;
+    }
+  }
+
+  private scheduleShimmerSync(): void {
+    this.clearShimmerTimer();
+    if (!this.isShimmerEligible()) {
+      this.stopShimmerDirect();
+      return;
+    }
+    if (this.shimmerRunning) {
+      return;
+    }
+    // Always defer starting implicit animation out of `@Monitor` / `onAppear` / Measure passes.
+    this.shimmerTimerId = setTimeout((): void => {
+      this.shimmerTimerId = -1;
+      this.startShimmerDeferred();
+    }, 0);
+  }
+
+  private startShimmerDeferred(): void {
+    if (!this.isShimmerEligible() || this.shimmerRunning) {
+      return;
+    }
+    this.shimmerRunning = true;
+    this.shimmerOpacity = 0.95;
+    try {
+      const uiCtx: UIContext = this.getUIContext();
+      uiCtx.animateTo(
+        {
+          duration: 1800,
+          curve: Curve.EaseInOut,
+          iterations: -1,
+          playMode: PlayMode.Alternate
+        },
+        (): void => {
+          try {
+            UIUtils.applySync((): void => {
+              this.shimmerOpacity = 0.5;
+            });
+          } catch (_syncErr) {
+            this.shimmerOpacity = 0.5;
+          }
+        }
+      );
+    } catch (_err) {
+      this.shimmerRunning = false;
+      this.shimmerOpacity = 0.95;
+    }
+  }
+
+  private effectiveContentOpacity(): number {
+    return !this.isWarning && this.shouldShimmer && !this.isModalOpen
+      ? this.shimmerOpacity
+      : 1.0;
+  }
+
+  build() {
+    Row({ space: OrbitTokens.SPACE_XS }) {
+      SymbolGlyph(this.leadingSymbol)
+        .fontSize(13)
+        .minFontScale(1)
+        .maxFontScale(1)
+        .fontColor([
+          this.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted
+        ])
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .opacity(this.effectiveContentOpacity())
+        .flexShrink(0)
+        .accessibilityLevel('no')
+
+      Text(this.label)
+        .attributeModifier(
+          orbitTextMeta(
+            this.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted,
+            FontWeight.Medium
+          )
+        )
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .opacity(this.effectiveContentOpacity())
+        .flexShrink(1)
+
+      SymbolGlyph($r('sys.symbol.chevron_right'))
+        .fontSize(11)
+        .minFontScale(1)
+        .maxFontScale(1)
+        .fontColor([
+          this.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted
+        ])
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .opacity(this.isWarning ? 0.9 : 0.72)
+        .flexShrink(0)
+        .accessibilityLevel('no')
+    }
+    .width('100%')
+    .constraintSize({
+      maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH,
+      minHeight: OrbitTokens.HIT_COMPACT
+    })
+    .padding({
+      left: OrbitTokens.SPACE_XS,
+      right: OrbitTokens.SPACE_XS,
+      top: OrbitTokens.SPACE_SM,
+      bottom: OrbitTokens.SPACE_SM
+    })
+    .borderRadius(OrbitTokens.RADIUS_SM)
+    .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+    .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityRole(AccessibilityRoleType.BUTTON)
+    .accessibilityText(this.label)
+    .onAppear((): void => {
+      this.isAttached = true;
+      if (!this.store.isInBackgroundMode()) {
+        this.pausedByBackgroundSeq = -1;
+      }
+      this.scheduleShimmerSync();
+    })
+    .onDisAppear((): void => {
+      this.isAttached = false;
+      this.stopShimmerDirect();
+    })
+    .onVisibleAreaChange(
+      WAVE_VISIBLE_AREA_RATIOS,
+      (isExpanding: boolean, currentRatio: number): void => {
+        const visible = currentRatio > 0;
+        this.isVisibleOnScreen = visible;
+        if (!visible) {
+          this.stopShimmerDirect();
+          return;
+        }
+        if (isExpanding && !this.store.isInBackgroundMode()) {
+          this.pausedByBackgroundSeq = -1;
+        }
+        this.scheduleShimmerSync();
+      }
+    )
+    .onClick((): void => {
+      this.onAction();
+    })
+  }
 }
 
 @ComponentV2
 export struct StreamStage {
   @Param topHeaderInsetVp: number = 0;
   @Param bottomDockInsetVp: number = 0;
-  @Event onScrolledFromTopChange: (scrolled: boolean) => void = (_scrolled: boolean): void => {};
+  @Param listScroller: Scroller = new Scroller();
+  @Event onScrolledFromTopChange: (scrolled: boolean, immediate?: boolean) => void = (
+    _scrolled: boolean,
+    _immediate?: boolean
+  ): void => {};
 
   @Local private showJumpToLatestBtn: boolean = false;
+  @Local private isScrolledAwayFromBottom: boolean = false;
+  @Local private isScrollBarScrubbing: boolean = false;
   @Local private showLoadOlderBar: boolean = false;
   @Local private loadOlderBarAtTopBand: boolean = false;
   @Local private projectMenuOpen: boolean = false;
   @Local private hostMenuOpen: boolean = false;
   @Local private execMenuOpen: boolean = false;
   @Local manualPairUri: string = '';
-  @Local private waveShimmerOpacity: number = 0.95;
 
   // Non-reactive scroll & motion tracking fields — updated in callbacks without triggering `build()`!
+  private readonly pairWelcomeScroller: Scroller = new Scroller();
+  private readonly draftWelcomeScroller: Scroller = new Scroller();
   private firstVisibleIndex: number = 0;
   private lastVisibleIndex: number = 0;
+  private viewportHeightVp: number = 0;
   private atBottomEdge: boolean = true;
   private lastReportedScrolledFromTop: boolean = false;
-  private waveShimmerRunning: boolean = false;
-  private isWaveRowAttached: boolean = false;
+  private pendingInitialHeaderVeilSnap: boolean = true;
   private isUserDraggingUpward: boolean = false;
+  private userDragAccumY: number = 0;
+  private mountedListKey: string = '';
+  private lastWasGeneratingActive: boolean = false;
+  private lastKnownActiveTurnKey: string = '';
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
   @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
-  private listScroller: Scroller = new Scroller();
-  private isAutoAnchoringResize: boolean = false;
+  private isAutoAnchoringDockResize: boolean = false;
+  private isAutoAnchoringViewportResize: boolean = false;
+  private dockResizeTimerId: number = -1;
+  private viewportResizeTimerId: number = -1;
   private pendingOlderHostId: string = '';
   private pendingOlderAgentId: string = '';
   private pendingOlderAnchorKey: string = '';
   private pendingOlderAnchorRowIdx: number = -1;
+  private pendingOlderAnchorTopMarginVp: number = 0;
   private pendingOlderPrevFirstKey: string = '';
-  private pendingOlderPrevRowCount: number = 0;
   private pendingOlderPrevOldestSeq: number = 0;
   private pendingOlderOffsetY: number = 0;
   private pendingOlderDriftY: number = 0;
   private pendingOlderRestoreActive: boolean = false;
+  private pendingOlderSawLoading: boolean = false;
   private pendingOlderGen: number = 0;
   private consecutiveNoProgressOlderLoads: number = 0;
   private olderLoadArmedByUserDrag: boolean = false;
   private isUserDraggingList: boolean = false;
   private initialBottomScrollPending: boolean = true;
-  private initialBottomTimerId: number = -1;
-  private resizeTimerId: number = -1;
   private isAlive: boolean = false;
   private bottomJumpExpectedKey: string = '';
   private readonly bottomSettler: OrbitBottomScrollSettler = new OrbitBottomScrollSettler({
@@ -156,13 +411,31 @@ export struct StreamStage {
       if (!this.isAlive || this.activeSessionListKey !== this.bottomJumpExpectedKey) {
         return;
       }
-      if (this.hasUserScrolledUp) {
-        this.atBottomEdge = false;
+      if (this.hasUserScrolledUp || this.isUserDraggingUpward) {
+        this.setAtBottomEdge(false);
+      } else if (atBottom) {
+        this.setAtBottomEdge(true);
+        this.lastVisibleIndex = this.lastListItemIndex();
+      } else if (this.isGeneratingActive || this.resolvedActiveTurnKey.length > 0) {
+        // Streaming content or async layout grew past target during settle — preserve follow intent
+        // while the user has not explicitly scrolled up.
+        this.setAtBottomEdge(true);
       } else {
-        this.atBottomEdge = atBottom;
-        if (atBottom) {
-          this.lastVisibleIndex = this.lastListItemIndex();
-        }
+        this.setAtBottomEdge(false);
+      }
+      const snapNow = this.pendingInitialHeaderVeilSnap;
+      this.syncScrolledFromTopState(snapNow);
+      this.pendingInitialHeaderVeilSnap = false;
+      this.syncJumpToLatestVisibility();
+      this.syncLoadOlderBarVisibility();
+    },
+    onCancelled: (): void => {
+      if (!this.isAlive || this.activeSessionListKey !== this.bottomJumpExpectedKey) {
+        return;
+      }
+      this.pendingInitialHeaderVeilSnap = false;
+      if (this.hasUserScrolledUp || this.isUserDraggingUpward) {
+        this.setAtBottomEdge(false);
       }
       this.syncJumpToLatestVisibility();
     }
@@ -170,33 +443,50 @@ export struct StreamStage {
 
   aboutToAppear(): void {
     this.isAlive = true;
-    this.syncWaveShimmer();
+    this.lastWasGeneratingActive = this.isGeneratingActive;
+    this.lastKnownActiveTurnKey = this.resolvedActiveTurnKey;
     this.syncActiveTurnKeyToSession();
+  }
+
+  private clearResizeTimers(): void {
+    if (this.dockResizeTimerId !== -1) {
+      clearTimeout(this.dockResizeTimerId);
+      this.dockResizeTimerId = -1;
+    }
+    if (this.viewportResizeTimerId !== -1) {
+      clearTimeout(this.viewportResizeTimerId);
+      this.viewportResizeTimerId = -1;
+    }
+    this.isAutoAnchoringDockResize = false;
+    this.isAutoAnchoringViewportResize = false;
+  }
+
+  private isAutoAnchoringResize(): boolean {
+    return this.isAutoAnchoringDockResize || this.isAutoAnchoringViewportResize;
+  }
+
+  private setAtBottomEdge(next: boolean): void {
+    this.atBottomEdge = next;
+    const away = !next && this.store.stageRows.length > 0;
+    if (this.isScrolledAwayFromBottom !== away) {
+      this.isScrolledAwayFromBottom = away;
+    }
   }
 
   aboutToDisappear(): void {
     this.isAlive = false;
+    this.mountedListKey = '';
+    this.isScrollBarScrubbing = false;
     this.bottomSettler.cancel();
-    this.isWaveRowAttached = false;
-    this.stopWaveShimmer();
     this.projectMenuOpen = false;
     this.hostMenuOpen = false;
     this.execMenuOpen = false;
     this.isUserDraggingUpward = false;
-    this.isAutoAnchoringResize = false;
+    this.isUserDraggingList = false;
+    this.userDragAccumY = 0;
+    this.clearResizeTimers();
     this.clearPendingOlderAnchor();
-    if (this.lastReportedScrolledFromTop) {
-      this.lastReportedScrolledFromTop = false;
-      this.onScrolledFromTopChange(false);
-    }
-    if (this.initialBottomTimerId !== -1) {
-      clearTimeout(this.initialBottomTimerId);
-      this.initialBottomTimerId = -1;
-    }
-    if (this.resizeTimerId !== -1) {
-      clearTimeout(this.resizeTimerId);
-      this.resizeTimerId = -1;
-    }
+    this.reportScrolledFromTop(false, true);
   }
 
   @Computed
@@ -237,11 +527,55 @@ export struct StreamStage {
     return this.store.canForkCurrentSessionInWorktree();
   }
 
+  @Computed
+  get isNonDraftSessionLoading(): boolean {
+    if (this.isDraftSession()) {
+      return false;
+    }
+    const _rev =
+      this.stageStore.activeRevision +
+      this.stageStore.activeCommitRevision +
+      this.fleetStore.hostDetailRevision;
+    if (_rev < 0) {
+      return false;
+    }
+    const session = this.stageStore.activeSession;
+    if (session === null) {
+      return true;
+    }
+    if (session.loadingOlder || session.totalTurnCount > 0) {
+      return true;
+    }
+    return session.revision === 0 && session.commitRevision === 0 && session.agent === null;
+  }
+
   private effectiveTopStartOffsetVp(): number {
     return Math.max(0, this.topHeaderInsetVp) + (this.store.stageHasOlderHistory ? OrbitTokens.HIT_MIN : 0);
   }
 
-  private syncScrolledFromTopState(): void {
+  private reportScrolledFromTop(scrolled: boolean, immediate: boolean = false): void {
+    if (scrolled !== this.lastReportedScrolledFromTop) {
+      this.lastReportedScrolledFromTop = scrolled;
+      this.onScrolledFromTopChange(scrolled, immediate);
+    }
+  }
+
+  private syncWelcomeScrollFromTop(scroller: Scroller, immediate: boolean = false): void {
+    let scrolled = false;
+    try {
+      const off = scroller.currentOffset();
+      if (off !== undefined && Number.isFinite(off.yOffset)) {
+        scrolled = this.lastReportedScrolledFromTop
+          ? off.yOffset > HEADER_SCROLL_EXIT_OFFSET_VP
+          : off.yOffset >= HEADER_SCROLL_ENTER_OFFSET_VP;
+      }
+    } catch (_err) {
+      scrolled = false;
+    }
+    this.reportScrolledFromTop(scrolled, immediate);
+  }
+
+  private syncScrolledFromTopState(immediate: boolean = false): void {
     const rowCount = this.store.stageRows.length;
     let scrolled = false;
     if (rowCount > 0 && !this.isDraftSession()) {
@@ -249,14 +583,23 @@ export struct StreamStage {
         scrolled = true;
       } else {
         try {
-          const expectedTopY = this.effectiveTopStartOffsetVp();
+          // Compare row 0 against `topHeaderInsetVp` (NOT `+ HIT_MIN`) so the header blur veil
+          // activates only once real content reaches the header edge, with `-8/-2vp` hysteresis.
+          const headerBottomY = Math.max(0, this.topHeaderInsetVp);
           const rect0 = this.listScroller.getItemRect(0);
           if (rect0 !== undefined && Number.isFinite(rect0.y) && rect0.height > 0) {
-            scrolled = rect0.y < expectedTopY - 4;
+            scrolled = this.lastReportedScrolledFromTop
+              ? rect0.y < headerBottomY - HEADER_SCROLL_EXIT_OFFSET_VP
+              : rect0.y <= headerBottomY - HEADER_SCROLL_ENTER_OFFSET_VP;
           } else {
             const offset = this.listScroller.currentOffset();
-            if (offset !== undefined && Number.isFinite(offset.yOffset) && offset.yOffset > 4) {
-              scrolled = true;
+            if (offset !== undefined && Number.isFinite(offset.yOffset)) {
+              const reservedTop = this.store.stageHasOlderHistory ? OrbitTokens.HIT_MIN : 0;
+              const enterY = reservedTop + HEADER_SCROLL_ENTER_OFFSET_VP;
+              const exitY = reservedTop + HEADER_SCROLL_EXIT_OFFSET_VP;
+              scrolled = this.lastReportedScrolledFromTop
+                ? offset.yOffset > exitY
+                : offset.yOffset >= enterY;
             }
           }
         } catch (_err) {
@@ -264,17 +607,87 @@ export struct StreamStage {
         }
       }
     }
-    if (scrolled !== this.lastReportedScrolledFromTop) {
-      this.lastReportedScrolledFromTop = scrolled;
-      this.onScrolledFromTopChange(scrolled);
+    this.reportScrolledFromTop(scrolled, immediate);
+  }
+
+  private computeDistanceFromBottomVp(): number {
+    const count = this.store.stageRowsDataSource.totalCount();
+    if (count === 0) {
+      return 0;
     }
+    if (this.isListAtBottomSafely()) {
+      return 0;
+    }
+    if (this.lastVisibleIndex < count - 1) {
+      return Number.POSITIVE_INFINITY;
+    }
+    if (this.viewportHeightVp <= 0) {
+      return Number.POSITIVE_INFINITY;
+    }
+    try {
+      const footerRect = this.listScroller.getItemRect(count);
+      if (
+        footerRect !== undefined &&
+        Number.isFinite(footerRect.y) &&
+        Number.isFinite(footerRect.height) &&
+        footerRect.height > 0
+      ) {
+        return Math.max(0, (footerRect.y + footerRect.height) - this.viewportHeightVp);
+      }
+    } catch (_err) {
+      // Fallback to measuring last real row below.
+    }
+    try {
+      const lastRowRect = this.listScroller.getItemRect(count - 1);
+      if (
+        lastRowRect !== undefined &&
+        Number.isFinite(lastRowRect.y) &&
+        Number.isFinite(lastRowRect.height) &&
+        lastRowRect.height > 0
+      ) {
+        return Math.max(
+          0,
+          (lastRowRect.y + lastRowRect.height + this.effectiveFooterSpacerHeightVp()) -
+            this.viewportHeightVp
+        );
+      }
+    } catch (_err) {
+      // Fall through to offscreen distance.
+    }
+    return Number.POSITIVE_INFINITY;
   }
 
   private syncJumpToLatestVisibility(): void {
     const rowCount = this.store.stageRows.length;
-    const nextShow = rowCount > 0 && !this.bottomSettler.isActive() && (
-      this.lastVisibleIndex < this.lastRealRowListIndex() || !this.atBottomEdge
-    );
+    const away = rowCount > 0 && !this.atBottomEdge;
+    if (this.isScrolledAwayFromBottom !== away) {
+      this.isScrolledAwayFromBottom = away;
+    }
+    if (rowCount === 0 || this.bottomSettler.isActive()) {
+      if (this.showJumpToLatestBtn) {
+        this.showJumpToLatestBtn = false;
+      }
+      return;
+    }
+    if (
+      this.atBottomEdge &&
+      !this.hasUserScrolledUp &&
+      (this.lastVisibleIndex >= this.lastRealRowListIndex() ||
+        this.isGeneratingActive ||
+        this.initialBottomScrollPending ||
+        this.isAutoAnchoringResize())
+    ) {
+      if (this.showJumpToLatestBtn) {
+        this.showJumpToLatestBtn = false;
+      }
+      return;
+    }
+    // Keep auto-follow break responsive (~8vp), while gating Jump-to-latest button visibility
+    // with `64vp` show / `24vp` hide hysteresis so micro-drags never flash the floating button.
+    const distVp = this.computeDistanceFromBottomVp();
+    const nextShow = this.showJumpToLatestBtn
+      ? distVp > JUMP_BTN_HIDE_DISTANCE_VP
+      : distVp >= JUMP_BTN_SHOW_DISTANCE_VP;
     if (this.showJumpToLatestBtn !== nextShow) {
       this.showJumpToLatestBtn = nextShow;
     }
@@ -292,15 +705,20 @@ export struct StreamStage {
     if (this.firstVisibleIndex > 0) {
       return false;
     }
+    if (this.initialBottomScrollPending && !this.hasUserScrolledUp) {
+      return false;
+    }
     try {
       const rect0 = this.listScroller.getItemRect(0);
       if (rect0 !== undefined && Number.isFinite(rect0.y) && rect0.height > 0) {
-        return rect0.y >= Math.max(0, this.topHeaderInsetVp) + OrbitTokens.HIT_MIN - OrbitTokens.SPACE_SM;
+        // Aligned with `HEADER_SCROLL_ENTER_OFFSET_VP` (8vp) so top-band "Load earlier" never
+        // overlaps with the header blur veil (`rect0.y <= topHeaderInsetVp - 8`).
+        return rect0.y >= this.effectiveTopStartOffsetVp() - HEADER_SCROLL_ENTER_OFFSET_VP;
       }
-      const off = this.listScroller.currentOffset();
-      return off !== undefined && Number.isFinite(off.yOffset) && off.yOffset <= OrbitTokens.SPACE_SM;
+      // Item 0 is not yet laid out in the viewport (e.g., initial bottom mount).
+      return false;
     } catch (_err) {
-      return true;
+      return false;
     }
   }
 
@@ -320,8 +738,15 @@ export struct StreamStage {
       this.loadOlderBarAtTopBand = atTop;
     }
     if (this.store.stageLoadingOlder) {
-      if (!this.showLoadOlderBar) {
-        this.showLoadOlderBar = true;
+      // Hide floating top spinner pill if user explicitly jumped back to the bottom (clearing
+      // pendingOlderAnchorKey) while a remote older-history request is still winding down.
+      const shouldShowLoading =
+        atTop ||
+        this.pendingOlderAnchorKey.length > 0 ||
+        this.hasUserScrolledUp ||
+        !this.atBottomEdge;
+      if (this.showLoadOlderBar !== shouldShowLoading) {
+        this.showLoadOlderBar = shouldShowLoading;
       }
       return;
     }
@@ -333,17 +758,19 @@ export struct StreamStage {
   @Computed
   get activityWaveSummary(): StageActivityWaveSummary {
     const _rev =
-      this.stageStore.activeRevision +
+      this.stageStore.activeAuxRevision +
       this.store.panelDataRevision +
       this.fleetStore.hostDetailRevision +
       this.store.archivedSubagentKeys.length +
       this.store.stageSubagents.length +
       this.store.conditionalTimers.length +
-      this.store.goalRuns.length;
+      this.store.goalRuns.length +
+      this.store.dismissedGoalIds.length;
     if (_rev < 0 || this.store.isNewSessionDraft || this.store.selectedAgentId.length === 0) {
-      return { hasContent: false, isWarning: false, openSubagents: false, label: null };
+      return EMPTY_ACTIVITY_WAVE_SUMMARY;
     }
     let awaitingSubagents = 0;
+    let firstAwaiting: SessionSubagentEntryDto | null = null;
     let runningSubagents = 0;
     const subs = this.store.getScopedSubagentsForSession(
       this.store.selectedHostId,
@@ -352,6 +779,9 @@ export struct StreamStage {
     for (let i = 0; i < subs.length; i++) {
       const st = subs[i].status.toLowerCase();
       if (st === 'awaiting_permission') {
+        if (firstAwaiting === null) {
+          firstAwaiting = subs[i];
+        }
         awaitingSubagents += 1;
       } else if (isSubagentActiveStatus(st)) {
         runningSubagents += 1;
@@ -364,18 +794,28 @@ export struct StreamStage {
         hasContent: true,
         isWarning: true,
         openSubagents: true,
-        label: $r('app.string.stage_activity_awaiting_subagents', awaitingSubagents)
+        awaitingSubagentCount: awaitingSubagents,
+        firstAwaitingSubagent: firstAwaiting,
+        leadingSymbol: $r('sys.symbol.exclamationmark_triangle'),
+        label: awaitingSubagents === 1
+          ? $r('app.string.stage_activity_awaiting_subagents', awaitingSubagents)
+          : $r('app.string.stage_activity_awaiting_subagents_plural', awaitingSubagents)
       };
     }
     if (this.isGeneratingActive) {
-      return { hasContent: false, isWarning: false, openSubagents: false, label: null };
+      return EMPTY_ACTIVITY_WAVE_SUMMARY;
     }
     if (runningSubagents > 0) {
       return {
         hasContent: true,
         isWarning: false,
         openSubagents: true,
-        label: $r('app.string.stage_activity_running_subagents', runningSubagents)
+        awaitingSubagentCount: 0,
+        firstAwaitingSubagent: null,
+        leadingSymbol: $r('sys.symbol.person_2'),
+        label: runningSubagents === 1
+          ? $r('app.string.stage_activity_running_subagents', runningSubagents)
+          : $r('app.string.stage_activity_running_subagents_plural', runningSubagents)
       };
     }
     let armedTimers = 0;
@@ -393,106 +833,81 @@ export struct StreamStage {
         hasContent: true,
         isWarning: false,
         openSubagents: false,
-        label: $r('app.string.stage_activity_timers', armedTimers)
+        awaitingSubagentCount: 0,
+        firstAwaitingSubagent: null,
+        leadingSymbol: $r('sys.symbol.clock'),
+        label: armedTimers === 1
+          ? $r('app.string.stage_activity_timers', armedTimers)
+          : $r('app.string.stage_activity_timers_plural', armedTimers)
       };
+    }
+    // Suppress duplicate goal row while `ComposerGoalShelf` is actively displaying that goal.
+    const activeShelfGoal = this.store.activeSessionGoal();
+    let visibleShelfGoalId = '';
+    if (
+      activeShelfGoal !== null &&
+      (activeShelfGoal.status === 'running' || activeShelfGoal.status === 'verifying')
+    ) {
+      let isDismissed = false;
+      for (let d = 0; d < this.store.dismissedGoalIds.length; d++) {
+        if (this.store.dismissedGoalIds[d] === activeShelfGoal.goal_id) {
+          isDismissed = true;
+          break;
+        }
+      }
+      if (!isDismissed) {
+        visibleShelfGoalId = activeShelfGoal.goal_id;
+      }
     }
     const goals = this.store.goalRuns;
     for (let i = 0; i < goals.length; i++) {
       const g = goals[i];
       if (
         g.agent_id === this.store.selectedAgentId &&
-        (g.status === 'running' || g.status === 'active')
+        (g.status === 'running' || g.status === 'verifying') &&
+        g.goal_id !== visibleShelfGoalId
       ) {
         return {
           hasContent: true,
           isWarning: false,
           openSubagents: false,
+          awaitingSubagentCount: 0,
+          firstAwaitingSubagent: null,
+          leadingSymbol: $r('sys.symbol.dart_target'),
           label: $r('app.string.stage_activity_goal')
         };
       }
     }
-    return { hasContent: false, isWarning: false, openSubagents: false, label: null };
+    return EMPTY_ACTIVITY_WAVE_SUMMARY;
   }
 
-  @Monitor('activityWaveSummary', 'shellStore.reducedMotion')
-  onWaveShimmerChanged(_mon: IMonitor): void {
-    this.syncWaveShimmer();
+  @Computed
+  get activityWaveShouldShimmer(): boolean {
+    const _rev =
+      this.store.appBackgroundSeq +
+      this.fleetStore.hostDetailRevision +
+      this.stageStore.activeAuxRevision;
+    if (_rev < 0) {
+      return false;
+    }
+    const summary = this.activityWaveSummary;
+    return (
+      summary.hasContent &&
+      !summary.isWarning &&
+      !this.shellStore.reducedMotion &&
+      this.shellStore.modalRoute === null &&
+      !this.store.isInBackgroundMode()
+    );
   }
 
-  private stopWaveShimmer(): void {
-    this.waveShimmerRunning = false;
-    try {
-      const uiCtx: UIContext = this.getUIContext();
-      try {
-        UIUtils.flushUIUpdates();
-      } catch (_flushErr) {
-        // Ignore outside normal flush context.
-      }
-      uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
-        try {
-          UIUtils.applySync((): void => {
-            this.waveShimmerOpacity = 0.95;
-          });
-        } catch (_syncErr) {
-          this.waveShimmerOpacity = 0.95;
-        }
-      });
-    } catch (_err) {
-      this.waveShimmerOpacity = 0.95;
+  private openAwaitingSubagentApproval(): void {
+    const summary = this.activityWaveSummary;
+    if (summary.awaitingSubagentCount === 1 && summary.firstAwaitingSubagent !== null) {
+      this.store.inspectSubagent(summary.firstAwaitingSubagent);
+    } else {
+      this.store.openSubagentCrewPanel(this.store.selectedHostId, this.store.selectedAgentId);
     }
-  }
-
-  private startWaveShimmer(): void {
-    if (!this.isWaveRowAttached) {
-      return;
-    }
-    this.stopWaveShimmer();
-    this.waveShimmerRunning = true;
-    try {
-      const uiCtx: UIContext = this.getUIContext();
-      try {
-        UIUtils.flushUIUpdates();
-      } catch (_flushErr) {
-        // Ignore outside normal flush context.
-      }
-      uiCtx.animateTo(
-        {
-          duration: 1800,
-          curve: Curve.EaseInOut,
-          iterations: -1,
-          playMode: PlayMode.Alternate
-        },
-        (): void => {
-          try {
-            UIUtils.applySync((): void => {
-              this.waveShimmerOpacity = 0.5;
-            });
-          } catch (_syncErr) {
-            this.waveShimmerOpacity = 0.5;
-          }
-        }
-      );
-    } catch (_err) {
-      this.waveShimmerRunning = false;
-      this.waveShimmerOpacity = 0.95;
-    }
-  }
-
-  private syncWaveShimmer(): void {
-    const shouldShimmer =
-      this.isWaveRowAttached &&
-      this.activityWaveSummary.hasContent &&
-      !this.activityWaveSummary.isWarning &&
-      !this.shellStore.reducedMotion;
-    if (!shouldShimmer) {
-      if (this.waveShimmerRunning || this.waveShimmerOpacity !== 0.95) {
-        this.stopWaveShimmer();
-      }
-      return;
-    }
-    if (!this.waveShimmerRunning) {
-      this.startWaveShimmer();
-    }
+    this.store.triggerHapticPreset('selection');
   }
 
   @Computed
@@ -571,8 +986,9 @@ export struct StreamStage {
     if (explicitUserJump) {
       this.hasUserScrolledUp = false;
       this.isUserDraggingUpward = false;
+      this.userDragAccumY = 0;
     }
-    this.atBottomEdge = true;
+    this.setAtBottomEdge(true);
     this.lastVisibleIndex = lastIdx;
     this.syncJumpToLatestVisibility();
     if (animated) {
@@ -593,10 +1009,6 @@ export struct StreamStage {
   }
 
   private scheduleInitialScrollToBottom(): void {
-    if (this.initialBottomTimerId !== -1) {
-      clearTimeout(this.initialBottomTimerId);
-      this.initialBottomTimerId = -1;
-    }
     if (this.hasUserScrolledUp || this.store.stageRowsDataSource.totalCount() === 0) {
       return;
     }
@@ -605,18 +1017,35 @@ export struct StreamStage {
   }
 
   private bottomFeatherHeightVp(): number {
-    return this.bottomDockInsetVp > 0 ? this.bottomDockInsetVp + OrbitTokens.SPACE_XL : 0;
+    return this.bottomDockInsetVp > 0
+      ? this.bottomDockInsetVp + OrbitTokens.HEADER_FEATHER_TAIL_VP
+      : 0;
   }
 
   @Computed
   get bottomFeatherColorStops(): Array<[ResourceColor, number]> {
-    const totalH = this.bottomDockInsetVp > 0 ? this.bottomDockInsetVp + OrbitTokens.SPACE_XL : 0;
-    const dockTopStop = totalH > 0 ? Math.min(0.45, OrbitTokens.SPACE_XL / totalH) : 0.2;
-    const midCardStop = totalH > 0 ? Math.min(0.82, (OrbitTokens.SPACE_XL + 36) / totalH) : 0.65;
+    const taper = OrbitTokens.HEADER_FEATHER_TAIL_VP; // 32vp smooth taper matching topHeaderVeilColors
+    const totalH = this.bottomDockInsetVp > 0 ? this.bottomDockInsetVp + taper : 0;
+    if (totalH <= 0) {
+      return [
+        [ORBIT_COLOR.canvasTransparent, 0.0],
+        [ORBIT_COLOR.headerVeil22, 0.08],
+        [ORBIT_COLOR.headerVeil56, 0.16],
+        [ORBIT_COLOR.headerVeil84, 0.26],
+        [ORBIT_COLOR.headerVeil96, 0.48],
+        [ORBIT_COLOR.canvas, 1.0]
+      ];
+    }
+    const tail22Stop = Math.max(0.03, Math.min(0.20, 9 / totalH));
+    const mid56Stop = Math.max(tail22Stop + 0.03, Math.min(0.36, 18 / totalH));
+    const edge84Stop = Math.max(mid56Stop + 0.04, Math.min(0.54, (taper - 2) / totalH));
+    const body96Stop = Math.max(edge84Stop + 0.06, Math.min(0.86, (taper + 22) / totalH));
     return [
       [ORBIT_COLOR.canvasTransparent, 0.0],
-      [ORBIT_COLOR.headerVeil56, dockTopStop],
-      [ORBIT_COLOR.headerVeil84, midCardStop],
+      [ORBIT_COLOR.headerVeil22, tail22Stop],
+      [ORBIT_COLOR.headerVeil56, mid56Stop],
+      [ORBIT_COLOR.headerVeil84, edge84Stop],
+      [ORBIT_COLOR.headerVeil96, body96Stop],
       [ORBIT_COLOR.canvas, 1.0]
     ];
   }
@@ -624,28 +1053,34 @@ export struct StreamStage {
   @Monitor('bottomDockInsetVp')
   onBottomDockInsetChanged(_mon: IMonitor): void {
     if (
-      this.atBottomEdge &&
+      (this.atBottomEdge || this.isGeneratingActive) &&
       !this.hasUserScrolledUp &&
+      !this.isUserDraggingUpward &&
       this.store.stageRows.length > 0 &&
+      this.pendingOlderAnchorKey.length === 0 &&
       !this.isApplyingOlderAnchor &&
       !this.pendingOlderRestoreActive
     ) {
-      if (this.isAutoAnchoringResize) {
+      if (this.isAutoAnchoringDockResize) {
         return;
       }
-      this.isAutoAnchoringResize = true;
+      this.setAtBottomEdge(true);
+      this.isAutoAnchoringDockResize = true;
       this.scrollToBottomSafely(false);
-      if (this.resizeTimerId !== -1) {
-        clearTimeout(this.resizeTimerId);
+      if (this.dockResizeTimerId !== -1) {
+        clearTimeout(this.dockResizeTimerId);
       }
       const expectedKey = this.activeSessionListKey;
-      this.resizeTimerId = setTimeout((): void => {
-        this.resizeTimerId = -1;
-        this.isAutoAnchoringResize = false;
+      this.dockResizeTimerId = setTimeout((): void => {
+        this.dockResizeTimerId = -1;
+        this.isAutoAnchoringDockResize = false;
         if (
+          this.isAlive &&
           this.activeSessionListKey === expectedKey &&
           this.atBottomEdge &&
           !this.hasUserScrolledUp &&
+          !this.isUserDraggingUpward &&
+          this.pendingOlderAnchorKey.length === 0 &&
           !this.isApplyingOlderAnchor &&
           !this.pendingOlderRestoreActive &&
           this.store.stageRows.length > 0
@@ -712,20 +1147,24 @@ export struct StreamStage {
     this.pendingOlderAgentId = '';
     this.pendingOlderAnchorKey = '';
     this.pendingOlderAnchorRowIdx = -1;
+    this.pendingOlderAnchorTopMarginVp = 0;
     this.pendingOlderPrevFirstKey = '';
-    this.pendingOlderPrevRowCount = 0;
     this.pendingOlderPrevOldestSeq = 0;
     this.pendingOlderOffsetY = 0;
     this.pendingOlderDriftY = 0;
     this.pendingOlderRestoreActive = false;
+    this.pendingOlderSawLoading = false;
   }
 
   private pickBestVisibleAnchorRowIndex(rows: OrbitStageRow[]): number {
     const startIdx = Math.max(0, Math.min(this.firstVisibleIndex, rows.length - 1));
     const endIdx = Math.max(startIdx, Math.min(this.lastVisibleIndex, rows.length - 1));
+    const minVisibleY = Math.max(0, this.topHeaderInsetVp);
+    let visibleZeroIdx = -1;
+    let fallbackNonZeroIdx = -1;
     let fallbackStableIdx = -1;
-    // Prefer the first fully on-screen (`rect.y >= 0`) stable row so upward flings carry it
-    // deeper into the viewport rather than clipping it off the top edge (`curH === 0`).
+    // Prefer the first fully on-screen stable row with `i > 0` so prepending older turns does
+    // not shift its `turnListIndex === 0` topMarginVp, and upward flings keep it in viewport.
     for (let i = startIdx; i <= endIdx; i++) {
       if (rows[i].rowKey.startsWith('turn-init-')) {
         continue;
@@ -733,14 +1172,28 @@ export struct StreamStage {
       if (fallbackStableIdx < 0) {
         fallbackStableIdx = i;
       }
+      if (i > 0 && fallbackNonZeroIdx < 0) {
+        fallbackNonZeroIdx = i;
+      }
       try {
         const r = this.listScroller.getItemRect(i);
-        if (r !== undefined && Number.isFinite(r.y) && r.height > 0 && r.y >= Math.max(0, this.topHeaderInsetVp)) {
-          return i;
+        if (r !== undefined && Number.isFinite(r.y) && r.height > 0 && r.y >= minVisibleY) {
+          if (i > 0) {
+            return i;
+          }
+          if (visibleZeroIdx < 0) {
+            visibleZeroIdx = i;
+          }
         }
       } catch (_err) {
         // Continue scanning visible rows.
       }
+    }
+    if (visibleZeroIdx >= 0) {
+      return visibleZeroIdx;
+    }
+    if (fallbackNonZeroIdx >= 0) {
+      return fallbackNonZeroIdx;
     }
     return fallbackStableIdx >= 0 ? fallbackStableIdx : startIdx;
   }
@@ -757,11 +1210,12 @@ export struct StreamStage {
     this.pendingOlderAgentId = this.store.selectedAgentId;
     this.pendingOlderAnchorKey = rows[safeRowIdx].rowKey;
     this.pendingOlderAnchorRowIdx = safeRowIdx;
+    this.pendingOlderAnchorTopMarginVp = rows[safeRowIdx].topMarginVp;
     this.pendingOlderPrevFirstKey = rows[0].rowKey;
-    this.pendingOlderPrevRowCount = rows.length;
     this.pendingOlderPrevOldestSeq = this.store.stageOldestLoadedSeq;
     this.pendingOlderDriftY = 0;
     this.pendingOlderRestoreActive = false;
+    this.pendingOlderSawLoading = false;
     let offsetY = safeRowIdx === 0
       ? this.effectiveTopStartOffsetVp()
       : Math.max(0, this.topHeaderInsetVp);
@@ -795,6 +1249,7 @@ export struct StreamStage {
     const safeRowIdx = this.pickBestVisibleAnchorRowIndex(rows);
     this.pendingOlderAnchorKey = rows[safeRowIdx].rowKey;
     this.pendingOlderAnchorRowIdx = safeRowIdx;
+    this.pendingOlderAnchorTopMarginVp = rows[safeRowIdx].topMarginVp;
     try {
       const rect = this.listScroller.getItemRect(safeRowIdx);
       if (rect !== undefined && Number.isFinite(rect.y) && rect.height > 0) {
@@ -831,13 +1286,13 @@ export struct StreamStage {
     }
     const headChanged = rows[0].rowKey !== this.pendingOlderPrevFirstKey;
     const anchorShifted = anchorRowIdx >= 0 && anchorRowIdx !== this.pendingOlderAnchorRowIdx;
-    const rowCountGrew = rows.length > this.pendingOlderPrevRowCount;
     const curOldestSeq = this.store.stageOldestLoadedSeq;
     const oldestSeqAdvanced =
       this.pendingOlderPrevOldestSeq > 0 &&
       curOldestSeq > 0 &&
       curOldestSeq < this.pendingOlderPrevOldestSeq;
-    if (!forceApply && !headChanged && !anchorShifted && !rowCountGrew && !oldestSeqAdvanced) {
+    // Never treat bare row-count growth (tail streaming appends) as older-history prepend.
+    if (!forceApply && !headChanged && !anchorShifted && !oldestSeqAdvanced) {
       return false;
     }
 
@@ -845,7 +1300,7 @@ export struct StreamStage {
     // `oldestLoadedSeq` without prepending visible rows) OR no rows shifted above a visible anchor
     // (`anchorRowIdx === pendingOlderAnchorRowIdx > 0`), leave the active scroll/fling untouched!
     if (
-      (!forceApply && oldestSeqAdvanced && !headChanged && !anchorShifted && !rowCountGrew) ||
+      (!forceApply && oldestSeqAdvanced && !headChanged && !anchorShifted) ||
       (anchorRowIdx >= 0 && !anchorShifted && this.pendingOlderAnchorRowIdx > 0)
     ) {
       this.consecutiveNoProgressOlderLoads = 0;
@@ -856,6 +1311,7 @@ export struct StreamStage {
     }
 
     const offsetY = this.pendingOlderOffsetY;
+    const capturedTopMarginVp = this.pendingOlderAnchorTopMarginVp;
     const expectedHost = this.pendingOlderHostId;
     const expectedAgent = this.pendingOlderAgentId;
     const restoreGen = this.pendingOlderGen + 1;
@@ -864,11 +1320,12 @@ export struct StreamStage {
     this.pendingOlderAgentId = '';
     this.pendingOlderAnchorKey = '';
     this.pendingOlderAnchorRowIdx = -1;
+    this.pendingOlderAnchorTopMarginVp = 0;
     this.pendingOlderPrevFirstKey = '';
-    this.pendingOlderPrevRowCount = 0;
     this.pendingOlderPrevOldestSeq = 0;
     this.pendingOlderOffsetY = 0;
     this.pendingOlderDriftY = 0;
+    this.pendingOlderSawLoading = false;
     if (anchorRowIdx < 0) {
       this.pendingOlderRestoreActive = false;
       this.syncLoadOlderBarVisibility();
@@ -889,12 +1346,23 @@ export struct StreamStage {
       return -1;
     };
 
+    const computeTargetY = (freshIdx: number): number => {
+      const liveRows = this.store.stageRows;
+      const curTopMarginVp =
+        freshIdx >= 0 && freshIdx < liveRows.length
+          ? liveRows[freshIdx].topMarginVp
+          : capturedTopMarginVp;
+      const marginDeltaVp = curTopMarginVp - capturedTopMarginVp;
+      return offsetY - this.pendingOlderDriftY - marginDeltaVp;
+    };
+
     const finishRestore = (): void => {
       if (this.pendingOlderGen === restoreGen) {
         this.pendingOlderRestoreActive = false;
         this.pendingOlderDriftY = 0;
         this.syncJumpToLatestVisibility();
         this.syncLoadOlderBarVisibility();
+        this.syncScrolledFromTopState();
       }
     };
 
@@ -912,7 +1380,7 @@ export struct StreamStage {
         finishRestore();
         return;
       }
-      const targetY = offsetY - this.pendingOlderDriftY;
+      const targetY = computeTargetY(freshListIdx);
       let postY = Number.NaN;
       let postH = 0;
       try {
@@ -981,7 +1449,7 @@ export struct StreamStage {
         finishRestore();
         return;
       }
-      const targetY = offsetY - this.pendingOlderDriftY;
+      const targetY = computeTargetY(freshListIdx);
       let curAnchorY = Number.NaN;
       let curAnchorH = 0;
       try {
@@ -1056,7 +1524,7 @@ export struct StreamStage {
     } else {
       this.consecutiveNoProgressOlderLoads = 0;
       this.hasUserScrolledUp = true;
-      this.atBottomEdge = false;
+      this.setAtBottomEdge(false);
     }
     const nowMs = Date.now();
     if (!manualTap && nowMs - this.lastOlderTriggerAtMs < 400) {
@@ -1071,7 +1539,12 @@ export struct StreamStage {
   }
 
   private async runLoadOlderPreservingAnchorAsync(capturedGen: number): Promise<void> {
-    const inserted = await this.store.loadOlderHistoryAsync();
+    const loadPromise = this.store.loadOlderHistoryAsync();
+    if (this.pendingOlderGen === capturedGen && this.store.stageLoadingOlder) {
+      this.pendingOlderSawLoading = true;
+    }
+    this.syncLoadOlderBarVisibility();
+    const inserted = await loadPromise;
     if (inserted > 0) {
       this.consecutiveNoProgressOlderLoads = 0;
       if (this.pendingOlderGen === capturedGen && this.pendingOlderAnchorKey.length > 0) {
@@ -1098,7 +1571,7 @@ export struct StreamStage {
       this.store.stageLoadingOlder ||
       this.isApplyingOlderAnchor ||
       this.pendingOlderRestoreActive ||
-      this.isAutoAnchoringResize ||
+      this.isAutoAnchoringResize() ||
       this.consecutiveNoProgressOlderLoads >= 2 ||
       this.store.stageRows.length === 0
     ) {
@@ -1114,39 +1587,166 @@ export struct StreamStage {
     }
   }
 
+  private anchorPromptRowBeforeCollapse(rowKey: string): void {
+    if (rowKey.length === 0 || !this.isAlive) {
+      return;
+    }
+    const rows = this.store.stageRows;
+    let rowIdx = -1;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].rowKey === rowKey) {
+        rowIdx = i;
+        break;
+      }
+    }
+    if (rowIdx < 0) {
+      return;
+    }
+    const headerBottomY = Math.max(0, this.topHeaderInsetVp);
+    const targetTopY = headerBottomY + OrbitTokens.SPACE_XS;
+    let needsScroll = rowIdx < this.firstVisibleIndex;
+    if (!needsScroll) {
+      try {
+        const rect = this.listScroller.getItemRect(rowIdx);
+        if (rect !== undefined && Number.isFinite(rect.y) && rect.height > 0) {
+          needsScroll = rect.y < headerBottomY;
+        }
+      } catch (_err) {
+        needsScroll = false;
+      }
+    }
+    if (!needsScroll) {
+      return;
+    }
+    const expectedKey = this.activeSessionListKey;
+    this.bottomSettler.cancel();
+    const snapPromptToTop = (): void => {
+      if (!this.isAlive || this.activeSessionListKey !== expectedKey) {
+        return;
+      }
+      const liveRows = this.store.stageRows;
+      let freshIdx = -1;
+      for (let i = 0; i < liveRows.length; i++) {
+        if (liveRows[i].rowKey === rowKey) {
+          freshIdx = i;
+          break;
+        }
+      }
+      if (freshIdx < 0) {
+        return;
+      }
+      try {
+        const curRect = this.listScroller.getItemRect(freshIdx);
+        if (curRect !== undefined && Number.isFinite(curRect.y) && curRect.height > 0) {
+          const deltaY = curRect.y - targetTopY;
+          if (deltaY < -1.5) {
+            this.listScroller.scrollBy(0, deltaY);
+          }
+        } else {
+          this.listScroller.scrollToIndex(freshIdx, false, ScrollAlign.START);
+        }
+      } catch (_err) {
+        try {
+          this.listScroller.scrollToIndex(freshIdx, false, ScrollAlign.START);
+        } catch (_fallbackErr) {
+          // Ignore detached scroller.
+        }
+      }
+      this.syncScrolledFromTopState();
+      this.syncJumpToLatestVisibility();
+      this.syncLoadOlderBarVisibility();
+    };
+    snapPromptToTop();
+    try {
+      this.getUIContext().postFrameCallback(new OlderAnchorFrameCallback(snapPromptToTop));
+    } catch (_err) {
+      // Immediate snap above already applied.
+    }
+  }
+
   @Monitor('stageStore.activeRevision', 'stageStore.activeCommitRevision')
   onStageUpdated(_mon: IMonitor): void {
     if (this.pendingOlderAnchorKey.length > 0 && !this.store.stageLoadingOlder) {
       if (this.restoreCapturedOlderAnchor(false)) {
         this.lastKnownRowCount = this.store.stageRows.length;
+        this.lastWasGeneratingActive = this.isGeneratingActive;
+        this.lastKnownActiveTurnKey = this.resolvedActiveTurnKey;
         this.syncJumpToLatestVisibility();
         return;
       }
+      // Watchdog / remote timeout cleared `stageLoadingOlder` with no head change, anchor shift,
+      // or oldestLoadedSeq advance: trip circuit breaker and clear stale anchor so later streaming
+      // updates never yank the viewport back to the old top.
+      if (
+        !this.pendingOlderRestoreActive &&
+        this.pendingOlderSawLoading &&
+        this.pendingOlderAnchorKey.length > 0
+      ) {
+        this.consecutiveNoProgressOlderLoads += 1;
+        this.olderLoadArmedByUserDrag = false;
+        this.clearPendingOlderAnchor();
+        this.syncLoadOlderBarVisibility();
+      }
     }
+    const prevWasGenerating = this.lastWasGeneratingActive;
+    const nowGenerating = this.isGeneratingActive;
+    const curActiveTurnKey = this.resolvedActiveTurnKey;
+    const turnJustCompleted =
+      (prevWasGenerating && !nowGenerating) ||
+      (this.lastKnownActiveTurnKey.length > 0 && curActiveTurnKey.length === 0);
+    this.lastWasGeneratingActive = nowGenerating;
+    this.lastKnownActiveTurnKey = curActiveTurnKey;
+
     const totalRows = this.store.stageRows.length;
-    const wasEmpty = this.lastKnownRowCount === 0 && totalRows > 0;
-    const rowsAppended = totalRows > this.lastKnownRowCount && !this.store.stageLoadingOlder;
-    this.lastKnownRowCount = totalRows;
-    if (wasEmpty && !this.hasUserScrolledUp) {
-      this.scheduleInitialScrollToBottom();
+    if (totalRows === 0) {
+      this.lastKnownRowCount = 0;
+      this.hasUserScrolledUp = false;
+      this.isUserDraggingUpward = false;
+      this.userDragAccumY = 0;
+      this.pendingInitialHeaderVeilSnap = false;
+      this.setAtBottomEdge(true);
+      this.syncScrolledFromTopState(true);
+      this.syncJumpToLatestVisibility();
+      this.syncLoadOlderBarVisibility();
       return;
     }
+
+    const wasEmpty = this.lastKnownRowCount === 0 && totalRows > 0;
+    const rowsAppended =
+      totalRows > this.lastKnownRowCount &&
+      this.pendingOlderAnchorKey.length === 0 &&
+      !this.pendingOlderRestoreActive;
+    this.lastKnownRowCount = totalRows;
+    if (wasEmpty && !this.hasUserScrolledUp) {
+      this.pendingInitialHeaderVeilSnap = true;
+      if (this.mountedListKey === this.activeSessionListKey) {
+        this.scheduleInitialScrollToBottom();
+      } else {
+        this.initialBottomScrollPending = true;
+      }
+      return;
+    }
+    // P1-01 & P1-02: allow auto-follow whenever `atBottomEdge && !hasUserScrolledUp` and no
+    // older-history anchor is pending (even if a stale remote loadOlder flag was unwinding),
+    // including turn completion footer expansion.
     if (
       this.atBottomEdge &&
-      totalRows > 0 &&
-      !this.store.stageLoadingOlder &&
+      !this.hasUserScrolledUp &&
+      !this.isUserDraggingUpward &&
+      this.pendingOlderAnchorKey.length === 0 &&
       !this.pendingOlderRestoreActive
     ) {
       if (
         this.initialBottomScrollPending ||
-        this.resolvedActiveTurnKey.length > 0 ||
+        nowGenerating ||
+        curActiveTurnKey.length > 0 ||
+        turnJustCompleted ||
         rowsAppended ||
+        this.lastVisibleIndex >= this.lastRealRowListIndex() ||
         this.isListAtBottomSafely()
       ) {
         this.initialBottomScrollPending = false;
         this.scrollToBottomSafely(false);
-      } else {
-        this.atBottomEdge = false;
       }
     }
     this.syncJumpToLatestVisibility();
@@ -1156,57 +1756,51 @@ export struct StreamStage {
   @Monitor('store.selectedAgentId', 'fleetStore.selectedHostId')
   onSelectedAgentChanged(_mon: IMonitor): void {
     this.bottomSettler.cancel();
-    if (this.initialBottomTimerId !== -1) {
-      clearTimeout(this.initialBottomTimerId);
-      this.initialBottomTimerId = -1;
-    }
-    if (this.resizeTimerId !== -1) {
-      clearTimeout(this.resizeTimerId);
-      this.resizeTimerId = -1;
-    }
-    this.isAutoAnchoringResize = false;
+    this.clearResizeTimers();
+    this.mountedListKey = '';
     this.projectMenuOpen = false;
     this.hostMenuOpen = false;
     this.execMenuOpen = false;
     this.clearPendingOlderAnchor();
     this.hasUserScrolledUp = false;
     this.isUserDraggingUpward = false;
+    this.userDragAccumY = 0;
     this.olderLoadArmedByUserDrag = false;
     this.isUserDraggingList = false;
+    this.isScrollBarScrubbing = false;
     this.showLoadOlderBar = false;
     this.loadOlderBarAtTopBand = false;
     this.initialBottomScrollPending = true;
+    this.pendingInitialHeaderVeilSnap = true;
     this.lastOlderTriggerAtMs = 0;
     this.consecutiveNoProgressOlderLoads = 0;
     this.lastKnownRowCount = this.store.stageRows.length;
+    this.lastWasGeneratingActive = this.isGeneratingActive;
+    this.lastKnownActiveTurnKey = this.resolvedActiveTurnKey;
     this.firstVisibleIndex = 0;
     this.lastVisibleIndex = this.lastListItemIndex();
-    this.atBottomEdge = true;
-    if (this.lastReportedScrolledFromTop) {
-      this.lastReportedScrolledFromTop = false;
-      this.onScrolledFromTopChange(false);
-    }
+    this.setAtBottomEdge(true);
+    this.reportScrolledFromTop(false, true);
     this.syncJumpToLatestVisibility();
-    if (this.store.stageRows.length > 0) {
-      this.scheduleInitialScrollToBottom();
-    }
+    // Initial scroll-to-bottom runs once inside the newly mounted session `List.onAppear`.
   }
 
   @Monitor('store.isNewSessionDraft')
   onDraftSessionStateChanged(_mon: IMonitor): void {
-    if (this.lastReportedScrolledFromTop) {
-      this.lastReportedScrolledFromTop = false;
-      this.onScrolledFromTopChange(false);
-    }
+    this.pendingInitialHeaderVeilSnap = !this.isDraftSession();
+    this.reportScrolledFromTop(false, true);
   }
 
   @Monitor('store.decisionFocusRevision')
   onDecisionFocusRequested(_mon: IMonitor): void {
     this.clearPendingOlderAnchor();
+    this.isScrollBarScrubbing = false;
     this.hasUserScrolledUp = false;
     this.isUserDraggingUpward = false;
+    this.isUserDraggingList = false;
+    this.userDragAccumY = 0;
     this.olderLoadArmedByUserDrag = false;
-    this.atBottomEdge = true;
+    this.setAtBottomEdge(true);
     this.scrollToBottomSafely(false, true);
   }
 
@@ -1230,7 +1824,7 @@ export struct StreamStage {
 
   @Builder
   private renderPairHostWelcome() {
-    Scroll() {
+    Scroll(this.pairWelcomeScroller) {
       Column({ space: OrbitTokens.SPACE_LG }) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Text($r('app.string.stage_pair_first_host_title'))
@@ -1331,6 +1925,9 @@ export struct StreamStage {
     .align(Alignment.Top)
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+    .onAppear((): void => {
+      this.syncWelcomeScrollFromTop(this.pairWelcomeScroller, true);
+    })
     .onWillScroll(
       (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
         if (
@@ -1342,6 +1939,12 @@ export struct StreamStage {
         }
       }
     )
+    .onDidScroll((_xOffset: number, _yOffset: number, _scrollState: ScrollState): void => {
+      this.syncWelcomeScrollFromTop(this.pairWelcomeScroller, false);
+    })
+    .onScrollStop((): void => {
+      this.syncWelcomeScrollFromTop(this.pairWelcomeScroller, false);
+    })
   }
 
   @Builder
@@ -1576,7 +2179,7 @@ export struct StreamStage {
 
   @Builder
   private renderNewSessionWelcome() {
-    Scroll() {
+    Scroll(this.draftWelcomeScroller) {
       Column({ space: 0 }) {
         Text($r('app.string.stage_welcome_prompt'))
           .attributeModifier(orbitTextTitle(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
@@ -1835,6 +2438,9 @@ export struct StreamStage {
     .align(Alignment.Top)
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+    .onAppear((): void => {
+      this.syncWelcomeScrollFromTop(this.draftWelcomeScroller, true);
+    })
     .onWillScroll(
       (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
         if (
@@ -1846,6 +2452,57 @@ export struct StreamStage {
         }
       }
     )
+    .onDidScroll((_xOffset: number, _yOffset: number, _scrollState: ScrollState): void => {
+      this.syncWelcomeScrollFromTop(this.draftWelcomeScroller, false);
+    })
+    .onScrollStop((): void => {
+      this.syncWelcomeScrollFromTop(this.draftWelcomeScroller, false);
+    })
+  }
+
+  @Builder
+  private renderNonDraftEmptyState() {
+    Column({ space: OrbitTokens.SPACE_SM }) {
+      if (this.isNonDraftSessionLoading) {
+        Column({ space: OrbitTokens.SPACE_SM }) {
+          OrbitSpinner({ spinnerSize: 16, tone: 'muted' })
+          Text($r('app.string.stage_session_loading'))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .textAlign(TextAlign.Center)
+        }
+        .alignItems(HorizontalAlign.Center)
+        .accessibilityGroup(true)
+        .accessibilityText($r('app.string.stage_session_loading'))
+      } else {
+        Text($r('app.string.stage_session_empty'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+          .textAlign(TextAlign.Center)
+      }
+
+      if (this.store.lastError.length > 0) {
+        Text(this.store.lastError)
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+          .textAlign(TextAlign.Center)
+          .margin({ top: OrbitTokens.SPACE_XS })
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .padding({
+      top: Math.max(0, this.topHeaderInsetVp) + OrbitTokens.SPACE_MD,
+      left: OrbitTokens.SPACE_LG,
+      right: OrbitTokens.SPACE_LG,
+      bottom: this.bottomDockInsetVp > 0
+        ? this.bottomDockInsetVp + OrbitTokens.SPACE_XL
+        : (this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_MD
+          : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp))
+    })
+    .onAppear((): void => {
+      this.reportScrolledFromTop(false, true);
+    })
   }
 
   /**
@@ -1864,85 +2521,120 @@ export struct StreamStage {
       triggerHaptic: true,
       onAction: (): void => {
         this.clearPendingOlderAnchor();
+        this.isScrollBarScrubbing = false;
         this.hasUserScrolledUp = false;
         this.isUserDraggingUpward = false;
         this.isUserDraggingList = false;
+        this.userDragAccumY = 0;
         this.olderLoadArmedByUserDrag = false;
         this.scrollToBottomSafely(false, true);
+        this.syncLoadOlderBarVisibility();
       }
     })
   }
 
-  private jumpToLatestTransition(): TransitionEffect {
-    if (this.shellStore.reducedMotion) {
-      return TransitionEffect.IDENTITY;
+  private resolvedFloatingPillShadow(): ShadowOptions {
+    const isDark: boolean = this.store.palette.isDark;
+    return {
+      radius: OrbitTheme.shadowPx(
+        isDark ? OrbitTokens.SHADOW_FAB_RADIUS_DARK_VP : OrbitTokens.SHADOW_FAB_RADIUS_LIGHT_VP
+      ),
+      color: ORBIT_COLOR.shadowFab,
+      offsetX: 0,
+      offsetY: OrbitTheme.shadowPx(
+        isDark ? OrbitTokens.SHADOW_FAB_OFFSET_Y_DARK_VP : OrbitTokens.SHADOW_FAB_OFFSET_Y_LIGHT_VP
+      )
+    };
+  }
+
+  @Builder
+  private renderFloatingAwaitingSubagentPill(): void {
+    if (this.activityWaveSummary.awaitingSubagentCount > 0 && this.activityWaveSummary.label !== null) {
+      Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+            .fontSize(13)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontColor([ORBIT_COLOR.statusWarning])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .flexShrink(0)
+            .accessibilityLevel('no')
+
+          Text(this.activityWaveSummary.label as Resource)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning, FontWeight.Medium))
+            .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(11)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontColor([ORBIT_COLOR.statusWarning])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .opacity(0.9)
+            .flexShrink(0)
+            .accessibilityLevel('no')
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .constraintSize({
+        minHeight: OrbitTokens.CONTROL_PILL_MD,
+        maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH
+      })
+      .responseRegion({
+        x: 0,
+        y: -Math.max(0, (OrbitTokens.HIT_MIN - OrbitTokens.CONTROL_PILL_MD) / 2),
+        width: '100%',
+        height: OrbitTokens.HIT_MIN
+      })
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_SM,
+        top: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
+      })
+      .backgroundColor(ORBIT_COLOR.overlay)
+      .border({
+        width: OrbitTokens.HAIRLINE,
+        color: ORBIT_COLOR.statusWarning
+      })
+      .shadow(this.resolvedFloatingPillShadow())
+      .accessibilityText(this.activityWaveSummary.label as Resource)
+      .transition(resolveJumpToLatestTransition(this.shellStore.reducedMotion))
+      .onClick((): void => {
+        this.openAwaitingSubagentApproval();
+      })
     }
-    return TransitionEffect.asymmetric(
-      TransitionEffect.OPACITY
-        .combine(TransitionEffect.translate({ y: 12 }))
-        .combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }))
-        .animation({ duration: 180, curve: curves.cubicBezierCurve(0.16, 1, 0.3, 1) }),
-      TransitionEffect.OPACITY
-        .combine(TransitionEffect.translate({ y: 8 }))
-        .combine(TransitionEffect.scale({ x: 0.95, y: 0.95 }))
-        .animation({ duration: 130, curve: curves.cubicBezierCurve(0.2, 0, 0, 1) })
-    );
   }
 
   @Builder
   private renderActivityWaveRow() {
-    if (this.activityWaveSummary.hasContent && this.activityWaveSummary.label !== null) {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Text(this.activityWaveSummary.label as Resource)
-          .attributeModifier(
-            orbitTextMeta(
-              this.activityWaveSummary.isWarning
-                ? ORBIT_COLOR.statusWarning
-                : ORBIT_COLOR.fgMuted,
-              FontWeight.Medium
-            )
-          )
-          .fontFeature('"tnum" 1')
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .opacity(
-            !this.activityWaveSummary.isWarning && !this.shellStore.reducedMotion
-              ? this.waveShimmerOpacity
-              : 1.0
-          )
-          .onAppear((): void => {
-            this.isWaveRowAttached = true;
-            this.syncWaveShimmer();
-          })
-          .onDisAppear((): void => {
-            this.isWaveRowAttached = false;
-            this.stopWaveShimmer();
-          })
-      }
-      .width('100%')
-      .constraintSize({
-        maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH,
-        minHeight: OrbitTokens.HIT_COMPACT
-      })
-      .padding({
-        left: OrbitTokens.SPACE_XS,
-        right: OrbitTokens.SPACE_XS,
-        top: OrbitTokens.SPACE_SM,
-        bottom: OrbitTokens.SPACE_SM
-      })
-      .borderRadius(OrbitTokens.RADIUS_SM)
-      .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
-      .alignItems(VerticalAlign.Center)
-      .accessibilityGroup(true)
-      .accessibilityRole(AccessibilityRoleType.BUTTON)
-      .accessibilityText(this.activityWaveSummary.label as Resource)
-      .onClick((): void => {
-        if (this.activityWaveSummary.openSubagents) {
-          this.store.openSubagentCrewPanel(this.store.selectedHostId, this.store.selectedAgentId);
-        } else {
-          this.store.openAutomationsSheet();
+    if (
+      this.activityWaveSummary.hasContent &&
+      this.activityWaveSummary.label !== null &&
+      this.activityWaveSummary.leadingSymbol !== null
+    ) {
+      StageActivityWaveRow({
+        label: this.activityWaveSummary.label as Resource,
+        leadingSymbol: this.activityWaveSummary.leadingSymbol as Resource,
+        isWarning: this.activityWaveSummary.isWarning,
+        shouldShimmer: this.activityWaveShouldShimmer,
+        appBackgroundSeq: this.store.appBackgroundSeq,
+        isModalOpen: this.shellStore.modalRoute !== null,
+        onAction: (): void => {
+          if (this.activityWaveSummary.isWarning) {
+            this.openAwaitingSubagentApproval();
+          } else if (this.activityWaveSummary.openSubagents) {
+            this.store.openSubagentCrewPanel(this.store.selectedHostId, this.store.selectedAgentId);
+            this.store.triggerHapticPreset('selection');
+          } else {
+            this.store.openAutomationsSheet();
+            this.store.triggerHapticPreset('selection');
+          }
         }
-        this.store.triggerHapticPreset('selection');
       })
     }
   }
@@ -1951,7 +2643,11 @@ export struct StreamStage {
     if (!this.hasHosts) {
       this.renderPairHostWelcome()
     } else if (!this.hasStageRows) {
-      this.renderNewSessionWelcome()
+      if (this.isDraftSession()) {
+        this.renderNewSessionWelcome()
+      } else {
+        this.renderNonDraftEmptyState()
+      }
     } else {
       Stack({ alignContent: Alignment.Bottom }) {
         Column({ space: 0 }) {
@@ -1963,7 +2659,7 @@ export struct StreamStage {
           // when older history prepends above the viewport.
           ForEach(
             this.activeSessionListKeys,
-            (_sessionListKey: string): void => {
+            (sessionListKey: string): void => {
               List({
                 space: 0,
                 initialIndex: this.initialListBottomIndex(),
@@ -1973,15 +2669,79 @@ export struct StreamStage {
                   this.store.stageRowsDataSource,
                   (row: OrbitStageRow): void => {
                     ListItem() {
-                      StageRowItemView({
-                        row: row,
-                        hostId: this.store.selectedHostId,
-                        agentId: this.store.selectedAgentId,
-                        cwd: this.store.activeCwd,
-                        allowRewind: true,
-                        allowFork: true,
-                        canForkWorktree: this.canForkWorktreeSession
-                      })
+                      // Direct `@ReusableV2` dispatch inside `StreamStage` so all recycled rows
+                      // live in `StreamStage`'s persistent RecycleManager pool (wrapping inside a
+                      // non-reusable `StageRowItemView` destroys its private pool on every unmount).
+                      if (row.kind === 'md_rich') {
+                        StageMarkdownRichRow({
+                          row: row,
+                          hostId: this.store.selectedHostId,
+                          cwd: this.store.activeCwd
+                        })
+                          .reuse({ reuseId: (): string => resolveRichRowReuseId(row) })
+                      } else if (row.kind === 'md_plain') {
+                        StageMarkdownPlainRow({ row: row })
+                          .reuse({ reuseId: (): string => resolvePlainRowReuseId(row) })
+                      } else if (row.kind === 'step_group') {
+                        StageStepGroupRow({
+                          row: row,
+                          hostId: this.store.selectedHostId,
+                          agentId: this.store.selectedAgentId,
+                          cwd: this.store.activeCwd,
+                          allowInterrupt: true
+                        })
+                          .reuse({ reuseId: (): string => resolveStepGroupReuseId(row) })
+                      } else if (row.kind === 'md_code') {
+                        StageMarkdownCodeRow({ row: row })
+                          .reuse({ reuseId: (): string => 'md_code' })
+                      } else if (row.kind === 'md_table') {
+                        StageMarkdownTableRow({
+                          row: row,
+                          hostId: this.store.selectedHostId,
+                          cwd: this.store.activeCwd,
+                          inSheet: false
+                        })
+                          .reuse({ reuseId: (): string => 'md_table' })
+                      } else if (row.kind === 'user_prompt') {
+                        StagePromptRow({
+                          row: row,
+                          hostId: this.store.selectedHostId,
+                          agentId: this.store.selectedAgentId,
+                          cwd: this.store.activeCwd,
+                          allowRewind: true,
+                          onBeforeCollapse: (): void => {
+                            this.anchorPromptRowBeforeCollapse(row.rowKey);
+                          }
+                        })
+                          .reuse({ reuseId: (): string => 'user_prompt' })
+                      } else if (row.kind === 'notice_divider') {
+                        StageNoticeDividerRow({
+                          row: row,
+                          hostId: this.store.selectedHostId,
+                          agentId: this.store.selectedAgentId,
+                          allowInterrupt: true
+                        })
+                          .reuse({ reuseId: (): string => `notice_divider:${row.dividerSubKind}` })
+                      } else if (row.kind === 'turn_meta') {
+                        StageTurnMetaRow({
+                          row: row,
+                          canForkWorktree: this.canForkWorktreeSession,
+                          allowFork: true,
+                          hostId: this.store.selectedHostId,
+                          cwd: this.store.activeCwd
+                        })
+                          .reuse({ reuseId: (): string => resolveTurnMetaReuseId(row) })
+                      } else {
+                        StageRowItemView({
+                          row: row,
+                          hostId: this.store.selectedHostId,
+                          agentId: this.store.selectedAgentId,
+                          cwd: this.store.activeCwd,
+                          allowRewind: true,
+                          allowFork: true,
+                          canForkWorktree: this.canForkWorktreeSession
+                        })
+                      }
                     }
                     .backgroundColor(ORBIT_COLOR.canvas)
                   },
@@ -2003,21 +2763,46 @@ export struct StreamStage {
                 }
               }
               .contentStartOffset(this.effectiveTopStartOffsetVp())
-              .cachedCount(8)
+              // Keep rich 8-row offscreen preloading during normal scroll/fling/idle, but shed
+              // throwaway offscreen builds while fast-scrubbing the ScrollBar thumb.
+              .cachedCount(this.isScrollBarScrubbing ? 1 : 8)
               .maintainVisibleContentPosition(true)
               .width('100%')
               .height('100%')
               .scrollBar(BarState.Off)
               .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
               .onAppear((): void => {
+                if (sessionListKey !== this.activeSessionListKey) {
+                  return;
+                }
+                this.mountedListKey = sessionListKey;
                 this.scheduleInitialScrollToBottom();
                 this.syncLoadOlderBarVisibility();
-                this.syncScrolledFromTopState();
+                this.syncScrolledFromTopState(this.pendingInitialHeaderVeilSnap);
+                if (this.lastReportedScrolledFromTop) {
+                  this.pendingInitialHeaderVeilSnap = false;
+                }
+              })
+              .onDisAppear((): void => {
+                if (sessionListKey !== this.activeSessionListKey) {
+                  return;
+                }
+                if (this.mountedListKey === sessionListKey) {
+                  this.mountedListKey = '';
+                }
+                this.isScrollBarScrubbing = false;
+                this.isUserDraggingUpward = false;
+                this.isUserDraggingList = false;
+                this.userDragAccumY = 0;
               })
               .onReachStart((): void => {
+                if (sessionListKey !== this.activeSessionListKey) {
+                  return;
+                }
                 this.syncLoadOlderBarVisibility();
                 if (
                   !this.isApplyingOlderAnchor &&
+                  !this.isScrollBarScrubbing &&
                   this.olderLoadArmedByUserDrag &&
                   this.hasUserScrolledUp
                 ) {
@@ -2026,57 +2811,107 @@ export struct StreamStage {
               })
               .onWillScroll(
                 (scrollOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
+                  if (sessionListKey !== this.activeSessionListKey) {
+                    return;
+                  }
                   const isUserScroll = isUserInitiatedScrollSource(scrollSource);
+                  const isBarScrub =
+                    scrollSource === ScrollSource.SCROLL_BAR && scrollState === ScrollState.Scroll;
+                  const isBarRelatedSource =
+                    scrollSource === ScrollSource.SCROLL_BAR ||
+                    scrollSource === ScrollSource.SCROLL_BAR_FLING ||
+                    scrollSource === ScrollSource.EDGE_EFFECT;
+                  if (isBarScrub) {
+                    if (!this.isScrollBarScrubbing) {
+                      this.isScrollBarScrubbing = true;
+                    }
+                  } else if (
+                    this.isScrollBarScrubbing &&
+                    (scrollState === ScrollState.Idle || !isBarRelatedSource)
+                  ) {
+                    this.isScrollBarScrubbing = false;
+                  }
                   this.isUserDraggingList = isUserScroll && scrollState === ScrollState.Scroll;
+                  if (scrollState === ScrollState.Idle) {
+                    this.userDragAccumY = 0;
+                    this.isUserDraggingUpward = false;
+                  } else if (isUserScroll && scrollOffset !== 0) {
+                    if (Math.abs(scrollOffset) > 0.1) {
+                      this.pendingInitialHeaderVeilSnap = false;
+                    }
+                    if (
+                      (this.userDragAccumY < 0 && scrollOffset > 0) ||
+                      (this.userDragAccumY > 0 && scrollOffset < 0)
+                    ) {
+                      this.userDragAccumY = scrollOffset;
+                    } else {
+                      this.userDragAccumY += scrollOffset;
+                    }
+                  }
                   if (
                     isUserScroll &&
-                    scrollOffset < -1 &&
-                    (scrollState === ScrollState.Scroll || !this.bottomSettler.isActive())
+                    (scrollOffset < -1 || this.userDragAccumY <= -2) &&
+                    (scrollState === ScrollState.Scroll ||
+                      scrollSource === ScrollSource.OTHER_USER_INPUT ||
+                      !this.bottomSettler.isActive())
                   ) {
                     this.isUserDraggingUpward = true;
-                  } else if (scrollOffset > 1) {
+                  } else if (isUserScroll && (scrollOffset > 1 || this.userDragAccumY >= 2)) {
                     this.isUserDraggingUpward = false;
                   }
-                  if (
-                    this.pendingOlderRestoreActive &&
-                    !this.isApplyingOlderAnchor &&
-                    Math.abs(scrollOffset) > 0.1
-                  ) {
-                    this.pendingOlderDriftY += scrollOffset;
-                  }
-                  if (
+                  const hasSignificantUserScroll =
                     isUserScroll &&
-                    Math.abs(scrollOffset) > 1
-                  ) {
+                    (Math.abs(scrollOffset) > 1 ||
+                      Math.abs(this.userDragAccumY) >= USER_UPWARD_BREAK_VP);
+                  if (hasSignificantUserScroll) {
                     if (
+                      this.pendingOlderAnchorKey.length > 0 &&
                       !this.isApplyingOlderAnchor &&
                       !this.store.stageLoadingOlder &&
                       !this.pendingOlderRestoreActive
                     ) {
-                      this.clearPendingOlderAnchor();
+                      const liveRows = this.store.stageRows;
+                      if (
+                        liveRows.length === 0 ||
+                        liveRows[0].rowKey === this.pendingOlderPrevFirstKey
+                      ) {
+                        this.clearPendingOlderAnchor();
+                      }
                     }
-                    if (scrollOffset > 4 && scrollState === ScrollState.Scroll) {
-                      // Only reset no-progress circuit breaker when the user explicitly scrolls back down
+                    if (
+                      (scrollOffset > 4 || this.userDragAccumY >= USER_UPWARD_BREAK_VP) &&
+                      (scrollState === ScrollState.Scroll ||
+                        scrollSource === ScrollSource.OTHER_USER_INPUT)
+                    ) {
+                      // Reset no-progress circuit breaker and disarm older-load on explicit downward drag.
                       this.consecutiveNoProgressOlderLoads = 0;
+                      this.olderLoadArmedByUserDrag = false;
                     }
-                    if (scrollOffset < -2) {
-                      if (scrollState === ScrollState.Scroll) {
-                        // Active finger/scrollbar upward drag always cancels programmatic bottom settle.
+                    if (this.userDragAccumY <= -USER_UPWARD_BREAK_VP) {
+                      if (
+                        scrollState === ScrollState.Scroll ||
+                        scrollSource === ScrollSource.OTHER_USER_INPUT
+                      ) {
+                        // Active finger/scrollbar/wheel upward drag always cancels programmatic bottom settle.
                         this.bottomSettler.cancel();
                         this.hasUserScrolledUp = true;
                         if (this.atBottomEdge) {
-                          this.atBottomEdge = false;
-                          this.syncJumpToLatestVisibility();
+                          this.setAtBottomEdge(false);
                         }
+                        this.syncJumpToLatestVisibility();
                         // Arm older-history load ONLY during an active user upward drag (never idle / spring settle).
+                        // Defer the actual fetch until release while fast-scrubbing the ScrollBar thumb so
+                        // prepending pages + anchor measurement never hitches thumb tracking.
                         this.olderLoadArmedByUserDrag = true;
-                        this.maybeAutoLoadOlder(this.firstVisibleIndex);
+                        if (!isBarScrub) {
+                          this.maybeAutoLoadOlder(this.firstVisibleIndex);
+                        }
                       } else if (!this.bottomSettler.isActive()) {
                         this.hasUserScrolledUp = true;
                         if (this.atBottomEdge) {
-                          this.atBottomEdge = false;
-                          this.syncJumpToLatestVisibility();
+                          this.setAtBottomEdge(false);
                         }
+                        this.syncJumpToLatestVisibility();
                       }
                     }
                     if (this.store.keyboardHeightVp > 0) {
@@ -2085,18 +2920,49 @@ export struct StreamStage {
                   }
                 }
               )
-              .onDidScroll((_scrollOffset: number, _scrollState: ScrollState): void => {
+              .onDidScroll((scrollOffset: number, scrollState: ScrollState): void => {
+                if (sessionListKey !== this.activeSessionListKey) {
+                  return;
+                }
+                if (scrollState === ScrollState.Idle) {
+                  if (this.isScrollBarScrubbing) {
+                    this.isScrollBarScrubbing = false;
+                  }
+                  this.isUserDraggingUpward = false;
+                  this.userDragAccumY = 0;
+                }
+                // Accumulate actual applied scroll delta (post edge/bounce clamping) while restoring older anchor.
+                if (
+                  this.pendingOlderRestoreActive &&
+                  !this.isApplyingOlderAnchor &&
+                  Math.abs(scrollOffset) > 0.1
+                ) {
+                  this.pendingOlderDriftY += scrollOffset;
+                }
                 if (this.store.stageLoadingOlder) {
                   this.refreshPendingOlderAnchorWhileLoading();
                 }
                 if (this.firstVisibleIndex === 0 || this.showLoadOlderBar) {
                   this.syncLoadOlderBarVisibility();
                 }
-                this.syncScrolledFromTopState();
+                if (!this.atBottomEdge || this.showJumpToLatestBtn || this.hasUserScrolledUp) {
+                  this.syncJumpToLatestVisibility();
+                }
+                if (!this.isScrollBarScrubbing || this.firstVisibleIndex === 0 || !this.lastReportedScrolledFromTop) {
+                  this.syncScrolledFromTopState();
+                }
               })
               .onScrollStop((): void => {
+                if (sessionListKey !== this.activeSessionListKey) {
+                  return;
+                }
+                if (this.isScrollBarScrubbing) {
+                  this.isScrollBarScrubbing = false;
+                }
                 this.isUserDraggingList = false;
                 this.isUserDraggingUpward = false;
+                this.userDragAccumY = 0;
+                this.syncScrolledFromTopState();
                 if (
                   this.olderLoadArmedByUserDrag &&
                   this.hasUserScrolledUp &&
@@ -2110,59 +2976,85 @@ export struct StreamStage {
                 // Always disarm once scroll settles so resting at offset 0 triggers 0 loads forever.
                 this.olderLoadArmedByUserDrag = false;
                 if (
-                  !this.isAutoAnchoringResize &&
+                  !this.isAutoAnchoringResize() &&
                   !this.isApplyingOlderAnchor &&
                   !this.pendingOlderRestoreActive &&
-                  !this.store.stageLoadingOlder &&
+                  this.pendingOlderAnchorKey.length === 0 &&
                   this.store.stageRows.length > 0 &&
                   this.isListAtBottomSafely()
                 ) {
-                  this.atBottomEdge = true;
+                  this.setAtBottomEdge(true);
                   this.hasUserScrolledUp = false;
                   this.lastVisibleIndex = this.lastListItemIndex();
-                  this.syncJumpToLatestVisibility();
                 }
+                this.syncJumpToLatestVisibility();
                 this.syncLoadOlderBarVisibility();
               })
               .onScrollIndex((firstIndex: number, endIndex: number): void => {
+                if (sessionListKey !== this.activeSessionListKey) {
+                  return;
+                }
                 const lastRowIdx = this.lastRealRowListIndex();
                 this.firstVisibleIndex = firstIndex;
                 this.lastVisibleIndex = endIndex;
                 if (
-                  !this.isAutoAnchoringResize &&
+                  !this.isAutoAnchoringResize() &&
                   !this.isApplyingOlderAnchor &&
                   !this.pendingOlderRestoreActive &&
-                  !this.store.stageLoadingOlder &&
+                  this.pendingOlderAnchorKey.length === 0 &&
                   this.store.stageRows.length > 0
                 ) {
-                  if (endIndex < lastRowIdx) {
-                    if (!this.bottomSettler.isActive()) {
-                      this.atBottomEdge = false;
-                    }
-                  } else if (!this.isUserDraggingUpward && this.isListAtBottomSafely()) {
-                    this.atBottomEdge = true;
+                  if (
+                    endIndex >= lastRowIdx &&
+                    !this.isScrollBarScrubbing &&
+                    !this.isUserDraggingUpward &&
+                    this.isListAtBottomSafely()
+                  ) {
+                    this.setAtBottomEdge(true);
                     this.hasUserScrolledUp = false;
+                  } else if (
+                    !this.bottomSettler.isActive() &&
+                    (this.hasUserScrolledUp || this.isUserDraggingUpward)
+                  ) {
+                    this.setAtBottomEdge(false);
                   }
                 }
                 this.syncJumpToLatestVisibility();
-                this.syncLoadOlderBarVisibility();
-                this.syncScrolledFromTopState();
+                if (!this.isScrollBarScrubbing || firstIndex === 0 || this.showLoadOlderBar) {
+                  this.syncLoadOlderBarVisibility();
+                }
+                if (!this.isScrollBarScrubbing || firstIndex === 0 || !this.lastReportedScrolledFromTop) {
+                  const snapNow = this.pendingInitialHeaderVeilSnap;
+                  this.syncScrolledFromTopState(snapNow);
+                  if (
+                    snapNow &&
+                    (this.lastReportedScrolledFromTop ||
+                      (!this.bottomSettler.isActive() && !this.initialBottomScrollPending))
+                  ) {
+                    this.pendingInitialHeaderVeilSnap = false;
+                  }
+                }
                 if (this.store.stageLoadingOlder) {
                   this.refreshPendingOlderAnchorWhileLoading();
-                } else if (this.olderLoadArmedByUserDrag) {
+                } else if (this.olderLoadArmedByUserDrag && !this.isScrollBarScrubbing) {
                   this.maybeAutoLoadOlder(firstIndex);
                 }
               })
               .onReachEnd((): void => {
+                if (sessionListKey !== this.activeSessionListKey) {
+                  return;
+                }
                 if (
                   this.isUserDraggingUpward ||
+                  this.isScrollBarScrubbing ||
                   this.isApplyingOlderAnchor ||
                   this.pendingOlderRestoreActive
                 ) {
                   return;
                 }
-                this.atBottomEdge = true;
+                this.setAtBottomEdge(true);
                 this.hasUserScrolledUp = false;
+                this.userDragAccumY = 0;
                 this.lastVisibleIndex = this.lastListItemIndex();
                 this.syncJumpToLatestVisibility();
               })
@@ -2181,6 +3073,9 @@ export struct StreamStage {
           Column()
             .width('100%')
             .height(this.bottomFeatherHeightVp())
+            .animation(
+              OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion)
+            )
             .hitTestBehavior(HitTestMode.None)
             .linearGradient({
               direction: GradientDirection.Bottom,
@@ -2272,63 +3167,89 @@ export struct StreamStage {
           .zIndex(2)
         }
 
-        if (this.showJumpToLatestBtn && !this.store.composerOverlayVisible) {
-          Column() {
-            this.renderJumpToLatestButton()
+        // Keep lightweight bottom-floating container mounted so enter/exit transitions on
+        // the awaiting-permission subagent pill and Jump-to-latest button never clip, while
+        // preserving horizontal margins clear of the right `16vp` `OrbitInsetScrollBar` gutter.
+        Column({ space: OrbitTokens.SPACE_SM }) {
+          if (
+            !this.store.composerOverlayVisible &&
+            this.isScrolledAwayFromBottom &&
+            this.activityWaveSummary.awaitingSubagentCount > 0
+          ) {
+            this.renderFloatingAwaitingSubagentPill()
           }
-          .width(OrbitTokens.HIT_MIN)
-          .height(OrbitTokens.HIT_MIN)
-          .justifyContent(FlexAlign.Center)
-          .alignItems(HorizontalAlign.Center)
-          .margin({ bottom: this.bottomDockInsetVp + OrbitTokens.SPACE_XS })
-          .transition(this.jumpToLatestTransition())
-          .zIndex(2)
+          if (this.showJumpToLatestBtn && !this.store.composerOverlayVisible) {
+            Column() {
+              this.renderJumpToLatestButton()
+            }
+            .width(OrbitTokens.HIT_MIN)
+            .height(OrbitTokens.HIT_MIN)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+            .transition(resolveJumpToLatestTransition(this.shellStore.reducedMotion))
+          }
         }
-
-        // Topmost native ScrollBar cleanly bounded above the floating Composer dock
-        ScrollBar({
-          scroller: this.listScroller,
-          direction: ScrollBarDirection.Vertical,
-          state: BarState.Auto
+        .alignItems(HorizontalAlign.Center)
+        .margin({
+          left: OrbitTokens.SPACE_XXL,
+          right: OrbitTokens.SPACE_XXL,
+          bottom: this.bottomDockInsetVp + OrbitTokens.SPACE_XS
         })
-          .height('100%')
-          .padding({
-            top: Math.max(0, this.topHeaderInsetVp),
-            bottom: this.bottomDockInsetVp
-          })
-          .position({ right: 0, top: 0 })
-          .zIndex(3)
+        .animation(
+          OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion)
+        )
+        .hitTestBehavior(
+          !this.store.composerOverlayVisible &&
+          (this.showJumpToLatestBtn ||
+            (this.isScrolledAwayFromBottom && this.activityWaveSummary.awaitingSubagentCount > 0))
+            ? HitTestMode.Transparent
+            : HitTestMode.None
+        )
+        .zIndex(2)
       }
       .width('100%')
       .height('100%')
       .onAreaChange((oldArea: Area, newArea: Area): void => {
         const prevH = Number(oldArea.height);
         const nextH = Number(newArea.height);
+        if (Number.isFinite(nextH) && nextH > 0) {
+          this.viewportHeightVp = nextH;
+        }
         if (
-          Number.isFinite(prevH) &&
-          Number.isFinite(nextH) &&
-          prevH > 0 &&
-          nextH > 0 &&
+          !Number.isFinite(prevH) ||
+          !Number.isFinite(nextH) ||
+          prevH <= 0 ||
+          nextH <= 0
+        ) {
+          return;
+        }
+        if (
           nextH < prevH - 4 &&
-          this.atBottomEdge &&
+          (this.atBottomEdge || this.isGeneratingActive) &&
           !this.hasUserScrolledUp &&
+          !this.isUserDraggingUpward &&
+          this.pendingOlderAnchorKey.length === 0 &&
           !this.isApplyingOlderAnchor &&
           !this.pendingOlderRestoreActive &&
           this.store.stageRows.length > 0
         ) {
-          this.isAutoAnchoringResize = true;
+          this.setAtBottomEdge(true);
+          this.isAutoAnchoringViewportResize = true;
           this.scrollToBottomSafely(false);
-          if (this.resizeTimerId !== -1) {
-            clearTimeout(this.resizeTimerId);
+          if (this.viewportResizeTimerId !== -1) {
+            clearTimeout(this.viewportResizeTimerId);
           }
           const expectedKey = this.activeSessionListKey;
-          this.resizeTimerId = setTimeout((): void => {
-            this.resizeTimerId = -1;
-            this.isAutoAnchoringResize = false;
+          this.viewportResizeTimerId = setTimeout((): void => {
+            this.viewportResizeTimerId = -1;
+            this.isAutoAnchoringViewportResize = false;
             if (
+              this.isAlive &&
               this.activeSessionListKey === expectedKey &&
               this.atBottomEdge &&
               !this.hasUserScrolledUp &&
+              !this.isUserDraggingUpward &&
+              this.pendingOlderAnchorKey.length === 0 &&
               !this.isApplyingOlderAnchor &&
               !this.pendingOlderRestoreActive &&
               this.store.stageRows.length > 0
@@ -2339,7 +3260,33 @@ export struct StreamStage {
                 // Ignore detached scroller during rapid session teardown.
               }
             }
+            if (this.isAlive && this.activeSessionListKey === expectedKey) {
+              this.syncJumpToLatestVisibility();
+              this.syncScrolledFromTopState();
+            }
           }, 260);
+        } else if (nextH > prevH + 4) {
+          if (
+            this.store.stageRows.length > 0 &&
+            !this.isUserDraggingUpward &&
+            !this.isScrollBarScrubbing &&
+            !this.isApplyingOlderAnchor &&
+            !this.pendingOlderRestoreActive &&
+            this.isListAtBottomSafely()
+          ) {
+            this.setAtBottomEdge(true);
+            this.hasUserScrolledUp = false;
+            this.userDragAccumY = 0;
+            this.lastVisibleIndex = this.lastListItemIndex();
+          } else if (
+            !this.bottomSettler.isActive() &&
+            (this.hasUserScrolledUp || this.isUserDraggingUpward)
+          ) {
+            this.setAtBottomEdge(false);
+          }
+          this.syncJumpToLatestVisibility();
+          this.syncLoadOlderBarVisibility();
+          this.syncScrolledFromTopState();
         }
       })
     }

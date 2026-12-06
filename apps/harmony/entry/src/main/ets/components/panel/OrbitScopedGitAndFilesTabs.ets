@@ -59,6 +59,7 @@ import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitDisclosureChevron,
   OrbitIcon,
+  OrbitInsetScrollBar,
   OrbitSpinner,
   dismissHarmonyKeyboard,
   isUserInitiatedScrollSource
@@ -158,6 +159,7 @@ function emptyGitCollab(): OrbitScopedGitCollabData {
 export struct OrbitScopedGitTabView {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param compactSheetMode: boolean = false;
 
   @Local private stagedMode: boolean = false;
   @Local private reviewData: GitReviewDto | null = null;
@@ -202,6 +204,14 @@ export struct OrbitScopedGitTabView {
   private prDraftVersion: number = 0;
   private disposed: boolean = false;
   @Local private store: OrbitHarmonyStore = orbitRuntime();
+
+  private get ignoreDrawerArbiter(): boolean {
+    if (this.compactSheetMode) {
+      return true;
+    }
+    const shell = this.store.shellStore;
+    return shell.breakpoint === 'sm' || !shell.resolveLayout(this.store.sidePanelStore.isOpen).sidePanelInline;
+  }
 
   private effectiveScopeKey(): string {
     const clean = this.scopeKey.trim();
@@ -983,15 +993,22 @@ export struct OrbitScopedGitTabView {
       .width('100%')
       .height('100%')
       .onTouch((event: TouchEvent): void => {
-        handleOrbitHorizontalScrollTouch(event, this.diffHScroller);
+        handleOrbitHorizontalScrollTouch(event, this.diffHScroller, this.ignoreDrawerArbiter);
       })
       .onWillScroll(
-        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.diffHScroller);
+        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+          return handleOrbitHorizontalWillScroll(
+            xOffset,
+            scrollState,
+            scrollSource,
+            this.diffHScroller,
+            false,
+            this.ignoreDrawerArbiter
+          );
         }
       )
       .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
-        handleOrbitHorizontalDidScroll(xOffset, scrollState);
+        handleOrbitHorizontalDidScroll(xOffset, scrollState, this.ignoreDrawerArbiter);
         this.syncDiffHorizontalOffset();
       })
       .onAreaChange((_oldArea: Area, newArea: Area): void => {
@@ -1002,19 +1019,15 @@ export struct OrbitScopedGitTabView {
         }
       })
 
-      ScrollBar({
+      OrbitInsetScrollBar({
         scroller: this.diffVScroller,
-        direction: ScrollBarDirection.Vertical,
-        state: BarState.Auto
+        state: BarState.Auto,
+        topInsetVp: OrbitTokens.SPACE_XS,
+        bottomInsetVp: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_MD
+          : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
       })
-        .height('100%')
-        .padding({
-          top: OrbitTokens.SPACE_XS,
-          bottom: this.store.keyboardHeightVp > 0
-            ? OrbitTokens.SPACE_MD
-            : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-        })
-        .position({ right: 0, top: 0 })
+        .position({ end: LengthMetrics.vp(0), top: LengthMetrics.vp(0) })
         .zIndex(2)
     }
     .width('100%')
@@ -1339,15 +1352,22 @@ export struct OrbitScopedGitTabView {
       .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
       .width('100%')
       .onTouch((event: TouchEvent): void => {
-        handleOrbitHorizontalScrollTouch(event, this.gitActionScroller);
+        handleOrbitHorizontalScrollTouch(event, this.gitActionScroller, this.ignoreDrawerArbiter);
       })
       .onWillScroll(
-        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.gitActionScroller);
+        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+          return handleOrbitHorizontalWillScroll(
+            xOffset,
+            scrollState,
+            scrollSource,
+            this.gitActionScroller,
+            false,
+            this.ignoreDrawerArbiter
+          );
         }
       )
       .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
-        handleOrbitHorizontalDidScroll(xOffset, scrollState);
+        handleOrbitHorizontalDidScroll(xOffset, scrollState, this.ignoreDrawerArbiter);
       })
 
       // Conflicts / Rebase Alert Strip
@@ -2669,15 +2689,22 @@ export struct OrbitScopedFilesTabView {
           .width('100%')
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .onTouch((event: TouchEvent): void => {
-            handleOrbitHorizontalScrollTouch(event, this.filesBreadcrumbScroller);
+            handleOrbitHorizontalScrollTouch(event, this.filesBreadcrumbScroller, this.compactSheetMode);
           })
           .onWillScroll(
-            (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-              handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.filesBreadcrumbScroller);
+            (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+              return handleOrbitHorizontalWillScroll(
+                xOffset,
+                scrollState,
+                scrollSource,
+                this.filesBreadcrumbScroller,
+                false,
+                this.compactSheetMode
+              );
             }
           )
           .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
-            handleOrbitHorizontalDidScroll(xOffset, scrollState);
+            handleOrbitHorizontalDidScroll(xOffset, scrollState, this.compactSheetMode);
           })
         }
 
@@ -3746,8 +3773,11 @@ export struct OrbitScopedFileViewerTabView {
             RichMarkdownView({
               blocks: this.fileView.markdown_blocks,
               fallbackText: this.fileView.content,
+              turnIndex: -1,
               hostId: this.tab.hostId,
-              cwd: this.tab.cwd ?? ''
+              cwd: this.tab.cwd ?? '',
+              baseFilePath: this.fileView.path,
+              inSheet: this.compactSheetMode
             })
           }
           .width('100%')
@@ -3854,15 +3884,22 @@ export struct OrbitScopedFileViewerTabView {
           .height('100%')
           .backgroundColor(ORBIT_COLOR.code)
           .onTouch((event: TouchEvent): void => {
-            handleOrbitHorizontalScrollTouch(event, this.hCodeScroller);
+            handleOrbitHorizontalScrollTouch(event, this.hCodeScroller, this.compactSheetMode);
           })
           .onWillScroll(
-            (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-              handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.hCodeScroller);
+            (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+              return handleOrbitHorizontalWillScroll(
+                xOffset,
+                scrollState,
+                scrollSource,
+                this.hCodeScroller,
+                false,
+                this.compactSheetMode
+              );
             }
           )
           .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
-            handleOrbitHorizontalDidScroll(xOffset, scrollState);
+            handleOrbitHorizontalDidScroll(xOffset, scrollState, this.compactSheetMode);
           })
           .onAreaChange((_oldArea: Area, newArea: Area): void => {
             const w = Number(newArea.width);
@@ -3871,17 +3908,13 @@ export struct OrbitScopedFileViewerTabView {
             }
           })
 
-          ScrollBar({
+          OrbitInsetScrollBar({
             scroller: this.codeScroller,
-            direction: ScrollBarDirection.Vertical,
-            state: BarState.Auto
+            state: BarState.Auto,
+            topInsetVp: OrbitTokens.SPACE_SM,
+            bottomInsetVp: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
           })
-            .height('100%')
-            .padding({
-              top: OrbitTokens.SPACE_SM,
-              bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-            })
-            .position({ right: 0, top: 0 })
+            .position({ end: LengthMetrics.vp(0), top: LengthMetrics.vp(0) })
             .zIndex(2)
         }
         .width('100%')

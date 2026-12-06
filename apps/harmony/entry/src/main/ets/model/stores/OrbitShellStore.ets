@@ -40,7 +40,7 @@ export interface OrbitModalRoute {
   diagramLanguage?: string;
   diagramSource?: string;
   diagramSvg?: string;
-  lightboxContentKind?: 'diagram' | 'math';
+  lightboxContentKind?: 'diagram' | 'math' | 'table';
   lightboxHtml?: string;
 }
 
@@ -581,6 +581,7 @@ export class OrbitShellStore {
   @Trace public sidebarAutoYieldedForSidePanel: boolean = false;
   @Trace public sidebarWidthLgVp: number = ORBIT_SIDEBAR_LG_DEFAULT_WIDTH_VP;
   @Trace public sidePanelWidthVp: number = ORBIT_PANEL_DEFAULT_WIDTH_VP;
+  @Trace public topBarRowHeightVp: number = OrbitTokens.TOP_BAR_HEIGHT;
 
   // Single Modal Route (replaces 15 bindSheet booleans in AdaptiveWorkspace)
   // Serialized modals bind to either `isStandardSheetPresented` (`bindSheet`) or

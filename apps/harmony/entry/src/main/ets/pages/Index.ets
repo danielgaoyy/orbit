@@ -11,6 +11,10 @@ struct Index {
     return this.store.handlePageBackPress();
   }
 
+  onPageHide(): void {
+    OrbitHarmonyStore.getInstance().onAppPageHide();
+  }
+
   build() {
     Column() {
       AdaptiveWorkspace()

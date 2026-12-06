@@ -7,7 +7,7 @@ import {
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitHeaderIconButton } from '../common/OrbitCommonControls';
+import { OrbitHeaderIconButton, OrbitSpinner, OrbitSpinnerTone } from '../common/OrbitCommonControls';
 import { ContextOccupancyDetailSheet } from '../composer/ContextOccupancyPill';
 import { ContextPickerSheet } from '../composer/ContextPickerSheet';
 import { ArchivedSessionsSheet } from '../sheets/ArchivedSessionsSheet';
@@ -74,9 +74,25 @@ struct OrbitImageViewerContent {
     }
   }
 
-  @Monitor('initialIndex', 'galleryUris')
-  onGalleryChanged(_mon: IMonitor): void {
+  @Monitor('initialIndex')
+  onInitialIndexChanged(_mon: IMonitor): void {
     this.syncInitialIndex();
+  }
+
+  @Monitor('galleryUris')
+  onGalleryUrisChanged(_mon: IMonitor): void {
+    const count = this.galleryUris.length;
+    if (count === 0) {
+      if (this.activeIndex !== 0) {
+        this.activeIndex = 0;
+        this.resetZoom();
+      }
+      return;
+    }
+    if (this.activeIndex < 0 || this.activeIndex >= count) {
+      this.activeIndex = Math.max(0, Math.min(count - 1, this.initialIndex));
+      this.resetZoom();
+    }
   }
 
   private syncInitialIndex(): void {
@@ -124,6 +140,12 @@ struct OrbitImageViewerContent {
     }
     const maxOffset = Math.max(0, ((scale - 1) * extentVp) * 0.5);
     return Math.max(-maxOffset, Math.min(maxOffset, val));
+  }
+
+  private resolveLoadingSpinnerTone(): OrbitSpinnerTone {
+    // OrbitSpinner selects hex colors from `store.palette.isDark` rather than `WithTheme(DARK)`,
+    // so pick a light-on-dark tone against `terminalBg` under both system color modes.
+    return this.store.palette.isDark ? 'secondary' : 'onAccent';
   }
 
   private resetZoom(): void {
@@ -194,6 +216,21 @@ struct OrbitImageViewerContent {
                     })
                 )
               )
+          } else {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              OrbitSpinner({
+                spinnerSize: 24,
+                tone: this.resolveLoadingSpinnerTone(),
+                accessibilityLabel: $r('app.string.common_loading')
+              })
+              Text($r('app.string.common_loading'))
+                .attributeModifier(orbitTextMeta(this.store.palette.terminalFg, FontWeight.Medium))
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+            .hitTestBehavior(HitTestMode.None)
           }
 
           if (this.galleryUris.length > 1) {
@@ -335,6 +372,15 @@ export struct OrbitModalContentRouter {
   }
 
   private activeRoute(): OrbitModalRoute | null {
+    const id = this.effectivePresentationId();
+    if (
+      id > 0 &&
+      this.store.shellStore.isLightboxPresented &&
+      this.store.shellStore.activeLightboxPresentationId === id &&
+      this.store.shellStore.modalRoute !== null
+    ) {
+      return this.store.shellStore.modalRoute;
+    }
     return this.route !== null ? this.route : this.latchedRoute;
   }
 
@@ -411,7 +457,9 @@ export struct OrbitModalContentRouter {
           }
         })
       } else if (this.activeRoute()!.kind === 'global_search') {
-        GlobalSearchSheet()
+        GlobalSearchSheet({
+          initialAgentId: this.activeRoute()!.agentId ?? ''
+        })
       } else if (this.activeRoute()!.kind === 'archived') {
         ArchivedSessionsSheet()
       } else if (this.activeRoute()!.kind === 'export_transcript') {
@@ -520,8 +568,9 @@ export struct OrbitModalContentRouter {
           kind: this.activeRoute()!.lightboxContentKind ?? 'diagram',
           htmlContent: this.activeRoute()!.lightboxHtml ?? '',
           diagramSvg: this.activeRoute()!.diagramSvg ?? '',
+          diagramKind: this.activeRoute()!.diagramKind ?? '',
           sourceText: this.activeRoute()!.diagramSource ?? '',
-          onClose: () => {
+          onClose: (): void => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);
           }

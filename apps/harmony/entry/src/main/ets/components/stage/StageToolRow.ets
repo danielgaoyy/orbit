@@ -1,19 +1,18 @@
 import {
+  AgentCardDto,
   DiffLineDto,
+  SessionSubagentEntryDto,
   ToolStepDescriptorDto,
   resolveScopedCwd,
   stripWorkspacePrefix
 } from '../../model/OrbitTypes';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
-  OrbitInteractiveRowModifier,
   OrbitTextModifier,
   OrbitTokens,
   orbitButtonMeta,
-  orbitInteractiveRowBg,
   orbitSpanMonoFont,
   orbitTextMeta,
   orbitTextMono
@@ -89,16 +88,59 @@ const ICON_SPEC_FILE_LINK: ToolStepIconSpec = {
   isSymbol: true,
   resource: $r('sys.symbol.doc_text_badge_arrow_right')
 };
+const ICON_SPEC_LINK_CHEVRON: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.chevron_right')
+};
 export const STAGE_ALERT_ICON_SPEC: ToolStepIconSpec = {
   isSymbol: true,
   resource: $r('sys.symbol.exclamationmark_triangle')
 };
 
-const TOOL_ROW_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
-  Color.Transparent,
-  ORBIT_COLOR.headerBtnPressed,
-  true
-);
+const TOOL_SNIPPET_PREVIEW_MAX_CHARS: number = 4096;
+const MINI_DIFF_MAX_PREVIEW_LINES: number = 16;
+const MINI_DIFF_MAX_LINE_CHARS: number = 512;
+
+class StageToolInteractiveRowModifier implements AttributeModifier<CommonAttribute> {
+  private readonly label: ResourceStr;
+  private readonly desc: Resource | null;
+
+  constructor(label: ResourceStr, desc: Resource | null) {
+    this.label = label;
+    this.desc = desc;
+  }
+
+  applyNormalAttribute(instance: CommonAttribute): void {
+    instance.backgroundColor(Color.Transparent);
+    const text: ResourceStr = this.label;
+    if (typeof text === 'string') {
+      instance.accessibilityText(text);
+    } else {
+      instance.accessibilityText(text);
+    }
+    if (this.desc !== null) {
+      instance.accessibilityDescription(this.desc);
+    } else {
+      instance.accessibilityDescription('');
+    }
+  }
+
+  applyPressedAttribute(instance: CommonAttribute): void {
+    instance.backgroundColor(ORBIT_COLOR.headerBtnPressed);
+  }
+}
+
+function truncateDisplayText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  let end: number = maxChars;
+  const lastCode: number = text.charCodeAt(end - 1);
+  if (lastCode >= 0xD800 && lastCode <= 0xDBFF && end > 1) {
+    end -= 1;
+  }
+  return `${text.slice(0, end)}…`;
+}
 
 // Cached chrome-capped (1.45x) monospace text modifiers matching sibling orbitTextMeta chrome scale.
 const TOOL_MONO_PRIMARY_CHROME_MOD: OrbitTextModifier = new OrbitTextModifier(
@@ -144,13 +186,18 @@ const TOOL_MONO_DANGER_NORMAL_CHROME_MOD: OrbitTextModifier = new OrbitTextModif
   OrbitTokens.MAX_FONT_SCALE_CHROME
 );
 
-// Expands 32vp (`CONTROL_PILL_MD`) capsule pills symmetrically to 40vp (`HIT_COMPACT`) vertical hit area.
-const CAPSULE_PILL_HIT_REGION: Rectangle = {
-  x: 0,
-  y: -OrbitTokens.SPACE_XS,
-  width: '100%',
-  height: OrbitTokens.HIT_COMPACT
-};
+// Expands 32vp (`CONTROL_PILL_MD`) capsule pills vertically to >=40vp (`HIT_COMPACT`) while
+// preserving full 100% bounds when text wraps taller at 1.45x chrome font scale.
+const CAPSULE_PILL_HIT_REGIONS: Array<Rectangle> = [
+  { x: 0, y: 0, width: '100%', height: '100%' },
+  { x: 0, y: -OrbitTokens.SPACE_XS, width: '100%', height: OrbitTokens.HIT_COMPACT }
+];
+
+// Matches turn-level stall action pill (`StageRowViews.ets`: 36vp `CONTROL_SM` -> >=40vp).
+const STALL_ACTION_HIT_REGIONS: Array<Rectangle> = [
+  { x: 0, y: 0, width: '100%', height: '100%' },
+  { x: 0, y: -2, width: '100%', height: OrbitTokens.HIT_COMPACT }
+];
 
 function isFilePathStepKind(kind: string): boolean {
   return (
@@ -324,6 +371,7 @@ export struct StageToolStepGlyph {
     .width(this.slotSize)
     .height(this.slotHeight > 0 ? this.slotHeight : this.slotSize)
     .flexShrink(0)
+    .accessibilityLevel('no')
   }
 }
 
@@ -332,6 +380,7 @@ interface MiniDiffPreviewRow {
   isFileHeader: boolean;
   filePath: string;
   line: DiffLineDto | null;
+  displayContent: string;
 }
 
 @ComponentV2
@@ -344,7 +393,7 @@ export struct StageToolRow {
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
 
-  @Local private userToggled: boolean = false;
+  @Local private showFullSnippet: boolean = false;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly diffHScroller: Scroller = new Scroller();
 
@@ -360,9 +409,26 @@ export struct StageToolRow {
     return resolveScopedCwd(this.effectiveHostId, this.cwd, this.store.selectedHostId, this.store.activeCwd);
   }
 
+  private resetTransientViewState(): void {
+    this.showFullSnippet = false;
+    try {
+      this.diffHScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+    } catch (_err) {
+      // Ignore when horizontal scroller is detached during recycle or non-diff render.
+    }
+  }
+
+  aboutToReuse(): void {
+    this.resetTransientViewState();
+  }
+
+  aboutToRecycle(): void {
+    this.resetTransientViewState();
+  }
+
   @Monitor('item')
   onItemChanged(_mon: IMonitor): void {
-    this.userToggled = false;
+    this.resetTransientViewState();
   }
 
   @Computed
@@ -386,10 +452,30 @@ export struct StageToolRow {
     if (!this.hasExpandableDetail) {
       return false;
     }
-    if (this.userToggled) {
-      return this.item.detailExpanded;
-    }
-    return this.item.detailExpanded || this.item.isTrailingFailure;
+    const state: number = this.item.userDetailExpandState;
+    return state === 1 || (state === 0 && (this.item.detailExpanded || this.item.isTrailingFailure));
+  }
+
+  @Computed
+  get isSubagentStep(): boolean {
+    return this.item.stepDescriptor !== null && this.item.stepDescriptor.kind === 'subagent';
+  }
+
+  @Computed
+  get hasOpenPathAction(): boolean {
+    const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
+    return desc !== null && desc.open_path !== null && desc.open_path.length > 0;
+  }
+
+  @Computed
+  get hasReadOpenPathAction(): boolean {
+    const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
+    return (
+      desc !== null &&
+      (desc.kind === 'read' || desc.kind === 'file_read') &&
+      desc.open_path !== null &&
+      desc.open_path.length > 0
+    );
   }
 
   @Computed
@@ -401,11 +487,7 @@ export struct StageToolRow {
     if (desc === null) {
       return false;
     }
-    if (
-      (desc.kind === 'read' || desc.kind === 'file_read') &&
-      desc.open_path !== null &&
-      desc.open_path.length > 0
-    ) {
+    if (this.hasReadOpenPathAction) {
       return true;
     }
     if (isFileDiffStepKind(desc.kind) && this.firstDiffFilePath.length > 0) {
@@ -440,6 +522,78 @@ export struct StageToolRow {
     return desc.exit_code;
   }
 
+  private openFileTarget(openPath: string): void {
+    if (this.hostId.trim().length > 0 || this.cwd.trim().length > 0) {
+      this.store.openFileExplorerScoped(this.effectiveHostId, this.effectiveCwd, openPath);
+    } else {
+      this.store.openFileExplorer(openPath);
+    }
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private openDiffTarget(): void {
+    this.store.openTurnChangedFile(
+      this.firstDiffFilePath,
+      this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
+      this.cwd.trim().length > 0 ? this.cwd : undefined
+    );
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private openSubagentTarget(): void {
+    const targetCrewHost: string =
+      this.crewHostId.trim().length > 0 ? this.crewHostId.trim() : this.effectiveHostId;
+    const targetCrewAgent: string =
+      this.crewAgentId.trim().length > 0 ? this.crewAgentId.trim() : this.effectiveAgentId;
+    const det = this.item.detail;
+    const childId: string =
+      det !== null && det.child_agent_id !== undefined && det.child_agent_id !== null
+        ? det.child_agent_id.trim()
+        : '';
+    const callId: string = this.item.callId.trim();
+    if (childId.length > 0 || callId.length > 0) {
+      const entries: SessionSubagentEntryDto[] =
+        this.store.getScopedSubagentsForSession(targetCrewHost, targetCrewAgent);
+      for (let i = 0; i < entries.length; i++) {
+        const sub: SessionSubagentEntryDto = entries[i];
+        const subChildId: string = sub.child_agent_id !== null ? sub.child_agent_id.trim() : '';
+        const subProviderId: string =
+          sub.provider_subagent_id !== undefined && sub.provider_subagent_id !== null
+            ? sub.provider_subagent_id.trim()
+            : '';
+        if (
+          (childId.length > 0 && (subChildId === childId || subProviderId === childId)) ||
+          (callId.length > 0 && sub.id.trim() === callId)
+        ) {
+          this.store.openSubagentEntryInRootScope(
+            targetCrewHost,
+            targetCrewAgent,
+            sub,
+            this.effectiveCwd.length > 0 ? this.effectiveCwd : null
+          );
+          return;
+        }
+      }
+      if (childId.length > 0) {
+        const localChildCard: AgentCardDto | null =
+          this.store.findAgentCardOnHost(this.effectiveHostId, childId);
+        if (localChildCard !== null) {
+          this.store.openPeerPanelTab(this.effectiveHostId, localChildCard, this.effectiveHostId);
+          return;
+        }
+        if (targetCrewHost !== this.effectiveHostId) {
+          const crewChildCard: AgentCardDto | null =
+            this.store.findAgentCardOnHost(targetCrewHost, childId);
+          if (crewChildCard !== null) {
+            this.store.openPeerPanelTab(targetCrewHost, crewChildCard, this.effectiveHostId);
+            return;
+          }
+        }
+      }
+    }
+    this.store.openSubagentCrewPanel(targetCrewHost, targetCrewAgent);
+  }
+
   private handleRowTap(): void {
     const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
     if (!this.hasExpandableDetail) {
@@ -449,28 +603,15 @@ export struct StageToolRow {
           desc.open_path !== null &&
           desc.open_path.length > 0
         ) {
-          if (this.hostId.trim().length > 0 || this.cwd.trim().length > 0) {
-            this.store.openFileExplorerScoped(this.effectiveHostId, this.effectiveCwd, desc.open_path);
-          } else {
-            this.store.openFileExplorer(desc.open_path);
-          }
-          this.store.triggerHapticPreset('selection');
+          this.openFileTarget(desc.open_path);
           return;
         }
         if (isFileDiffStepKind(desc.kind) && this.firstDiffFilePath.length > 0) {
-          this.store.openGitInspector(
-            this.firstDiffFilePath,
-            this.cwd.trim().length > 0 ? this.cwd : undefined,
-            this.hostId.trim().length > 0 ? this.hostId.trim() : undefined
-          );
-          this.store.triggerHapticPreset('selection');
+          this.openDiffTarget();
           return;
         }
         if (desc.kind === 'subagent') {
-          const targetCrewHost = this.crewHostId.trim().length > 0 ? this.crewHostId.trim() : this.effectiveHostId;
-          const targetCrewAgent = this.crewAgentId.trim().length > 0 ? this.crewAgentId.trim() : this.effectiveAgentId;
-          this.store.openSubagentCrewPanel(targetCrewHost, targetCrewAgent);
-          this.store.triggerHapticPreset('selection');
+          this.openSubagentTarget();
           return;
         }
       }
@@ -480,37 +621,55 @@ export struct StageToolRow {
   }
 
   private toggleExpanded(): void {
-    const nextState: boolean = !this.effectiveExpanded;
+    const nextExpanded: boolean = !this.effectiveExpanded;
     // Apply disclosure state directly without UIContext.animateTo:
     // animated ListItem height changes inside List.maintainVisibleContentPosition(true)
     // can cause ArkUI List to jump the scroll viewport backward by multiple screens.
-    this.userToggled = true;
-    this.item.detailExpanded = nextState;
+    this.item.userDetailExpandState = nextExpanded ? 1 : -1;
+    this.item.detailExpanded = nextExpanded;
     this.store.triggerHapticPreset('selection');
+  }
+
+  @Computed
+  get totalDiffLineCount(): number {
+    const files = this.item.diffFiles;
+    let total: number = 0;
+    for (let i = 0; i < files.length; i++) {
+      total += files[i].lines.length;
+    }
+    return total;
+  }
+
+  @Computed
+  get extraDiffLineCount(): number {
+    return Math.max(0, this.totalDiffLineCount - MINI_DIFF_MAX_PREVIEW_LINES);
   }
 
   @Computed
   get miniDiffPreviewRows(): MiniDiffPreviewRow[] {
     const files = this.item.diffFiles;
     const rows: MiniDiffPreviewRow[] = [];
-    const multiFile = files.length > 1;
-    let diffLineCount = 0;
-    for (let fIdx = 0; fIdx < files.length && diffLineCount < 16; fIdx++) {
+    const multiFile: boolean = files.length > 1;
+    let diffLineCount: number = 0;
+    for (let fIdx = 0; fIdx < files.length && diffLineCount < MINI_DIFF_MAX_PREVIEW_LINES; fIdx++) {
       const df = files[fIdx];
       if (multiFile) {
         rows.push({
           key: `fh_${df.path}_${fIdx}`,
           isFileHeader: true,
           filePath: df.path,
-          line: null
+          line: null,
+          displayContent: ''
         });
       }
-      for (let lIdx = 0; lIdx < df.lines.length && diffLineCount < 16; lIdx++) {
+      for (let lIdx = 0; lIdx < df.lines.length && diffLineCount < MINI_DIFF_MAX_PREVIEW_LINES; lIdx++) {
+        const line: DiffLineDto = df.lines[lIdx];
         rows.push({
-          key: `dl_${df.path}_${lIdx}`,
+          key: `dl_${df.path}_${fIdx}_${lIdx}`,
           isFileHeader: false,
           filePath: df.path,
-          line: df.lines[lIdx]
+          line: line,
+          displayContent: truncateDisplayText(line.content, MINI_DIFF_MAX_LINE_CHARS)
         });
         diffLineCount++;
       }
@@ -598,6 +757,19 @@ export struct StageToolRow {
   }
 
   @Computed
+  get isSnippetTruncated(): boolean {
+    return this.fullStepSnippet.length > TOOL_SNIPPET_PREVIEW_MAX_CHARS;
+  }
+
+  @Computed
+  get displaySnippet(): string {
+    if (this.showFullSnippet || !this.isSnippetTruncated) {
+      return this.fullStepSnippet;
+    }
+    return truncateDisplayText(this.fullStepSnippet, TOOL_SNIPPET_PREVIEW_MAX_CHARS);
+  }
+
+  @Computed
   get liveStepElapsedLabel(): string {
     const desc = this.item.stepDescriptor;
     const isRunning = desc !== null ? desc.is_running : this.item.status === 'running';
@@ -606,6 +778,66 @@ export struct StageToolRow {
     }
     const elapsedSec = Math.max(0, this.store.liveClockSec - Math.floor(this.item.startedAtMs / 1000));
     return elapsedSec > 0 ? formatElapsedDurationSec(elapsedSec) : '';
+  }
+
+  @Computed
+  get descriptorInteractiveRowModifier(): StageToolInteractiveRowModifier {
+    const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
+    let label: ResourceStr =
+      this.item.title.length > 0 ? this.item.title : $r('app.string.timeline_type_tool');
+    if (desc !== null) {
+      const parts: string[] = [];
+      if (desc.verb.trim().length > 0) {
+        parts.push(desc.verb.trim());
+      }
+      if (desc.target.trim().length > 0) {
+        parts.push(desc.target.trim());
+      }
+      if (this.descriptorSecondaryMeta.trim().length > 0) {
+        parts.push(this.descriptorSecondaryMeta.trim());
+      }
+      if (this.liveStepElapsedLabel.length > 0) {
+        parts.push(this.liveStepElapsedLabel);
+      } else if (desc.additions > 0 || desc.deletions > 0) {
+        if (desc.additions > 0) {
+          parts.push(`+${desc.additions}`);
+        }
+        if (desc.deletions > 0) {
+          parts.push(`-${desc.deletions}`);
+        }
+      }
+      const joined: string = parts.join(' ').trim();
+      if (joined.length > 0) {
+        label = joined;
+      }
+    }
+    let actionDesc: Resource | null = null;
+    if (!this.hasExpandableDetail && desc !== null) {
+      if (desc.kind === 'subagent') {
+        actionDesc = $r('app.string.stage_open_subagent');
+      } else if (isFileDiffStepKind(desc.kind) && this.firstDiffFilePath.length > 0) {
+        actionDesc = $r('app.string.stage_review_changes');
+      } else if (this.hasReadOpenPathAction) {
+        actionDesc = $r('app.string.action_open');
+      }
+    } else {
+      const exitCode: number | null = this.descriptorNonZeroExitCode;
+      if (exitCode !== null) {
+        actionDesc = $r('app.string.automations_exit_code', exitCode);
+      }
+    }
+    return new StageToolInteractiveRowModifier(label, actionDesc);
+  }
+
+  @Computed
+  get fallbackInteractiveRowModifier(): StageToolInteractiveRowModifier {
+    const label: ResourceStr =
+      this.item.title.length > 0
+        ? (this.liveStepElapsedLabel.length > 0
+            ? `${this.item.title} ${this.liveStepElapsedLabel}`
+            : this.item.title)
+        : $r('app.string.timeline_type_tool');
+    return new StageToolInteractiveRowModifier(label, null);
   }
 
   @Builder
@@ -645,7 +877,7 @@ export struct StageToolRow {
           )
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .flexShrink(this.item.stepDescriptor.target.length > 0 ? 0 : 1)
+          .flexShrink(1)
 
         if (this.item.stepDescriptor.target.length > 0) {
           Text(this.item.stepDescriptor.target)
@@ -670,7 +902,7 @@ export struct StageToolRow {
             .fontFeature('"tnum" 1')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .flexShrink(this.descriptorSecondaryMeta.length <= 16 ? 0 : 1)
+            .flexShrink(2)
         }
       }
       .alignItems(VerticalAlign.Center)
@@ -719,14 +951,17 @@ export struct StageToolRow {
           slotSize: TRACE_ICON_SLOT_VP,
           iconColor: ORBIT_COLOR.fgMuted
         })
-      } else if (
-        (this.item.stepDescriptor.kind === 'read' ||
-          this.item.stepDescriptor.kind === 'file_read') &&
-        this.item.stepDescriptor.open_path !== null &&
-        this.item.stepDescriptor.open_path.length > 0
-      ) {
+          .accessibilityLevel('no')
+      } else if (this.hasReadOpenPathAction) {
         StageToolStepGlyph({
           spec: ICON_SPEC_FILE_LINK,
+          iconSize: 12,
+          iconColor: ORBIT_COLOR.fgMuted,
+          slotSize: TRACE_ICON_SLOT_VP
+        })
+      } else if (this.isRowInteractive) {
+        StageToolStepGlyph({
+          spec: ICON_SPEC_LINK_CHEVRON,
           iconSize: 12,
           iconColor: ORBIT_COLOR.fgMuted,
           slotSize: TRACE_ICON_SLOT_VP
@@ -775,6 +1010,7 @@ export struct StageToolRow {
         slotSize: TRACE_ICON_SLOT_VP,
         iconColor: ORBIT_COLOR.fgMuted
       })
+        .accessibilityLevel('no')
     }
   }
 
@@ -789,9 +1025,18 @@ export struct StageToolRow {
         .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
         .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
         .borderRadius(OrbitTokens.RADIUS_SM)
-        .attributeModifier(TOOL_ROW_PRESS_BG_MOD)
+        .attributeModifier(this.descriptorInteractiveRowModifier)
         .hoverEffect(HoverEffect.Highlight)
         .alignItems(VerticalAlign.Center)
+        .accessibilityGroup(true)
+        .accessibilityRole(AccessibilityRoleType.BUTTON)
+        .accessibilityStateDescription(
+          this.hasExpandableDetail
+            ? (this.effectiveExpanded
+                ? $r('app.string.a11y_state_expanded')
+                : $r('app.string.a11y_state_collapsed'))
+            : undefined
+        )
         .onClick((): void => {
           this.handleRowTap();
         })
@@ -817,9 +1062,16 @@ export struct StageToolRow {
         .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
         .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
         .borderRadius(OrbitTokens.RADIUS_SM)
-        .attributeModifier(TOOL_ROW_PRESS_BG_MOD)
+        .attributeModifier(this.fallbackInteractiveRowModifier)
         .hoverEffect(HoverEffect.Highlight)
         .alignItems(VerticalAlign.Center)
+        .accessibilityGroup(true)
+        .accessibilityRole(AccessibilityRoleType.BUTTON)
+        .accessibilityStateDescription(
+          this.effectiveExpanded
+            ? $r('app.string.a11y_state_expanded')
+            : $r('app.string.a11y_state_collapsed')
+        )
         .onClick((): void => {
           this.handleRowTap();
         })
@@ -836,6 +1088,84 @@ export struct StageToolRow {
         .hitTestBehavior(HitTestMode.None)
         .alignItems(VerticalAlign.Center)
       }
+    }
+  }
+
+  @Builder
+  private renderOpenSubagentButton() {
+    Button($r('app.string.stage_open_subagent'), { type: ButtonType.Capsule, stateEffect: true })
+      .attributeModifier(
+        orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
+      )
+      .constraintSize({
+        minWidth: OrbitTokens.HIT_COMPACT,
+        minHeight: OrbitTokens.CONTROL_PILL_MD
+      })
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
+      })
+      .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+      .responseRegion(CAPSULE_PILL_HIT_REGIONS)
+      .onClick((): void => {
+        this.openSubagentTarget();
+      })
+  }
+
+  @Builder
+  private renderSnippetTruncationBar() {
+    if (this.isSnippetTruncated) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        if (!this.showFullSnippet) {
+          Text($r('app.string.stage_output_truncated_hint', this.fullStepSnippet.length))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        } else {
+          Blank()
+        }
+        Button(
+          this.showFullSnippet
+            ? $r('app.string.stage_collapse_output')
+            : $r('app.string.stage_show_full_output'),
+          { type: ButtonType.Capsule, stateEffect: true }
+        )
+          .attributeModifier(
+            orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
+          )
+          .constraintSize({
+            minWidth: OrbitTokens.HIT_COMPACT,
+            minHeight: OrbitTokens.CONTROL_PILL_MD
+          })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+          .responseRegion(CAPSULE_PILL_HIT_REGIONS)
+          .onClick((): void => {
+            this.showFullSnippet = !this.showFullSnippet;
+            this.store.triggerHapticPreset('selection');
+          })
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_SM,
+        right: OrbitTokens.SPACE_SM,
+        top: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
+      })
+      .border({
+        width: { top: OrbitTokens.HAIRLINE },
+        color: ORBIT_COLOR.hairline
+      })
+      .alignItems(VerticalAlign.Center)
     }
   }
 
@@ -862,7 +1192,7 @@ export struct StageToolRow {
                     .maxLines(1)
                 } else if (row.line !== null) {
                   if (row.line.kind === 'hunk_header' || row.line.kind === 'meta') {
-                    Text(row.line.content)
+                    Text(row.displayContent)
                       .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
                       .constraintSize({ minWidth: '100%' })
                       .copyOption(CopyOptions.LocalDevice)
@@ -882,7 +1212,7 @@ export struct StageToolRow {
                             ? ORBIT_COLOR.statusDirect
                             : (row.line.kind === 'removed' ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted)
                         )
-                      Span(row.line.content)
+                      Span(row.displayContent)
                         .font(orbitSpanMonoFont(FontWeight.Normal))
                         .fontColor(ORBIT_COLOR.fgPrimary)
                     }
@@ -913,8 +1243,8 @@ export struct StageToolRow {
           handleOrbitHorizontalScrollTouch(event, this.diffHScroller);
         })
         .onWillScroll(
-          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-            handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.diffHScroller);
+          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+            return handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.diffHScroller);
           }
         )
         .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
@@ -922,12 +1252,27 @@ export struct StageToolRow {
         })
         .width('100%')
 
+        if (this.extraDiffLineCount > 0) {
+          Text($r('app.string.stage_diff_more_lines', this.extraDiffLineCount))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .padding({
+              left: OrbitTokens.SPACE_SM,
+              right: OrbitTokens.SPACE_SM,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .border({
+              width: { top: OrbitTokens.HAIRLINE },
+              color: ORBIT_COLOR.hairline
+            })
+        }
+
         Row({ space: OrbitTokens.SPACE_SM }) {
-          if (
-            this.item.stepDescriptor !== null &&
-            this.item.stepDescriptor.open_path !== null &&
-            this.item.stepDescriptor.open_path.length > 0
-          ) {
+          if (this.hasOpenPathAction) {
             Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(
                 orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
@@ -943,17 +1288,16 @@ export struct StageToolRow {
                 bottom: OrbitTokens.SPACE_XS
               })
               .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-              .responseRegion(CAPSULE_PILL_HIT_REGION)
+              .responseRegion(CAPSULE_PILL_HIT_REGIONS)
               .onClick((): void => {
                 const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
                 if (openPath !== null) {
-                  if (this.hostId.trim().length > 0 || this.cwd.trim().length > 0) {
-                    this.store.openFileExplorerScoped(this.effectiveHostId, this.effectiveCwd, openPath);
-                  } else {
-                    this.store.openFileExplorer(openPath);
-                  }
+                  this.openFileTarget(openPath);
                 }
               })
+          }
+          if (this.isSubagentStep) {
+            this.renderOpenSubagentButton()
           }
           OrbitCopyIconButton({
             content: this.fullStepSnippet,
@@ -977,13 +1321,9 @@ export struct StageToolRow {
               top: OrbitTokens.SPACE_XS,
               bottom: OrbitTokens.SPACE_XS
             })
-            .responseRegion(CAPSULE_PILL_HIT_REGION)
+            .responseRegion(CAPSULE_PILL_HIT_REGIONS)
             .onClick((): void => {
-              this.store.openGitInspector(
-                this.firstDiffFilePath,
-                this.cwd.trim().length > 0 ? this.cwd : undefined,
-                this.hostId.trim().length > 0 ? this.hostId.trim() : undefined
-              );
+              this.openDiffTarget();
             })
         }
         .width('100%')
@@ -1010,38 +1350,35 @@ export struct StageToolRow {
       .clip(true)
     } else {
       Column({ space: 0 }) {
-        if (
-          this.item.stepDescriptor !== null &&
-          this.item.stepDescriptor.open_path !== null &&
-          this.item.stepDescriptor.open_path.length > 0
-        ) {
+        if (this.hasOpenPathAction || this.isSubagentStep) {
           Row({ space: OrbitTokens.SPACE_SM }) {
-            Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
-              )
-              .constraintSize({
-                minWidth: OrbitTokens.HIT_COMPACT,
-                minHeight: OrbitTokens.CONTROL_PILL_MD
-              })
-              .padding({
-                left: OrbitTokens.SPACE_MD,
-                right: OrbitTokens.SPACE_MD,
-                top: OrbitTokens.SPACE_XS,
-                bottom: OrbitTokens.SPACE_XS
-              })
-              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-              .responseRegion(CAPSULE_PILL_HIT_REGION)
-              .onClick((): void => {
-                const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
-                if (openPath !== null) {
-                  if (this.hostId.trim().length > 0 || this.cwd.trim().length > 0) {
-                    this.store.openFileExplorerScoped(this.effectiveHostId, this.effectiveCwd, openPath);
-                  } else {
-                    this.store.openFileExplorer(openPath);
+            if (this.hasOpenPathAction) {
+              Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(
+                  orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
+                )
+                .constraintSize({
+                  minWidth: OrbitTokens.HIT_COMPACT,
+                  minHeight: OrbitTokens.CONTROL_PILL_MD
+                })
+                .padding({
+                  left: OrbitTokens.SPACE_MD,
+                  right: OrbitTokens.SPACE_MD,
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
+                })
+                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+                .responseRegion(CAPSULE_PILL_HIT_REGIONS)
+                .onClick((): void => {
+                  const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
+                  if (openPath !== null) {
+                    this.openFileTarget(openPath);
                   }
-                }
-              })
+                })
+            }
+            if (this.isSubagentStep) {
+              this.renderOpenSubagentButton()
+            }
             Blank()
             OrbitCopyIconButton({
               content: this.fullStepSnippet,
@@ -1066,7 +1403,7 @@ export struct StageToolRow {
           .alignItems(VerticalAlign.Center)
 
           Scroll() {
-            Text(this.fullStepSnippet)
+            Text(this.displaySnippet)
               .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
               .lineHeight(OrbitTokens.LINE_HEIGHT_META)
               .wordBreak(WordBreak.BREAK_WORD)
@@ -1082,10 +1419,12 @@ export struct StageToolRow {
             scrollBackward: NestedScrollMode.SELF_FIRST
           })
           .width('100%')
+
+          this.renderSnippetTruncationBar()
         } else {
           Stack({ alignContent: Alignment.TopEnd }) {
             Scroll() {
-              Text(this.fullStepSnippet)
+              Text(this.displaySnippet)
                 .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
                 .lineHeight(OrbitTokens.LINE_HEIGHT_META)
                 .wordBreak(WordBreak.BREAK_WORD)
@@ -1118,6 +1457,9 @@ export struct StageToolRow {
               .margin({ top: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_SM })
           }
           .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+
+          this.renderSnippetTruncationBar()
         }
       }
       .width('100%')
@@ -1148,7 +1490,6 @@ export struct StageToolRow {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
-        .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
       }
 
       if (this.item.showStallBanner) {
@@ -1172,32 +1513,27 @@ export struct StageToolRow {
           .alignItems(VerticalAlign.Top)
 
           if (this.allowInterrupt) {
-            Row() {
-              Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(
-                  orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
-                )
-                .constraintSize({
-                  minWidth: OrbitTokens.HIT_COMPACT,
-                  minHeight: OrbitTokens.CONTROL_PILL_MD
-                })
-                .padding({
-                  left: OrbitTokens.SPACE_MD,
-                  right: OrbitTokens.SPACE_MD,
-                  top: OrbitTokens.SPACE_XS,
-                  bottom: OrbitTokens.SPACE_XS
-                })
-                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
-                .responseRegion(CAPSULE_PILL_HIT_REGION)
-                .onClick((): void => {
-                  this.store.interruptAndContinueCurrentAgent(
-                    this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
-                    this.agentId.trim().length > 0 ? this.agentId.trim() : undefined
-                  );
-                })
-            }
-            .width('100%')
-            .justifyContent(FlexAlign.End)
+            Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(
+                orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
+              )
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
+              .responseRegion(STALL_ACTION_HIT_REGIONS)
+              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick((): void => {
+                this.store.triggerHapticPreset('selection');
+                this.store.interruptAndContinueCurrentAgent(
+                  this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
+                  this.agentId.trim().length > 0 ? this.agentId.trim() : undefined
+                );
+              })
           }
         }
         .width('100%')

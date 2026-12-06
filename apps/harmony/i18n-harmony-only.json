@@ -3800,9 +3800,9 @@
     "ja": "要確認"
   },
   "stage_stalled_hint": {
-    "en": "No visible progress for over 2 minutes",
-    "zh-CN": "超过 2 分钟无可见进展",
-    "ja": "2分以上進捗がありません"
+    "en": "No visible progress for over 90 seconds",
+    "zh-CN": "超过 90 秒无可见进展",
+    "ja": "90秒以上進捗がありません"
   },
   "stage_thinking_active": {
     "en": "Thinking…",
@@ -5705,14 +5705,14 @@
     "ja": "圧縮中…"
   },
   "context_occupancy_compact_now": {
-    "en": "/compact Context Now",
-    "zh-CN": "立即执行 /compact 压缩",
-    "ja": "今すぐ /compact で圧縮"
+    "en": "Compact Context Now",
+    "zh-CN": "立即压缩上下文",
+    "ja": "今すぐコンテキストを圧縮"
   },
   "context_occupancy_compact": {
-    "en": "/compact Context",
-    "zh-CN": "/compact 压缩上下文",
-    "ja": "/compact で圧縮"
+    "en": "Compact Context",
+    "zh-CN": "压缩上下文",
+    "ja": "コンテキストを圧縮"
   },
   "a11y_context_occupancy": {
     "en": "Context window %d%% used",
@@ -6068,5 +6068,410 @@
     "en": "Submit Answers",
     "zh-CN": "提交回答",
     "ja": "回答を送信"
+  },
+  "a11y_fork_menu_hint": {
+    "en": "Opens fork options menu",
+    "zh-CN": "打开分叉选项菜单",
+    "ja": "フォークオプションメニューを開きます"
+  },
+  "a11y_header_badge_active": {
+    "en": "Has active subagents",
+    "zh-CN": "有运行中的子代理",
+    "ja": "実行中のサブエージェントがあります"
+  },
+  "a11y_header_badge_attention": {
+    "en": "Has pending approvals",
+    "zh-CN": "有待处理审批",
+    "ja": "承認待ちがあります"
+  },
+  "a11y_model_selector": {
+    "en": "Model: %s",
+    "zh-CN": "模型：%s",
+    "ja": "モデル: %s"
+  },
+  "a11y_preview_item": {
+    "en": "Preview %s",
+    "zh-CN": "预览 %s",
+    "ja": "%s をプレビュー"
+  },
+  "a11y_remove_item": {
+    "en": "Remove %s",
+    "zh-CN": "移除 %s",
+    "ja": "%s を削除"
+  },
+  "a11y_remove_slash_directive": {
+    "en": "Remove %s command",
+    "zh-CN": "移除 %s 指令",
+    "ja": "%s コマンドを削除"
+  },
+  "a11y_send_long_press_hint": {
+    "en": "Long press to choose steer, queue, or stop",
+    "zh-CN": "长按可选择引导、排队或停止",
+    "ja": "長押しで誘導・キュー・停止を選択"
+  },
+  "a11y_state_collapsed": {
+    "en": "Collapsed",
+    "zh-CN": "已折叠",
+    "ja": "折りたたみ中"
+  },
+  "a11y_state_expanded": {
+    "en": "Expanded",
+    "zh-CN": "已展开",
+    "ja": "展開中"
+  },
+  "a11y_steer_prompt": {
+    "en": "Steer active turn",
+    "zh-CN": "引导当前回合",
+    "ja": "実行中のターンを誘導"
+  },
+  "archive_confirm_message": {
+    "en": "This session is active or has unsent draft items. You can restore it later from Archived.",
+    "zh-CN": "当前会话仍在运行、待审批或包含未发送草稿，归档后可在「已归档」中恢复。",
+    "ja": "このセッションは実行中・承認待ち、または未送信の下書きがあります。後でアーカイブから復元できます。"
+  },
+  "archive_confirm_title": {
+    "en": "Archive conversation?",
+    "zh-CN": "归档当前对话？",
+    "ja": "会話をアーカイブしますか？"
+  },
+  "archive_done_toast": {
+    "en": "Conversation archived",
+    "zh-CN": "已归档对话",
+    "ja": "会話をアーカイブしました"
+  },
+  "composer_autocomplete_empty": {
+    "en": "No matches",
+    "zh-CN": "无匹配项",
+    "ja": "一致する項目がありません"
+  },
+  "composer_autocomplete_searching": {
+    "en": "Searching…",
+    "zh-CN": "搜索中…",
+    "ja": "検索中…"
+  },
+  "composer_draft_truncated_toast": {
+    "en": "Long draft trimmed to fit storage limit",
+    "zh-CN": "草稿过长，已按存储上限截断",
+    "ja": "下書きが長すぎるため上限に合わせて省略しました"
+  },
+  "composer_loading_files": {
+    "en": "Loading workspace files…",
+    "zh-CN": "正在加载工作区文件…",
+    "ja": "ワークスペースファイルを読み込み中…"
+  },
+  "composer_no_matches_query": {
+    "en": "No matching files",
+    "zh-CN": "未找到匹配文件",
+    "ja": "一致するファイルがありません"
+  },
+  "composer_offline_label": {
+    "en": "Offline",
+    "zh-CN": "离线",
+    "ja": "オフライン"
+  },
+  "composer_paste_failed_toast": {
+    "en": "Unable to read clipboard image",
+    "zh-CN": "无法读取剪贴板图片",
+    "ja": "クリップボード画像を読み取れません"
+  },
+  "composer_picker_failed_toast": {
+    "en": "Unable to open picker",
+    "zh-CN": "无法打开选择器",
+    "ja": "ピッカーを開けませんでした"
+  },
+  "composer_plan_placeholder": {
+    "en": "Describe what to plan…",
+    "zh-CN": "描述要规划的任务…",
+    "ja": "計画したい内容を入力…"
+  },
+  "composer_select_host_toast": {
+    "en": "Select a host first",
+    "zh-CN": "请先选择主机",
+    "ja": "先にホストを選択してください"
+  },
+  "composer_staging_wait_toast": {
+    "en": "Waiting for attachment upload…",
+    "zh-CN": "附件正在上传，请稍候…",
+    "ja": "添付ファイルをアップロード中です…"
+  },
+  "context_occupancy_error_hint": {
+    "en": "Unable to fetch context usage from host.",
+    "zh-CN": "无法从主机获取上下文占用数据。",
+    "ja": "ホストからコンテキスト使用量を取得できませんでした。"
+  },
+  "context_occupancy_loading": {
+    "en": "Loading context…",
+    "zh-CN": "正在获取上下文…",
+    "ja": "コンテキスト読み込み中…"
+  },
+  "context_occupancy_stale": {
+    "en": "Last known",
+    "zh-CN": "上次记录",
+    "ja": "前回の記録"
+  },
+  "context_occupancy_unavailable": {
+    "en": "Context unavailable",
+    "zh-CN": "暂无法获取上下文",
+    "ja": "コンテキストを取得できません"
+  },
+  "decision_collapse_command": {
+    "en": "Show less",
+    "zh-CN": "收起命令",
+    "ja": "折りたたむ"
+  },
+  "decision_guardian_banner": {
+    "en": "Guardian · %s risk (%s)",
+    "zh-CN": "Guardian · %s 风险（%s）",
+    "ja": "Guardian · %s リスク（%s）"
+  },
+  "decision_inspect_command": {
+    "en": "Show full command",
+    "zh-CN": "查看完整命令",
+    "ja": "コマンド全体を表示"
+  },
+  "diagram_open_lightbox_hint": {
+    "en": "Open Fullscreen",
+    "zh-CN": "全屏查看",
+    "ja": "全画面表示"
+  },
+  "diagram_retrying": {
+    "en": "Retrying render…",
+    "zh-CN": "正在重新渲染…",
+    "ja": "再レンダリング中…"
+  },
+  "effort_short_high": {
+    "en": "High",
+    "zh-CN": "高",
+    "ja": "高"
+  },
+  "effort_short_low": {
+    "en": "Low",
+    "zh-CN": "低",
+    "ja": "低"
+  },
+  "effort_short_max": {
+    "en": "Max",
+    "zh-CN": "最大",
+    "ja": "最大"
+  },
+  "effort_short_medium": {
+    "en": "Med",
+    "zh-CN": "中",
+    "ja": "中"
+  },
+  "effort_short_off": {
+    "en": "Off",
+    "zh-CN": "关",
+    "ja": "オフ"
+  },
+  "effort_short_xhigh": {
+    "en": "XHigh",
+    "zh-CN": "极高",
+    "ja": "極高"
+  },
+  "goal_dismiss_confirm_message": {
+    "en": "The goal will keep running in the background.",
+    "zh-CN": "隐藏后目标仍会在后台继续运行。",
+    "ja": "非表示にしてもゴールはバックグラウンドで継続します。"
+  },
+  "goal_dismiss_confirm_title": {
+    "en": "Hide goal banner?",
+    "zh-CN": "隐藏目标横幅？",
+    "ja": "ゴールバナーを非表示にしますか？"
+  },
+  "goal_dismiss_toast": {
+    "en": "Goal banner hidden (still running)",
+    "zh-CN": "已隐藏目标横幅（后台继续运行）",
+    "ja": "ゴールバナーを非表示にしました（実行継続）"
+  },
+  "goal_stop_confirm_message": {
+    "en": "This will cancel the running goal.",
+    "zh-CN": "将取消当前正在运行的目标任务。",
+    "ja": "実行中のゴールをキャンセルします。"
+  },
+  "goal_stop_confirm_title": {
+    "en": "Stop goal run?",
+    "zh-CN": "停止目标执行？",
+    "ja": "ゴール実行を停止しますか？"
+  },
+  "goal_verify_exit_code": {
+    "en": "Verify exit %d",
+    "zh-CN": "校验退出码 %d",
+    "ja": "検証終了コード %d"
+  },
+  "plan_dismiss_confirm_message": {
+    "en": "Your unsaved edits and feedback will be lost.",
+    "zh-CN": "未保存的计划编辑与修改意见将会丢失。",
+    "ja": "未保存の編集とフィードバックは失われます。"
+  },
+  "plan_dismiss_confirm_title": {
+    "en": "Discard plan edits?",
+    "zh-CN": "放弃计划修改？",
+    "ja": "計画の編集を破棄しますか？"
+  },
+  "plan_edited_badge": {
+    "en": "Edited",
+    "zh-CN": "已编辑",
+    "ja": "編集済み"
+  },
+  "plan_request_changes_hint": {
+    "en": "Add feedback or edit the plan first",
+    "zh-CN": "请先填写修改意见或编辑计划",
+    "ja": "先にフィードバックを入力するか計画を編集してください"
+  },
+  "queue_count_label": {
+    "en": "Queued (%d)",
+    "zh-CN": "待发送队列（%d）",
+    "ja": "送信キュー（%d）"
+  },
+  "queue_remove_confirm_message": {
+    "en": "Any attached draft files in this queued message will also be removed.",
+    "zh-CN": "该排队消息及附带的草稿文件将被移除。",
+    "ja": "このメッセージと添付ドラフトファイルが削除されます。"
+  },
+  "queue_remove_confirm_title": {
+    "en": "Remove queued message?",
+    "zh-CN": "移除排队消息？",
+    "ja": "キュー内のメッセージを削除しますか？"
+  },
+  "search_scope_all_hosts": {
+    "en": "All Hosts",
+    "zh-CN": "全部主机",
+    "ja": "すべてのホスト"
+  },
+  "search_scope_current_chat": {
+    "en": "This Chat",
+    "zh-CN": "当前对话",
+    "ja": "この会話"
+  },
+  "slash_copied_toast": {
+    "en": "Copied last reply",
+    "zh-CN": "已复制最新回复",
+    "ja": "最新の返信をコピーしました"
+  },
+  "slash_fast_toggled_toast": {
+    "en": "Fast mode updated",
+    "zh-CN": "已切换极速模式",
+    "ja": "高速モードを切り替えました"
+  },
+  "slash_unsupported_toast": {
+    "en": "Command %s is not available here",
+    "zh-CN": "当前暂不支持 %s 指令",
+    "ja": "コマンド %s はここでは利用できません"
+  },
+  "stage_activity_awaiting_subagents_plural": {
+    "en": "%d subagents waiting for approval",
+    "zh-CN": "%d 个子代理等待审批",
+    "ja": "%d 件のサブエージェントが承認待ち"
+  },
+  "stage_activity_running_subagents_plural": {
+    "en": "%d subagents running",
+    "zh-CN": "%d 个子代理运行中",
+    "ja": "%d 件のサブエージェントが実行中"
+  },
+  "stage_activity_timers_plural": {
+    "en": "%d timers armed",
+    "zh-CN": "%d 个定时器等待中",
+    "ja": "%d 件のタイマー待機中"
+  },
+  "stage_anchor_not_supported": {
+    "en": "In-page anchor link not supported",
+    "zh-CN": "暂不支持页内锚点跳转",
+    "ja": "ページ内アンカーリンクは未対応です"
+  },
+  "stage_code_collapse": {
+    "en": "Collapse code",
+    "zh-CN": "收起代码",
+    "ja": "コードを折りたたむ"
+  },
+  "stage_collapse_output": {
+    "en": "Show less",
+    "zh-CN": "收起",
+    "ja": "折りたたむ"
+  },
+  "stage_diff_more_lines": {
+    "en": "+%d more lines",
+    "zh-CN": "还有 %d 行未显示",
+    "ja": "他 %d 行"
+  },
+  "stage_hide_earlier_steps": {
+    "en": "Hide earlier steps",
+    "zh-CN": "收起更早步骤",
+    "ja": "以前のステップを隠す"
+  },
+  "stage_image_too_large_short": {
+    "en": "Too large",
+    "zh-CN": "图片过大",
+    "ja": "サイズ超過"
+  },
+  "stage_open_subagent": {
+    "en": "Open Subagent",
+    "zh-CN": "查看子代理",
+    "ja": "サブエージェントを開く"
+  },
+  "stage_output_truncated_hint": {
+    "en": "Preview truncated (%d chars total)",
+    "zh-CN": "预览已截断（共 %d 字符）",
+    "ja": "プレビュー省略（全 %d 文字）"
+  },
+  "stage_quoted_reply_toast": {
+    "en": "Quoted reply into composer",
+    "zh-CN": "已引用回复到输入框",
+    "ja": "返信を入力欄に引用しました"
+  },
+  "stage_quoted_text_toast": {
+    "en": "Quoted selection into composer",
+    "zh-CN": "已引用所选内容到输入框",
+    "ja": "選択範囲を入力欄に引用しました"
+  },
+  "stage_rewind_failed": {
+    "en": "Failed to rewind session",
+    "zh-CN": "撤回失败，请重试",
+    "ja": "巻き戻しに失敗しました"
+  },
+  "stage_rewind_preview_turns": {
+    "en": "Will undo %d turn(s) and discard later messages.",
+    "zh-CN": "将撤回 %d 个回合及其后的消息。",
+    "ja": "%d ターンとそれ以降のメッセージを取り消します。"
+  },
+  "stage_session_empty": {
+    "en": "No messages yet",
+    "zh-CN": "暂无消息",
+    "ja": "メッセージはまだありません"
+  },
+  "stage_session_loading": {
+    "en": "Loading conversation…",
+    "zh-CN": "正在加载对话…",
+    "ja": "会話を読み込み中…"
+  },
+  "stage_show_full_output": {
+    "en": "Show all",
+    "zh-CN": "显示全部",
+    "ja": "すべて表示"
+  },
+  "stage_table_dimensions": {
+    "en": "%d × %d",
+    "zh-CN": "%d × %d",
+    "ja": "%d × %d"
+  },
+  "stage_table_fullscreen": {
+    "en": "Table",
+    "zh-CN": "表格",
+    "ja": "テーブル"
+  },
+  "voice_interrupted": {
+    "en": "Voice recognition interrupted",
+    "zh-CN": "语音识别已中断",
+    "ja": "音声認識が中断されました"
+  },
+  "voice_permission_denied": {
+    "en": "Microphone permission denied",
+    "zh-CN": "未授予麦克风权限",
+    "ja": "マイク権限が拒否されました"
+  },
+  "voice_unavailable": {
+    "en": "Voice dictation unavailable on this device",
+    "zh-CN": "当前设备暂不支持语音输入",
+    "ja": "この端末では音声入力を利用できません"
   }
 }

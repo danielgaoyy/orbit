@@ -45,8 +45,24 @@
       "value": "高速モード：オン"
     },
     {
+      "name": "a11y_fork_menu_hint",
+      "value": "フォークオプションメニューを開きます"
+    },
+    {
+      "name": "a11y_header_badge_active",
+      "value": "実行中のサブエージェントがあります"
+    },
+    {
+      "name": "a11y_header_badge_attention",
+      "value": "承認待ちがあります"
+    },
+    {
       "name": "a11y_hide_line_numbers",
       "value": "行番号を非表示"
+    },
+    {
+      "name": "a11y_model_selector",
+      "value": "モデル: %s"
     },
     {
       "name": "a11y_move_queued_prompt_down",
@@ -73,12 +89,24 @@
       "value": "前の保留中の確認へ"
     },
     {
+      "name": "a11y_preview_item",
+      "value": "%s をプレビュー"
+    },
+    {
       "name": "a11y_queue_prompt",
       "value": "プロンプトを送信またはキュー追加"
     },
     {
+      "name": "a11y_remove_item",
+      "value": "%s を削除"
+    },
+    {
       "name": "a11y_remove_queued_prompt",
       "value": "キューのプロンプトを削除"
+    },
+    {
+      "name": "a11y_remove_slash_directive",
+      "value": "%s コマンドを削除"
     },
     {
       "name": "a11y_scroll_latest_message",
@@ -87,6 +115,10 @@
     {
       "name": "a11y_scroll_latest_streaming",
       "value": "最新のストリーミング出力へ移動"
+    },
+    {
+      "name": "a11y_send_long_press_hint",
+      "value": "長押しで誘導・キュー・停止を選択"
     },
     {
       "name": "a11y_show_line_numbers",
@@ -99,6 +131,18 @@
     {
       "name": "a11y_stage_project",
       "value": "プロジェクト：%s"
+    },
+    {
+      "name": "a11y_state_collapsed",
+      "value": "折りたたみ中"
+    },
+    {
+      "name": "a11y_state_expanded",
+      "value": "展開中"
+    },
+    {
+      "name": "a11y_steer_prompt",
+      "value": "実行中のターンを誘導"
     },
     {
       "name": "a11y_stop_agent",
@@ -263,6 +307,18 @@
     {
       "name": "approval_viewDiff",
       "value": "Diff を表示"
+    },
+    {
+      "name": "archive_confirm_message",
+      "value": "このセッションは実行中・承認待ち、または未送信の下書きがあります。後でアーカイブから復元できます。"
+    },
+    {
+      "name": "archive_confirm_title",
+      "value": "会話をアーカイブしますか？"
+    },
+    {
+      "name": "archive_done_toast",
+      "value": "会話をアーカイブしました"
     },
     {
       "name": "archived_delete_a11y",
@@ -1761,6 +1817,14 @@
       "value": "写真"
     },
     {
+      "name": "composer_autocomplete_empty",
+      "value": "一致する項目がありません"
+    },
+    {
+      "name": "composer_autocomplete_searching",
+      "value": "検索中…"
+    },
+    {
       "name": "composer_delivery_header",
       "value": "送信モード"
     },
@@ -1789,6 +1853,10 @@
       "value": "キュー待機中"
     },
     {
+      "name": "composer_draft_truncated_toast",
+      "value": "下書きが長すぎるため上限に合わせて省略しました"
+    },
+    {
       "name": "composer_editQueuedAria",
       "value": "キュー内のメッセージを編集"
     },
@@ -1799,6 +1867,22 @@
     {
       "name": "composer_imageCountOne",
       "value": "画像 1 件"
+    },
+    {
+      "name": "composer_loading_files",
+      "value": "ワークスペースファイルを読み込み中…"
+    },
+    {
+      "name": "composer_no_matches_query",
+      "value": "一致するファイルがありません"
+    },
+    {
+      "name": "composer_offline_label",
+      "value": "オフライン"
+    },
+    {
+      "name": "composer_paste_failed_toast",
+      "value": "クリップボード画像を読み取れません"
     },
     {
       "name": "composer_perm_accept_edits_hint",
@@ -1825,8 +1909,16 @@
       "value": "実行権限"
     },
     {
+      "name": "composer_picker_failed_toast",
+      "value": "ピッカーを開けませんでした"
+    },
+    {
       "name": "composer_placeholder",
       "value": "質問や指示を入力、@ で参照、/ で操作"
+    },
+    {
+      "name": "composer_plan_placeholder",
+      "value": "計画したい内容を入力…"
     },
     {
       "name": "composer_plan_progress",
@@ -1839,6 +1931,14 @@
     {
       "name": "composer_queue_waiting",
       "value": "待機中"
+    },
+    {
+      "name": "composer_select_host_toast",
+      "value": "先にホストを選択してください"
+    },
+    {
+      "name": "composer_staging_wait_toast",
+      "value": "添付ファイルをアップロード中です…"
     },
     {
       "name": "composer_steerAction",
@@ -1922,15 +2022,27 @@
     },
     {
       "name": "context_occupancy_compact",
-      "value": "/compact で圧縮"
+      "value": "コンテキストを圧縮"
     },
     {
       "name": "context_occupancy_compact_now",
-      "value": "今すぐ /compact で圧縮"
+      "value": "今すぐコンテキストを圧縮"
     },
     {
       "name": "context_occupancy_compacting",
       "value": "圧縮中…"
+    },
+    {
+      "name": "context_occupancy_error_hint",
+      "value": "ホストからコンテキスト使用量を取得できませんでした。"
+    },
+    {
+      "name": "context_occupancy_loading",
+      "value": "コンテキスト読み込み中…"
+    },
+    {
+      "name": "context_occupancy_stale",
+      "value": "前回の記録"
     },
     {
       "name": "context_occupancy_title",
@@ -1939,6 +2051,10 @@
     {
       "name": "context_occupancy_tokens_ratio",
       "value": "%1$s / %2$s トークン"
+    },
+    {
+      "name": "context_occupancy_unavailable",
+      "value": "コンテキストを取得できません"
     },
     {
       "name": "context_picker_attach_action",
@@ -2021,8 +2137,20 @@
       "value": "ツール出力"
     },
     {
+      "name": "decision_collapse_command",
+      "value": "折りたたむ"
+    },
+    {
       "name": "decision_custom_answer_placeholder",
       "value": "カスタム回答を入力…"
+    },
+    {
+      "name": "decision_guardian_banner",
+      "value": "Guardian · %s リスク（%s）"
+    },
+    {
+      "name": "decision_inspect_command",
+      "value": "コマンド全体を表示"
     },
     {
       "name": "decision_inspect_full_command",
@@ -2073,6 +2201,10 @@
       "value": "図を全画面で見る"
     },
     {
+      "name": "diagram_open_lightbox_hint",
+      "value": "全画面表示"
+    },
+    {
       "name": "diagram_preview_unavailable",
       "value": "コード表示 · 図のプレビューは利用できません"
     },
@@ -2087,6 +2219,10 @@
     {
       "name": "diagram_rendering",
       "value": "%s をレンダリング中…"
+    },
+    {
+      "name": "diagram_retrying",
+      "value": "再レンダリング中…"
     },
     {
       "name": "diagram_tab_code",
@@ -2211,6 +2347,30 @@
     {
       "name": "effort_off",
       "value": "オフ"
+    },
+    {
+      "name": "effort_short_high",
+      "value": "高"
+    },
+    {
+      "name": "effort_short_low",
+      "value": "低"
+    },
+    {
+      "name": "effort_short_max",
+      "value": "最大"
+    },
+    {
+      "name": "effort_short_medium",
+      "value": "中"
+    },
+    {
+      "name": "effort_short_off",
+      "value": "オフ"
+    },
+    {
+      "name": "effort_short_xhigh",
+      "value": "極高"
     },
     {
       "name": "effort_ultra",
@@ -2729,6 +2889,18 @@
       "value": "作業ツリー"
     },
     {
+      "name": "goal_dismiss_confirm_message",
+      "value": "非表示にしてもゴールはバックグラウンドで継続します。"
+    },
+    {
+      "name": "goal_dismiss_confirm_title",
+      "value": "ゴールバナーを非表示にしますか？"
+    },
+    {
+      "name": "goal_dismiss_toast",
+      "value": "ゴールバナーを非表示にしました（実行継続）"
+    },
+    {
       "name": "goal_shelf_criteria_label",
       "value": "完了条件（1 行につき 1 件）"
     },
@@ -2743,6 +2915,18 @@
     {
       "name": "goal_shelf_status_complete",
       "value": "ゴール完了"
+    },
+    {
+      "name": "goal_stop_confirm_message",
+      "value": "実行中のゴールをキャンセルします。"
+    },
+    {
+      "name": "goal_stop_confirm_title",
+      "value": "ゴール実行を停止しますか？"
+    },
+    {
+      "name": "goal_verify_exit_code",
+      "value": "検証終了コード %d"
     },
     {
       "name": "handoff_allow_three_way",
@@ -3181,8 +3365,20 @@
       "value": "却下"
     },
     {
+      "name": "plan_dismiss_confirm_message",
+      "value": "未保存の編集とフィードバックは失われます。"
+    },
+    {
+      "name": "plan_dismiss_confirm_title",
+      "value": "計画の編集を破棄しますか？"
+    },
+    {
       "name": "plan_edit_markdown",
       "value": "プラン編集"
+    },
+    {
+      "name": "plan_edited_badge",
+      "value": "編集済み"
     },
     {
       "name": "plan_feedback_placeholder",
@@ -3195,6 +3391,10 @@
     {
       "name": "plan_request_changes",
       "value": "修正を依頼"
+    },
+    {
+      "name": "plan_request_changes_hint",
+      "value": "先にフィードバックを入力するか計画を編集してください"
     },
     {
       "name": "plan_review_title",
@@ -3223,6 +3423,18 @@
     {
       "name": "push_title",
       "value": "Push Kit と通知"
+    },
+    {
+      "name": "queue_count_label",
+      "value": "送信キュー（%d）"
+    },
+    {
+      "name": "queue_remove_confirm_message",
+      "value": "このメッセージと添付ドラフトファイルが削除されます。"
+    },
+    {
+      "name": "queue_remove_confirm_title",
+      "value": "キュー内のメッセージを削除しますか？"
     },
     {
       "name": "router_agent_ready_badge",
@@ -3375,6 +3587,14 @@
     {
       "name": "search_remote_action",
       "value": "リモートホストも検索"
+    },
+    {
+      "name": "search_scope_all_hosts",
+      "value": "すべてのホスト"
+    },
+    {
+      "name": "search_scope_current_chat",
+      "value": "この会話"
     },
     {
       "name": "search_subtitle_hits",
@@ -4905,7 +5125,23 @@
       "value": "未保存の変更を破棄しますか？"
     },
     {
+      "name": "slash_copied_toast",
+      "value": "最新の返信をコピーしました"
+    },
+    {
+      "name": "slash_fast_toggled_toast",
+      "value": "高速モードを切り替えました"
+    },
+    {
+      "name": "slash_unsupported_toast",
+      "value": "コマンド %s はここでは利用できません"
+    },
+    {
       "name": "stage_activity_awaiting_subagents",
+      "value": "%d 件のサブエージェントが承認待ち"
+    },
+    {
+      "name": "stage_activity_awaiting_subagents_plural",
       "value": "%d 件のサブエージェントが承認待ち"
     },
     {
@@ -4917,12 +5153,32 @@
       "value": "%d 件のサブエージェントが実行中"
     },
     {
+      "name": "stage_activity_running_subagents_plural",
+      "value": "%d 件のサブエージェントが実行中"
+    },
+    {
       "name": "stage_activity_timers",
       "value": "%d 件のタイマー待機中"
     },
     {
+      "name": "stage_activity_timers_plural",
+      "value": "%d 件のタイマー待機中"
+    },
+    {
+      "name": "stage_anchor_not_supported",
+      "value": "ページ内アンカーリンクは未対応です"
+    },
+    {
       "name": "stage_browse_directories",
       "value": "ディレクトリを参照…"
+    },
+    {
+      "name": "stage_code_collapse",
+      "value": "コードを折りたたむ"
+    },
+    {
+      "name": "stage_collapse_output",
+      "value": "折りたたむ"
     },
     {
       "name": "stage_context_compacted",
@@ -4961,6 +5217,10 @@
       "value": "完了"
     },
     {
+      "name": "stage_diff_more_lines",
+      "value": "他 %d 行"
+    },
+    {
       "name": "stage_discover_local_daemon",
       "value": "ローカルデーモンを検出"
     },
@@ -4989,8 +5249,16 @@
       "value": "%s より"
     },
     {
+      "name": "stage_hide_earlier_steps",
+      "value": "以前のステップを隠す"
+    },
+    {
       "name": "stage_image_gallery_counter",
       "value": "%d / %d"
+    },
+    {
+      "name": "stage_image_too_large_short",
+      "value": "サイズ超過"
     },
     {
       "name": "stage_interrupt_and_continue",
@@ -5025,6 +5293,14 @@
       "value": "ホストはオフラインです · 再接続時に同期されます"
     },
     {
+      "name": "stage_open_subagent",
+      "value": "サブエージェントを開く"
+    },
+    {
+      "name": "stage_output_truncated_hint",
+      "value": "プレビュー省略（全 %d 文字）"
+    },
+    {
       "name": "stage_pair_first_host_body",
       "value": "LAN、SSH、または E2EE Noise Relay 経由でワークステーション、Linux 開発機、Mac mini 上の orbit daemon に接続します。"
     },
@@ -5041,6 +5317,14 @@
       "value": "%s をプレビュー"
     },
     {
+      "name": "stage_quoted_reply_toast",
+      "value": "返信を入力欄に引用しました"
+    },
+    {
+      "name": "stage_quoted_text_toast",
+      "value": "選択範囲を入力欄に引用しました"
+    },
+    {
       "name": "stage_reconnecting_banner",
       "value": "ホストへ再接続中…"
     },
@@ -5053,12 +5337,20 @@
       "value": "確認"
     },
     {
+      "name": "stage_rewind_failed",
+      "value": "巻き戻しに失敗しました"
+    },
+    {
       "name": "stage_rewind_message",
       "value": "このメッセージの直前まで会話を巻き戻し、元の入力を入力欄に戻します。"
     },
     {
       "name": "stage_rewind_messages_only",
       "value": "メッセージのみ戻す"
+    },
+    {
+      "name": "stage_rewind_preview_turns",
+      "value": "%d ターンとそれ以降のメッセージを取り消します。"
     },
     {
       "name": "stage_rewind_restore_files",
@@ -5069,12 +5361,24 @@
       "value": "このメッセージまで元に戻しますか？"
     },
     {
+      "name": "stage_session_empty",
+      "value": "メッセージはまだありません"
+    },
+    {
+      "name": "stage_session_loading",
+      "value": "会話を読み込み中…"
+    },
+    {
       "name": "stage_show_earlier_step",
       "value": "前の 1 ステップを表示"
     },
     {
       "name": "stage_show_earlier_steps",
       "value": "前の %d ステップを表示"
+    },
+    {
+      "name": "stage_show_full_output",
+      "value": "すべて表示"
     },
     {
       "name": "stage_show_less",
@@ -5086,7 +5390,15 @@
     },
     {
       "name": "stage_stalled_hint",
-      "value": "2分以上進捗がありません"
+      "value": "90秒以上進捗がありません"
+    },
+    {
+      "name": "stage_table_dimensions",
+      "value": "%d × %d"
+    },
+    {
+      "name": "stage_table_fullscreen",
+      "value": "テーブル"
     },
     {
       "name": "stage_thinking_active",
@@ -5491,6 +5803,18 @@
     {
       "name": "topbar_showOverview",
       "value": "概要を表示"
+    },
+    {
+      "name": "voice_interrupted",
+      "value": "音声認識が中断されました"
+    },
+    {
+      "name": "voice_permission_denied",
+      "value": "マイク権限が拒否されました"
+    },
+    {
+      "name": "voice_unavailable",
+      "value": "この端末では音声入力を利用できません"
     },
     {
       "name": "workspace_archive",

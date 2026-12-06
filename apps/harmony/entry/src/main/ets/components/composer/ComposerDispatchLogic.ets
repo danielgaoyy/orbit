@@ -172,14 +172,30 @@ function isUnicodeWhitespace(ch: string): boolean {
 }
 
 /**
- * Exact port of `apps/desktop/src/lib/composer-input.ts::detectActiveTriggerKind`.
+ * Returns true when `ch` immediately preceding `@` acts as a word/script boundary that can
+ * initiate an `@` mention (whitespace, CJK/kana/hangul text without spaces, fullwidth/ASCII
+ * punctuation), while excluding ASCII email local-part characters (`[A-Za-z0-9._%+-]`),
+ * path slashes (`/`), escapes (`\`), and repeated `@`.
+ */
+function isAtMentionBoundaryChar(ch: string): boolean {
+  if (isUnicodeWhitespace(ch)) {
+    return true;
+  }
+  return !/[A-Za-z0-9._%+\-/@\\]/.test(ch);
+}
+
+/**
  * Inspects only the token immediately to the left of `cursorPos`:
  * - `/` activates ONLY when preceded exclusively by whitespace (never mid-sentence or `\/`).
- * - `@` activates at start-of-input or immediately after any whitespace.
+ * - `@` activates at start-of-input, immediately after any whitespace, or (when
+ *   `allowNonWhitespaceAtBoundary` is `true`, the default for `OmniComposer`) immediately after
+ *   CJK / fullwidth / punctuation characters so `"帮我看看@file"` opens `@` autocomplete without
+ *   false-triggering on emails such as `foo@bar.com`.
  */
 export function detectActiveTriggerAtCaret(
   text: string,
-  cursorPos: number
+  cursorPos: number,
+  allowNonWhitespaceAtBoundary: boolean = true
 ): CaretTriggerMatch | null {
   const end = Math.max(0, Math.min(cursorPos, text.length));
   let hasSlash = false;
@@ -189,7 +205,8 @@ export function detectActiveTriggerAtCaret(
     if (isUnicodeWhitespace(ch)) {
       break;
     }
-    if (i === 0 || isUnicodeWhitespace(text.charAt(i - 1))) {
+    const atWhitespaceBoundary = i === 0 || isUnicodeWhitespace(text.charAt(i - 1));
+    if (atWhitespaceBoundary) {
       if (ch === '/' && !hasSlash) {
         const prefix = text.slice(0, i);
         if (!/\S/.test(prefix)) {
@@ -216,6 +233,21 @@ export function detectActiveTriggerAtCaret(
       }
       break;
     }
+    if (
+      allowNonWhitespaceAtBoundary &&
+      ch === '@' &&
+      !hasAt &&
+      isAtMentionBoundaryChar(text.charAt(i - 1))
+    ) {
+      const query = text.slice(i + 1, end);
+      return {
+        kind: 'mention',
+        startIndex: i,
+        endIndex: end,
+        query: query.toLowerCase(),
+        rawToken: text.slice(i, end)
+      };
+    }
     if (ch === '/') {
       hasSlash = true;
     }
@@ -226,11 +258,15 @@ export function detectActiveTriggerAtCaret(
   return null;
 }
 
+/**
+ * Strict whitespace-boundary trigger classifier matching the shared desktop vector fixture
+ * (`composer-caret-vectors.json`, asserted by `OrbitPr3.test.ets::composerTriggerAt`).
+ */
 export function detectActiveTriggerKind(
   text: string,
   cursorPos: number
 ): 'slash' | 'mention' | null {
-  const match = detectActiveTriggerAtCaret(text, cursorPos);
+  const match = detectActiveTriggerAtCaret(text, cursorPos, false);
   return match !== null ? match.kind : null;
 }
 

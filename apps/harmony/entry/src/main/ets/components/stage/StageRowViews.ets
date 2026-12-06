@@ -1,27 +1,32 @@
-import { UIUtils } from '@kit.ArkUI';
-import { resolveScopedCwd } from '../../model/OrbitTypes';
+import { LengthMetrics, UIUtils } from '@kit.ArkUI';
+import { InlineSpanDto, resolveScopedCwd } from '../../model/OrbitTypes';
+import { OrbitInlineSpanModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitStageRow } from '../../model/viewmodels/OrbitStageRows';
 import { OrbitStageSession } from '../../model/stores/OrbitStageStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitTheme } from '../../theme/OrbitTheme';
+import { resolveJumpToLatestTransition } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
+  OrbitSurfaceModifier,
   OrbitTokens,
   orbitButtonMeta,
   orbitCompactMenu,
   orbitMenuCustomItem,
   orbitNativeMenuOptions,
+  orbitSurface,
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import {
   OrbitBottomScrollSettler,
   OrbitCopyIconButton,
   OrbitIcon,
+  OrbitInsetScrollBar,
   OrbitJumpToBottomButton,
   OrbitMenuActionParams,
   OrbitMenuActionRow,
+  OrbitSpinner,
   dismissHarmonyKeyboard,
   isScrollerTrulyAtBottom,
   isUserInitiatedScrollSource
@@ -38,7 +43,11 @@ import { StageAgentMessageCard } from './StageAgentMessageCard';
 import { StageChangesBar } from './StageChangesBar';
 import {
   RelativeTimestampParts,
-  formatRelativeTimestampParts
+  StepFoldSliceResult,
+  formatRelativeTimestampParts,
+  isThoughtOnlyStepGroup,
+  resolveStepFoldSlice,
+  resolveStepGroupEffectiveExpanded
 } from './StageFoldLogic';
 import { StagePromptBubble } from './StagePromptBubble';
 import { StageStepGroup } from './StageStepGroup';
@@ -60,23 +69,60 @@ const STALL_ACTION_HIT_REGIONS: Array<Rectangle> = [
   { x: 0, y: -2, width: '100%', height: OrbitTokens.HIT_COMPACT }
 ];
 
-let cachedJumpLatestTransition: TransitionEffect | null = null;
+const LOAD_OLDER_PILL_SURFACE_MOD: OrbitSurfaceModifier = orbitSurface(
+  ORBIT_COLOR.overlay,
+  ORBIT_COLOR.hairline,
+  OrbitTokens.HAIRLINE,
+  ShadowStyle.OUTER_DEFAULT_XS
+);
 
-function resolveJumpLatestTransition(reducedMotion: boolean): TransitionEffect {
-  const motion = OrbitTheme.resolveMotion(OrbitTheme.MOTION_UI, reducedMotion);
-  if (motion.duration <= 0) {
-    return TransitionEffect.IDENTITY;
-  }
-  if (cachedJumpLatestTransition === null) {
-    cachedJumpLatestTransition = TransitionEffect.OPACITY.animation({
-      duration: motion.duration,
-      curve: motion.curve
-    });
-  }
-  return cachedJumpLatestTransition;
+const EMPTY_TABLE_HEADER_SPANS: OrbitInlineSpanModel[][] = [];
+
+function isInlineMathSpanDto(sp: InlineSpanDto): boolean {
+  return (
+    (sp.math_ml !== undefined && sp.math_ml !== null && sp.math_ml.length > 0) ||
+    (sp.math_unicode !== undefined && sp.math_unicode !== null && sp.math_unicode.length > 0) ||
+    sp.math_complex === true
+  );
 }
 
-function resolvePlainRowReuseId(row: OrbitStageRow): string {
+function extractRichTableHeaderSpans(headerCells: InlineSpanDto[][]): OrbitInlineSpanModel[][] {
+  if (headerCells.length === 0) {
+    return EMPTY_TABLE_HEADER_SPANS;
+  }
+  let anyRich: boolean = false;
+  for (let c = 0; c < headerCells.length && !anyRich; c++) {
+    const spans: InlineSpanDto[] = headerCells[c];
+    for (let s = 0; s < spans.length; s++) {
+      const sp: InlineSpanDto = spans[s];
+      if (
+        (sp.link_url !== null && sp.link_url.length > 0) ||
+        sp.italic ||
+        sp.strikethrough ||
+        sp.inline_code ||
+        isInlineMathSpanDto(sp)
+      ) {
+        anyRich = true;
+        break;
+      }
+    }
+  }
+  if (!anyRich) {
+    return EMPTY_TABLE_HEADER_SPANS;
+  }
+  const out: OrbitInlineSpanModel[][] = [];
+  for (let c = 0; c < headerCells.length; c++) {
+    const dtoSpans: InlineSpanDto[] = headerCells[c];
+    const cellModels: OrbitInlineSpanModel[] = [];
+    for (let s = 0; s < dtoSpans.length; s++) {
+      cellModels.push(new OrbitInlineSpanModel(`th_${c}_${s}`, dtoSpans[s]));
+    }
+    out.push(cellModels);
+  }
+  return out;
+}
+
+export function resolvePlainRowReuseId(row: OrbitStageRow): string {
   const blk = row.block;
   if (blk === null) {
     return 'md_plain:fallback';
@@ -90,7 +136,52 @@ function resolvePlainRowReuseId(row: OrbitStageRow): string {
   return `md_plain:${blk.kind}`;
 }
 
-function resolveTurnMetaReuseId(row: OrbitStageRow): string {
+export function resolveRichRowReuseId(row: OrbitStageRow): string {
+  const blk = row.block;
+  if (blk === null) {
+    return 'md_rich:paragraph';
+  }
+  if (blk.kind === 'list_item') {
+    if (blk.checked !== null) {
+      return 'md_rich:task';
+    }
+    return blk.ordered ? 'md_rich:ol' : 'md_rich:ul';
+  }
+  return `md_rich:${blk.kind}`;
+}
+
+export function resolveStepGroupReuseId(row: OrbitStageRow): string {
+  if (row.stepItems.length === 0) {
+    return 'step_group:static';
+  }
+  const seg = row.segment;
+  const userExpand: number = seg !== null ? seg.userStepsExpandState : row.turn.userStepsExpandState;
+  const earlierRevealed: boolean =
+    seg !== null ? seg.earlierStepsRevealed : row.turn.earlierStepsRevealed;
+  const isThoughtOnly: boolean =
+    row.stepDisclosureMode !== 'worked' && isThoughtOnlyStepGroup(row.stepItems);
+  const foldSlice: StepFoldSliceResult = resolveStepFoldSlice(
+    row.stepItems,
+    row.stepFoldHint,
+    earlierRevealed
+  );
+  const visibleCount: number = Math.max(0, row.stepItems.length - foldSlice.startIndex);
+  const isSingleThought: boolean =
+    isThoughtOnly && foldSlice.hiddenCount === 0 && visibleCount === 1;
+  if (isSingleThought) {
+    const singleText: string = row.stepItems[foldSlice.startIndex].rawText.trim();
+    if (singleText.length === 0) {
+      return 'step_group:static';
+    }
+  }
+  const expanded: boolean = resolveStepGroupEffectiveExpanded(userExpand, row.stepAutoOpenForError);
+  if (!expanded) {
+    return 'step_group:collapsed';
+  }
+  return isSingleThought ? 'step_group:expanded_thought' : 'step_group:expanded_list';
+}
+
+export function resolveTurnMetaReuseId(row: OrbitStageRow): string {
   return `turn_meta:${row.showChangesBar ? 1 : 0}:${row.showFooter ? 1 : 0}`;
 }
 
@@ -102,6 +193,7 @@ export struct StagePromptRow {
   @Param agentId: string = '';
   @Param cwd: string = '';
   @Param allowRewind: boolean = true;
+  @Event onBeforeCollapse: () => void = (): void => {};
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
@@ -109,6 +201,7 @@ export struct StagePromptRow {
     Column() {
       if (this.row.item !== null) {
         StagePromptBubble({
+          itemModel: this.row.item,
           displayText: this.row.item.displayText,
           slashDirective: this.row.item.slashDirective,
           badges: this.row.item.badges,
@@ -119,7 +212,10 @@ export struct StagePromptRow {
           promptSeq: this.row.item.seq,
           timestampMs: this.row.item.startedAtMs,
           showActions: true,
-          canRewind: this.allowRewind && this.row.item.seq > 0 && !this.row.isTurnActive
+          canRewind: this.allowRewind && this.row.item.seq > 0 && !this.row.isTurnActive,
+          onBeforeCollapse: (): void => {
+            this.onBeforeCollapse();
+          }
         })
           .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       }
@@ -164,6 +260,7 @@ export struct StageAgentMessageRow {
   }
 }
 
+@ReusableV2
 @ComponentV2
 export struct StageStepGroupRow {
   @Param @Require row: OrbitStageRow;
@@ -203,6 +300,17 @@ export struct StageStepGroupRow {
     }
   }
 
+  private handleHideEarlier(): void {
+    const seg = this.row.segment;
+    if (seg !== null) {
+      seg.earlierStepsRevealed = false;
+      seg.earlierStepsAnchorSeq = -1;
+    } else {
+      this.row.turn.earlierStepsRevealed = false;
+      this.row.turn.earlierStepsAnchorSeq = -1;
+    }
+  }
+
   build() {
     Column() {
       StageStepGroup({
@@ -232,11 +340,14 @@ export struct StageStepGroupRow {
         allowInterrupt: this.allowInterrupt,
         crewHostId: this.crewHostId,
         crewAgentId: this.crewAgentId,
-        onToggleStepsExpanded: (nextExpanded: boolean) => {
+        onToggleStepsExpanded: (nextExpanded: boolean): void => {
           this.handleToggleExpanded(nextExpanded);
         },
-        onRevealEarlier: () => {
+        onRevealEarlier: (): void => {
           this.handleRevealEarlier();
+        },
+        onHideEarlier: (): void => {
+          this.handleHideEarlier();
         }
       })
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
@@ -270,16 +381,34 @@ export struct StageMarkdownPlainRow {
           } else if (this.row.block.kind === 'list_item') {
             if (this.row.block.checked !== null) {
               Row({ space: OrbitTokens.SPACE_SM }) {
-                OrbitIcon({
-                  icon: this.row.block.checked === true
-                    ? $r('app.media.ic_lucide_square_check')
-                    : $r('app.media.ic_lucide_square'),
-                  iconSize: 15,
-                  iconColor: this.row.block.checked === true
-                    ? ORBIT_COLOR.statusDirect
-                    : ORBIT_COLOR.fgMuted
-                })
-                  .margin({ top: 4 })
+                Stack({ alignContent: Alignment.Center }) {
+                  // Zero-width prose-line spacer keeps the checkbox vertically centered against
+                  // the first line of text at every font scale (1.0x–2.0x) without top-margin drift.
+                  Text(' ') // i18n-ignore
+                    .fontSize(OrbitTokens.FONT_BODY)
+                    .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                    .width(0)
+                    .accessibilityLevel('no')
+
+                  SymbolGlyph(
+                    this.row.block.checked === true
+                      ? $r('sys.symbol.checkmark_square_fill')
+                      : $r('sys.symbol.square')
+                  )
+                    .fontSize(16)
+                    .minFontScale(1)
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .fontColor([
+                      this.row.block.checked === true
+                        ? ORBIT_COLOR.statusDirect
+                        : ORBIT_COLOR.fgMuted
+                    ])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                    .accessibilityLevel('no')
+                }
+                .flexShrink(0)
+                .accessibilityLevel('no')
 
                 OrbitPlainQuotableText({
                   text: this.row.block.renderedPlainText,
@@ -292,15 +421,17 @@ export struct StageMarkdownPlainRow {
               .width('100%')
               .padding({ left: Math.min(4, Math.max(0, this.row.block.depth)) * OrbitTokens.SPACE_LG })
               .alignItems(VerticalAlign.Top)
+              .accessibilityChecked(this.row.block.checked === true)
             } else if (this.row.block.ordered) {
               Row({ space: 6 }) {
                 Text(`${this.row.block.listIndex}.`)
                   .fontSize(OrbitTokens.FONT_BODY)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(ORBIT_COLOR.fgMuted)
+                  .fontFeature('"tnum" 1')
                   .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
-                  .constraintSize({ minWidth: 18 })
+                  .constraintSize({ minWidth: 24 })
                   .textAlign(TextAlign.End)
                   .flexShrink(0)
 
@@ -323,9 +454,10 @@ export struct StageMarkdownPlainRow {
                   .fontColor(ORBIT_COLOR.fgMuted)
                   .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
-                  .width(12)
+                  .constraintSize({ minWidth: 12 })
                   .textAlign(TextAlign.Center)
                   .flexShrink(0)
+                  .accessibilityLevel('no')
 
                 OrbitPlainQuotableText({
                   text: this.row.block.renderedPlainText,
@@ -352,7 +484,7 @@ export struct StageMarkdownPlainRow {
             .padding({ left: OrbitTokens.SPACE_MD, top: 2, bottom: 2 })
             .border({
               width: { left: 2.5 },
-              color: ORBIT_COLOR.borderStrong
+              color: $r('app.color.orbit_blockquote_bar')
             })
           } else {
             OrbitPlainQuotableText({
@@ -385,11 +517,17 @@ export struct StageMarkdownPlainRow {
   }
 }
 
+@ReusableV2
 @ComponentV2
 export struct StageMarkdownRichRow {
   @Param @Require row: OrbitStageRow;
   @Param hostId: string = '';
   @Param cwd: string = '';
+
+  @Computed
+  get isRowStreaming(): boolean {
+    return this.row.isTurnActive && this.row.item !== null && this.row.item.streaming === true;
+  }
 
   build() {
     Column() {
@@ -407,21 +545,40 @@ export struct StageMarkdownRichRow {
               headingLevel: this.row.block.level > 0 ? this.row.block.level : 2,
               turnIndex: this.row.turn.plainTurnIndex,
               hostId: this.hostId,
-              cwd: this.cwd
+              cwd: this.cwd,
+              isStreaming: this.isRowStreaming
             })
           } else if (this.row.block.kind === 'list_item') {
             if (this.row.block.checked !== null) {
               Row({ space: OrbitTokens.SPACE_SM }) {
-                OrbitIcon({
-                  icon: this.row.block.checked === true
-                    ? $r('app.media.ic_lucide_square_check')
-                    : $r('app.media.ic_lucide_square'),
-                  iconSize: 15,
-                  iconColor: this.row.block.checked === true
-                    ? ORBIT_COLOR.statusDirect
-                    : ORBIT_COLOR.fgMuted
-                })
-                  .margin({ top: 4 })
+                Stack({ alignContent: Alignment.Center }) {
+                  // Zero-width prose-line spacer keeps the checkbox vertically centered against
+                  // the first line of text at every font scale (1.0x–2.0x) without top-margin drift.
+                  Text(' ') // i18n-ignore
+                    .fontSize(OrbitTokens.FONT_BODY)
+                    .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                    .width(0)
+                    .accessibilityLevel('no')
+
+                  SymbolGlyph(
+                    this.row.block.checked === true
+                      ? $r('sys.symbol.checkmark_square_fill')
+                      : $r('sys.symbol.square')
+                  )
+                    .fontSize(16)
+                    .minFontScale(1)
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .fontColor([
+                      this.row.block.checked === true
+                        ? ORBIT_COLOR.statusDirect
+                        : ORBIT_COLOR.fgMuted
+                    ])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                    .accessibilityLevel('no')
+                }
+                .flexShrink(0)
+                .accessibilityLevel('no')
 
                 OrbitQuotableSpanText({
                   rowKey: this.row.rowKey,
@@ -434,22 +591,25 @@ export struct StageMarkdownRichRow {
                   headingLevel: 0,
                   turnIndex: this.row.turn.plainTurnIndex,
                   hostId: this.hostId,
-                  cwd: this.cwd
+                  cwd: this.cwd,
+                  isStreaming: this.isRowStreaming
                 })
                   .layoutWeight(1)
               }
               .width('100%')
               .padding({ left: Math.min(4, Math.max(0, this.row.block.depth)) * OrbitTokens.SPACE_LG })
               .alignItems(VerticalAlign.Top)
+              .accessibilityChecked(this.row.block.checked === true)
             } else if (this.row.block.ordered) {
               Row({ space: 6 }) {
                 Text(`${this.row.block.listIndex}.`)
                   .fontSize(OrbitTokens.FONT_BODY)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(ORBIT_COLOR.fgMuted)
+                  .fontFeature('"tnum" 1')
                   .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
-                  .constraintSize({ minWidth: 18 })
+                  .constraintSize({ minWidth: 24 })
                   .textAlign(TextAlign.End)
                   .flexShrink(0)
 
@@ -464,7 +624,8 @@ export struct StageMarkdownRichRow {
                   headingLevel: 0,
                   turnIndex: this.row.turn.plainTurnIndex,
                   hostId: this.hostId,
-                  cwd: this.cwd
+                  cwd: this.cwd,
+                  isStreaming: this.isRowStreaming
                 })
                   .layoutWeight(1)
               }
@@ -479,9 +640,10 @@ export struct StageMarkdownRichRow {
                   .fontColor(ORBIT_COLOR.fgMuted)
                   .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
-                  .width(12)
+                  .constraintSize({ minWidth: 12 })
                   .textAlign(TextAlign.Center)
                   .flexShrink(0)
+                  .accessibilityLevel('no')
 
                 OrbitQuotableSpanText({
                   rowKey: this.row.rowKey,
@@ -494,7 +656,8 @@ export struct StageMarkdownRichRow {
                   headingLevel: 0,
                   turnIndex: this.row.turn.plainTurnIndex,
                   hostId: this.hostId,
-                  cwd: this.cwd
+                  cwd: this.cwd,
+                  isStreaming: this.isRowStreaming
                 })
                   .layoutWeight(1)
               }
@@ -515,14 +678,15 @@ export struct StageMarkdownRichRow {
                 headingLevel: 0,
                 turnIndex: this.row.turn.plainTurnIndex,
                 hostId: this.hostId,
-                cwd: this.cwd
+                cwd: this.cwd,
+                isStreaming: this.isRowStreaming
               })
             }
             .width('100%')
             .padding({ left: OrbitTokens.SPACE_MD, top: 2, bottom: 2 })
             .border({
               width: { left: 2.5 },
-              color: ORBIT_COLOR.borderStrong
+              color: $r('app.color.orbit_blockquote_bar')
             })
           } else {
             OrbitQuotableSpanText({
@@ -536,7 +700,8 @@ export struct StageMarkdownRichRow {
               headingLevel: 0,
               turnIndex: this.row.turn.plainTurnIndex,
               hostId: this.hostId,
-              cwd: this.cwd
+              cwd: this.cwd,
+              isStreaming: this.isRowStreaming
             })
           }
         }
@@ -555,6 +720,7 @@ export struct StageMarkdownRichRow {
   }
 }
 
+@ReusableV2
 @ComponentV2
 export struct StageMarkdownCodeRow {
   @Param @Require row: OrbitStageRow;
@@ -569,7 +735,8 @@ export struct StageMarkdownCodeRow {
           rawCodeLines: this.row.block.rawCodeLines,
           lines: this.row.block.codeLines,
           contentKey: this.row.block.contentSig,
-          blockVersion: this.row.block.blockVersion
+          blockVersion: this.row.block.blockVersion,
+          isStreaming: this.row.isTurnActive && this.row.item !== null && this.row.item.streaming === true
         })
           .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       }
@@ -584,23 +751,37 @@ export struct StageMarkdownCodeRow {
   }
 }
 
+@ReusableV2
 @ComponentV2
 export struct StageMarkdownTableRow {
   @Param @Require row: OrbitStageRow;
   @Param hostId: string = '';
   @Param cwd: string = '';
+  @Param inSheet: boolean = false;
+
+  @Computed
+  get richHeaderSpans(): OrbitInlineSpanModel[][] {
+    const blk = this.row.block;
+    if (blk === null || blk.tableContentVersion < 0) {
+      return EMPTY_TABLE_HEADER_SPANS;
+    }
+    return extractRichTableHeaderSpans(blk.tableHeaderSpans);
+  }
 
   build() {
     Column() {
       if (this.row.block !== null) {
         MarkdownTableBox({
+          blockId: this.row.rowKey,
           headers: this.row.block.tableHeaderTexts,
+          headerSpans: this.richHeaderSpans,
           rows: this.row.block.tableRowTexts,
           rowModels: this.row.block.tableRowModels,
           contentVersion: this.row.block.tableContentVersion,
           alignments: this.row.block.tableAlignments,
           hostId: this.hostId,
-          cwd: this.cwd
+          cwd: this.cwd,
+          inSheet: this.inSheet
         })
           .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       }
@@ -629,7 +810,8 @@ export struct StageMarkdownMediaRow {
             diagramSource: this.row.block.rawCode,
             diagramRawCodeLines: this.row.block.rawCodeLines,
             diagramLines: this.row.block.codeLines,
-            diagramContentKey: this.row.block.contentSig
+            diagramContentKey: this.row.block.contentSig,
+            isStreaming: this.row.isTurnActive && this.row.item !== null && this.row.item.streaming === true
           })
             .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         } else if (this.row.block.kind === 'math_block') {
@@ -669,18 +851,27 @@ export struct StageNoticeDividerRow {
       Column() {
         if (this.row.dividerSubKind === 'notice') {
           Row({ space: OrbitTokens.SPACE_SM }) {
-            OrbitIcon({
-              icon: this.row.noticeLevel === 'error' || this.row.noticeLevel === 'warning'
-                ? $r('app.media.ic_lucide_triangle_alert')
-                : $r('app.media.ic_lucide_info'),
-              iconSize: 14,
-              iconColor: this.row.noticeLevel === 'error'
-                ? ORBIT_COLOR.statusDanger
-                : this.row.noticeLevel === 'warning'
-                  ? ORBIT_COLOR.statusWarning
-                  : ORBIT_COLOR.fgMuted
-            })
-              .margin({ top: 2 })
+            Stack({ alignContent: Alignment.Center }) {
+              Text(' ') // i18n-ignore
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .width(0)
+                .accessibilityLevel('no')
+
+              OrbitIcon({
+                icon: this.row.noticeLevel === 'error' || this.row.noticeLevel === 'warning'
+                  ? $r('app.media.ic_lucide_triangle_alert')
+                  : $r('app.media.ic_lucide_info'),
+                iconSize: 14,
+                iconColor: this.row.noticeLevel === 'error'
+                  ? ORBIT_COLOR.statusDanger
+                  : this.row.noticeLevel === 'warning'
+                    ? ORBIT_COLOR.statusWarning
+                    : ORBIT_COLOR.fgMuted
+              })
+                .accessibilityLevel('no')
+            }
+            .flexShrink(0)
+            .accessibilityLevel('no')
 
             Text(this.row.noticeMessage)
               .attributeModifier(
@@ -690,6 +881,7 @@ export struct StageNoticeDividerRow {
                     : ORBIT_COLOR.fgSecondary
                 )
               )
+              .wordBreak(WordBreak.BREAK_WORD)
               .copyOption(CopyOptions.LocalDevice)
               .layoutWeight(1)
           }
@@ -712,13 +904,19 @@ export struct StageNoticeDividerRow {
           .alignItems(VerticalAlign.Top)
         } else if (this.row.dividerSubKind === 'compaction') {
           Row({ space: OrbitTokens.SPACE_SM }) {
-            Divider().color(ORBIT_COLOR.hairline).strokeWidth(OrbitTokens.HAIRLINE).layoutWeight(1)
+            Divider()
+              .color(ORBIT_COLOR.hairline)
+              .strokeWidth(OrbitTokens.HAIRLINE)
+              .constraintSize({ minWidth: OrbitTokens.SPACE_MD })
+              .layoutWeight(1)
             Row({ space: OrbitTokens.SPACE_XS }) {
               OrbitIcon({
                 icon: $r('app.media.ic_lucide_fold_vertical'),
                 iconSize: 12,
                 iconColor: ORBIT_COLOR.fgMuted
               })
+                .flexShrink(0)
+                .accessibilityLevel('no')
               if (
                 this.row.dividerLabel.length > 0 &&
                 this.row.dividerLabel.toLowerCase() !== 'context compacted automatically' &&
@@ -726,37 +924,62 @@ export struct StageNoticeDividerRow {
               ) {
                 Text(this.row.dividerLabel)
                   .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1)
               } else {
                 Text($r('app.string.stage_context_compacted'))
                   .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1)
               }
             }
+            .flexShrink(1)
             .alignItems(VerticalAlign.Center)
-            Divider().color(ORBIT_COLOR.hairline).strokeWidth(OrbitTokens.HAIRLINE).layoutWeight(1)
+            Divider()
+              .color(ORBIT_COLOR.hairline)
+              .strokeWidth(OrbitTokens.HAIRLINE)
+              .constraintSize({ minWidth: OrbitTokens.SPACE_MD })
+              .layoutWeight(1)
           }
           .width('100%')
           .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
           .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
         } else if (this.row.dividerSubKind === 'wakeup') {
           Row({ space: OrbitTokens.SPACE_SM }) {
-            Divider().color(ORBIT_COLOR.hairline).strokeWidth(OrbitTokens.HAIRLINE).layoutWeight(1)
+            Divider()
+              .color(ORBIT_COLOR.hairline)
+              .strokeWidth(OrbitTokens.HAIRLINE)
+              .constraintSize({ minWidth: OrbitTokens.SPACE_MD })
+              .layoutWeight(1)
             Row({ space: OrbitTokens.SPACE_XS }) {
               OrbitIcon({
                 icon: $r('app.media.ic_lucide_rotate_cw'),
                 iconSize: 11,
                 iconColor: ORBIT_COLOR.accentPrimary
               })
+                .flexShrink(0)
+                .accessibilityLevel('no')
               if (
                 this.row.dividerLabel.length > 0 &&
                 this.row.dividerLabel.toLowerCase() !== 'resumed from background task'
               ) {
                 Text(this.row.dividerLabel)
                   .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1)
               } else {
                 Text($r('app.string.stage_resumed_background'))
                   .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1)
               }
             }
+            .flexShrink(1)
             .padding({
               left: OrbitTokens.SPACE_SM,
               right: OrbitTokens.SPACE_SM,
@@ -767,18 +990,25 @@ export struct StageNoticeDividerRow {
             .borderRadius(999)
             .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
             .alignItems(VerticalAlign.Center)
-            Divider().color(ORBIT_COLOR.hairline).strokeWidth(OrbitTokens.HAIRLINE).layoutWeight(1)
+            Divider()
+              .color(ORBIT_COLOR.hairline)
+              .strokeWidth(OrbitTokens.HAIRLINE)
+              .constraintSize({ minWidth: OrbitTokens.SPACE_MD })
+              .layoutWeight(1)
           }
           .width('100%')
           .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
           .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
         } else if (this.row.dividerSubKind === 'working') {
           Row({ space: OrbitTokens.SPACE_SM }) {
             OrbitIcon({
               icon: $r('app.media.ic_lucide_brain'),
               iconSize: 13,
-              iconColor: $r('app.color.icon_tertiary')
+              iconColor: ORBIT_COLOR.fgMuted
             })
+              .flexShrink(0)
+              .accessibilityLevel('no')
             if (this.row.dividerLabel.length > 0) {
               Text(this.row.dividerLabel)
                 .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
@@ -789,19 +1019,28 @@ export struct StageNoticeDividerRow {
           }
           .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
           .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
         } else if (this.row.dividerSubKind === 'stall') {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Row({ space: OrbitTokens.SPACE_SM }) {
               Stack({ alignContent: Alignment.Center }) {
+                // Zero-width meta-line spacer keeps the alert icon aligned with line 1 at 1.0x–1.45x.
+                Text(' ') // i18n-ignore
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                  .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                  .width(0)
+                  .accessibilityLevel('no')
+
                 OrbitIcon({
                   icon: $r('app.media.ic_lucide_triangle_alert'),
                   iconSize: 13,
                   iconColor: ORBIT_COLOR.statusWarning
                 })
+                  .accessibilityLevel('no')
               }
               .width(14)
-              .height(OrbitTokens.LINE_HEIGHT_META)
               .flexShrink(0)
+              .accessibilityLevel('no')
 
               Text($r('app.string.stage_stalled_hint'))
                 .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
@@ -812,6 +1051,7 @@ export struct StageNoticeDividerRow {
             }
             .width('100%')
             .alignItems(VerticalAlign.Top)
+            .accessibilityGroup(true)
 
             if (this.allowInterrupt) {
               Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
@@ -921,7 +1161,7 @@ export struct StageTurnMetaRow {
   @Builder
   private renderForkMenu() {
     Menu() {
-      MenuItem(() => {
+      MenuItem((): void => {
         this.renderMenuAction({
           icon: $r('app.media.ic_lucide_git_fork'),
           iconColor: ORBIT_COLOR.iconPrimary,
@@ -929,12 +1169,16 @@ export struct StageTurnMetaRow {
         });
       })
         .attributeModifier(orbitMenuCustomItem())
+        .enabled(!this.store.isForkingSession)
         .onClick((): void => {
+          if (this.store.isForkingSession) {
+            return;
+          }
           this.store.triggerHapticPreset('selection');
           void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), false);
         })
 
-      MenuItem(() => {
+      MenuItem((): void => {
         this.renderMenuAction({
           icon: $r('app.media.ic_lucide_git_branch'),
           iconColor: ORBIT_COLOR.iconPrimary,
@@ -942,7 +1186,11 @@ export struct StageTurnMetaRow {
         });
       })
         .attributeModifier(orbitMenuCustomItem())
+        .enabled(!this.store.isForkingSession)
         .onClick((): void => {
+          if (this.store.isForkingSession) {
+            return;
+          }
           this.store.triggerHapticPreset('selection');
           void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), true);
         })
@@ -1013,37 +1261,71 @@ export struct StageTurnMetaRow {
 
                 if (this.allowFork && this.row.footerShowFork) {
                   if (this.canForkWorktree) {
-                    Button({ type: ButtonType.Circle, stateEffect: true }) {
-                      OrbitIcon({
-                        icon: $r('app.media.ic_lucide_git_fork'),
-                        iconSize: 14,
-                        iconColor: ORBIT_COLOR.fgMuted
-                      })
+                    Button({ type: ButtonType.Capsule, stateEffect: !this.store.isForkingSession }) {
+                      if (this.store.isForkingSession) {
+                        OrbitSpinner({
+                          spinnerSize: 13,
+                          tone: 'muted'
+                        })
+                      } else {
+                        Row({ space: 2 }) {
+                          OrbitIcon({
+                            icon: $r('app.media.ic_lucide_git_fork'),
+                            iconSize: 14,
+                            iconColor: ORBIT_COLOR.fgMuted
+                          })
+                            .accessibilityLevel('no')
+                          SymbolGlyph($r('sys.symbol.chevron_down'))
+                            .fontSize(9)
+                            .minFontScale(1)
+                            .maxFontScale(1)
+                            .fontColor([ORBIT_COLOR.fgMuted])
+                            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                            .accessibilityLevel('no')
+                        }
+                        .alignItems(VerticalAlign.Center)
+                      }
                     }
-                    .width(OrbitTokens.CONTROL_SM)
+                    .constraintSize({ minWidth: OrbitTokens.CONTROL_SM })
                     .height(OrbitTokens.CONTROL_SM)
                     .responseRegion(FOOTER_ACTION_HIT_REGION)
-                    .padding(0)
+                    .padding({ left: 5, right: 4 })
                     .backgroundColor(Color.Transparent)
-                    .hoverEffect(HoverEffect.Highlight)
+                    .enabled(!this.store.isForkingSession)
+                    .opacity(this.store.isForkingSession ? 0.55 : 1.0)
+                    .hoverEffect(this.store.isForkingSession ? HoverEffect.None : HoverEffect.Highlight)
                     .accessibilityText($r('app.string.topbar_forkConversation'))
+                    .accessibilityDescription($r('app.string.a11y_fork_menu_hint'))
                     .bindMenu(this.renderForkMenu(), orbitNativeMenuOptions(Placement.BottomLeft))
                   } else {
-                    Button({ type: ButtonType.Circle, stateEffect: true }) {
-                      OrbitIcon({
-                        icon: $r('app.media.ic_lucide_git_fork'),
-                        iconSize: 14,
-                        iconColor: ORBIT_COLOR.fgMuted
-                      })
+                    Button({ type: ButtonType.Circle, stateEffect: !this.store.isForkingSession }) {
+                      if (this.store.isForkingSession) {
+                        OrbitSpinner({
+                          spinnerSize: 13,
+                          tone: 'muted'
+                        })
+                      } else {
+                        OrbitIcon({
+                          icon: $r('app.media.ic_lucide_git_fork'),
+                          iconSize: 14,
+                          iconColor: ORBIT_COLOR.fgMuted
+                        })
+                          .accessibilityLevel('no')
+                      }
                     }
                     .width(OrbitTokens.CONTROL_SM)
                     .height(OrbitTokens.CONTROL_SM)
                     .responseRegion(FOOTER_ACTION_HIT_REGION)
                     .padding(0)
                     .backgroundColor(Color.Transparent)
-                    .hoverEffect(HoverEffect.Highlight)
+                    .enabled(!this.store.isForkingSession)
+                    .opacity(this.store.isForkingSession ? 0.55 : 1.0)
+                    .hoverEffect(this.store.isForkingSession ? HoverEffect.None : HoverEffect.Highlight)
                     .accessibilityText($r('app.string.topbar_forkConversation'))
                     .onClick((): void => {
+                      if (this.store.isForkingSession) {
+                        return;
+                      }
                       this.store.triggerHapticPreset('selection');
                       void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), false);
                     })
@@ -1103,6 +1385,8 @@ export struct StageRowItemView {
   @Param allowInterrupt: boolean = true;
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
+  @Param inSheet: boolean = false;
+  @Event onBeforeCollapse: () => void = (): void => {};
 
   build() {
     if (this.row.kind === 'user_prompt') {
@@ -1111,7 +1395,10 @@ export struct StageRowItemView {
         hostId: this.hostId,
         agentId: this.agentId,
         cwd: this.cwd,
-        allowRewind: this.allowRewind
+        allowRewind: this.allowRewind,
+        onBeforeCollapse: (): void => {
+          this.onBeforeCollapse();
+        }
       })
         .reuse({ reuseId: (): string => 'user_prompt' })
     } else if (this.row.kind === 'agent_msg') {
@@ -1131,20 +1418,25 @@ export struct StageRowItemView {
         crewHostId: this.crewHostId,
         crewAgentId: this.crewAgentId
       })
+        .reuse({ reuseId: (): string => resolveStepGroupReuseId(this.row) })
     } else if (this.row.kind === 'md_rich') {
       StageMarkdownRichRow({
         row: this.row,
         hostId: this.hostId,
         cwd: this.cwd
       })
+        .reuse({ reuseId: (): string => resolveRichRowReuseId(this.row) })
     } else if (this.row.kind === 'md_code') {
       StageMarkdownCodeRow({ row: this.row })
+        .reuse({ reuseId: (): string => 'md_code' })
     } else if (this.row.kind === 'md_table') {
       StageMarkdownTableRow({
         row: this.row,
         hostId: this.hostId,
-        cwd: this.cwd
+        cwd: this.cwd,
+        inSheet: this.inSheet
       })
+        .reuse({ reuseId: (): string => 'md_table' })
     } else if (this.row.kind === 'md_media') {
       StageMarkdownMediaRow({ row: this.row })
     } else if (this.row.kind === 'notice_divider') {
@@ -1188,8 +1480,13 @@ export struct StageScopedRowsList {
   @Param allowInterrupt: boolean = true;
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
+  @Param inSheet: boolean = false;
+  @Param jumpButtonBottomOffsetVp: number = 0;
 
   @Local private showJumpToLatestBtn: boolean = false;
+  @Local private isScrollBarScrubbing: boolean = false;
+  @Local private showLoadOlderBar: boolean = false;
+  @Local private loadOlderBarAtTopBand: boolean = false;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
 
@@ -1197,9 +1494,17 @@ export struct StageScopedRowsList {
   private isAlive: boolean = false;
   private atBottomEdge: boolean = true;
   private hasUserScrolledUp: boolean = false;
+  private isUserDraggingUpward: boolean = false;
+  private isAutoAnchoringResize: boolean = false;
+  private resizeTimerId: number = -1;
+  private firstVisibleIndex: number = 0;
   private lastVisibleIndex: number = 0;
   private lastViewportHeightVp: number = 0;
   private bottomJumpExpectedScope: string = '';
+  private olderLoadArmedByUserDrag: boolean = false;
+  private lastOlderTriggerAtMs: number = 0;
+  private consecutiveNoProgressOlderLoads: number = 0;
+  private loadOlderGen: number = 0;
   private readonly bottomSettler: OrbitBottomScrollSettler = new OrbitBottomScrollSettler({
     getUIContext: (): UIContext | null => {
       try {
@@ -1218,6 +1523,7 @@ export struct StageScopedRowsList {
         this.isAlive &&
         `${this.scopeKey}::${this.session.key}` === this.bottomJumpExpectedScope &&
         !this.hasUserScrolledUp &&
+        !this.isUserDraggingUpward &&
         this.session.stageRowsDataSource.totalCount() > 0
       );
     },
@@ -1237,12 +1543,25 @@ export struct StageScopedRowsList {
     }
   });
 
+  private clearResizeTimer(): void {
+    if (this.resizeTimerId !== -1) {
+      clearTimeout(this.resizeTimerId);
+      this.resizeTimerId = -1;
+    }
+  }
+
   aboutToAppear(): void {
     this.isAlive = true;
   }
 
   aboutToDisappear(): void {
     this.isAlive = false;
+    this.isScrollBarScrubbing = false;
+    this.isUserDraggingUpward = false;
+    this.isAutoAnchoringResize = false;
+    this.olderLoadArmedByUserDrag = false;
+    this.loadOlderGen += 1;
+    this.clearResizeTimer();
     this.bottomSettler.cancel();
   }
 
@@ -1254,19 +1573,42 @@ export struct StageScopedRowsList {
   @Monitor('session', 'scopeKey')
   onScopeChanged(_mon: IMonitor): void {
     this.bottomSettler.cancel();
+    this.clearResizeTimer();
+    this.isAutoAnchoringResize = false;
+    this.isScrollBarScrubbing = false;
+    this.isUserDraggingUpward = false;
+    this.olderLoadArmedByUserDrag = false;
+    this.lastOlderTriggerAtMs = 0;
+    this.consecutiveNoProgressOlderLoads = 0;
+    this.loadOlderGen += 1;
     this.atBottomEdge = true;
     this.hasUserScrolledUp = false;
+    this.firstVisibleIndex = 0;
     this.lastVisibleIndex = this.lastListItemIndex();
+    this.lastViewportHeightVp = 0;
     this.showJumpToLatestBtn = false;
+    this.showLoadOlderBar = false;
+    this.loadOlderBarAtTopBand = false;
   }
 
   @Monitor('session.commitRevision')
   onSessionCommitted(_mon: IMonitor): void {
-    if (!this.hasUserScrolledUp && this.atBottomEdge && this.session.stageRows.length > 0) {
+    if (
+      !this.hasUserScrolledUp &&
+      this.atBottomEdge &&
+      !this.session.loadingOlder &&
+      this.session.stageRows.length > 0
+    ) {
       this.scrollToBottomSafely(false);
     } else {
       this.syncJumpToLatestVisibility();
     }
+    this.syncLoadOlderBarVisibility();
+  }
+
+  @Monitor('session.hasOlderHistory', 'session.loadingOlder')
+  onOlderHistoryStateChanged(_mon: IMonitor): void {
+    this.syncLoadOlderBarVisibility();
   }
 
   private lastListItemIndex(): number {
@@ -1277,6 +1619,102 @@ export struct StageScopedRowsList {
     // Untracked snapshot for one-shot `List({ initialIndex })` so splicing `stageRows` never
     // subscribes `build()` to `@Trace stageRows` mutations.
     return UIUtils.getTarget<OrbitStageRow[]>(this.session.stageRows).length;
+  }
+
+  private resolvedJumpButtonBottomMarginVp(): number {
+    if (this.jumpButtonBottomOffsetVp > 0) {
+      return this.jumpButtonBottomOffsetVp;
+    }
+    if (this.bottomInsetVp > OrbitTokens.SPACE_LG) {
+      return this.bottomInsetVp + OrbitTokens.SPACE_XS;
+    }
+    return OrbitTokens.SPACE_SM;
+  }
+
+  private isAtReservedLoadOlderBand(): boolean {
+    if (this.firstVisibleIndex > 0) {
+      return false;
+    }
+    try {
+      const rect0 = this.listScroller.getItemRect(0);
+      if (rect0 !== undefined && Number.isFinite(rect0.y) && rect0.height > 0) {
+        return rect0.y >= OrbitTokens.HIT_MIN - OrbitTokens.SPACE_SM;
+      }
+      const off = this.listScroller.currentOffset();
+      return off !== undefined && Number.isFinite(off.yOffset) && off.yOffset <= OrbitTokens.SPACE_SM;
+    } catch (_err) {
+      return true;
+    }
+  }
+
+  private syncLoadOlderBarVisibility(): void {
+    const hasOlder = this.session.hasOlderHistory && this.session.stageRows.length > 0;
+    if (!hasOlder) {
+      if (this.showLoadOlderBar) {
+        this.showLoadOlderBar = false;
+      }
+      if (this.loadOlderBarAtTopBand) {
+        this.loadOlderBarAtTopBand = false;
+      }
+      return;
+    }
+    const atTop = this.isAtReservedLoadOlderBand();
+    if (this.loadOlderBarAtTopBand !== atTop) {
+      this.loadOlderBarAtTopBand = atTop;
+    }
+    const nextShow = this.session.loadingOlder || atTop;
+    if (this.showLoadOlderBar !== nextShow) {
+      this.showLoadOlderBar = nextShow;
+    }
+  }
+
+  private triggerLoadOlder(manualTap: boolean): void {
+    if (
+      !this.session.hasOlderHistory ||
+      this.session.loadingOlder ||
+      this.session.stageRows.length === 0
+    ) {
+      return;
+    }
+    this.bottomSettler.cancel();
+    const nowMs = Date.now();
+    if (!manualTap) {
+      if (
+        !this.olderLoadArmedByUserDrag ||
+        this.consecutiveNoProgressOlderLoads >= 2 ||
+        nowMs - this.lastOlderTriggerAtMs < 400
+      ) {
+        return;
+      }
+    } else {
+      this.consecutiveNoProgressOlderLoads = 0;
+      this.hasUserScrolledUp = true;
+      this.atBottomEdge = false;
+    }
+    // Disarm immediately so each user upward drag triggers at most one older-history fetch.
+    this.olderLoadArmedByUserDrag = false;
+    this.lastOlderTriggerAtMs = nowMs;
+    this.loadOlderGen += 1;
+    const capturedGen = this.loadOlderGen;
+    void this.runLoadOlderAsync(this.session, capturedGen);
+  }
+
+  private async runLoadOlderAsync(
+    targetSession: OrbitStageSession,
+    capturedGen: number
+  ): Promise<void> {
+    this.syncLoadOlderBarVisibility();
+    const inserted = await this.store.stageStore.loadOlderAsync(targetSession);
+    if (!this.isAlive || this.loadOlderGen !== capturedGen || this.session !== targetSession) {
+      return;
+    }
+    if (inserted > 0) {
+      this.consecutiveNoProgressOlderLoads = 0;
+    } else if (!targetSession.loadingOlder) {
+      this.consecutiveNoProgressOlderLoads += 1;
+    }
+    this.syncLoadOlderBarVisibility();
+    this.syncJumpToLatestVisibility();
   }
 
   private syncJumpToLatestVisibility(): void {
@@ -1298,8 +1736,12 @@ export struct StageScopedRowsList {
       return;
     }
     const lastIdx = rowCount;
+    if (explicitUserJump) {
+      this.hasUserScrolledUp = false;
+      this.isUserDraggingUpward = false;
+      this.olderLoadArmedByUserDrag = false;
+    }
     this.atBottomEdge = true;
-    this.hasUserScrolledUp = false;
     this.lastVisibleIndex = lastIdx;
     this.syncJumpToLatestVisibility();
     if (animated) {
@@ -1333,9 +1775,38 @@ export struct StageScopedRowsList {
               this.session.stageRowsDataSource,
               (row: OrbitStageRow): void => {
                 ListItem() {
-                  if (row.kind === 'md_plain') {
+                  if (row.kind === 'md_rich') {
+                    StageMarkdownRichRow({
+                      row: row,
+                      hostId: this.hostId,
+                      cwd: this.cwd
+                    })
+                      .reuse({ reuseId: (): string => resolveRichRowReuseId(row) })
+                  } else if (row.kind === 'md_plain') {
                     StageMarkdownPlainRow({ row: row })
                       .reuse({ reuseId: (): string => resolvePlainRowReuseId(row) })
+                  } else if (row.kind === 'step_group') {
+                    StageStepGroupRow({
+                      row: row,
+                      hostId: this.hostId,
+                      agentId: this.agentId,
+                      cwd: this.cwd,
+                      allowInterrupt: this.allowInterrupt,
+                      crewHostId: this.crewHostId,
+                      crewAgentId: this.crewAgentId
+                    })
+                      .reuse({ reuseId: (): string => resolveStepGroupReuseId(row) })
+                  } else if (row.kind === 'md_code') {
+                    StageMarkdownCodeRow({ row: row })
+                      .reuse({ reuseId: (): string => 'md_code' })
+                  } else if (row.kind === 'md_table') {
+                    StageMarkdownTableRow({
+                      row: row,
+                      hostId: this.hostId,
+                      cwd: this.cwd,
+                      inSheet: this.inSheet
+                    })
+                      .reuse({ reuseId: (): string => 'md_table' })
                   } else if (row.kind === 'user_prompt') {
                     StagePromptRow({
                       row: row,
@@ -1373,7 +1844,8 @@ export struct StageScopedRowsList {
                       canForkWorktree: false,
                       allowInterrupt: this.allowInterrupt,
                       crewHostId: this.crewHostId,
-                      crewAgentId: this.crewAgentId
+                      crewAgentId: this.crewAgentId,
+                      inSheet: this.inSheet
                     })
                   }
                 }
@@ -1385,49 +1857,142 @@ export struct StageScopedRowsList {
             ListItem() {
               Column()
                 .width('100%')
-                .height(Math.max(OrbitTokens.SPACE_LG, this.bottomInsetVp))
+                .height(Math.max(OrbitTokens.SPACE_XL, this.bottomInsetVp + OrbitTokens.SPACE_MD))
                 .hitTestBehavior(HitTestMode.None)
             }
           }
-          .cachedCount(6)
+          .contentStartOffset(this.session.hasOlderHistory ? OrbitTokens.HIT_MIN : 0)
+          .cachedCount(this.isScrollBarScrubbing ? 1 : 6)
           .maintainVisibleContentPosition(true)
           .width('100%')
           .height('100%')
-          .scrollBar(BarState.Auto)
+          .scrollBar(BarState.Off)
           .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-          .onAppear(() => {
+          .onAppear((): void => {
             this.scrollToBottomSafely(false, true);
+            this.syncLoadOlderBarVisibility();
           })
-          .onAreaChange((_oldArea: Area, newArea: Area) => {
+          .onDisAppear((): void => {
+            this.isScrollBarScrubbing = false;
+            this.isUserDraggingUpward = false;
+          })
+          .onReachStart((): void => {
+            this.syncLoadOlderBarVisibility();
+            if (
+              !this.isScrollBarScrubbing &&
+              this.olderLoadArmedByUserDrag &&
+              this.hasUserScrolledUp
+            ) {
+              this.triggerLoadOlder(false);
+            }
+          })
+          .onAreaChange((_oldArea: Area, newArea: Area): void => {
             const nextH = Number(newArea.height);
-            if (!isNaN(nextH) && nextH > 0) {
+            if (!Number.isFinite(nextH) || nextH <= 0) {
+              return;
+            }
+            const prevH = this.lastViewportHeightVp;
+            this.lastViewportHeightVp = nextH;
+            if (prevH <= 0) {
+              return;
+            }
+            if (
+              nextH < prevH - 4 &&
+              !this.hasUserScrolledUp &&
+              this.atBottomEdge &&
+              !this.session.loadingOlder &&
+              this.session.stageRows.length > 0
+            ) {
+              this.isAutoAnchoringResize = true;
+              this.scrollToBottomSafely(false);
+              this.clearResizeTimer();
+              const expectedScope = `${this.scopeKey}::${this.session.key}`;
+              this.resizeTimerId = setTimeout((): void => {
+                this.resizeTimerId = -1;
+                this.isAutoAnchoringResize = false;
+                if (
+                  this.isAlive &&
+                  `${this.scopeKey}::${this.session.key}` === expectedScope &&
+                  this.atBottomEdge &&
+                  !this.hasUserScrolledUp &&
+                  !this.isUserDraggingUpward &&
+                  !this.session.loadingOlder &&
+                  this.session.stageRows.length > 0
+                ) {
+                  try {
+                    this.listScroller.scrollEdge(Edge.Bottom);
+                  } catch (_err) {
+                    // Ignore detached scroller during rapid panel teardown.
+                  }
+                }
+              }, 260);
+            } else if (nextH > prevH + 4) {
+              const totalRows = this.session.stageRowsDataSource.totalCount();
               if (
-                this.lastViewportHeightVp > 0 &&
-                nextH < this.lastViewportHeightVp - 12 &&
-                !this.hasUserScrolledUp &&
-                this.atBottomEdge &&
-                this.session.stageRows.length > 0
+                totalRows > 0 &&
+                !this.isUserDraggingUpward &&
+                !this.isScrollBarScrubbing &&
+                isScrollerTrulyAtBottom(this.listScroller, totalRows)
               ) {
-                this.scrollToBottomSafely(false);
+                this.atBottomEdge = true;
+                this.hasUserScrolledUp = false;
+                this.lastVisibleIndex = totalRows;
+              } else if (!this.bottomSettler.isActive() && this.hasUserScrolledUp) {
+                this.atBottomEdge = false;
               }
-              this.lastViewportHeightVp = nextH;
+              this.syncJumpToLatestVisibility();
+              this.syncLoadOlderBarVisibility();
             }
           })
           .onWillScroll(
             (scrollOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-              if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+              const isUserScroll = isUserInitiatedScrollSource(scrollSource);
+              const isBarScrub =
+                scrollSource === ScrollSource.SCROLL_BAR && scrollState === ScrollState.Scroll;
+              const isBarRelatedSource =
+                scrollSource === ScrollSource.SCROLL_BAR ||
+                scrollSource === ScrollSource.SCROLL_BAR_FLING ||
+                scrollSource === ScrollSource.EDGE_EFFECT;
+              if (isBarScrub) {
+                if (!this.isScrollBarScrubbing) {
+                  this.isScrollBarScrubbing = true;
+                }
+              } else if (
+                this.isScrollBarScrubbing &&
+                (scrollState === ScrollState.Idle || !isBarRelatedSource)
+              ) {
+                this.isScrollBarScrubbing = false;
+              }
+              if (
+                isUserScroll &&
+                scrollOffset < -1 &&
+                (scrollState === ScrollState.Scroll || !this.bottomSettler.isActive())
+              ) {
+                this.isUserDraggingUpward = true;
+              } else if (scrollOffset > 1 || scrollState === ScrollState.Idle) {
+                this.isUserDraggingUpward = false;
+              }
+              if (isUserScroll && Math.abs(scrollOffset) > 1) {
+                if (scrollOffset > 4 && scrollState === ScrollState.Scroll) {
+                  this.consecutiveNoProgressOlderLoads = 0;
+                }
                 if (scrollOffset < -2) {
                   if (scrollState === ScrollState.Scroll) {
                     // Active user upward drag always cancels programmatic bottom settle.
                     this.bottomSettler.cancel();
                     this.hasUserScrolledUp = true;
-                    this.atBottomEdge = false;
-                    this.syncJumpToLatestVisibility();
+                    if (this.atBottomEdge) {
+                      this.atBottomEdge = false;
+                      this.syncJumpToLatestVisibility();
+                    }
+                    this.olderLoadArmedByUserDrag = true;
                   } else if (!this.bottomSettler.isActive()) {
                     this.hasUserScrolledUp = true;
-                    this.atBottomEdge = false;
-                    this.syncJumpToLatestVisibility();
+                    if (this.atBottomEdge) {
+                      this.atBottomEdge = false;
+                      this.syncJumpToLatestVisibility();
+                    }
                   }
                 }
                 if (this.store.keyboardHeightVp > 0) {
@@ -1436,19 +2001,76 @@ export struct StageScopedRowsList {
               }
             }
           )
-          .onScrollIndex((_firstIndex: number, endIndex: number) => {
-            this.lastVisibleIndex = endIndex;
+          .onDidScroll((_scrollOffset: number, scrollState: ScrollState): void => {
+            if (scrollState === ScrollState.Idle && this.isScrollBarScrubbing) {
+              this.isScrollBarScrubbing = false;
+            }
+            if (this.firstVisibleIndex === 0 || this.showLoadOlderBar) {
+              this.syncLoadOlderBarVisibility();
+            }
+          })
+          .onScrollStop((): void => {
+            if (this.isScrollBarScrubbing) {
+              this.isScrollBarScrubbing = false;
+            }
+            this.isUserDraggingUpward = false;
+            if (
+              this.olderLoadArmedByUserDrag &&
+              this.hasUserScrolledUp &&
+              this.session.hasOlderHistory &&
+              !this.session.loadingOlder &&
+              this.consecutiveNoProgressOlderLoads < 2 &&
+              this.isAtReservedLoadOlderBand()
+            ) {
+              this.triggerLoadOlder(false);
+            }
+            this.olderLoadArmedByUserDrag = false;
             const totalRows = this.session.stageRowsDataSource.totalCount();
-            const lastRowIdx = Math.max(0, totalRows - 1);
-            if (isScrollerTrulyAtBottom(this.listScroller, totalRows)) {
+            if (
+              !this.isAutoAnchoringResize &&
+              !this.session.loadingOlder &&
+              totalRows > 0 &&
+              isScrollerTrulyAtBottom(this.listScroller, totalRows)
+            ) {
               this.atBottomEdge = true;
               this.hasUserScrolledUp = false;
-            } else if (!this.bottomSettler.isActive() && (this.hasUserScrolledUp || endIndex < lastRowIdx)) {
-              this.atBottomEdge = false;
+              this.lastVisibleIndex = totalRows;
+              this.syncJumpToLatestVisibility();
+            }
+            this.syncLoadOlderBarVisibility();
+          })
+          .onScrollIndex((firstIndex: number, endIndex: number): void => {
+            this.firstVisibleIndex = firstIndex;
+            this.lastVisibleIndex = endIndex;
+            const totalRows = this.session.stageRowsDataSource.totalCount();
+            if (
+              !this.isAutoAnchoringResize &&
+              !this.session.loadingOlder &&
+              totalRows > 0
+            ) {
+              if (
+                !this.isUserDraggingUpward &&
+                !this.isScrollBarScrubbing &&
+                isScrollerTrulyAtBottom(this.listScroller, totalRows)
+              ) {
+                this.atBottomEdge = true;
+                this.hasUserScrolledUp = false;
+              } else if (
+                !this.bottomSettler.isActive() &&
+                (this.hasUserScrolledUp || this.isUserDraggingUpward)
+              ) {
+                this.atBottomEdge = false;
+              }
             }
             this.syncJumpToLatestVisibility();
+            if (!this.isScrollBarScrubbing || firstIndex === 0 || this.showLoadOlderBar) {
+              this.syncLoadOlderBarVisibility();
+            }
           })
-          .onReachEnd(() => {
+          .onReachEnd((): void => {
+            if (this.isUserDraggingUpward || this.isScrollBarScrubbing) {
+              return;
+            }
             this.atBottomEdge = true;
             this.hasUserScrolledUp = false;
             this.lastVisibleIndex = this.lastListItemIndex();
@@ -1457,6 +2079,85 @@ export struct StageScopedRowsList {
         },
         (listKey: string): string => listKey
       )
+
+      OrbitInsetScrollBar({
+        scroller: this.listScroller,
+        state: BarState.Auto,
+        topInsetVp: OrbitTokens.SPACE_XS,
+        bottomInsetVp: Math.max(OrbitTokens.SPACE_XS, this.bottomInsetVp)
+      })
+        .position({ end: LengthMetrics.vp(0), top: LengthMetrics.vp(0) })
+        .zIndex(2)
+
+      if (this.showLoadOlderBar && this.session.hasOlderHistory) {
+        Row() {
+          if (this.session.loadingOlder) {
+            if (this.loadOlderBarAtTopBand) {
+              OrbitSpinner({
+                spinnerSize: 13,
+                tone: 'muted',
+                accessibilityLabel: $r('app.string.stage_loading_older')
+              })
+            } else {
+              Row({ space: OrbitTokens.SPACE_XS }) {
+                OrbitSpinner({
+                  spinnerSize: 12,
+                  tone: 'muted'
+                })
+                Text($r('app.string.stage_loading_older'))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                  .maxLines(1)
+              }
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
+              .borderRadius(999)
+              .attributeModifier(LOAD_OLDER_PILL_SURFACE_MOD)
+              .alignItems(VerticalAlign.Center)
+              .accessibilityGroup(true)
+              .accessibilityText($r('app.string.stage_loading_older'))
+              .hitTestBehavior(HitTestMode.None)
+            }
+          } else if (this.loadOlderBarAtTopBand) {
+            Button({ type: ButtonType.Capsule, stateEffect: true }) {
+              Text($r('app.string.stage_load_older'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+            }
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .backgroundColor(Color.Transparent)
+            .accessibilityText($r('app.string.stage_load_older'))
+            .onClick((): void => {
+              this.triggerLoadOlder(true);
+              this.store.triggerHapticPreset('selection');
+            })
+          }
+        }
+        .position({
+          x: 0,
+          y: this.session.loadingOlder && !this.loadOlderBarAtTopBand
+            ? OrbitTokens.SPACE_XS
+            : 0
+        })
+        .width('100%')
+        .constraintSize({
+          minHeight: this.session.loadingOlder && !this.loadOlderBarAtTopBand
+            ? OrbitTokens.CONTROL_PILL_SM
+            : OrbitTokens.HIT_MIN
+        })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .hitTestBehavior(this.session.loadingOlder ? HitTestMode.None : HitTestMode.Transparent)
+        .zIndex(2)
+      }
 
       if (this.showJumpToLatestBtn) {
         Column() {
@@ -1468,6 +2169,9 @@ export struct StageScopedRowsList {
             buttonSize: OrbitTokens.HIT_COMPACT,
             triggerHaptic: true,
             onAction: (): void => {
+              this.isScrollBarScrubbing = false;
+              this.isUserDraggingUpward = false;
+              this.olderLoadArmedByUserDrag = false;
               this.hasUserScrolledUp = false;
               this.scrollToBottomSafely(false, true);
             }
@@ -1477,8 +2181,8 @@ export struct StageScopedRowsList {
         .height(OrbitTokens.HIT_MIN)
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
-        .margin({ bottom: OrbitTokens.SPACE_SM })
-        .transition(resolveJumpLatestTransition(this.shellStore.reducedMotion))
+        .margin({ bottom: this.resolvedJumpButtonBottomMarginVp() })
+        .transition(resolveJumpToLatestTransition(this.shellStore.reducedMotion))
         .zIndex(2)
       }
     }

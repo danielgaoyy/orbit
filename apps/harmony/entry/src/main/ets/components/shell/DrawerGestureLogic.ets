@@ -10,14 +10,16 @@
  * - **Layer 1 (primary, universal)**: ArkUI `onGestureRecognizerJudgeBegin` inspects every
  *   competing `GestureRecognizer` in the hit-test response chain (`PanRecognizer` direction +
  *   `ScrollableTargetInfo.isBegin()` / `isEnd()`), automatically covering every descendant
- *   horizontal scrollable including components outside direct edit scope (e.g. `OmniComposer`).
+ *   horizontal scrollable including components outside direct edit scope (e.g. `OmniComposer`),
+ *   and rejecting diagonal drawer opens once a vertical scrollable recognizer is already active.
  * - **Layer 2 (defense-in-depth)**: `OrbitDrawerHorizontalScrollArbiter` tracks plain,
- *   non-reactive `TouchType.Down` scroller snapshots and user-initiated horizontal scroll
- *   deltas (`ScrollState.Scroll` + `ScrollSource.DRAG` / `SCROLL_BAR`) so neither fast single
- *   strokes that cross `xOffset = 0` before `distance = 16 vp` nor single-stroke left-then-right
- *   reversals can slip through — while a fresh swipe started when a wide horizontal scrollable
- *   is already resting at its start edge (`isBegin === true`, `|xOffset| <= 0.5 vp`), non-overflowing
- *   elements (`isBegin && isEnd`), and normal prose all open the sidebar drawer smoothly.
+ *   non-reactive `TouchType.Down` scroller snapshots, per-`fingerId` blocking sets, and
+ *   user-initiated horizontal scroll deltas (`ScrollState.Scroll` + `ScrollSource.DRAG` /
+ *   `SCROLL_BAR`) so neither fast single strokes that cross `xOffset = 0` before `distance = 16 vp`
+ *   nor single-stroke left-then-right reversals can slip through — while locking horizontal scroll
+ *   jitter once a compact drawer swipe is committed (`setDrawerSwipeActive(true)`), isolating
+ *   `bindSheet` horizontal scrolls (`ignoreDrawerArbiter` / `notifySheetDismissed()`), and letting
+ *   fresh swipes at `xOffset = 0`, non-overflowing elements, and normal prose open the drawer smoothly.
  */
 
 export const ORBIT_COMPACT_DRAWER_OPEN_PAN_TAG: string = 'orbit_compact_drawer_open_pan';
@@ -154,7 +156,10 @@ export function shouldRejectDrawerSwipeForRecognizer(
   }
   if (snapshot.isScrollableTarget) {
     if (!snapshot.supportsTargetPan) {
-      return false;
+      // Reject compact drawer open once a competing vertical (or non-matching) scrollable
+      // pan recognizer has already entered `GestureRecognizerState.SUCCESSFUL`, preventing a
+      // diagonal swipe from scrolling the vertical `List` and pulling open the drawer together.
+      return swipeKind === 'open_right' && snapshot.isActiveSuccess;
     }
     return isHorizontalScrollableBlockingDrawerSwipe(
       snapshot.isAtBegin,
@@ -196,7 +201,7 @@ export function isUserHorizontalDragScroll(
 
 /**
  * Lightweight, non-reactive per-touch arbiter shared across stage horizontal `Scroll` containers
- * and the compact overlay drawer host. All fields are plain primitives (zero UI invalidation).
+ * and the compact overlay drawer host. All fields are plain primitives/sets (zero UI invalidation).
  *
  * `onHorizontalScrollTouchDown` and `onHostTouchDown` correlate by `TouchEvent.timestamp` so state
  * updates are order-independent and a new single-finger touch outside any horizontal `Scroll`
@@ -210,18 +215,33 @@ export class OrbitDrawerHorizontalScrollArbiter {
   private activeTouchStartedOnAnyHScroll: boolean = false;
   private activeTouchBlocksOpen: boolean = false;
   private activeTouchScrolledHorizontally: boolean = false;
+  private drawerSwipeActive: boolean = false;
+  private readonly activeHScrollFingerIds: Set<number> = new Set<number>();
+  private readonly blockingFingerIds: Set<number> = new Set<number>();
+  private hasUntrackedHScrollTouch: boolean = false;
+  private hasUntrackedBlockingTouch: boolean = false;
+
+  public setDrawerSwipeActive(active: boolean): void {
+    this.drawerSwipeActive = active;
+  }
+
+  public isDrawerSwipeActive(): boolean {
+    return this.drawerSwipeActive;
+  }
 
   public onHorizontalScrollTouchDown(
     timestampNs: number,
     xOffsetVp: number,
     isAtEnd: boolean,
     offsetKnown: boolean,
-    activeTouchCount: number
+    activeTouchCount: number,
+    fingerId: number = -1
   ): void {
     const blocks: boolean = offsetKnown
       ? isHorizontalScrollOffsetBlockingDrawerSwipe(xOffsetVp, isAtEnd)
       : false;
     const isFreshPrimaryTouch: boolean = activeTouchCount <= 1;
+    const hasFingerId: boolean = Number.isFinite(fingerId) && fingerId >= 0;
 
     if (timestampNs === this.lastHScrollTouchDownTs) {
       this.lastHScrollDownBlocksOpen = this.lastHScrollDownBlocksOpen || blocks;
@@ -238,9 +258,25 @@ export class OrbitDrawerHorizontalScrollArbiter {
       this.activeTouchStartedOnAnyHScroll = true;
       this.activeTouchBlocksOpen = blocks;
       this.activeTouchScrolledHorizontally = false;
+      this.activeHScrollFingerIds.clear();
+      this.blockingFingerIds.clear();
+      this.hasUntrackedHScrollTouch = false;
+      this.hasUntrackedBlockingTouch = false;
     } else {
       this.activeTouchStartedOnAnyHScroll = true;
       this.activeTouchBlocksOpen = this.activeTouchBlocksOpen || blocks;
+    }
+
+    if (hasFingerId) {
+      this.activeHScrollFingerIds.add(fingerId);
+      if (blocks) {
+        this.blockingFingerIds.add(fingerId);
+      }
+    } else {
+      this.hasUntrackedHScrollTouch = true;
+      if (blocks) {
+        this.hasUntrackedBlockingTouch = true;
+      }
     }
   }
 
@@ -256,6 +292,33 @@ export class OrbitDrawerHorizontalScrollArbiter {
     } else {
       this.activeTouchStartedOnAnyHScroll = false;
       this.activeTouchBlocksOpen = false;
+      this.activeHScrollFingerIds.clear();
+      this.blockingFingerIds.clear();
+      this.hasUntrackedHScrollTouch = false;
+      this.hasUntrackedBlockingTouch = false;
+    }
+  }
+
+  public onTouchFingerUp(fingerId: number, remainingActiveTouchCount: number): void {
+    if (remainingActiveTouchCount <= 0) {
+      this.onHostTouchEnd();
+      return;
+    }
+    if (!Number.isFinite(fingerId) || fingerId < 0) {
+      return;
+    }
+    const removedBlocking: boolean = this.blockingFingerIds.delete(fingerId);
+    const removedHScroll: boolean = this.activeHScrollFingerIds.delete(fingerId);
+    if (!removedBlocking && !removedHScroll) {
+      return;
+    }
+    if (!this.hasUntrackedBlockingTouch) {
+      this.activeTouchBlocksOpen = this.blockingFingerIds.size > 0;
+    }
+    if (!this.hasUntrackedHScrollTouch && this.activeHScrollFingerIds.size === 0) {
+      this.activeTouchStartedOnAnyHScroll = false;
+      this.activeTouchScrolledHorizontally = false;
+      this.lastHScrollDownBlocksOpen = false;
     }
   }
 
@@ -265,6 +328,7 @@ export class OrbitDrawerHorizontalScrollArbiter {
     isScrollableBlocking: boolean
   ): void {
     if (
+      this.drawerSwipeActive ||
       !isUserDrag ||
       !this.activeTouchStartedOnAnyHScroll ||
       !isScrollableBlocking ||
@@ -279,6 +343,7 @@ export class OrbitDrawerHorizontalScrollArbiter {
 
   public onHorizontalScrollDidMove(xDeltaVp: number, isActiveScrollState: boolean): void {
     if (
+      this.drawerSwipeActive ||
       !isActiveScrollState ||
       !this.activeTouchStartedOnAnyHScroll ||
       !Number.isFinite(xDeltaVp)
@@ -297,6 +362,19 @@ export class OrbitDrawerHorizontalScrollArbiter {
     this.activeTouchStartedOnAnyHScroll = false;
     this.activeTouchBlocksOpen = false;
     this.activeTouchScrolledHorizontally = false;
+    this.activeHScrollFingerIds.clear();
+    this.blockingFingerIds.clear();
+    this.hasUntrackedHScrollTouch = false;
+    this.hasUntrackedBlockingTouch = false;
+  }
+
+  public reset(): void {
+    this.onHostTouchEnd();
+    this.drawerSwipeActive = false;
+  }
+
+  public notifySheetDismissed(): void {
+    this.reset();
   }
 
   public shouldBlockDrawerOpen(): boolean {
@@ -306,10 +384,22 @@ export class OrbitDrawerHorizontalScrollArbiter {
   public isActiveTouchInsideHorizontalScroll(): boolean {
     return this.activeTouchStartedOnAnyHScroll;
   }
+
+  public blockingFingerCount(): number {
+    return this.blockingFingerIds.size;
+  }
 }
 
 export const orbitDrawerHorizontalScrollArbiter: OrbitDrawerHorizontalScrollArbiter =
   new OrbitDrawerHorizontalScrollArbiter();
+
+export function resetOrbitDrawerHorizontalScrollArbiter(): void {
+  orbitDrawerHorizontalScrollArbiter.reset();
+}
+
+export function notifyOrbitDrawerSheetDismissed(): void {
+  orbitDrawerHorizontalScrollArbiter.notifySheetDismissed();
+}
 
 function countActiveTouchPoints(touches: TouchObject[]): number {
   let active: number = 0;
@@ -320,6 +410,24 @@ function countActiveTouchPoints(touches: TouchObject[]): number {
     }
   }
   return active;
+}
+
+function collectFingerIdsForTypes(
+  event: TouchEvent,
+  matchDown: boolean
+): number[] {
+  const ids: number[] = [];
+  const source: TouchObject[] = event.changedTouches.length > 0 ? event.changedTouches : event.touches;
+  for (let i = 0; i < source.length; i++) {
+    const pt: TouchObject = source[i];
+    const matches: boolean = matchDown
+      ? pt.type === TouchType.Down
+      : (pt.type === TouchType.Up || pt.type === TouchType.Cancel);
+    if (matches && Number.isFinite(pt.id) && pt.id >= 0 && ids.indexOf(pt.id) < 0) {
+      ids.push(pt.id);
+    }
+  }
+  return ids;
 }
 
 export function sampleOrbitHorizontalScroller(scroller: Scroller): OrbitHorizontalScrollerSample {
@@ -358,27 +466,68 @@ function readTouchEventTimestampNs(event: TouchEvent): number {
   return timestampNs;
 }
 
-export function handleOrbitHorizontalScrollTouch(event: TouchEvent, scroller: Scroller): void {
-  if (event.type !== TouchType.Down) {
+export function handleOrbitHorizontalScrollTouch(
+  event: TouchEvent,
+  scroller: Scroller,
+  ignoreDrawerArbiter: boolean = false
+): void {
+  if (ignoreDrawerArbiter) {
     return;
   }
-  const sample: OrbitHorizontalScrollerSample = sampleOrbitHorizontalScroller(scroller);
-  const activeCount: number = Math.max(1, countActiveTouchPoints(event.touches));
-  orbitDrawerHorizontalScrollArbiter.onHorizontalScrollTouchDown(
-    readTouchEventTimestampNs(event),
-    sample.xOffsetVp,
-    sample.isAtEnd,
-    sample.offsetKnown,
-    activeCount
-  );
+  if (event.type === TouchType.Down) {
+    const sample: OrbitHorizontalScrollerSample = sampleOrbitHorizontalScroller(scroller);
+    const activeCount: number = Math.max(1, countActiveTouchPoints(event.touches));
+    const tsNs: number = readTouchEventTimestampNs(event);
+    const downIds: number[] = collectFingerIdsForTypes(event, true);
+    if (downIds.length === 0) {
+      orbitDrawerHorizontalScrollArbiter.onHorizontalScrollTouchDown(
+        tsNs,
+        sample.xOffsetVp,
+        sample.isAtEnd,
+        sample.offsetKnown,
+        activeCount
+      );
+    } else {
+      for (let i = 0; i < downIds.length; i++) {
+        orbitDrawerHorizontalScrollArbiter.onHorizontalScrollTouchDown(
+          tsNs,
+          sample.xOffsetVp,
+          sample.isAtEnd,
+          sample.offsetKnown,
+          activeCount,
+          downIds[i]
+        );
+      }
+    }
+    return;
+  }
+  if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+    const remaining: number = countActiveTouchPoints(event.touches);
+    if (remaining === 0 || (event.type === TouchType.Cancel && event.touches.length <= 1)) {
+      orbitDrawerHorizontalScrollArbiter.onHostTouchEnd();
+      return;
+    }
+    const liftedIds: number[] = collectFingerIdsForTypes(event, false);
+    for (let i = 0; i < liftedIds.length; i++) {
+      orbitDrawerHorizontalScrollArbiter.onTouchFingerUp(liftedIds[i], remaining);
+    }
+  }
 }
 
 export function handleOrbitHorizontalWillScroll(
   xOffset: number,
   scrollState: ScrollState,
   scrollSource: ScrollSource,
-  scroller: Scroller
-): void {
+  scroller: Scroller,
+  drawerSwipeActive: boolean = false,
+  ignoreDrawerArbiter: boolean = false
+): OffsetResult | void {
+  if (ignoreDrawerArbiter) {
+    return;
+  }
+  if (drawerSwipeActive || orbitDrawerHorizontalScrollArbiter.isDrawerSwipeActive()) {
+    return { xOffset: 0, yOffset: 0 };
+  }
   const isUserDrag: boolean = isUserHorizontalDragScroll(scrollState, scrollSource);
   if (!isUserDrag || !Number.isFinite(xOffset) || Math.abs(xOffset) <= ORBIT_HSCROLL_DELTA_EPSILON_VP) {
     return;
@@ -400,7 +549,14 @@ export function handleOrbitHorizontalWillScroll(
   );
 }
 
-export function handleOrbitHorizontalDidScroll(xOffset: number, scrollState: ScrollState): void {
+export function handleOrbitHorizontalDidScroll(
+  xOffset: number,
+  scrollState: ScrollState,
+  ignoreDrawerArbiter: boolean = false
+): void {
+  if (ignoreDrawerArbiter) {
+    return;
+  }
   orbitDrawerHorizontalScrollArbiter.onHorizontalScrollDidMove(
     xOffset,
     scrollState === ScrollState.Scroll
@@ -414,11 +570,14 @@ export function handleOrbitCompactDrawerHostTouch(event: TouchEvent): void {
     return;
   }
   if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-    if (
-      countActiveTouchPoints(event.touches) === 0 ||
-      (event.type === TouchType.Cancel && event.touches.length <= 1)
-    ) {
+    const remaining: number = countActiveTouchPoints(event.touches);
+    if (remaining === 0 || (event.type === TouchType.Cancel && event.touches.length <= 1)) {
       orbitDrawerHorizontalScrollArbiter.onHostTouchEnd();
+      return;
+    }
+    const liftedIds: number[] = collectFingerIdsForTypes(event, false);
+    for (let i = 0; i < liftedIds.length; i++) {
+      orbitDrawerHorizontalScrollArbiter.onTouchFingerUp(liftedIds[i], remaining);
     }
   }
 }

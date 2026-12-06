@@ -51,12 +51,29 @@ export type OrbitStageRowKind =
 
 export type OrbitNoticeDividerSubKind = 'notice' | 'compaction' | 'wakeup' | 'working' | 'stall';
 
+function timelineItemRefsEqual(
+  a: OrbitTimelineItemModel[],
+  b: OrbitTimelineItemModel[]
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 @ObservedV2
 export class OrbitStageRow {
   readonly rowKey: string;
   readonly kind: OrbitStageRowKind;
   readonly turnKey: string;
-  @Trace turnIndex: number = 0;
   @Trace topMarginVp: number = 0;
   @Trace isTurnActive: boolean = false;
   @Trace isLastTurn: boolean = false;
@@ -104,7 +121,6 @@ export class OrbitStageRow {
     this.kind = kind;
     this.turnKey = turn.turnKey;
     this.turn = turn;
-    this.turnIndex = turn.turnIndex;
   }
 
   public syncFrom(other: OrbitStageRow): void {
@@ -121,9 +137,6 @@ export class OrbitStageRow {
       this.block = other.block;
     }
 
-    if (this.turnIndex !== other.turnIndex) {
-      this.turnIndex = other.turnIndex;
-    }
     if (this.topMarginVp !== other.topMarginVp) {
       this.topMarginVp = other.topMarginVp;
     }
@@ -164,7 +177,7 @@ export class OrbitStageRow {
       if (this.stepStartedAtMs !== other.stepStartedAtMs) {
         this.stepStartedAtMs = other.stepStartedAtMs;
       }
-      if (this.stepItems !== other.stepItems) {
+      if (!timelineItemRefsEqual(this.stepItems, other.stepItems)) {
         this.stepItems = other.stepItems;
       }
       if (this.stepFoldHint !== other.stepFoldHint) {
@@ -247,14 +260,20 @@ function resolveBlockGapVp(blocks: OrbitRichBlockModel[], idx: number): number {
   return OrbitTokens.SPACE_MD;
 }
 
-function isTurnWorkedOnlyFoldableSettled(turn: OrbitStageTurnModel, isTurnActive: boolean): boolean {
+function isTurnWorkedOnlyFoldableSettled(
+  turn: OrbitStageTurnModel,
+  isTurnActive: boolean,
+  preFilteredVisibleSegs?: OrbitLiveSegmentModel[]
+): boolean {
   if (isTurnActive) {
     return false;
   }
   if (turn.foldHint !== null) {
     return turn.foldHint.is_worked_only_foldable;
   }
-  const segs = filterVisibleDisplaySegments(turn.displaySegments);
+  const segs = preFilteredVisibleSegs !== undefined
+    ? preFilteredVisibleSegs
+    : filterVisibleDisplaySegments(turn.displaySegments);
   if (segs.length < 2) {
     return false;
   }
@@ -492,7 +511,7 @@ export interface ProjectTurnRowsOptions {
 
 /**
  * Projects a single `OrbitStageTurnModel` into fine-grained virtualizable `OrbitStageRow`s
- * with exact top spacing so flattened visual rhythm matches `StageTurnView` pixel-for-pixel.
+ * with exact top spacing for `StageRowViews` virtualized rendering.
  */
 export function projectTurnToStageRows(
   turn: OrbitStageTurnModel,
@@ -540,7 +559,8 @@ export function projectTurnToStageRows(
 
   // 2. Body: Display segments (or Legacy fallback)
   if (turn.displaySegments.length > 0 || opts.isTurnActive) {
-    const workedFoldable = isTurnWorkedOnlyFoldableSettled(turn, opts.isTurnActive);
+    const visibleSegs = filterVisibleDisplaySegments(turn.displaySegments);
+    const workedFoldable = isTurnWorkedOnlyFoldableSettled(turn, opts.isTurnActive, visibleSegs);
     const combinedWorked = workedFoldable ? resolveCombinedWorkedSteps(turn) : [];
     const workedReply = workedFoldable ? resolveWorkedFinalReplyItem(turn) : null;
 
@@ -576,11 +596,10 @@ export function projectTurnToStageRows(
         justEmittedPrompt = false;
       }
     } else {
-      const segs = filterVisibleDisplaySegments(turn.displaySegments);
-      for (let segIdx = 0; segIdx < segs.length; segIdx++) {
-        const seg = segs[segIdx];
+      for (let segIdx = 0; segIdx < visibleSegs.length; segIdx++) {
+        const seg = visibleSegs[segIdx];
         if (seg.kind === 'step_group') {
-          const active = isSegmentGroupActive(segs, seg, segIdx, opts.isTurnActive);
+          const active = isSegmentGroupActive(visibleSegs, seg, segIdx, opts.isTurnActive);
           const failCount = seg.unrecoveredFailureCount > 0
             ? seg.unrecoveredFailureCount
             : countTrailingUnrecoveredFailures(seg.items);
@@ -588,7 +607,7 @@ export function projectTurnToStageRows(
           stepRow.segment = seg;
           stepRow.stepDisclosureMode = 'activity';
           stepRow.stepItems = seg.items;
-          stepRow.stepFoldHint = seg.foldHint ?? turn.foldHint;
+          stepRow.stepFoldHint = seg.foldHint;
           stepRow.stepIsActive = active;
           stepRow.stepUnrecoveredFailureCount = failCount;
           stepRow.stepAutoOpenForError = !active && !seg.hasFollowingContent && failCount > 0;
@@ -597,10 +616,11 @@ export function projectTurnToStageRows(
           stepRow.stepWorkSummaryLiveLabel =
             seg.liveSummaryLabel.length > 0 ? seg.liveSummaryLabel : turn.workSummaryLiveLabel;
           stepRow.stepWorkSummaryIncludesFailure =
-            seg.summaryIncludesFailure || turn.workSummaryIncludesFailure;
+            seg.summary.length > 0
+              ? seg.summaryIncludesFailure
+              : (failCount > 0 && turn.workSummaryIncludesFailure);
           stepRow.stepWorkDurationMs = seg.workDurationMs > 0 ? seg.workDurationMs : effectiveWorkMs;
-          stepRow.stepThoughtDurationMs =
-            seg.thoughtDurationMs > 0 ? seg.thoughtDurationMs : turn.thoughtDurationMs;
+          stepRow.stepThoughtDurationMs = seg.thoughtDurationMs;
           stepRow.stepStartedAtMs = seg.startedAtMs > 0 ? seg.startedAtMs : turn.startedAtMs;
           pushRow(stepRow, false);
         } else if (seg.kind === 'assistant_message' && seg.item !== null) {
@@ -647,7 +667,7 @@ export function projectTurnToStageRows(
       }
     }
 
-    if (filterVisibleDisplaySegments(turn.displaySegments).length === 0 && opts.isTurnActive) {
+    if (visibleSegs.length === 0 && opts.isTurnActive) {
       const workRow = new OrbitStageRow(`${turn.turnKey}:working`, 'notice_divider', turn);
       workRow.dividerSubKind = 'working';
       workRow.dividerLabel = turn.workSummaryLiveLabel;

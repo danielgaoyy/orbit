@@ -1,5 +1,16 @@
 import Foundation
 
+// MARK: - Goal Replace Confirmation Payload
+
+public struct OrbitGoalReplaceConfirmation: Identifiable {
+    public let id = UUID()
+    public let hostId: String
+    public let agentId: String
+    public let currentGoal: FfiGoalRunRecord
+    public let newObjective: String
+    public let onConfirm: @MainActor () -> Void
+}
+
 // MARK: - 6-Tab Automations Store Extensions (Goals, Schedules, Monitors, Triggers, Workflows, Hooks)
 
 extension OrbitIosStore {
@@ -36,6 +47,115 @@ extension OrbitIosStore {
     }
 
     // MARK: - 1. Goals
+
+    public func activeGoalRun(forHostId hostId: String?, agentId: String?) -> FfiGoalRunRecord? {
+        guard let aid = agentId, !aid.isEmpty else { return nil }
+        let detailGoals: [FfiGoalRunRecord] = {
+            if let hid = hostId, !hid.isEmpty {
+                if let cached = hostDetailsByHostId[hid] {
+                    return cached.goalRuns
+                }
+                if currentHostDetail?.host.hostId == hid {
+                    return currentHostDetail?.goalRuns ?? []
+                }
+                return []
+            }
+            return currentHostDetail?.goalRuns ?? []
+        }()
+        guard let goal = OrbitGoalShelfModel.selectSessionGoalRun(
+            hostDetailGoals: detailGoals,
+            storeGoals: goalRuns,
+            agentId: aid
+        ), OrbitGoalShelfModel.isActiveOrPaused(goal.status) else {
+            return nil
+        }
+        return goal
+    }
+
+    public var activeGoalRunForSelectedAgent: FfiGoalRunRecord? {
+        activeGoalRun(forHostId: selectedHostId, agentId: selectedAgentId)
+    }
+
+    public func hasActiveGoalRun(hostId: String, agentId: String) -> Bool {
+        activeGoalRun(forHostId: hostId, agentId: agentId) != nil
+    }
+
+    public func requestEditActiveGoal() {
+        guard activeGoalRunForSelectedAgent != nil else {
+            showToast(OrbitL10n.tr("No active goal on this session"))
+            return
+        }
+        goalEditorRequestNonce &+= 1
+    }
+
+    /// Handles `/goal`, `/goal edit`, `/goal clear|stop|off|cancel|reset|none`, and active-goal
+    /// replacement confirmation before clearing the composer draft. Returns `true` if handled locally.
+    public func handleLocalGoalSlashCommandIfNeeded(
+        rawText: String,
+        explicitDirective: OrbitSlashDirective?,
+        hostId: String,
+        agentId: String?,
+        skipReplaceConfirmation: Bool,
+        onConfirmReplace: @escaping @MainActor () -> Void
+    ) -> Bool {
+        let action = OrbitGoalSlashCommandLogic.classify(
+            rawText: rawText,
+            explicitDirectiveRaw: explicitDirective?.rawValue
+        )
+        switch action {
+        case .none:
+            return false
+        case .clear:
+            clearCurrentComposerDraftForLocalSlash()
+            if let active = activeGoalRun(forHostId: hostId, agentId: agentId) {
+                controlGoal(goalId: active.goalId, action: .cancel)
+            } else {
+                showToast(OrbitL10n.tr("No active goal on this session"))
+            }
+            return true
+        case .edit:
+            clearCurrentComposerDraftForLocalSlash()
+            if activeGoalRun(forHostId: hostId, agentId: agentId) != nil {
+                requestEditActiveGoal()
+            } else {
+                showToast(OrbitL10n.tr("No active goal on this session"))
+            }
+            return true
+        case .inspect:
+            if activeGoalRun(forHostId: hostId, agentId: agentId) != nil {
+                clearCurrentComposerDraftForLocalSlash()
+                requestEditActiveGoal()
+            } else {
+                hapticWarning()
+                showToast(OrbitL10n.tr("Enter a goal objective after /goal"), isWarning: true)
+                requestComposerFocus()
+            }
+            return true
+        case let .start(objective):
+            if !skipReplaceConfirmation,
+               let aid = agentId,
+               !aid.isEmpty,
+               let existing = activeGoalRun(forHostId: hostId, agentId: aid) {
+                pendingGoalReplaceConfirmation = OrbitGoalReplaceConfirmation(
+                    hostId: hostId,
+                    agentId: aid,
+                    currentGoal: existing,
+                    newObjective: objective,
+                    onConfirm: onConfirmReplace
+                )
+                return true
+            }
+            return false
+        }
+    }
+
+    private func clearCurrentComposerDraftForLocalSlash() {
+        composerText = ""
+        slashDirective = nil
+        if let hid = selectedHostId {
+            composerState.clearSqliteDraftNow(store: self, hostId: hid, agentId: selectedAgentId)
+        }
+    }
 
     public func startGoalRun(
         objective: String,
@@ -95,12 +215,13 @@ extension OrbitIosStore {
         }
     }
 
-    private func upsertGoalRecord(_ record: FfiGoalRunRecord) {
+    func upsertGoalRecord(_ record: FfiGoalRunRecord) {
         if let idx = goalRuns.firstIndex(where: { $0.goalId == record.goalId }) {
             goalRuns[idx] = record
         } else {
             goalRuns.insert(record, at: 0)
         }
+        composerState.undismissGoalInShelf(record.goalId)
     }
 
     // MARK: - 3. Monitors

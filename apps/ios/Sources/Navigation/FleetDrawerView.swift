@@ -204,11 +204,9 @@ struct FleetDrawerView: View, Equatable {
 
     private var pinnedTopGlobalNavSection: some View {
         let isPersonalAgentSelected = !chrome.state.isShowingGlobalOverview && chrome.state.isPersonalAgentSelected
-        let isOverviewSelected = chrome.state.isShowingGlobalOverview
         let isAutomationsSelected = chrome.state.isAutomationsSelected
-        let pendingCount = chrome.state.pendingApprovals
+        let pendingCount = chrome.state.personalAgentNeedsYouCount
         let activeScheduleCount = chrome.state.activeScheduleCount
-        let hasRouterAgent = chrome.state.hasRouterAgent
 
         return VStack(spacing: 2) {
             // 1. Automations (matches Desktop & Harmony top global nav order)
@@ -260,81 +258,51 @@ struct FleetDrawerView: View, Equatable {
             )
             .accessibilityAddTraits(isAutomationsSelected ? .isSelected : [])
 
-            // 2. Personal Agent (calls markAgentReadOnCore when opened) + sibling Overview shortcut
-            HStack(spacing: 2) {
-                Button {
-                    OrbitHaptics.trigger(.selection)
-                    if let candidate = store.routerHostCandidates.first(where: { $0.routerEnabled && $0.activeRouterAgentId != nil }),
-                       let routerAgentId = candidate.activeRouterAgentId {
-                        store.markAgentReadOnCore(hostId: candidate.hostId, agentId: routerAgentId)
-                    }
-                    store.openPersonalAgentOrOverview()
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(isPersonalAgentSelected ? palette.fgPrimary : palette.fgSecondary)
-                            .frame(width: 22, height: 22, alignment: .center)
+            // 2. Personal Agent (matches Desktop & HarmonyOS: opens PA chat directly, or PA Setup Card if unconfigured)
+            Button {
+                OrbitHaptics.trigger(.selection)
+                store.openPersonalAgentOrOverview()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(isPersonalAgentSelected ? palette.fgPrimary : palette.fgSecondary)
+                        .frame(width: 22, height: 22, alignment: .center)
+                        .accessibilityHidden(true)
+
+                    Text(OrbitL10n.tr("Personal Agent"))
+                        .font(OrbitTypography.rowTitle(isPersonalAgentSelected ? .semibold : .medium))
+                        .foregroundStyle(isPersonalAgentSelected ? palette.fgPrimary : palette.fgPrimary.opacity(0.90))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if pendingCount > 0 {
+                        Text("\(pendingCount)")
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.warning)
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(palette.warning.opacity(0.15), in: Capsule())
                             .accessibilityHidden(true)
-
-                        Text(OrbitL10n.tr("Personal Agent"))
-                            .font(OrbitTypography.rowTitle(isPersonalAgentSelected ? .semibold : .medium))
-                            .foregroundStyle(isPersonalAgentSelected ? palette.fgPrimary : palette.fgPrimary.opacity(0.90))
-                            .lineLimit(1)
-
-                        Spacer(minLength: 4)
-
-                        if pendingCount > 0 {
-                            Text("\(pendingCount)")
-                                .font(OrbitTypography.meta(.semibold))
-                                .foregroundStyle(palette.warning)
-                                .monospacedDigit()
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(palette.warning.opacity(0.15), in: Capsule())
-                                .accessibilityHidden(true)
-                        }
                     }
-                    .padding(.leading, OrbitSpacing.sm)
-                    .padding(.trailing, hasRouterAgent ? 6 : OrbitSpacing.sm)
-                    .padding(.vertical, OrbitSpacing.sm)
-                    .frame(minHeight: OrbitSpacing.hitTarget)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: isPersonalAgentSelected, selectedFill: selectedRowFill))
-                .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .hoverEffect(.highlight)
-                .accessibilityLabel(OrbitL10n.tr("Personal Agent"))
-                .accessibilityValue(
-                    pendingCount > 0
-                        ? OrbitL10n.fmt("%d pending approvals", pendingCount)
-                        : ""
-                )
-                .accessibilityAddTraits(isPersonalAgentSelected ? .isSelected : [])
-
-                if hasRouterAgent {
-                    Button {
-                        OrbitHaptics.trigger(.selection)
-                        store.openGlobalOverview()
-                    } label: {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(isOverviewSelected ? palette.fgPrimary : palette.fgMuted)
-                            .frame(width: 36, height: 36)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(isOverviewSelected ? selectedRowFill : Color.clear)
-                            )
-                            .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .hoverEffect(.highlight)
-                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
-                    .accessibilityLabel(OrbitL10n.tr("Overview"))
-                    .accessibilityAddTraits(isOverviewSelected ? .isSelected : [])
-                }
+                .padding(.horizontal, OrbitSpacing.sm)
+                .padding(.vertical, OrbitSpacing.sm)
+                .frame(minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: isPersonalAgentSelected, selectedFill: selectedRowFill))
+            .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .hoverEffect(.highlight)
+            .accessibilityLabel(OrbitL10n.tr("Personal Agent"))
+            .accessibilityValue(
+                pendingCount > 0
+                    ? OrbitL10n.fmt("%d pending approvals", pendingCount)
+                    : ""
+            )
+            .accessibilityAddTraits(isPersonalAgentSelected ? .isSelected : [])
         }
         .padding(.horizontal, OrbitSpacing.sm)
         .padding(.bottom, OrbitSpacing.xs)
@@ -781,6 +749,7 @@ struct FleetDrawerView: View, Equatable {
             let isIndented = conversation.workspaceId != nil || (
                 row.section == .projects && conversation.projectId.map(sidebarState.projectsWithCuratedWorkspaces.contains) == true
             )
+            let goalLookupKey = "\(conversation.conversation.hostId)::\(conversation.conversation.agent.agentId)"
             FleetDrawerConversationRow(
                 store: store,
                 row: conversation,
@@ -788,6 +757,7 @@ struct FleetDrawerView: View, Equatable {
                 isIndented: isIndented,
                 hasMultipleHosts: chrome.state.hostCount > 1,
                 hostCompactLabel: chrome.state.hostsById[conversation.conversation.hostId]?.compactLabel,
+                activeGoalStatus: chrome.state.activeGoalStatusByAgentKey[goalLookupKey],
                 isCompactOverlay: isCompactOverlay,
                 onRequestDelete: { hostId, agentId, title, provider in
                     confirmDeleteAgent = DeleteAgentRequest(
@@ -2324,6 +2294,7 @@ private struct FleetDrawerConversationRow: View, Equatable {
     let isIndented: Bool
     let hasMultipleHosts: Bool
     let hostCompactLabel: String?
+    let activeGoalStatus: FfiGoalStatus?
     let isCompactOverlay: Bool
     let onRequestDelete: (String, String, String, FfiProviderKind) -> Void
 
@@ -2335,6 +2306,7 @@ private struct FleetDrawerConversationRow: View, Equatable {
               lhs.isIndented == rhs.isIndented,
               lhs.hasMultipleHosts == rhs.hasMultipleHosts,
               lhs.hostCompactLabel == rhs.hostCompactLabel,
+              lhs.activeGoalStatus == rhs.activeGoalStatus,
               lhs.isCompactOverlay == rhs.isCompactOverlay,
               lhs.row.isSelected == rhs.row.isSelected,
               lhs.row.isPinned == rhs.row.isPinned,
@@ -2471,6 +2443,15 @@ private struct FleetDrawerConversationRow: View, Equatable {
 
                         Spacer(minLength: OrbitSpacing.xs)
 
+                        if let goalStatus = activeGoalStatus {
+                            Image(systemName: "target")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(
+                                    goalStatus == .paused ? palette.warning : palette.fgSecondary
+                                )
+                                .accessibilityLabel(OrbitL10n.tr("Active Goal"))
+                        }
+
                         if !rightText.isEmpty {
                             Text(rightText)
                                 .font(OrbitTypography.meta(.regular))
@@ -2594,6 +2575,15 @@ private struct FleetDrawerConversationRow: View, Equatable {
 
                         Spacer(minLength: OrbitSpacing.xs)
 
+                        if let goalStatus = activeGoalStatus {
+                            Image(systemName: "target")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(
+                                    goalStatus == .paused ? palette.warning : palette.fgSecondary
+                                )
+                                .accessibilityLabel(OrbitL10n.tr("Active Goal"))
+                        }
+
                         if !rightText.isEmpty {
                             Text(rightText)
                                 .font(OrbitTypography.meta(.regular))
@@ -2652,7 +2642,7 @@ private struct FleetDrawerConversationRow: View, Equatable {
         let isUnread = row.isUnread
         let isSelected = row.isSelected
 
-        if !hostId.isEmpty {
+        if !hostId.isEmpty && !agent.isPersonalRouter {
             Section {
                 Button {
                     store.renameTarget = .agent(
@@ -2721,24 +2711,26 @@ private struct FleetDrawerConversationRow: View, Equatable {
             }
         }
 
-        Section {
-            Button {
-                store.startNewSessionDraft(cwd: agent.cwd, provider: agent.provider, hostId: hostId)
-            } label: {
-                Label(OrbitL10n.tr("New Conversation Here"), systemImage: "square.and.pencil")
-            }
-
-            Button {
-                store.openTerminal(inCwd: agent.cwd, hostId: hostId)
-            } label: {
-                Label(OrbitL10n.tr("Terminal"), systemImage: "terminal")
-            }
-
-            if !agent.workspaceId.isEmpty || agent.parentAgentId != nil {
+        if !agent.isPersonalRouter {
+            Section {
                 Button {
-                    store.detachAgent(agent.agentId, hostId: hostId)
+                    store.startNewSessionDraft(cwd: agent.cwd, provider: agent.provider, hostId: hostId)
                 } label: {
-                    Label(OrbitL10n.tr("Detach Session"), systemImage: "arrow.up.right.square")
+                    Label(OrbitL10n.tr("New Conversation Here"), systemImage: "square.and.pencil")
+                }
+
+                Button {
+                    store.openTerminal(inCwd: agent.cwd, hostId: hostId)
+                } label: {
+                    Label(OrbitL10n.tr("Terminal"), systemImage: "terminal")
+                }
+
+                if !agent.workspaceId.isEmpty || agent.parentAgentId != nil {
+                    Button {
+                        store.detachAgent(agent.agentId, hostId: hostId)
+                    } label: {
+                        Label(OrbitL10n.tr("Detach Session"), systemImage: "arrow.up.right.square")
+                    }
                 }
             }
         }
@@ -2750,10 +2742,12 @@ private struct FleetDrawerConversationRow: View, Equatable {
                 Label(OrbitL10n.tr("Copy Transcript"), systemImage: "doc.on.doc")
             }
 
-            Button {
-                store.copyPathToClipboard(agent.cwd)
-            } label: {
-                Label(OrbitL10n.tr("Copy Path"), systemImage: "square.on.square")
+            if !agent.isPersonalRouter {
+                Button {
+                    store.copyPathToClipboard(agent.cwd)
+                } label: {
+                    Label(OrbitL10n.tr("Copy Path"), systemImage: "square.on.square")
+                }
             }
 
             Button {
@@ -2922,13 +2916,16 @@ private final class FleetDrawerChrome: ObservableObject {
         let hasOutdatedHosts: Bool
         let isPersonalAgentSelected: Bool
         let isShowingGlobalOverview: Bool
+        let isShowingPersonalAgentSetup: Bool
         let isAutomationsSelected: Bool
         let hasRouterAgent: Bool
         let pendingApprovals: Int
+        let personalAgentNeedsYouCount: Int
         let activeScheduleCount: Int
         let archivedCount: Int
         let sort: OrbitSidebarProjectSort
         let filter: OrbitSidebarThreadFilter
+        let activeGoalStatusByAgentKey: [String: FfiGoalStatus]
 
         private static func hostStatusSymbol(for host: FfiHostCard) -> String {
             switch host.connectionState {
@@ -2989,15 +2986,32 @@ private final class FleetDrawerChrome: ObservableObject {
             }
             hasLocalDaemon = store.localDaemonUri != nil
             hasOutdatedHosts = !store.outdatedOnlineHosts.isEmpty
-            isPersonalAgentSelected = store.isActiveAgentPersonalAgent
+            isPersonalAgentSelected = store.isActiveAgentPersonalAgent || store.isShowingPersonalAgentSetup
             isShowingGlobalOverview = store.isShowingGlobalOverview
+            isShowingPersonalAgentSetup = store.isShowingPersonalAgentSetup
             isAutomationsSelected = store.activeSheet == .automations
-            hasRouterAgent = store.routerHostCandidates.contains { $0.routerEnabled && $0.activeRouterAgentId != nil }
+            hasRouterAgent = store.resolvedPersonalAgentRef != nil
             pendingApprovals = Int(store.totalPendingApprovals)
+            personalAgentNeedsYouCount = Int(
+                store.personalAgentBriefing?.counts.needsYou ?? store.totalPendingApprovals
+            )
             activeScheduleCount = store.cachedActiveScheduleCount
             archivedCount = store.archivedAgentsCount
             sort = store.sidebarProjectSort
             filter = store.sidebarThreadFilter
+
+            var goalStatuses: [String: FfiGoalStatus] = [:]
+            for (hid, detail) in store.hostDetailsByHostId {
+                for goal in detail.goalRuns where OrbitGoalShelfModel.isActiveOrPaused(goal.status) {
+                    goalStatuses["\(hid)::\(goal.agentId)"] = goal.status
+                }
+            }
+            if let hid = store.selectedHostId, !hid.isEmpty {
+                for goal in store.goalRuns where OrbitGoalShelfModel.isActiveOrPaused(goal.status) {
+                    goalStatuses["\(hid)::\(goal.agentId)"] = goal.status
+                }
+            }
+            activeGoalStatusByAgentKey = goalStatuses
         }
     }
 
@@ -3017,11 +3031,22 @@ private final class FleetDrawerChrome: ObservableObject {
             changes(store.$activeCwd.removeDuplicates()),
             changes(store.$localDaemonUri.removeDuplicates()),
             changes(store.$isShowingGlobalOverview.removeDuplicates()),
+            changes(store.$isShowingPersonalAgentSetup.removeDuplicates()),
+            changes(store.$personalAgentBriefing),
+            changes(store.$goalRuns),
             changes(store.$activeSheet),
             changes(store.$routerHostCandidates),
             changes(store.$totalPendingApprovals.removeDuplicates()),
             changes(store.$cachedActiveScheduleCount.removeDuplicates()),
-            changes(store.$hostDetailsByHostId.map { $0.mapValues { $0.archivedAgents.count } }.removeDuplicates()),
+            changes(store.$hostDetailsByHostId.map { details in
+                details.mapValues { detail in
+                    let activeGoalSig = detail.goalRuns
+                        .filter { OrbitGoalShelfModel.isActiveOrPaused($0.status) }
+                        .map { "\($0.agentId):\($0.status)" }
+                        .sorted()
+                    return "\(detail.archivedAgents.count)|\(activeGoalSig.joined(separator: ","))"
+                }
+            }.removeDuplicates()),
             changes(
                 store.$currentHostDetail
                     .map { detail -> (String, Int, String?)? in

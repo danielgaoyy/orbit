@@ -742,7 +742,9 @@ struct StreamStageView: View {
     }
 
     private var showFloatingComposerDock: Bool {
-        !store.isShowingGlobalOverview && (!store.hosts.isEmpty || store.hasDemoStageOverlay || store.isDemoChatMode)
+        !store.isShowingGlobalOverview
+            && !store.isShowingPersonalAgentSetup
+            && (!store.hosts.isEmpty || store.hasDemoStageOverlay || store.isDemoChatMode)
     }
 
     /// Keyboard avoidance guard (H-61): when a foreground sheet, full-screen cover (Settings /
@@ -887,8 +889,12 @@ struct StreamStageView: View {
                 VStack(spacing: 0) {
                     if !store.hosts.isEmpty {
                         ConnectionStatusBannerView(store: store)
-                        if !store.isShowingGlobalOverview {
-                            WorkspacePeerStripView(store: store)
+                        if !store.isShowingGlobalOverview && !store.isShowingPersonalAgentSetup {
+                            if store.isActiveAgentPersonalAgent {
+                                personalAgentAwayBanner
+                            } else {
+                                WorkspacePeerStripView(store: store)
+                            }
                         }
                     }
 
@@ -1176,6 +1182,16 @@ struct StreamStageView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                    } else if store.isActiveAgentPersonalAgent {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 24, weight: .medium))
+                            .foregroundStyle(palette.fgMuted)
+                            .accessibilityHidden(true)
+                        Text(OrbitL10n.tr("Ask your Personal Agent to coordinate hosts, sessions, or tasks"))
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, OrbitSpacing.xl)
                     } else {
                         Image(systemName: "text.bubble")
                             .font(.system(size: 24, weight: .medium))
@@ -1288,8 +1304,77 @@ struct StreamStageView: View {
     }
 
     @ViewBuilder
+    private var personalAgentAwayBanner: some View {
+        if let since = store.personalAgentBriefing?.sinceLastVisit,
+           (since.completed > 0 || since.autoHandled > 0) {
+            let bannerKey = "\(since.completed):\(since.autoHandled)"
+            if store.dismissedAwayBannerKey != bannerKey {
+                let summary: String = {
+                    var parts: [String] = []
+                    if since.completed > 0 {
+                        parts.append(OrbitL10n.fmt("%d completed", Int(since.completed)))
+                    }
+                    if since.autoHandled > 0 {
+                        parts.append(OrbitL10n.fmt("%d handled", Int(since.autoHandled)))
+                    }
+                    return parts.joined(separator: " · ")
+                }()
+                HStack(spacing: OrbitSpacing.sm) {
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        store.presentSheetSafely(.personalAgentBriefing)
+                    } label: {
+                        HStack(spacing: OrbitSpacing.xs + 2) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(palette.fgSecondary)
+                                .accessibilityHidden(true)
+                            Text(OrbitL10n.tr("While you were away"))
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.fgPrimary)
+                            Text(summary)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                                .accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        OrbitHaptics.trigger(.light)
+                        store.dismissedAwayBannerKey = bannerKey
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.fgMuted)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Dismiss"))
+                }
+                .padding(.horizontal, OrbitSpacing.md)
+                .padding(.vertical, 4)
+                .background(palette.elevated)
+                .overlay(alignment: .bottom) {
+                    OrbitHairline()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func stageContent(topInset: CGFloat, bottomInset: CGFloat) -> some View {
-        if store.isShowingGlobalOverview && !store.hosts.isEmpty {
+        if store.isShowingPersonalAgentSetup && !store.hosts.isEmpty {
+            AnyView(PersonalAgentSetupCardView(store: store, topHeaderInset: topInset))
+        } else if store.isShowingGlobalOverview && !store.hosts.isEmpty {
             AnyView(GlobalOverviewView(store: store, topHeaderInset: topInset))
         } else if !store.isCoreReady && !store.hasDemoStageOverlay && !store.isDemoChatMode {
             VStack {

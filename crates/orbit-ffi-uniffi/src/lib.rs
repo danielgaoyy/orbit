@@ -1525,14 +1525,7 @@ impl From<AgentCardView> for FfiAgentCard {
             AttentionState::Permission => Some("permission".into()),
             AttentionState::ManualUnread => Some("manual_unread".into()),
         };
-        let is_personal_router = v
-            .labels
-            .get(orbit_protocol::LABEL_AGENT_ROLE)
-            .map(|r| r.trim().to_ascii_lowercase())
-            .is_some_and(|r| matches!(r.as_str(), "personal_router" | "router" | "chief_of_staff"))
-            || v.handle
-                .as_deref()
-                .is_some_and(|h| h.trim().eq_ignore_ascii_case("router"));
+        let is_personal_router = orbit_client_core::personal_agent::is_personal_agent_card(&v);
         Self {
             agent_id: v.agent_id,
             workspace_id: v.workspace_id,
@@ -9660,5 +9653,80 @@ mod tests {
         let core = OrbitMobileCore::open_in_memory().expect("open in-memory");
         let cold = core.git_review("host_1".into(), "/tmp/repo".into(), Some("f".into()));
         assert!(!cold.status_reverify_pending);
+    }
+
+    #[test]
+    fn ffi_agent_card_is_personal_router_matches_core_canonical_classifier() {
+        let make_card = |title: &str, handle: Option<&str>, role_label: Option<&str>| {
+            let mut labels = std::collections::HashMap::new();
+            if let Some(role) = role_label {
+                labels.insert(
+                    orbit_protocol::LABEL_AGENT_ROLE.to_string(),
+                    role.to_string(),
+                );
+            }
+            AgentCardView {
+                agent_id: "ag_1".into(),
+                workspace_id: "ws_1".into(),
+                cwd: "/tmp".into(),
+                title: title.into(),
+                provider: ProviderKind::Antigravity,
+                provider_label: "Antigravity".into(),
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::Default,
+                status: orbit_protocol::AgentStatus::Idle,
+                status_label: "Idle".into(),
+                is_running: false,
+                is_foreground_running: false,
+                is_background_waiting: false,
+                supports_fast_mode: false,
+                has_background_tasks: false,
+                has_armed_timers: false,
+                has_running_subagents: false,
+                has_pending_async_work: false,
+                is_awaiting_permission: false,
+                parent_agent_id: None,
+                parent_host_id: None,
+                profile_id: None,
+                background: false,
+                auto_archive: false,
+                attention: AttentionState::None,
+                archived_at_rfc3339: None,
+                labels,
+                latest_seq: 0,
+                created_at_rfc3339: Some("2026-12-06T00:00:00Z".into()),
+                last_human_prompt_at_rfc3339: None,
+                updated_at_rfc3339: "2026-12-06T00:00:00Z".into(),
+                is_pinned: false,
+                seen_seq: 0,
+                read_seq: 0,
+                is_unread: false,
+                queued_prompts: Vec::new(),
+                rejected_queue_ids: Vec::new(),
+                handle: handle.map(str::to_string),
+                cluster_suggestion: None,
+                worktree_branch: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+            }
+        };
+
+        assert!(
+            FfiAgentCard::from(make_card("Assistant", None, Some("personal_router")))
+                .is_personal_router
+        );
+        assert!(
+            FfiAgentCard::from(make_card("Assistant", None, Some("chief_of_staff")))
+                .is_personal_router
+        );
+        assert!(
+            FfiAgentCard::from(make_card("Assistant", Some("router"), None)).is_personal_router
+        );
+        assert!(FfiAgentCard::from(make_card("Personal Router", None, None)).is_personal_router);
+        assert!(!FfiAgentCard::from(make_card("Fix bug", None, None)).is_personal_router);
     }
 }

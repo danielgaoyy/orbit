@@ -193,7 +193,7 @@ pub fn build_initial_goal_wire_prompt(goal: &GoalRunRecord) -> String {
         ));
     }
     prompt.push_str(
-        "\nGoal tools (`orbit_goal`):\n\
+        "\nGoal tools (`orbit_goal` — call directly if declared in your MCP tool list, otherwise via `orbit_tool_search(action=\"call\", tool=\"orbit_goal\", arguments=\"{\\\"action\\\":\\\"...\\\"}\")`):\n\
          - `orbit_goal(action=\"get_goal\")`: re-read the active objective and criteria (useful after context compaction).\n\
          - `orbit_goal(action=\"update_goal\", criteria_updates=[{\"id\":\"c1\",\"passed\":true}])`: update criteria progress.\n\
          - `orbit_goal(action=\"pause_goal\", reason=\"...\")`: pause ONLY if genuinely blocked on user input, credentials, or external state (never because work is slow or hard).\n\
@@ -228,7 +228,8 @@ fn build_goal_continuation_prompt(goal: &GoalRunRecord, elapsed_secs: u64) -> St
          - Completion audit: inspect actual files, test outputs, or runtime behavior before claiming completion. Only real evidence counts.\n\
          - When every requirement is genuinely verified, call `orbit_goal(action=\"complete_goal\", summary=\"<concrete evidence summary>\")`.\n\
          - If genuinely blocked waiting on user input or an external dependency after exhausting reasonable approaches, call `orbit_goal(action=\"pause_goal\", reason=\"<concise blocker>\")`.\n\
-         - If you lost track of goal details after compaction, call `orbit_goal(action=\"get_goal\")`.",
+         - If you lost track of goal details after compaction, call `orbit_goal(action=\"get_goal\")`.\n\
+         - Note: if `orbit_goal` is not listed directly in your active MCP tools, invoke it via `orbit_tool_search(action=\"call\", tool=\"orbit_goal\", arguments=\"{\\\"action\\\":\\\"...\\\"}\")`.",
     );
     body
 }
@@ -246,7 +247,8 @@ fn build_goal_verify_failed_prompt(
          Command: `{verify_cmd}`\n\
          Output tail:\n```\n{prompt_tail}\n```\n\
          Diagnose the root cause from the evidence above, fix it thoroughly, and verify cleanly. \
-         If genuinely blocked on user input or external state, call `orbit_goal(action=\"pause_goal\", reason=\"...\")`.",
+         If genuinely blocked on user input or external state, call `orbit_goal(action=\"pause_goal\", reason=\"...\")` \
+         (or via `orbit_tool_search(action=\"call\", tool=\"orbit_goal\", arguments=...)` if `orbit_goal` is deferred).",
         goal.current_iteration, goal.max_iterations
     )
 }
@@ -268,7 +270,7 @@ fn build_goal_objective_updated_prompt(goal: &GoalRunRecord) -> String {
         body.push_str(&format!("\nVerification command: `{vc}`\n"));
     }
     body.push_str(
-        "\nAdjust your work immediately to pursue the updated objective. Do not call `orbit_goal(action=\"complete_goal\")` until the updated objective is verified.",
+        "\nAdjust your work immediately to pursue the updated objective. Do not call `orbit_goal(action=\"complete_goal\")` (or via `orbit_tool_search`) until the updated objective is verified.",
     );
     body
 }

@@ -2266,6 +2266,128 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         )
         try checkFalse(failedOnSettle.holding)
     }
+
+    func testWindowAppearanceTargetingExcludesPrivateOverlayWindows() throws {
+        // App content window: exact UIWindow at normal level (0.0) -> styled.
+        try checkTrue(
+            OrbitWindowAppearanceLogic.shouldStyleWindow(
+                isExactUIWindow: true,
+                windowLevelRaw: 0.0,
+                normalLevelRaw: 0.0
+            )
+        )
+        // UITextEffectsWindow: subclass at level 10.0 -> MUST NOT be painted opaque.
+        try checkFalse(
+            OrbitWindowAppearanceLogic.shouldStyleWindow(
+                isExactUIWindow: false,
+                windowLevelRaw: 10.0,
+                normalLevelRaw: 0.0
+            )
+        )
+        // UIRemoteKeyboardWindow: subclass at level 10000001.0 -> MUST NOT be painted opaque.
+        try checkFalse(
+            OrbitWindowAppearanceLogic.shouldStyleWindow(
+                isExactUIWindow: false,
+                windowLevelRaw: 10_000_001.0,
+                normalLevelRaw: 0.0
+            )
+        )
+        // Even a plain UIWindow elevated above .normal (e.g. alert/status bar) is skipped.
+        try checkFalse(
+            OrbitWindowAppearanceLogic.shouldStyleWindow(
+                isExactUIWindow: true,
+                windowLevelRaw: 2000.0,
+                normalLevelRaw: 0.0
+            )
+        )
+        // Subclass at normal level is also skipped to avoid private UIKit windows.
+        try checkFalse(
+            OrbitWindowAppearanceLogic.shouldStyleWindow(
+                isExactUIWindow: false,
+                windowLevelRaw: 0.0,
+                normalLevelRaw: 0.0
+            )
+        )
+    }
+
+    func testGoalSlashCommandClassificationMatchesDesktopSemantics() throws {
+        try checkEqual(
+            OrbitGoalSlashCommandLogic.classify(rawText: "/goal", explicitDirectiveRaw: nil),
+            .inspect
+        )
+        try checkEqual(
+            OrbitGoalSlashCommandLogic.classify(rawText: "   ", explicitDirectiveRaw: "goal"),
+            .inspect
+        )
+        try checkEqual(
+            OrbitGoalSlashCommandLogic.classify(rawText: "/goal edit", explicitDirectiveRaw: nil),
+            .edit
+        )
+        try checkEqual(
+            OrbitGoalSlashCommandLogic.classify(rawText: "EDIT", explicitDirectiveRaw: "goal"),
+            .edit
+        )
+        for alias in ["clear", "stop", "off", "cancel", "reset", "none"] {
+            try checkEqual(
+                OrbitGoalSlashCommandLogic.classify(rawText: "/goal \(alias)", explicitDirectiveRaw: nil),
+                .clear
+            )
+            try checkEqual(
+                OrbitGoalSlashCommandLogic.classify(rawText: alias, explicitDirectiveRaw: "goal"),
+                .clear
+            )
+        }
+        try checkEqual(
+            OrbitGoalSlashCommandLogic.classify(rawText: "/goal Fix all iOS tests", explicitDirectiveRaw: nil),
+            .start(objective: "Fix all iOS tests")
+        )
+        try checkEqual(
+            OrbitGoalSlashCommandLogic.classify(rawText: "Ship v0.14.3", explicitDirectiveRaw: "goal"),
+            .start(objective: "Ship v0.14.3")
+        )
+        // Mid-sentence or unrelated prefix must not trigger /goal.
+        try checkEqual(
+            OrbitGoalSlashCommandLogic.classify(rawText: "/goals list", explicitDirectiveRaw: nil),
+            .none
+        )
+        try checkEqual(
+            OrbitGoalSlashCommandLogic.classify(rawText: "Use /goal later", explicitDirectiveRaw: nil),
+            .none
+        )
+    }
+
+    func testPersonalAgentResolutionPrefersPrimaryThenOnlineThenNewest() throws {
+        let olderPrimary = OrbitPersonalAgentCandidate(
+            hostId: "h-primary",
+            agentId: "pa-1",
+            isPrimaryRouterHost: true,
+            isHostOnline: false,
+            updatedAtRfc3339: "2026-12-01T00:00:00Z"
+        )
+        let newerOnlineSecondary = OrbitPersonalAgentCandidate(
+            hostId: "h-secondary",
+            agentId: "pa-2",
+            isPrimaryRouterHost: false,
+            isHostOnline: true,
+            updatedAtRfc3339: "2026-12-06T12:00:00Z"
+        )
+        let olderOnlineTertiary = OrbitPersonalAgentCandidate(
+            hostId: "h-tertiary",
+            agentId: "pa-3",
+            isPrimaryRouterHost: false,
+            isHostOnline: true,
+            updatedAtRfc3339: "2026-12-05T12:00:00Z"
+        )
+        try checkEqual(
+            OrbitPersonalAgentResolutionLogic.selectPrimary(from: [newerOnlineSecondary, olderPrimary, olderOnlineTertiary]),
+            olderPrimary
+        )
+        try checkEqual(
+            OrbitPersonalAgentResolutionLogic.selectPrimary(from: [olderOnlineTertiary, newerOnlineSecondary]),
+            newerOnlineSecondary
+        )
+        try checkEqual(OrbitPersonalAgentResolutionLogic.selectPrimary(from: []), nil)
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -2354,6 +2476,9 @@ enum OrbitLogicCliMain {
             ("testStepDisplayModeLegacyFallbackAndSeedPreference", suite.testStepDisplayModeLegacyFallbackAndSeedPreference),
             ("testStepGroupOuterExpansionModesOverridesAndTrailingFailure", suite.testStepGroupOuterExpansionModesOverridesAndTrailingFailure),
             ("testStepGroupAutoCollapseHoldStateTransitionsAndRecycling", suite.testStepGroupAutoCollapseHoldStateTransitionsAndRecycling),
+            ("testWindowAppearanceTargetingExcludesPrivateOverlayWindows", suite.testWindowAppearanceTargetingExcludesPrivateOverlayWindows),
+            ("testGoalSlashCommandClassificationMatchesDesktopSemantics", suite.testGoalSlashCommandClassificationMatchesDesktopSemantics),
+            ("testPersonalAgentResolutionPrefersPrimaryThenOnlineThenNewest", suite.testPersonalAgentResolutionPrefersPrimaryThenOnlineThenNewest),
         ]
 
         var passed = 0

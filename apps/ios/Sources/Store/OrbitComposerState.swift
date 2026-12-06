@@ -369,6 +369,12 @@ public final class OrbitComposerState: ObservableObject {
         )
     }
 
+    public func undismissGoalInShelf(_ goalId: String) {
+        let clean = goalId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, dismissedGoalIds.contains(clean) else { return }
+        dismissedGoalIds.removeAll { $0 == clean }
+    }
+
     // MARK: - Scoped SQLite Draft Persistence (350ms Debounce + 30-Day TTL, H-24)
 
     public func bindSqliteStore(_ store: OrbitIosStore) {
@@ -654,7 +660,10 @@ extension OrbitIosStore {
     /// - Awaiting permission/question or `.queue`: safely enqueues via `enqueueComposerPrompt()`.
     /// - Busy + `.steer`: composes through core and sends via `sendPromptWithBehavior(...)`
     ///   with immediate local SQLite draft clear and lossless rollback on RPC failure.
-    public func submitComposerWithDeliveryBehavior(_ requested: OrbitComposerDeliveryBehavior) {
+    public func submitComposerWithDeliveryBehavior(
+        _ requested: OrbitComposerDeliveryBehavior,
+        skipGoalReplaceConfirm: Bool = false
+    ) {
         guard checkComposerAttachments(attachedContexts) else { return }
         guard let hid = selectedHostId else {
             presentSheetSafely(.qrPair)
@@ -666,7 +675,7 @@ extension OrbitIosStore {
               isActiveAgentTurnBusy,
               let aid = selectedAgentId,
               !aid.isEmpty else {
-            submitComposer()
+            submitComposer(skipGoalReplaceConfirm: skipGoalReplaceConfirm)
             return
         }
 
@@ -676,13 +685,24 @@ extension OrbitIosStore {
         )
 
         if effectiveBehavior == .queue {
-            enqueueComposerPrompt()
+            enqueueComposerPrompt(skipGoalReplaceConfirm: skipGoalReplaceConfirm)
             return
         }
 
         // Active-turn `.steer` dispatch via Wave 0 `sendPromptWithBehavior`.
         let draftText = composerText
         let draftDirective = slashDirective
+        if handleLocalGoalSlashCommandIfNeeded(
+            rawText: draftText,
+            explicitDirective: draftDirective,
+            hostId: hid,
+            agentId: aid,
+            skipReplaceConfirmation: skipGoalReplaceConfirm
+        ) { [weak self] in
+            self?.submitComposerWithDeliveryBehavior(requested, skipGoalReplaceConfirm: true)
+        } {
+            return
+        }
         let draftQuotes = quotedDiffSnippets
         let draftBaseContexts = attachedContexts
         let draftInlineMentions = registeredInlineMentions
@@ -801,6 +821,29 @@ extension OrbitIosStore {
                 return
             }
 
+            if composed.effectiveDirective == .goal {
+                let goalObjective = composed.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !goalObjective.isEmpty {
+                    let goalReq = StartGoalRunRequest(
+                        hostId: hid,
+                        agentId: aid,
+                        objective: goalObjective,
+                        criteria: [],
+                        verifyCommand: nil,
+                        maxIterations: nil,
+                        maxDurationSecs: nil,
+                        replaceExisting: skipGoalReplaceConfirm,
+                        dispatchInitialPrompt: false
+                    )
+                    if let record = try? await Task.detached(priority: .userInitiated, operation: {
+                        try core.startGoal(req: goalReq)
+                    }).value {
+                        self.upsertGoalRecord(record)
+                        self.reloadHostDetail(hid)
+                    }
+                }
+            }
+
             let outcome = await self.sendPromptWithBehavior(
                 hostId: hid,
                 agentId: aid,
@@ -910,6 +953,29 @@ extension OrbitIosStore {
             }), isSameActiveSession(), !composed.isEmpty else {
                 restoreQueuedItem()
                 return
+            }
+
+            if composed.effectiveDirective == .goal {
+                let goalObjective = composed.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !goalObjective.isEmpty {
+                    let goalReq = StartGoalRunRequest(
+                        hostId: hid,
+                        agentId: aid,
+                        objective: goalObjective,
+                        criteria: [],
+                        verifyCommand: nil,
+                        maxIterations: nil,
+                        maxDurationSecs: nil,
+                        replaceExisting: false,
+                        dispatchInitialPrompt: false
+                    )
+                    if let record = try? await Task.detached(priority: .userInitiated, operation: {
+                        try core.startGoal(req: goalReq)
+                    }).value {
+                        self.upsertGoalRecord(record)
+                        self.reloadHostDetail(hid)
+                    }
+                }
             }
 
             let outcome = await self.sendPromptWithBehavior(

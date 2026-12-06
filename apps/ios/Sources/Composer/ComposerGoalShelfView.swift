@@ -347,6 +347,9 @@ struct ComposerGoalShelfView: View {
     @State private var editGoalId: String = ""
     @State private var editObjective: String = ""
     @State private var editCriteriaText: String = ""
+    @State private var editVerifyCommand: String = ""
+    @State private var editHadVerifyCommand: Bool = false
+    @State private var editMaxIterationsText: String = ""
     @State private var isSavingEdit: Bool = false
     @State private var editGeneration: UInt64 = 0
     @State private var saveEditTask: Task<Void, Never>? = nil
@@ -478,6 +481,38 @@ struct ComposerGoalShelfView: View {
                 stage: store.stageState.agentStage,
                 totalTurnCount: nextTotalCount
             )
+        }
+        .onReceive(store.$goalEditorRequestNonce.dropFirst()) { _ in
+            if let goal = store.activeGoalRunForSelectedAgent ?? cachedInput.goal ?? resolveCurrentSessionGoal() {
+                beginEditing(goal)
+            }
+        }
+        .confirmationDialog(
+            OrbitL10n.tr("Replace active goal?"),
+            isPresented: Binding(
+                get: { store.pendingGoalReplaceConfirmation != nil },
+                set: { if !$0 { store.pendingGoalReplaceConfirmation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let pending = store.pendingGoalReplaceConfirmation {
+                Button(OrbitL10n.tr("Replace Goal"), role: .destructive) {
+                    let confirmAction = pending.onConfirm
+                    store.pendingGoalReplaceConfirmation = nil
+                    confirmAction()
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                store.pendingGoalReplaceConfirmation = nil
+            }
+        } message: {
+            if let pending = store.pendingGoalReplaceConfirmation {
+                Text(OrbitL10n.fmt(
+                    "Replace \"%@\" with \"%@\"?",
+                    pending.currentGoal.objective,
+                    pending.newObjective
+                ))
+            }
         }
     }
 
@@ -695,6 +730,21 @@ struct ComposerGoalShelfView: View {
                             isConfirmingStop = true
                         }
 
+                        if let vc = goal.verifyCommand?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !vc.isEmpty,
+                           goal.status == .running || goal.status == .paused {
+                            actionCapsuleButton(
+                                title: OrbitL10n.tr("Verify"),
+                                weight: .medium,
+                                foreground: palette.fgPrimary,
+                                background: palette.subtleFill,
+                                isBusy: pendingControlAction == .verifyNow,
+                                isDisabled: isControlBusy
+                            ) {
+                                executeGoalControl(goal: goal, action: .verifyNow)
+                            }
+                        }
+
                         actionCapsuleButton(
                             title: OrbitL10n.tr("Edit"),
                             weight: .medium,
@@ -804,6 +854,28 @@ struct ComposerGoalShelfView: View {
                     }
                 }
             }
+
+            if let vc = goal.verifyCommand?.trimmingCharacters(in: .whitespacesAndNewlines), !vc.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.xs) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
+                    Text(vc)
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgSecondary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                }
+            }
+
+            if let output = goal.lastVerifyOutput?.trimmingCharacters(in: .whitespacesAndNewlines), !output.isEmpty {
+                Text(output)
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(goal.status == .succeeded ? palette.direct : palette.fgMuted)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -820,6 +892,21 @@ struct ComposerGoalShelfView: View {
                 Section(OrbitL10n.tr("Criteria (one per line)")) {
                     TextField(OrbitL10n.tr("Acceptance criteria…"), text: $editCriteriaText, axis: .vertical)
                         .lineLimit(3...8)
+                }
+                .listRowBackground(palette.elevated)
+
+                Section(OrbitL10n.tr("Verification Command (optional)")) {
+                    TextField(OrbitL10n.tr("e.g. cargo test --workspace"), text: $editVerifyCommand)
+                        .font(OrbitTypography.code(.regular))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                .listRowBackground(palette.elevated)
+
+                Section(OrbitL10n.tr("Max Iterations (1–200)")) {
+                    TextField("25", text: $editMaxIterationsText)
+                        .keyboardType(.numberPad)
+                        .font(OrbitTypography.code(.regular).monospacedDigit())
                 }
                 .listRowBackground(palette.elevated)
             }
@@ -1180,6 +1267,10 @@ struct ComposerGoalShelfView: View {
         editGoalId = goal.goalId
         editObjective = goal.objective
         editCriteriaText = goal.criteria.map(\.label).joined(separator: "\n")
+        let vc = goal.verifyCommand?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        editVerifyCommand = vc
+        editHadVerifyCommand = !vc.isEmpty
+        editMaxIterationsText = goal.maxIterations > 0 ? "\(goal.maxIterations)" : ""
         isEditing = true
         isSavingEdit = false
         OrbitHaptics.trigger(.light)
@@ -1196,6 +1287,9 @@ struct ComposerGoalShelfView: View {
         if !editGoalId.isEmpty { editGoalId = "" }
         if !editObjective.isEmpty { editObjective = "" }
         if !editCriteriaText.isEmpty { editCriteriaText = "" }
+        if !editVerifyCommand.isEmpty { editVerifyCommand = "" }
+        if editHadVerifyCommand { editHadVerifyCommand = false }
+        if !editMaxIterationsText.isEmpty { editMaxIterationsText = "" }
     }
 
     private func isEditingCurrentGoal(_ goal: FfiGoalRunRecord) -> Bool {
@@ -1218,6 +1312,14 @@ struct ComposerGoalShelfView: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
+        let cleanVerify = editVerifyCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldClearVerify = editHadVerifyCommand && cleanVerify.isEmpty
+        let parsedMaxIter: UInt32? = {
+            let trimmed = editMaxIterationsText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let n = UInt32(trimmed), n >= 1 else { return nil }
+            return min(n, 200)
+        }()
+
         isSavingEdit = true
         saveEditTask?.cancel()
         saveEditTask = Task { @MainActor in
@@ -1227,9 +1329,9 @@ struct ComposerGoalShelfView: View {
                     goalId: targetGoalId,
                     objective: cleanObjective,
                     criteria: cleanCriteria,
-                    verifyCommand: nil,
-                    clearVerifyCommand: false,
-                    maxIterations: nil,
+                    verifyCommand: cleanVerify.isEmpty ? nil : cleanVerify,
+                    clearVerifyCommand: shouldClearVerify,
+                    maxIterations: parsedMaxIter,
                     maxDurationSecs: nil
                 )
             }

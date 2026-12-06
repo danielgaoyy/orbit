@@ -687,6 +687,32 @@ struct OmniComposerView: View {
                 composer.text = remaining
                 cursorUtf16Offset = remaining.utf16.count
             }
+        case "goal":
+            let remaining = collapsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch OrbitGoalSlashCommandLogic.classify(rawText: remaining, explicitDirectiveRaw: "goal") {
+            case .clear:
+                composer.text = ""
+                cursorUtf16Offset = 0
+                composer.slashDirective = nil
+                if let active = store.activeGoalRunForSelectedAgent {
+                    store.controlGoal(goalId: active.goalId, action: .cancel)
+                } else {
+                    store.showToast(OrbitL10n.tr("No active goal on this session"))
+                }
+                return
+            case .edit:
+                composer.text = ""
+                cursorUtf16Offset = 0
+                composer.slashDirective = nil
+                store.requestEditActiveGoal()
+                return
+            case .inspect, .start, .none:
+                composer.slashDirective = .goal
+                if !remaining.isEmpty {
+                    composer.text = remaining
+                    cursorUtf16Offset = remaining.utf16.count
+                }
+            }
         case "review":
             store.applyQuickWorkflow(.review)
         case "verify":
@@ -1296,17 +1322,19 @@ struct OmniComposerView: View {
                             }
                         }
 
-                        Section(OrbitL10n.tr("Workspace Context")) {
-                            Button {
-                                store.hapticLight()
-                                isExtraDirsSheetPresented = true
-                            } label: {
-                                Label(
-                                    store.activeExtraDirs.isEmpty
-                                        ? OrbitL10n.tr("Extra Directories")
-                                        : OrbitL10n.fmt("Extra Directories (%d)", store.activeExtraDirs.count),
-                                    systemImage: "folder.badge.plus"
-                                )
+                        if !store.isActiveAgentPersonalAgent {
+                            Section(OrbitL10n.tr("Workspace Context")) {
+                                Button {
+                                    store.hapticLight()
+                                    isExtraDirsSheetPresented = true
+                                } label: {
+                                    Label(
+                                        store.activeExtraDirs.isEmpty
+                                            ? OrbitL10n.tr("Extra Directories")
+                                            : OrbitL10n.fmt("Extra Directories (%d)", store.activeExtraDirs.count),
+                                        systemImage: "folder.badge.plus"
+                                    )
+                                }
                             }
                         }
                     } label: {

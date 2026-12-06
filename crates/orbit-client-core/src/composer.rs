@@ -670,6 +670,7 @@ pub fn build_workflow_instruction(directive: SlashDirective) -> &'static str {
             "- Keep the full objective intact; never silently narrow scope or declare victory early.\n",
             "- Verify every requirement against authoritative current-state evidence (files, test/build outputs, runtime behavior).\n",
             "- Use `orbit_goal(action=\"get_goal\")` to re-read the goal after compaction, `orbit_goal(action=\"update_goal\", criteria_updates=[...])` to track criteria, `orbit_goal(action=\"pause_goal\", reason=\"...\")` ONLY when genuinely blocked on user input/credentials/external state, and `orbit_goal(action=\"complete_goal\", summary=\"...\")` ONLY once real evidence proves every requirement is satisfied.\n",
+            "- If `orbit_goal` is not listed directly in your active MCP tools (for example on an existing session started before `/goal`), invoke it through `orbit_tool_search(action=\"call\", tool=\"orbit_goal\", arguments=\"{\\\"action\\\":\\\"...\\\"}\")`.\n",
             "</WORKFLOW_INSTRUCTION>"
         ),
         SlashDirective::Review => concat!(

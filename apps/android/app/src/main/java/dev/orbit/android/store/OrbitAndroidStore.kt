@@ -3879,6 +3879,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     ) {
         when (cmd.id) {
             "plan" -> setSlashCommand("/plan")
+            "goal" -> setSlashCommand("/goal")
             "review" -> setSlashCommand("/review")
             "verify" -> setSlashCommand("/verify")
             "diff" -> toggleDiffInspector()
@@ -4815,6 +4816,27 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         reloadStageInternal(hostId, createdId)
                     }
                 } else if (cur.isActiveAgentRunning || cur.activeAgent?.isAwaitingPermission == true) {
+                    if (composed.effectiveDirective == FfiSlashDirective.GOAL) {
+                        val goalObjective = composed.displayPrompt.trim()
+                        if (goalObjective.isNotEmpty()) {
+                            runCatching {
+                                core?.startGoal(
+                                    StartGoalRunRequest(
+                                        hostId = hostId,
+                                        agentId = sourceAgentId,
+                                        objective = goalObjective,
+                                        criteria = emptyList(),
+                                        verifyCommand = null,
+                                        maxIterations = null,
+                                        maxDurationSecs = null,
+                                        replaceExisting = false,
+                                        dispatchInitialPrompt = false,
+                                    )
+                                )
+                            }
+                            reloadHostDetailIfSelected(hostId)
+                        }
+                    }
                     val useServerQueue = cur.selectedHost?.supportsServerQueue == true
                     val queueItem = QueuedPromptItem(
                         text = draft.text,
@@ -4856,6 +4878,27 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     runningAgentKeys.add(qKey)
                     try {
                         val activeCore = core ?: throw IllegalStateException("Orbit core is not ready")
+                        if (composed.effectiveDirective == FfiSlashDirective.GOAL) {
+                            val goalObjective = composed.displayPrompt.trim()
+                            if (goalObjective.isNotEmpty()) {
+                                runCatching {
+                                    activeCore.startGoal(
+                                        StartGoalRunRequest(
+                                            hostId = hostId,
+                                            agentId = sourceAgentId,
+                                            objective = goalObjective,
+                                            criteria = emptyList(),
+                                            verifyCommand = null,
+                                            maxIterations = null,
+                                            maxDurationSecs = null,
+                                            replaceExisting = false,
+                                            dispatchInitialPrompt = false,
+                                        )
+                                    )
+                                }
+                                reloadHostDetailIfSelected(hostId)
+                            }
+                        }
                         activeCore.sendPromptWithMeta(
                             hostId = hostId,
                             agentId = sourceAgentId,

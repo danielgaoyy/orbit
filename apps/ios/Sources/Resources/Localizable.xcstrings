@@ -662,6 +662,28 @@
         }
       }
     },
+    "%d completed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d completed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d件完了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 项已完成"
+          }
+        }
+      }
+    },
     "%d completed while away": {
       "localizations": {
         "en": {
@@ -878,6 +900,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "%d 件のゴール"
+          }
+        }
+      }
+    },
+    "%d handled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d handled"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d件自動処理"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 项已自动处理"
           }
         }
       }
@@ -2842,6 +2886,28 @@
         }
       }
     },
+    "Active Goal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active Goal"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進行中のゴール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进行中的目标"
+          }
+        }
+      }
+    },
     "Active Workspaces": {
       "localizations": {
         "en": {
@@ -3830,6 +3896,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "常に確認"
+          }
+        }
+      }
+    },
+    "Always-on host": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always-on host"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常時稼働ホスト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常在线主机"
           }
         }
       }
@@ -5128,6 +5216,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "何でも入力、@ で参照、/ でアクション"
+          }
+        }
+      }
+    },
+    "Ask your Personal Agent to coordinate hosts, sessions, or tasks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask your Personal Agent to coordinate hosts, sessions, or tasks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal Agent にホスト・セッション・タスクの調整を依頼しましょう"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让 Personal Agent 帮你协调主机、会话或后台任务"
           }
         }
       }
@@ -7988,6 +8098,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "ホストまたはワークスペースで外部 MCP サーバーを設定し、下に引いて更新してください。"
+          }
+        }
+      }
+    },
+    "Configure in Settings": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configure in Settings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定で詳細を構成"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往设置配置"
           }
         }
       }
@@ -12137,6 +12269,28 @@
         }
       }
     },
+    "Discovering paired hosts…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discovering paired hosts…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ペアリング済みホストを検出中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在发现已配对主机…"
+          }
+        }
+      }
+    },
     "Discovery Scope": {
       "localizations": {
         "en": {
@@ -13305,6 +13459,72 @@
         }
       }
     },
+    "Enable Personal Agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Personal Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal Agent を有効化"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用 Personal Agent"
+          }
+        }
+      }
+    },
+    "Enable Personal Agent first": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Personal Agent first"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先に Personal Agent を有効化してください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先启用 Personal Agent"
+          }
+        }
+      }
+    },
+    "Enable on %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable on %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ で有効化"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 %@ 上启用"
+          }
+        }
+      }
+    },
     "Enable schedule %@": {
       "localizations": {
         "en": {
@@ -13367,6 +13587,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@ を有効にしました"
+          }
+        }
+      }
+    },
+    "Enabling Personal Agent…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enabling Personal Agent…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal Agent を有効化中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在启用 Personal Agent…"
           }
         }
       }
@@ -13455,6 +13697,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Enter"
+          }
+        }
+      }
+    },
+    "Enter a goal objective after /goal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a goal objective after /goal"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "/goal の後にゴール内容を入力してください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在 /goal 后输入目标内容"
           }
         }
       }
@@ -19293,6 +19557,28 @@
         }
       }
     },
+    "Local host": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local host"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルホスト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机主机"
+          }
+        }
+      }
+    },
     "Local → Worktree": {
       "localizations": {
         "en": {
@@ -19840,6 +20126,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "最大反復回数"
+          }
+        }
+      }
+    },
+    "Max Iterations (1–200)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Max Iterations (1–200)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最大反復回数（1〜200）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最大轮次（1–200）"
           }
         }
       }
@@ -22132,6 +22440,28 @@
         }
       }
     },
+    "No active goal on this session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No active goal on this session"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このセッションに進行中のゴールはありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前会话没有进行中的目标"
+          }
+        }
+      }
+    },
     "No active goals": {
       "localizations": {
         "en": {
@@ -22854,6 +23184,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "「%@」に一致する変更ファイルはありません。"
+          }
+        }
+      }
+    },
+    "No online hosts available. Connect a paired host to enable Personal Agent.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No online hosts available. Connect a paired host to enable Personal Agent."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オンラインのホストがありません。Personal Agent を有効化するにはペアリング済みホストに接続してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无在线主机。请先连接一台已配对主机以启用 Personal Agent。"
           }
         }
       }
@@ -23646,6 +23998,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "オフライン · タップして再接続"
+          }
+        }
+      }
+    },
+    "One continuous assistant across your paired hosts to delegate tasks, track background work, and surface decisions.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "One continuous assistant across your paired hosts to delegate tasks, track background work, and surface decisions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ペアリング済みホストを横断する常駐アシスタント。タスクの委任、バックグラウンド作業の追跡、承認事項の集約を行います。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跨已配对主机的常驻个人助理，帮你委派任务、追踪后台进展并汇总待决策事项。"
           }
         }
       }
@@ -25737,6 +26111,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "パーソナルエージェント ブリーフィング"
+          }
+        }
+      }
+    },
+    "Personal Agent enabled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal Agent enabled"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal Agent を有効化しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal Agent 已启用"
           }
         }
       }
@@ -28775,6 +29171,72 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@ をレンダリング中…"
+          }
+        }
+      }
+    },
+    "Replace \"%@\" with \"%@\"?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replace \"%@\" with \"%@\"?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」を「%@」に置き換えますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将“%@”替换为“%@”？"
+          }
+        }
+      }
+    },
+    "Replace Goal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replace Goal"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ゴールを置き換える"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "替换目标"
+          }
+        }
+      }
+    },
+    "Replace active goal?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replace active goal?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進行中のゴールを置き換えますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "替换当前进行中的目标？"
           }
         }
       }
@@ -36903,6 +37365,28 @@
         }
       }
     },
+    "Verify": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "検証"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即校验"
+          }
+        }
+      }
+    },
     "Verify Now": {
       "localizations": {
         "en": {
@@ -37471,6 +37955,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "想构建些什么？"
+          }
+        }
+      }
+    },
+    "While you were away": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "While you were away"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "離席中の更新"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你离开期间"
           }
         }
       }
@@ -38661,6 +39167,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "例：リファクタリングと検証"
+          }
+        }
+      }
+    },
+    "e.g. cargo test --workspace": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "e.g. cargo test --workspace"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "例: cargo test --workspace"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "例如：cargo test --workspace"
           }
         }
       }

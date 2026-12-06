@@ -180,7 +180,21 @@ pub enum BrowserActionRequest {
         delta_y: f64,
     },
     Back,
+    Forward,
     Reload,
+    /// Capture a compact JPEG viewport frame (`quality` 20..=95) for low-latency live preview.
+    ScreenshotJpeg {
+        quality: u8,
+    },
+    /// Dispatch a wheel scroll event at explicit viewport coordinates `(x, y)`.
+    ScrollAt {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        delta_x: f64,
+        #[serde(default)]
+        delta_y: f64,
+    },
     /// Dispatch CDP `Input.dispatchKeyEvent` (`rawKeyDown` + optional `char` + `keyUp`) supporting
     /// special keys (`Enter`, `Escape`, `Tab`, `Backspace`, `ArrowUp/Down/Left/Right`, `Space`)
     /// and modifier chords (`Meta+A`, `Control+C`, `Ctrl+Shift+K`, etc.).

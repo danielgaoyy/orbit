@@ -672,6 +672,24 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             },
             chrome_binary: null,
           };
+        case "get_android_status":
+        case "execute_android_action":
+          return {
+            host_id: args.hostId ?? "host_smoke_1",
+            status: {
+              available: false,
+              connected: false,
+              serial: "",
+              width: 720,
+              height: 1560,
+              top_activity: "",
+              frame_mime: null,
+              frame_base64: null,
+              error: null,
+              updated_at_ms: Date.now(),
+            },
+            ui_tree_json: null,
+          };
         case "open_remote_preview_tunnel":
           return {
             host_id: args.hostId ?? "host_smoke_1",

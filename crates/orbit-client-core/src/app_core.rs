@@ -71,10 +71,12 @@ use crate::cloud_sync::{
 };
 pub use crate::contract::{
     AccountSlotCreatedView, AccountSlotsSnapshotView, AuditChainExportView,
-    BrowserActionResponseView, BrowserSessionsSnapshotView, CancelWorkflowRunRequest,
+    AndroidActionResponseView, AndroidStatusSnapshotView, BrowserActionResponseView,
+    BrowserSessionsSnapshotView, CancelWorkflowRunRequest,
     ControlGoalRunRequest, ConversationAccountSwitchedView, ConversationSearchHit,
     CreateBrowserSessionRequest, CreateWorkspaceEntryRequest, DeletePathRuleRequest,
-    DeleteWorkspaceEntryRequest, EventTriggersSnapshotView, ExecuteBrowserActionRequest,
+    DeleteWorkspaceEntryRequest, EventTriggersSnapshotView, ExecuteAndroidActionRequest,
+    ExecuteBrowserActionRequest,
     ExecuteWorktreeHandoffRequest, ForkAgentRequest, ForkAgentResultView,
     InstructionFileContentView, InstructionFileSavedView, InstructionFilesSnapshotView,
     LifecycleHooksSnapshotView, ListInstructionFilesRequest, MatchPathRulesRequest,
@@ -1722,6 +1724,10 @@ struct HostMemoryState {
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<BrowserSessionSummary, String>>>,
     pending_browser_actions:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<BrowserActionResponseView, String>>>,
+    pending_android_status:
+        HashMap<Uuid, tokio::sync::oneshot::Sender<Result<AndroidStatusSnapshotView, String>>>,
+    pending_android_actions:
+        HashMap<Uuid, tokio::sync::oneshot::Sender<Result<AndroidActionResponseView, String>>>,
     pending_preview_tunnels: HashMap<Uuid, tokio::sync::oneshot::Sender<Result<u16, String>>>,
     active_preview_tunnels: HashMap<Uuid, PreviewTunnelSink>,
     active_preview_listeners: HashMap<(u16, Option<String>), ActivePreviewListener>,
@@ -2171,6 +2177,8 @@ impl HostMemoryState {
             pending_browser_snapshots: HashMap::new(),
             pending_browser_sessions: HashMap::new(),
             pending_browser_actions: HashMap::new(),
+            pending_android_status: HashMap::new(),
+            pending_android_actions: HashMap::new(),
             pending_preview_tunnels: HashMap::new(),
             active_preview_tunnels: HashMap::new(),
             active_preview_listeners: HashMap::new(),
@@ -12664,6 +12672,27 @@ impl OrbitAppCore {
                         }));
                     }
                 }
+                WireMessage::AndroidStatusSnapshot { request_id, status } => {
+                    if let Some(tx) = state.pending_android_status.remove(&request_id) {
+                        let _ = tx.send(Ok(AndroidStatusSnapshotView {
+                            host_id: host_id.to_string(),
+                            status,
+                        }));
+                    }
+                }
+                WireMessage::AndroidActionResponse {
+                    request_id,
+                    status,
+                    ui_tree_json,
+                } => {
+                    if let Some(tx) = state.pending_android_actions.remove(&request_id) {
+                        let _ = tx.send(Ok(AndroidActionResponseView {
+                            host_id: host_id.to_string(),
+                            status,
+                            ui_tree_json,
+                        }));
+                    }
+                }
                 WireMessage::PreviewTunnelOpened {
                     request_id,
                     target_port,
@@ -13539,6 +13568,14 @@ impl OrbitAppCore {
                         let _ = tx.send(Err(formatted_err));
                     } else if let Some(req_id) = request_id
                         && let Some(tx) = state.pending_browser_actions.remove(&req_id)
+                    {
+                        let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_android_status.remove(&req_id)
+                    {
+                        let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_android_actions.remove(&req_id)
                     {
                         let _ = tx.send(Err(formatted_err));
                     } else if let Some(req_id) = request_id
@@ -30772,6 +30809,130 @@ impl OrbitAppCore {
             .map_err(|_| "UpdateBrowserPolicy task cancelled".to_string())?
     }
 
+    pub async fn get_android_status_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        include_frame: bool,
+    ) -> Result<AndroidStatusSnapshotView, String> {
+        let host_id = host_id.to_string();
+        let session = self.require_online_session(&host_id)?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let register_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_android_status.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => Some("Host disconnected before querying Android status".to_string()),
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = register_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::GetAndroidStatus {
+                    request_id: req_id,
+                    include_frame,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_android_status.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to send GetAndroidStatus: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while querying Android status".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_android_status.remove(&req_id);
+                    }
+                    Err("Timed out waiting for GetAndroidStatus reply".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "GetAndroidStatus task cancelled".to_string())?
+    }
+
+    pub async fn execute_android_action_on_host(
+        self: &Arc<Self>,
+        req: ExecuteAndroidActionRequest,
+    ) -> Result<AndroidActionResponseView, String> {
+        let host_id = req.host_id;
+        let session = self.require_online_session(&host_id)?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let register_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_android_actions.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => {
+                        Some("Host disconnected before executing Android action".to_string())
+                    }
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = register_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::ExecuteAndroidAction {
+                    request_id: req_id,
+                    action: req.action,
+                    include_frame: req.include_frame,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_android_actions.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to send ExecuteAndroidAction: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(35), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while executing Android action".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_android_actions.remove(&req_id);
+                    }
+                    Err("Timed out waiting for ExecuteAndroidAction reply".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "ExecuteAndroidAction task cancelled".to_string())?
+    }
+
     /// Open (or reuse) an automatic local loopback preview forwarder for a running workspace
     /// service on a remote connected Orbit host over the existing Noise_NK E2EE session.
     ///
@@ -35410,6 +35571,12 @@ fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) {
         let _ = tx.send(Err(reason.to_string()));
     }
     for (_, tx) in h.pending_browser_actions.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    for (_, tx) in h.pending_android_status.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    for (_, tx) in h.pending_android_actions.drain() {
         let _ = tx.send(Err(reason.to_string()));
     }
     for (_, tx) in h.pending_preview_tunnels.drain() {

@@ -25,6 +25,7 @@ const VALID_TAB_KINDS: ReadonlySet<SidePanelTabKind> = new Set<SidePanelTabKind>
   "file",
   "terminal",
   "browser",
+  "android",
   "side_question",
   "subagent",
   "board",
@@ -148,6 +149,7 @@ const DRAFT_WORKSPACE_FOLLOWING_KINDS: ReadonlySet<SidePanelTabKind> = new Set<S
   "review",
   "terminal",
   "browser",
+  "android",
   "side_question",
   "artifacts",
 ]);

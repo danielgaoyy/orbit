@@ -37,7 +37,7 @@ Cross-scope transients (`focusNonce`, `terminalFocused`, `overviewPopoverOpen`, 
 
 ## 3. Tab Scope Binding Invariants
 
-Every `SidePanelTab` stores explicit `hostId`, `agentId` (`string | null`, root parent or `null` for draft), `parentHostId` (for subagents and cross-host `peer` tabs such as Personal Agent workers), and `cwd` where relevant at creation time. Tab renderers (`ArtifactsTab`, `SubagentTab`, `ReviewTab`, `SideQuestionTab`, `FilesExplorerTab`, `FileViewerTab`, `TerminalTab`, `BrowserTab`, `WorkspaceSidePanel`) read only their `tab` fields and never fall back to `s.selectedHostId`, `s.selectedAgentId`, or `s.selectedWorkspaceCwd`.
+Every `SidePanelTab` stores explicit `hostId`, `agentId` (`string | null`, root parent or `null` for draft), `parentHostId` (for subagents and cross-host `peer` tabs such as Personal Agent workers), and `cwd` where relevant at creation time. Tab renderers (`ArtifactsTab`, `SubagentTab`, `ReviewTab`, `SideQuestionTab`, `FilesExplorerTab`, `FileViewerTab`, `TerminalTab`, `BrowserTab`, `AndroidTab`, `WorkspaceSidePanel`) read only their `tab` fields and never fall back to `s.selectedHostId`, `s.selectedAgentId`, or `s.selectedWorkspaceCwd`.
 
 Every `PanelErrorBoundary` and scope-isolated tab container (`FilesExplorerTab`, `BrowserTab`, `FileViewerTab`) inside `WorkspaceSidePanel` includes `sidePanelScopeKey` in its key/`resetKey` so state or errors trapped in Session A never poison Session B.
 

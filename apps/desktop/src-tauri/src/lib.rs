@@ -4181,6 +4181,35 @@ async fn update_browser_policy(
 }
 
 #[tauri::command]
+async fn get_android_status(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    include_frame: bool,
+) -> Result<orbit_client_core::contract::AndroidStatusSnapshotView, String> {
+    state
+        .core
+        .get_android_status_on_host(&host_id, include_frame)
+        .await
+}
+
+#[tauri::command]
+async fn execute_android_action(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    action: orbit_protocol::AndroidActionRequest,
+    include_frame: bool,
+) -> Result<orbit_client_core::contract::AndroidActionResponseView, String> {
+    state
+        .core
+        .execute_android_action_on_host(orbit_client_core::contract::ExecuteAndroidActionRequest {
+            host_id,
+            action,
+            include_frame,
+        })
+        .await
+}
+
+#[tauri::command]
 async fn open_remote_preview_tunnel(
     state: State<'_, DesktopAppState>,
     host_id: String,
@@ -6066,6 +6095,8 @@ pub fn run() {
             execute_browser_action,
             close_browser_session,
             update_browser_policy,
+            get_android_status,
+            execute_android_action,
             open_remote_preview_tunnel,
             close_remote_preview_tunnel,
             start_batch_fanout,

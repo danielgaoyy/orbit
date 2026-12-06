@@ -1799,6 +1799,11 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           ctx.actions.openBrowserTab();
           return;
         }
+        if (standaloneCmd === "/android") {
+          clearBareCommand();
+          ctx.actions.openAndroidTab();
+          return;
+        }
         if (standaloneCmd === "/terminal") {
           clearBareCommand();
           ctx.actions.toggleTerminalTab();

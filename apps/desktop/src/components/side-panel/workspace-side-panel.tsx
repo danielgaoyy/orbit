@@ -9,11 +9,13 @@ import {
   Globe,
   MessageCircleQuestion,
   Plus,
+  Smartphone,
   SquareTerminal,
   X,
 } from "lucide-react";
 import { ArtifactsTab } from "@/components/artifacts/artifacts-tab";
 import { resolveSemanticFileIcon } from "@/components/composer/mention-menu";
+import { AndroidTab } from "@/components/side-panel/android-tab";
 import { BrowserTab } from "@/components/side-panel/browser-tab";
 import { FileViewerTab } from "@/components/side-panel/file-viewer-tab";
 import { FilesExplorerTab } from "@/components/side-panel/files-explorer-tab";
@@ -179,6 +181,8 @@ function SidePanelTabIcon({ tab }: { tab: SidePanelTab }) {
       return <SquareTerminal className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
     case "browser":
       return <Globe className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
+    case "android":
+      return <Smartphone className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
     case "side_question":
       return <MessageCircleQuestion className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
     case "subagent":
@@ -207,6 +211,8 @@ function resolveSidePanelTabTitle(
       return tab.title === "Terminal" ? t("sidePanel.actionTerminal") : tab.title;
     case "browser":
       return tab.title === "Browser" ? t("sidePanel.actionBrowser") : tab.title;
+    case "android":
+      return tab.title === "Android" ? t("sidePanel.actionAndroid") : tab.title;
     case "side_question":
       return tab.title === "Side Question" ? t("sidePanel.actionSideQuestion") : tab.title;
     default:
@@ -794,6 +800,31 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
                         resetKey={`${scopeResetPrefix}:${browserTab.url ?? ""}`}
                       >
                         <BrowserTab tab={browserTab} visible={browserVisible} />
+                      </PanelErrorBoundary>
+                    </div>
+                  );
+                })}
+
+              {/* Persistent Android Emulator Pool */}
+              {tabs
+                .filter((t) => t.kind === "android")
+                .map((androidTab) => {
+                  const slot = paneSlotForTab(androidTab.id);
+                  const androidVisible = slot !== null;
+                  return (
+                    <div
+                      key={`${scopeResetPrefix}:${androidTab.id}`}
+                      style={styleForSlot(slot)}
+                      className={cn(
+                        "min-h-0 min-w-0 flex-col overflow-hidden",
+                        androidVisible ? "flex flex-1" : "hidden",
+                      )}
+                    >
+                      <PanelErrorBoundary
+                        panelName="Android"
+                        resetKey={`${scopeResetPrefix}:${androidTab.hostId ?? selectedHostId}`}
+                      >
+                        <AndroidTab tab={androidTab} visible={androidVisible} />
                       </PanelErrorBoundary>
                     </div>
                   );

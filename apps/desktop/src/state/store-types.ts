@@ -313,6 +313,7 @@ export type SidePanelTabKind =
   | "file"
   | "terminal"
   | "browser"
+  | "android"
   | "side_question"
   | "subagent"
   | "board"

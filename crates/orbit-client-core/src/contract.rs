@@ -776,6 +776,28 @@ pub struct BrowserActionResponseView {
     pub picked_element: Option<orbit_protocol::PickedElementInfo>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AndroidStatusSnapshotView {
+    pub host_id: String,
+    pub status: orbit_protocol::AndroidDeviceSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteAndroidActionRequest {
+    pub host_id: String,
+    pub action: orbit_protocol::AndroidActionRequest,
+    #[serde(default)]
+    pub include_frame: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AndroidActionResponseView {
+    pub host_id: String,
+    pub status: orbit_protocol::AndroidDeviceSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_tree_json: Option<String>,
+}
+
 /// Active local loopback forwarder pointing to a running workspace service on a remote host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemotePreviewTunnelView {

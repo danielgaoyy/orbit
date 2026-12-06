@@ -1892,6 +1892,30 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       );
     },
 
+    openAndroidTab(
+      initialUrl?: string,
+      opts?: { source?: SidePanelOpenSource; activate?: boolean },
+    ): void {
+      const tabId = "tab:android";
+      const cleanUrl = initialUrl?.trim() ?? "";
+      setState((s) =>
+        applyOpenSidePanelTab(
+          s,
+          {
+            id: tabId,
+            kind: "android",
+            title: "Android",
+            url: cleanUrl,
+          },
+          {
+            source: opts?.source,
+            activate: opts?.activate,
+            updateExisting: (existing) => (cleanUrl ? { ...existing, url: cleanUrl } : existing),
+          },
+        ),
+      );
+    },
+
 
     updateBrowserTabUrl(tabId: string, url: string): void {
       let safeUrl = "";

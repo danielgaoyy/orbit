@@ -2205,10 +2205,13 @@ export type BrowserActionRequest =
   | { kind: "navigate"; url: string }
   | { kind: "snapshot" }
   | { kind: "screenshot"; full_page?: boolean }
+  | { kind: "screenshot_jpeg"; quality: number }
   | { kind: "click"; ref_id?: string | null; x?: number | null; y?: number | null }
   | { kind: "type"; ref_id?: string | null; text: string; submit?: boolean }
   | { kind: "scroll"; delta_x: number; delta_y: number }
+  | { kind: "scroll_at"; x: number; y: number; delta_x: number; delta_y: number }
   | { kind: "back" }
+  | { kind: "forward" }
   | { kind: "reload" }
   | { kind: "press_key"; key: string; modifiers?: string[]; ref_id?: string | null }
   | {
@@ -2249,6 +2252,41 @@ export interface BrowserActionResponseView {
   text_excerpt?: string | null;
   captcha_detected?: boolean;
   picked_element?: PickedElementInfo | null;
+}
+
+export interface AndroidDeviceSnapshot {
+  available: boolean;
+  connected: boolean;
+  serial: string;
+  width: number;
+  height: number;
+  top_activity: string;
+  frame_mime?: string | null;
+  frame_base64?: string | null;
+  error?: string | null;
+  updated_at_ms: number;
+}
+
+export type AndroidActionRequest =
+  | { kind: "ensure_started" }
+  | { kind: "screenshot" }
+  | { kind: "tap"; x: number; y: number }
+  | { kind: "swipe"; x: number; y: number; to_x: number; to_y: number; duration_ms?: number }
+  | { kind: "wheel"; x: number; y: number; delta_y: number }
+  | { kind: "type_text"; text: string; submit?: boolean }
+  | { kind: "press_key"; key: string }
+  | { kind: "open_url"; url: string }
+  | { kind: "ui_tree" };
+
+export interface AndroidStatusSnapshotView {
+  host_id: string;
+  status: AndroidDeviceSnapshot;
+}
+
+export interface AndroidActionResponseView {
+  host_id: string;
+  status: AndroidDeviceSnapshot;
+  ui_tree_json?: string | null;
 }
 
 export interface RemotePreviewTunnelView {
@@ -8774,6 +8812,45 @@ export const orbitIpc = {
     return invoke<BrowserSessionsSnapshotView>("update_browser_policy", {
       hostId,
       policy,
+    });
+  },
+
+  getAndroidStatus: async (
+    hostId: string,
+    includeFrame = true,
+  ): Promise<AndroidStatusSnapshotView> => {
+    if (!transport()) {
+      return {
+        host_id: hostId,
+        status: {
+          available: false,
+          connected: false,
+          serial: "",
+          width: 720,
+          height: 1560,
+          top_activity: "",
+          frame_mime: null,
+          frame_base64: null,
+          error: null,
+          updated_at_ms: Date.now(),
+        },
+      };
+    }
+    return invoke<AndroidStatusSnapshotView>("get_android_status", {
+      hostId,
+      includeFrame,
+    });
+  },
+
+  executeAndroidAction: async (req: {
+    hostId: string;
+    action: AndroidActionRequest;
+    includeFrame?: boolean;
+  }): Promise<AndroidActionResponseView> => {
+    return invoke<AndroidActionResponseView>("execute_android_action", {
+      hostId: req.hostId,
+      action: req.action,
+      includeFrame: req.includeFrame ?? true,
     });
   },
 

@@ -269,6 +269,10 @@ export interface OrbitCrossSliceActions {
     initialUrl?: string,
     opts?: { source?: SidePanelOpenSource; activate?: boolean },
   ): void;
+  openAndroidTab(
+    initialUrl?: string,
+    opts?: { source?: SidePanelOpenSource; activate?: boolean },
+  ): void;
   openSideQuestionTab(opts?: {
     entryId?: string;
     source?: SidePanelOpenSource;

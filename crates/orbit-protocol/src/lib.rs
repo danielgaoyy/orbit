@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod acp;
+pub mod android;
 pub mod artifacts;
 pub mod browser;
 pub mod git_collab;
@@ -33,6 +34,7 @@ pub mod voice;
 pub mod workflows;
 pub use accounts::*;
 pub use acp::*;
+pub use android::*;
 pub use artifacts::*;
 pub use browser::*;
 pub use git_collab::*;
@@ -4572,6 +4574,29 @@ pub enum WireMessage {
     UpdateBrowserPolicy {
         request_id: Uuid,
         policy: BrowserPolicyConfig,
+    },
+
+    // --- Pure-Rust Android Emulator Live Preview & Interactive Control ---
+    GetAndroidStatus {
+        request_id: Uuid,
+        #[serde(default = "wire_default_true")]
+        include_frame: bool,
+    },
+    AndroidStatusSnapshot {
+        request_id: Uuid,
+        status: AndroidDeviceSnapshot,
+    },
+    ExecuteAndroidAction {
+        request_id: Uuid,
+        action: AndroidActionRequest,
+        #[serde(default = "wire_default_true")]
+        include_frame: bool,
+    },
+    AndroidActionResponse {
+        request_id: Uuid,
+        status: AndroidDeviceSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ui_tree_json: Option<String>,
     },
 
     // --- Batch CSV Fan-Out, Programmable DAG Workflows & Best-of-N Parallel Arena ---

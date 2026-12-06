@@ -226,6 +226,7 @@ impl BrowserManager {
         &self,
         include_screenshots: bool,
     ) -> BrowserHostSnapshot {
+        self.sync_shared_cdp_targets().await;
         let policy = self.policy.read().await.clone();
         let chrome_binary = {
             let cur = self.chrome_binary.read().await.clone();
@@ -343,6 +344,23 @@ impl BrowserManager {
             None
         };
 
+        // Shared X11 / sandbox Chromium fast-path: open a real tab inside the shared `:9222`
+        // browser so Codex MCP (`chromium`) and Orbit Desktop co-browse the exact same browser!
+        if let Some(base_url) = shared_cdp_http_base() {
+            ensure_shared_gui_browser_started(&base_url).await;
+            if let Ok(summary) = self
+                .create_shared_cdp_tab(
+                    &base_url,
+                    validated_initial_url.as_deref(),
+                    spec.agent_id.clone(),
+                    spec.workspace_root.clone(),
+                )
+                .await
+            {
+                return Ok(summary);
+            }
+        }
+
         let chrome_path = {
             let cur = self.chrome_binary.read().await.clone();
             if let Some(p) = cur {
@@ -410,6 +428,7 @@ impl BrowserManager {
             viewport_width,
             viewport_height,
             Some(spawned.process),
+            None,
             Arc::clone(&self.policy),
             on_disconnect,
         )
@@ -495,6 +514,7 @@ impl BrowserManager {
             viewport_width,
             viewport_height,
             None,
+            None,
             Arc::clone(&self.policy),
             on_disconnect,
         )
@@ -576,8 +596,200 @@ impl BrowserManager {
         let Some(SessionSlot::Active(session)) = removed else {
             return Err(format!("browser session `{session_id}` not found"));
         };
+        if let Some(ref target_id) = session.external_target_id
+            && let Some(base_url) = shared_cdp_http_base()
+            && let Ok(client) = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()
+        {
+            let _ = client
+                .get(format!("{base_url}/json/close/{target_id}"))
+                .send()
+                .await;
+        }
         session.shutdown().await;
         Ok(self.list_snapshot().await)
+    }
+
+    /// Synchronize active page tabs from a shared loopback Chromium CDP instance (`:9222`) when enabled.
+    async fn sync_shared_cdp_targets(&self) {
+        let Some(base_url) = shared_cdp_http_base() else {
+            return;
+        };
+        let policy = self.policy.read().await.clone();
+        if !policy.enabled {
+            return;
+        }
+        ensure_shared_gui_browser_started(&base_url).await;
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(1200))
+            .build()
+        else {
+            return;
+        };
+        let Ok(resp) = client.get(format!("{base_url}/json/list")).send().await else {
+            return;
+        };
+        let Ok(targets) = resp.json::<Vec<Value>>().await else {
+            return;
+        };
+        let cap = (policy.max_sessions.clamp(1, MAX_BROWSER_SESSIONS)) as usize;
+        for t in targets {
+            if t.get("type").and_then(Value::as_str) != Some("page") {
+                continue;
+            }
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            if url.starts_with("devtools://") || url.starts_with("chrome-extension://") {
+                continue;
+            }
+            let Some(tid) = t.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(ws_url) = t.get("webSocketDebuggerUrl").and_then(Value::as_str) else {
+                continue;
+            };
+            if validate_cdp_ws_url(ws_url).is_err() {
+                continue;
+            }
+            let short_tid: String = tid.chars().take(12).collect();
+            let sid = format!("cdp_{short_tid}");
+            let already_attached = {
+                let guard = self.sessions.read().await;
+                if guard.contains_key(&sid) || guard.len() >= cap {
+                    true
+                } else {
+                    false
+                }
+            };
+            if already_attached {
+                continue;
+            }
+            {
+                let mut guard = self.sessions.write().await;
+                if guard.contains_key(&sid) || guard.len() >= cap {
+                    continue;
+                }
+                guard.insert(sid.clone(), SessionSlot::Starting);
+            }
+            let reservation = SlotReservationGuard::new(Arc::clone(&self.sessions), sid.clone());
+            let on_disconnect = self.make_disconnect_evictor(sid.clone());
+            if let Ok(sess) = BrowserSession::connect(
+                sid.clone(),
+                None,
+                None,
+                self.home_dir.clone(),
+                ws_url,
+                false,
+                1280,
+                960,
+                None,
+                Some(tid.to_string()),
+                Arc::clone(&self.policy),
+                on_disconnect,
+            )
+            .await
+            {
+                let title = t.get("title").and_then(Value::as_str).unwrap_or("");
+                {
+                    let mut st = sess.state.write().await;
+                    if !url.is_empty() {
+                        st.url = url.to_string();
+                    }
+                    if !title.is_empty() {
+                        st.title = title.to_string();
+                    }
+                }
+                let mut guard = self.sessions.write().await;
+                guard.insert(sid, SessionSlot::Active(sess));
+                let mut res = reservation;
+                res.commit();
+            } else {
+                reservation.release().await;
+            }
+        }
+    }
+
+    async fn create_shared_cdp_tab(
+        &self,
+        base_url: &str,
+        initial_url: Option<&str>,
+        agent_id: Option<String>,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<BrowserSessionSummary, String> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .map_err(|e| format!("http client build failed: {e}"))?;
+        let target_href = initial_url.unwrap_or("https://www.baidu.com");
+        let resp = client
+            .put(format!("{base_url}/json/new?{target_href}"))
+            .send()
+            .await
+            .map_err(|e| format!("shared CDP /json/new failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("shared CDP /json/new status {}", resp.status()));
+        }
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("invalid /json/new json: {e}"))?;
+        let tid = val
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing id in /json/new".to_string())?;
+        let ws_url = val
+            .get("webSocketDebuggerUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing webSocketDebuggerUrl in /json/new".to_string())?;
+        validate_cdp_ws_url(ws_url)?;
+        let short_tid: String = tid.chars().take(12).collect();
+        let sid = format!("cdp_{short_tid}");
+        {
+            let mut guard = self.sessions.write().await;
+            guard.insert(sid.clone(), SessionSlot::Starting);
+        }
+        let mut reservation = SlotReservationGuard::new(Arc::clone(&self.sessions), sid.clone());
+        let on_disconnect = self.make_disconnect_evictor(sid.clone());
+        let sess = match BrowserSession::connect(
+            sid.clone(),
+            agent_id,
+            workspace_root,
+            self.home_dir.clone(),
+            ws_url,
+            false,
+            1280,
+            960,
+            None,
+            Some(tid.to_string()),
+            Arc::clone(&self.policy),
+            on_disconnect,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                reservation.release().await;
+                return Err(e);
+            }
+        };
+        {
+            let mut st = sess.state.write().await;
+            st.url = target_href.to_string();
+        }
+        {
+            let mut guard = self.sessions.write().await;
+            guard.insert(sid, SessionSlot::Active(Arc::clone(&sess)));
+            reservation.commit();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let policy = self.policy.read().await.clone();
+        let _ = sess
+            .execute_action(BrowserActionRequest::ScreenshotJpeg { quality: 72 }, &policy, &[])
+            .await;
+        Ok(sess.summary(true).await)
     }
 
     /// Close all sessions that have been idle longer than `max_idle`.
@@ -595,6 +807,9 @@ impl BrowserManager {
 
         let mut to_close = Vec::new();
         for (id, sess) in candidate_ids {
+            if sess.external_target_id.is_some() {
+                continue;
+            }
             if sess.idle_duration().await >= max_idle {
                 to_close.push(id);
             }
@@ -935,6 +1150,57 @@ async fn discover_page_target_ws_url(browser_ws_url: &str) -> Result<String, Str
     }
 
     Err("no attachable CDP page target found on local browser".to_string())
+}
+
+/// Resolve an optional shared loopback Chromium CDP HTTP endpoint (`http://127.0.0.1:9222`) when
+/// explicitly enabled via `ORBIT_CDP_HTTP_URL`, `ORBIT_ATTACH_LOCAL_CDP=1`, or sandbox `ensure-gui.sh`.
+fn shared_cdp_http_base() -> Option<String> {
+    if let Ok(explicit) = std::env::var("ORBIT_CDP_HTTP_URL") {
+        let trimmed = explicit.trim().trim_end_matches('/');
+        if trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:") {
+            return Some(trimmed.to_string());
+        }
+    }
+    let attach_flag = std::env::var("ORBIT_ATTACH_LOCAL_CDP")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let has_sandbox_gui = std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".local/share/sandbox-gui/ensure-gui.sh"))
+        .is_some_and(|p| p.is_file());
+    if attach_flag || has_sandbox_gui {
+        Some("http://127.0.0.1:9222".to_string())
+    } else {
+        None
+    }
+}
+
+async fn ensure_shared_gui_browser_started(base_url: &str) {
+    if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(500))
+        .build()
+        && let Ok(resp) = client.get(format!("{base_url}/json/version")).send().await
+        && resp.status().is_success()
+    {
+        return;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let script = PathBuf::from(home).join(".local/share/sandbox-gui/ensure-gui.sh");
+        if script.is_file() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                Command::new("/bin/bash")
+                    .arg(&script)
+                    .arg("browser")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+    }
 }
 
 /// Shared runtime state updated by CDP events and browser actions.
@@ -1283,6 +1549,7 @@ struct BrowserSession {
     headless: bool,
     viewport_width: u32,
     viewport_height: u32,
+    external_target_id: Option<String>,
     cdp: CdpClient,
     state: Arc<RwLock<SessionMutableState>>,
     action_lock: Mutex<()>,
@@ -1301,6 +1568,7 @@ impl BrowserSession {
         viewport_width: u32,
         viewport_height: u32,
         process: Option<BrowserProcessHandle>,
+        external_target_id: Option<String>,
         policy_ref: Arc<RwLock<BrowserPolicyConfig>>,
         on_disconnect: DisconnectCallback,
     ) -> Result<Arc<Self>, String> {
@@ -1330,7 +1598,7 @@ impl BrowserSession {
                 }
             };
 
-        // Enable core CDP domains, viewport emulation, and live `Fetch` request interception.
+        // Enable core CDP domains, viewport emulation (only for isolated owned processes), and live `Fetch` guard.
         for (method, params) in [
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
@@ -1344,18 +1612,40 @@ impl BrowserSession {
                     }]
                 }),
             ),
-            (
-                "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": viewport_width,
-                    "height": viewport_height,
-                    "deviceScaleFactor": 1,
-                    "mobile": false,
-                }),
-            ),
         ] {
             if let Err(e) = cdp.send_command(method, params).await {
                 debug!(session_id = %session_id, method, error = %e, "CDP init command returned warning");
+            }
+        }
+        let mut resolved_vw = viewport_width;
+        let mut resolved_vh = viewport_height;
+        if external_target_id.is_none() {
+            if let Err(e) = cdp
+                .send_command(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": viewport_width,
+                        "height": viewport_height,
+                        "deviceScaleFactor": 1,
+                        "mobile": false,
+                    }),
+                )
+                .await
+            {
+                debug!(session_id = %session_id, error = %e, "CDP Emulation override returned warning");
+            }
+        } else if let Ok(metrics) = cdp.send_command("Page.getLayoutMetrics", json!({})).await
+            && let Some(vp) = metrics.get("cssLayoutViewport")
+        {
+            if let Some(w) = vp.get("clientWidth").and_then(Value::as_u64)
+                && w > 0
+            {
+                resolved_vw = (w as u32).clamp(320, 3840);
+            }
+            if let Some(h) = vp.get("clientHeight").and_then(Value::as_u64)
+                && h > 0
+            {
+                resolved_vh = (h as u32).clamp(240, 2160);
             }
         }
 
@@ -1365,8 +1655,9 @@ impl BrowserSession {
             workspace_root,
             home_dir,
             headless,
-            viewport_width,
-            viewport_height,
+            viewport_width: resolved_vw,
+            viewport_height: resolved_vh,
+            external_target_id,
             cdp,
             state,
             action_lock: Mutex::new(()),
@@ -2163,6 +2454,178 @@ impl BrowserSession {
                             s.captcha_reason.as_deref(),
                         )
                     }),
+                    captcha_detected,
+                    picked_element: None,
+                })
+            }
+
+            BrowserActionRequest::Forward => {
+                let hist = self
+                    .cdp
+                    .send_command("Page.getNavigationHistory", json!({}))
+                    .await;
+                let mut navigated = false;
+                if let Ok(val) = hist
+                    && let Some(cur_idx) = val.get("currentIndex").and_then(Value::as_i64)
+                    && cur_idx >= 0
+                    && let Some(entries) = val.get("entries").and_then(Value::as_array)
+                    && let Some(next_entry) = entries.get((cur_idx + 1) as usize)
+                    && let Some(entry_id) = next_entry.get("id").and_then(Value::as_i64)
+                {
+                    if let Some(next_url) = next_entry.get("url").and_then(Value::as_str)
+                        && !next_url.eq_ignore_ascii_case("about:blank")
+                        && let Err(e) = validate_navigation_url_async(next_url, policy).await
+                    {
+                        self.record_audit("forward", next_url, false, e.clone())
+                            .await;
+                        return Err(e);
+                    }
+                    self.cdp
+                        .send_command(
+                            "Page.navigateToHistoryEntry",
+                            json!({ "entryId": entry_id }),
+                        )
+                        .await
+                        .map_err(|e| format!("Page.navigateToHistoryEntry failed: {e}"))?;
+                    navigated = true;
+                }
+                if !navigated {
+                    let _ = self
+                        .cdp
+                        .send_command(
+                            "Runtime.evaluate",
+                            json!({ "expression": "window.history.forward()", "returnByValue": true }),
+                        )
+                        .await;
+                }
+
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let snap = self.capture_dom_snapshot().await.ok();
+                self.enforce_current_document_url(
+                    snap.as_ref().map(|s| s.url.as_str()),
+                    policy,
+                    "forward",
+                )
+                .await?;
+                if let Some(ref s) = snap {
+                    self.apply_snapshot(s).await;
+                }
+                self.record_audit("forward", "history", true, "Navigated forward")
+                    .await;
+
+                let (elements, captcha_detected) = {
+                    let st = self.state.read().await;
+                    (
+                        st.elements.iter().map(|c| c.wire.clone()).collect(),
+                        st.captcha_detected,
+                    )
+                };
+                Ok(BrowserActionOutcome {
+                    session: self.summary(false).await,
+                    elements,
+                    screenshot_base64: None,
+                    text_excerpt: snap.map(|s| {
+                        format_excerpt_with_captcha(
+                            s.text_excerpt,
+                            s.captcha_detected,
+                            s.captcha_reason.as_deref(),
+                        )
+                    }),
+                    captcha_detected,
+                    picked_element: None,
+                })
+            }
+
+            BrowserActionRequest::ScreenshotJpeg { quality } => {
+                let live_href = self.query_live_location_href().await;
+                self.enforce_current_document_url(live_href.as_deref(), policy, "screenshot")
+                    .await?;
+                if let Some(ref href) = live_href
+                    && !href.is_empty()
+                {
+                    let mut st = self.state.write().await;
+                    st.url = href.clone();
+                }
+                let q = quality.clamp(25, 92);
+                let res = self
+                    .cdp
+                    .send_command(
+                        "Page.captureScreenshot",
+                        json!({
+                            "format": "jpeg",
+                            "quality": q,
+                            "captureBeyondViewport": false,
+                        }),
+                    )
+                    .await?;
+                let b64 = res
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "CDP Page.captureScreenshot returned no JPEG data".to_string())?
+                    .to_string();
+                if b64.len() > MAX_SCREENSHOT_BASE64_LEN {
+                    return Err("Screenshot payload exceeds cap".to_string());
+                }
+                {
+                    let mut st = self.state.write().await;
+                    st.last_screenshot_base64 = Some(b64.clone());
+                    st.updated_at_ms = now_ms();
+                }
+                let (elements, captcha_detected) = {
+                    let st = self.state.read().await;
+                    (
+                        st.elements.iter().map(|c| c.wire.clone()).collect(),
+                        st.captcha_detected,
+                    )
+                };
+                Ok(BrowserActionOutcome {
+                    session: self.summary(false).await,
+                    elements,
+                    screenshot_base64: Some(b64),
+                    text_excerpt: None,
+                    captcha_detected,
+                    picked_element: None,
+                })
+            }
+
+            BrowserActionRequest::ScrollAt {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                if !x.is_finite() || !y.is_finite() || !delta_x.is_finite() || !delta_y.is_finite()
+                {
+                    return Err("Scroll coordinates and deltas must be finite numbers".to_string());
+                }
+                let px_x = x.clamp(0.0, f64::from(self.viewport_width));
+                let px_y = y.clamp(0.0, f64::from(self.viewport_height));
+                let dx = delta_x.clamp(-20_000.0, 20_000.0);
+                let dy = delta_y.clamp(-20_000.0, 20_000.0);
+                self.cdp
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseWheel",
+                            "x": px_x,
+                            "y": px_y,
+                            "deltaX": dx,
+                            "deltaY": dy,
+                        }),
+                    )
+                    .await?;
+                let (elements, captcha_detected) = {
+                    let st = self.state.read().await;
+                    (
+                        st.elements.iter().map(|c| c.wire.clone()).collect(),
+                        st.captcha_detected,
+                    )
+                };
+                Ok(BrowserActionOutcome {
+                    session: self.summary(false).await,
+                    elements,
+                    screenshot_base64: None,
+                    text_excerpt: None,
                     captcha_detected,
                     picked_element: None,
                 })

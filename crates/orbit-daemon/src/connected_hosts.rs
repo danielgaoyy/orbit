@@ -1252,6 +1252,8 @@ fn extract_response_request_id(msg: &WireMessage) -> Option<Uuid> {
         | WireMessage::BrowserSessionsSnapshot { request_id, .. }
         | WireMessage::BrowserSessionUpdated { request_id, .. }
         | WireMessage::BrowserActionResponse { request_id, .. }
+        | WireMessage::AndroidStatusSnapshot { request_id, .. }
+        | WireMessage::AndroidActionResponse { request_id, .. }
         | WireMessage::WorkflowRunUpdated { request_id, .. }
         | WireMessage::WorkflowRunsSnapshot { request_id, .. }
         | WireMessage::ImChannelsSnapshot { request_id, .. }

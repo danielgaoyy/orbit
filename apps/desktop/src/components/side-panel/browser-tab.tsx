@@ -7,15 +7,18 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  CornerDownLeft,
   Crosshair,
   ExternalLink,
   Globe,
   History,
+  KeyRound,
   Layers,
   Loader2,
   Maximize2,
   Monitor,
   Play,
+  Plus,
   RotateCw,
   Smartphone,
   Tablet,
@@ -240,6 +243,17 @@ export const BrowserTab = memo(function BrowserTab({
     viewportWidth: number;
     viewportHeight: number;
   } | null>(null);
+  const [liveCdpFrameB64, setLiveCdpFrameB64] = useState<string | null>(null);
+  const [cdpTextInput, setCdpTextInput] = useState("");
+  const cdpImgRef = useRef<HTMLImageElement | null>(null);
+  const cdpKeyboardRef = useRef<HTMLInputElement | null>(null);
+  const cdpComposingRef = useRef(false);
+  const cdpTextBufferRef = useRef("");
+  const cdpTextTimerRef = useRef<number | null>(null);
+  const cdpWheelTimerRef = useRef<number | null>(null);
+  const cdpWheelAccumRef = useRef({ dx: 0, dy: 0, x: 640, y: 400 });
+  const cdpLivePollBusyRef = useRef(false);
+  const autoSwitchedCdpRef = useRef(false);
   const [remoteTunnel, setRemoteTunnel] = useState<{
     key: string;
     view: RemotePreviewTunnelView;
@@ -381,6 +395,152 @@ export const BrowserTab = memo(function BrowserTab({
     }
   }, [visible, selectedHostId, isCdpMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Auto-enter Live CDP mode when shared/active CDP sessions already exist on the host and no Preview URL was set
+  useEffect(() => {
+    if (autoSwitchedCdpRef.current) return;
+    if (hasCdpSessions && !initialUrl && !activeUrl) {
+      autoSwitchedCdpRef.current = true;
+      setMode("cdp");
+    }
+  }, [hasCdpSessions, initialUrl, activeUrl]);
+
+  // Clear local live frame buffer when switching active CDP session so the new tab's frame displays cleanly
+  useEffect(() => {
+    setLiveCdpFrameB64(null);
+  }, [activeCdpSession?.session_id]);
+
+  // Real-time low-latency JPEG frame streaming + periodic tab sync while Live CDP is visible
+  useEffect(() => {
+    if (!visible || !isCdpMode || !selectedHostId || !activeCdpSession) return;
+    let cancelled = false;
+    let tick = 0;
+    const poll = async () => {
+      if (
+        cancelled ||
+        cdpLivePollBusyRef.current ||
+        cdpBusy ||
+        document.documentElement.classList.contains("orbit-window-hidden")
+      ) {
+        return;
+      }
+      cdpLivePollBusyRef.current = true;
+      try {
+        tick += 1;
+        if (tick % 6 === 0) {
+          void orbitActions.loadBrowserSessions(selectedHostId);
+        }
+        const res = await orbitIpc.executeBrowserAction({
+          hostId: selectedHostId,
+          sessionId: activeCdpSession.session_id,
+          action: { kind: "screenshot_jpeg", quality: 72 },
+        });
+        if (!cancelled && res.screenshot_base64) {
+          setLiveCdpFrameB64(res.screenshot_base64);
+          if (res.session.url && res.session.url !== "about:blank") {
+            setCdpAddressInput((prev) =>
+              document.activeElement === addressInputRef.current ? prev : res.session.url,
+            );
+          }
+        }
+      } catch {
+        // Ignore transient navigation/tab-close races during live polling
+      } finally {
+        cdpLivePollBusyRef.current = false;
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 480);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [visible, isCdpMode, selectedHostId, activeCdpSession?.session_id, cdpBusy]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const flushCdpText = () => {
+    if (cdpTextTimerRef.current !== null) {
+      window.clearTimeout(cdpTextTimerRef.current);
+      cdpTextTimerRef.current = null;
+    }
+    const pending = cdpTextBufferRef.current;
+    cdpTextBufferRef.current = "";
+    if (!pending || !selectedHostId || !activeCdpSession) return;
+    void orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
+      kind: "type",
+      text: pending,
+      submit: false,
+    });
+  };
+
+  const queueCdpText = (chunk: string) => {
+    if (!chunk) return;
+    cdpTextBufferRef.current += chunk;
+    if (cdpTextBufferRef.current.length >= 100) {
+      flushCdpText();
+      return;
+    }
+    if (cdpTextTimerRef.current === null) {
+      cdpTextTimerRef.current = window.setTimeout(flushCdpText, 55);
+    }
+  };
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el || !isCdpMode || !selectedHostId || !activeCdpSession) return;
+    const sid = activeCdpSession.session_id;
+    const vpW = activeCdpSession.viewport_width || 1280;
+    const vpH = activeCdpSession.viewport_height || 960;
+    const onWheel = (ev: WheelEvent) => {
+      const img = cdpImgRef.current;
+      if (!img) return;
+      const rect = img.getBoundingClientRect();
+      if (
+        ev.clientX < rect.left ||
+        ev.clientX > rect.right ||
+        ev.clientY < rect.top ||
+        ev.clientY > rect.bottom
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      const nw = img.naturalWidth || vpW;
+      const nh = img.naturalHeight || vpH;
+      const scale = Math.min(img.clientWidth / nw, img.clientHeight / nh);
+      const rw = nw * scale;
+      const rh = nh * scale;
+      const ox = (img.clientWidth - rw) / 2;
+      const oy = (img.clientHeight - rh) / 2;
+      const lx = Math.max(0, Math.min(rw, ev.clientX - rect.left - ox));
+      const ly = Math.max(0, Math.min(rh, ev.clientY - rect.top - oy));
+      cdpWheelAccumRef.current.x = rw > 0 ? Math.round((lx / rw) * vpW) : Math.round(vpW / 2);
+      cdpWheelAccumRef.current.y = rh > 0 ? Math.round((ly / rh) * vpH) : Math.round(vpH / 2);
+      cdpWheelAccumRef.current.dx = Math.max(
+        -3000,
+        Math.min(3000, cdpWheelAccumRef.current.dx + ev.deltaX),
+      );
+      cdpWheelAccumRef.current.dy = Math.max(
+        -3000,
+        Math.min(3000, cdpWheelAccumRef.current.dy + ev.deltaY),
+      );
+      if (cdpWheelTimerRef.current === null) {
+        cdpWheelTimerRef.current = window.setTimeout(() => {
+          cdpWheelTimerRef.current = null;
+          const { dx, dy, x, y } = cdpWheelAccumRef.current;
+          cdpWheelAccumRef.current = { dx: 0, dy: 0, x: Math.round(vpW / 2), y: Math.round(vpH / 2) };
+          if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+          void orbitIpc
+            .executeBrowserAction({
+              hostId: selectedHostId,
+              sessionId: sid,
+              action: { kind: "scroll_at", x, y, delta_x: dx, delta_y: dy },
+            })
+            .catch(() => {});
+        }, 65);
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [isCdpMode, selectedHostId, activeCdpSession?.session_id, activeCdpSession?.viewport_width, activeCdpSession?.viewport_height]);
+
   // Sync CDP address bar with live CDP session URL without disturbing Preview address input
   useEffect(() => {
     if (!activeCdpSession) return;
@@ -471,7 +631,9 @@ export const BrowserTab = memo(function BrowserTab({
   };
 
   const canBack = isCdpMode ? Boolean(activeCdpSession && !cdpBusy) : navState.idx > 0;
-  const canForward = !isCdpMode && navState.idx >= 0 && navState.idx < navState.entries.length - 1;
+  const canForward = isCdpMode
+    ? Boolean(activeCdpSession && !cdpBusy)
+    : navState.idx >= 0 && navState.idx < navState.entries.length - 1;
   const canReload = isCdpMode ? Boolean(activeCdpSession && !cdpBusy) : Boolean(activeUrl);
 
   const goBack = () => {
@@ -501,6 +663,23 @@ export const BrowserTab = memo(function BrowserTab({
   };
 
   const goForward = () => {
+    if (isCdpMode) {
+      if (!selectedHostId || !activeCdpSession || cdpBusy) return;
+      void (async () => {
+        const res = await orbitActions.executeBrowserAction(
+          selectedHostId,
+          activeCdpSession.session_id,
+          { kind: "forward" },
+        );
+        if (res) {
+          await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
+            kind: "screenshot_jpeg",
+            quality: 72,
+          });
+        }
+      })();
+      return;
+    }
     if (!canForward) return;
     const nextIdx = navState.idx + 1;
     const nextUrl = navState.entries[nextIdx];
@@ -615,6 +794,8 @@ export const BrowserTab = memo(function BrowserTab({
       return;
     }
 
+    flushCdpText();
+    cdpKeyboardRef.current?.focus({ preventScroll: true });
     void (async () => {
       const clickRes = await orbitActions.executeBrowserAction(
         selectedHostId,
@@ -622,10 +803,16 @@ export const BrowserTab = memo(function BrowserTab({
         { kind: "click", x, y },
       );
       if (clickRes) {
-        await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
-          kind: "screenshot",
-          full_page: false,
-        });
+        const shot = await orbitIpc
+          .executeBrowserAction({
+            hostId: selectedHostId,
+            sessionId: activeCdpSession.session_id,
+            action: { kind: "screenshot_jpeg", quality: 74 },
+          })
+          .catch(() => null);
+        if (shot?.screenshot_base64) {
+          setLiveCdpFrameB64(shot.screenshot_base64);
+        }
       }
     })();
   };
@@ -700,6 +887,64 @@ export const BrowserTab = memo(function BrowserTab({
         }
       }}
     >
+      {/* Multi-Tab Strip for Shared / Live CDP Sessions */}
+      {isCdpMode && cdpSessions.length > 0 && selectedHostId && (
+        <div className="border-border bg-sidebar/80 flex h-[30px] shrink-0 items-center gap-1 overflow-x-auto border-b px-2">
+          {cdpSessions.map((sess) => {
+            const selected = sess.session_id === activeCdpSession?.session_id;
+            const rawLabel = (sess.title || sess.url || sess.session_id).trim();
+            return (
+              <div
+                key={sess.session_id}
+                className={cn(
+                  "inline-flex h-[22px] max-w-[168px] shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors",
+                  selected
+                    ? "border-border bg-canvas text-foreground font-medium"
+                    : "text-muted-foreground hover:text-foreground border-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.06]",
+                )}
+              >
+                <button
+                  type="button"
+                  onClick={() => orbitActions.selectBrowserSession(selectedHostId, sess.session_id)}
+                  className="min-w-0 flex-1 cursor-pointer truncate text-left"
+                  title={sess.url || sess.title}
+                >
+                  {rawLabel}
+                </button>
+                {cdpSessions.length > 1 && (
+                  <button
+                    type="button"
+                    title={t("sidePanel.closeCdpSession")}
+                    onClick={() =>
+                      void orbitActions.closeBrowserSession(selectedHostId, sess.session_id)
+                    }
+                    className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center justify-center rounded p-0.5"
+                  >
+                    <X className="h-[11px] w-[11px]" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            title={t("sidePanel.newBrowserTab")}
+            disabled={cdpBusy}
+            onClick={() =>
+              void orbitActions.createBrowserSession({
+                hostId: selectedHostId,
+                agentId: selectedAgentId ?? null,
+                initialUrl: "https://www.baidu.com",
+                workspaceRoot: resolvedWorkspaceRoot,
+              })
+            }
+            className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[22px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors disabled:opacity-40"
+          >
+            <Plus className="h-[12.5px] w-[12.5px]" />
+          </button>
+        </div>
+      )}
+
       {/* Slim Browser Navigation Toolbar */}
       <div className="border-border bg-sidebar flex h-[38px] shrink-0 items-center gap-1.5 border-b px-2.5">
         <div className="flex shrink-0 items-center gap-0.5">
@@ -712,17 +957,15 @@ export const BrowserTab = memo(function BrowserTab({
           >
             <ArrowLeft className="h-[13.5px] w-[13.5px]" />
           </button>
-          {!isCdpMode && (
-            <button
-              type="button"
-              title="Forward"
-              disabled={!canForward}
-              onClick={goForward}
-              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35"
-            >
-              <ArrowRight className="h-[13.5px] w-[13.5px]" />
-            </button>
-          )}
+          <button
+            type="button"
+            title="Forward"
+            disabled={!canForward}
+            onClick={goForward}
+            className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35"
+          >
+            <ArrowRight className="h-[13.5px] w-[13.5px]" />
+          </button>
           <button
             type="button"
             title="Reload"
@@ -1092,17 +1335,97 @@ export const BrowserTab = memo(function BrowserTab({
             </div>
           ) : (
             <div className="bg-muted/25 relative flex min-h-full flex-1 flex-col items-center justify-center p-3">
-              {activeCdpSession.last_screenshot_base64 ? (
+              {liveCdpFrameB64 || activeCdpSession.last_screenshot_base64 ? (
                 <div className="relative inline-flex max-h-full max-w-full items-center justify-center">
-                  <img
-                    src={`data:image/png;base64,${activeCdpSession.last_screenshot_base64}`}
-                    alt={activeCdpSession.title || activeCdpSession.url}
-                    onClick={handleScreenshotClick}
-                    className={cn(
-                      "block max-h-full max-w-full rounded-lg border bg-white object-contain shadow-sm transition-colors",
-                      pickElementMode ? "border-signal-info/70" : "border-border",
-                      !cdpBusy && !isReadOnlyOverlay ? "cursor-crosshair" : "cursor-default",
-                    )}
+                  {(() => {
+                    const frameB64 = liveCdpFrameB64 || activeCdpSession.last_screenshot_base64 || "";
+                    const mime = frameB64.startsWith("/9j/") ? "image/jpeg" : "image/png";
+                    return (
+                      <img
+                        ref={cdpImgRef}
+                        src={`data:${mime};base64,${frameB64}`}
+                        alt={activeCdpSession.title || activeCdpSession.url}
+                        draggable={false}
+                        onClick={handleScreenshotClick}
+                        className={cn(
+                          "block max-h-full max-w-full rounded-lg border bg-white object-contain shadow-sm transition-colors select-none",
+                          pickElementMode ? "border-signal-info/70 cursor-crosshair" : "border-border cursor-pointer",
+                        )}
+                      />
+                    );
+                  })()}
+                  <input
+                    ref={cdpKeyboardRef}
+                    aria-label="Remote browser keyboard input"
+                    tabIndex={-1}
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    className="pointer-events-none absolute top-0 left-0 h-px w-px border-0 p-0 opacity-0"
+                    onCompositionStart={() => {
+                      cdpComposingRef.current = true;
+                    }}
+                    onCompositionEnd={(ev) => {
+                      cdpComposingRef.current = false;
+                      const val = ev.currentTarget.value;
+                      ev.currentTarget.value = "";
+                      if (val) queueCdpText(val);
+                    }}
+                    onInput={(ev) => {
+                      if (cdpComposingRef.current) return;
+                      const val = ev.currentTarget.value;
+                      ev.currentTarget.value = "";
+                      if (val) queueCdpText(val);
+                    }}
+                    onPaste={(ev) => {
+                      const pasted = ev.clipboardData?.getData("text");
+                      if (!pasted) return;
+                      ev.preventDefault();
+                      ev.currentTarget.value = "";
+                      queueCdpText(pasted);
+                      flushCdpText();
+                    }}
+                    onBlur={(ev) => {
+                      cdpComposingRef.current = false;
+                      ev.currentTarget.value = "";
+                      flushCdpText();
+                    }}
+                    onKeyDown={(ev) => {
+                      if (!selectedHostId || !activeCdpSession || cdpComposingRef.current || ev.nativeEvent.isComposing) {
+                        return;
+                      }
+                      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === "a") {
+                        ev.preventDefault();
+                        flushCdpText();
+                        void orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
+                          kind: "press_key",
+                          key: "a",
+                          modifiers: ["Meta"],
+                        });
+                        return;
+                      }
+                      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+                      const specialKeys = new Set([
+                        "Backspace",
+                        "Delete",
+                        "Enter",
+                        "Tab",
+                        "Escape",
+                        "ArrowUp",
+                        "ArrowDown",
+                        "ArrowLeft",
+                        "ArrowRight",
+                      ]);
+                      if (!specialKeys.has(ev.key)) return;
+                      ev.preventDefault();
+                      flushCdpText();
+                      void orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
+                        kind: "press_key",
+                        key: ev.key,
+                        modifiers: ev.shiftKey ? ["Shift"] : [],
+                      });
+                    }}
                   />
                   {pickedHighlight && (
                     <div
@@ -1252,6 +1575,72 @@ export const BrowserTab = memo(function BrowserTab({
           </div>
         )}
       </div>
+
+      {/* Quick Text / Login Bar for Live CDP Mode */}
+      {isCdpMode && activeCdpSession && selectedHostId && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const val = cdpTextInput;
+            if (!val) return;
+            setCdpTextInput("");
+            flushCdpText();
+            void orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
+              kind: "type",
+              text: val,
+              submit: false,
+            });
+          }}
+          className="border-border bg-sidebar flex h-[36px] shrink-0 items-center gap-1.5 border-t px-2.5"
+        >
+          {hostBrowser?.policy?.block_password_inputs && (
+            <button
+              type="button"
+              title="Click to allow password typing for interactive login on this host"
+              onClick={() => {
+                if (hostBrowser.policy) {
+                  void orbitActions.updateBrowserPolicy(selectedHostId, {
+                    ...hostBrowser.policy,
+                    block_password_inputs: false,
+                  });
+                }
+              }}
+              className="border-border bg-canvas text-muted-foreground hover:text-foreground inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-md border px-1.5 text-[10.5px] transition-colors"
+            >
+              <KeyRound className="h-[11.5px] w-[11.5px]" />
+              <span>Allow Password</span>
+            </button>
+          )}
+          <input
+            type="text"
+            value={cdpTextInput}
+            onChange={(e) => setCdpTextInput(e.target.value)}
+            placeholder={t("sidePanel.androidTextPlaceholder")}
+            className="border-border bg-canvas text-foreground placeholder:text-muted-foreground h-[24px] min-w-0 flex-1 rounded-md border px-2 text-[11.5px] outline-none focus:border-foreground/20"
+          />
+          <button
+            type="submit"
+            disabled={!cdpTextInput}
+            className="text-foreground hover:bg-accent inline-flex h-[24px] shrink-0 cursor-pointer items-center rounded-md px-2 text-[11.5px] font-medium transition-colors disabled:cursor-default disabled:opacity-35"
+          >
+            {t("sidePanel.sendText")}
+          </button>
+          <button
+            type="button"
+            title="Enter"
+            onClick={() => {
+              flushCdpText();
+              void orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
+                kind: "press_key",
+                key: "Enter",
+              });
+            }}
+            className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
+          >
+            <CornerDownLeft className="h-[13px] w-[13px]" />
+          </button>
+        </form>
+      )}
 
       {/* Collapsible CDP Action Audit Drawer */}
       {isCdpMode && activeCdpSession && auditOpen && (

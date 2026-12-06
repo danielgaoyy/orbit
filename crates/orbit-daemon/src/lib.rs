@@ -7,6 +7,7 @@
 //! `Noise_NKpsk0_25519_ChaChaPoly_SHA256` mutually authenticated end-to-end encryption.
 
 pub mod account_slots;
+pub mod android;
 pub mod artifacts;
 pub mod attachments;
 pub mod browser;
@@ -609,6 +610,7 @@ pub struct DaemonRuntime {
     pub workspace_watcher: Arc<crate::workspace_watcher::WorkspaceWatcherManager>,
     pub lsp: Arc<LspManager>,
     pub browser: Arc<BrowserManager>,
+    pub android: Arc<crate::android::AndroidManager>,
     pub side_sessions: Arc<crate::side_session::SideSessionManager>,
     pub hooks: Arc<HooksEngine>,
     pub im_channels: Arc<ImChannelBridge>,
@@ -891,6 +893,7 @@ impl DaemonRuntime {
         );
         let lsp = LspManager::new(home_dir.to_path_buf());
         let browser = BrowserManager::new(home_dir.to_path_buf());
+        let android = crate::android::AndroidManager::new();
         let im_channels =
             ImChannelBridge::new(store.clone(), orchestrator.clone(), listen_port.clone());
         let host_display_name = hostname_string();
@@ -1065,6 +1068,7 @@ impl DaemonRuntime {
             workspace_watcher,
             lsp,
             browser,
+            android,
             side_sessions,
             hooks,
             im_channels,
@@ -9719,6 +9723,44 @@ async fn handle_wire_rpc(
                         chrome_binary: snap.chrome_binary,
                     },
                     Err(e) => rpc_err(request_id, "update_browser_policy_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+
+        // Pure-Rust Android Emulator Live Preview & Interactive Control
+        WireMessage::GetAndroidStatus {
+            request_id,
+            include_frame,
+        } => {
+            let android = Arc::clone(&runtime.android);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let status = android.status(include_frame).await;
+                let reply = WireMessage::AndroidStatusSnapshot { request_id, status };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+
+        WireMessage::ExecuteAndroidAction {
+            request_id,
+            action,
+            include_frame,
+        } => {
+            let android = Arc::clone(&runtime.android);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = match android.execute_action(action, include_frame).await {
+                    Ok(outcome) => WireMessage::AndroidActionResponse {
+                        request_id,
+                        status: outcome.status,
+                        ui_tree_json: outcome.ui_tree_json,
+                    },
+                    Err(e) => rpc_err(request_id, "execute_android_action_failed", e),
                 };
                 let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
             });

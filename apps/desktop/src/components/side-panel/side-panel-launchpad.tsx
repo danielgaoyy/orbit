@@ -7,6 +7,7 @@ import {
   Globe,
   MessageCircleQuestion,
   Search,
+  Smartphone,
   SquareTerminal,
   X,
 } from "lucide-react";
@@ -145,7 +146,7 @@ function formatCompactHostLabel(rawUrl: string): string {
 }
 
 interface LaunchpadPrimaryAction {
-  id: "review" | "files" | "artifacts" | "terminal" | "browser" | "side_question";
+  id: "review" | "files" | "artifacts" | "terminal" | "browser" | "android" | "side_question";
   label: string;
   keywords: string[];
   icon: ReactNode;
@@ -372,6 +373,15 @@ export const SidePanelLaunchpad = memo(function SidePanelLaunchpad({
           </span>
         ) : null,
         onSelect: () => orbitActions.openBrowserTab(),
+      },
+      {
+        id: "android",
+        label: t("sidePanel.actionAndroid"),
+        keywords: ["android", "emulator", "simulator", "adb", "mobile", "apk", "安卓"],
+        icon: (
+          <Smartphone className="text-muted-foreground h-[15px] w-[15px] shrink-0 stroke-[1.75]" />
+        ),
+        onSelect: () => orbitActions.openAndroidTab(),
       },
       {
         id: "side_question",

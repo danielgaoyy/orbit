@@ -1724,7 +1724,7 @@ export class OrbitStageStore {
       !forceFull &&
       session.revision > 0 &&
       session.windowStartTurnIndex === 0 &&
-      (session.loadingOlder || session.hasOlderRemoteHistory) &&
+      session.loadingOlder &&
       session.turns.length > 0 &&
       this.bridge.agentStagePrependDeltaJsonAsync !== undefined;
     const omitSessionDiffs = session.loadingOlder;

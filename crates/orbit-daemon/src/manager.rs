@@ -3283,6 +3283,35 @@ impl AgentOrchestrator {
         self.on_async_dependency_settled(parent_agent_id).await;
     }
 
+    async fn settle_orphaned_provider_subagents_before_status_commit(
+        &self,
+        parent_agent_id: &str,
+        terminal: orbit_protocol::ProviderSubagentStatus,
+    ) {
+        let aid = parent_agent_id.to_string();
+        let settled = self
+            .with_store(move |s| {
+                s.settle_running_provider_subagents_for_agent(&aid, terminal)
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+        if settled.is_empty() {
+            return;
+        }
+        for desc in settled {
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::ProviderSubagentUpdated(desc));
+        }
+        if let Some(timers) = self.conditional_timers().await {
+            let all_settled = self.are_all_subagents_settled_async(parent_agent_id).await;
+            timers
+                .notify_subagent_settled(parent_agent_id, all_settled)
+                .await;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_deferred_settlement_grace_for_tests(&self, grace: Option<Duration>) {
         *self
@@ -3361,7 +3390,7 @@ impl AgentOrchestrator {
         grace_agents: Option<&std::collections::HashSet<String>>,
     ) -> bool {
         const MAX_DEPTH: usize = 8;
-        const MAX_VISITED: usize = 64;
+        const MAX_VISITED: usize = 512;
         let mut visited = std::collections::HashSet::new();
         visited.insert(root_agent_id.to_string());
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
@@ -7761,6 +7790,8 @@ impl AgentOrchestrator {
                         return;
                     }
                     mgr.keep_awake.mark_agent_idle(&ag_id_bg);
+                    mgr.cancel_deferred_finish(&ag_id_bg);
+                    mgr.sync_pending_async_cache(&ag_id_bg, false);
                     let aid_err = ag_id_bg.clone();
                     let err_msg = e.to_string();
                     if let Ok((ev_opt, ag_opt)) = mgr
@@ -7788,7 +7819,22 @@ impl AgentOrchestrator {
                             let _ = mgr.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
                         }
                         if let Some(ag) = ag_opt {
+                            let parent_id = ag.parent_agent_id.clone();
+                            let ws_id = ag.workspace_id.clone();
                             let _ = mgr.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+                            if let Some(timers) = mgr.conditional_timers().await {
+                                if let Some(ref pid) = parent_id {
+                                    let all_settled =
+                                        mgr.are_all_subagents_settled_async(pid).await;
+                                    timers.notify_subagent_settled(pid, all_settled).await;
+                                }
+                                timers
+                                    .notify_workspace_peer_settled(&ws_id, &ag_id_bg)
+                                    .await;
+                            }
+                            if let Some(ref pid) = parent_id {
+                                mgr.notify_ancestors_async_dependency_settled(pid).await;
+                            }
                         }
                     }
                 }
@@ -8418,6 +8464,8 @@ impl AgentOrchestrator {
                             return;
                         }
                         mgr.keep_awake.mark_agent_idle(&ag_id_bg);
+                        mgr.cancel_deferred_finish(&ag_id_bg);
+                        mgr.sync_pending_async_cache(&ag_id_bg, false);
                         let aid_err = ag_id_bg.clone();
                         let err_msg = e.to_string();
                         if let Ok((ev_opt, ag_opt)) = mgr
@@ -8445,7 +8493,22 @@ impl AgentOrchestrator {
                                 let _ = mgr.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
                             }
                             if let Some(ag) = ag_opt {
+                                let parent_id = ag.parent_agent_id.clone();
+                                let ws_id = ag.workspace_id.clone();
                                 let _ = mgr.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+                                if let Some(timers) = mgr.conditional_timers().await {
+                                    if let Some(ref pid) = parent_id {
+                                        let all_settled =
+                                            mgr.are_all_subagents_settled_async(pid).await;
+                                        timers.notify_subagent_settled(pid, all_settled).await;
+                                    }
+                                    timers
+                                        .notify_workspace_peer_settled(&ws_id, &ag_id_bg)
+                                        .await;
+                                }
+                                if let Some(ref pid) = parent_id {
+                                    mgr.notify_ancestors_async_dependency_settled(pid).await;
+                                }
                             }
                         }
                     }
@@ -22622,18 +22685,51 @@ impl AgentOrchestrator {
             if mgr.current_generation(&ag_id).await == expected_gen {
                 let primary = mgr.shim_socket_path("a", &ag_id).ok();
                 let legacy = mgr.legacy_shim_socket_path("agent", &ag_id);
-                let shim_still_alive = primary
+                let mut shim_still_alive = primary
                     .as_ref()
                     .is_some_and(|p| orbit_shim::is_recorded_shim_alive(p))
                     || orbit_shim::is_recorded_shim_alive(&legacy);
-                if !shim_still_alive {
+                // Cover brief teardown race where the shim closes client sockets milliseconds
+                // before the process exits and removes its `.pid` sidecar.
+                for _ in 0..5 {
+                    if !shim_still_alive || mgr.current_generation(&ag_id).await != expected_gen {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    shim_still_alive = primary
+                        .as_ref()
+                        .is_some_and(|p| orbit_shim::is_recorded_shim_alive(p))
+                        || orbit_shim::is_recorded_shim_alive(&legacy);
+                }
+                if !shim_still_alive && mgr.current_generation(&ag_id).await == expected_gen {
                     mgr.cancel_pending_permissions_and_questions(&ag_id).await;
                     mgr.clear_pending_requests(&ag_id).await;
                     mgr.keep_awake.mark_agent_idle(&ag_id);
+                    mgr.cancel_deferred_finish(&ag_id);
+                    mgr.sync_pending_async_cache(&ag_id, false);
                     let aid_orphan = ag_id.clone();
-                    if let Ok(Some(updated)) = mgr
+                    if let Ok((updated_opt, settled_subs, parent_fallback)) = mgr
                         .with_store(move |s| {
-                            let ag = s.get_agent(&aid_orphan).ok().flatten()?;
+                            if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid_orphan)
+                                && !stale_bg.is_empty()
+                            {
+                                let settlements: Vec<(String, ToolCallStatus)> = stale_bg
+                                    .into_iter()
+                                    .map(|(cid, _, _)| (cid, ToolCallStatus::Failed))
+                                    .collect();
+                                let _ = s
+                                    .settle_timeline_tool_calls_in_place(&aid_orphan, &settlements);
+                            }
+                            let settled_subs = s
+                                .settle_running_provider_subagents_for_agent(
+                                    &aid_orphan,
+                                    orbit_protocol::ProviderSubagentStatus::Failed,
+                                )
+                                .unwrap_or_default();
+                            let Some(ag) = s.get_agent(&aid_orphan).ok().flatten() else {
+                                return (None, settled_subs, None);
+                            };
+                            let parent_id = ag.parent_agent_id.clone();
                             let transient = matches!(
                                 ag.status,
                                 AgentStatus::Running { .. }
@@ -22642,27 +22738,43 @@ impl AgentOrchestrator {
                                     | AgentStatus::AutonomousWakeup { .. }
                             );
                             if !transient && ag.attention != AttentionState::Permission {
-                                return None;
+                                return (None, settled_subs, parent_id);
                             }
                             if transient {
                                 let _ = s.update_agent_status(&aid_orphan, &AgentStatus::Closed);
                             }
                             let _ = Self::clear_permission_attention_in_store(s, &aid_orphan);
-                            s.get_agent(&aid_orphan).ok().flatten()
+                            let _ = s.clear_pending_permission_requests_for_agent(&aid_orphan);
+                            (
+                                s.get_agent(&aid_orphan).ok().flatten(),
+                                settled_subs,
+                                parent_id,
+                            )
                         })
                         .await
                     {
-                        let parent_id = updated.parent_agent_id.clone();
-                        let ws_id = updated.workspace_id.clone();
-                        let _ = mgr
-                            .broadcast_tx
-                            .send(DaemonBroadcast::AgentUpdated(updated));
-                        if let Some(timers) = mgr.conditional_timers().await {
-                            if let Some(ref pid) = parent_id {
-                                let all_settled = mgr.are_all_subagents_settled_async(pid).await;
-                                timers.notify_subagent_settled(pid, all_settled).await;
+                        let had_settled_subs = !settled_subs.is_empty();
+                        mgr.broadcast_settled_provider_subagents(&ag_id, settled_subs)
+                            .await;
+                        if let Some(updated) = updated_opt {
+                            let parent_id = updated.parent_agent_id.clone();
+                            let ws_id = updated.workspace_id.clone();
+                            let _ = mgr
+                                .broadcast_tx
+                                .send(DaemonBroadcast::AgentUpdated(updated));
+                            if let Some(timers) = mgr.conditional_timers().await {
+                                if let Some(ref pid) = parent_id {
+                                    let all_settled =
+                                        mgr.are_all_subagents_settled_async(pid).await;
+                                    timers.notify_subagent_settled(pid, all_settled).await;
+                                }
+                                timers.notify_workspace_peer_settled(&ws_id, &ag_id).await;
                             }
-                            timers.notify_workspace_peer_settled(&ws_id, &ag_id).await;
+                            if let Some(ref pid) = parent_id {
+                                mgr.notify_ancestors_async_dependency_settled(pid).await;
+                            }
+                        } else if had_settled_subs && let Some(ref pid) = parent_fallback {
+                            mgr.notify_ancestors_async_dependency_settled(pid).await;
                         }
                     }
                 }
@@ -24969,6 +25081,16 @@ impl AgentOrchestrator {
                 let mut next_attention: Option<AttentionState> = None;
                 match &status {
                     AgentStatus::Idle => {
+                        if prev
+                            .as_ref()
+                            .is_some_and(|ag| ag.provider == ProviderKind::Codex)
+                        {
+                            self.settle_orphaned_provider_subagents_before_status_commit(
+                                agent_id,
+                                orbit_protocol::ProviderSubagentStatus::Completed,
+                            )
+                            .await;
+                        }
                         compact_after_idle =
                             was_running_turn && !self.has_pending_human_gates(agent_id).await;
                         self.clear_pending_requests(agent_id).await;
@@ -25043,6 +25165,11 @@ impl AgentOrchestrator {
                         self.cancel_pending_permissions_and_questions(agent_id)
                             .await;
                         self.clear_pending_requests(agent_id).await;
+                        self.settle_orphaned_provider_subagents_before_status_commit(
+                            agent_id,
+                            orbit_protocol::ProviderSubagentStatus::Failed,
+                        )
+                        .await;
                         self.suppress_auto_drain.write().await.remove(agent_id);
                         self.cancel_deferred_finish(agent_id);
                         self.turn_usage_recorded.write().await.remove(agent_id);
@@ -25231,6 +25358,11 @@ impl AgentOrchestrator {
                         self.cancel_pending_permissions_and_questions(agent_id)
                             .await;
                         self.clear_pending_requests(agent_id).await;
+                        self.settle_orphaned_provider_subagents_before_status_commit(
+                            agent_id,
+                            orbit_protocol::ProviderSubagentStatus::Completed,
+                        )
+                        .await;
                         self.cancel_deferred_finish(agent_id);
                         if prev_was_permission {
                             next_attention = Some(AttentionState::None);
@@ -87903,5 +88035,204 @@ while True:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_child_orphaned_provider_subagent_settles_on_idle_and_parent_settles() {
+        let (tmp, store, orch) = test_orchestrator("codex_orphan_psub").await;
+        orch.set_deferred_settlement_grace_for_tests(Some(Duration::from_millis(50)));
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_csub", &cwd);
+
+        let parent = make_settlement_test_agent(
+            "ag_parent_csub",
+            "ws_csub",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "p1".into(),
+            },
+            None,
+        );
+        let mut child = make_settlement_test_agent(
+            "ag_codex_child",
+            "ws_csub",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "c1".into(),
+            },
+            Some("ag_parent_csub"),
+        );
+        child.provider = ProviderKind::Codex;
+        store.upsert_agent(&parent, None).expect("parent");
+        store.upsert_agent(&child, None).expect("child");
+
+        // Orphaned Codex collab provider subagent left in Running in SQLite.
+        let now = Utc::now();
+        store
+            .upsert_provider_subagent(&orbit_protocol::ProviderSubagentDescriptor {
+                subagent_id: "call_orphan_1".into(),
+                parent_agent_id: "ag_codex_child".into(),
+                parent_subagent_id: None,
+                title: "Orphan Codex Collab".into(),
+                subtitle: Some("Codex".into()),
+                model: Some("gpt-5.4".into()),
+                status: orbit_protocol::ProviderSubagentStatus::Running,
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("upsert orphan sub");
+
+        let p_gen = orch.bump_generation("ag_parent_csub").await;
+        orch.ingest_driver_event(
+            "ag_parent_csub",
+            p_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        assert_eq!(
+            store
+                .get_agent("ag_parent_csub")
+                .expect("get")
+                .expect("some")
+                .attention,
+            AttentionState::None,
+            "parent must defer finish while Codex child is running"
+        );
+
+        let mut rx = orch.broadcast_tx.subscribe();
+        let c_gen = orch.bump_generation("ag_codex_child").await;
+        orch.ingest_driver_event(
+            "ag_codex_child",
+            c_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+
+        let subs = store
+            .list_provider_subagents("ag_codex_child")
+            .expect("list subs");
+        assert_eq!(subs.len(), 1);
+        assert_eq!(
+            subs[0].status,
+            orbit_protocol::ProviderSubagentStatus::Completed,
+            "Codex transition to Idle must settle orphaned Running provider_subagents"
+        );
+        let child_after = store
+            .get_agent("ag_codex_child")
+            .expect("get child")
+            .expect("child");
+        assert!(
+            !orch.cached_has_pending_async_work(&child_after),
+            "Codex child must not retain has_pending_async_work after settling to Idle"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_settled = false;
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, DaemonBroadcast::SessionSettled { ref agent_id, .. } if agent_id == "ag_parent_csub")
+                {
+                    saw_settled = true;
+                }
+            }
+            if saw_settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_settled,
+            "parent must emit SessionSettled once Codex child and its orphaned collab subagent settle"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn managed_child_error_settles_provider_subagents_and_tracks_over_64_descendants() {
+        let (tmp, store, orch) = test_orchestrator("over_64_subs").await;
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_many", &cwd);
+
+        let parent =
+            make_settlement_test_agent("ag_parent_many", "ws_many", &cwd, AgentStatus::Idle, None);
+        store.upsert_agent(&parent, None).expect("parent");
+
+        // Create 70 settled children + 1 running child #71 (> old MAX_VISITED = 64).
+        for idx in 0..70u32 {
+            let done_child = make_settlement_test_agent(
+                &format!("ag_done_{idx:03}"),
+                "ws_many",
+                &cwd,
+                AgentStatus::Idle,
+                Some("ag_parent_many"),
+            );
+            store.upsert_agent(&done_child, None).expect("done child");
+        }
+        let active_child = make_settlement_test_agent(
+            "ag_active_071",
+            "ws_many",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t71".into(),
+            },
+            Some("ag_parent_many"),
+        );
+        store
+            .upsert_agent(&active_child, None)
+            .expect("active child");
+        let now = Utc::now();
+        store
+            .upsert_provider_subagent(&orbit_protocol::ProviderSubagentDescriptor {
+                subagent_id: "ps_err_1".into(),
+                parent_agent_id: "ag_active_071".into(),
+                parent_subagent_id: None,
+                title: "Running child sub".into(),
+                subtitle: None,
+                model: None,
+                status: orbit_protocol::ProviderSubagentStatus::Running,
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("upsert ps");
+
+        assert!(
+            AgentOrchestrator::compute_pending_async_work_in_store(
+                &store,
+                "ag_parent_many",
+                &AgentStatus::Idle
+            )
+            .active_managed_subagents,
+            "parent with >64 children must still detect active descendant #71"
+        );
+
+        // Transition child #71 to Error -> orphaned provider subagent settles to Failed and parent clears.
+        let c_gen = orch.bump_generation("ag_active_071").await;
+        orch.ingest_driver_event(
+            "ag_active_071",
+            c_gen,
+            DriverEvent::StatusChanged(AgentStatus::Error {
+                message: "boom".into(),
+                recoverable: true,
+            }),
+        )
+        .await;
+
+        let subs = store
+            .list_provider_subagents("ag_active_071")
+            .expect("subs");
+        assert_eq!(
+            subs[0].status,
+            orbit_protocol::ProviderSubagentStatus::Failed
+        );
+        assert!(
+            !AgentOrchestrator::compute_pending_async_work_in_store(
+                &store,
+                "ag_parent_many",
+                &AgentStatus::Idle
+            )
+            .any(),
+            "parent must clear pending async work once child #71 transitions to Error"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

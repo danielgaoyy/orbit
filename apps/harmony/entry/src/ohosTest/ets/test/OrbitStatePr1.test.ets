@@ -1198,5 +1198,43 @@ export default function orbitStatePr1Test(): void {
       expect(composer.text).assertEqual('');
       expect(composer.getDraftForScope(bgKey)?.text ?? '').assertEqual('');
     });
+
+    it('liveIncrementalFetchWithOlderHistoryUsesDeltaNotPrependWhenNotLoadingOlder', 0, async (): Promise<void> => {
+      const store = new OrbitStageStore();
+      const bridge = new PrependDeltaTestBridge();
+      store.bindBridge(bridge);
+      const session = store.activateSession('host-live', 'agent-live') as OrbitStageSession;
+
+      const initDelta: AgentStageDeltaDto = {
+        revision: 1,
+        host_id: 'host-live',
+        agent: null,
+        replace_from_turn_index: 0,
+        changed_turns: [
+          makeTurn('turn-cur-0', 0, [], false),
+          makeTurn('turn-cur-1', 1, [], false)
+        ],
+        total_turn_count: 2,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        latest_seq: 40,
+        reset: true,
+        aux_revision: 1,
+        aux_unchanged: false,
+        window_start_turn_index: 0,
+        has_older_turns: true,
+        has_older_history: true,
+        oldest_loaded_seq: 20
+      };
+      expect(store.applyDelta(session, initDelta, session.generation)).assertTrue();
+      expect(session.hasOlderRemoteHistory).assertTrue();
+      expect(session.loadingOlder).assertFalse();
+
+      expect(await store.fetchIncremental(session, 24)).assertTrue();
+      expect(bridge.recordedPrependReqs.length).assertEqual(0);
+      expect(bridge.fullDeltaCalls).assertEqual(1);
+    });
   });
 }

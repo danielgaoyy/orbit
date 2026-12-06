@@ -4300,3 +4300,127 @@ public enum OrbitContextOccupancyLogic {
         return "\(tokens)"
     }
 }
+
+// MARK: - Window Appearance Targeting (Prevents Opaque Paint on UIKit Overlay Windows)
+
+public enum OrbitWindowAppearanceLogic {
+    /// Only exact app-owned `UIWindow` instances at `.normal` window level should receive
+    /// opaque canvas `backgroundColor` and appearance styling. Private UIKit overlay windows
+    /// such as `UITextEffectsWindow` (level 10) and `UIRemoteKeyboardWindow` stay transparent
+    /// full-screen layers above the app window; painting them opaque causes a permanent black
+    /// screen after returning from background or switching themes.
+    public static func shouldStyleWindow(
+        isExactUIWindow: Bool,
+        windowLevelRaw: Double,
+        normalLevelRaw: Double = 0.0
+    ) -> Bool {
+        isExactUIWindow && windowLevelRaw == normalLevelRaw
+    }
+}
+
+// MARK: - Goal Slash Command Parsing (Desktop Parity)
+
+public enum OrbitGoalSlashAction: Equatable, Sendable {
+    case none
+    case inspect
+    case edit
+    case clear
+    case start(objective: String)
+}
+
+public enum OrbitGoalSlashCommandLogic {
+    private static let clearAliases: Set<String> = [
+        "clear", "stop", "off", "cancel", "reset", "none"
+    ]
+
+    /// Classifies a composer draft + optional explicit slash directive into a `/goal` action,
+    /// matching Desktop `apps/desktop/src/lib/slash-commands.ts` verbatim.
+    public static func classify(
+        rawText: String,
+        explicitDirectiveRaw: String?
+    ) -> OrbitGoalSlashAction {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitIsGoal = explicitDirectiveRaw?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == "goal"
+
+        let goalArg: String?
+        if explicitIsGoal {
+            goalArg = trimmed
+        } else {
+            let lower = trimmed.lowercased()
+            if lower == "/goal" {
+                goalArg = ""
+            } else if lower.hasPrefix("/goal"),
+                      let afterIndex = trimmed.index(trimmed.startIndex, offsetBy: 5, limitedBy: trimmed.endIndex),
+                      afterIndex < trimmed.endIndex,
+                      trimmed[afterIndex].isWhitespace {
+                goalArg = trimmed[afterIndex...].trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                goalArg = nil
+            }
+        }
+
+        guard let arg = goalArg else { return .none }
+        let argLower = arg.lowercased()
+        if argLower.isEmpty {
+            return .inspect
+        }
+        if argLower == "edit" {
+            return .edit
+        }
+        if clearAliases.contains(argLower) {
+            return .clear
+        }
+        return .start(objective: arg)
+    }
+}
+
+// MARK: - Personal Agent Candidate Ranking (Core & Desktop Parity)
+
+public struct OrbitPersonalAgentCandidate: Equatable, Sendable {
+    public let hostId: String
+    public let agentId: String
+    public let isPrimaryRouterHost: Bool
+    public let isHostOnline: Bool
+    public let updatedAtRfc3339: String
+
+    public init(
+        hostId: String,
+        agentId: String,
+        isPrimaryRouterHost: Bool,
+        isHostOnline: Bool,
+        updatedAtRfc3339: String
+    ) {
+        self.hostId = hostId
+        self.agentId = agentId
+        self.isPrimaryRouterHost = isPrimaryRouterHost
+        self.isHostOnline = isHostOnline
+        self.updatedAtRfc3339 = updatedAtRfc3339
+    }
+}
+
+public enum OrbitPersonalAgentResolutionLogic {
+    /// Picks the single canonical Personal Agent across all connected hosts using the exact
+    /// tie-breaking order used by `orbit-client-core` and Desktop:
+    /// primary router host -> online host -> newest `updatedAtRfc3339` -> deterministic `(hostId, agentId)`.
+    public static func selectPrimary(
+        from candidates: [OrbitPersonalAgentCandidate]
+    ) -> OrbitPersonalAgentCandidate? {
+        candidates.min { lhs, rhs in
+            if lhs.isPrimaryRouterHost != rhs.isPrimaryRouterHost {
+                return lhs.isPrimaryRouterHost
+            }
+            if lhs.isHostOnline != rhs.isHostOnline {
+                return lhs.isHostOnline
+            }
+            if lhs.updatedAtRfc3339 != rhs.updatedAtRfc3339 {
+                return lhs.updatedAtRfc3339 > rhs.updatedAtRfc3339
+            }
+            if lhs.hostId != rhs.hostId {
+                return lhs.hostId < rhs.hostId
+            }
+            return lhs.agentId < rhs.agentId
+        }
+    }
+}

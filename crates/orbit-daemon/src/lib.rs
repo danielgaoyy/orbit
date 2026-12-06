@@ -3541,6 +3541,25 @@ fn is_schedule_visible_to_session(
     }
 }
 
+/// Extract a clean Goal objective when a human prompt carries the `/goal` slash badge.
+fn extract_slash_goal_objective(
+    badges: &[orbit_protocol::PromptBadge],
+    display_prompt: Option<&str>,
+    prompt: &str,
+) -> Option<String> {
+    badges
+        .iter()
+        .any(|b| b.kind == "slash" && b.label.eq_ignore_ascii_case("/goal"))
+        .then(|| {
+            display_prompt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| prompt.trim())
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+}
+
 /// One-way automatic scope adoption for legacy unscoped threads resumed via human prompt from a
 /// scoped client whose mesh already has at least one active peer registered on this daemon.
 fn maybe_adopt_session_mesh_scope_for_legacy_agent(
@@ -6992,18 +7011,11 @@ async fn handle_wire_rpc(
             let subs = Arc::clone(subscribed_agents);
             let parent_id_for_watch = parent_agent_id.clone();
             let parent_host_for_watch = parent_host_id.clone();
-            let initial_goal_objective = initial_badges
-                .iter()
-                .any(|b| b.kind == "slash" && b.label.eq_ignore_ascii_case("/goal"))
-                .then(|| {
-                    initial_display_prompt
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| initial_prompt.trim())
-                        .to_string()
-                })
-                .filter(|s| !s.is_empty());
+            let initial_goal_objective = extract_slash_goal_objective(
+                &initial_badges,
+                initial_display_prompt.as_deref(),
+                &initial_prompt,
+            );
             tokio::spawn(async move {
                 let is_human_create = parent_agent_id.is_none();
                 let initial_prompt_source = parent_agent_id.as_ref().map(|pid| {
@@ -7043,6 +7055,14 @@ async fn handle_wire_rpc(
                 // may only be assigned locally by `PersonalRouterManager`, never via wire RPC.
                 let mut labels = labels;
                 labels.remove(orbit_protocol::LABEL_AGENT_ROLE);
+                // Ensure `orbit_goal` is exposed in the provider's initial `tools/list` handshake
+                // when a new session starts directly in `/goal` mode (the Goal record itself is
+                // created right after `create_and_start_agent_with_labels` returns `agent_id`).
+                if initial_goal_objective.is_some()
+                    && !labels.contains_key(crate::tools::LABEL_MCP_PACKS)
+                {
+                    labels.insert(crate::tools::LABEL_MCP_PACKS.into(), "core,goals".into());
+                }
                 let reply = match Box::pin(rt.orchestrator.create_and_start_agent_with_labels(
                     CreateAgentSpec {
                         cwd,
@@ -7283,6 +7303,8 @@ async fn handle_wire_rpc(
                     session_scope.as_ref(),
                     &agent_id,
                 );
+                let slash_goal_objective =
+                    extract_slash_goal_objective(&badges, display_prompt.as_deref(), &prompt);
                 // Support `@all <message>` human broadcast to all sibling peers in the same Mission Workspace
                 let broadcast_body = prompt
                     .trim_start()
@@ -7305,7 +7327,29 @@ async fn handle_wire_rpc(
                         runtime
                             .orchestrator
                             .clear_live_composer_draft(session_id, &agent_id, false);
-                        runtime.goals.on_user_prompt_sent(&agent_id).await;
+                        if let Some(goal_obj) = slash_goal_objective
+                            && runtime
+                                .store
+                                .get_active_goal_for_agent(&agent_id)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                        {
+                            let _ = Box::pin(runtime.goals.start_goal(StartGoalSpec {
+                                agent_id: agent_id.clone(),
+                                objective: goal_obj,
+                                criteria: Vec::new(),
+                                verify_command: None,
+                                max_iterations: None,
+                                max_duration_secs: None,
+                                dispatch_initial_prompt: false,
+                                replace_existing: false,
+                                from_human: true,
+                            }))
+                            .await;
+                        } else {
+                            runtime.goals.on_user_prompt_sent(&agent_id).await;
+                        }
                         if let Some(body) = broadcast_body
                             && let Ok(Some(cur_ag)) = runtime.store.get_agent(&agent_id)
                             && let Ok(peers) = runtime.store.list_agents_filtered(
@@ -7363,6 +7407,8 @@ async fn handle_wire_rpc(
                 session_scope.as_ref(),
                 &agent_id,
             );
+            let slash_goal_objective =
+                extract_slash_goal_objective(&badges, display_prompt.as_deref(), &prompt);
             match runtime
                 .orchestrator
                 .enqueue_user_prompt(&agent_id, prompt, display_prompt, badges, queue_id)
@@ -7372,7 +7418,29 @@ async fn handle_wire_rpc(
                     runtime
                         .orchestrator
                         .clear_live_composer_draft(session_id, &agent_id, false);
-                    runtime.goals.on_user_prompt_sent(&agent_id).await;
+                    if let Some(goal_obj) = slash_goal_objective
+                        && runtime
+                            .store
+                            .get_active_goal_for_agent(&agent_id)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                    {
+                        let _ = Box::pin(runtime.goals.start_goal(StartGoalSpec {
+                            agent_id: agent_id.clone(),
+                            objective: goal_obj,
+                            criteria: Vec::new(),
+                            verify_command: None,
+                            max_iterations: None,
+                            max_duration_secs: None,
+                            dispatch_initial_prompt: false,
+                            replace_existing: false,
+                            from_human: true,
+                        }))
+                        .await;
+                    } else {
+                        runtime.goals.on_user_prompt_sent(&agent_id).await;
+                    }
                     Some(WireMessage::Ack { request_id })
                 }
                 Err(e) => Some(rpc_err(request_id, "enqueue_prompt_failed", e)),
@@ -17041,5 +17109,37 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
                 .is_cancelled()
         );
         assert!(!slot_to_terminal.contains_key(&slot));
+    }
+
+    #[test]
+    fn extract_slash_goal_objective_prefers_display_prompt_and_ignores_non_goal_badges() {
+        let goal_badge = vec![orbit_protocol::PromptBadge {
+            kind: "slash".into(),
+            label: "/goal".into(),
+            path: None,
+        }];
+        assert_eq!(
+            extract_slash_goal_objective(
+                &goal_badge,
+                Some("  Ship the release  "),
+                "Ship the release\n\n<WORKFLOW_INSTRUCTION>...</WORKFLOW_INSTRUCTION>",
+            ),
+            Some("Ship the release".into())
+        );
+        assert_eq!(
+            extract_slash_goal_objective(&goal_badge, Some("   "), "Fallback objective"),
+            Some("Fallback objective".into())
+        );
+        assert_eq!(extract_slash_goal_objective(&goal_badge, None, "   "), None);
+
+        let plan_badge = vec![orbit_protocol::PromptBadge {
+            kind: "slash".into(),
+            label: "/plan".into(),
+            path: None,
+        }];
+        assert_eq!(
+            extract_slash_goal_objective(&plan_badge, Some("Plan something"), "Plan something"),
+            None
+        );
     }
 }

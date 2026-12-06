@@ -587,8 +587,10 @@ struct AdaptiveWorkspaceShell: View {
         let isInspectorOpen = isSplitLayout && canShowInlineInspector && store.isPadDiffInspectorVisible
         let showPersistentBriefingRail = isSplitLayout
             && isWideBriefingLayout
+            && store.isActiveAgentPersonalAgent
             && !store.hosts.isEmpty
             && !store.isShowingGlobalOverview
+            && !store.isShowingPersonalAgentSetup
             && !isInspectorOpen
             && isBriefingRailVisible
         let scopeKey = activeScopeKey
@@ -1121,9 +1123,9 @@ fileprivate struct WorkspaceHeaderContext {
         let model = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(
             hasPairedHosts: !store.hosts.isEmpty,
             isShowingGlobalOverview: store.isShowingGlobalOverview,
-            isShowingPaSetup: false,
+            isShowingPaSetup: store.isShowingPersonalAgentSetup,
             isPersonalAgentSession: activeAgent?.isPersonalRouter == true,
-            isDraft: !store.hosts.isEmpty && !store.isShowingGlobalOverview && activeAgent == nil,
+            isDraft: !store.hosts.isEmpty && !store.isShowingGlobalOverview && !store.isShowingPersonalAgentSetup && activeAgent == nil,
             isNetworkOffline: store.isNetworkOffline,
             agentTitle: activeAgent?.title ?? "",
             parentAgentTitle: parentAgentTitle,
@@ -1723,12 +1725,12 @@ private func workspaceHeaderMoreMenuItems(
     onForkConversation: @escaping (String, String, Bool) -> Void,
     onCompactContext: @escaping (String, String) -> Void
 ) -> some View {
-    if ctx.model.mode == .overview {
+    if ctx.model.mode == .overview || ctx.model.mode == .paSetup {
         EmptyView()
     } else {
         let scopedHostId = ctx.scopedHostId
 
-        if isWideBriefingLayout && ctx.model.mode != .personalAgent {
+        if isWideBriefingLayout && ctx.model.mode == .personalAgent {
             Section {
                 Button {
                     OrbitHaptics.trigger(.selection)
@@ -1843,48 +1845,48 @@ private func workspaceHeaderMoreMenuItems(
                 }
             }
 
-            Section {
-                if !agent.isPersonalRouter, let hid = scopedHostId {
-                    Button {
-                        onForkConversation(hid, agent.agentId, false)
-                    } label: {
-                        Label(
-                            isForkingConversation ? OrbitL10n.tr("Forking…") : OrbitL10n.tr("Fork"),
-                            systemImage: "tuningfork"
-                        )
-                    }
-                    .disabled(isForkingConversation)
-
-                    if store.isActiveCwdGitRepo {
+            if !agent.isPersonalRouter {
+                Section {
+                    if let hid = scopedHostId {
                         Button {
-                            onForkConversation(hid, agent.agentId, true)
+                            onForkConversation(hid, agent.agentId, false)
                         } label: {
-                            Label(OrbitL10n.tr("Fork in Worktree"), systemImage: "arrow.triangle.branch")
+                            Label(
+                                isForkingConversation ? OrbitL10n.tr("Forking…") : OrbitL10n.tr("Fork"),
+                                systemImage: "tuningfork"
+                            )
                         }
                         .disabled(isForkingConversation)
-                    }
-                }
 
-                if let hid = scopedHostId {
-                    Button {
-                        OrbitHaptics.trigger(.selection)
-                        store.togglePinThread(hostId: hid, agentId: agent.agentId)
-                    } label: {
-                        Label(
-                            ctx.isPinned ? OrbitL10n.tr("Unpin") : OrbitL10n.tr("Pin"),
-                            systemImage: ctx.isPinned ? "pin.slash" : "pin"
-                        )
-                    }
+                        if store.isActiveCwdGitRepo {
+                            Button {
+                                onForkConversation(hid, agent.agentId, true)
+                            } label: {
+                                Label(OrbitL10n.tr("Fork in Worktree"), systemImage: "arrow.triangle.branch")
+                            }
+                            .disabled(isForkingConversation)
+                        }
 
-                    Button {
-                        store.renameTarget = .agent(
-                            hostId: hid,
-                            agentId: agent.agentId,
-                            currentTitle: agent.title,
-                            currentHandle: agent.handle
-                        )
-                    } label: {
-                        Label(OrbitL10n.tr("Rename"), systemImage: "pencil")
+                        Button {
+                            OrbitHaptics.trigger(.selection)
+                            store.togglePinThread(hostId: hid, agentId: agent.agentId)
+                        } label: {
+                            Label(
+                                ctx.isPinned ? OrbitL10n.tr("Unpin") : OrbitL10n.tr("Pin"),
+                                systemImage: ctx.isPinned ? "pin.slash" : "pin"
+                            )
+                        }
+
+                        Button {
+                            store.renameTarget = .agent(
+                                hostId: hid,
+                                agentId: agent.agentId,
+                                currentTitle: agent.title,
+                                currentHandle: agent.handle
+                            )
+                        } label: {
+                            Label(OrbitL10n.tr("Rename"), systemImage: "pencil")
+                        }
                     }
                 }
             }
@@ -1907,35 +1909,37 @@ private func workspaceHeaderMoreMenuItems(
                 }
             }
 
-            Section {
-                if ctx.parentAgentId != nil {
-                    Button {
-                        OrbitHaptics.trigger(.selection)
-                        store.detachAgent(agent.agentId, hostId: scopedHostId)
-                    } label: {
-                        Label(OrbitL10n.tr("Detach Subagent"), systemImage: "arrow.up.right.square")
+            if !agent.isPersonalRouter {
+                Section {
+                    if ctx.parentAgentId != nil {
+                        Button {
+                            OrbitHaptics.trigger(.selection)
+                            store.detachAgent(agent.agentId, hostId: scopedHostId)
+                        } label: {
+                            Label(OrbitL10n.tr("Detach Subagent"), systemImage: "arrow.up.right.square")
+                        }
                     }
-                }
 
-                Button(role: .destructive) {
-                    OrbitHaptics.trigger(.warning)
-                    if let pid = ctx.parentAgentId, !pid.isEmpty {
-                        let phid = ctx.parentHostId
-                        store.archiveManagedSubagent(agent.agentId)
-                        ctx.navigateBackToParent(hostId: phid, agentId: pid)
-                    } else {
-                        store.archiveSession(agent.agentId, hostId: scopedHostId)
+                    Button(role: .destructive) {
+                        OrbitHaptics.trigger(.warning)
+                        if let pid = ctx.parentAgentId, !pid.isEmpty {
+                            let phid = ctx.parentHostId
+                            store.archiveManagedSubagent(agent.agentId)
+                            ctx.navigateBackToParent(hostId: phid, agentId: pid)
+                        } else {
+                            store.archiveSession(agent.agentId, hostId: scopedHostId)
+                        }
+                    } label: {
+                        Label {
+                            Text(OrbitL10n.tr("Archive"))
+                        } icon: {
+                            Image(systemName: "archivebox")
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(Color(uiColor: .systemRed), Color(uiColor: .systemRed))
+                        }
                     }
-                } label: {
-                    Label {
-                        Text(OrbitL10n.tr("Archive"))
-                    } icon: {
-                        Image(systemName: "archivebox")
-                            .symbolRenderingMode(.palette)
-                            .foregroundStyle(Color(uiColor: .systemRed), Color(uiColor: .systemRed))
-                    }
+                    .tint(nil)
                 }
-                .tint(nil)
             }
         } else {
             // Draft state: keep workspace tools directly reachable from `•••`.

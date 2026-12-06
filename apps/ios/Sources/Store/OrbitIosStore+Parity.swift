@@ -327,29 +327,191 @@ private final class OrbitDeferredPushRegistry {
 
 extension OrbitIosStore {
 
-    // MARK: - Navigation & Global Overview
+    // MARK: - Navigation, Personal Agent Resolution & Global Overview
+
+    /// Synchronous in-memory canonical Personal Agent lookup matching `orbit-client-core` and
+    /// Desktop (`selectPersonalAgentRef`): checks hydrated host details, cached briefing, and
+    /// discovered router candidates with zero RPC delay.
+    public var resolvedPersonalAgentRef: OrbitPersonalAgentCandidate? {
+        let primaryHostId = syncedPrimaryRouterSelection?.hostId
+            ?? primaryRouterCandidate?.hostId
+        let onlineHostIds = Set(hosts.compactMap { host -> String? in
+            switch host.connectionState {
+            case .onlineDirect, .onlineRelay:
+                return host.hostId
+            case .connectingDirect, .connectingRelay, .disconnected:
+                return nil
+            }
+        })
+
+        var candidatesByKey: [String: OrbitPersonalAgentCandidate] = [:]
+
+        for (hid, detail) in hostDetailsByHostId {
+            for agent in detail.agents where agent.isPersonalRouter && agent.archivedAtRfc3339 == nil {
+                let key = "\(hid)::\(agent.agentId)"
+                candidatesByKey[key] = OrbitPersonalAgentCandidate(
+                    hostId: hid,
+                    agentId: agent.agentId,
+                    isPrimaryRouterHost: hid == primaryHostId,
+                    isHostOnline: onlineHostIds.contains(hid),
+                    updatedAtRfc3339: agent.updatedAtRfc3339
+                )
+            }
+        }
+
+        if let cur = currentHostDetail {
+            let hid = cur.host.hostId
+            for agent in cur.agents where agent.isPersonalRouter && agent.archivedAtRfc3339 == nil {
+                let key = "\(hid)::\(agent.agentId)"
+                if candidatesByKey[key] == nil {
+                    candidatesByKey[key] = OrbitPersonalAgentCandidate(
+                        hostId: hid,
+                        agentId: agent.agentId,
+                        isPrimaryRouterHost: hid == primaryHostId,
+                        isHostOnline: onlineHostIds.contains(hid),
+                        updatedAtRfc3339: agent.updatedAtRfc3339
+                    )
+                }
+            }
+        }
+
+        for candidate in routerHostCandidates where candidate.routerEnabled {
+            guard let aid = candidate.activeRouterAgentId, !aid.isEmpty else { continue }
+            let key = "\(candidate.hostId)::\(aid)"
+            if candidatesByKey[key] == nil {
+                candidatesByKey[key] = OrbitPersonalAgentCandidate(
+                    hostId: candidate.hostId,
+                    agentId: aid,
+                    isPrimaryRouterHost: candidate.hostId == primaryHostId,
+                    isHostOnline: candidate.online || onlineHostIds.contains(candidate.hostId),
+                    updatedAtRfc3339: ""
+                )
+            }
+        }
+
+        if let ref = personalAgentBriefing?.personalAgent, !ref.agentId.isEmpty {
+            let key = "\(ref.hostId)::\(ref.agentId)"
+            if candidatesByKey[key] == nil {
+                candidatesByKey[key] = OrbitPersonalAgentCandidate(
+                    hostId: ref.hostId,
+                    agentId: ref.agentId,
+                    isPrimaryRouterHost: ref.hostId == primaryHostId,
+                    isHostOnline: onlineHostIds.contains(ref.hostId),
+                    updatedAtRfc3339: ""
+                )
+            }
+        }
+
+        return OrbitPersonalAgentResolutionLogic.selectPrimary(from: Array(candidatesByKey.values))
+    }
+
+    public func openPersonalAgent(hostId: String, agentId: String) {
+        isShowingGlobalOverview = false
+        isShowingPersonalAgentSetup = false
+        isDrawerOpen = false
+        markAgentReadOnCore(hostId: hostId, agentId: agentId)
+        selectAgent(hostId: hostId, agentId: agentId)
+        refreshPersonalAgentBriefingState()
+        hapticLight()
+    }
 
     public func openPersonalAgentOrOverview() {
-        if let candidate = routerHostCandidates.first(where: { $0.routerEnabled && $0.activeRouterAgentId != nil }),
-           let routerAgentId = candidate.activeRouterAgentId {
-            isShowingGlobalOverview = false
-            isDrawerOpen = false
-            selectAgent(hostId: candidate.hostId, agentId: routerAgentId)
-            hapticLight()
+        if let ref = resolvedPersonalAgentRef {
+            openPersonalAgent(hostId: ref.hostId, agentId: ref.agentId)
             return
         }
-        openGlobalOverview()
+        // Fallback: open dedicated Personal Agent setup card (never legacy coding-session Overview)
+        // and immediately refresh both zero-IO briefing and router discovery in case a PA already exists.
+        isShowingGlobalOverview = false
+        isShowingPersonalAgentSetup = true
+        isDrawerOpen = false
+        refreshPersonalAgentBriefingState(openIfDiscovered: true)
+        refreshRouterAndMesh()
+        hapticLight()
     }
 
     public func openGlobalOverview() {
+        isShowingPersonalAgentSetup = false
         isShowingGlobalOverview = true
         isDrawerOpen = false
         refreshRouterAndMesh()
         hapticLight()
     }
 
+    public func refreshPersonalAgentBriefingState(openIfDiscovered: Bool = false) {
+        let targetPrimary = syncedPrimaryRouterSelection?.hostId
+            ?? primaryRouterCandidate?.hostId
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let fetched = await self.fetchPersonalAgentBriefing(primaryRouterHostId: targetPrimary)
+            guard let fetched else { return }
+            self.personalAgentBriefing = fetched
+            if openIfDiscovered,
+               self.isShowingPersonalAgentSetup,
+               let ref = fetched.personalAgent,
+               !ref.agentId.isEmpty {
+                self.openPersonalAgent(hostId: ref.hostId, agentId: ref.agentId)
+            }
+        }
+    }
+
+    public func activatePersonalAgentOneClick(candidate: RouterHostCapabilities) async -> String? {
+        guard let core else { return OrbitL10n.tr("Orbit core is not ready") }
+        let hid = candidate.hostId
+        do {
+            let existingSnap: RouterStatusSnapshot? = try? await Task.detached(priority: .userInitiated) {
+                try core.getRouterConfig(hostId: hid)
+            }.value
+            let defaultProvider: ProviderKind = existingSnap?.config.provider
+                ?? candidate.availableProviders.first
+                ?? .claudeCode
+            let nextConfig = PersonalRouterConfig(
+                enabled: true,
+                routerAgentId: existingSnap?.config.routerAgentId ?? candidate.activeRouterAgentId,
+                provider: defaultProvider,
+                acpAgentId: existingSnap?.config.acpAgentId,
+                model: existingSnap?.config.model,
+                effort: existingSnap?.config.effort,
+                cwd: existingSnap?.config.cwd,
+                scope: existingSnap?.config.scope ?? .globalFleet,
+                preReviewMode: existingSnap?.config.preReviewMode ?? .mediumRiskOnly,
+                shareHostHermesMemory: existingSnap?.config.shareHostHermesMemory ?? candidate.hermesHasExistingMemory,
+                soulPromptOverride: existingSnap?.config.soulPromptOverride,
+                externalWebhookUrl: existingSnap?.config.externalWebhookUrl,
+                hasExternalWebhookSecret: existingSnap?.config.hasExternalWebhookSecret ?? false
+            )
+            let updated: RouterStatusSnapshot = try await Task.detached(priority: .userInitiated) {
+                try core.updateRouterConfig(
+                    hostId: hid,
+                    config: nextConfig,
+                    externalWebhookSecret: nil,
+                    activate: true
+                )
+            }.value
+            routerStatusByHost[hid] = updated
+            let targetAgentId = updated.routerAgent?.agentId
+                ?? updated.config.routerAgentId
+                ?? candidate.activeRouterAgentId
+            setPrimaryRouterSelection(hostId: hid, agentId: targetAgentId)
+            reloadHostDetail(hid)
+            refreshRouterAndMesh()
+            refreshPersonalAgentBriefingState(openIfDiscovered: true)
+            if let aid = targetAgentId, !aid.isEmpty {
+                openPersonalAgent(hostId: hid, agentId: aid)
+            }
+            hapticSuccess()
+            showToast(OrbitL10n.tr("Personal Agent enabled"))
+            return nil
+        } catch {
+            let msg = OrbitErrorFormatter.humanize(error)
+            lastError = msg
+            return msg
+        }
+    }
+
     public func navigateToSessionFromDeepLink(hostId: String, agentId: String?) {
         isShowingGlobalOverview = false
+        isShowingPersonalAgentSetup = false
         isDrawerOpen = false
         if let agentId, !agentId.isEmpty {
             selectAgent(hostId: hostId, agentId: agentId)
@@ -537,7 +699,7 @@ extension OrbitIosStore {
         var rows: [(host: FfiHostCard, agent: FfiAgentCard)] = []
         for host in hosts {
             let agents = (hostDetailsByHostId[host.hostId]?.agents ?? [])
-                .filter { $0.archivedAtRfc3339 == nil && $0.parentAgentId == nil }
+                .filter { $0.archivedAtRfc3339 == nil && $0.parentAgentId == nil && !$0.isPersonalRouter }
             for agent in agents {
                 rows.append((host: host, agent: agent))
             }
@@ -1347,30 +1509,29 @@ extension OrbitIosStore {
         }
     }
 
-    /// Sends a quick prompt from the Personal Agent Overview dock to the active Personal Router agent
-    /// (or starts a new session on the recommended host if Personal Router is not yet active).
+    /// Sends a quick prompt from the Personal Agent Overview dock to the active Personal Router agent.
+    /// Never silently creates an ordinary coding session if Personal Agent is not yet configured.
     public func submitPersonalAgentOverviewPrompt(_ rawText: String) {
         let prompt = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         personalAgentDraftPrompt = ""
 
-        if let candidate = routerHostCandidates.first(where: { $0.routerEnabled && $0.activeRouterAgentId != nil }),
-           let routerAgentId = candidate.activeRouterAgentId {
-            isShowingGlobalOverview = false
-            selectAgent(hostId: candidate.hostId, agentId: routerAgentId)
+        if let ref = resolvedPersonalAgentRef {
+            openPersonalAgent(hostId: ref.hostId, agentId: ref.agentId)
             composerText = prompt
             submitComposer()
             hapticSuccess()
             return
         }
 
-        if let targetHost = primaryRouterCandidate?.hostId ?? selectedHostId ?? hosts.first?.hostId {
-            selectHost(targetHost)
-            isShowingGlobalOverview = false
-            composerText = prompt
-            submitComposer()
-        } else {
+        if hosts.isEmpty {
             presentSheetSafely(.qrPair)
+        } else {
+            isShowingGlobalOverview = false
+            isShowingPersonalAgentSetup = true
+            refreshRouterAndMesh()
+            hapticWarning()
+            showToast(OrbitL10n.tr("Enable Personal Agent first"), isWarning: true)
         }
     }
 }

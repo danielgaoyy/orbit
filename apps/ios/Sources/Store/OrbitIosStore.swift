@@ -1069,6 +1069,8 @@ public final class OrbitIosStore: ObservableObject {
     @Published public var isModelPickerPresented: Bool = false
     @Published public var isShellModalPresented: Bool = false
     @Published public var isComposerModalPresented: Bool = false
+    @Published public var goalEditorRequestNonce: UInt64 = 0
+    @Published public var pendingGoalReplaceConfirmation: OrbitGoalReplaceConfirmation? = nil
     @Published public var expandFirstTurnByDefault: Bool = false
     @Published public var expandFirstStepByDefault: Bool = false
     @Published public var expandAllWorkGroupsByDefault: Bool = false
@@ -1089,6 +1091,9 @@ public final class OrbitIosStore: ObservableObject {
 
     // 5.0 Parity State — Global Overview, Keychain, Push/LiveActivity, 6-Tab Automations, Git Write, Search, Router & Mesh
     @Published public var isShowingGlobalOverview: Bool = false
+    @Published public var isShowingPersonalAgentSetup: Bool = false
+    @Published public internal(set) var personalAgentBriefing: FfiPersonalAgentBriefing? = nil
+    @Published public var dismissedAwayBannerKey: String? = nil
     @Published public private(set) var masterKeySource: OrbitKeychain.MasterKeySource? = nil
     @Published public var liveActivitiesEnabled: Bool = true
     @Published public internal(set) var apnsDeviceTokenHex: String? = nil
@@ -2279,15 +2284,34 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
+    private var backgroundFlushTaskId: UIBackgroundTaskIdentifier = .invalid
+
+    private func endBackgroundFlushTaskIfNeeded() {
+        guard backgroundFlushTaskId != .invalid else { return }
+        let token = backgroundFlushTaskId
+        backgroundFlushTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(token)
+    }
+
     public func onBackground() {
         isAppInBackground = true
         foregroundGeneration &+= 1
         pendingForegroundAfterCoreReady = false
         saveCurrentComposerDraft()
         flushPersistedComposerDraftsNow()
-        if let core {
-            coreWriteQueue.async {
-                core.onAppBackground()
+        guard let core else { return }
+
+        endBackgroundFlushTaskIfNeeded()
+        let taskId = UIApplication.shared.beginBackgroundTask(withName: "OrbitBackgroundFlush") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundFlushTaskIfNeeded()
+            }
+        }
+        backgroundFlushTaskId = taskId
+        coreWriteQueue.async { [weak self] in
+            core.onAppBackground()
+            Task { @MainActor [weak self] in
+                self?.endBackgroundFlushTaskIfNeeded()
             }
         }
     }
@@ -2526,7 +2550,7 @@ public final class OrbitIosStore: ObservableObject {
         }
 
         if autoSelectLatestAgentOnLoad, selectedAgentId == nil,
-           let firstAgent = currentHostDetail?.agents.first {
+           let firstAgent = currentHostDetail?.agents.first(where: { !$0.isPersonalRouter }) {
             autoSelectLatestAgentOnLoad = false
             selectAgent(firstAgent.agentId)
         }
@@ -3496,6 +3520,7 @@ public final class OrbitIosStore: ObservableObject {
         refreshUsageInsights()
         refreshSidebar()
         refreshGlobalPendingDecisions()
+        refreshPersonalAgentBriefingState()
         maybeOpenPendingLaunchPadDiff()
         scheduleRefreshResolvedModelSelection()
     }
@@ -3747,7 +3772,7 @@ public final class OrbitIosStore: ObservableObject {
         }
 
         if autoSelectLatestAgentOnLoad, selectedAgentId == nil,
-           let firstAgent = detail.agents.first {
+           let firstAgent = detail.agents.first(where: { !$0.isPersonalRouter }) {
             autoSelectLatestAgentOnLoad = false
             selectAgent(hostId: hostId, agentId: firstAgent.agentId)
         }
@@ -3760,6 +3785,7 @@ public final class OrbitIosStore: ObservableObject {
 
         refreshSidebar()
         refreshGlobalPendingDecisions()
+        refreshPersonalAgentBriefingState()
         maybeOpenPendingLaunchPadDiff()
         scheduleRefreshResolvedModelSelection()
     }
@@ -3793,6 +3819,7 @@ public final class OrbitIosStore: ObservableObject {
         ])
         #endif
         isShowingGlobalOverview = false
+        isShowingPersonalAgentSetup = false
         didConsumeInitialSelection = true
         pendingRestoreAgentId = nil
         let hostChanged = selectedHostId != hostId
@@ -3848,7 +3875,8 @@ public final class OrbitIosStore: ObservableObject {
         isDrawerOpen = false
 
         let cardSnapshot = detail(forHostId: hostId)?.agents.first(where: { $0.agentId == agentId }) ?? activeAgent
-        let fetchWorkspaceId = cardSnapshot?.workspaceId
+        let isPersonalAgent = cardSnapshot?.isPersonalRouter == true
+        let fetchWorkspaceId = isPersonalAgent ? nil : cardSnapshot?.workspaceId
         let shouldFetchBoard: Bool = fetchWorkspaceId.flatMap { wsId in
             detail(forHostId: hostId)?.workspaces.first(where: { $0.workspaceId == wsId })
                 .map { $0.isCurated || $0.boardRevision > 0 }
@@ -3874,7 +3902,9 @@ public final class OrbitIosStore: ObservableObject {
             selectedEffort = card.effort
             fastModeEnabled = card.fastMode
             selectedMode = card.mode
-            updateActiveWorkspaceCwd(card.cwd)
+            if !isPersonalAgent {
+                updateActiveWorkspaceCwd(card.cwd)
+            }
             markAgentSeen(
                 hostId: hostId,
                 agentId: agentId,
@@ -3882,6 +3912,9 @@ public final class OrbitIosStore: ObservableObject {
                 force: true,
                 refreshSidebarAfter: false
             )
+            if isPersonalAgent {
+                markAgentReadOnCore(hostId: hostId, agentId: agentId)
+            }
         } else {
             markAgentSeen(
                 hostId: hostId,
@@ -3898,10 +3931,16 @@ public final class OrbitIosStore: ObservableObject {
                 refreshUsageInsights()
             }
         }
-        refreshContextOccupancy(force: true)
-        syncContextOccupancyPolling()
+        if !isPersonalAgent {
+            refreshContextOccupancy(force: true)
+            syncContextOccupancyPolling()
+        } else {
+            resetActiveSessionOccupancyState(clearInsights: false)
+            refreshPersonalAgentBriefingState()
+        }
         refreshSidebar()
         refreshGlobalPendingDecisions()
+        refreshPersonalAgentBriefingState()
         maybeOpenPendingLaunchPadDiff()
         hapticLight()
     }
@@ -4256,6 +4295,7 @@ public final class OrbitIosStore: ObservableObject {
         hostId: String? = nil
     ) {
         isShowingGlobalOverview = false
+        isShowingPersonalAgentSetup = false
         let wasViewingAgent = selectedAgentId != nil
         saveCurrentComposerDraft()
         flushPersistedComposerDraftsNow()
@@ -5483,7 +5523,7 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
-    public func submitComposer() {
+    public func submitComposer(skipGoalReplaceConfirm: Bool = false) {
         guard checkComposerAttachments(attachedContexts) else { return }
         guard let hid = selectedHostId else {
             presentSheetSafely(.qrPair)
@@ -5492,6 +5532,17 @@ public final class OrbitIosStore: ObservableObject {
 
         let draftText = composerText
         let draftDirective = slashDirective
+        if handleLocalGoalSlashCommandIfNeeded(
+            rawText: draftText,
+            explicitDirective: draftDirective,
+            hostId: hid,
+            agentId: selectedAgentId,
+            skipReplaceConfirmation: skipGoalReplaceConfirm
+        ) { [weak self] in
+            self?.submitComposer(skipGoalReplaceConfirm: true)
+        } {
+            return
+        }
         let draftQuotes = quotedDiffSnippets
         let draftContexts = mergedContextsResolvingInlineMentions(
             for: draftText,
@@ -5507,7 +5558,7 @@ public final class OrbitIosStore: ObservableObject {
         if isActiveAgentTurnBusy,
            selectedAgentId != nil,
            (isActiveAgentAwaitingDecision || composerState.busySubmitMode != .steer || isCompactCommand) {
-            enqueueComposerPrompt()
+            enqueueComposerPrompt(skipGoalReplaceConfirm: skipGoalReplaceConfirm)
             return
         }
 
@@ -5525,18 +5576,30 @@ public final class OrbitIosStore: ObservableObject {
             rawInput: draftText,
             explicitDirective: draftDirective,
             contexts: draftContexts,
-            quotes: draftQuotes
+            quotes: draftQuotes,
+            replaceExistingGoal: skipGoalReplaceConfirm
         )
     }
 
-    public func enqueueComposerPrompt() {
+    public func enqueueComposerPrompt(skipGoalReplaceConfirm: Bool = false) {
         guard checkComposerAttachments(attachedContexts) else { return }
         guard let hid = selectedHostId, let aid = selectedAgentId else {
-            submitComposer()
+            submitComposer(skipGoalReplaceConfirm: skipGoalReplaceConfirm)
             return
         }
         let draftText = composerText
         let draftDirective = slashDirective
+        if handleLocalGoalSlashCommandIfNeeded(
+            rawText: draftText,
+            explicitDirective: draftDirective,
+            hostId: hid,
+            agentId: aid,
+            skipReplaceConfirmation: skipGoalReplaceConfirm
+        ) { [weak self] in
+            self?.enqueueComposerPrompt(skipGoalReplaceConfirm: true)
+        } {
+            return
+        }
         let draftQuotes = quotedDiffSnippets
         let mergedContexts = mergedContextsResolvingInlineMentions(
             for: draftText,
@@ -5604,6 +5667,25 @@ public final class OrbitIosStore: ObservableObject {
                 }
                 return
             }
+            var startedGoal: FfiGoalRunRecord? = nil
+            if preview.effectiveDirective == .goal {
+                let obj = preview.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !obj.isEmpty {
+                    startedGoal = try? core.startGoal(
+                        req: StartGoalRunRequest(
+                            hostId: hid,
+                            agentId: aid,
+                            objective: obj,
+                            criteria: [],
+                            verifyCommand: nil,
+                            maxIterations: nil,
+                            maxDurationSecs: nil,
+                            replaceExisting: skipGoalReplaceConfirm,
+                            dispatchInitialPrompt: false
+                        )
+                    )
+                }
+            }
             if useServerQueue {
                 _ = core.enqueuePrompt(
                     hostId: hid,
@@ -5615,7 +5697,12 @@ public final class OrbitIosStore: ObservableObject {
                 )
             }
             Task { @MainActor [weak self] in
-                self?.showToast(OrbitL10n.tr("Queued next prompt"))
+                guard let self else { return }
+                if let record = startedGoal {
+                    self.upsertGoalRecord(record)
+                    self.reloadHostDetail(hid)
+                }
+                self.showToast(OrbitL10n.tr("Queued next prompt"))
             }
         }
     }
@@ -5971,7 +6058,8 @@ public final class OrbitIosStore: ObservableObject {
         rawInput: String,
         explicitDirective: OrbitSlashDirective?,
         contexts: [ComposerContextItem],
-        quotes: [QuotedDiffSnippet]
+        quotes: [QuotedDiffSnippet],
+        replaceExistingGoal: Bool = false
     ) {
         guard let core else { return }
         let providerSnap = selectedProvider
@@ -6067,7 +6155,26 @@ public final class OrbitIosStore: ObservableObject {
                         text: composed.displayPrompt,
                         badges: composed.badges
                     )
+                    let goalObjectiveToStart: String? = (composed.effectiveDirective == .goal)
+                        ? composed.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                        : nil
                     self.coreWriteQueue.async { [weak self] in
+                        var startedGoal: FfiGoalRunRecord? = nil
+                        if let obj = goalObjectiveToStart, !obj.isEmpty {
+                            startedGoal = try? core.startGoal(
+                                req: StartGoalRunRequest(
+                                    hostId: hid,
+                                    agentId: aid,
+                                    objective: obj,
+                                    criteria: [],
+                                    verifyCommand: nil,
+                                    maxIterations: nil,
+                                    maxDurationSecs: nil,
+                                    replaceExisting: replaceExistingGoal,
+                                    dispatchInitialPrompt: false
+                                )
+                            )
+                        }
                         core.sendPromptWithMeta(
                             hostId: hid,
                             agentId: aid,
@@ -6076,8 +6183,13 @@ public final class OrbitIosStore: ObservableObject {
                             badges: composed.badges
                         )
                         Task { @MainActor [weak self] in
-                            if aid == self?.selectedAgentId {
-                                self?.reloadAgentStage(hostId: hid, agentId: aid)
+                            guard let self else { return }
+                            if let record = startedGoal {
+                                self.upsertGoalRecord(record)
+                                self.reloadHostDetail(hid)
+                            }
+                            if aid == self.selectedAgentId {
+                                self.reloadAgentStage(hostId: hid, agentId: aid)
                             }
                         }
                     }

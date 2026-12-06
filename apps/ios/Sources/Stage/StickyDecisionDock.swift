@@ -117,9 +117,13 @@ struct StickyDecisionDock: View {
             return true
         }
         guard let agentId = store.selectedAgentId else { return false }
-        return store.goalRuns.contains {
-            $0.agentId == agentId && ($0.status == .running || $0.status == .verifying)
-        } || store.conditionalTimers.contains { $0.agentId == agentId && $0.state == .armed }
+        let hasLiveGoal: Bool = {
+            guard let goal = store.activeGoalRun(forHostId: store.selectedHostId, agentId: agentId) else {
+                return false
+            }
+            return goal.status == .running || goal.status == .verifying
+        }()
+        return hasLiveGoal || store.conditionalTimers.contains { $0.agentId == agentId && $0.state == .armed }
     }
 
     private func buildCombinedQueue(
@@ -473,10 +477,12 @@ struct StickyDecisionDock: View {
         let bgTaskCount = stageState.agentStage?.insights.backgroundTasks.count ?? 0
         let activeAid = store.selectedAgentId
         let goalCount: Int = {
-            guard let aid = activeAid else { return 0 }
-            return store.goalRuns.filter {
-                $0.agentId == aid && ($0.status == .running || $0.status == .verifying)
-            }.count
+            guard let aid = activeAid,
+                  let goal = store.activeGoalRun(forHostId: store.selectedHostId, agentId: aid),
+                  goal.status == .running || goal.status == .verifying else {
+                return 0
+            }
+            return 1
         }()
         let timerCount: Int = {
             guard let aid = activeAid else { return 0 }

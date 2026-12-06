@@ -185,12 +185,20 @@ private struct OrbitThemedRootContainer: View {
 
 @MainActor
 private enum OrbitWindowAppearanceSync {
+    private static func isAppContentWindow(_ window: UIWindow) -> Bool {
+        OrbitWindowAppearanceLogic.shouldStyleWindow(
+            isExactUIWindow: type(of: window) == UIWindow.self,
+            windowLevelRaw: Double(window.windowLevel.rawValue),
+            normalLevelRaw: Double(UIWindow.Level.normal.rawValue)
+        )
+    }
+
     static func apply(style: UIUserInterfaceStyle, palette: OrbitPalette) {
         let tint = UIColor(palette.primary)
         let background = UIColor(palette.canvas)
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows {
+            for window in windowScene.windows where isAppContentWindow(window) {
                 if window.overrideUserInterfaceStyle != style {
                     window.overrideUserInterfaceStyle = style
                 }
@@ -207,7 +215,7 @@ private enum OrbitWindowAppearanceSync {
     static func resetOverrideStyleIfNeeded(_ style: UIUserInterfaceStyle) {
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows where window.overrideUserInterfaceStyle != style {
+            for window in windowScene.windows where isAppContentWindow(window) && window.overrideUserInterfaceStyle != style {
                 window.overrideUserInterfaceStyle = style
             }
         }

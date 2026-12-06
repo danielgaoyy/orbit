@@ -1335,7 +1335,13 @@ export struct OrbitScopedTerminalTabView {
               this.store.triggerHapticPreset('selection');
               const total = this.renderedRows.length;
               if (total > 0) {
-                this.terminalScroller.scrollToIndex(total - 1, true, ScrollAlign.END);
+                try {
+                  this.terminalScroller.scrollToIndex(total - 1, false, ScrollAlign.END);
+                  this.terminalScroller.scrollEdge(Edge.Bottom);
+                } catch (_err) {
+                  // Ignore transient scroller lifecycle errors.
+                }
+                this.scheduleTerminalAutoScroll();
               }
             })
           }

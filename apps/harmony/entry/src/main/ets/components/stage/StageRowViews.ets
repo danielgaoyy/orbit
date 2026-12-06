@@ -1,4 +1,4 @@
-import { FrameCallback, UIUtils } from '@kit.ArkUI';
+import { UIUtils } from '@kit.ArkUI';
 import { resolveScopedCwd } from '../../model/OrbitTypes';
 import { OrbitStageRow } from '../../model/viewmodels/OrbitStageRows';
 import { OrbitStageSession } from '../../model/stores/OrbitStageStore';
@@ -16,13 +16,14 @@ import {
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import {
+  OrbitBottomScrollSettler,
   OrbitCopyIconButton,
-  OrbitHeaderIconButton,
   OrbitIcon,
+  OrbitJumpToBottomButton,
   OrbitMenuActionParams,
   OrbitMenuActionRow,
-  OrbitSpinner,
   dismissHarmonyKeyboard,
+  isScrollerTrulyAtBottom,
   isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
 import { DiagramBlockView } from './DiagramBlockView';
@@ -59,13 +60,6 @@ const STALL_ACTION_HIT_REGIONS: Array<Rectangle> = [
   { x: 0, y: -2, width: '100%', height: OrbitTokens.HIT_COMPACT }
 ];
 
-const JUMP_LATEST_HIT_REGION: Rectangle = {
-  x: -OrbitTokens.SPACE_XS,
-  y: -OrbitTokens.SPACE_XS,
-  width: OrbitTokens.HIT_MIN,
-  height: OrbitTokens.HIT_MIN
-};
-
 let cachedJumpLatestTransition: TransitionEffect | null = null;
 
 function resolveJumpLatestTransition(reducedMotion: boolean): TransitionEffect {
@@ -98,19 +92,6 @@ function resolvePlainRowReuseId(row: OrbitStageRow): string {
 
 function resolveTurnMetaReuseId(row: OrbitStageRow): string {
   return `turn_meta:${row.showChangesBar ? 1 : 0}:${row.showFooter ? 1 : 0}`;
-}
-
-class ScopedScrollFrameCallback extends FrameCallback {
-  private readonly fn: () => void;
-
-  constructor(fn: () => void) {
-    super();
-    this.fn = fn;
-  }
-
-  onFrame(_frameTimeInNano: number): void {
-    this.fn();
-  }
 }
 
 @ReusableV2
@@ -1218,6 +1199,43 @@ export struct StageScopedRowsList {
   private hasUserScrolledUp: boolean = false;
   private lastVisibleIndex: number = 0;
   private lastViewportHeightVp: number = 0;
+  private bottomJumpExpectedScope: string = '';
+  private readonly bottomSettler: OrbitBottomScrollSettler = new OrbitBottomScrollSettler({
+    getUIContext: (): UIContext | null => {
+      try {
+        return this.getUIContext();
+      } catch (_err) {
+        return null;
+      }
+    },
+    getScroller: (): Scroller => this.listScroller,
+    getTargetIndex: (): number => {
+      const count = this.session.stageRowsDataSource.totalCount();
+      return count > 0 ? count : -1;
+    },
+    isStillValid: (): boolean => {
+      return (
+        this.isAlive &&
+        `${this.scopeKey}::${this.session.key}` === this.bottomJumpExpectedScope &&
+        !this.hasUserScrolledUp &&
+        this.session.stageRowsDataSource.totalCount() > 0
+      );
+    },
+    onSettled: (atBottom: boolean): void => {
+      if (!this.isAlive || `${this.scopeKey}::${this.session.key}` !== this.bottomJumpExpectedScope) {
+        return;
+      }
+      if (this.hasUserScrolledUp) {
+        this.atBottomEdge = false;
+      } else {
+        this.atBottomEdge = atBottom;
+        if (atBottom) {
+          this.lastVisibleIndex = this.lastListItemIndex();
+        }
+      }
+      this.syncJumpToLatestVisibility();
+    }
+  });
 
   aboutToAppear(): void {
     this.isAlive = true;
@@ -1225,6 +1243,7 @@ export struct StageScopedRowsList {
 
   aboutToDisappear(): void {
     this.isAlive = false;
+    this.bottomSettler.cancel();
   }
 
   @Computed
@@ -1234,6 +1253,7 @@ export struct StageScopedRowsList {
 
   @Monitor('session', 'scopeKey')
   onScopeChanged(_mon: IMonitor): void {
+    this.bottomSettler.cancel();
     this.atBottomEdge = true;
     this.hasUserScrolledUp = false;
     this.lastVisibleIndex = this.lastListItemIndex();
@@ -1250,7 +1270,7 @@ export struct StageScopedRowsList {
   }
 
   private lastListItemIndex(): number {
-    return this.session.stageRows.length;
+    return this.session.stageRowsDataSource.totalCount();
   }
 
   private initialListBottomIndex(): number {
@@ -1261,7 +1281,7 @@ export struct StageScopedRowsList {
 
   private syncJumpToLatestVisibility(): void {
     const rowCount = this.session.stageRows.length;
-    const nextShow = rowCount > 0 && (
+    const nextShow = rowCount > 0 && !this.bottomSettler.isActive() && (
       this.hasUserScrolledUp ||
       this.lastVisibleIndex < Math.max(0, rowCount - 1) ||
       !this.atBottomEdge
@@ -1271,48 +1291,32 @@ export struct StageScopedRowsList {
     }
   }
 
-  private scrollToBottomSafely(animated: boolean): void {
-    const rowCount = this.session.stageRows.length;
+  private scrollToBottomSafely(animated: boolean, explicitUserJump: boolean = false): void {
+    const rowCount = this.session.stageRowsDataSource.totalCount();
     if (rowCount === 0) {
+      this.bottomSettler.cancel();
       return;
     }
-    const lastIdx = this.lastListItemIndex();
+    const lastIdx = rowCount;
     this.atBottomEdge = true;
     this.hasUserScrolledUp = false;
     this.lastVisibleIndex = lastIdx;
     this.syncJumpToLatestVisibility();
-    try {
-      this.listScroller.scrollToIndex(lastIdx, animated, ScrollAlign.END);
-    } catch (_err) {
-      // Ignore if detached during panel transition.
-    }
-    if (!animated) {
-      const expectedScope = `${this.scopeKey}::${this.session.key}`;
-      const snapToEdge = (): void => {
-        if (
-          !this.isAlive ||
-          `${this.scopeKey}::${this.session.key}` !== expectedScope ||
-          this.hasUserScrolledUp ||
-          !this.atBottomEdge ||
-          this.session.stageRows.length === 0
-        ) {
-          return;
-        }
+    if (animated) {
+      this.bottomSettler.cancel();
+      try {
+        this.listScroller.scrollToIndex(lastIdx, true, ScrollAlign.END);
+      } catch (_err) {
         try {
           this.listScroller.scrollEdge(Edge.Bottom);
-        } catch (_err) {
-          // Ignore if detached.
+        } catch (_edgeErr) {
+          // Ignore if detached during panel transition.
         }
-        this.lastVisibleIndex = this.lastListItemIndex();
-        this.atBottomEdge = true;
-        this.syncJumpToLatestVisibility();
-      };
-      try {
-        this.getUIContext().postFrameCallback(new ScopedScrollFrameCallback(snapToEdge));
-      } catch (_err) {
-        snapToEdge();
       }
+      return;
     }
+    this.bottomJumpExpectedScope = `${this.scopeKey}::${this.session.key}`;
+    this.bottomSettler.start(explicitUserJump);
   }
 
   build() {
@@ -1393,7 +1397,7 @@ export struct StageScopedRowsList {
           .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
           .onAppear(() => {
-            this.scrollToBottomSafely(false);
+            this.scrollToBottomSafely(false, true);
           })
           .onAreaChange((_oldArea: Area, newArea: Area) => {
             const nextH = Number(newArea.height);
@@ -1411,12 +1415,20 @@ export struct StageScopedRowsList {
             }
           })
           .onWillScroll(
-            (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+            (scrollOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
               if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
                 if (scrollOffset < -2) {
-                  this.hasUserScrolledUp = true;
-                  this.atBottomEdge = false;
-                  this.syncJumpToLatestVisibility();
+                  if (scrollState === ScrollState.Scroll) {
+                    // Active user upward drag always cancels programmatic bottom settle.
+                    this.bottomSettler.cancel();
+                    this.hasUserScrolledUp = true;
+                    this.atBottomEdge = false;
+                    this.syncJumpToLatestVisibility();
+                  } else if (!this.bottomSettler.isActive()) {
+                    this.hasUserScrolledUp = true;
+                    this.atBottomEdge = false;
+                    this.syncJumpToLatestVisibility();
+                  }
                 }
                 if (this.store.keyboardHeightVp > 0) {
                   dismissHarmonyKeyboard(this.getUIContext());
@@ -1426,11 +1438,12 @@ export struct StageScopedRowsList {
           )
           .onScrollIndex((_firstIndex: number, endIndex: number) => {
             this.lastVisibleIndex = endIndex;
-            const lastRowIdx = Math.max(0, this.session.stageRows.length - 1);
-            if (this.listScroller.isAtEnd() || endIndex >= this.lastListItemIndex()) {
+            const totalRows = this.session.stageRowsDataSource.totalCount();
+            const lastRowIdx = Math.max(0, totalRows - 1);
+            if (isScrollerTrulyAtBottom(this.listScroller, totalRows)) {
               this.atBottomEdge = true;
               this.hasUserScrolledUp = false;
-            } else if (this.hasUserScrolledUp && endIndex < lastRowIdx) {
+            } else if (!this.bottomSettler.isActive() && (this.hasUserScrolledUp || endIndex < lastRowIdx)) {
               this.atBottomEdge = false;
             }
             this.syncJumpToLatestVisibility();
@@ -1447,36 +1460,18 @@ export struct StageScopedRowsList {
 
       if (this.showJumpToLatestBtn) {
         Column() {
-          Stack({ alignContent: Alignment.Center }) {
-            OrbitHeaderIconButton({
-              symbol: $r('sys.symbol.arrow_down'),
-              iconSize: 18,
-              iconWeight: FontWeight.Normal,
-              iconColor: ORBIT_COLOR.fgMuted,
-              buttonSize: OrbitTokens.HIT_COMPACT,
-              accessibilityLabel: this.isGenerating
-                ? $r('app.string.a11y_scroll_latest_streaming')
-                : $r('app.string.a11y_scroll_latest_message'),
-              triggerHaptic: true,
-              onAction: (): void => {
-                this.scrollToBottomSafely(false);
-              }
-            })
-              .responseRegion(JUMP_LATEST_HIT_REGION)
-
-            if (this.isGenerating) {
-              OrbitSpinner({
-                spinnerSize: 36,
-                strokeWidth: 1.8,
-                tone: 'muted',
-                ringOpacity: 0.75
-              })
-                .hitTestBehavior(HitTestMode.None)
-                .transition(resolveJumpLatestTransition(this.shellStore.reducedMotion))
+          OrbitJumpToBottomButton({
+            isGenerating: this.isGenerating,
+            accessibilityLabel: this.isGenerating
+              ? $r('app.string.a11y_scroll_latest_streaming')
+              : $r('app.string.a11y_scroll_latest_message'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            triggerHaptic: true,
+            onAction: (): void => {
+              this.hasUserScrolledUp = false;
+              this.scrollToBottomSafely(false, true);
             }
-          }
-          .width(OrbitTokens.HIT_COMPACT)
-          .height(OrbitTokens.HIT_COMPACT)
+          })
         }
         .width(OrbitTokens.HIT_MIN)
         .height(OrbitTokens.HIT_MIN)

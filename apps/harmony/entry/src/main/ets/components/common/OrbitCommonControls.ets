@@ -1,4 +1,4 @@
-import { UIUtils, uiMaterial } from '@kit.ArkUI';
+import { FrameCallback, UIUtils, uiMaterial } from '@kit.ArkUI';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { HostCardDto } from '../../model/OrbitTypes';
@@ -296,6 +296,383 @@ export struct OrbitHeaderIconButton {
     .width(this.buttonSize)
     .height(this.buttonSize)
     .flexShrink(0)
+  }
+}
+
+class BottomScrollSettlerFrameCallback extends FrameCallback {
+  private readonly fn: () => void;
+
+  constructor(fn: () => void) {
+    super();
+    this.fn = fn;
+  }
+
+  onFrame(_frameTimeInNanos: number): void {
+    this.fn();
+  }
+}
+
+export interface OrbitBottomScrollHost {
+  getUIContext: () => UIContext | null;
+  getScroller: () => Scroller;
+  getTargetIndex: () => number;
+  isStillValid: () => boolean;
+  onSettled: (atBottom: boolean) => void;
+}
+
+const EXPLICIT_JUMP_CHECK_DELAYS_MS: number[] = [40, 110, 220, 380];
+const AUTO_FOLLOW_CHECK_DELAYS_MS: number[] = [80];
+const EXTRA_GRACE_DELAY_MS: number = 160;
+const MAX_EXPLICIT_GRACE_PASSES: number = 2;
+const MAX_AUTO_GRACE_PASSES: number = 1;
+
+export function isScrollerTrulyAtBottom(scroller: Scroller, targetIdx: number): boolean {
+  let atEnd = false;
+  try {
+    atEnd = scroller.isAtEnd();
+  } catch (_err) {
+    return false;
+  }
+  if (!atEnd) {
+    return false;
+  }
+  if (targetIdx >= 0) {
+    try {
+      const rect = scroller.getItemRect(targetIdx);
+      // If ArkUI has not laid out the trailing ListItem inside the viewport yet, treat as unsettled.
+      if (rect !== undefined && Number.isFinite(rect.height) && rect.height <= 0) {
+        return false;
+      }
+    } catch (_err) {
+      // Ignore transient scroller errors during list mount/unmount.
+    }
+  }
+  return true;
+}
+
+function readScrollerOffsetY(scroller: Scroller): number {
+  try {
+    const offset = scroller.currentOffset();
+    if (offset !== undefined && Number.isFinite(offset.yOffset)) {
+      return offset.yOffset;
+    }
+  } catch (_err) {
+    // Ignore transient detached scroller state.
+  }
+  return Number.NaN;
+}
+
+/**
+ * Multi-pass bottom-scroll settler for ArkUI `List` + `LazyForEach` + `maintainVisibleContentPosition`.
+ *
+ * When jumping across recycled variable-height rows (Markdown tables, code blocks, `StyledString`
+ * applied inside `Text.onAppear`, diagrams), item heights expand over 1–4 frames after the initial
+ * `scrollToIndex`, pushing the true bottom off-screen. This controller re-snaps until two
+ * consecutive checks confirm `isAtEnd()` with a stable offset (or exits immediately when cancelled
+ * by an active user upward drag, session switch, or component unmount).
+ */
+export class OrbitBottomScrollSettler {
+  private readonly host: OrbitBottomScrollHost;
+  private gen: number = 0;
+  private active: boolean = false;
+  private timerId: number = -1;
+  private lastOffsetY: number = Number.NaN;
+  private stableAtEndPasses: number = 0;
+  private gracePassesRemaining: number = 0;
+  private requiredStablePasses: number = 2;
+
+  constructor(host: OrbitBottomScrollHost) {
+    this.host = host;
+  }
+
+  public isActive(): boolean {
+    return this.active;
+  }
+
+  public cancel(): void {
+    this.gen += 1;
+    this.active = false;
+    this.clearTimer();
+  }
+
+  private clearTimer(): void {
+    if (this.timerId !== -1) {
+      clearTimeout(this.timerId);
+      this.timerId = -1;
+    }
+  }
+
+  private snapToTarget(scroller: Scroller, targetIdx: number): void {
+    if (targetIdx < 0) {
+      return;
+    }
+    try {
+      scroller.scrollToIndex(targetIdx, false, ScrollAlign.END);
+    } catch (_err) {
+      // Fallback handled by scrollEdge below.
+    }
+    try {
+      scroller.scrollEdge(Edge.Bottom);
+    } catch (_err) {
+      // Ignore if scroller detached during unmount.
+    }
+  }
+
+  public start(explicitUserJump: boolean): void {
+    this.clearTimer();
+    this.gen += 1;
+    const token = this.gen;
+    this.active = true;
+    this.stableAtEndPasses = 0;
+    this.lastOffsetY = Number.NaN;
+    this.gracePassesRemaining = explicitUserJump ? MAX_EXPLICIT_GRACE_PASSES : MAX_AUTO_GRACE_PASSES;
+    this.requiredStablePasses = explicitUserJump ? 2 : 1;
+
+    if (!this.host.isStillValid()) {
+      this.active = false;
+      return;
+    }
+    const targetIdx = this.host.getTargetIndex();
+    if (targetIdx < 0) {
+      this.active = false;
+      this.host.onSettled(true);
+      return;
+    }
+    const scroller = this.host.getScroller();
+    this.snapToTarget(scroller, targetIdx);
+    this.lastOffsetY = readScrollerOffsetY(scroller);
+
+    const framePasses = explicitUserJump ? 2 : 1;
+    const delays = explicitUserJump ? EXPLICIT_JUMP_CHECK_DELAYS_MS : AUTO_FOLLOW_CHECK_DELAYS_MS;
+    this.scheduleFramePass(token, framePasses, delays);
+  }
+
+  private scheduleFramePass(token: number, remainingFrames: number, delays: number[]): void {
+    if (token !== this.gen || !this.active) {
+      return;
+    }
+    const runFrame = (): void => {
+      if (token !== this.gen || !this.active) {
+        return;
+      }
+      if (!this.host.isStillValid()) {
+        this.cancel();
+        return;
+      }
+      const targetIdx = this.host.getTargetIndex();
+      if (targetIdx < 0) {
+        this.finish(token, true);
+        return;
+      }
+      const scroller = this.host.getScroller();
+      const atEnd = isScrollerTrulyAtBottom(scroller, targetIdx);
+      const curY = readScrollerOffsetY(scroller);
+      const offsetMoved = Number.isFinite(curY) &&
+        Number.isFinite(this.lastOffsetY) &&
+        Math.abs(curY - this.lastOffsetY) > 1;
+      if (!atEnd || offsetMoved || remainingFrames > 1) {
+        this.snapToTarget(scroller, targetIdx);
+      }
+      this.lastOffsetY = readScrollerOffsetY(scroller);
+
+      if (remainingFrames > 1) {
+        this.scheduleFramePass(token, remainingFrames - 1, delays);
+      } else {
+        this.scheduleTimedPass(token, delays, 0);
+      }
+    };
+
+    const uiCtx = this.host.getUIContext();
+    if (uiCtx !== null) {
+      try {
+        uiCtx.postFrameCallback(new BottomScrollSettlerFrameCallback(runFrame));
+        return;
+      } catch (_err) {
+        // Fallback to short timer when UIContext is detached or unavailable in headless tests.
+      }
+    }
+    this.clearTimer();
+    this.timerId = setTimeout((): void => {
+      this.timerId = -1;
+      runFrame();
+    }, 16);
+  }
+
+  private scheduleTimedPass(token: number, delays: number[], idx: number): void {
+    if (token !== this.gen || !this.active) {
+      return;
+    }
+    const delayMs = idx < delays.length ? delays[idx] : EXTRA_GRACE_DELAY_MS;
+    const prevDelay = idx > 0 && idx < delays.length ? delays[idx - 1] : 0;
+    const waitMs = idx < delays.length ? Math.max(16, delayMs - prevDelay) : EXTRA_GRACE_DELAY_MS;
+    this.clearTimer();
+    this.timerId = setTimeout((): void => {
+      this.timerId = -1;
+      if (token !== this.gen || !this.active) {
+        return;
+      }
+      if (!this.host.isStillValid()) {
+        this.cancel();
+        return;
+      }
+      const targetIdx = this.host.getTargetIndex();
+      if (targetIdx < 0) {
+        this.finish(token, true);
+        return;
+      }
+      const scroller = this.host.getScroller();
+      const atEnd = isScrollerTrulyAtBottom(scroller, targetIdx);
+      const curY = readScrollerOffsetY(scroller);
+      const offsetMoved = Number.isFinite(curY) &&
+        Number.isFinite(this.lastOffsetY) &&
+        Math.abs(curY - this.lastOffsetY) > 1;
+
+      if (atEnd && !offsetMoved) {
+        this.stableAtEndPasses += 1;
+        this.lastOffsetY = curY;
+        if (this.stableAtEndPasses >= this.requiredStablePasses) {
+          this.finish(token, true);
+          return;
+        }
+      } else {
+        this.stableAtEndPasses = 0;
+        this.snapToTarget(scroller, targetIdx);
+        this.lastOffsetY = readScrollerOffsetY(scroller);
+      }
+
+      if (idx + 1 < delays.length) {
+        this.scheduleTimedPass(token, delays, idx + 1);
+      } else if ((!atEnd || offsetMoved) && this.gracePassesRemaining > 0) {
+        this.gracePassesRemaining -= 1;
+        this.scheduleTimedPass(token, delays, delays.length);
+      } else {
+        this.finish(token, isScrollerTrulyAtBottom(scroller, targetIdx));
+      }
+    }, waitMs);
+  }
+
+  private finish(token: number, atBottom: boolean): void {
+    if (token !== this.gen) {
+      return;
+    }
+    this.active = false;
+    this.clearTimer();
+    this.host.onSettled(atBottom);
+  }
+}
+
+/**
+ * High-legibility floating scroll-to-latest circular button shared across main `StreamStage`
+ * and subagent/peer `StageScopedRowsList`.
+ *
+ * Unlike top-header `OrbitHeaderIconButton` (which rests on an opaque-to-feathered canvas veil),
+ * this button floats directly over dense scrolling Markdown/code/tables, so it uses a crisp
+ * opaque elevated surface (`ORBIT_COLOR.overlay`), hairline rim, soft elevation shadow, and
+ * high-contrast `ORBIT_COLOR.iconPrimary` medium arrow glyph (zero text bleed-through).
+ */
+@ComponentV2
+export struct OrbitJumpToBottomButton {
+  @Param isGenerating: boolean = false;
+  @Param @Require accessibilityLabel: Resource;
+  @Param buttonSize: number = OrbitTokens.HIT_COMPACT;
+  @Param triggerHaptic: boolean = true;
+  @Event onAction: () => void = (): void => {};
+
+  @Local private isPressed: boolean = false;
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
+
+  private hitExpansionOffset(): number {
+    return -Math.max(0, (OrbitTokens.HIT_MIN - this.buttonSize) / 2);
+  }
+
+  private resolvedBorderColor(): ResourceColor {
+    return this.store.palette.isDark ? ORBIT_COLOR.borderStrong : ORBIT_COLOR.borderDefault;
+  }
+
+  private resolvedShadow(): ShadowOptions {
+    if (this.store.palette.isDark) {
+      return {
+        radius: 16,
+        color: '#66000000',
+        offsetX: 0,
+        offsetY: 4
+      };
+    }
+    return {
+      radius: 14,
+      color: '#2414161D',
+      offsetX: 0,
+      offsetY: 3
+    };
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.arrow_down'))
+          .fontSize(18)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontWeight(FontWeight.Medium)
+          .fontColor([ORBIT_COLOR.iconPrimary])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }
+      .width(this.buttonSize)
+      .height(this.buttonSize)
+      .padding(0)
+      .backgroundColor(ORBIT_COLOR.overlay)
+      .border({
+        width: OrbitTokens.HAIRLINE,
+        color: this.resolvedBorderColor()
+      })
+      .shadow(this.resolvedShadow())
+      .hoverEffect(HoverEffect.Highlight)
+      .scale({
+        x: this.shellStore.reducedMotion || !this.isPressed ? 1 : 0.93,
+        y: this.shellStore.reducedMotion || !this.isPressed ? 1 : 0.93
+      })
+      .animation(
+        OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion)
+      )
+      .responseRegion({
+        x: this.hitExpansionOffset(),
+        y: this.hitExpansionOffset(),
+        width: Math.max(OrbitTokens.HIT_MIN, this.buttonSize),
+        height: Math.max(OrbitTokens.HIT_MIN, this.buttonSize)
+      })
+      .accessibilityText(this.accessibilityLabel)
+      .onTouch((ev: TouchEvent): void => {
+        if (ev.type === TouchType.Down) {
+          this.isPressed = true;
+        } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
+          this.isPressed = false;
+        }
+      })
+      .onClick((): void => {
+        if (this.triggerHaptic) {
+          this.store.triggerHapticPreset('selection');
+        }
+        this.onAction();
+      })
+
+      if (this.isGenerating) {
+        OrbitSpinner({
+          spinnerSize: Math.max(24, this.buttonSize - 6),
+          strokeWidth: 1.8,
+          tone: 'secondary',
+          ringOpacity: 0.72
+        })
+          .hitTestBehavior(HitTestMode.None)
+          .transition(
+            this.shellStore.reducedMotion
+              ? TransitionEffect.IDENTITY
+              : TransitionEffect.OPACITY.animation({ duration: 160, curve: Curve.EaseOut })
+          )
+      }
+    }
+    .width(this.buttonSize)
+    .height(this.buttonSize)
   }
 }
 

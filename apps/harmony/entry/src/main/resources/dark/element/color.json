@@ -205,6 +205,30 @@
       "value": "#F87171"
     },
     {
+      "name": "orbit_shadow_raised",
+      "value": "#42000000"
+    },
+    {
+      "name": "orbit_shadow_docked",
+      "value": "#59000000"
+    },
+    {
+      "name": "orbit_shadow_fab",
+      "value": "#66000000"
+    },
+    {
+      "name": "orbit_shadow_popover",
+      "value": "#66000000"
+    },
+    {
+      "name": "orbit_table_stripe",
+      "value": "#121318"
+    },
+    {
+      "name": "orbit_blockquote_bar",
+      "value": "#5A5F72"
+    },
+    {
       "name": "orbit_avatar_arctic_fox_bg",
       "value": "#222830"
     },
@@ -299,30 +323,6 @@
     {
       "name": "orbit_avatar_snowy_owl_bg",
       "value": "#222830"
-    },
-    {
-      "name": "orbit_shadow_raised",
-      "value": "#42000000"
-    },
-    {
-      "name": "orbit_shadow_docked",
-      "value": "#59000000"
-    },
-    {
-      "name": "orbit_shadow_fab",
-      "value": "#66000000"
-    },
-    {
-      "name": "orbit_shadow_popover",
-      "value": "#66000000"
-    },
-    {
-      "name": "orbit_table_stripe",
-      "value": "#121318"
-    },
-    {
-      "name": "orbit_blockquote_bar",
-      "value": "#5A5F72"
     }
   ]
 }

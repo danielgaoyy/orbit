@@ -433,7 +433,7 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         case "get_task_routing_policy":
           return {
             policy: {
-              version: 1,
+              version: 2,
               enabled: true,
               preset: "auto_zero_config",
               role_rules: [],

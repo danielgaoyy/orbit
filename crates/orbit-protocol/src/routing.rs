@@ -116,12 +116,16 @@ impl TaskRole {
 
     pub fn default_effort(&self) -> ReasoningEffort {
         match self {
-            Self::Architecture | Self::Debug | Self::Frontier => ReasoningEffort::High,
-            Self::Coding | Self::QaVerify | Self::UiDesign | Self::Research | Self::Proofread => {
-                ReasoningEffort::Medium
+            Self::Architecture | Self::Debug | Self::Frontier | Self::Research => {
+                ReasoningEffort::High
             }
-            Self::Writing | Self::Quick => ReasoningEffort::Low,
-            Self::Custom(_) => ReasoningEffort::Medium,
+            Self::Coding
+            | Self::QaVerify
+            | Self::UiDesign
+            | Self::Writing
+            | Self::Proofread
+            | Self::Custom(_) => ReasoningEffort::Medium,
+            Self::Quick => ReasoningEffort::Low,
         }
     }
 
@@ -190,12 +194,19 @@ pub enum TaskRoutingPreset {
     Custom,
 }
 
+/// Current schema/defaults revision for [`TaskRoutingPolicy`].
+///
+/// Bumped from `1` to `2` when built-in 10-role provider ordering, efforts, and
+/// provider-scoped model tiering were recalibrated so existing non-custom saved
+/// policies migrate cleanly without clobbering user `Custom` overrides.
+pub const CURRENT_TASK_ROUTING_POLICY_VERSION: u32 = 2;
+
 fn routing_default_true() -> bool {
     true
 }
 
 fn routing_default_version() -> u32 {
-    1
+    CURRENT_TASK_ROUTING_POLICY_VERSION
 }
 
 fn routing_default_one_u8() -> u8 {
@@ -253,25 +264,29 @@ impl TaskRoleRule {
         let preferred_providers = match &role {
             TaskRole::Architecture => vec![
                 ProviderKind::ClaudeCode,
-                ProviderKind::Codex,
                 ProviderKind::Antigravity,
                 ProviderKind::GeminiCli,
+                ProviderKind::Codex,
             ],
             TaskRole::Coding => vec![
                 ProviderKind::Codex,
                 ProviderKind::ClaudeCode,
+                ProviderKind::Antigravity,
                 ProviderKind::Pi,
                 ProviderKind::OpenCode,
             ],
             TaskRole::Debug => vec![
                 ProviderKind::Codex,
+                ProviderKind::Antigravity,
                 ProviderKind::ClaudeCode,
+                ProviderKind::GeminiCli,
                 ProviderKind::CursorAgent,
             ],
             TaskRole::QaVerify => vec![
                 ProviderKind::Codex,
-                ProviderKind::ClaudeCode,
                 ProviderKind::Antigravity,
+                ProviderKind::ClaudeCode,
+                ProviderKind::GeminiCli,
             ],
             TaskRole::UiDesign => vec![
                 ProviderKind::Antigravity,
@@ -280,34 +295,41 @@ impl TaskRoleRule {
                 ProviderKind::Codex,
             ],
             TaskRole::Research => vec![
-                ProviderKind::GeminiCli,
                 ProviderKind::Antigravity,
+                ProviderKind::GeminiCli,
                 ProviderKind::ClaudeCode,
                 ProviderKind::Codex,
             ],
             TaskRole::Writing => vec![
-                ProviderKind::ClaudeCode,
                 ProviderKind::Antigravity,
+                ProviderKind::GeminiCli,
+                ProviderKind::ClaudeCode,
                 ProviderKind::Codex,
             ],
             TaskRole::Proofread => vec![
-                ProviderKind::ClaudeCode,
                 ProviderKind::Codex,
                 ProviderKind::Antigravity,
+                ProviderKind::ClaudeCode,
+                ProviderKind::GeminiCli,
             ],
             TaskRole::Frontier => vec![
+                ProviderKind::Antigravity,
+                ProviderKind::GeminiCli,
                 ProviderKind::ClaudeCode,
                 ProviderKind::Codex,
-                ProviderKind::GeminiCli,
-                ProviderKind::Antigravity,
             ],
             TaskRole::Quick => vec![
                 ProviderKind::ClaudeCode,
+                ProviderKind::Antigravity,
                 ProviderKind::GeminiCli,
                 ProviderKind::Codex,
                 ProviderKind::Pi,
             ],
-            TaskRole::Custom(_) => vec![ProviderKind::ClaudeCode, ProviderKind::Codex],
+            TaskRole::Custom(_) => vec![
+                ProviderKind::Antigravity,
+                ProviderKind::ClaudeCode,
+                ProviderKind::Codex,
+            ],
         };
         Self {
             effort: Some(role.default_effort()),
@@ -407,7 +429,7 @@ impl Default for TaskRoutingPolicy {
 impl TaskRoutingPolicy {
     pub fn default_for_10_roles() -> Self {
         Self {
-            version: 1,
+            version: CURRENT_TASK_ROUTING_POLICY_VERSION,
             enabled: true,
             preset: TaskRoutingPreset::AutoZeroConfig,
             role_rules: TaskRole::canonical_all()
@@ -655,11 +677,63 @@ mod tests {
         );
 
         let policy = TaskRoutingPolicy::default_for_10_roles();
+        assert_eq!(policy.version, CURRENT_TASK_ROUTING_POLICY_VERSION);
         assert_eq!(policy.role_rules.len(), 10);
         assert_eq!(policy.qa_budget.max_tool_calls, 20);
         assert_eq!(policy.qa_budget.wall_clock_secs, 90);
         assert_eq!(policy.qa_budget.max_verdict_tokens, 2000);
         assert_eq!(policy.qa_budget.adaptive_diff_budget(80), 12_000);
         assert_eq!(policy.qa_budget.adaptive_diff_budget(900), 40_000);
+
+        let rule_for = |role: TaskRole| -> &TaskRoleRule {
+            policy
+                .role_rules
+                .iter()
+                .find(|r| r.role == role)
+                .expect("canonical role rule")
+        };
+        assert_eq!(
+            rule_for(TaskRole::Architecture).preferred_providers,
+            vec![
+                ProviderKind::ClaudeCode,
+                ProviderKind::Antigravity,
+                ProviderKind::GeminiCli,
+                ProviderKind::Codex,
+            ]
+        );
+        assert_eq!(
+            rule_for(TaskRole::Frontier).preferred_providers,
+            vec![
+                ProviderKind::Antigravity,
+                ProviderKind::GeminiCli,
+                ProviderKind::ClaudeCode,
+                ProviderKind::Codex,
+            ]
+        );
+        assert_eq!(
+            rule_for(TaskRole::Research).preferred_providers[0],
+            ProviderKind::Antigravity
+        );
+        assert_eq!(
+            rule_for(TaskRole::Research).effort,
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            rule_for(TaskRole::Writing).preferred_providers[0],
+            ProviderKind::Antigravity
+        );
+        assert_eq!(
+            rule_for(TaskRole::Writing).effort,
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(
+            rule_for(TaskRole::QaVerify).preferred_providers,
+            vec![
+                ProviderKind::Codex,
+                ProviderKind::Antigravity,
+                ProviderKind::ClaudeCode,
+                ProviderKind::GeminiCli,
+            ]
+        );
     }
 }

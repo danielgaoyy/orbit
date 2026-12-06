@@ -4389,6 +4389,38 @@
       "value": "关闭"
     },
     {
+      "name": "settings_stepDisplay",
+      "value": "步骤展示方式"
+    },
+    {
+      "name": "settings_stepDisplayActive",
+      "value": "仅展开当前"
+    },
+    {
+      "name": "settings_stepDisplayActiveDesc",
+      "value": "运行中自动展开最新步骤组外层，完成或开始输出正文后自动收起。"
+    },
+    {
+      "name": "settings_stepDisplayCollapsed",
+      "value": "始终折叠"
+    },
+    {
+      "name": "settings_stepDisplayCollapsedDesc",
+      "value": "所有步骤组默认折叠，仅在出现未恢复错误时展开。"
+    },
+    {
+      "name": "settings_stepDisplayDesc",
+      "value": "控制思考与工具步骤组外层的展开方式。更早的历史步骤与单步详情默认保持折叠。"
+    },
+    {
+      "name": "settings_stepDisplayExpanded",
+      "value": "始终展开"
+    },
+    {
+      "name": "settings_stepDisplayExpandedDesc",
+      "value": "所有回合默认展开外层步骤组。"
+    },
+    {
       "name": "settings_switch_host",
       "value": "切换到此主机"
     },
@@ -5197,6 +5229,10 @@
       "value": "已复制回复"
     },
     {
+      "name": "stage_delegatedDirective",
+      "value": "委派指令"
+    },
+    {
       "name": "stage_delivery_dispatched",
       "value": "已投递"
     },
@@ -5247,6 +5283,10 @@
     {
       "name": "stage_from_source",
       "value": "来自 %s"
+    },
+    {
+      "name": "stage_hideFullDirective",
+      "value": "收起指令"
     },
     {
       "name": "stage_hide_earlier_steps",
@@ -5367,6 +5407,10 @@
     {
       "name": "stage_session_loading",
       "value": "正在加载对话…"
+    },
+    {
+      "name": "stage_showFullDirective",
+      "value": "展开完整指令"
     },
     {
       "name": "stage_show_earlier_step",

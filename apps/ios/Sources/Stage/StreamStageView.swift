@@ -685,7 +685,7 @@ struct StreamStageView: View {
         let running: Bool
         let status: String?
         let hasBackgroundTasks: Bool
-        let coalesceExploration: Bool
+        let stepDisplayMode: OrbitStepDisplayMode
         let isPersonalAgentSession: Bool
     }
 
@@ -696,7 +696,7 @@ struct StreamStageView: View {
             running: running,
             status: running ? agent?.statusLabel : nil,
             hasBackgroundTasks: running && !(stageState.agentStage?.insights.backgroundTasks.isEmpty ?? true),
-            coalesceExploration: store.coalesceExploration,
+            stepDisplayMode: store.stepDisplayMode,
             isPersonalAgentSession: agent?.isPersonalRouter == true
         )
     }
@@ -706,13 +706,34 @@ struct StreamStageView: View {
             isLatestTurnActive: input.running,
             agentStatusLabel: input.status,
             hasLiveBackgroundTasks: input.hasBackgroundTasks,
-            coalesceExploration: input.coalesceExploration,
+            stepDisplayMode: input.stepDisplayMode,
             isPersonalAgentSession: input.isPersonalAgentSession
         )
     }
 
     private var sessionKey: StageSessionKey {
         StageSessionKey(hostId: store.selectedHostId, agentId: store.selectedAgentId)
+    }
+
+    private var delegatedPromptContext: StageDelegatedPromptContext {
+        let agent = store.activeAgent ?? stageState.agentStage?.agent
+        guard let rawParentId = agent?.parentAgentId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawParentId.isEmpty else {
+            return .none
+        }
+        let rawParentHost = agent?.parentHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parentHostId = (rawParentHost?.isEmpty == false) ? rawParentHost : store.selectedHostId
+        let parentTitle = turnActions.resolveDirectiveSourceTitle(
+            hostId: parentHostId,
+            agentId: rawParentId,
+            explicitTitle: nil
+        )
+        return StageDelegatedPromptContext(
+            isProviderSubagent: false,
+            parentHostId: parentHostId,
+            parentAgentId: rawParentId,
+            parentTitle: parentTitle
+        )
     }
 
     private var trailingDockClearance: CGFloat {
@@ -1301,6 +1322,7 @@ struct StreamStageView: View {
                 expandFirstTurnByDefault: store.expandFirstTurnByDefault,
                 livePendingPermissionIds: livePendingPermissionIds,
                 hostDisplayNames: hostDisplayNames,
+                delegatedPromptContext: delegatedPromptContext,
                 topInset: topInset,
                 bottomDockHeight: bottomDockHeight,
                 trailingDockClearance: bottomInset,
@@ -2120,6 +2142,7 @@ private struct StageTurnStreamView: View {
     let expandFirstTurnByDefault: Bool
     let livePendingPermissionIds: Set<String>
     let hostDisplayNames: [String: String]
+    let delegatedPromptContext: StageDelegatedPromptContext
     let topInset: CGFloat
     let bottomDockHeight: CGFloat
     let trailingDockClearance: CGFloat
@@ -2192,6 +2215,7 @@ private struct StageTurnStreamView: View {
                         expandFirstTurnByDefault: expandFirstTurnByDefault,
                         livePendingPermissionIds: livePendingPermissionIds,
                         hostDisplayNames: hostDisplayNames,
+                        delegatedPromptContext: delegatedPromptContext,
                         showLoadEarlierButton: showLoadEarlierButton,
                         topPadding: contentTopPadding,
                         bottomAnchorHeight: bottomAnchorHeight,
@@ -2475,6 +2499,7 @@ private struct StageFlattenedRowsList: View, Equatable {
     let expandFirstTurnByDefault: Bool
     let livePendingPermissionIds: Set<String>
     let hostDisplayNames: [String: String]
+    let delegatedPromptContext: StageDelegatedPromptContext
     let showLoadEarlierButton: Bool
     let topPadding: CGFloat
     let bottomAnchorHeight: CGFloat
@@ -2504,6 +2529,7 @@ private struct StageFlattenedRowsList: View, Equatable {
             && lhs.scrollController === rhs.scrollController
             && lhs.livePendingPermissionIds == rhs.livePendingPermissionIds
             && lhs.hostDisplayNames == rhs.hostDisplayNames
+            && lhs.delegatedPromptContext == rhs.delegatedPromptContext
             && lhs.rows == rhs.rows
     }
 
@@ -2554,6 +2580,7 @@ private struct StageFlattenedRowsList: View, Equatable {
                     hostName: row.isPersonalAgentReport && hasMultipleHosts
                         ? (row.reportSourceHostId ?? selectedHostId).flatMap { hostDisplayNames[$0] }
                         : nil,
+                    delegatedPromptContext: delegatedPromptContext,
                     actions: actions,
                     expansionStore: expansionStore,
                     onRequestRewind: rewindHandler,

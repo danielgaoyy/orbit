@@ -172,6 +172,7 @@ export const STATE_KEY_TOPIC: Readonly<Record<keyof OrbitUiState, StoreTopic>> =
   notifyQuietHoursEnabled: "preferences",
   notifyQuietStartHour: "preferences",
   notifyQuietEndHour: "preferences",
+  stepDisplayMode: "preferences",
   coalesceExploration: "preferences",
   worktreeBranchPrefix: "preferences",
   preferredEditor: "preferences",

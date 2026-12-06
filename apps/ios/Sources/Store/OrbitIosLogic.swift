@@ -1265,12 +1265,373 @@ public enum OrbitSubagentDisplayLogic {
             return trimmed
         }
     }
+
+    public static let delegatedDirectiveCollapseCharThreshold: Int = 240
+    public static let delegatedDirectiveCollapseLineThreshold: Int = 4
+
+    /// Canonical 4-client threshold: collapse delegated directives over 240 chars or 4 lines.
+    public static func isDelegatedDirectiveLong(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.count > delegatedDirectiveCollapseCharThreshold {
+            return true
+        }
+        let normalized = trimmed.replacingOccurrences(of: "\r\n", with: "\n")
+        let lineCount = normalized.split(separator: "\n", omittingEmptySubsequences: false).count
+        return lineCount > delegatedDirectiveCollapseLineThreshold
+    }
+
+    /// Scheme B cross-client rule routing delegated prompts to the shared right-aligned elevated
+    /// prompt bubble with a quiet outside top-right provenance label (`From {source}`, no rewind):
+    /// - All prompts inside provider-native subagents are parent-delegated directives.
+    /// - Legacy managed child opening prompts (`turnIndex == 0`, no attachment badges, non-empty `parentAgentId`)
+    ///   also render with delegated parent provenance.
+    /// - Subsequent (`turnIndex > 0` or badge-bearing) prompts in managed subagents remain plain human bubbles.
+    public static func shouldRenderUserPromptAsDelegatedDirective(
+        isProviderSubagent: Bool,
+        turnIndex: Int,
+        parentAgentId: String?,
+        badgeCount: Int
+    ) -> Bool {
+        if isProviderSubagent {
+            return true
+        }
+        let hasParent = !(parentAgentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return turnIndex == 0 && hasParent && badgeCount == 0
+    }
+
+    /// "Silent when normal" delivery status filter: hide routine `dispatched` / `settled` states
+    /// and surface only non-normal `queued` ("Queued") or `dropped` ("Canceled") indicators.
+    public static func visibleDeliveryStatus(
+        _ status: OrbitAgentMessageDeliveryStatusKind?
+    ) -> OrbitVisibleDeliveryStatus? {
+        guard let status else { return nil }
+        switch status {
+        case .queued:
+            return .queued
+        case .dropped:
+            return .dropped
+        case .dispatched, .settled:
+            return nil
+        }
+    }
+
+    /// Returns the localization key for non-normal delivery status text, or `nil` when normal.
+    public static func visibleDeliveryStatusLabel(
+        _ status: OrbitAgentMessageDeliveryStatusKind?
+    ) -> String? {
+        visibleDeliveryStatus(status)?.localizationKey
+    }
+
+    /// True when a raw source title refers to the Personal Agent (including legacy `"Personal Router"`).
+    public static func isPersonalAgentSourceTitle(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return false
+        }
+        switch trimmed.lowercased() {
+        case "personal router", "personal agent", "router", "@router", "个人代理", "个人助手", "パーソナルエージェント":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True when text starts with an internal Orbit XML/context wrapper tag that should never leak via precomputed blocks.
+    public static func isInternalDirectiveWrapperPrefix(_ text: String) -> Bool {
+        let lower = text.drop { $0.isWhitespace || $0.isNewline }.lowercased()
+        return lower.hasPrefix("<orbit-")
+            || lower.hasPrefix("<workspace_rules")
+            || lower.hasPrefix("<workflow_instruction")
+            || lower.hasPrefix("<attached_context")
+    }
+
+    /// Strips leading Orbit protocol noise blocks (`<orbit-fleet-state>`, `<orbit-fleet-delta>`,
+    /// `<orbit-control>`) and unwraps enclosing `<orbit-system ...>...</orbit-system>` /
+    /// `<USER_REQUEST>...</USER_REQUEST>` envelopes so delegated bubbles never leak raw XML scaffolding.
+    public static func sanitizeDelegatedDirectiveText(_ raw: String) -> String {
+        func stripLeadingProtocolBlocks(_ input: String) -> String {
+            let tags = ["orbit-fleet-state", "orbit-fleet-delta", "orbit-control"]
+            var rest = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            while !rest.isEmpty {
+                let lower = rest.lowercased()
+                var matched = false
+                for tag in tags {
+                    let prefix = "<\(tag)"
+                    guard lower.hasPrefix(prefix) else { continue }
+                    let afterIdx = rest.index(rest.startIndex, offsetBy: prefix.count)
+                    if afterIdx < rest.endIndex {
+                        let nextChar = rest[afterIdx]
+                        if !nextChar.isWhitespace && nextChar != ">" && nextChar != "/" {
+                            continue
+                        }
+                    }
+                    let closeTag = "</\(tag)>"
+                    if let closeRange = rest.range(of: closeTag, options: .caseInsensitive) {
+                        rest = String(rest[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else if let selfClose = rest.range(of: "/>"),
+                              let openEnd = rest.range(of: ">"),
+                              selfClose.upperBound == openEnd.upperBound {
+                        rest = String(rest[selfClose.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        return ""
+                    }
+                    matched = true
+                    break
+                }
+                if !matched { break }
+            }
+            return rest
+        }
+
+        var working = stripLeadingProtocolBlocks(raw)
+        guard !working.isEmpty else { return "" }
+
+        let lowerWorking = working.lowercased()
+        let hasOrbitSystemTag: Bool = {
+            let prefix = "<orbit-system"
+            guard lowerWorking.hasPrefix(prefix) else { return false }
+            let afterIdx = working.index(working.startIndex, offsetBy: prefix.count)
+            guard afterIdx < working.endIndex else { return false }
+            let nextChar = working[afterIdx]
+            return nextChar.isWhitespace || nextChar == ">"
+        }()
+        if hasOrbitSystemTag,
+           let openEnd = working.range(of: ">") {
+            let afterOpen = working[openEnd.upperBound...]
+            if let closeRange = afterOpen.range(of: "</orbit-system>", options: [.caseInsensitive, .backwards]) {
+                let trailing = afterOpen[closeRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if trailing.isEmpty {
+                    working = String(afterOpen[..<closeRange.lowerBound])
+                }
+            } else {
+                working = String(afterOpen)
+            }
+            working = working
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "&lt;", with: "<")
+                .replacingOccurrences(of: "&gt;", with: ">")
+                .replacingOccurrences(of: "&quot;", with: "\"")
+                .replacingOccurrences(of: "&apos;", with: "'")
+                .replacingOccurrences(of: "&amp;", with: "&")
+            working = stripLeadingProtocolBlocks(working)
+        }
+
+        if working.lowercased().hasPrefix("<user_request>"),
+           let closeRange = working.range(of: "</user_request>", options: [.caseInsensitive, .backwards]),
+           working[closeRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let openEnd = working.index(working.startIndex, offsetBy: "<user_request>".count)
+            if openEnd <= closeRange.lowerBound {
+                working = String(working[openEnd..<closeRange.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        return working.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+public enum OrbitAgentMessageDeliveryStatusKind: String, Equatable, Hashable, Sendable {
+    case queued
+    case dispatched
+    case settled
+    case dropped
+}
+
+public enum OrbitVisibleDeliveryStatus: String, Equatable, Hashable, Sendable {
+    case queued
+    case dropped
+
+    /// Canonical localization key matching `Localizable.xcstrings`.
+    public var localizationKey: String {
+        switch self {
+        case .queued: return "Queued"
+        case .dropped: return "Canceled"
+        }
+    }
+
+    public var isFailure: Bool {
+        self == .dropped
+    }
+}
+
+public enum OrbitStepDisplayMode: String, CaseIterable, Identifiable, Equatable, Hashable, Codable, Sendable {
+    case alwaysCollapsed = "always_collapsed"
+    case expandActive = "expand_active"
+    case alwaysExpanded = "always_expanded"
+
+    public static let defaultMode: OrbitStepDisplayMode = .expandActive
+
+    public var id: String { rawValue }
+
+    /// Whether settled outer step groups collapse by default (`false` only for `.alwaysExpanded`).
+    public var coalescesExploration: Bool {
+        self != .alwaysExpanded
+    }
+
+    public static func fromLegacyCoalesceExploration(_ coalesceExploration: Bool) -> OrbitStepDisplayMode {
+        coalesceExploration ? .expandActive : .alwaysExpanded
+    }
+
+    /// Resolves persisted `stepDisplayMode`, falling back to legacy `coalesceExploration`
+    /// when `stepDisplayMode` is unset or unrecognized (`false -> .alwaysExpanded`,
+    /// `true -> .expandActive`, both unset -> `.expandActive`).
+    public static func fromStorage(
+        rawMode: String?,
+        legacyCoalesceExploration: Bool? = nil
+    ) -> OrbitStepDisplayMode {
+        if let raw = rawMode?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = OrbitStepDisplayMode(rawValue: raw) {
+            return parsed
+        }
+        if let legacy = legacyCoalesceExploration {
+            return fromLegacyCoalesceExploration(legacy)
+        }
+        return .defaultMode
+    }
+
+    /// Produces initial UI-preferences seed values without overwriting synced remote
+    /// preferences with local defaults.
+    public static func initialSeedPreference(
+        rawMode: String?,
+        legacyCoalesceExploration: Bool?
+    ) -> (stepDisplayMode: OrbitStepDisplayMode?, legacyCoalesceExploration: Bool?) {
+        if let raw = rawMode?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = OrbitStepDisplayMode(rawValue: raw) {
+            return (parsed, nil)
+        }
+        if let legacy = legacyCoalesceExploration {
+            return (nil, legacy)
+        }
+        return (nil, nil)
+    }
+}
+
+public struct OrbitStepAutoCollapseHoldState: Equatable, Hashable, Sendable {
+    public let scopeKey: String
+    public let mode: OrbitStepDisplayMode
+    public let wasCandidate: Bool
+    public let holding: Bool
+
+    public init(
+        scopeKey: String,
+        mode: OrbitStepDisplayMode,
+        wasCandidate: Bool,
+        holding: Bool
+    ) {
+        self.scopeKey = scopeKey
+        self.mode = mode
+        self.wasCandidate = wasCandidate
+        self.holding = holding
+    }
+}
+
+public enum OrbitStepGroupExpansionLogic {
+    public static let autoCollapseDelayMs: Int = 300
+    public static let autoCollapseDelayNanoseconds: UInt64 = 300_000_000
+
+    /// Only the latest actively running trailing outer step group in the latest turn
+    /// qualifies for automatic expansion under `.expandActive`.
+    public static func isAutoExpandCandidate(
+        stepDisplayMode: OrbitStepDisplayMode,
+        isLiveActive: Bool,
+        hasFollowingContent: Bool,
+        isLastVisibleSegment: Bool,
+        isLastTurn: Bool,
+        itemCount: Int
+    ) -> Bool {
+        stepDisplayMode == .expandActive
+            && isLiveActive
+            && !hasFollowingContent
+            && isLastVisibleSegment
+            && isLastTurn
+            && itemCount > 0
+    }
+
+    /// Resolves outer step-group disclosure state (never inner earlier-step folding or item details).
+    /// Explicit user toggles (`userExpanded != nil`) always take precedence over automatic mode
+    /// and trailing failure keep-open.
+    public static func resolveTargetExpanded(
+        stepDisplayMode: OrbitStepDisplayMode,
+        userExpanded: Bool?,
+        keepOpenForTrailingFailure: Bool,
+        isAutoExpandCandidate: Bool,
+        holdingAutoCollapse: Bool,
+        forceExpanded: Bool = false
+    ) -> Bool {
+        if forceExpanded {
+            return true
+        }
+        if let userExpanded {
+            return userExpanded
+        }
+        if stepDisplayMode == .alwaysExpanded {
+            return true
+        }
+        if keepOpenForTrailingFailure {
+            return true
+        }
+        if stepDisplayMode == .expandActive {
+            return isAutoExpandCandidate || holdingAutoCollapse
+        }
+        return false
+    }
+
+    /// Advances the outer step-group 300ms auto-collapse hold state machine.
+    /// - Enters `holding = true` only when `isAutoExpandCandidate` transitions `true -> false`
+    ///   for the same `scopeKey` while remaining in `.expandActive`, with no manual user override
+    ///   and `!keepOpenForTrailingFailure`.
+    /// - Historical/settled groups start with `holding = false` (`0ms` collapse).
+    /// - Returning to `isAutoExpandCandidate == true`, changing `scopeKey`, switching
+    ///   `stepDisplayMode`, setting a manual `userExpanded`, or entering `keepOpenForTrailingFailure`
+    ///   clears `holding` immediately (`0ms`).
+    public static func advanceHoldState(
+        _ prev: OrbitStepAutoCollapseHoldState,
+        scopeKey: String,
+        mode: OrbitStepDisplayMode,
+        isAutoExpandCandidate: Bool,
+        userExpanded: Bool?,
+        keepOpenForTrailingFailure: Bool
+    ) -> OrbitStepAutoCollapseHoldState {
+        let canHold = mode == .expandActive
+            && !isAutoExpandCandidate
+            && userExpanded == nil
+            && !keepOpenForTrailingFailure
+        if prev.scopeKey == scopeKey,
+           prev.mode == mode,
+           prev.wasCandidate == isAutoExpandCandidate {
+            if prev.holding && !canHold {
+                return OrbitStepAutoCollapseHoldState(
+                    scopeKey: scopeKey,
+                    mode: mode,
+                    wasCandidate: isAutoExpandCandidate,
+                    holding: false
+                )
+            }
+            return prev
+        }
+        let enteredCooldown = prev.scopeKey == scopeKey
+            && prev.mode == .expandActive
+            && mode == .expandActive
+            && prev.wasCandidate
+            && !isAutoExpandCandidate
+            && userExpanded == nil
+            && !keepOpenForTrailingFailure
+        return OrbitStepAutoCollapseHoldState(
+            scopeKey: scopeKey,
+            mode: mode,
+            wasCandidate: isAutoExpandCandidate,
+            holding: enteredCooldown
+        )
+    }
 }
 
 public struct OrbitCloudSyncUiPreferences: Codable, Equatable, Sendable {
     public var sidebarProjectSort: String?
     public var sidebarThreadFilter: String?
     public var drawerFilter: String?
+    public var stepDisplayMode: String?
     public var coalesceExploration: Bool?
     public var defaultPermissionMode: String?
     public var appearanceMode: String?
@@ -1279,6 +1640,7 @@ public struct OrbitCloudSyncUiPreferences: Codable, Equatable, Sendable {
         sidebarProjectSort: String? = nil,
         sidebarThreadFilter: String? = nil,
         drawerFilter: String? = nil,
+        stepDisplayMode: String? = nil,
         coalesceExploration: Bool? = nil,
         defaultPermissionMode: String? = nil,
         appearanceMode: String? = nil
@@ -1286,6 +1648,7 @@ public struct OrbitCloudSyncUiPreferences: Codable, Equatable, Sendable {
         self.sidebarProjectSort = sidebarProjectSort
         self.sidebarThreadFilter = sidebarThreadFilter
         self.drawerFilter = drawerFilter
+        self.stepDisplayMode = stepDisplayMode
         self.coalesceExploration = coalesceExploration
         self.defaultPermissionMode = defaultPermissionMode
         self.appearanceMode = appearanceMode

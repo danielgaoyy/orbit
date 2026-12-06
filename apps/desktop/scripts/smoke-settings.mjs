@@ -403,7 +403,7 @@ export async function exerciseLocalSettings(cdp) {
       document.querySelector('[data-setting-id="settings.uiFont"]') &&
       document.querySelector('[data-setting-id="settings.contentFont"]') &&
       document.querySelector('[data-setting-id="settings.codeFont"]') &&
-      document.querySelector('[data-setting-id="settings.collapseExploration"]'),
+      document.querySelector('[data-setting-id="settings.stepDisplay"]'),
     )),
     true,
     "Appearance should render Theme, Text & Zoom, Fonts, and Display controls",

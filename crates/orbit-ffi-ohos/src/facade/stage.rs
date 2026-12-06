@@ -269,6 +269,17 @@ impl OhosCoreFacade {
         self.inner.open_agent_timeline(host_id, agent_id);
     }
 
+    pub fn prewarm_agent_timeline(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        fetch_remote: bool,
+        warm_stage_cache: bool,
+    ) -> bool {
+        self.inner
+            .prewarm_agent_timeline(host_id, agent_id, fetch_remote, warm_stage_cache)
+    }
+
     pub fn load_older_agent_timeline(
         &self,
         host_id: &str,
@@ -366,6 +377,21 @@ impl OhosCoreFacade {
     ) {
         self.inner
             .open_provider_subagent_timeline(&host_id, &parent_agent_id, &subagent_id);
+    }
+
+    pub fn prewarm_provider_subagent_timeline(
+        &self,
+        host_id: String,
+        parent_agent_id: String,
+        subagent_id: String,
+        only_if_empty: bool,
+    ) -> bool {
+        self.inner.prewarm_provider_subagent_timeline(
+            &host_id,
+            &parent_agent_id,
+            &subagent_id,
+            only_if_empty,
+        )
     }
 
     pub fn provider_subagent_timeline_json(

@@ -7794,6 +7794,7 @@ public struct FfiClientUiPreferences: Equatable, Hashable {
     public var hiddenProjectKeys: [String]
     public var threadManualOrder: [String: [String]]
     public var activeTurnSendBehavior: FfiActiveTurnSendBehavior
+    public var stepDisplayMode: FfiStepDisplayMode
     public var coalesceExploration: Bool
     public var defaultSessionMode: String
     public var defaultProvider: String?
@@ -7818,7 +7819,7 @@ public struct FfiClientUiPreferences: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, updatedAtMs: Int64, sidebarSortMode: FfiSidebarProjectSort, sidebarFilterMode: FfiSidebarThreadFilter, collapsedProjectIds: [String], collapsedWorkspaceIds: [String], hiddenProjectKeys: [String], threadManualOrder: [String: [String]], activeTurnSendBehavior: FfiActiveTurnSendBehavior, coalesceExploration: Bool, defaultSessionMode: String, defaultProvider: String?, defaultModelByProvider: [String: String], defaultEffortByProvider: [String: String], defaultFastModeByProvider: [String: Bool], defaultUseWorktree: Bool, worktreeBranchPrefix: String, themeMode: String, locale: String, enterToSend: Bool, notifyOnApproval: Bool, notifyOnTurnComplete: Bool, notifyOnAgentError: Bool, notifyOnGoalFinished: Bool, notifySoundEnabled: Bool, notifyQuietHoursEnabled: Bool, notifyQuietStartHour: UInt8, notifyQuietEndHour: UInt8, paLastVisitMs: [String: Int64], dismissedGoalIds: [String]) {
+    public init(revision: UInt64, updatedAtMs: Int64, sidebarSortMode: FfiSidebarProjectSort, sidebarFilterMode: FfiSidebarThreadFilter, collapsedProjectIds: [String], collapsedWorkspaceIds: [String], hiddenProjectKeys: [String], threadManualOrder: [String: [String]], activeTurnSendBehavior: FfiActiveTurnSendBehavior, stepDisplayMode: FfiStepDisplayMode, coalesceExploration: Bool, defaultSessionMode: String, defaultProvider: String?, defaultModelByProvider: [String: String], defaultEffortByProvider: [String: String], defaultFastModeByProvider: [String: Bool], defaultUseWorktree: Bool, worktreeBranchPrefix: String, themeMode: String, locale: String, enterToSend: Bool, notifyOnApproval: Bool, notifyOnTurnComplete: Bool, notifyOnAgentError: Bool, notifyOnGoalFinished: Bool, notifySoundEnabled: Bool, notifyQuietHoursEnabled: Bool, notifyQuietStartHour: UInt8, notifyQuietEndHour: UInt8, paLastVisitMs: [String: Int64], dismissedGoalIds: [String]) {
         self.revision = revision
         self.updatedAtMs = updatedAtMs
         self.sidebarSortMode = sidebarSortMode
@@ -7828,6 +7829,7 @@ public struct FfiClientUiPreferences: Equatable, Hashable {
         self.hiddenProjectKeys = hiddenProjectKeys
         self.threadManualOrder = threadManualOrder
         self.activeTurnSendBehavior = activeTurnSendBehavior
+        self.stepDisplayMode = stepDisplayMode
         self.coalesceExploration = coalesceExploration
         self.defaultSessionMode = defaultSessionMode
         self.defaultProvider = defaultProvider
@@ -7876,6 +7878,7 @@ public struct FfiConverterTypeFfiClientUiPreferences: FfiConverterRustBuffer {
                 hiddenProjectKeys: FfiConverterSequenceString.read(from: &buf), 
                 threadManualOrder: FfiConverterDictionaryStringSequenceString.read(from: &buf), 
                 activeTurnSendBehavior: FfiConverterTypeFfiActiveTurnSendBehavior.read(from: &buf), 
+                stepDisplayMode: FfiConverterTypeFfiStepDisplayMode.read(from: &buf), 
                 coalesceExploration: FfiConverterBool.read(from: &buf), 
                 defaultSessionMode: FfiConverterString.read(from: &buf), 
                 defaultProvider: FfiConverterOptionString.read(from: &buf), 
@@ -7910,6 +7913,7 @@ public struct FfiConverterTypeFfiClientUiPreferences: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.hiddenProjectKeys, into: &buf)
         FfiConverterDictionaryStringSequenceString.write(value.threadManualOrder, into: &buf)
         FfiConverterTypeFfiActiveTurnSendBehavior.write(value.activeTurnSendBehavior, into: &buf)
+        FfiConverterTypeFfiStepDisplayMode.write(value.stepDisplayMode, into: &buf)
         FfiConverterBool.write(value.coalesceExploration, into: &buf)
         FfiConverterString.write(value.defaultSessionMode, into: &buf)
         FfiConverterOptionString.write(value.defaultProvider, into: &buf)
@@ -7958,6 +7962,7 @@ public struct FfiClientUiPreferencesPatch: Equatable, Hashable {
     public var hiddenProjectKeys: [String: Bool]?
     public var threadManualOrder: [String: [String]]?
     public var activeTurnSendBehavior: FfiActiveTurnSendBehavior?
+    public var stepDisplayMode: FfiStepDisplayMode?
     public var coalesceExploration: Bool?
     public var defaultSessionMode: String?
     public var defaultProvider: String?
@@ -7971,7 +7976,7 @@ public struct FfiClientUiPreferencesPatch: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(sidebarSortMode: FfiSidebarProjectSort? = nil, sidebarFilterMode: FfiSidebarThreadFilter? = nil, collapsedProjectIds: [String: Bool]? = nil, collapsedWorkspaceIds: [String: Bool]? = nil, hiddenProjectKeys: [String: Bool]? = nil, threadManualOrder: [String: [String]]? = nil, activeTurnSendBehavior: FfiActiveTurnSendBehavior? = nil, coalesceExploration: Bool? = nil, defaultSessionMode: String? = nil, defaultProvider: String? = nil, defaultUseWorktree: Bool? = nil, worktreeBranchPrefix: String? = nil, themeMode: String? = nil, locale: String? = nil, enterToSend: Bool? = nil, paLastVisitMs: [String: Int64]? = nil, dismissedGoalIdsAdd: [String]? = nil) {
+    public init(sidebarSortMode: FfiSidebarProjectSort? = nil, sidebarFilterMode: FfiSidebarThreadFilter? = nil, collapsedProjectIds: [String: Bool]? = nil, collapsedWorkspaceIds: [String: Bool]? = nil, hiddenProjectKeys: [String: Bool]? = nil, threadManualOrder: [String: [String]]? = nil, activeTurnSendBehavior: FfiActiveTurnSendBehavior? = nil, stepDisplayMode: FfiStepDisplayMode? = nil, coalesceExploration: Bool? = nil, defaultSessionMode: String? = nil, defaultProvider: String? = nil, defaultUseWorktree: Bool? = nil, worktreeBranchPrefix: String? = nil, themeMode: String? = nil, locale: String? = nil, enterToSend: Bool? = nil, paLastVisitMs: [String: Int64]? = nil, dismissedGoalIdsAdd: [String]? = nil) {
         self.sidebarSortMode = sidebarSortMode
         self.sidebarFilterMode = sidebarFilterMode
         self.collapsedProjectIds = collapsedProjectIds
@@ -7979,6 +7984,7 @@ public struct FfiClientUiPreferencesPatch: Equatable, Hashable {
         self.hiddenProjectKeys = hiddenProjectKeys
         self.threadManualOrder = threadManualOrder
         self.activeTurnSendBehavior = activeTurnSendBehavior
+        self.stepDisplayMode = stepDisplayMode
         self.coalesceExploration = coalesceExploration
         self.defaultSessionMode = defaultSessionMode
         self.defaultProvider = defaultProvider
@@ -8014,6 +8020,7 @@ public struct FfiConverterTypeFfiClientUiPreferencesPatch: FfiConverterRustBuffe
                 hiddenProjectKeys: FfiConverterOptionDictionaryStringBool.read(from: &buf), 
                 threadManualOrder: FfiConverterOptionDictionaryStringSequenceString.read(from: &buf), 
                 activeTurnSendBehavior: FfiConverterOptionTypeFfiActiveTurnSendBehavior.read(from: &buf), 
+                stepDisplayMode: FfiConverterOptionTypeFfiStepDisplayMode.read(from: &buf), 
                 coalesceExploration: FfiConverterOptionBool.read(from: &buf), 
                 defaultSessionMode: FfiConverterOptionString.read(from: &buf), 
                 defaultProvider: FfiConverterOptionString.read(from: &buf), 
@@ -8035,6 +8042,7 @@ public struct FfiConverterTypeFfiClientUiPreferencesPatch: FfiConverterRustBuffe
         FfiConverterOptionDictionaryStringBool.write(value.hiddenProjectKeys, into: &buf)
         FfiConverterOptionDictionaryStringSequenceString.write(value.threadManualOrder, into: &buf)
         FfiConverterOptionTypeFfiActiveTurnSendBehavior.write(value.activeTurnSendBehavior, into: &buf)
+        FfiConverterOptionTypeFfiStepDisplayMode.write(value.stepDisplayMode, into: &buf)
         FfiConverterOptionBool.write(value.coalesceExploration, into: &buf)
         FfiConverterOptionString.write(value.defaultSessionMode, into: &buf)
         FfiConverterOptionString.write(value.defaultProvider, into: &buf)
@@ -28236,6 +28244,79 @@ public func FfiConverterTypeFfiSlashDirective_lower(_ value: FfiSlashDirective) 
 
 
 
+public enum FfiStepDisplayMode: Equatable, Hashable {
+    
+    case alwaysCollapsed
+    case expandActive
+    case alwaysExpanded
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiStepDisplayMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiStepDisplayMode: FfiConverterRustBuffer {
+    typealias SwiftType = FfiStepDisplayMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiStepDisplayMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .alwaysCollapsed
+        
+        case 2: return .expandActive
+        
+        case 3: return .alwaysExpanded
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiStepDisplayMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .alwaysCollapsed:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .expandActive:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .alwaysExpanded:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStepDisplayMode_lift(_ buf: RustBuffer) throws -> FfiStepDisplayMode {
+    return try FfiConverterTypeFfiStepDisplayMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStepDisplayMode_lower(_ value: FfiStepDisplayMode) -> RustBuffer {
+    return FfiConverterTypeFfiStepDisplayMode.lower(value)
+}
+
+
+
+
 public enum FfiTableAlignment: Equatable, Hashable {
     
     case none
@@ -33104,6 +33185,30 @@ fileprivate struct FfiConverterOptionTypeFfiSlashDirective: FfiConverterRustBuff
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiSlashDirective.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiStepDisplayMode: FfiConverterRustBuffer {
+    typealias SwiftType = FfiStepDisplayMode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiStepDisplayMode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiStepDisplayMode.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

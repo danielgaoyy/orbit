@@ -82,6 +82,14 @@
     <string name="w2_settings_appearance_light">ライト</string>
     <string name="w2_settings_appearance_dark">ダーク</string>
     <string name="w2_settings_appearance_hint">「システム」にすると端末のライト／ダーク設定に自動追従します。</string>
+    <string name="w2_settings_appearance_step_display_section">ステップの表示</string>
+    <string name="w2_settings_appearance_step_display_desc">思考とツールステップグループ外枠の展開方法を制御します。以前の手順や各詳細は折りたたまれたままになります。</string>
+    <string name="w2_settings_step_display_always_collapsed">常に折りたたむ</string>
+    <string name="w2_settings_step_display_always_collapsed_desc">未回復のエラーがある場合を除き、すべて折りたたみます。</string>
+    <string name="w2_settings_step_display_expand_active">実行中のみ</string>
+    <string name="w2_settings_step_display_expand_active_desc">最新の実行中グループのみ展開し、完了または本文出力時に自動で折りたたみます。</string>
+    <string name="w2_settings_step_display_always_expanded">常に展開</string>
+    <string name="w2_settings_step_display_always_expanded_desc">すべてのターンで外枠のステップグループを展開します。</string>
 
     <string name="w2_settings_notif_system_disabled">システム通知が無効になっています</string>
     <string name="w2_settings_notif_system_enable_cta">有効にする</string>

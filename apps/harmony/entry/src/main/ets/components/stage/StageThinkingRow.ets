@@ -12,7 +12,7 @@ import {
 } from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import { formatElapsedDurationSec } from './StageFoldLogic';
-import { TRACE_ICON_SLOT_VP } from './StageToolRow';
+import { TRACE_CHILD_ROW_MIN_HEIGHT_VP, TRACE_ICON_SLOT_VP } from './StageToolRow';
 
 const THINKING_ROW_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
   Color.Transparent,
@@ -291,14 +291,14 @@ export struct StageThinkingRow {
 
   build() {
     if (this.hasThoughtText || this.effectiveActiveThinking) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
+      Column({ space: 0 }) {
         if (this.hasThoughtText) {
           Row({ space: OrbitTokens.SPACE_SM }) {
             this.renderHeaderContent()
           }
           .width('100%')
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+          .constraintSize({ minHeight: TRACE_CHILD_ROW_MIN_HEIGHT_VP })
+          .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
           .borderRadius(OrbitTokens.RADIUS_SM)
           .attributeModifier(THINKING_ROW_PRESS_BG_MOD)
           .hoverEffect(HoverEffect.Highlight)
@@ -319,8 +319,8 @@ export struct StageThinkingRow {
             this.renderHeaderContent()
           }
           .width('100%')
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+          .constraintSize({ minHeight: TRACE_CHILD_ROW_MIN_HEIGHT_VP })
+          .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
           .borderRadius(OrbitTokens.RADIUS_SM)
           .backgroundColor(Color.Transparent)
           .hoverEffect(HoverEffect.None)
@@ -349,6 +349,7 @@ export struct StageThinkingRow {
           }
           .width('100%')
           .padding({ left: 7 })
+          .margin({ bottom: OrbitTokens.SPACE_XS })
           .alignItems(HorizontalAlign.Start)
         }
       }

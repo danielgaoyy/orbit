@@ -521,7 +521,13 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           if (initialPrefs.activeTurnSendBehavior) {
             seedPatch.active_turn_send_behavior = initialPrefs.activeTurnSendBehavior;
           }
-          if (typeof initialPrefs.coalesceExploration === "boolean") {
+          if (
+            initialPrefs.stepDisplayMode === "always_collapsed" ||
+            initialPrefs.stepDisplayMode === "expand_active" ||
+            initialPrefs.stepDisplayMode === "always_expanded"
+          ) {
+            seedPatch.step_display_mode = initialPrefs.stepDisplayMode;
+          } else if (typeof initialPrefs.coalesceExploration === "boolean") {
             seedPatch.coalesce_exploration = initialPrefs.coalesceExploration;
           }
           if (

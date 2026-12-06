@@ -4389,6 +4389,38 @@
       "value": "Off"
     },
     {
+      "name": "settings_stepDisplay",
+      "value": "Step display"
+    },
+    {
+      "name": "settings_stepDisplayActive",
+      "value": "Active only"
+    },
+    {
+      "name": "settings_stepDisplayActiveDesc",
+      "value": "Expand only the latest active step group, then collapse once settled or reply text starts."
+    },
+    {
+      "name": "settings_stepDisplayCollapsed",
+      "value": "Collapsed"
+    },
+    {
+      "name": "settings_stepDisplayCollapsedDesc",
+      "value": "Keep all step groups collapsed unless a step fails."
+    },
+    {
+      "name": "settings_stepDisplayDesc",
+      "value": "Control how thinking and tool step groups expand during runs. Earlier folded steps and item details always stay collapsed."
+    },
+    {
+      "name": "settings_stepDisplayExpanded",
+      "value": "Expanded"
+    },
+    {
+      "name": "settings_stepDisplayExpandedDesc",
+      "value": "Keep outer step groups expanded for all turns."
+    },
+    {
       "name": "settings_switch_host",
       "value": "Switch to This Host"
     },
@@ -5197,6 +5229,10 @@
       "value": "Copied reply"
     },
     {
+      "name": "stage_delegatedDirective",
+      "value": "Delegated directive"
+    },
+    {
       "name": "stage_delivery_dispatched",
       "value": "Dispatched"
     },
@@ -5247,6 +5283,10 @@
     {
       "name": "stage_from_source",
       "value": "From %s"
+    },
+    {
+      "name": "stage_hideFullDirective",
+      "value": "Collapse directive"
     },
     {
       "name": "stage_hide_earlier_steps",
@@ -5367,6 +5407,10 @@
     {
       "name": "stage_session_loading",
       "value": "Loading conversation…"
+    },
+    {
+      "name": "stage_showFullDirective",
+      "value": "Show full directive"
     },
     {
       "name": "stage_show_earlier_step",

@@ -140,6 +140,7 @@ export function StreamStage() {
   const sessionScrollNonce = useOrbitSelector((s) => s.sessionScrollNonce);
   const pendingJumpTarget = useOrbitSelector((s) => s.pendingJumpTarget);
   const stageFindFocusNonce = useOrbitSelector((s) => s.stageFindFocusNonce);
+  const stepDisplayMode = useOrbitSelector((s) => s.stepDisplayMode);
   const coalesceExploration = useOrbitSelector((s) => s.coalesceExploration);
   const [highlightedTurnKey, setHighlightedTurnKey] = useState<string | null>(null);
   const [jumpFallbackNonce, setJumpFallbackNonce] = useState<number | null>(null);
@@ -1628,6 +1629,7 @@ export function StreamStage() {
                   baselineMaxSeq={baselineMaxSeq}
                   isNetworkOffline={isNetworkOffline}
                   autoFoldCompleted={coalesceExploration}
+                  stepDisplayMode={stepDisplayMode}
                   effectiveCwd={effectiveCwd}
                   stageMaxContentWidthPx={stageMaxContentWidthPx}
                   hostArtifacts={stableHostArtifacts}

@@ -541,3 +541,90 @@ export function mapCrewSubagentStatus(
   }
   return 'completed';
 }
+
+export function isAgentCardArchived(agent: AgentCardDto | null | undefined): boolean {
+  if (agent === null || agent === undefined) {
+    return false;
+  }
+  return (
+    agent.archived_at_rfc3339 !== undefined &&
+    agent.archived_at_rfc3339 !== null &&
+    agent.archived_at_rfc3339.trim().length > 0
+  );
+}
+
+export function mapProviderSubagentStatus(rawStatus: string): string {
+  const s = rawStatus.trim().toLowerCase();
+  if (
+    s === 'running' ||
+    s === 'working' ||
+    s === 'streaming' ||
+    s === 'initializing' ||
+    s === 'in_progress'
+  ) {
+    return 'running';
+  }
+  if (s === 'awaiting_permission') {
+    return 'awaiting_permission';
+  }
+  if (s === 'completed' || s === 'done' || s === 'succeeded') {
+    return 'completed';
+  }
+  if (s === 'canceled' || s === 'cancelled' || s === 'stopped') {
+    return 'canceled';
+  }
+  if (s === 'failed' || s === 'error' || s === 'denied') {
+    return 'failed';
+  }
+  return 'idle';
+}
+
+export function mapManagedSubagentCardStatus(
+  live: AgentCardDto,
+  treatAsSubagent: boolean = false
+): string {
+  const base = mapAgentCardToListStatus(live);
+  let raw = base;
+  if (
+    base !== 'awaiting_permission' &&
+    base !== 'failed' &&
+    base !== 'canceled' &&
+    base !== 'running'
+  ) {
+    if (isSessionInFlightNonRunning(live)) {
+      raw = 'running';
+    } else {
+      const hasParent =
+        live.parent_agent_id !== undefined &&
+        live.parent_agent_id !== null &&
+        live.parent_agent_id.trim().length > 0;
+      if ((hasParent || treatAsSubagent) && live.latest_seq > 0) {
+        raw = 'completed';
+      }
+    }
+  }
+  if (isAgentCardArchived(live) && (raw === 'running' || raw === 'awaiting_permission')) {
+    return 'completed';
+  }
+  return raw;
+}
+
+export function resolveCrewSubagentRowStatus(
+  sub: SessionSubagentEntryDto,
+  live: AgentCardDto | null
+): string {
+  if (live === null) {
+    const wire = (sub.status ?? '').trim().toLowerCase();
+    if (wire === 'working' || wire === 'streaming' || wire === 'initializing') {
+      return 'running';
+    }
+    if (wire === 'idle') {
+      return 'idle';
+    }
+  }
+  const status = mapCrewSubagentStatus(sub, live);
+  if (isAgentCardArchived(live) && (status === 'running' || status === 'awaiting_permission')) {
+    return 'completed';
+  }
+  return status;
+}

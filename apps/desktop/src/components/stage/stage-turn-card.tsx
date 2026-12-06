@@ -1,7 +1,12 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, ChevronRight, RotateCw } from "lucide-react";
 import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
-import { AgentMessageCard, DelegatedDirectiveCard } from "@/components/stage/subagents-track";
+import {
+  AgentMessageCard,
+  DelegatedDirectiveCard,
+  buildDelegatedPromptDirectiveItem,
+  shouldRenderUserPromptAsDelegatedDirective,
+} from "@/components/stage/subagents-track";
 import { ContextBanner } from "@/components/ui/context-banner";
 import { useLiveSecondClock } from "@/lib/live-clock";
 import {
@@ -466,6 +471,7 @@ export const TurnStageSection = memo(function TurnStageSection({
   isNetworkOffline: _isNetworkOffline,
   animatePromptEntrance = false,
   autoFoldCompleted,
+  stepDisplayMode,
   hostId,
   cwd,
   agentId,
@@ -483,6 +489,8 @@ export const TurnStageSection = memo(function TurnStageSection({
   onOpenSubagent,
   parentMessageLabel,
   isPersonalAgentSession = false,
+  isProviderSubagent = false,
+  delegatedPromptSource = null,
 }: {
   turn: StageTurnView;
   dispatches?: ReturnType<typeof resolveDelegationDispatches>;
@@ -494,6 +502,7 @@ export const TurnStageSection = memo(function TurnStageSection({
   isNetworkOffline: boolean;
   animatePromptEntrance?: boolean;
   autoFoldCompleted: boolean;
+  stepDisplayMode?: "always_collapsed" | "expand_active" | "always_expanded";
   hostId: string;
   cwd: string;
   agentId: string;
@@ -511,6 +520,8 @@ export const TurnStageSection = memo(function TurnStageSection({
   onOpenSubagent?: (subagent: ResolvedSubagentItem) => void;
   parentMessageLabel?: string | null;
   isPersonalAgentSession?: boolean;
+  isProviderSubagent?: boolean;
+  delegatedPromptSource?: PromptSourceMeta | null;
 }) {
   const { t, locale } = useI18n();
   const rawSegments = useMemo(() => {
@@ -679,6 +690,26 @@ export const TurnStageSection = memo(function TurnStageSection({
         : null,
     [historicalParentAgentId, historicalParentHostId, hostId],
   );
+  const renderPromptAsDirective =
+    promptItem !== null &&
+    shouldRenderUserPromptAsDelegatedDirective({
+      isProviderSubagent,
+      turnIndex: turn.turn_index,
+      hasParentAgent: Boolean(historicalParentAgentId),
+      badgeCount: promptItem.badges?.length ?? 0,
+    });
+  const delegatedPromptDirectiveItem = useMemo(() => {
+    if (!renderPromptAsDirective || !promptItem) return null;
+    const text = promptItem.text.trim();
+    if (!text) return null;
+    return buildDelegatedPromptDirectiveItem({
+      messageId: promptItem.message_id || `prompt_${promptItem.seq}`,
+      seq: promptItem.seq,
+      text,
+      source: delegatedPromptSource ?? historicalParentSource,
+      timestampMs: promptItem.timestamp_ms ?? null,
+    });
+  }, [renderPromptAsDirective, promptItem, delegatedPromptSource, historicalParentSource]);
   const personalAgentReport =
     isPersonalAgentSession &&
     turn.agent_message?.item_type === "agent_message" &&
@@ -765,7 +796,14 @@ export const TurnStageSection = memo(function TurnStageSection({
         (!isTurnActive ? " [contain:layout_style]" : "")
       }
     >
-      {promptItem && (
+      {delegatedPromptDirectiveItem ? (
+        <DelegatedDirectiveCard
+          item={delegatedPromptDirectiveItem}
+          hostId={hostId}
+          agentId={agentId}
+          holdViewport={holdViewport}
+        />
+      ) : promptItem ? (
         <UserPromptBubble
           item={promptItem}
           hostId={hostId}
@@ -777,7 +815,7 @@ export const TurnStageSection = memo(function TurnStageSection({
           onRequestRewind={onRequestRewind}
           onPreviewImage={onPreviewImage}
         />
-      )}
+      ) : null}
 
       {personalAgentReports.length > 0 && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -943,6 +981,7 @@ export const TurnStageSection = memo(function TurnStageSection({
                       summaryCounts={seg.summary.counts}
                       labelIncludesFailure={seg.summary.label_includes_failure}
                       defaultCollapsed={autoFoldCompleted}
+                      stepDisplayMode={stepDisplayMode}
                       autoOpenForError={
                         !isGroupActive &&
                         !seg.has_following_content &&
@@ -1028,6 +1067,7 @@ export const TurnStageSection = memo(function TurnStageSection({
                       summaryCounts={chunkSummary.counts}
                       labelIncludesFailure={chunkSummary.label_includes_failure}
                       defaultCollapsed={autoFoldCompleted}
+                      stepDisplayMode={stepDisplayMode}
                       autoOpenForError={
                         !isChunkActive &&
                         !chunkHasFollowingContent &&
@@ -1078,7 +1118,7 @@ export const TurnStageSection = memo(function TurnStageSection({
                       durationMs={turnWorkedDurationMs}
                       fallbackLabel={workFold.fallbackLabel}
                       unrecoveredFailureCount={workFold.unrecoveredFailureCount}
-                      defaultCollapsed={autoFoldCompleted}
+                      defaultCollapsed={stepDisplayMode ? stepDisplayMode !== "always_expanded" : autoFoldCompleted}
                       autoOpenForError={
                         turn.has_unrecovered_error && workFold.unrecoveredFailureCount > 0
                       }
@@ -1222,6 +1262,7 @@ export const TurnStageSection = memo(function TurnStageSection({
   prev.isNetworkOffline === next.isNetworkOffline &&
   prev.animatePromptEntrance === next.animatePromptEntrance &&
   prev.autoFoldCompleted === next.autoFoldCompleted &&
+  prev.stepDisplayMode === next.stepDisplayMode &&
   prev.hostId === next.hostId &&
   prev.cwd === next.cwd &&
   prev.agentId === next.agentId &&

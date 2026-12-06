@@ -4389,6 +4389,38 @@
       "value": "オフ"
     },
     {
+      "name": "settings_stepDisplay",
+      "value": "ステップの表示"
+    },
+    {
+      "name": "settings_stepDisplayActive",
+      "value": "実行中のみ"
+    },
+    {
+      "name": "settings_stepDisplayActiveDesc",
+      "value": "最新の実行中グループのみ展開し、完了または本文出力時に自動で折りたたみます。"
+    },
+    {
+      "name": "settings_stepDisplayCollapsed",
+      "value": "常に折りたたむ"
+    },
+    {
+      "name": "settings_stepDisplayCollapsedDesc",
+      "value": "未回復のエラーがある場合を除き、すべて折りたたみます。"
+    },
+    {
+      "name": "settings_stepDisplayDesc",
+      "value": "思考とツールステップグループ外枠の展開方法を制御します。以前の手順や各詳細は折りたたまれたままになります。"
+    },
+    {
+      "name": "settings_stepDisplayExpanded",
+      "value": "常に展開"
+    },
+    {
+      "name": "settings_stepDisplayExpandedDesc",
+      "value": "すべてのターンで外枠のステップグループを展開します。"
+    },
+    {
       "name": "settings_switch_host",
       "value": "このホストへ切替"
     },
@@ -5197,6 +5229,10 @@
       "value": "返信をコピーしました"
     },
     {
+      "name": "stage_delegatedDirective",
+      "value": "委任ディレクティブ"
+    },
+    {
       "name": "stage_delivery_dispatched",
       "value": "配信済み"
     },
@@ -5247,6 +5283,10 @@
     {
       "name": "stage_from_source",
       "value": "%s より"
+    },
+    {
+      "name": "stage_hideFullDirective",
+      "value": "ディレクティブを折りたたむ"
     },
     {
       "name": "stage_hide_earlier_steps",
@@ -5367,6 +5407,10 @@
     {
       "name": "stage_session_loading",
       "value": "会話を読み込み中…"
+    },
+    {
+      "name": "stage_showFullDirective",
+      "value": "ディレクティブをすべて表示"
     },
     {
       "name": "stage_show_earlier_step",

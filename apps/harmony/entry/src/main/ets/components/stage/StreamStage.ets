@@ -322,6 +322,26 @@ struct StageActivityWaveRow {
   }
 }
 
+const STAGE_LOADING_SPINNER_DELAY_MS: number = 120;
+const STAGE_INITIAL_CATCHUP_TIMEOUT_MS: number = 2500;
+let cachedStageRevealTransition: TransitionEffect | null = null;
+
+function resolveStageRevealTransition(animate: boolean): TransitionEffect {
+  if (!animate) {
+    return TransitionEffect.IDENTITY;
+  }
+  if (cachedStageRevealTransition === null) {
+    cachedStageRevealTransition = TransitionEffect.asymmetric(
+      TransitionEffect.OPACITY.animation({
+        duration: 120,
+        curve: Curve.EaseOut
+      }),
+      TransitionEffect.IDENTITY
+    );
+  }
+  return cachedStageRevealTransition;
+}
+
 @ComponentV2
 export struct StreamStage {
   @Param topHeaderInsetVp: number = 0;
@@ -333,6 +353,12 @@ export struct StreamStage {
   ): void => {};
 
   @Local private showJumpToLatestBtn: boolean = false;
+  @Local private awaitingInitialCatchup: boolean = false;
+  @Local private showDeferredLoadingSpinner: boolean = false;
+  @Local private shouldAnimateContentReveal: boolean = false;
+  private loadingSpinnerTimerId: number = -1;
+  private initialCatchupTimerId: number = -1;
+  private stageHydrationSeq: number = 0;
   @Local private isScrolledAwayFromBottom: boolean = false;
   @Local private isScrollBarScrubbing: boolean = false;
   @Local private showLoadOlderBar: boolean = false;
@@ -446,6 +472,124 @@ export struct StreamStage {
     this.lastWasGeneratingActive = this.isGeneratingActive;
     this.lastKnownActiveTurnKey = this.resolvedActiveTurnKey;
     this.syncActiveTurnKeyToSession();
+    this.syncStageHydrationState(true);
+  }
+
+  private clearStageHydrationTimers(resetWait: boolean): void {
+    if (this.loadingSpinnerTimerId !== -1) {
+      clearTimeout(this.loadingSpinnerTimerId);
+      this.loadingSpinnerTimerId = -1;
+    }
+    if (this.initialCatchupTimerId !== -1) {
+      clearTimeout(this.initialCatchupTimerId);
+      this.initialCatchupTimerId = -1;
+    }
+    if (resetWait && this.awaitingInitialCatchup) {
+      this.awaitingInitialCatchup = false;
+    }
+    if (this.showDeferredLoadingSpinner) {
+      this.showDeferredLoadingSpinner = false;
+    }
+  }
+
+  private resolveExpectedActiveLatestSeq(): number {
+    const hostId = this.fleetStore.selectedHostId;
+    const agentId = this.store.selectedAgentId;
+    const session = this.stageStore.activeSession;
+    let expected = session !== null ? session.latestSeq : 0;
+    const cur = this.store.currentAgent;
+    if (cur !== null && cur.agent_id === agentId && cur.latest_seq > expected) {
+      expected = cur.latest_seq;
+    }
+    if (session !== null && session.agent !== null && session.agent.latest_seq > expected) {
+      expected = session.agent.latest_seq;
+    }
+    if (expected === 0 && hostId.length > 0 && agentId.length > 0) {
+      const card = this.store.findAgentCardOnHost(hostId, agentId);
+      if (card !== null && card.latest_seq > expected) {
+        expected = card.latest_seq;
+      }
+    }
+    return expected;
+  }
+
+  private armDeferredLoadingSpinner(expectedSeq: number): void {
+    if (this.showDeferredLoadingSpinner || this.loadingSpinnerTimerId !== -1) {
+      return;
+    }
+    this.loadingSpinnerTimerId = setTimeout((): void => {
+      this.loadingSpinnerTimerId = -1;
+      if (
+        this.isAlive &&
+        this.stageHydrationSeq === expectedSeq &&
+        this.store.stageRows.length === 0 &&
+        this.isNonDraftSessionLoading
+      ) {
+        this.showDeferredLoadingSpinner = true;
+      }
+    }, STAGE_LOADING_SPINNER_DELAY_MS);
+  }
+
+  private syncStageHydrationState(isNewSession: boolean): void {
+    if (isNewSession) {
+      this.stageHydrationSeq += 1;
+      this.shouldAnimateContentReveal = false;
+      this.clearStageHydrationTimers(true);
+    }
+    if (!this.isAlive || !this.hasHosts || this.isDraftSession()) {
+      this.shouldAnimateContentReveal = false;
+      this.clearStageHydrationTimers(true);
+      return;
+    }
+    if (this.store.stageRows.length > 0) {
+      this.clearStageHydrationTimers(true);
+      return;
+    }
+    const session = this.stageStore.activeSession;
+    const hostId = this.fleetStore.selectedHostId;
+    const agentId = this.store.selectedAgentId;
+    const isOnline = hostId.length > 0 && this.store.isHostOnlineForHydration(hostId);
+    const expectedSeq = this.resolveExpectedActiveLatestSeq();
+    const needsBaseLoad =
+      session === null ||
+      session.loadingOlder ||
+      session.totalTurnCount > 0 ||
+      (session.revision === 0 && session.commitRevision === 0 && session.agent === null);
+    // Rust `ensure_stage_fresh_and_read` returns `revision = 1, turns = []` with `latest_seq`
+    // falling back to `card.latest_seq` before daemon `TimelineCatchup` returns; hold the loading
+    // state (bounded by `STAGE_INITIAL_CATCHUP_TIMEOUT_MS`) instead of flashing `stage_session_empty`.
+    const expectsRemoteCatchup = isOnline && agentId.length > 0 && expectedSeq > 0;
+    const seq = this.stageHydrationSeq;
+
+    if (isNewSession) {
+      if (needsBaseLoad || expectsRemoteCatchup) {
+        this.awaitingInitialCatchup = true;
+        this.shouldAnimateContentReveal = true;
+        this.armDeferredLoadingSpinner(seq);
+        this.initialCatchupTimerId = setTimeout((): void => {
+          this.initialCatchupTimerId = -1;
+          if (!this.isAlive || this.stageHydrationSeq !== seq) {
+            return;
+          }
+          this.awaitingInitialCatchup = false;
+          if (!this.isNonDraftSessionLoading && this.showDeferredLoadingSpinner) {
+            this.showDeferredLoadingSpinner = false;
+          }
+        }, STAGE_INITIAL_CATCHUP_TIMEOUT_MS);
+      }
+      return;
+    }
+
+    if (this.awaitingInitialCatchup && !needsBaseLoad && !expectsRemoteCatchup) {
+      this.clearStageHydrationTimers(true);
+      return;
+    }
+    if (needsBaseLoad || this.awaitingInitialCatchup) {
+      this.shouldAnimateContentReveal = true;
+      this.armDeferredLoadingSpinner(seq);
+    } else if (this.showDeferredLoadingSpinner || this.loadingSpinnerTimerId !== -1) {
+      this.clearStageHydrationTimers(false);
+    }
   }
 
   private clearResizeTimers(): void {
@@ -485,6 +629,7 @@ export struct StreamStage {
     this.isUserDraggingList = false;
     this.userDragAccumY = 0;
     this.clearResizeTimers();
+    this.clearStageHydrationTimers(true);
     this.clearPendingOlderAnchor();
     this.reportScrolledFromTop(false, true);
   }
@@ -538,6 +683,9 @@ export struct StreamStage {
       this.fleetStore.hostDetailRevision;
     if (_rev < 0) {
       return false;
+    }
+    if (this.awaitingInitialCatchup) {
+      return true;
     }
     const session = this.stageStore.activeSession;
     if (session === null) {
@@ -1698,6 +1846,7 @@ export struct StreamStage {
     this.lastKnownActiveTurnKey = curActiveTurnKey;
 
     const totalRows = this.store.stageRows.length;
+    this.syncStageHydrationState(false);
     if (totalRows === 0) {
       this.lastKnownRowCount = 0;
       this.hasUserScrolledUp = false;
@@ -1782,6 +1931,7 @@ export struct StreamStage {
     this.setAtBottomEdge(true);
     this.reportScrolledFromTop(false, true);
     this.syncJumpToLatestVisibility();
+    this.syncStageHydrationState(true);
     // Initial scroll-to-bottom runs once inside the newly mounted session `List.onAppear`.
   }
 
@@ -1789,6 +1939,7 @@ export struct StreamStage {
   onDraftSessionStateChanged(_mon: IMonitor): void {
     this.pendingInitialHeaderVeilSnap = !this.isDraftSession();
     this.reportScrolledFromTop(false, true);
+    this.syncStageHydrationState(!this.isDraftSession());
   }
 
   @Monitor('store.decisionFocusRevision')
@@ -2464,15 +2615,17 @@ export struct StreamStage {
   private renderNonDraftEmptyState() {
     Column({ space: OrbitTokens.SPACE_SM }) {
       if (this.isNonDraftSessionLoading) {
-        Column({ space: OrbitTokens.SPACE_SM }) {
-          OrbitSpinner({ spinnerSize: 16, tone: 'muted' })
-          Text($r('app.string.stage_session_loading'))
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-            .textAlign(TextAlign.Center)
+        if (this.showDeferredLoadingSpinner) {
+          Column({ space: OrbitTokens.SPACE_SM }) {
+            OrbitSpinner({ spinnerSize: 16, tone: 'muted' })
+            Text($r('app.string.stage_session_loading'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .textAlign(TextAlign.Center)
+          }
+          .alignItems(HorizontalAlign.Center)
+          .accessibilityGroup(true)
+          .accessibilityText($r('app.string.stage_session_loading'))
         }
-        .alignItems(HorizontalAlign.Center)
-        .accessibilityGroup(true)
-        .accessibilityText($r('app.string.stage_session_loading'))
       } else {
         Text($r('app.string.stage_session_empty'))
           .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
@@ -3289,6 +3442,11 @@ export struct StreamStage {
           this.syncScrolledFromTopState();
         }
       })
+      .transition(
+        resolveStageRevealTransition(
+          this.shouldAnimateContentReveal && !this.store.shellStore.reducedMotion
+        )
+      )
     }
   }
 }

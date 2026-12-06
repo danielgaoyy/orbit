@@ -178,6 +178,7 @@ import {
   resolveScopedCwd,
   normalizeAbsoluteCwd,
   normalizeModeSlug,
+  normalizeStepDisplayMode,
   normalizeWorkspaceRelPath,
   parseProviderSubagentTimelineJson,
   parseRfc3339Ms,
@@ -185,7 +186,9 @@ import {
   resolveSubagentActualHostId,
   resolveSubagentDirectParentAgentId,
   resolveSubagentDirectParentHostId,
-  shouldConnectHostOnRefresh
+  shouldConnectHostOnRefresh,
+  StepDisplayMode,
+  stepDisplayModeCoalesces
 } from './OrbitTypes';
 import {
   LIGHT_PALETTE,
@@ -653,33 +656,44 @@ class OrbitStoreEventFlushAdapter implements OrbitEventFlushHandler {
       return true;
     }
     if (!this.owner.isInBackgroundMode() && this.owner.isSidePanelActuallyVisible()) {
+      const cleanHost = hostId.trim();
+      const cleanAgent = agentId.trim();
       const tab = this.owner.sidePanelStore.activeTab;
       if (tab !== null && (tab.kind === 'subagent' || tab.kind === 'peer')) {
-        if (tab.hostId === hostId && (tab.agentId === agentId || tab.childAgentId === agentId)) {
+        const tabHost = tab.hostId.trim();
+        const tabAgent = tab.agentId !== null ? tab.agentId.trim() : '';
+        const tabChild = (tab.childAgentId !== undefined && tab.childAgentId !== null)
+          ? tab.childAgentId.trim()
+          : '';
+        if (tabHost === cleanHost && (tabAgent === cleanAgent || tabChild === cleanAgent)) {
           return true;
         }
         // Provider-native subagent timelines refresh when their direct parent receives timeline updates.
         const hasProviderId = (
           tab.providerSubagentId !== undefined &&
           tab.providerSubagentId !== null &&
-          tab.providerSubagentId.length > 0
+          tab.providerSubagentId.trim().length > 0
         );
         if (hasProviderId) {
           const directParentHost = (
             tab.directParentHostId !== undefined &&
             tab.directParentHostId !== null &&
-            tab.directParentHostId.length > 0
+            tab.directParentHostId.trim().length > 0
           )
-            ? tab.directParentHostId
-            : (tab.parentHostId ?? tab.hostId);
+            ? tab.directParentHostId.trim()
+            : ((tab.parentHostId !== null && tab.parentHostId.trim().length > 0)
+              ? tab.parentHostId.trim()
+              : tabHost);
           const directParentAgent = (
             tab.directParentAgentId !== undefined &&
             tab.directParentAgentId !== null &&
-            tab.directParentAgentId.length > 0
+            tab.directParentAgentId.trim().length > 0
           )
-            ? tab.directParentAgentId
-            : (tab.parentAgentId ?? '');
-          if (directParentHost === hostId && directParentAgent === agentId) {
+            ? tab.directParentAgentId.trim()
+            : ((tab.parentAgentId !== undefined && tab.parentAgentId !== null)
+              ? tab.parentAgentId.trim()
+              : '');
+          if (directParentHost === cleanHost && directParentAgent === cleanAgent) {
             return true;
           }
         }
@@ -756,6 +770,12 @@ class OrbitStoreEventFlushAdapter implements OrbitEventFlushHandler {
   onResync(): void {
     this.owner.handleSchedulerResync();
   }
+}
+
+interface OrbitTimelinePrewarmTarget {
+  readonly hostId: string;
+  readonly agentId: string;
+  readonly fetchRemote: boolean;
 }
 
 class OrbitStoreStageDeltaAdapter implements OrbitStageDeltaAppliedCallback {
@@ -947,6 +967,8 @@ export class OrbitHarmonyStore {
   @Trace public themeMode: string = 'system';
   @Trace public appLanguage: string = 'system';
   @Trace public activeTurnSendBehavior: ActiveTurnSendBehavior = 'queue';
+  @Trace public stepDisplayMode: StepDisplayMode = 'expand_active';
+  @Trace public coalesceExploration: boolean = true;
   @Trace public systemIsDark: boolean = false;
   @Trace public palette: OrbitThemePalette = LIGHT_PALETTE;
   private appContext: common.ApplicationContext | null = null;
@@ -1014,6 +1036,27 @@ export class OrbitHarmonyStore {
 
   // PR-3 Stage & Composer State (Clock, Occupancy, Goal Shelf)
   private static readonly PERMISSION_RESOLVE_TIMEOUT_MS: number = 15_000;
+  private static readonly SUBAGENT_TAP_DEDUPE_MS: number = 600;
+  private static readonly CREW_PREWARM_SETTLED_TTL_MS: number = 30_000;
+  private static readonly CREW_PREWARM_MAX_PROVIDER_COUNT: number = 4;
+  private static readonly CREW_PREWARM_MAX_MANAGED_COUNT: number = 4;
+  private static readonly SIDEBAR_PREWARM_DELAY_MS: number = 140;
+  private static readonly SIDEBAR_PREWARM_MAX_LOCAL_COUNT: number = 4;
+  private static readonly SIDEBAR_PREWARM_MAX_REMOTE_IDLE_COUNT: number = 3;
+  private static readonly SIDEBAR_PREWARM_REMOTE_TTL_MS: number = 60_000;
+  private static readonly SIDEBAR_REFRESH_AFTER_SWITCH_MS: number = 160;
+  private static readonly STAGE_SUBAGENT_PREWARM_DELAY_MS: number = 450;
+  private static readonly STAGE_SUBAGENT_PREWARM_MAX_PROVIDER_COUNT: number = 3;
+  private static readonly STAGE_SUBAGENT_PREWARM_MAX_MANAGED_COUNT: number = 3;
+  private static readonly STAGE_SUBAGENT_PREWARM_SETTLED_TTL_MS: number = 120_000;
+  private readonly recentScopedSubscribeAtMs: Map<string, number> = new Map<string, number>();
+  private sidebarPrewarmTimerId: number = -1;
+  private sidebarPrewarmGen: number = 0;
+  private crewManagedPrewarmGen: number = 0;
+  private activeSubagentPrewarmTimerId: number = -1;
+  private activeSubagentPrewarmGen: number = 0;
+  private lastActiveSubagentPrewarmSig: string = '';
+  private deferredSidebarRefreshTimerId: number = -1;
   @Trace public appBackgroundSeq: number = 0;
   @Trace public liveClockSec: number = Math.floor(Date.now() / 1000);
   @Trace public liveClockMin: number = Math.floor(Date.now() / 60000);
@@ -1189,11 +1232,65 @@ export class OrbitHarmonyStore {
   }
 
   public isHostVisibleInSidePanel(hostId: string): boolean {
-    if (!this.isSidePanelActuallyVisible() || hostId.length === 0) {
+    const cleanHost = hostId.trim();
+    if (!this.isSidePanelActuallyVisible() || cleanHost.length === 0) {
       return false;
     }
     const tab = this.sidePanelStore.activeTab;
-    return tab !== null && tab.hostId === hostId;
+    if (tab === null) {
+      return false;
+    }
+    if (tab.hostId.trim() === cleanHost) {
+      return true;
+    }
+    if (tab.kind === 'subagent') {
+      const directParentHost = (tab.directParentHostId !== undefined && tab.directParentHostId !== null)
+        ? tab.directParentHostId.trim()
+        : '';
+      const parentHost = tab.parentHostId !== null ? tab.parentHostId.trim() : '';
+      if (directParentHost === cleanHost || parentHost === cleanHost) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private resolveActiveProviderSubagentDirectParentHost(): string {
+    if (!this.isSidePanelActuallyVisible()) {
+      return '';
+    }
+    const tab = this.sidePanelStore.activeTab;
+    if (
+      tab === null ||
+      tab.kind !== 'subagent' ||
+      tab.providerSubagentId === undefined ||
+      tab.providerSubagentId === null ||
+      tab.providerSubagentId.trim().length === 0
+    ) {
+      return '';
+    }
+    if (
+      tab.directParentHostId !== undefined &&
+      tab.directParentHostId !== null &&
+      tab.directParentHostId.trim().length > 0
+    ) {
+      return tab.directParentHostId.trim();
+    }
+    if (tab.parentHostId !== null && tab.parentHostId.trim().length > 0) {
+      return tab.parentHostId.trim();
+    }
+    return tab.hostId.trim();
+  }
+
+  private bumpVisibleProviderSubagentRevisionForHost(hostId: string): void {
+    const cleanHost = hostId.trim();
+    if (cleanHost.length === 0) {
+      return;
+    }
+    const directParentHost = this.resolveActiveProviderSubagentDirectParentHost();
+    if (directParentHost.length > 0 && directParentHost === cleanHost) {
+      this.providerSubagentRevision += 1;
+    }
   }
 
   public readPersistedPersonalAgentVisitMs(hostId: string, agentId: string): number {
@@ -1473,6 +1570,9 @@ export class OrbitHarmonyStore {
 
   public handleSchedulerSelectedHostDirty(hostId: string): void {
     this.reloadHostAsync(hostId);
+    // Provider-native subagent catchup/live frames notify via `HostChanged` without mutating
+    // `HostDetailDto` JSON, so bump `providerSubagentRevision` before HostDetail deduplication.
+    this.bumpVisibleProviderSubagentRevisionForHost(hostId);
     if (this.isHostVisibleInSidePanel(hostId)) {
       this.panelDataRevision += 1;
     }
@@ -1487,14 +1587,19 @@ export class OrbitHarmonyStore {
       this.refreshSidebarAsync();
     }
     this.refreshBriefingThrottled(false);
+    this.bumpVisibleProviderSubagentRevisionForHost(hostId);
     const modalRoute = this.shellStore.modalRoute;
     const isHostActiveInModal = modalRoute !== null && (
       modalRoute.hostId === hostId || modalRoute.kind === 'archived'
     );
     const isHostActiveInDirBrowser = this.showDirBrowser && this.directoryBrowserHostId === hostId;
+    const isVisibleInPanel = this.isHostVisibleInSidePanel(hostId);
+    if (isVisibleInPanel) {
+      this.panelDataRevision += 1;
+    }
     if (
       hostId.length > 0 &&
-      (this.isHostVisibleInSidePanel(hostId) || isHostActiveInModal || isHostActiveInDirBrowser)
+      (isVisibleInPanel || isHostActiveInModal || isHostActiveInDirBrowser)
     ) {
       this.reloadHostAsync(hostId);
     }
@@ -1613,21 +1718,35 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'Incremental stage fetch failed', err);
     });
     if (this.isSidePanelActuallyVisible()) {
+      const cleanHost = hostId.trim();
+      const cleanAgent = agentId.trim();
       const tab = this.sidePanelStore.activeTab;
       if (
         tab !== null &&
         tab.kind === 'subagent' &&
         tab.providerSubagentId !== undefined &&
         tab.providerSubagentId !== null &&
-        tab.providerSubagentId.length > 0
+        tab.providerSubagentId.trim().length > 0
       ) {
-        const directParentHost = (tab.directParentHostId !== undefined && tab.directParentHostId !== null && tab.directParentHostId.length > 0)
-          ? tab.directParentHostId
-          : (tab.parentHostId ?? tab.hostId);
-        const directParentAgent = (tab.directParentAgentId !== undefined && tab.directParentAgentId !== null && tab.directParentAgentId.length > 0)
-          ? tab.directParentAgentId
-          : (tab.parentAgentId ?? '');
-        if (directParentHost === hostId && directParentAgent === agentId) {
+        const directParentHost = (
+          tab.directParentHostId !== undefined &&
+          tab.directParentHostId !== null &&
+          tab.directParentHostId.trim().length > 0
+        )
+          ? tab.directParentHostId.trim()
+          : ((tab.parentHostId !== null && tab.parentHostId.trim().length > 0)
+            ? tab.parentHostId.trim()
+            : tab.hostId.trim());
+        const directParentAgent = (
+          tab.directParentAgentId !== undefined &&
+          tab.directParentAgentId !== null &&
+          tab.directParentAgentId.trim().length > 0
+        )
+          ? tab.directParentAgentId.trim()
+          : ((tab.parentAgentId !== undefined && tab.parentAgentId !== null)
+            ? tab.parentAgentId.trim()
+            : '');
+        if (directParentHost === cleanHost && directParentAgent === cleanAgent) {
           this.providerSubagentRevision += 1;
         }
       }
@@ -2685,6 +2804,8 @@ export class OrbitHarmonyStore {
     OrbitDiagramSvgCache.getInstance().init(ctx.cacheDir);
     this.appLanguage = normalizeOrbitAppLanguage(this.prefsStore.getAppLanguage());
     this.activeTurnSendBehavior = this.prefsStore.getActiveTurnSendBehavior();
+    this.stepDisplayMode = this.prefsStore.getStepDisplayMode();
+    this.coalesceExploration = stepDisplayModeCoalesces(this.stepDisplayMode);
     this.dismissedGoalIds = this.prefsStore.loadDismissedGoalIds();
     this.shellStore.bindWidthStorage(this.prefsStore);
     this.sidePanelStore.bindStorage(this.prefsStore);
@@ -2788,6 +2909,12 @@ export class OrbitHarmonyStore {
         patch['active_turn_send_behavior'] = savedSend;
         hasAny = true;
       }
+      const savedStepMode = this.prefsStore.getSavedStepDisplayMode();
+      if (savedStepMode !== null) {
+        patch['step_display_mode'] = savedStepMode;
+        patch['coalesce_exploration'] = stepDisplayModeCoalesces(savedStepMode);
+        hasAny = true;
+      }
       const savedTheme = this.prefsStore.getSavedThemeMode();
       if (savedTheme === 'system' || savedTheme === 'light' || savedTheme === 'dark') {
         patch['theme_mode'] = savedTheme;
@@ -2861,6 +2988,16 @@ export class OrbitHarmonyStore {
         if (this.activeTurnSendBehavior !== nextSend) {
           this.activeTurnSendBehavior = nextSend;
           this.prefsStore.setActiveTurnSendBehavior(nextSend);
+        }
+        const parsedStepMode = normalizeStepDisplayMode(prefs.step_display_mode);
+        const nextStepMode: StepDisplayMode = parsedStepMode !== null
+          ? parsedStepMode
+          : (prefs.coalesce_exploration === false ? 'always_expanded' : 'expand_active');
+        const nextCoalesce = stepDisplayModeCoalesces(nextStepMode);
+        if (this.stepDisplayMode !== nextStepMode || this.coalesceExploration !== nextCoalesce) {
+          this.stepDisplayMode = nextStepMode;
+          this.coalesceExploration = nextCoalesce;
+          this.prefsStore.setStepDisplayMode(nextStepMode);
         }
         if (typeof prefs.default_use_worktree === 'boolean' && this.draftUseWorktree !== prefs.default_use_worktree) {
           this.draftUseWorktree = prefs.default_use_worktree;
@@ -2974,6 +3111,19 @@ export class OrbitHarmonyStore {
     this.triggerHaptic('selection');
   }
 
+  public setStepDisplayMode(mode: string): void {
+    const normalized: StepDisplayMode = normalizeStepDisplayMode(mode) ?? 'expand_active';
+    const coalesces = stepDisplayModeCoalesces(normalized);
+    this.stepDisplayMode = normalized;
+    this.coalesceExploration = coalesces;
+    this.prefsStore.setStepDisplayMode(normalized);
+    const patch: Record<string, Object> = {};
+    patch['step_display_mode'] = normalized;
+    patch['coalesce_exploration'] = coalesces;
+    this.pushUiPreferencesPatch(patch);
+    this.triggerHaptic('selection');
+  }
+
   public setAccountDefaultPermissionMode(mode: string): OrbitScopedActionOutcome<string> {
     const normalized = normalizeModeSlug(mode);
     if (normalized === 'plan') {
@@ -3079,8 +3229,10 @@ export class OrbitHarmonyStore {
     }, 2600);
   }
 
-  public onMemoryPressure(isCritical: boolean = false): void {
-    this.stageStore.trimBackgroundCaches();
+  public onMemoryPressure(isCritical: boolean = false, keepRecentSessions: number = 0): void {
+    this.cancelSidebarSessionPrewarm();
+    this.cancelActiveSessionSubagentPrewarm();
+    this.stageStore.trimBackgroundCaches(isCritical ? 0 : keepRecentSessions);
     if (this.stageStore.activeSession !== null) {
       this.stageStore.rewindowExpandedSessions(this.stageStore.activeSession.key);
     } else {
@@ -3107,6 +3259,10 @@ export class OrbitHarmonyStore {
   public dispose(): void {
     this.stopLiveClock();
     this.stopLiveClockMinuteTimer();
+    this.cancelSidebarSessionPrewarm();
+    this.cancelActiveSessionSubagentPrewarm();
+    this.cancelDeferredSidebarRefresh();
+    this.crewManagedPrewarmGen += 1;
     this.clearAllResolvingPermissions();
     this.activeScopedRunningKeys.clear();
     if (this.toastTimerId !== -1) {
@@ -3556,6 +3712,8 @@ export class OrbitHarmonyStore {
 
   public onAppForeground(): void {
     this.isAppInBackground = false;
+    this.recentScopedSubscribeAtMs.clear();
+    this.lastActiveSubagentPrewarmSig = '';
     this.eventScheduler.setBackgroundMode(false);
     this.syncLiveClockState();
     if (this.bridge !== null) {
@@ -3569,6 +3727,9 @@ export class OrbitHarmonyStore {
         if (this.selectedAgentId.length > 0 && !this.isNewSessionDraft) {
           this.reloadStage();
         }
+        if (this.resolveActiveProviderSubagentDirectParentHost().length > 0) {
+          this.providerSubagentRevision += 1;
+        }
       } catch (err) {
         orbitLogWarn('OrbitStore', 'onAppForeground failed', err as Object);
       }
@@ -3578,6 +3739,10 @@ export class OrbitHarmonyStore {
   public onAppBackground(): void {
     this.stopLiveClock();
     this.stopLiveClockMinuteTimer();
+    this.cancelSidebarSessionPrewarm();
+    this.cancelActiveSessionSubagentPrewarm();
+    this.cancelDeferredSidebarRefresh();
+    this.crewManagedPrewarmGen += 1;
     this.isAppInBackground = true;
     this.appBackgroundSeq += 1;
     this.eventScheduler.setBackgroundMode(true);
@@ -4039,6 +4204,8 @@ export class OrbitHarmonyStore {
   // Core Event Loop & Performance Replay Hooks
 
   private handleFullResync(): void {
+    this.recentScopedSubscribeAtMs.clear();
+    this.lastActiveSubagentPrewarmSig = '';
     this.reloadFleetAsync();
     this.personalAgentStore.refreshBriefing(true);
     if (this.selectedHostId.length > 0) {
@@ -4092,7 +4259,7 @@ export class OrbitHarmonyStore {
             : (tab.kind === 'peer' ? (tab.agentId ?? '') : '');
           if (managedId.length > 0) {
             const subSess = this.stageStore.getOrCreateSession(tab.hostId, managedId);
-            this.stageStore.reloadFull(subSess, { limit: 24 }, 'resync').catch((err: Object) => {
+            this.stageStore.reloadFull(subSess, { limit: this.stageTailLimit() }, 'resync').catch((err: Object) => {
               orbitLogWarn('OrbitStore', 'Resync panel agent reload failed', err);
             });
           } else if (tab.providerSubagentId !== undefined && tab.providerSubagentId !== null && tab.providerSubagentId.length > 0) {
@@ -5312,11 +5479,9 @@ export class OrbitHarmonyStore {
       { source: 'user', activate: true }
     );
     if (this.bridge !== null) {
-      try {
-        this.bridge.openAgentTimeline(childHostId, childAgentId);
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'openAgentTimeline for subagent failed', err as Object);
-      }
+      this.bridge.openAgentTimelineAsync(childHostId, childAgentId).catch((err: Object): void => {
+        orbitLogWarn('OrbitStore', 'openAgentTimelineAsync for subagent failed', err);
+      });
     }
     this.triggerHapticPreset('selection');
   }
@@ -5387,6 +5552,13 @@ export class OrbitHarmonyStore {
 
       if (needsHydration) {
         this.inFlightAgentHydrationNavSeq = navSeq;
+        if (this.bridge !== null && !isLocalOptimistic && this.isHostOnlineForHydration(childHostId)) {
+          // Overlap local SQLite prehydrate + remote SubscribeTimeline RTT with cross-host
+          // ancestor-chain hydration without overwriting `active_timeline_agent_id`.
+          this.bridge
+            .prewarmAgentTimelineAsync(childHostId, agentId, true, true)
+            .catch((_err: Object): void => {});
+        }
         this.resolveRootScopeHydratingChainAsync(
           childHostId,
           agentId,
@@ -5602,13 +5774,40 @@ export class OrbitHarmonyStore {
       this.bridge.markAgentSeen(hostId, agentId, matchedSeq);
     }
     this.syncActiveQueuedPrompts();
+    this.cancelSidebarSessionPrewarm();
+    if (!sameSession) {
+      this.cancelActiveSessionSubagentPrewarm();
+    }
     if (this.shellStore.breakpoint === 'sm') {
       this.sidebarOpen = false;
     }
     if (this.bridge !== null && hostId.length > 0) {
-      this.bridge.openAgentTimeline(hostId, agentId);
+      const targetHost = hostId;
+      const targetAgent = agentId;
+      // Run SQLite prehydrate + SubscribeTimeline enqueue off the ArkUI main thread so drawer
+      // spring frames never stall, then fetch the stage delta once prehydration lands (avoiding
+      // duplicate concurrent SQLite reads on the same session).
+      this.bridge.openAgentTimelineAsync(targetHost, targetAgent).then((): void => {
+        if (
+          this.bridge !== null &&
+          !this.isNewSessionDraft &&
+          this.selectedHostId === targetHost &&
+          this.selectedAgentId === targetAgent
+        ) {
+          this.reloadStage();
+        }
+      }).catch((err: Object): void => {
+        orbitLogWarn('OrbitStore', 'openAgentTimelineAsync failed', err);
+        if (
+          this.bridge !== null &&
+          !this.isNewSessionDraft &&
+          this.selectedHostId === targetHost &&
+          this.selectedAgentId === targetAgent
+        ) {
+          this.reloadStage();
+        }
+      });
       this.bridge.listProviderSubagents(hostId, agentId);
-      this.reloadStage();
       this.refreshSessionUsage();
       void this.refreshContextOccupancy();
       if (this.currentHostDetail !== null) {
@@ -5616,7 +5815,9 @@ export class OrbitHarmonyStore {
       } else {
         this.resetWorkspaceBoardState();
       }
-      this.refreshSidebarAsync();
+      // `FleetSidebar.isRowSelected` already reflects `selectedAgentId` synchronously; defer the
+      // ~25ms off-thread sidebar rebuild slightly so the libuv worker pool prioritizes the Stage.
+      this.scheduleDeferredSidebarRefresh();
     }
     this.syncLiveClockState();
     this.triggerHapticPreset('selection');
@@ -5723,6 +5924,12 @@ export class OrbitHarmonyStore {
       }
     }
     this.syncLiveClockState();
+    const isActivelyRunning =
+      (delta.agent !== null && delta.agent.is_running) ||
+      (this.currentAgent !== null && this.currentAgent.agent_id === session.agentId && this.currentAgent.is_running);
+    if (!isActivelyRunning && !this.isAppInBackground && !this.isNewSessionDraft) {
+      this.scheduleActiveSessionSubagentPrewarm(session.hostId, session.agentId);
+    }
   }
 
   private reconcilePendingQueueMirrorsWithTimeline(hostId: string, agentId: string): void {
@@ -12386,6 +12593,15 @@ export class OrbitHarmonyStore {
       : fallbackCwd;
 
     const title = sub.role.trim().length > 0 ? sub.role.trim() : 'Subagent';
+    // Kick off timeline catchup immediately on tap so network RTT overlaps sheet presentation
+    // (and any ancestor-chain hydration) instead of waiting for `aboutToAppear()`.
+    this.prewarmSubagentTimelineOnTap(
+      actualChildHost,
+      managedChildId,
+      directParentHost,
+      directParentAgent,
+      providerSubId
+    );
     const hasUnresolvedHost = root.unresolvedHostId !== undefined &&
       root.unresolvedHostId !== null &&
       root.unresolvedHostId.trim().length > 0;
@@ -13825,6 +14041,7 @@ export class OrbitHarmonyStore {
         }
         const resolvedHost = hydrated.hostId;
         const resolvedAgent = hydrated.rootAgentId;
+        this.prewarmCrewSubagentsForScope(resolvedHost, resolvedAgent);
         const card = this.findAgentCardOnHost(resolvedHost, resolvedAgent);
         const scopeKey = this.sidePanelStore.scopeKeyFor(resolvedHost, resolvedAgent);
         const crewTab: OrbitSidePanelTab = {
@@ -13853,6 +14070,7 @@ export class OrbitHarmonyStore {
     }
     const resolvedHost = root.hostId.length > 0 ? root.hostId : targetHost;
     const resolvedAgent = root.rootAgentId !== null ? root.rootAgentId : targetAgent;
+    this.prewarmCrewSubagentsForScope(resolvedHost, resolvedAgent);
     const card = this.findAgentCardOnHost(resolvedHost, resolvedAgent);
     const scopeKey = this.sidePanelStore.scopeKeyFor(resolvedHost, resolvedAgent);
     const crewTab: OrbitSidePanelTab = {
@@ -18130,12 +18348,515 @@ export class OrbitHarmonyStore {
     return result;
   }
 
+  public isHostOnlineForHydration(hostId: string): boolean {
+    const cleanHost = hostId.trim();
+    if (this.isNetworkOffline || cleanHost.length === 0) {
+      return false;
+    }
+    const detail = this.getScopedHostDetail(cleanHost);
+    if (detail !== null) {
+      return isHostConnectionOnline(detail.host.connection_state);
+    }
+    const list = this.hosts;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].host_id === cleanHost) {
+        return isHostConnectionOnline(list[i].connection_state);
+      }
+    }
+    return false;
+  }
+
+  private tryClaimScopedSubscribe(key: string, minIntervalMs: number, force: boolean): boolean {
+    const now = Date.now();
+    if (!force) {
+      const prev = this.recentScopedSubscribeAtMs.get(key);
+      if (prev !== undefined && now - prev < minIntervalMs) {
+        return false;
+      }
+    }
+    if (this.recentScopedSubscribeAtMs.size >= 128) {
+      this.recentScopedSubscribeAtMs.clear();
+    }
+    this.recentScopedSubscribeAtMs.set(key, now);
+    return true;
+  }
+
+  private prewarmSubagentTimelineOnTap(
+    actualChildHost: string,
+    managedChildId: string | null,
+    directParentHost: string,
+    directParentAgent: string,
+    providerSubId: string | null
+  ): void {
+    if (this.bridge === null) {
+      return;
+    }
+    if (managedChildId !== null && managedChildId.trim().length > 0 && actualChildHost.trim().length > 0) {
+      if (this.isHostOnlineForHydration(actualChildHost)) {
+        this.bindScopedManagedSession(actualChildHost, managedChildId, false);
+      }
+      return;
+    }
+    const cleanHost = directParentHost.trim();
+    const cleanParent = directParentAgent.trim();
+    const cleanSub = providerSubId !== null ? providerSubId.trim() : '';
+    if (
+      cleanHost.length === 0 ||
+      cleanParent.length === 0 ||
+      cleanSub.length === 0 ||
+      !this.isHostOnlineForHydration(cleanHost)
+    ) {
+      return;
+    }
+    const key = `prov::${cleanHost}::${cleanParent}::${cleanSub}`;
+    if (!this.tryClaimScopedSubscribe(key, OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS, false)) {
+      return;
+    }
+    try {
+      this.bridge.openProviderSubagentTimeline(cleanHost, cleanParent, cleanSub);
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'prewarmSubagentTimelineOnTap failed', err as Object);
+    }
+  }
+
+  private cancelDeferredSidebarRefresh(): void {
+    if (this.deferredSidebarRefreshTimerId !== -1) {
+      clearTimeout(this.deferredSidebarRefreshTimerId);
+      this.deferredSidebarRefreshTimerId = -1;
+    }
+  }
+
+  private scheduleDeferredSidebarRefresh(): void {
+    this.cancelDeferredSidebarRefresh();
+    this.deferredSidebarRefreshTimerId = setTimeout((): void => {
+      this.deferredSidebarRefreshTimerId = -1;
+      if (!this.isAppInBackground) {
+        this.refreshSidebarAsync();
+      }
+    }, OrbitHarmonyStore.SIDEBAR_REFRESH_AFTER_SWITCH_MS);
+  }
+
+  public cancelSidebarSessionPrewarm(): void {
+    this.sidebarPrewarmGen += 1;
+    if (this.sidebarPrewarmTimerId !== -1) {
+      clearTimeout(this.sidebarPrewarmTimerId);
+      this.sidebarPrewarmTimerId = -1;
+    }
+  }
+
+  /**
+   * Passively warms the top visible sidebar sessions in Rust Core after the drawer opens:
+   * - Runs strictly off the ArkUI main thread (one job at a time) after a 140ms spring lead-in.
+   * - Warms local SQLite replica + `stage_cache` for up to 4 visible non-active sessions.
+   * - Sends bounded remote catchup ONLY for up to 3 online, idle (`!is_running`) sessions with a
+   *   60s cooldown so zero ongoing streaming traffic or active-pin churn is introduced (§3.3).
+   */
+  public scheduleSidebarSessionPrewarm(): void {
+    this.cancelSidebarSessionPrewarm();
+    if (this.bridge === null || this.isAppInBackground) {
+      return;
+    }
+    const gen = this.sidebarPrewarmGen;
+    this.sidebarPrewarmTimerId = setTimeout((): void => {
+      this.sidebarPrewarmTimerId = -1;
+      if (gen !== this.sidebarPrewarmGen || this.isAppInBackground || this.bridge === null) {
+        return;
+      }
+      if (this.shellStore.breakpoint === 'sm' && !this.shellStore.sidebarOpen) {
+        return;
+      }
+      const rows = this.fleetStore.sidebarRows;
+      if (rows.length === 0) {
+        return;
+      }
+      const targets: OrbitTimelinePrewarmTarget[] = [];
+      const seenKeys: Set<string> = new Set<string>();
+      let remoteBudget = OrbitHarmonyStore.SIDEBAR_PREWARM_MAX_REMOTE_IDLE_COUNT;
+      for (
+        let i = 0;
+        i < rows.length && targets.length < OrbitHarmonyStore.SIDEBAR_PREWARM_MAX_LOCAL_COUNT;
+        i += 1
+      ) {
+        const row = rows[i];
+        if (row.kind !== 'conv' || row.conv === null) {
+          continue;
+        }
+        const hostId = row.conv.host_id.trim();
+        const agent = row.conv.agent;
+        const agentId = agent.agent_id.trim();
+        if (hostId.length === 0 || agentId.length === 0 || agentId.startsWith('opt_')) {
+          continue;
+        }
+        if (!this.isNewSessionDraft && hostId === this.selectedHostId && agentId === this.selectedAgentId) {
+          continue;
+        }
+        const compKey = `${hostId}::${agentId}`;
+        if (seenKeys.has(compKey)) {
+          continue;
+        }
+        seenKeys.add(compKey);
+        const cached = this.stageStore.getSession(hostId, agentId);
+        if (
+          cached !== null &&
+          cached.stageRows.length > 0 &&
+          (agent.latest_seq === 0 || cached.latestSeq >= agent.latest_seq)
+        ) {
+          continue;
+        }
+        let fetchRemote = false;
+        if (
+          remoteBudget > 0 &&
+          !agent.is_running &&
+          agent.latest_seq > 0 &&
+          this.isHostOnlineForHydration(hostId)
+        ) {
+          const ttlKey = `sidebar::${compKey}`;
+          if (this.tryClaimScopedSubscribe(ttlKey, OrbitHarmonyStore.SIDEBAR_PREWARM_REMOTE_TTL_MS, false)) {
+            fetchRemote = true;
+            remoteBudget -= 1;
+          }
+        }
+        targets.push({
+          hostId: hostId,
+          agentId: agentId,
+          fetchRemote: fetchRemote
+        });
+      }
+      if (targets.length === 0) {
+        return;
+      }
+      void this.runSequentialAgentPrewarm(targets, (): boolean => {
+        if (gen !== this.sidebarPrewarmGen || this.isAppInBackground || this.bridge === null) {
+          return false;
+        }
+        return this.shellStore.breakpoint !== 'sm' || this.shellStore.sidebarOpen;
+      });
+    }, OrbitHarmonyStore.SIDEBAR_PREWARM_DELAY_MS);
+  }
+
+  private cancelActiveSessionSubagentPrewarm(): void {
+    this.activeSubagentPrewarmGen += 1;
+    if (this.activeSubagentPrewarmTimerId !== -1) {
+      clearTimeout(this.activeSubagentPrewarmTimerId);
+      this.activeSubagentPrewarmTimerId = -1;
+    }
+  }
+
+  /**
+   * When the active root session settles (idle), quietly pre-warms up to 3 most recent *settled*
+   * provider-native subagents (`only_if_empty = true`, 0 ongoing live `HostChanged` frames) and
+   * up to 3 *settled* managed child subagents so direct taps from `StageToolRow` open instantly.
+   */
+  private scheduleActiveSessionSubagentPrewarm(hostId: string, agentId: string): void {
+    const cleanHost = hostId.trim();
+    const cleanAgent = agentId.trim();
+    if (
+      this.bridge === null ||
+      this.isAppInBackground ||
+      this.isNetworkOffline ||
+      cleanHost.length === 0 ||
+      cleanAgent.length === 0
+    ) {
+      return;
+    }
+    const list = this.getScopedSubagentsForSession(cleanHost, cleanAgent);
+    if (list.length === 0) {
+      return;
+    }
+    let settledCount = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      if (isSubagentSettledStatus(list[i].status)) {
+        settledCount += 1;
+      }
+    }
+    if (settledCount === 0) {
+      return;
+    }
+    const sig = `${cleanHost}|${cleanAgent}|${list.length}|${settledCount}|${list[list.length - 1].id}|${list[list.length - 1].status}`;
+    if (sig === this.lastActiveSubagentPrewarmSig) {
+      return;
+    }
+    this.cancelActiveSessionSubagentPrewarm();
+    const gen = this.activeSubagentPrewarmGen;
+    this.activeSubagentPrewarmTimerId = setTimeout((): void => {
+      this.activeSubagentPrewarmTimerId = -1;
+      if (
+        gen !== this.activeSubagentPrewarmGen ||
+        this.bridge === null ||
+        this.isAppInBackground ||
+        this.isNetworkOffline ||
+        this.isNewSessionDraft ||
+        this.selectedHostId !== cleanHost ||
+        this.selectedAgentId !== cleanAgent
+      ) {
+        return;
+      }
+      if (this.currentAgent !== null && this.currentAgent.agent_id === cleanAgent && this.currentAgent.is_running) {
+        return;
+      }
+      const latestList = this.getScopedSubagentsForSession(cleanHost, cleanAgent);
+      if (latestList.length === 0) {
+        return;
+      }
+      this.lastActiveSubagentPrewarmSig = sig;
+      let warmedProvider = 0;
+      const managedTargets: OrbitTimelinePrewarmTarget[] = [];
+      for (let i = latestList.length - 1; i >= 0; i -= 1) {
+        const sub = latestList[i];
+        if (!isSubagentSettledStatus(sub.status)) {
+          continue;
+        }
+        const childId = sub.child_agent_id !== null ? sub.child_agent_id.trim() : '';
+        if (childId.length > 0) {
+          if (managedTargets.length >= OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_MAX_MANAGED_COUNT) {
+            continue;
+          }
+          const actualHost = resolveSubagentActualHostId(sub, cleanHost).trim();
+          if (actualHost.length === 0 || !this.isHostOnlineForHydration(actualHost)) {
+            continue;
+          }
+          const cached = this.stageStore.getSession(actualHost, childId);
+          if (
+            cached !== null &&
+            cached.stageRows.length > 0 &&
+            sub.last_seq > 0 &&
+            cached.latestSeq >= sub.last_seq
+          ) {
+            continue;
+          }
+          const ttlKey = `stage_sub_m::${actualHost}::${childId}`;
+          if (
+            this.tryClaimScopedSubscribe(
+              ttlKey,
+              OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_SETTLED_TTL_MS,
+              false
+            )
+          ) {
+            managedTargets.push({ hostId: actualHost, agentId: childId, fetchRemote: true });
+          }
+          continue;
+        }
+        if (warmedProvider >= OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_MAX_PROVIDER_COUNT) {
+          continue;
+        }
+        const provId = (
+          sub.provider_subagent_id !== undefined &&
+          sub.provider_subagent_id !== null &&
+          sub.provider_subagent_id.trim().length > 0
+        )
+          ? sub.provider_subagent_id.trim()
+          : sub.id.trim();
+        const parentHost = resolveSubagentDirectParentHostId(sub, cleanHost).trim();
+        const parentAgent = resolveSubagentDirectParentAgentId(sub, cleanAgent).trim();
+        if (
+          provId.length === 0 ||
+          parentHost.length === 0 ||
+          parentAgent.length === 0 ||
+          !this.isHostOnlineForHydration(parentHost)
+        ) {
+          continue;
+        }
+        const ttlKey = `prov::${parentHost}::${parentAgent}::${provId}`;
+        if (
+          !this.tryClaimScopedSubscribe(
+            ttlKey,
+            OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_SETTLED_TTL_MS,
+            false
+          )
+        ) {
+          warmedProvider += 1;
+          continue;
+        }
+        try {
+          this.bridge.prewarmProviderSubagentTimeline(parentHost, parentAgent, provId, true);
+          warmedProvider += 1;
+        } catch (err) {
+          orbitLogWarn('OrbitStore', 'scheduleActiveSessionSubagentPrewarm failed', err as Object);
+        }
+      }
+      if (managedTargets.length > 0) {
+        void this.runSequentialAgentPrewarm(managedTargets, (): boolean => {
+          return (
+            gen === this.activeSubagentPrewarmGen &&
+            !this.isAppInBackground &&
+            this.bridge !== null &&
+            this.selectedHostId === cleanHost &&
+            this.selectedAgentId === cleanAgent
+          );
+        });
+      }
+    }, OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_DELAY_MS);
+  }
+
+  private async runSequentialAgentPrewarm(
+    targets: readonly OrbitTimelinePrewarmTarget[],
+    shouldContinue: () => boolean
+  ): Promise<void> {
+    for (let i = 0; i < targets.length; i += 1) {
+      if (!shouldContinue() || this.bridge === null) {
+        return;
+      }
+      const target = targets[i];
+      try {
+        await this.bridge.prewarmAgentTimelineAsync(
+          target.hostId,
+          target.agentId,
+          target.fetchRemote,
+          true
+        );
+      } catch (_err) {
+        // Best-effort passive prewarm never surfaces errors to the user.
+      }
+    }
+  }
+
+  private prewarmCrewSubagentsForScope(rootHostId: string, rootAgentId: string): void {
+    const cleanRootHost = rootHostId.trim();
+    const cleanRootAgent = rootAgentId.trim();
+    if (cleanRootHost.length === 0 || cleanRootAgent.length === 0) {
+      return;
+    }
+    const list = this.getScopedSubagentsForSession(cleanRootHost, cleanRootAgent);
+    if (list.length > 0) {
+      this.prewarmCrewProviderSubagents(cleanRootHost, cleanRootAgent, list);
+    }
+  }
+
+  /**
+   * Silently pre-warms up to 4 provider-native subagents (using passive `only_if_empty` for
+   * settled entries so already-cached transcripts send zero wire traffic and never overwrite
+   * `active_provider_subagent`) AND up to 4 managed child subagents via off-thread
+   * `prewarmAgentTimelineAsync` (never touching `active_timeline_agent_id`).
+   */
+  public prewarmCrewProviderSubagents(
+    rootHostId: string,
+    rootAgentId: string,
+    subagents: SessionSubagentEntryDto[]
+  ): void {
+    const cleanRootHost = rootHostId.trim();
+    const cleanRootAgent = rootAgentId.trim();
+    if (
+      this.bridge === null ||
+      this.isNetworkOffline ||
+      cleanRootHost.length === 0 ||
+      cleanRootAgent.length === 0 ||
+      subagents.length === 0
+    ) {
+      return;
+    }
+    const prioritizedProvider: SessionSubagentEntryDto[] = [];
+    const prioritizedManaged: SessionSubagentEntryDto[] = [];
+    for (let i = 0; i < subagents.length; i += 1) {
+      const sub = subagents[i];
+      if (!isSubagentSettledStatus(sub.status)) {
+        if (sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0) {
+          prioritizedManaged.push(sub);
+        } else {
+          prioritizedProvider.push(sub);
+        }
+      }
+    }
+    for (let i = 0; i < subagents.length; i += 1) {
+      const sub = subagents[i];
+      if (isSubagentSettledStatus(sub.status)) {
+        if (sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0) {
+          prioritizedManaged.push(sub);
+        } else {
+          prioritizedProvider.push(sub);
+        }
+      }
+    }
+    let warmedProvider = 0;
+    for (
+      let i = 0;
+      i < prioritizedProvider.length && warmedProvider < OrbitHarmonyStore.CREW_PREWARM_MAX_PROVIDER_COUNT;
+      i += 1
+    ) {
+      const sub = prioritizedProvider[i];
+      const provId = (
+        sub.provider_subagent_id !== undefined &&
+        sub.provider_subagent_id !== null &&
+        sub.provider_subagent_id.trim().length > 0
+      )
+        ? sub.provider_subagent_id.trim()
+        : sub.id.trim();
+      const parentHost = resolveSubagentDirectParentHostId(sub, cleanRootHost).trim();
+      const parentAgent = resolveSubagentDirectParentAgentId(sub, cleanRootAgent).trim();
+      if (
+        provId.length === 0 ||
+        parentHost.length === 0 ||
+        parentAgent.length === 0 ||
+        !this.isHostOnlineForHydration(parentHost)
+      ) {
+        continue;
+      }
+      const isSettled = isSubagentSettledStatus(sub.status);
+      const key = `prov::${parentHost}::${parentAgent}::${provId}`;
+      const minInterval = isSettled
+        ? OrbitHarmonyStore.CREW_PREWARM_SETTLED_TTL_MS
+        : OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS;
+      if (!this.tryClaimScopedSubscribe(key, minInterval, false)) {
+        warmedProvider += 1;
+        continue;
+      }
+      try {
+        this.bridge.prewarmProviderSubagentTimeline(parentHost, parentAgent, provId, isSettled);
+        warmedProvider += 1;
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'prewarmCrewProviderSubagents failed', err as Object);
+      }
+    }
+
+    const managedTargets: OrbitTimelinePrewarmTarget[] = [];
+    for (
+      let i = 0;
+      i < prioritizedManaged.length && managedTargets.length < OrbitHarmonyStore.CREW_PREWARM_MAX_MANAGED_COUNT;
+      i += 1
+    ) {
+      const sub = prioritizedManaged[i];
+      const childId = sub.child_agent_id !== null ? sub.child_agent_id.trim() : '';
+      const actualHost = resolveSubagentActualHostId(sub, cleanRootHost).trim();
+      if (childId.length === 0 || actualHost.length === 0 || !this.isHostOnlineForHydration(actualHost)) {
+        continue;
+      }
+      const cached = this.stageStore.getSession(actualHost, childId);
+      if (
+        cached !== null &&
+        cached.stageRows.length > 0 &&
+        sub.last_seq > 0 &&
+        cached.latestSeq >= sub.last_seq
+      ) {
+        continue;
+      }
+      const isSettled = isSubagentSettledStatus(sub.status);
+      const key = `crew_m::${actualHost}::${childId}`;
+      const minInterval = isSettled
+        ? OrbitHarmonyStore.CREW_PREWARM_SETTLED_TTL_MS
+        : OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS;
+      if (!this.tryClaimScopedSubscribe(key, minInterval, false)) {
+        continue;
+      }
+      managedTargets.push({ hostId: actualHost, agentId: childId, fetchRemote: true });
+    }
+    if (managedTargets.length > 0) {
+      this.crewManagedPrewarmGen += 1;
+      const crewGen = this.crewManagedPrewarmGen;
+      void this.runSequentialAgentPrewarm(managedTargets, (): boolean => {
+        return crewGen === this.crewManagedPrewarmGen && !this.isAppInBackground && this.bridge !== null;
+      });
+    }
+  }
+
   /**
    * Subscribes once to a managed subagent or peer session and triggers an incremental stage fetch.
    * Returns the `@ObservedV2 OrbitStageSession` so views observe `session.commitRevision` directly
    * instead of re-opening timelines or copying all turns on every global revision (P1-4).
    */
-  public bindScopedManagedSession(hostId: string, agentId: string): OrbitStageSession | null {
+  public bindScopedManagedSession(
+    hostId: string,
+    agentId: string,
+    forceSubscribe: boolean = false
+  ): OrbitStageSession | null {
     const cleanHost = hostId.trim();
     const cleanAgent = agentId.trim();
     if (cleanHost.length === 0 || cleanAgent.length === 0) {
@@ -18143,14 +18864,33 @@ export class OrbitHarmonyStore {
     }
     const sess = this.stageStore.getOrCreateSession(cleanHost, cleanAgent);
     if (this.bridge !== null) {
-      try {
-        this.bridge.openAgentTimeline(cleanHost, cleanAgent);
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'openAgentTimeline failed for scoped session', err as Object);
+      const subKey = `managed::${cleanHost}::${cleanAgent}`;
+      const shouldSubscribe = this.tryClaimScopedSubscribe(
+        subKey,
+        OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS,
+        forceSubscribe
+      );
+      if (shouldSubscribe) {
+        const expectedGen = sess.generation;
+        this.bridge.openAgentTimelineAsync(cleanHost, cleanAgent).then((): void => {
+          if (this.bridge !== null && sess.generation === expectedGen) {
+            this.stageStore.fetchIncremental(sess, this.stageTailLimit()).catch((err: Object) => {
+              orbitLogWarn('OrbitStore', 'fetchIncremental failed for scoped session', err);
+            });
+          }
+        }).catch((err: Object): void => {
+          orbitLogWarn('OrbitStore', 'openAgentTimelineAsync failed for scoped session', err);
+          if (this.bridge !== null && sess.generation === expectedGen) {
+            this.stageStore.fetchIncremental(sess, this.stageTailLimit()).catch((fetchErr: Object) => {
+              orbitLogWarn('OrbitStore', 'fetchIncremental failed for scoped session', fetchErr);
+            });
+          }
+        });
+      } else if (sess.revision === 0) {
+        this.stageStore.fetchIncremental(sess, this.stageTailLimit()).catch((err: Object) => {
+          orbitLogWarn('OrbitStore', 'fetchIncremental failed for scoped session', err);
+        });
       }
-      this.stageStore.fetchIncremental(sess, 24).catch((err: Object) => {
-        orbitLogWarn('OrbitStore', 'fetchIncremental failed for scoped session', err);
-      });
     }
     return sess;
   }
@@ -18164,7 +18904,8 @@ export class OrbitHarmonyStore {
     directParentAgentId: string,
     providerSubagentId: string,
     fallbackPrompt: string | null = null,
-    subscribe: boolean = false
+    subscribe: boolean = false,
+    forceSubscribe: boolean = false
   ): string {
     const cleanHost = directParentHostId.trim();
     const cleanParent = directParentAgentId.trim();
@@ -18174,7 +18915,10 @@ export class OrbitHarmonyStore {
     }
     try {
       if (subscribe) {
-        this.bridge.openProviderSubagentTimeline(cleanHost, cleanParent, cleanSub);
+        const subKey = `prov::${cleanHost}::${cleanParent}::${cleanSub}`;
+        if (this.tryClaimScopedSubscribe(subKey, OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS, forceSubscribe)) {
+          this.bridge.openProviderSubagentTimeline(cleanHost, cleanParent, cleanSub);
+        }
       }
       const cleanFallback = fallbackPrompt !== null && fallbackPrompt.trim().length > 0
         ? fallbackPrompt.trim()

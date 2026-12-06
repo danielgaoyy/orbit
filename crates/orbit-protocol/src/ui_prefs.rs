@@ -20,6 +20,7 @@ pub fn canonical_cloud_pref_metric_key(key: &str) -> &str {
         "sidebarProjectSort" => "orbit.ui_pref.v2/sidebar_sort_mode",
         "sidebarThreadFilter" => "orbit.ui_pref.v2/sidebar_filter_mode",
         "activeTurnSendBehavior" => "orbit.ui_pref.v2/active_turn_send_behavior",
+        "stepDisplayMode" => "orbit.ui_pref.v2/step_display_mode",
         "coalesceExploration" => "orbit.ui_pref.v2/coalesce_exploration",
         "draftMode" | "draftModeUpdatedAtMs" => "orbit.ui_pref.v2/default_session_mode",
         "draftUseWorktree" => "orbit.ui_pref.v2/default_use_worktree",
@@ -88,6 +89,62 @@ impl<'de> Deserialize<'de> for ActiveTurnSendBehavior {
     {
         let raw = String::deserialize(deserializer)?;
         Ok(Self::from_lossy_str(&raw))
+    }
+}
+
+/// How outer thinking and tool-call step groups are expanded or collapsed in conversation stages.
+///
+/// Controls only the outer step-group container; inner long-list earlier-step folding (`fold_hint`)
+/// and individual tool/thinking detail drawers remain collapsed unless explicitly toggled by the
+/// user. Explicit per-group user toggles always override this mode, and trailing unrecovered
+/// failure groups (`auto_open_for_error`) stay expanded when settled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepDisplayMode {
+    /// Keep all outer step groups collapsed unless a trailing unrecovered failure occurs.
+    AlwaysCollapsed,
+    /// Auto-expand only the latest actively running outer step group; auto-collapse after a brief
+    /// debounce (~300ms) once settled, reply body text begins streaming, or a newer step group opens.
+    #[default]
+    ExpandActive,
+    /// Keep all outer step groups expanded by default (inner earlier-step fold & details stay closed).
+    AlwaysExpanded,
+}
+
+impl StepDisplayMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysCollapsed => "always_collapsed",
+            Self::ExpandActive => "expand_active",
+            Self::AlwaysExpanded => "always_expanded",
+        }
+    }
+
+    #[must_use]
+    pub fn from_lossy_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always_collapsed" | "alwayscollapsed" | "collapsed" => Some(Self::AlwaysCollapsed),
+            "expand_active" | "expandactive" | "active" | "auto" => Some(Self::ExpandActive),
+            "always_expanded" | "alwaysexpanded" | "expanded" => Some(Self::AlwaysExpanded),
+            _ => None,
+        }
+    }
+
+    /// Legacy boolean projection retained for mixed-version daemon/client synchronization.
+    #[must_use]
+    pub fn coalesces_exploration(self) -> bool {
+        !matches!(self, Self::AlwaysExpanded)
+    }
+}
+
+impl<'de> Deserialize<'de> for StepDisplayMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_lossy_str(&raw).unwrap_or_default())
     }
 }
 
@@ -205,6 +262,8 @@ pub struct ClientUiPrefsState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn_send_behavior: Option<TimedPref<ActiveTurnSendBehavior>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_display_mode: Option<TimedPref<StepDisplayMode>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coalesce_exploration: Option<TimedPref<bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_session_mode: Option<TimedPref<String>>,
@@ -271,6 +330,8 @@ pub struct ClientUiPreferencesView {
     pub thread_manual_order: BTreeMap<String, Vec<String>>,
 
     pub active_turn_send_behavior: ActiveTurnSendBehavior,
+    #[serde(default)]
+    pub step_display_mode: StepDisplayMode,
     pub coalesce_exploration: bool,
     pub default_session_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +390,8 @@ pub struct ClientUiPreferencesPatch {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn_send_behavior: Option<ActiveTurnSendBehavior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_display_mode: Option<StepDisplayMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coalesce_exploration: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -639,6 +702,27 @@ fn ts_map_has_newer(mine: &BTreeMap<String, i64>, other: &BTreeMap<String, i64>)
 }
 
 impl ClientUiPrefsState {
+    /// Resolves the canonical tri-state [`StepDisplayMode`], reconciling legacy `coalesce_exploration`
+    /// writes from older clients/daemons without letting stale `true` defaults clobber
+    /// [`StepDisplayMode::AlwaysCollapsed`].
+    #[must_use]
+    pub fn effective_step_display_mode(&self) -> StepDisplayMode {
+        match (&self.step_display_mode, &self.coalesce_exploration) {
+            (Some(mode), Some(legacy)) if legacy.updated_at_ms > mode.updated_at_ms => {
+                if !legacy.value {
+                    StepDisplayMode::AlwaysExpanded
+                } else if mode.value == StepDisplayMode::AlwaysExpanded {
+                    StepDisplayMode::ExpandActive
+                } else {
+                    mode.value
+                }
+            }
+            (Some(mode), _) => mode.value,
+            (None, Some(legacy)) if !legacy.value => StepDisplayMode::AlwaysExpanded,
+            (None, _) => StepDisplayMode::ExpandActive,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sidebar_sort_mode.is_none()
             && self.sidebar_filter_mode.is_none()
@@ -647,6 +731,7 @@ impl ClientUiPrefsState {
             && self.hidden_project_keys.is_empty()
             && self.thread_manual_order.is_empty()
             && self.active_turn_send_behavior.is_none()
+            && self.step_display_mode.is_none()
             && self.coalesce_exploration.is_none()
             && self.default_session_mode.is_none()
             && self.default_provider.is_none()
@@ -685,6 +770,7 @@ impl ClientUiPrefsState {
             self.active_turn_send_behavior
                 .as_ref()
                 .map(|v| v.updated_at_ms),
+            self.step_display_mode.as_ref().map(|v| v.updated_at_ms),
             self.coalesce_exploration.as_ref().map(|v| v.updated_at_ms),
             self.default_session_mode.as_ref().map(|v| v.updated_at_ms),
             self.default_provider.as_ref().map(|v| v.updated_at_ms),
@@ -907,11 +993,74 @@ impl ClientUiPrefsState {
             patch.active_turn_send_behavior,
             mark_general
         );
-        apply_scalar!(
-            coalesce_exploration,
-            patch.coalesce_exploration,
-            mark_general
-        );
+        if let Some(next_mode) = patch.step_display_mode {
+            let next_legacy = next_mode.coalesces_exploration();
+            if only_if_unset {
+                if self.step_display_mode.is_none() && self.coalesce_exploration.is_none() {
+                    self.step_display_mode = Some(TimedPref::new(next_mode, seed_ts));
+                    self.coalesce_exploration = Some(TimedPref::new(next_legacy, seed_ts));
+                    mask.mark_general();
+                }
+            } else {
+                let effective_before = self.effective_step_display_mode();
+                let mode_unset_or_diff = self
+                    .step_display_mode
+                    .as_ref()
+                    .is_none_or(|cur| cur.value != next_mode);
+                let legacy_diff = self
+                    .coalesce_exploration
+                    .as_ref()
+                    .is_none_or(|cur| cur.value != next_legacy);
+                if effective_before != next_mode || mode_unset_or_diff || legacy_diff {
+                    let prev_ts = match (
+                        self.step_display_mode.as_ref().map(|v| v.updated_at_ms),
+                        self.coalesce_exploration.as_ref().map(|v| v.updated_at_ms),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let next_ts = bump_ts(prev_ts, now_ms);
+                    self.step_display_mode = Some(TimedPref::new(next_mode, next_ts));
+                    self.coalesce_exploration = Some(TimedPref::new(next_legacy, next_ts));
+                    mask.mark_general();
+                }
+            }
+        } else if let Some(next_legacy) = patch.coalesce_exploration {
+            if only_if_unset {
+                if self.coalesce_exploration.is_none() && self.step_display_mode.is_none() {
+                    self.coalesce_exploration = Some(TimedPref::new(next_legacy, seed_ts));
+                    mask.mark_general();
+                }
+            } else {
+                let changed = self
+                    .coalesce_exploration
+                    .as_ref()
+                    .is_none_or(|cur| cur.value != next_legacy);
+                if changed {
+                    let prev_ts = match (
+                        self.step_display_mode.as_ref().map(|v| v.updated_at_ms),
+                        self.coalesce_exploration.as_ref().map(|v| v.updated_at_ms),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let next_ts = bump_ts(prev_ts, now_ms);
+                    self.coalesce_exploration = Some(TimedPref::new(next_legacy, next_ts));
+                    if !next_legacy {
+                        self.step_display_mode =
+                            Some(TimedPref::new(StepDisplayMode::AlwaysExpanded, next_ts));
+                    } else if self
+                        .step_display_mode
+                        .as_ref()
+                        .is_some_and(|cur| cur.value == StepDisplayMode::AlwaysExpanded)
+                    {
+                        self.step_display_mode =
+                            Some(TimedPref::new(StepDisplayMode::ExpandActive, next_ts));
+                    }
+                    mask.mark_general();
+                }
+            }
+        }
         apply_scalar!(
             default_session_mode,
             patch
@@ -1194,6 +1343,12 @@ impl ClientUiPrefsState {
             mask.mark_general();
         }
         if merge_opt_field(
+            &mut self.step_display_mode,
+            incoming.step_display_mode.as_ref(),
+        ) {
+            mask.mark_general();
+        }
+        if merge_opt_field(
             &mut self.coalesce_exploration,
             incoming.coalesce_exploration.as_ref(),
         ) {
@@ -1347,6 +1502,10 @@ impl ClientUiPrefsState {
                 other.active_turn_send_behavior.as_ref(),
             )
             || opt_has_newer(
+                self.step_display_mode.as_ref(),
+                other.step_display_mode.as_ref(),
+            )
+            || opt_has_newer(
                 self.coalesce_exploration.as_ref(),
                 other.coalesce_exploration.as_ref(),
             )
@@ -1473,6 +1632,7 @@ impl ClientUiPrefsState {
             .map(|(k, _)| k.clone())
             .collect();
 
+        let effective_step_mode = self.effective_step_display_mode();
         ClientUiPreferencesView {
             revision,
             updated_at_ms: self.max_updated_at_ms(),
@@ -1495,11 +1655,8 @@ impl ClientUiPrefsState {
                 .as_ref()
                 .map(|v| v.value)
                 .unwrap_or_default(),
-            coalesce_exploration: self
-                .coalesce_exploration
-                .as_ref()
-                .map(|v| v.value)
-                .unwrap_or(true),
+            step_display_mode: effective_step_mode,
+            coalesce_exploration: effective_step_mode.coalesces_exploration(),
             default_session_mode: self
                 .default_session_mode
                 .as_ref()
@@ -1679,6 +1836,20 @@ impl ClientUiPrefsState {
             push_legacy(
                 &mut out,
                 "activeTurnSendBehavior",
+                serde_json::json!(v.value.as_str()),
+                v.updated_at_ms,
+            );
+        }
+        if let Some(ref v) = self.step_display_mode {
+            push_v2(
+                &mut out,
+                "step_display_mode",
+                serde_json::json!(v.value.as_str()),
+                v.updated_at_ms,
+            );
+            push_legacy(
+                &mut out,
+                "stepDisplayMode",
                 serde_json::json!(v.value.as_str()),
                 v.updated_at_ms,
             );
@@ -2052,6 +2223,11 @@ impl ClientUiPrefsState {
                             ));
                         }
                     }
+                    "step_display_mode" => {
+                        if let Some(m) = value.as_str().and_then(StepDisplayMode::from_lossy_str) {
+                            incoming.step_display_mode = Some(TimedPref::new(m, ts));
+                        }
+                    }
                     "coalesce_exploration" => {
                         if let Some(b) = value.as_bool() {
                             incoming.coalesce_exploration = Some(TimedPref::new(b, ts));
@@ -2164,6 +2340,11 @@ impl ClientUiPrefsState {
                             ActiveTurnSendBehavior::from_lossy_str(s),
                             ts,
                         ));
+                    }
+                }
+                "stepDisplayMode" => {
+                    if let Some(m) = value.as_str().and_then(StepDisplayMode::from_lossy_str) {
+                        incoming.step_display_mode = Some(TimedPref::new(m, ts));
                     }
                 }
                 "coalesceExploration" => {
@@ -2391,6 +2572,139 @@ mod tests {
         assert_eq!(
             dst.to_view(2).sidebar_sort_mode,
             SidebarSortMode::Alphabetical
+        );
+    }
+
+    #[test]
+    fn step_display_mode_defaults_lossy_serde_and_legacy_coalesce_interop() {
+        // Default is ExpandActive with coalesce_exploration == true.
+        let empty = ClientUiPrefsState::default();
+        let empty_view = empty.to_view(1);
+        assert_eq!(empty_view.step_display_mode, StepDisplayMode::ExpandActive);
+        assert!(empty_view.coalesce_exploration);
+
+        // Lossy deserialization handles aliases and unknown future values safely.
+        assert_eq!(
+            serde_json::from_str::<StepDisplayMode>("\"collapsed\"").expect("collapsed"),
+            StepDisplayMode::AlwaysCollapsed
+        );
+        assert_eq!(
+            serde_json::from_str::<StepDisplayMode>("\"auto\"").expect("auto"),
+            StepDisplayMode::ExpandActive
+        );
+        assert_eq!(
+            serde_json::from_str::<StepDisplayMode>("\"expanded\"").expect("expanded"),
+            StepDisplayMode::AlwaysExpanded
+        );
+        assert_eq!(
+            serde_json::from_str::<StepDisplayMode>("\"future_mode\"").expect("unknown"),
+            StepDisplayMode::ExpandActive
+        );
+
+        // Existing user who explicitly disabled coalesce_exploration maps to AlwaysExpanded,
+        // and seed_only with default ExpandActive must NOT clobber their preference.
+        let mut legacy_expanded = ClientUiPrefsState::default();
+        legacy_expanded.apply_patch(
+            ClientUiPreferencesPatch {
+                coalesce_exploration: Some(false),
+                ..Default::default()
+            },
+            1000,
+            false,
+        );
+        legacy_expanded.apply_patch(
+            ClientUiPreferencesPatch {
+                step_display_mode: Some(StepDisplayMode::ExpandActive),
+                ..Default::default()
+            },
+            1000,
+            true,
+        );
+        assert_eq!(
+            legacy_expanded.to_view(1).step_display_mode,
+            StepDisplayMode::AlwaysExpanded
+        );
+        assert!(!legacy_expanded.to_view(1).coalesce_exploration);
+
+        // Explicit new-client write dominates legacy timestamp even on backward clock skew.
+        legacy_expanded.apply_patch(
+            ClientUiPreferencesPatch {
+                step_display_mode: Some(StepDisplayMode::AlwaysCollapsed),
+                ..Default::default()
+            },
+            500,
+            false,
+        );
+        let collapsed_view = legacy_expanded.to_view(2);
+        assert_eq!(
+            collapsed_view.step_display_mode,
+            StepDisplayMode::AlwaysCollapsed
+        );
+        assert!(collapsed_view.coalesce_exploration);
+
+        // Stale older client emitting coalesce_exploration=true at a higher timestamp
+        // must preserve AlwaysCollapsed instead of silently reverting to ExpandActive.
+        let mut stale_legacy = ClientUiPrefsState::default();
+        stale_legacy.apply_patch(
+            ClientUiPreferencesPatch {
+                coalesce_exploration: Some(true),
+                ..Default::default()
+            },
+            5000,
+            false,
+        );
+        let mut ab = legacy_expanded.clone();
+        ab.merge_from(&stale_legacy);
+        let mut ba = stale_legacy.clone();
+        ba.merge_from(&legacy_expanded);
+        assert_eq!(ab, ba);
+        assert_eq!(
+            ab.to_view(3).step_display_mode,
+            StepDisplayMode::AlwaysCollapsed
+        );
+
+        // Newer legacy client toggling coalesce_exploration=false switches view to AlwaysExpanded.
+        ab.apply_patch(
+            ClientUiPreferencesPatch {
+                coalesce_exploration: Some(false),
+                ..Default::default()
+            },
+            5000,
+            false,
+        );
+        assert_eq!(
+            ab.to_view(4).step_display_mode,
+            StepDisplayMode::AlwaysExpanded
+        );
+        assert!(!ab.to_view(4).coalesce_exploration);
+
+        // Newer legacy client toggling coalesce_exploration=true from AlwaysExpanded moves to ExpandActive.
+        ab.apply_patch(
+            ClientUiPreferencesPatch {
+                coalesce_exploration: Some(true),
+                ..Default::default()
+            },
+            5000,
+            false,
+        );
+        assert_eq!(
+            ab.to_view(5).step_display_mode,
+            StepDisplayMode::ExpandActive
+        );
+        assert!(ab.to_view(5).coalesce_exploration);
+
+        // Cloud preference roundtrip preserves AlwaysCollapsed & canonical metric key.
+        assert_eq!(
+            canonical_cloud_pref_metric_key("stepDisplayMode"),
+            "orbit.ui_pref.v2/step_display_mode"
+        );
+        let mut cloud_dst = ClientUiPrefsState::default();
+        for (k, v, ts) in legacy_expanded.to_cloud_pref_entries() {
+            cloud_dst.merge_cloud_pref_entry(&k, &v, ts);
+        }
+        assert_eq!(
+            cloud_dst.to_view(1).step_display_mode,
+            StepDisplayMode::AlwaysCollapsed
         );
     }
 }

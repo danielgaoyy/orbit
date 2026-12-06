@@ -76,6 +76,7 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
   baselineMaxSeq,
   isNetworkOffline,
   autoFoldCompleted,
+  stepDisplayMode,
   effectiveCwd,
   stageMaxContentWidthPx,
   hostArtifacts,
@@ -109,6 +110,7 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
   baselineMaxSeq: number;
   isNetworkOffline: boolean;
   autoFoldCompleted: boolean;
+  stepDisplayMode?: "always_collapsed" | "expand_active" | "always_expanded";
   effectiveCwd: string;
   stageMaxContentWidthPx: number | null;
   hostArtifacts: readonly ArtifactSummary[];
@@ -719,6 +721,7 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
               isNetworkOffline={isNetworkOffline}
               animatePromptEntrance={isFreshLivePrompt}
               autoFoldCompleted={autoFoldCompleted}
+              stepDisplayMode={stepDisplayMode}
               hostId={selectedHostId}
               cwd={effectiveCwd}
               agentId={selectedAgentId}

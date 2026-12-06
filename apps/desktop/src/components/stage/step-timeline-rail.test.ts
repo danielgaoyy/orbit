@@ -485,4 +485,229 @@ describe("StepTimelineRail deterministic earlier-step folding", () => {
     assert.doesNotMatch(html, /cmd_1\b/);
     assert.match(html, /cmd_15\b/);
   });
+
+  it("resolves tri-state stepDisplayMode, 300ms auto-collapse hold, manual overrides, and outer-only expansion", async () => {
+    const {
+      STEP_GROUP_AUTO_COLLAPSE_DELAY_MS,
+      TurnActivityDisclosure,
+      advanceStepAutoCollapseHoldState,
+      resolveStepGroupTargetExpanded,
+    } = await server.ssrLoadModule("/src/components/stage/stage-step-group.tsx");
+
+    assert.equal(STEP_GROUP_AUTO_COLLAPSE_DELAY_MS, 300);
+
+    // Default/explicit modes when untouched
+    assert.equal(
+      resolveStepGroupTargetExpanded({
+        stepDisplayMode: "always_collapsed",
+        defaultCollapsed: true,
+        userExpanded: null,
+        autoOpenForError: false,
+        isAutoExpandCandidate: true,
+        holdingAutoCollapse: false,
+      }),
+      false,
+    );
+    assert.equal(
+      resolveStepGroupTargetExpanded({
+        stepDisplayMode: "always_collapsed",
+        defaultCollapsed: true,
+        userExpanded: null,
+        autoOpenForError: true,
+        isAutoExpandCandidate: false,
+        holdingAutoCollapse: false,
+      }),
+      true,
+    );
+    assert.equal(
+      resolveStepGroupTargetExpanded({
+        stepDisplayMode: "expand_active",
+        defaultCollapsed: true,
+        userExpanded: null,
+        autoOpenForError: false,
+        isAutoExpandCandidate: true,
+        holdingAutoCollapse: false,
+      }),
+      true,
+    );
+    assert.equal(
+      resolveStepGroupTargetExpanded({
+        stepDisplayMode: "expand_active",
+        defaultCollapsed: true,
+        userExpanded: null,
+        autoOpenForError: false,
+        isAutoExpandCandidate: false,
+        holdingAutoCollapse: false,
+      }),
+      false,
+    );
+    assert.equal(
+      resolveStepGroupTargetExpanded({
+        stepDisplayMode: "expand_active",
+        defaultCollapsed: true,
+        userExpanded: null,
+        autoOpenForError: false,
+        isAutoExpandCandidate: false,
+        holdingAutoCollapse: true,
+      }),
+      true,
+    );
+    assert.equal(
+      resolveStepGroupTargetExpanded({
+        stepDisplayMode: "always_expanded",
+        defaultCollapsed: false,
+        userExpanded: null,
+        autoOpenForError: false,
+        isAutoExpandCandidate: false,
+        holdingAutoCollapse: false,
+      }),
+      true,
+    );
+
+    // Explicit manual overrides always win over automatic mode
+    assert.equal(
+      resolveStepGroupTargetExpanded({
+        stepDisplayMode: "expand_active",
+        defaultCollapsed: true,
+        userExpanded: false,
+        autoOpenForError: true,
+        isAutoExpandCandidate: true,
+        holdingAutoCollapse: true,
+      }),
+      false,
+    );
+    assert.equal(
+      resolveStepGroupTargetExpanded({
+        stepDisplayMode: "always_collapsed",
+        defaultCollapsed: true,
+        userExpanded: true,
+        autoOpenForError: false,
+        isAutoExpandCandidate: false,
+        holdingAutoCollapse: false,
+      }),
+      true,
+    );
+
+    // State machine: historical mount stays false (no cooldown), active -> settled enters hold,
+    // quick re-activation cancels hold, mode switch cancels hold immediately.
+    const initialSettled = {
+      scopeKey: "ag::0::0::1",
+      mode: "expand_active" as const,
+      wasCandidate: false,
+      holding: false,
+    };
+    assert.equal(
+      advanceStepAutoCollapseHoldState(initialSettled, "ag::0::0::1", "expand_active", false, null, false).holding,
+      false,
+    );
+    const active = advanceStepAutoCollapseHoldState(initialSettled, "ag::0::0::1", "expand_active", true, null, false);
+    assert.equal(active.wasCandidate, true);
+    assert.equal(active.holding, false);
+
+    const cooled = advanceStepAutoCollapseHoldState(active, "ag::0::0::1", "expand_active", false, null, false);
+    assert.equal(cooled.holding, true);
+
+    const reactivated = advanceStepAutoCollapseHoldState(cooled, "ag::0::0::1", "expand_active", true, null, false);
+    assert.equal(reactivated.holding, false);
+
+    const switchedMode = advanceStepAutoCollapseHoldState(active, "ag::0::0::1", "always_collapsed", false, null, false);
+    assert.equal(switchedMode.holding, false);
+
+    const userCollapsed = advanceStepAutoCollapseHoldState(active, "ag::0::0::1", "expand_active", false, false, false);
+    assert.equal(userCollapsed.holding, false);
+
+    // Outer-only SSR verification: 15-step active trailing group opens outer list under expand_active
+    // while keeping the earlier 7 steps folded inside.
+    const items: TimelineItemView[] = Array.from({ length: 15 }, (_, idx) =>
+      makeReadTool(idx + 1, `/repo/live_${idx + 1}.ts`),
+    );
+    const activeHtml = renderToStaticMarkup(
+      createElement(TurnActivityDisclosure, {
+        items,
+        isWorkActive: true,
+        isTrailingLatest: true,
+        liveLabel: "Reading files",
+        settledLabel: "Read 15 files",
+        summaryCounts: {
+          edited_file_count: 0,
+          created_file_count: 0,
+          command_count: 0,
+          read_file_count: 15,
+          search_count: 0,
+          subagent_count: 0,
+          mcp_server_count: 0,
+          other_tool_count: 0,
+          thought_count: 0,
+          narration_count: 0,
+          action_steps: 15,
+          total_steps: 15,
+          failed_count: 0,
+          denied_count: 0,
+          unrecovered_failure_count: 0,
+          additions: 0,
+          deletions: 0,
+        },
+        labelIncludesFailure: false,
+        defaultCollapsed: true,
+        stepDisplayMode: "expand_active",
+        autoOpenForError: false,
+        liveStartedAtMs: Date.now() - 2000,
+        cwd: "/repo",
+        agentId: "ag-expand-active",
+        turnIndex: 0,
+        turnAnchorSeq: 1,
+        workOrdinal: 0,
+        thinkingSignature: "",
+        getThinkingDurationMs: () => null,
+        holdViewport: (_a: unknown, apply: () => void) => apply(),
+      }),
+    );
+    assert.match(activeHtml, /Show 7 earlier steps/);
+    assert.doesNotMatch(activeHtml, /live_1\.ts/);
+    assert.match(activeHtml, /live_15\.ts/);
+
+    // Earlier (non-trailing) group stays closed on initial render under expand_active.
+    const earlierHtml = renderToStaticMarkup(
+      createElement(TurnActivityDisclosure, {
+        items,
+        isWorkActive: false,
+        isTrailingLatest: false,
+        liveLabel: "Reading files",
+        settledLabel: "Read 15 files",
+        summaryCounts: {
+          edited_file_count: 0,
+          created_file_count: 0,
+          command_count: 0,
+          read_file_count: 15,
+          search_count: 0,
+          subagent_count: 0,
+          mcp_server_count: 0,
+          other_tool_count: 0,
+          thought_count: 0,
+          narration_count: 0,
+          action_steps: 15,
+          total_steps: 15,
+          failed_count: 0,
+          denied_count: 0,
+          unrecovered_failure_count: 0,
+          additions: 0,
+          deletions: 0,
+        },
+        labelIncludesFailure: false,
+        defaultCollapsed: true,
+        stepDisplayMode: "expand_active",
+        autoOpenForError: false,
+        liveStartedAtMs: Date.now() - 5000,
+        cwd: "/repo",
+        agentId: "ag-expand-active-old",
+        turnIndex: 0,
+        turnAnchorSeq: 1,
+        workOrdinal: 0,
+        thinkingSignature: "",
+        getThinkingDurationMs: () => null,
+        holdViewport: (_a: unknown, apply: () => void) => apply(),
+      }),
+    );
+    assert.doesNotMatch(earlierHtml, /live_15\.ts/);
+  });
 });

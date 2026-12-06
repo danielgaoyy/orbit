@@ -50,6 +50,14 @@ export struct StageThinkingRow {
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
   private isRowAttached: boolean = false;
   private pulseRunning: boolean = false;
+  private reusePulseTimerId: number = -1;
+
+  private clearReusePulseTimer(): void {
+    if (this.reusePulseTimerId !== -1) {
+      clearTimeout(this.reusePulseTimerId);
+      this.reusePulseTimerId = -1;
+    }
+  }
 
   @Computed
   get effectiveActiveThinking(): boolean {
@@ -67,16 +75,30 @@ export struct StageThinkingRow {
   }
 
   aboutToReuse(): void {
+    this.clearReusePulseTimer();
     this.isRowAttached = this.hasThoughtText || this.effectiveActiveThinking;
-    this.syncPulseAnimation();
+    if (!this.isRowAttached || !this.effectiveActiveThinking || this.shellStore.reducedMotion) {
+      this.stopPulseAnimation(false);
+      return;
+    }
+    // Defer starting implicit animation out of `@ReusableV2` Measure/Layout reuse pass to avoid
+    // re-entrant `PipelineContext::FlushUITasks()` on active rows.
+    this.reusePulseTimerId = setTimeout((): void => {
+      this.reusePulseTimerId = -1;
+      if (this.isRowAttached) {
+        this.syncPulseAnimation();
+      }
+    }, 0);
   }
 
   aboutToRecycle(): void {
+    this.clearReusePulseTimer();
     this.isRowAttached = false;
     this.stopPulseAnimation(false);
   }
 
   aboutToDisappear(): void {
+    this.clearReusePulseTimer();
     this.isRowAttached = false;
     this.stopPulseAnimation(false);
   }
@@ -187,6 +209,17 @@ export struct StageThinkingRow {
     return formatElapsedDurationSec(Math.round(this.thoughtDurationMs / 1000));
   }
 
+  @Computed
+  get headerAccessibilityLabel(): Resource {
+    if (this.effectiveActiveThinking) {
+      return $r('app.string.stage_thinking_active');
+    }
+    if (this.settledDurationLabel.length > 0) {
+      return $r('app.string.stage_thought_for', this.settledDurationLabel);
+    }
+    return $r('app.string.stage_thought_about_it');
+  }
+
   @Builder
   private renderHeaderContent() {
     Stack({ alignContent: Alignment.Center }) {
@@ -195,11 +228,13 @@ export struct StageThinkingRow {
         iconSize: 13,
         iconColor: ORBIT_COLOR.fgMuted
       })
+        .accessibilityLevel('no')
     }
     .width(TRACE_ICON_SLOT_VP)
     .height(TRACE_ICON_SLOT_VP)
     .flexShrink(0)
     .opacity(this.effectiveActiveThinking && !this.shellStore.reducedMotion ? this.pulseOpacity : 1.0)
+    .accessibilityLevel('no')
 
     if (this.effectiveActiveThinking) {
       if (this.activeElapsedLabel.length > 0) {
@@ -250,6 +285,7 @@ export struct StageThinkingRow {
         slotSize: TRACE_ICON_SLOT_VP,
         iconColor: ORBIT_COLOR.fgMuted
       })
+        .accessibilityLevel('no')
     }
   }
 
@@ -267,6 +303,14 @@ export struct StageThinkingRow {
           .attributeModifier(THINKING_ROW_PRESS_BG_MOD)
           .hoverEffect(HoverEffect.Highlight)
           .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityText(this.headerAccessibilityLabel)
+          .accessibilityStateDescription(
+            this.item.detailExpanded
+              ? $r('app.string.a11y_state_expanded')
+              : $r('app.string.a11y_state_collapsed')
+          )
           .onClick((): void => {
             this.toggleExpanded();
           })
@@ -306,7 +350,6 @@ export struct StageThinkingRow {
           .width('100%')
           .padding({ left: 7 })
           .alignItems(HorizontalAlign.Start)
-          .transition(OrbitTheme.disclosureTransition(this.shellStore.reducedMotion))
         }
       }
       .alignItems(HorizontalAlign.Start)
@@ -317,6 +360,7 @@ export struct StageThinkingRow {
         this.syncPulseAnimation();
       })
       .onDisAppear((): void => {
+        this.clearReusePulseTimer();
         this.isRowAttached = false;
         this.stopPulseAnimation(false);
       })

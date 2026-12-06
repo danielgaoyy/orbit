@@ -29,7 +29,11 @@ export struct OrbitSidePanelTabContent {
   build() {
     Column() {
       if (this.tab.kind === 'review') {
-        OrbitScopedGitTabView({ tab: this.tab, scopeKey: this.scopeKey })
+        OrbitScopedGitTabView({
+          tab: this.tab,
+          scopeKey: this.scopeKey,
+          compactSheetMode: this.compactSheetMode
+        })
       } else if (this.tab.kind === 'files') {
         OrbitScopedFilesTabView({
           tab: this.tab,
@@ -48,7 +52,11 @@ export struct OrbitSidePanelTabContent {
       } else if (this.tab.kind === 'terminal') {
         OrbitScopedTerminalTabView({ tab: this.tab, scopeKey: this.scopeKey })
       } else if (this.tab.kind === 'board') {
-        OrbitScopedBoardTabView({ tab: this.tab, scopeKey: this.scopeKey })
+        OrbitScopedBoardTabView({
+          tab: this.tab,
+          scopeKey: this.scopeKey,
+          compactSheetMode: this.compactSheetMode
+        })
       } else if (this.tab.kind === 'side_question') {
         OrbitScopedSideQuestionTabView({
           tab: this.tab,

@@ -1,4 +1,5 @@
 import {
+  PendingPlanApprovalDto,
   QuestionItemDto,
   RouterRecommendationDto,
   nonBlankPath,
@@ -18,19 +19,17 @@ import {
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitButtonModifier,
   OrbitInputModifier,
-  OrbitInteractiveRowModifier,
   OrbitTextModifier,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
   orbitInputSubhead,
-  orbitInteractiveRowBg,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitSpinner, OrbitSpinnerTone, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import {
   handleOrbitHorizontalDidScroll,
   handleOrbitHorizontalScrollTouch,
@@ -40,6 +39,7 @@ import {
   OrbitCustomAnswerDraftModel,
   QuestionDraftCoordinator,
   areAllQuestionsAnswered,
+  clearQuestionOptionSelection,
   updateQuestionOptionSelection
 } from './DecisionDockLogic';
 import {
@@ -51,6 +51,7 @@ export {
   OrbitCustomAnswerDraftModel,
   QuestionDraftCoordinator,
   areAllQuestionsAnswered,
+  clearQuestionOptionSelection,
   updateQuestionOptionSelection
 };
 
@@ -63,7 +64,12 @@ export {
 
 const COLLAPSED_DIFF_PREVIEW_LINES: number = 12;
 const DECISION_NARROW_CARD_THRESHOLD_VP: number = 420;
+const CARD_SWITCH_COOLDOWN_MS: number = 250;
 const DEFAULT_ALLOWED_DECISIONS: string[] = ['allow', 'allow_always', 'deny'];
+const DECISION_OPTIONS_NESTED_SCROLL: NestedScrollOptions = {
+  scrollForward: NestedScrollMode.SELF_FIRST,
+  scrollBackward: NestedScrollMode.SELF_FIRST
+};
 
 type OrbitDecisionTone = 'primary' | 'secondary' | 'danger';
 
@@ -126,11 +132,6 @@ const DIFF_TOGGLE_BTN_MOD: OrbitButtonModifier = orbitButtonMeta(
   ORBIT_COLOR.accentPrimary,
   Color.Transparent
 );
-const COMMAND_EXPANDABLE_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
-  ORBIT_COLOR.code,
-  ORBIT_COLOR.subtleSurface,
-  true
-);
 const DIFF_ADDED_TEXT_MOD: OrbitTextModifier = orbitTextMono(ORBIT_COLOR.statusDirect);
 const DIFF_REMOVED_TEXT_MOD: OrbitTextModifier = orbitTextMono(ORBIT_COLOR.statusDanger);
 const DIFF_HUNK_TEXT_MOD: OrbitTextModifier = orbitTextMono(ORBIT_COLOR.fgMuted);
@@ -192,16 +193,18 @@ function chunkDecisionRows(items: OrbitDecisionActionItem[], perRow: number): Or
 struct CustomAnswerInputRow {
   @Param draft: OrbitCustomAnswerDraftModel = new OrbitCustomAnswerDraftModel('');
   @Param showSendButton: boolean = false;
+  @Param allowKeyboardSubmit: boolean = false;
   @Param isSubmitting: boolean = false;
-  @Param onSubmitSingle: () => void = () => {};
+  @Event onDraftTextChange: (val: string) => void = (_val: string): void => {};
+  @Event onFocusChange: (focused: boolean) => void = (_focused: boolean): void => {};
+  @Event onSubmitSingle: () => void = (): void => {};
 
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private isInputFocused: boolean = false;
 
   aboutToDisappear(): void {
     if (this.isInputFocused) {
       this.isInputFocused = false;
-      this.store.shellStore.setTextInputFocused(false);
+      this.onFocusChange(false);
     }
   }
 
@@ -228,18 +231,25 @@ struct CustomAnswerInputRow {
         .layoutWeight(1)
         .enabled(!this.isSubmitting)
         .onFocus((): void => {
-          this.isInputFocused = true;
-          this.store.shellStore.setTextInputFocused(true);
+          if (!this.isInputFocused) {
+            this.isInputFocused = true;
+            this.onFocusChange(true);
+          }
         })
         .onBlur((): void => {
-          this.isInputFocused = false;
-          this.store.shellStore.setTextInputFocused(false);
+          if (this.isInputFocused) {
+            this.isInputFocused = false;
+            this.onFocusChange(false);
+          }
         })
         .onChange((val: string): void => {
-          this.draft.text = val;
+          if (this.draft.text !== val) {
+            this.draft.text = val;
+          }
+          this.onDraftTextChange(val);
         })
         .onSubmit((): void => {
-          if (this.showSendButton && this.canSend) {
+          if ((this.showSendButton || this.allowKeyboardSubmit) && this.canSend) {
             this.onSubmitSingle();
           }
         })
@@ -367,10 +377,47 @@ struct DecisionQuestionOptionRow {
 struct DecisionPermissionButton {
   @Param @Require label: ResourceStr;
   @Param @Require buttonModifier: OrbitButtonModifier;
+  @Param tone: OrbitDecisionTone = 'primary';
+  @Param isDisabled: boolean = false;
+  @Param isLoading: boolean = false;
   @Event onChoose: () => void = () => {};
 
+  private labelColor(): ResourceColor {
+    if (this.tone === 'danger') {
+      return ORBIT_COLOR.statusDanger;
+    }
+    if (this.tone === 'secondary') {
+      return ORBIT_COLOR.fgPrimary;
+    }
+    return ORBIT_COLOR.onAccent;
+  }
+
+  private spinnerTone(): OrbitSpinnerTone {
+    if (this.tone === 'danger') {
+      return 'warning';
+    }
+    if (this.tone === 'secondary') {
+      return 'primary';
+    }
+    return 'onAccent';
+  }
+
   build() {
-    Button(this.label, { type: ButtonType.Normal, stateEffect: true })
+    Button({ type: ButtonType.Normal, stateEffect: true }) {
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        if (this.isLoading) {
+          OrbitSpinner({ spinnerSize: 13, tone: this.spinnerTone() })
+        }
+        Text(this.label)
+          .attributeModifier(orbitTextSubhead(this.labelColor(), FontWeight.Medium))
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .minFontSize(OrbitTokens.FONT_META)
+          .textAlign(TextAlign.Center)
+      }
+      .alignItems(VerticalAlign.Center)
+      .justifyContent(FlexAlign.Center)
+    }
       .attributeModifier(this.buttonModifier)
       .width('100%')
       .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
@@ -381,13 +428,12 @@ struct DecisionPermissionButton {
         bottom: OrbitTokens.SPACE_XS
       })
       .borderRadius(OrbitTokens.RADIUS_SM)
-      .labelStyle({
-        maxLines: 2,
-        overflow: TextOverflow.Ellipsis,
-        minFontSize: OrbitTokens.FONT_META
-      })
+      .opacity(this.isDisabled ? 0.65 : 1)
+      .enabled(!this.isDisabled)
       .onClick((): void => {
-        this.onChoose();
+        if (!this.isDisabled) {
+          this.onChoose();
+        }
       })
   }
 }
@@ -398,6 +444,7 @@ export struct StickyDecisionDock {
   @Param scopedHostId: string = '';
   @Param scopedAgentId: string = '';
   @Param scopedCwd: string = '';
+  @Param maxCardHeightVp: number = 0;
 
   @Local activeQueueIndex: number = 0;
   @Local sortedDecisionQueue: QueuedDecisionCard[] = [];
@@ -410,6 +457,9 @@ export struct StickyDecisionDock {
   @Local private stageStore: OrbitStageStore = orbitRuntime().stageStore;
 
   private readonly diffHScroller: Scroller = new Scroller();
+  private activeCardKey: string = '';
+  private activeCardChangedAtMs: number = 0;
+  private focusedInputCount: number = 0;
 
   private get effectiveHostId(): string {
     if (this.scopedSession !== null) {
@@ -444,12 +494,21 @@ export struct StickyDecisionDock {
     return `global:${this.fleetStore.selectedHostId}:${this.store.selectedAgentId}`;
   }
 
+  private get effectivePendingPlanApproval(): PendingPlanApprovalDto | null {
+    if (this.scopedSession !== null) {
+      return this.scopedSession.pendingPlanApproval;
+    }
+    return this.store.stagePendingPlanApproval;
+  }
+
   @Computed
   get effectiveDecisionSignal(): string {
+    const activePlan: PendingPlanApprovalDto | null = this.effectivePendingPlanApproval;
+    const planReqId: string = activePlan !== null ? activePlan.request_id : '';
     if (this.scopedSession !== null) {
-      return `scoped:${this.scopedSession.key}:${this.scopedSession.commitRevision}:${this.scopedSession.auxRevision}:${this.scopedSession.pendingPermissions.length}:${this.scopedSession.pendingQuestions.length}`;
+      return `scoped:${this.scopedSession.key}:${this.scopedSession.commitRevision}:${this.scopedSession.auxRevision}:${this.scopedSession.pendingPermissions.length}:${this.scopedSession.pendingQuestions.length}:${planReqId}`;
     }
-    return `global:${this.stageStore.activeRevision}:${this.stageStore.activeAuxRevision}`;
+    return `global:${this.stageStore.activeRevision}:${this.stageStore.activeAuxRevision}:${planReqId}`;
   }
 
   aboutToAppear(): void {
@@ -459,6 +518,58 @@ export struct StickyDecisionDock {
         this.store.shellStore.sidePanelWidthVp < DECISION_NARROW_CARD_THRESHOLD_VP) ||
       this.store.shellStore.windowWidthVp < DECISION_NARROW_CARD_THRESHOLD_VP;
     this.rebuildDecisionQueue();
+  }
+
+  aboutToDisappear(): void {
+    this.clearAllCustomInputFocus();
+  }
+
+  private handleCustomInputFocusChange(focused: boolean): void {
+    if (focused) {
+      this.focusedInputCount += 1;
+      if (this.focusedInputCount === 1) {
+        this.store.shellStore.setTextInputFocused(true);
+      }
+    } else if (this.focusedInputCount > 0) {
+      this.focusedInputCount -= 1;
+      if (this.focusedInputCount === 0) {
+        this.store.shellStore.setTextInputFocused(false);
+      }
+    }
+  }
+
+  private clearAllCustomInputFocus(): void {
+    if (this.focusedInputCount > 0) {
+      this.focusedInputCount = 0;
+      this.store.shellStore.setTextInputFocused(false);
+    }
+  }
+
+  private isWithinCardSwitchCooldown(): boolean {
+    return (
+      this.activeCardChangedAtMs > 0 &&
+      (Date.now() - this.activeCardChangedAtMs) < CARD_SWITCH_COOLDOWN_MS
+    );
+  }
+
+  private applyResolvedActiveCard(nextIndex: number): void {
+    const prevKey: string = this.activeCardKey;
+    const clampedIdx: number =
+      this.sortedDecisionQueue.length > 0
+        ? Math.max(0, Math.min(nextIndex, this.sortedDecisionQueue.length - 1))
+        : 0;
+    const nextKey: string =
+      this.sortedDecisionQueue.length > 0
+        ? this.sortedDecisionQueue[clampedIdx].key
+        : '';
+    this.activeQueueIndex = clampedIdx;
+    if (nextKey !== prevKey) {
+      this.activeCardKey = nextKey;
+      this.isPreviewExpanded = false;
+      this.isDiffExpanded = false;
+      this.resetDiffHorizontalScroll();
+      this.activeCardChangedAtMs = nextKey.length > 0 ? Date.now() : 0;
+    }
   }
 
   @Monitor(
@@ -495,16 +606,20 @@ export struct StickyDecisionDock {
       this.effectiveAgentId
     );
     if (matched >= 0) {
-      this.activeQueueIndex = matched;
+      this.applyResolvedActiveCard(matched);
       this.store.clearPendingDecisionFocus();
     }
   }
 
   @Monitor('effectiveScopeKey')
   onSessionScopeChanged(_mon: IMonitor): void {
+    this.clearAllCustomInputFocus();
     this.activeQueueIndex = 0;
+    this.activeCardKey = '';
+    this.activeCardChangedAtMs = 0;
     this.isPreviewExpanded = false;
     this.isDiffExpanded = false;
+    this.resetDiffHorizontalScroll();
     // NEVER clear `this.store.questionDrafts` on session switch so in-flight or failed answers
     // from another session survive switching A -> B -> A (R4-10).
     this.rebuildDecisionQueue();
@@ -529,8 +644,21 @@ export struct StickyDecisionDock {
     const qs = this.scopedSession !== null
       ? this.scopedSession.pendingQuestions
       : this.store.pendingQuestions;
+    const activePlan: PendingPlanApprovalDto | null = this.effectivePendingPlanApproval;
+    const activePlanReqId: string = activePlan !== null ? activePlan.request_id : '';
     for (let i = 0; i < perms.length; i++) {
       const perm = perms[i];
+      // Defense-in-depth P0-03: plan-approval items are owned exclusively by `PlanReviewCard`.
+      // `OrbitStageStore.applyPendingPermissions` strips `dto.plan_approval` on ingest; also guard
+      // against matching active `pendingPlanApproval.request_id` or `plan_approval` item metadata.
+      if (
+        (activePlanReqId.length > 0 && perm.requestId === activePlanReqId) ||
+        perm.itemType === 'plan_approval' ||
+        perm.kind === 'plan_approval' ||
+        (perm.detail !== null && perm.detail.kind === 'plan_approval')
+      ) {
+        continue;
+      }
       combined.push({
         key: `perm_${perm.requestId.length > 0 ? perm.requestId : perm.seq}`,
         kind: 'permission',
@@ -554,6 +682,25 @@ export struct StickyDecisionDock {
     }
     combined.sort((a: QueuedDecisionCard, b: QueuedDecisionCard) => a.seq - b.seq);
     this.sortedDecisionQueue = combined;
+
+    let resolvedIdx: number = this.activeQueueIndex;
+    if (combined.length === 0) {
+      resolvedIdx = 0;
+    } else if (this.activeCardKey.length > 0) {
+      let foundIdx: number = -1;
+      for (let i = 0; i < combined.length; i++) {
+        if (combined[i].key === this.activeCardKey) {
+          foundIdx = i;
+          break;
+        }
+      }
+      resolvedIdx = foundIdx >= 0
+        ? foundIdx
+        : Math.max(0, Math.min(this.activeQueueIndex, combined.length - 1));
+    } else {
+      resolvedIdx = Math.max(0, Math.min(this.activeQueueIndex, combined.length - 1));
+    }
+    this.applyResolvedActiveCard(resolvedIdx);
 
     // Prune resolved non-in-flight drafts ONLY within the current scope (R4-10).
     this.store.questionDrafts.pruneResolvedInScope(scope, activeQuestionIds);
@@ -632,6 +779,89 @@ export struct StickyDecisionDock {
   }
 
   @Computed
+  get isActivePermissionPreviewExpandable(): boolean {
+    const preview: string = this.activePermissionPreview;
+    if (preview.length > 100) {
+      return true;
+    }
+    return preview.indexOf('\n') >= 0 && preview.split('\n').length > 3;
+  }
+
+  @Computed
+  get isActivePermissionResolving(): boolean {
+    const rev: number = this.store.resolvingPermissionKeysRevision;
+    if (rev < 0) {
+      return false;
+    }
+    const card: QueuedDecisionCard | null = this.activeCard;
+    if (card === null || card.kind !== 'permission' || card.item.requestId.length === 0) {
+      return false;
+    }
+    return this.store.isPermissionResolving(
+      this.effectiveHostId,
+      this.effectiveAgentId,
+      card.item.requestId
+    );
+  }
+
+  @Computed
+  get activePermissionResolvingDecision(): string {
+    const rev: number = this.store.resolvingPermissionKeysRevision;
+    if (rev < 0) {
+      return '';
+    }
+    const card: QueuedDecisionCard | null = this.activeCard;
+    if (card === null || card.kind !== 'permission' || card.item.requestId.length === 0) {
+      return '';
+    }
+    return this.store.getResolvingPermissionDecision(
+      this.effectiveHostId,
+      this.effectiveAgentId,
+      card.item.requestId
+    );
+  }
+
+  private resolvePermissionBodyMaxHeight(perm: OrbitTimelineItemModel, isDiff: boolean): number {
+    const kbOpen: boolean = this.store.keyboardHeightVp > 0;
+    const defaultMax: number = isDiff
+      ? (kbOpen ? 116 : 220)
+      : (kbOpen ? 104 : 200);
+    if (this.maxCardHeightVp <= 0) {
+      return defaultMax;
+    }
+    const layout: OrbitPermissionActionLayout = this.activePermissionActionLayout;
+    const actionRows: number = (layout.primary !== null ? 1 : 0) + layout.rows.length;
+    const hasBanner: boolean =
+      this.activeRouterRecommendation !== null || perm.guardianAssessment !== null;
+    const chromeVp: number =
+      96 +
+      (hasBanner ? 58 : 0) +
+      actionRows * 56 +
+      (isDiff ? 84 : 52);
+    return Math.min(defaultMax, Math.max(56, Math.floor(this.maxCardHeightVp - chromeVp)));
+  }
+
+  private resolveQuestionBodyMaxHeight(hasSubmitButton: boolean): number {
+    const kbOpen: boolean = this.store.keyboardHeightVp > 0;
+    const defaultMax: number = kbOpen ? 156 : 320;
+    if (this.maxCardHeightVp <= 0) {
+      return defaultMax;
+    }
+    const chromeVp: number = hasSubmitButton ? 148 : 92;
+    return Math.min(defaultMax, Math.max(72, Math.floor(this.maxCardHeightVp - chromeVp)));
+  }
+
+  private resolveQuestionOptionsMaxHeight(hasSubmitButton: boolean): number {
+    const kbOpen: boolean = this.store.keyboardHeightVp > 0;
+    const defaultMax: number = kbOpen ? 116 : 224;
+    if (this.maxCardHeightVp <= 0) {
+      return defaultMax;
+    }
+    const bodyMax: number = this.resolveQuestionBodyMaxHeight(hasSubmitButton);
+    return Math.min(defaultMax, Math.max(64, bodyMax - 76));
+  }
+
+  @Computed
   get activePermissionActionLayout(): OrbitPermissionActionLayout {
     const card: QueuedDecisionCard | null = this.activeCard;
     if (card === null || card.kind !== 'permission') {
@@ -700,7 +930,7 @@ export struct StickyDecisionDock {
 
   private resetDiffHorizontalScroll(): void {
     try {
-      this.diffHScroller.scrollEdge(Edge.Start);
+      this.diffHScroller.scrollTo({ xOffset: 0, yOffset: 0 });
     } catch (_err) {
       // Scroller may not be attached yet when diff preview is hidden.
     }
@@ -749,16 +979,30 @@ export struct StickyDecisionDock {
   }
 
   private selectOption(reqId: string, q: QuestionItemDto, opt: string): void {
-    this.store.questionDrafts.selectOption(this.currentScopePrefix(), reqId, q, opt);
+    this.store.questionDrafts.selectOption(this.currentScopePrefix(), reqId, q, opt, true);
     this.store.triggerHapticPreset('selection');
   }
 
   private resolveActivePermission(decision: string): void {
-    dismissHarmonyKeyboard(this.getUIContext());
+    if (this.isWithinCardSwitchCooldown()) {
+      return;
+    }
     const card: QueuedDecisionCard | null = this.activeCard;
     if (card === null || card.kind !== 'permission' || card.item.requestId.length === 0) {
       return;
     }
+    const rev: number = this.store.resolvingPermissionKeysRevision;
+    if (
+      rev >= 0 &&
+      this.store.isPermissionResolving(
+        this.effectiveHostId,
+        this.effectiveAgentId,
+        card.item.requestId
+      )
+    ) {
+      return;
+    }
+    dismissHarmonyKeyboard(this.getUIContext());
     this.store.resolvePermission(
       card.item.requestId,
       decision,
@@ -768,6 +1012,9 @@ export struct StickyDecisionDock {
   }
 
   private submitActiveQuestionForm(): void {
+    if (this.isWithinCardSwitchCooldown()) {
+      return;
+    }
     const card: QueuedDecisionCard | null = this.activeCard;
     if (card === null || card.kind !== 'question') {
       return;
@@ -790,17 +1037,10 @@ export struct StickyDecisionDock {
     return item.title.length > 0 ? item.title : '';
   }
 
-  private submitSingleCustomAnswer(reqId: string, qId: string): void {
-    const draft = this.getOrCreateCustomDraft(reqId, qId);
-    const custom = draft.text.trim();
-    if (reqId.length === 0 || custom.length === 0) {
+  private submitQuestionForm(req: OrbitTimelineItemModel): void {
+    if (this.isWithinCardSwitchCooldown() || this.isActiveQuestionSubmitting) {
       return;
     }
-    dismissHarmonyKeyboard(this.getUIContext());
-    void this.submitQuestionAnswer(reqId, [[custom]]);
-  }
-
-  private submitQuestionForm(req: OrbitTimelineItemModel): void {
     const matrix = this.store.questionDrafts.buildFormAnswers(
       this.currentScopePrefix(),
       req.requestId,
@@ -809,6 +1049,7 @@ export struct StickyDecisionDock {
     if (matrix === null) {
       return;
     }
+    this.clearAllCustomInputFocus();
     dismissHarmonyKeyboard(this.getUIContext());
     void this.submitQuestionAnswer(req.requestId, matrix);
   }
@@ -853,10 +1094,7 @@ export struct StickyDecisionDock {
             return;
           }
           dismissHarmonyKeyboard(this.getUIContext());
-          this.activeQueueIndex = (this.activeIndex - 1 + total) % total;
-          this.isPreviewExpanded = false;
-          this.isDiffExpanded = false;
-          this.resetDiffHorizontalScroll();
+          this.applyResolvedActiveCard((this.activeIndex - 1 + total) % total);
           this.store.triggerHapticPreset('selection');
         })
 
@@ -879,10 +1117,7 @@ export struct StickyDecisionDock {
             return;
           }
           dismissHarmonyKeyboard(this.getUIContext());
-          this.activeQueueIndex = (this.activeIndex + 1) % total;
-          this.isPreviewExpanded = false;
-          this.isDiffExpanded = false;
-          this.resetDiffHorizontalScroll();
+          this.applyResolvedActiveCard((this.activeIndex + 1) % total);
           this.store.triggerHapticPreset('selection');
         })
       }
@@ -911,7 +1146,7 @@ export struct StickyDecisionDock {
   }
 
   @Builder
-  private renderPermissionDiffPreview(diff: PermissionDiffPreviewData) {
+  private renderPermissionDiffPreview(perm: OrbitTimelineItemModel, diff: PermissionDiffPreviewData) {
     Column({ space: OrbitTokens.SPACE_XS }) {
       Row({ space: OrbitTokens.SPACE_XS }) {
         SymbolGlyph($r('sys.symbol.doc_text_on_doc_text'))
@@ -1005,8 +1240,8 @@ export struct StickyDecisionDock {
           handleOrbitHorizontalScrollTouch(event, this.diffHScroller);
         })
         .onWillScroll(
-          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-            handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.diffHScroller);
+          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+            return handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.diffHScroller);
           }
         )
         .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
@@ -1015,7 +1250,7 @@ export struct StickyDecisionDock {
       }
       .align(Alignment.TopStart)
       .width('100%')
-      .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 140 : 220 })
+      .constraintSize({ maxHeight: this.resolvePermissionBodyMaxHeight(perm, true) })
       .scrollBar(BarState.Auto)
       .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
 
@@ -1133,7 +1368,13 @@ export struct StickyDecisionDock {
           .flexShrink(0)
 
         Column({ space: OrbitTokens.SPACE_MICRO }) {
-          Text(`Guardian · ${perm.guardianAssessment.risk_level} risk (${perm.guardianAssessment.decision})`)
+          Text(
+            $r(
+              'app.string.decision_guardian_banner',
+              perm.guardianAssessment.risk_level,
+              perm.guardianAssessment.decision
+            )
+          )
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
           if (perm.guardianAssessment.reason.trim().length > 0) {
             Text(perm.guardianAssessment.reason.trim())
@@ -1159,7 +1400,7 @@ export struct StickyDecisionDock {
   }
 
   @Builder
-  private renderQuestionOptionsList(reqId: string, qItem: OrbitTimelineItemModel, q: QuestionItemDto) {
+  private renderQuestionOptionsList(reqId: string, q: QuestionItemDto) {
     Column({ space: OrbitTokens.SPACE_XS }) {
       ForEach(
         q.options,
@@ -1172,15 +1413,14 @@ export struct StickyDecisionDock {
             isSelected: this.isOptionSelected(reqId, q.id, opt),
             isSubmitting: this.isActiveQuestionSubmitting,
             onSelectOption: (): void => {
-              if (reqId.length === 0 || this.isActiveQuestionSubmitting) {
+              if (
+                reqId.length === 0 ||
+                this.isActiveQuestionSubmitting ||
+                this.isWithinCardSwitchCooldown()
+              ) {
                 return;
               }
-              if (!q.is_multi_select && qItem.questions.length === 1) {
-                dismissHarmonyKeyboard(this.getUIContext());
-                void this.submitQuestionAnswer(reqId, [[opt]]);
-              } else {
-                this.selectOption(reqId, q, opt);
-              }
+              this.selectOption(reqId, q, opt);
             }
           })
         },
@@ -1259,8 +1499,8 @@ export struct StickyDecisionDock {
       this.renderRecommendationBanner(perm)
 
       if (this.activePermissionDiff !== null) {
-        this.renderPermissionDiffPreview(this.activePermissionDiff)
-      } else if (this.activePermissionPreview.length > 100) {
+        this.renderPermissionDiffPreview(perm, this.activePermissionDiff)
+      } else if (this.isActivePermissionPreviewExpandable) {
         Column({ space: OrbitTokens.SPACE_XS }) {
           if (this.isPreviewExpanded) {
             Scroll() {
@@ -1271,7 +1511,7 @@ export struct StickyDecisionDock {
             }
             .align(Alignment.TopStart)
             .width('100%')
-            .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 120 : 200 })
+            .constraintSize({ maxHeight: this.resolvePermissionBodyMaxHeight(perm, false) })
             .scrollBar(BarState.Auto)
             .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
           } else {
@@ -1283,30 +1523,53 @@ export struct StickyDecisionDock {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
 
-          Text(
+          Button({ type: ButtonType.Normal, stateEffect: true }) {
+            Row() {
+              Text(
+                this.isPreviewExpanded
+                  ? $r('app.string.decision_collapse_command')
+                  : $r('app.string.decision_inspect_command')
+              )
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            .justifyContent(FlexAlign.Start)
+          }
+          .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({
+            left: OrbitTokens.SPACE_XS,
+            right: OrbitTokens.SPACE_XS,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
+          .borderRadius(OrbitTokens.RADIUS_XS)
+          .attributeModifier(DIFF_TOGGLE_BTN_MOD)
+          .accessibilityStateDescription(
             this.isPreviewExpanded
-              ? $r('app.string.common_showLess')
-              : $r('app.string.decision_inspect_full_command')
+              ? $r('app.string.a11y_state_expanded')
+              : $r('app.string.a11y_state_collapsed')
           )
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
+          .onClick((): void => {
+            OrbitTheme.animateDisclosure(
+              this.getUIContext(),
+              this.store.shellStore.reducedMotion,
+              (): void => {
+                this.isPreviewExpanded = !this.isPreviewExpanded;
+              }
+            );
+            this.store.triggerHapticPreset('selection');
+          })
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
         .padding(OrbitTokens.SPACE_SM)
+        .backgroundColor(ORBIT_COLOR.code)
         .borderRadius(OrbitTokens.RADIUS_SM)
-        .attributeModifier(COMMAND_EXPANDABLE_BG_MOD)
         .clip(true)
-        .accessibilityGroup(true)
-        .onClick((): void => {
-          OrbitTheme.animateDisclosure(
-            this.getUIContext(),
-            this.store.shellStore.reducedMotion,
-            (): void => {
-              this.isPreviewExpanded = !this.isPreviewExpanded;
-            }
-          );
-          this.store.triggerHapticPreset('selection');
-        })
       } else {
         Column() {
           Text(
@@ -1333,6 +1596,12 @@ export struct StickyDecisionDock {
           DecisionPermissionButton({
             label: this.activePermissionActionLayout.primary.label,
             buttonModifier: this.activePermissionActionLayout.primary.modifier,
+            tone: this.activePermissionActionLayout.primary.tone,
+            isDisabled: this.isActivePermissionResolving,
+            isLoading:
+              this.isActivePermissionResolving &&
+              this.activePermissionResolvingDecision ===
+                this.activePermissionActionLayout.primary.decision,
             onChoose: (): void => {
               const primaryAct: OrbitDecisionActionItem | null =
                 this.activePermissionActionLayout.primary;
@@ -1354,6 +1623,11 @@ export struct StickyDecisionDock {
                     DecisionPermissionButton({
                       label: act.label,
                       buttonModifier: act.modifier,
+                      tone: act.tone,
+                      isDisabled: this.isActivePermissionResolving,
+                      isLoading:
+                        this.isActivePermissionResolving &&
+                        this.activePermissionResolvingDecision === act.decision,
                       onChoose: (): void => {
                         this.resolveActivePermission(act.decision);
                       }
@@ -1378,6 +1652,7 @@ export struct StickyDecisionDock {
     .padding(OrbitTokens.SPACE_MD)
     .borderRadius(OrbitTokens.RADIUS_XL)
     .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
+    .onTouch((_ev: TouchEvent): void => {})
     .onAreaChange((_oldArea: Area, newArea: Area): void => {
       this.updateCardWidthBucket(newArea);
     })
@@ -1430,24 +1705,39 @@ export struct StickyDecisionDock {
                   .width('100%')
 
                 if (q.options.length <= 6) {
-                  this.renderQuestionOptionsList(qItem.requestId, qItem, q)
+                  this.renderQuestionOptionsList(qItem.requestId, q)
                 } else {
                   Scroll() {
-                    this.renderQuestionOptionsList(qItem.requestId, qItem, q)
+                    this.renderQuestionOptionsList(qItem.requestId, q)
                   }
                   .align(Alignment.TopStart)
-                  .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 140 : 224 })
+                  .constraintSize({
+                    maxHeight: this.resolveQuestionOptionsMaxHeight(qItem.questions.length > 0)
+                  })
                   .scrollBar(BarState.Auto)
-                  .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+                  .nestedScroll(DECISION_OPTIONS_NESTED_SCROLL)
                   .width('100%')
                 }
 
                 CustomAnswerInputRow({
                   draft: this.getOrCreateCustomDraft(qItem.requestId, q.id),
-                  showSendButton: !q.is_multi_select && qItem.questions.length === 1,
+                  showSendButton: false,
+                  allowKeyboardSubmit: qItem.questions.length === 1 && !q.is_multi_select,
                   isSubmitting: this.isActiveQuestionSubmitting,
+                  onDraftTextChange: (val: string): void => {
+                    if (!q.is_multi_select && val.trim().length > 0) {
+                      this.store.questionDrafts.clearOptionsForQuestion(
+                        this.currentScopePrefix(),
+                        qItem.requestId,
+                        q.id
+                      );
+                    }
+                  },
+                  onFocusChange: (focused: boolean): void => {
+                    this.handleCustomInputFocusChange(focused);
+                  },
                   onSubmitSingle: (): void => {
-                    this.submitSingleCustomAnswer(qItem.requestId, q.id);
+                    this.submitActiveQuestionForm();
                   }
                 })
               }
@@ -1463,12 +1753,14 @@ export struct StickyDecisionDock {
       }
       .align(Alignment.TopStart)
       .width('100%')
-      .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 180 : 320 })
+      .constraintSize({
+        maxHeight: this.resolveQuestionBodyMaxHeight(qItem.questions.length > 0)
+      })
       .scrollBar(BarState.Auto)
       .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
 
-      // Pinned Submit CTA at bottom
-      if (qItem.questions.length === 1 && qItem.questions[0].is_multi_select) {
+      // Pinned Submit CTA at bottom (consistent select-then-submit for single & multi questions)
+      if (qItem.questions.length === 1) {
         this.renderQuestionSubmitButton($r('app.string.decision_submit_selection'))
       } else if (qItem.questions.length > 1) {
         this.renderQuestionSubmitButton($r('app.string.decision_submit_answers'))
@@ -1479,6 +1771,7 @@ export struct StickyDecisionDock {
     .padding(OrbitTokens.SPACE_MD)
     .borderRadius(OrbitTokens.RADIUS_XL)
     .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
+    .onTouch((_ev: TouchEvent): void => {})
     .onAreaChange((_oldArea: Area, newArea: Area): void => {
       this.updateCardWidthBucket(newArea);
     })
@@ -1495,11 +1788,12 @@ export struct StickyDecisionDock {
       }
       .width('100%')
       .alignItems(HorizontalAlign.Center)
+      .hitTestBehavior(HitTestMode.Transparent)
       .padding({
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
         top: OrbitTokens.SPACE_SM,
-        bottom: OrbitTokens.SPACE_XS
+        bottom: 0
       })
     }
   }

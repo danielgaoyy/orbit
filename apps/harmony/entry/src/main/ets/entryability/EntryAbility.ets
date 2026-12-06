@@ -5,6 +5,8 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection } from '@kit.NetworkKit';
+import { initPromptImageDiskCache } from '../components/stage/OrbitPromptImageCache';
+import { clearStageHostContext } from '../components/stage/RichMarkdownView';
 import { parseOrbitOpenDeepLink } from '../model/OrbitDeepLink';
 import { OrbitHarmonyStore } from '../model/OrbitHarmonyStore';
 import { OrbitHuksMasterKey, OrbitMasterKeyResult } from '../model/OrbitHuksMasterKey';
@@ -14,7 +16,8 @@ import { OrbitPreferencesStore } from '../model/OrbitPreferences';
 import {
   orbitApplyWindowSystemBars,
   orbitBindThemeApplicationContext,
-  orbitBindThemeWindow
+  orbitBindThemeWindow,
+  resetCachedWindowDensityPx
 } from '../model/OrbitWindowTheme';
 import { ORBIT_DEFAULT_THEME, OrbitTokens } from '../theme/OrbitTokens';
 
@@ -263,6 +266,11 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       orbitLogWarn('OrbitEntry', 'Color mode / preferences setup warning', err as Object);
     }
+    try {
+      initPromptImageDiskCache(this.context.cacheDir);
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'Prompt image disk cache init warning', err as Object);
+    }
     OrbitPerfProbe.mark('cold.prefs_ready');
 
     const dbPath = `${this.context.databaseDir}/orbit_harmony_v2.sqlite`;
@@ -415,17 +423,23 @@ export default class EntryAbility extends UIAbility {
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
+    const store = OrbitHarmonyStore.getInstance();
     const mode = newConfig.colorMode;
     if (
       mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ||
       mode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
     ) {
-      const store = OrbitHarmonyStore.getInstance();
       store.setSystemDark(mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
       // Never call ApplicationContext.setColorMode() inside onConfigurationUpdate:
       // HarmonyOS dispatches onConfigurationUpdate synchronously from setColorMode(),
       // which would cause infinite recursion (RangeError: Stack overflow!).
       orbitApplyWindowSystemBars(store.palette.isDark);
+    }
+    if (newConfig.language !== undefined) {
+      store.onLocaleUpdated();
+    }
+    if (newConfig.screenDensity !== undefined) {
+      resetCachedWindowDensityPx();
     }
   }
 
@@ -480,7 +494,8 @@ export default class EntryAbility extends UIAbility {
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
     if (
       level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL ||
-      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW ||
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE
     ) {
       orbitLogWarn('OrbitEntry', `Memory pressure level ${level}, trimming caches`);
       OrbitHarmonyStore.getInstance().onMemoryPressure();
@@ -489,6 +504,7 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     this.unregisterWindowListeners();
+    clearStageHostContext(this.context);
     this.cancelSuspendDelayIfActive();
     if (this.netConn !== null) {
       try {
@@ -569,6 +585,7 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     this.unregisterWindowListeners();
+    clearStageHostContext(this.context);
   }
 
   private unregisterWindowListeners(): void {

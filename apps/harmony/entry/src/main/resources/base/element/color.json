@@ -78,11 +78,11 @@
     },
     {
       "name": "orbit_ink_tertiary",
-      "value": "#6E7487"
+      "value": "#606678"
     },
     {
       "name": "icon_tertiary",
-      "value": "#6E7487"
+      "value": "#606678"
     },
     {
       "name": "orbit_ink_faint",
@@ -106,7 +106,7 @@
     },
     {
       "name": "orbit_status_direct",
-      "value": "#0F7B55"
+      "value": "#0D6E4C"
     },
     {
       "name": "orbit_status_direct_soft",
@@ -130,7 +130,7 @@
     },
     {
       "name": "orbit_status_warning",
-      "value": "#B45309"
+      "value": "#9A4407"
     },
     {
       "name": "orbit_status_warning_soft",
@@ -138,7 +138,7 @@
     },
     {
       "name": "orbit_status_danger",
-      "value": "#C8283B"
+      "value": "#B91C32"
     },
     {
       "name": "orbit_status_danger_soft",
@@ -299,6 +299,30 @@
     {
       "name": "orbit_avatar_snowy_owl_bg",
       "value": "#E4EDF3"
+    },
+    {
+      "name": "orbit_shadow_raised",
+      "value": "#0E14161D"
+    },
+    {
+      "name": "orbit_shadow_docked",
+      "value": "#1614161D"
+    },
+    {
+      "name": "orbit_shadow_fab",
+      "value": "#2414161D"
+    },
+    {
+      "name": "orbit_shadow_popover",
+      "value": "#2014161D"
+    },
+    {
+      "name": "orbit_table_stripe",
+      "value": "#F5F6F8"
+    },
+    {
+      "name": "orbit_blockquote_bar",
+      "value": "#9EA4B4"
     }
   ]
 }

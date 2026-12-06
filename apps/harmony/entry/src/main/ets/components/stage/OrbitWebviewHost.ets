@@ -1,15 +1,31 @@
+import { util } from '@kit.ArkTS';
 import { webview } from '@kit.ArkWeb';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
+import { RenderDiagramViewDto } from '../../model/OrbitTypes';
 import { OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
 import { OrbitHeaderIconButton } from '../common/OrbitCommonControls';
 import {
   buildDiagramLightboxHtml,
   buildMathLightboxHtml,
+  buildTableLightboxHtml,
   extractMathMlFromLightboxHtml
 } from './OrbitLightboxHtml';
 
-export { buildDiagramLightboxHtml, buildMathLightboxHtml };
+export { buildDiagramLightboxHtml, buildMathLightboxHtml, buildTableLightboxHtml };
+
+function computeLightboxHtmlKey(html: string, kind: string, isDark: boolean): string {
+  const p1: number = 16777619;
+  const p2: number = 2246822519;
+  let h1: number = 2166136261;
+  let h2: number = 374761393;
+  for (let i = 0; i < html.length; i++) {
+    const ch: number = html.charCodeAt(i);
+    h1 = Math.imul((h1 ^ ch) >>> 0, p1) >>> 0;
+    h2 = Math.imul((h2 ^ ch) >>> 0, p2) >>> 0;
+  }
+  return `${kind}|${isDark ? 'd' : 'l'}|${html.length}|${h1.toString(36)}_${h2.toString(36)}`;
+}
 
 /**
  * Sole lazy WebView Lightbox content component in the HarmonyOS app.
@@ -20,36 +36,58 @@ export { buildDiagramLightboxHtml, buildMathLightboxHtml };
 @ComponentV2
 export struct OrbitWebviewHost {
   @Param title: string = '';
-  @Param kind: 'diagram' | 'math' = 'diagram';
+  @Param kind: 'diagram' | 'math' | 'table' = 'diagram';
   @Param htmlContent: string = '';
   @Param diagramSvg: string = '';
+  @Param diagramKind: string = '';
   @Param sourceText: string = '';
   @Event onClose: () => void = () => {};
 
   @Local private sourceCopied: boolean = false;
   @Local private copySymbolTrigger: number = 0;
-  private readonly store: OrbitHarmonyStore = orbitRuntime();
+  @Local private themedDiagramSvg: string = '';
+  @Local private store: OrbitHarmonyStore = orbitRuntime();
   private readonly webCtrl: webview.WebviewController = new webview.WebviewController();
+  private readonly utf8Encoder: util.TextEncoder = new util.TextEncoder();
+  private readonly base64Helper: util.Base64Helper = new util.Base64Helper();
   private attached: boolean = false;
-  private lastLoadedHtml: string = '';
+  private isAlive: boolean = true;
+  private lastLoadedKey: string = '';
   private copyResetTimerId: number = -1;
+  private themeRenderSeq: number = 0;
+  private initialThemeIsDark: boolean = false;
+  private lastObservedIsDark: boolean = false;
+
+  @Computed
+  get isTableLightbox(): boolean {
+    return this.kind === 'table' || this.diagramKind === 'table';
+  }
 
   @Computed
   get hasRenderableHtml(): boolean {
-    return this.diagramSvg.length > 0 || this.htmlContent.length > 0;
+    return (
+      this.themedDiagramSvg.length > 0 ||
+      this.diagramSvg.length > 0 ||
+      this.htmlContent.length > 0
+    );
   }
 
   @Computed
   get effectiveHtml(): string {
     const isDark: boolean = this.store.palette.isDark;
-    if (this.diagramSvg.length > 0) {
-      return buildDiagramLightboxHtml(this.diagramSvg, isDark);
+    const safeBottomVp: number = this.store.safeBottomVp;
+    const activeSvg: string = this.themedDiagramSvg.length > 0
+      ? this.themedDiagramSvg
+      : this.diagramSvg;
+    if (activeSvg.length > 0) {
+      return buildDiagramLightboxHtml(activeSvg, isDark, safeBottomVp);
     }
     if (this.kind === 'math' && this.sourceText.length > 0 && this.htmlContent.length > 0) {
       return buildMathLightboxHtml(
         this.sourceText,
         extractMathMlFromLightboxHtml(this.htmlContent),
-        isDark
+        isDark,
+        safeBottomVp
       );
     }
     if (this.htmlContent.length > 0) {
@@ -58,15 +96,74 @@ export struct OrbitWebviewHost {
     return '';
   }
 
+  aboutToAppear(): void {
+    this.isAlive = true;
+    const isDark: boolean = this.store.palette.isDark;
+    this.initialThemeIsDark = isDark;
+    this.lastObservedIsDark = isDark;
+  }
+
+  @Monitor('diagramSvg', 'sourceText', 'diagramKind')
+  onDiagramInputParamsChanged(_mon: IMonitor): void {
+    this.themeRenderSeq += 1;
+    this.themedDiagramSvg = '';
+    const isDark: boolean = this.store.palette.isDark;
+    this.initialThemeIsDark = isDark;
+    this.lastObservedIsDark = isDark;
+  }
+
+  @Monitor('store.palette')
+  onPaletteChanged(_mon: IMonitor): void {
+    const isDark: boolean = this.store.palette.isDark;
+    if (isDark === this.lastObservedIsDark) {
+      return;
+    }
+    this.lastObservedIsDark = isDark;
+    if (
+      this.kind !== 'diagram' ||
+      this.isTableLightbox ||
+      this.sourceText.length === 0 ||
+      this.diagramKind.length === 0
+    ) {
+      return;
+    }
+    if (isDark === this.initialThemeIsDark && this.diagramSvg.length > 0) {
+      this.themeRenderSeq += 1;
+      this.themedDiagramSvg = '';
+      return;
+    }
+    void this.refreshThemedDiagramSvg(isDark);
+  }
+
   @Monitor('effectiveHtml')
   onContentChanged(_mon: IMonitor): void {
     this.loadLatestHtml();
   }
 
   aboutToDisappear(): void {
+    this.isAlive = false;
+    this.themeRenderSeq += 1;
     this.attached = false;
-    this.lastLoadedHtml = '';
+    this.lastLoadedKey = '';
     this.clearCopyResetTimer();
+  }
+
+  private async refreshThemedDiagramSvg(isDark: boolean): Promise<void> {
+    this.themeRenderSeq += 1;
+    const seq: number = this.themeRenderSeq;
+    const kindSnapshot: string = this.diagramKind;
+    const sourceSnapshot: string = this.sourceText;
+    const view: RenderDiagramViewDto | null = await this.store.renderDiagram(
+      kindSnapshot,
+      sourceSnapshot,
+      isDark
+    );
+    if (!this.isAlive || seq !== this.themeRenderSeq || this.store.palette.isDark !== isDark) {
+      return;
+    }
+    if (view !== null && view.error === null && view.svg !== null && view.svg.trim().length > 0) {
+      this.themedDiagramSvg = view.svg;
+    }
   }
 
   private clearCopyResetTimer(): void {
@@ -95,20 +192,31 @@ export struct OrbitWebviewHost {
     if (this.title.length > 0 && !(this.kind === 'math' && this.title === 'Formula')) {
       return this.title;
     }
-    return this.kind === 'math'
-      ? $r('app.string.math_block_label')
-      : $r('app.string.diagram_block_label');
+    if (this.kind === 'math') {
+      return $r('app.string.math_block_label');
+    }
+    if (this.isTableLightbox) {
+      return $r('app.string.stage_table_fullscreen');
+    }
+    return $r('app.string.diagram_block_label');
   }
 
   private loadLatestHtml(): void {
     const html: string = this.effectiveHtml;
-    if (!this.attached || html.length === 0 || html === this.lastLoadedHtml) {
+    if (!this.attached || html.length === 0) {
       return;
     }
-    this.lastLoadedHtml = html;
+    const key: string = computeLightboxHtmlKey(html, this.kind, this.store.palette.isDark);
+    if (key === this.lastLoadedKey) {
+      return;
+    }
     try {
-      this.webCtrl.loadData(html, 'text/html', 'UTF-8');
+      const bytes: Uint8Array = this.utf8Encoder.encodeInto(html);
+      const b64: string = this.base64Helper.encodeToStringSync(bytes);
+      this.webCtrl.loadData(b64, 'text/html', 'base64');
+      this.lastLoadedKey = key;
     } catch (_err) {
+      this.lastLoadedKey = '';
       // Ignore transient lifecycle errors while dismissing the Lightbox
     }
   }
@@ -121,14 +229,16 @@ export struct OrbitWebviewHost {
             .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(
-            this.kind === 'math'
-              ? $r('app.string.lightbox_pinch_zoom_math')
-              : $r('app.string.lightbox_pinch_zoom_diagram')
-          )
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.isTableLightbox) {
+            Text(
+              this.kind === 'math'
+                ? $r('app.string.lightbox_pinch_zoom_math')
+                : $r('app.string.lightbox_pinch_zoom_diagram')
+            )
+              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -144,9 +254,9 @@ export struct OrbitWebviewHost {
               ? this.store.palette.statusDirect
               : this.store.palette.iconPrimary,
             symbolTrigger: this.copySymbolTrigger,
-            accessibilityLabel: this.kind === 'math'
-              ? $r('app.string.action_copy')
-              : $r('app.string.diagram_copy_source_a11y'),
+            accessibilityLabel: this.kind === 'diagram' && !this.isTableLightbox
+              ? $r('app.string.diagram_copy_source_a11y')
+              : $r('app.string.action_copy'),
             buttonSize: OrbitTokens.HIT_COMPACT,
             showFallbackBorder: false,
             onAction: (): void => {
@@ -185,13 +295,22 @@ export struct OrbitWebviewHost {
       if (this.hasRenderableHtml) {
         Web({ src: '', controller: this.webCtrl })
           .javaScriptAccess(false)
+          .fileAccess(false)
+          .onlineImageAccess(false)
+          .domStorageAccess(false)
+          .geolocationAccess(false)
+          .databaseAccess(false)
           .zoomAccess(true)
           .backgroundColor(Color.Transparent)
           .layoutWeight(1)
           .width('100%')
+          .onLoadIntercept((event: OnLoadInterceptEvent): boolean => {
+            const url: string = event?.data?.getRequestUrl() ?? '';
+            return !(url === 'about:blank' || url.startsWith('data:'));
+          })
           .onControllerAttached((): void => {
             this.attached = true;
-            this.lastLoadedHtml = '';
+            this.lastLoadedKey = '';
             this.loadLatestHtml();
           })
       } else {

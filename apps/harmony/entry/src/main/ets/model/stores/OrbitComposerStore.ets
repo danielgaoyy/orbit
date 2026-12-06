@@ -85,36 +85,109 @@ function isValidScopeKey(key: string): boolean {
   return key.length > 0 && !FORBIDDEN_SCOPE_KEYS.has(key);
 }
 
-function sanitizeScopeDraft(
+interface SanitizeScopeDraftResult {
+  draft: PersistedScopeDraftDto | null;
+  truncated: boolean;
+}
+
+function hasAnyDraftContent(out: PersistedScopeDraftDto): boolean {
+  return (
+    (out.text !== undefined && out.text.length > 0) ||
+    (out.slashDirective !== undefined && out.slashDirective.length > 0) ||
+    (out.sideQuestionDraft !== undefined && out.sideQuestionDraft.length > 0) ||
+    (out.pastedAttachments !== undefined && out.pastedAttachments.length > 0) ||
+    (out.diffQuotes !== undefined && out.diffQuotes.length > 0) ||
+    (out.contextItems !== undefined && out.contextItems.length > 0) ||
+    (out.inlineMentions !== undefined && out.inlineMentions.length > 0)
+  );
+}
+
+function snapToCodePointBoundary(str: string, index: number): number {
+  let end = Math.max(0, Math.min(index, str.length));
+  if (end > 0 && end < str.length) {
+    const prev = str.charCodeAt(end - 1);
+    const next = str.charCodeAt(end);
+    // Avoid splitting a UTF-16 surrogate pair (high 0xD800..0xDBFF + low 0xDC00..0xDFFF).
+    if (prev >= 0xD800 && prev <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) {
+      end -= 1;
+    }
+  }
+  return end;
+}
+
+function truncateFieldToMaxJsonBytes(str: string, maxSerializedStringBytes: number): string {
+  if (maxSerializedStringBytes <= 2 || str.length === 0) {
+    return '';
+  }
+  if (utf8ByteLength(JSON.stringify(str)) <= maxSerializedStringBytes) {
+    return str;
+  }
+  let low = 0;
+  let high = str.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const snapped = snapToCodePointBoundary(str, mid);
+    if (snapped <= low) {
+      const pairEnd = Math.min(str.length, low + 2);
+      if (
+        pairEnd <= high &&
+        utf8ByteLength(JSON.stringify(str.slice(0, pairEnd))) <= maxSerializedStringBytes
+      ) {
+        low = pairEnd;
+      }
+      break;
+    }
+    if (utf8ByteLength(JSON.stringify(str.slice(0, snapped))) <= maxSerializedStringBytes) {
+      low = snapped;
+    } else {
+      high = snapped - 1;
+    }
+  }
+  const finalEnd = snapToCodePointBoundary(str, low);
+  return finalEnd > 0 ? str.slice(0, finalEnd) : '';
+}
+
+function sanitizeScopeDraftWithMeta(
   draft: PersistedScopeDraftDto,
   nowMs: number
-): PersistedScopeDraftDto | null {
+): SanitizeScopeDraftResult {
   const updatedAt = Number.isFinite(draft.updatedAt) && draft.updatedAt > 0
     ? Math.floor(draft.updatedAt)
     : nowMs;
   if (nowMs - updatedAt > ORBIT_DRAFT_TTL_MS) {
-    return null;
+    return { draft: null, truncated: false };
   }
 
   const out: PersistedScopeDraftDto = {
     updatedAt: updatedAt
   };
   let hasContent = false;
+  let truncated = false;
 
   if (draft.text !== undefined && draft.text.length > 0) {
     out.text = truncateUtf8(draft.text, ORBIT_DRAFT_MAX_TEXT_BYTES);
+    if (out.text.length < draft.text.length) {
+      truncated = true;
+    }
     if (out.text.length > 0) {
       hasContent = true;
     }
   }
 
   if (draft.slashDirective !== undefined && draft.slashDirective.trim().length > 0) {
-    out.slashDirective = truncateUtf8(draft.slashDirective.trim(), 128);
+    const trimmedSlash = draft.slashDirective.trim();
+    out.slashDirective = truncateUtf8(trimmedSlash, 128);
+    if (out.slashDirective.length < trimmedSlash.length) {
+      truncated = true;
+    }
     hasContent = true;
   }
 
   if (draft.sideQuestionDraft !== undefined && draft.sideQuestionDraft.length > 0) {
     out.sideQuestionDraft = truncateUtf8(draft.sideQuestionDraft, ORBIT_DRAFT_MAX_TEXT_BYTES);
+    if (out.sideQuestionDraft.length < draft.sideQuestionDraft.length) {
+      truncated = true;
+    }
     if (out.sideQuestionDraft.length > 0) {
       hasContent = true;
     }
@@ -227,43 +300,85 @@ function sanitizeScopeDraft(
   }
 
   if (!hasContent) {
-    return null;
+    return { draft: null, truncated: truncated };
   }
 
-  // Enforce per-entry 128 KB budget by dropping lowest-priority blobs if necessary.
+  // Enforce per-entry 128 KB budget by dropping lowest-priority blobs first, then progressively
+  // truncating `sideQuestionDraft` and `text` on valid UTF-8 / surrogate-pair boundaries (P1-35)
+  // instead of wiping the entire draft.
   let entryBytes = utf8ByteLength(JSON.stringify(out));
   if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
-    return out;
+    return { draft: out, truncated: truncated };
   }
   if (out.pastedAttachments !== undefined) {
     out.pastedAttachments = undefined;
+    truncated = true;
     entryBytes = utf8ByteLength(JSON.stringify(out));
     if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
-      return out;
+      return { draft: hasAnyDraftContent(out) ? out : null, truncated: true };
     }
   }
   if (out.contextItems !== undefined) {
     out.contextItems = undefined;
+    truncated = true;
     entryBytes = utf8ByteLength(JSON.stringify(out));
     if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
-      return out;
+      return { draft: hasAnyDraftContent(out) ? out : null, truncated: true };
     }
   }
   if (out.diffQuotes !== undefined) {
     out.diffQuotes = undefined;
+    truncated = true;
     entryBytes = utf8ByteLength(JSON.stringify(out));
     if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
-      return out;
+      return { draft: hasAnyDraftContent(out) ? out : null, truncated: true };
     }
   }
   if (out.inlineMentions !== undefined) {
     out.inlineMentions = undefined;
+    truncated = true;
     entryBytes = utf8ByteLength(JSON.stringify(out));
     if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
-      return out;
+      return { draft: hasAnyDraftContent(out) ? out : null, truncated: true };
     }
   }
-  return null;
+  if (out.sideQuestionDraft !== undefined && out.sideQuestionDraft.length > 0) {
+    const origSide = out.sideQuestionDraft;
+    out.sideQuestionDraft = undefined;
+    const baseWithoutSideBytes = utf8ByteLength(JSON.stringify(out));
+    const sideKeyOverheadBytes = 21; // `,"sideQuestionDraft":`
+    const availSideJsonBytes = ORBIT_DRAFT_MAX_ENTRY_BYTES - baseWithoutSideBytes - sideKeyOverheadBytes;
+    if (availSideJsonBytes > 2) {
+      const trimmedSide = truncateFieldToMaxJsonBytes(origSide, availSideJsonBytes);
+      if (trimmedSide.length > 0) {
+        out.sideQuestionDraft = trimmedSide;
+      }
+    }
+    truncated = true;
+    entryBytes = utf8ByteLength(JSON.stringify(out));
+    if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+      return { draft: hasAnyDraftContent(out) ? out : null, truncated: true };
+    }
+  }
+  if (out.text !== undefined && out.text.length > 0) {
+    const origText = out.text;
+    out.text = undefined;
+    const baseWithoutTextBytes = utf8ByteLength(JSON.stringify(out));
+    const textKeyOverheadBytes = 8; // `,"text":`
+    const availTextJsonBytes = ORBIT_DRAFT_MAX_ENTRY_BYTES - baseWithoutTextBytes - textKeyOverheadBytes;
+    if (availTextJsonBytes > 2) {
+      const trimmedText = truncateFieldToMaxJsonBytes(origText, availTextJsonBytes);
+      if (trimmedText.length > 0) {
+        out.text = trimmedText;
+      }
+    }
+    truncated = true;
+    entryBytes = utf8ByteLength(JSON.stringify(out));
+    if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+      return { draft: hasAnyDraftContent(out) ? out : null, truncated: true };
+    }
+  }
+  return { draft: null, truncated: true };
 }
 
 interface ScopeSortEntry {
@@ -274,6 +389,7 @@ interface ScopeSortEntry {
 
 export interface OrbitComposerToastSink {
   onDraftToast(message: string, isError: boolean): void;
+  onDraftTruncated?(): void;
 }
 
 /**
@@ -302,6 +418,15 @@ export class OrbitComposerStore {
   private activeScopeDirty: boolean = false;
   private hydrated: boolean = false;
   private writeErrorToasted: boolean = false;
+  private truncatedNotifiedForActive: boolean = false;
+  /** Set `true` when the latest `sanitizeScopeDraft` call dropped blobs or truncated text to stay under 128 KB. */
+  public lastSanitizeTruncated: boolean = false;
+
+  public consumeLastSanitizeTruncated(): boolean {
+    const val = this.lastSanitizeTruncated;
+    this.lastSanitizeTruncated = false;
+    return val;
+  }
 
   public bindBridge(bridge: OrbitComposerDraftBridge | null): void {
     this.bridge = bridge;
@@ -339,6 +464,7 @@ export class OrbitComposerStore {
         orbitLogWarn('OrbitComposerStore', 'Invalid orbit.drafts.v1 payload; discarding', raw.length);
         return;
       }
+      let anyHydrateTruncated = false;
       const keys = Object.keys(parsed.drafts);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
@@ -349,11 +475,15 @@ export class OrbitComposerStore {
         if (entry === undefined || entry === null || typeof entry !== 'object') {
           continue;
         }
-        const clean = sanitizeScopeDraft(entry, nowMs);
-        if (clean !== null) {
-          this.draftsByScope.set(k, clean);
+        const res = sanitizeScopeDraftWithMeta(entry, nowMs);
+        if (res.truncated) {
+          anyHydrateTruncated = true;
+        }
+        if (res.draft !== null) {
+          this.draftsByScope.set(k, res.draft);
         }
       }
+      this.lastSanitizeTruncated = anyHydrateTruncated;
       if (this.activeScopeKey.length > 0) {
         this.loadScopeIntoMemory(this.activeScopeKey);
       }
@@ -378,6 +508,7 @@ export class OrbitComposerStore {
     }
     this.activeScopeKey = nextScope;
     this.activeScopeDirty = false;
+    this.truncatedNotifiedForActive = false;
     if (nextScope.length > 0) {
       this.loadScopeIntoMemory(nextScope);
     } else {
@@ -465,18 +596,20 @@ export class OrbitComposerStore {
         inlineMentions: existing.inlineMentions,
         updatedAt: nowMs
       };
-      const clean = sanitizeScopeDraft(updated, nowMs);
-      if (clean !== null) {
-        this.draftsByScope.set(scopeKey, clean);
+      const res = sanitizeScopeDraftWithMeta(updated, nowMs);
+      this.lastSanitizeTruncated = res.truncated;
+      if (res.draft !== null) {
+        this.draftsByScope.set(scopeKey, res.draft);
       } else {
         this.draftsByScope.delete(scopeKey);
       }
       this.dirty = true;
       this.scheduleDebouncedFlush();
     } else if (nextText.length > 0) {
-      const clean = sanitizeScopeDraft({ text: nextText, updatedAt: nowMs }, nowMs);
-      if (clean !== null) {
-        this.draftsByScope.set(scopeKey, clean);
+      const res = sanitizeScopeDraftWithMeta({ text: nextText, updatedAt: nowMs }, nowMs);
+      this.lastSanitizeTruncated = res.truncated;
+      if (res.draft !== null) {
+        this.draftsByScope.set(scopeKey, res.draft);
         this.dirty = true;
         this.scheduleDebouncedFlush();
       }
@@ -501,26 +634,39 @@ export class OrbitComposerStore {
   }
 
   public setPastedAttachments(items: PersistedPastedAttachmentDto[]): void {
+    if (items.length === 0 && this.pastedAttachments.length === 0) {
+      return;
+    }
     this.pastedAttachments = items;
     this.markDirtyAndSchedule();
   }
 
   public setDiffQuotes(items: PersistedDiffQuoteDto[]): void {
+    if (items.length === 0 && this.diffQuotes.length === 0) {
+      return;
+    }
     this.diffQuotes = items;
     this.markDirtyAndSchedule();
   }
 
   public setContextItems(items: PersistedContextItemDto[]): void {
+    if (items.length === 0 && this.contextItems.length === 0) {
+      return;
+    }
     this.contextItems = items;
     this.markDirtyAndSchedule();
   }
 
   public setInlineMentions(items: PersistedInlineMentionDto[]): void {
+    if (items.length === 0 && this.inlineMentions.length === 0) {
+      return;
+    }
     this.inlineMentions = items;
     this.markDirtyAndSchedule();
   }
 
   public clearActiveDraft(flushImmediately: boolean = true, nowMs: number = Date.now()): void {
+    this.truncatedNotifiedForActive = false;
     const hadInMemory =
       this.text.length > 0 ||
       this.slashDirective.length > 0 ||
@@ -611,9 +757,10 @@ export class OrbitComposerStore {
       contextItems: existing?.contextItems,
       inlineMentions: existing?.inlineMentions
     };
-    const sanitized = sanitizeScopeDraft(candidate, nowMs);
-    if (sanitized !== null) {
-      this.draftsByScope.set(scopeKey, sanitized);
+    const res = sanitizeScopeDraftWithMeta(candidate, nowMs);
+    this.lastSanitizeTruncated = res.truncated;
+    if (res.draft !== null) {
+      this.draftsByScope.set(scopeKey, res.draft);
       this.dirty = true;
       this.flushNow(nowMs);
     }
@@ -816,14 +963,30 @@ export class OrbitComposerStore {
       contextItems: this.contextItems.length > 0 ? this.contextItems.slice() : undefined,
       inlineMentions: this.inlineMentions.length > 0 ? this.inlineMentions.slice() : undefined
     };
-    const sanitized = sanitizeScopeDraft(candidate, nowMs);
-    if (sanitized === null) {
+    const res = sanitizeScopeDraftWithMeta(candidate, nowMs);
+    this.lastSanitizeTruncated = res.truncated;
+    if (res.truncated) {
+      this.notifyDraftTruncatedOnce();
+    } else {
+      this.truncatedNotifiedForActive = false;
+    }
+    if (res.draft === null) {
       if (this.draftsByScope.has(this.activeScopeKey)) {
         this.draftsByScope.delete(this.activeScopeKey);
         this.dirty = true;
       }
     } else {
-      this.draftsByScope.set(this.activeScopeKey, sanitized);
+      this.draftsByScope.set(this.activeScopeKey, res.draft);
+    }
+  }
+
+  private notifyDraftTruncatedOnce(): void {
+    if (this.truncatedNotifiedForActive) {
+      return;
+    }
+    this.truncatedNotifiedForActive = true;
+    if (this.toastSink !== null && this.toastSink.onDraftTruncated !== undefined) {
+      this.toastSink.onDraftTruncated();
     }
   }
 

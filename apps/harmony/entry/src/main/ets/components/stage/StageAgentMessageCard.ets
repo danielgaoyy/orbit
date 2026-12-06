@@ -1,12 +1,15 @@
-import { resolveScopedCwd } from '../../model/OrbitTypes';
-import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
+import { RichBlockDto, resolveScopedCwd } from '../../model/OrbitTypes';
+import {
+  OrbitRichBlockModel,
+  OrbitTimelineItemModel,
+  deriveRichBlockKey
+} from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
   ORBIT_COLOR,
   OrbitInteractiveRowModifier,
   OrbitTokens,
   orbitInteractiveRowBg,
-  orbitTextBody,
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import { OrbitIcon } from '../common/OrbitCommonControls';
@@ -41,7 +44,46 @@ export struct StageAgentMessageCard {
   @Param agentId: string = '';
   @Param cwd: string = '';
 
+  @Local private parsedCleanBlocks: OrbitRichBlockModel[] = [];
+  private lastParsedCleanText: string = '';
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  aboutToAppear(): void {
+    this.syncParsedCleanBlocks();
+  }
+
+  aboutToReuse(): void {
+    this.syncParsedCleanBlocks();
+  }
+
+  @Monitor('item', 'item.cleanText', 'item.rawText', 'item.blocks')
+  onBodySourceChanged(_mon: IMonitor): void {
+    this.syncParsedCleanBlocks();
+  }
+
+  private syncParsedCleanBlocks(): void {
+    const needsCleanParse: boolean =
+      this.hasCleanedWrapperDiff ||
+      (this.item.blocks.length === 0 && this.displayBodyText.length > 0);
+    if (!needsCleanParse || this.displayBodyText.length === 0) {
+      if (this.lastParsedCleanText.length > 0 || this.parsedCleanBlocks.length > 0) {
+        this.lastParsedCleanText = '';
+        this.parsedCleanBlocks = [];
+      }
+      return;
+    }
+    const source: string = this.displayBodyText;
+    if (source === this.lastParsedCleanText) {
+      return;
+    }
+    this.lastParsedCleanText = source;
+    const dtoBlocks: RichBlockDto[] = this.store.parseMarkdownBlocksForPreview(source);
+    const models: OrbitRichBlockModel[] = [];
+    for (let i = 0; i < dtoBlocks.length; i++) {
+      models.push(new OrbitRichBlockModel(deriveRichBlockKey(dtoBlocks[i], i), dtoBlocks[i]));
+    }
+    this.parsedCleanBlocks = models;
+  }
 
   private get effectiveHostId(): string {
     return this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId;
@@ -144,8 +186,21 @@ export struct StageAgentMessageCard {
   }
 
   @Computed
-  get shouldRenderPlainBody(): boolean {
-    return this.hasCleanedWrapperDiff || (this.trimmedCleanText.length > 0 && this.item.blocks.length === 0);
+  get effectiveModelBlocks(): OrbitRichBlockModel[] {
+    if (!this.hasCleanedWrapperDiff && this.item.blocks.length > 0) {
+      return this.item.blocks;
+    }
+    if (this.parsedCleanBlocks.length > 0) {
+      return this.parsedCleanBlocks;
+    }
+    if (
+      this.item.kind === 'direct_message' &&
+      this.item.permissionContext === null &&
+      this.item.blocks.length > 0
+    ) {
+      return this.item.blocks;
+    }
+    return [];
   }
 
   private canNavigateToSource(): boolean {
@@ -177,10 +232,12 @@ export struct StageAgentMessageCard {
             ? ORBIT_COLOR.statusDanger
             : ORBIT_COLOR.accentPrimary
         })
+          .accessibilityLevel('no')
       }
       .width(14)
       .height(OrbitTokens.LINE_HEIGHT_META)
       .flexShrink(0)
+      .accessibilityLevel('no')
 
       Text(this.sourceLabel)
         .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
@@ -208,27 +265,23 @@ export struct StageAgentMessageCard {
             iconSize: 11,
             iconColor: ORBIT_COLOR.fgMuted
           })
+            .accessibilityLevel('no')
         }
         .width(12)
         .height(OrbitTokens.LINE_HEIGHT_META)
         .flexShrink(0)
+        .accessibilityLevel('no')
       }
     }
     .width('100%')
-    .alignItems(VerticalAlign.Top)
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
   private renderBodyContent(): void {
-    if (this.shouldRenderPlainBody) {
-      Text(this.displayBodyText)
-        .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
-        .wordBreak(WordBreak.BREAK_WORD)
-        .copyOption(CopyOptions.LocalDevice)
-        .width('100%')
-    } else if (this.item.blocks.length > 0 || this.displayBodyText.length > 0) {
+    if (this.effectiveModelBlocks.length > 0 || this.displayBodyText.length > 0) {
       RichMarkdownView({
-        modelBlocks: this.item.blocks,
+        modelBlocks: this.effectiveModelBlocks,
         fallbackText: this.displayBodyText,
         turnIndex: this.turnIndex,
         hostId: this.effectiveHostId,

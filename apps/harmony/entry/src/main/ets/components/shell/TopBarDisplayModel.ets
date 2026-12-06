@@ -66,6 +66,10 @@ export interface TopBarSubtitleParts {
   readonly separator: string;
   readonly trailingText: string;
   readonly trailingIsSelectProject: boolean;
+  readonly leadingFlexShrink: number;
+  readonly leadingMinWidthVp: number;
+  readonly trailingFlexShrink: number;
+  readonly trailingMinWidthVp: number;
 }
 
 export interface SidebarProjectRowShrinkSpec {
@@ -83,6 +87,10 @@ const SIDEBAR_TITLE_FLOOR_MIN_UNITS: number = 8;
 const SIDEBAR_HOST_SHORT_MAX_UNITS: number = 4;
 const SIDEBAR_HOST_FLOOR_MIN_UNITS: number = 8;
 const SIDEBAR_ROW_SEGMENT_MIN_WIDTH_VP: number = 44;
+const HEADER_SUBTITLE_PROTECT_MAX_UNITS: number = 5;
+const HEADER_SUBTITLE_FLOOR_MIN_UNITS: number = 6;
+const HEADER_SUBTITLE_LEADING_MIN_WIDTH_VP: number = 32;
+const HEADER_SUBTITLE_TRAILING_MIN_WIDTH_VP: number = 36;
 
 /**
  * Compacts long FQDN hostnames (e.g. `ip-172-31-10-220.ap-southeast-1.compute.internal` ->
@@ -263,36 +271,55 @@ export function resolveSidebarProjectRowShrink(
   };
 }
 
+function buildSplitSubtitleParts(
+  leadingText: string,
+  separator: string,
+  trailingText: string,
+  trailingIsSelectProject: boolean
+): TopBarSubtitleParts {
+  const leadingUnits = estimateCompactDisplayUnits(leadingText);
+  const trailingUnits = trailingIsSelectProject
+    ? HEADER_SUBTITLE_FLOOR_MIN_UNITS
+    : estimateCompactDisplayUnits(trailingText);
+  return {
+    isSplit: true,
+    leadingText: leadingText,
+    separator: separator,
+    trailingText: trailingText,
+    trailingIsSelectProject: trailingIsSelectProject,
+    leadingFlexShrink: leadingUnits <= HEADER_SUBTITLE_PROTECT_MAX_UNITS ? 0 : 2,
+    leadingMinWidthVp: leadingUnits >= HEADER_SUBTITLE_FLOOR_MIN_UNITS
+      ? HEADER_SUBTITLE_LEADING_MIN_WIDTH_VP
+      : 0,
+    trailingFlexShrink: trailingUnits <= HEADER_SUBTITLE_PROTECT_MAX_UNITS ? 0 : 1,
+    trailingMinWidthVp: trailingUnits >= HEADER_SUBTITLE_FLOOR_MIN_UNITS
+      ? HEADER_SUBTITLE_TRAILING_MIN_WIDTH_VP
+      : 0
+  };
+}
+
 /**
  * Splits multi-segment subtitle kinds (`host_worktree`, `host_repo`, `repo_branch`,
  * `host_select_project`) so the UI can allocate higher shrink priority to the leading host/repo
- * segment and keep the git branch / project name legible beside the trailing dropdown chevron.
+ * segment, disambiguate colliding multi-host FQDNs via `formatCompactSidebarHostLabel`, and apply
+ * display-unit-gated minimum-width floors without inflating short labels.
  */
-export function resolveTopBarSubtitleParts(model: TopBarDisplayModel): TopBarSubtitleParts {
+export function resolveTopBarSubtitleParts(
+  model: TopBarDisplayModel,
+  peerHostNames: string[] = []
+): TopBarSubtitleParts {
   if (model.subtitleKind === 'host_worktree') {
-    const host = formatCompactHeaderHostLabel(model.subtitleHostName);
+    const host = formatCompactSidebarHostLabel(model.subtitleHostName, peerHostNames);
     const branch = model.subtitleTarget.trim();
     if (host.length > 0 && branch.length > 0) {
-      return {
-        isSplit: true,
-        leadingText: host,
-        separator: '·',
-        trailingText: branch,
-        trailingIsSelectProject: false
-      };
+      return buildSplitSubtitleParts(host, '·', branch, false);
     }
   }
   if (model.subtitleKind === 'host_repo') {
-    const host = formatCompactHeaderHostLabel(model.subtitleHostName);
+    const host = formatCompactSidebarHostLabel(model.subtitleHostName, peerHostNames);
     const repo = model.subtitleTarget.trim();
     if (host.length > 0 && repo.length > 0) {
-      return {
-        isSplit: true,
-        leadingText: host,
-        separator: '/',
-        trailingText: repo,
-        trailingIsSelectProject: false
-      };
+      return buildSplitSubtitleParts(host, '/', repo, false);
     }
   }
   if (model.subtitleKind === 'repo_branch') {
@@ -301,26 +328,14 @@ export function resolveTopBarSubtitleParts(model: TopBarDisplayModel): TopBarSub
     if (branch.length > 0 && model.subtitleText.endsWith(suffix)) {
       const repo = model.subtitleText.slice(0, model.subtitleText.length - suffix.length).trim();
       if (repo.length > 0) {
-        return {
-          isSplit: true,
-          leadingText: repo,
-          separator: '·',
-          trailingText: branch,
-          trailingIsSelectProject: false
-        };
+        return buildSplitSubtitleParts(repo, '·', branch, false);
       }
     }
   }
   if (model.subtitleKind === 'host_select_project') {
-    const host = formatCompactHeaderHostLabel(model.subtitleHostName);
+    const host = formatCompactSidebarHostLabel(model.subtitleHostName, peerHostNames);
     if (host.length > 0) {
-      return {
-        isSplit: true,
-        leadingText: host,
-        separator: '·',
-        trailingText: '',
-        trailingIsSelectProject: true
-      };
+      return buildSplitSubtitleParts(host, '·', '', true);
     }
   }
   return {
@@ -328,7 +343,11 @@ export function resolveTopBarSubtitleParts(model: TopBarDisplayModel): TopBarSub
     leadingText: '',
     separator: '',
     trailingText: model.subtitleText,
-    trailingIsSelectProject: false
+    trailingIsSelectProject: false,
+    leadingFlexShrink: 0,
+    leadingMinWidthVp: 0,
+    trailingFlexShrink: 1,
+    trailingMinWidthVp: 0
   };
 }
 
@@ -359,8 +378,9 @@ function isConnectingState(connectionState: string): boolean {
  * and Android `resolveOrbitHeaderDisplayModel`:
  * - Silent when healthy (`degradedTone: 'none'`, zero green/blue online dot clutter).
  * - Never emits `'~'` anywhere in title or subtitle.
- * - Draft session keeps header middle blank (`mode: 'draft'`, `allowsScrollDivider: false`)
- *   so it never duplicates the centered Zen Launchpad readiness pills.
+ * - Draft session keeps header middle blank (`mode: 'draft'`, `allowsScrollDivider: true`)
+ *   so it never duplicates the centered Zen Launchpad readiness pills while still shielding scrolled
+ *   welcome content behind the floating header veil.
  * - Personal Agent normalizes title and surfaces `hosts_count` only when multi-host (never `~`).
  * - Focused child subagent exposes `showsLeadingBack: true` and `subagent_parent` subtitle.
  */
@@ -387,7 +407,7 @@ export function resolveTopBarDisplayModel(input: TopBarDisplayInput): TopBarDisp
       showsLeadingBack: false,
       showsTitleChevron: false,
       titleAction: 'pair_host',
-      allowsScrollDivider: false,
+      allowsScrollDivider: true,
       showsOverviewButton: false,
       isCwdUnset: cwdUnset
     };
@@ -425,7 +445,7 @@ export function resolveTopBarDisplayModel(input: TopBarDisplayInput): TopBarDisp
       showsLeadingBack: false,
       showsTitleChevron: false,
       titleAction: 'none',
-      allowsScrollDivider: false,
+      allowsScrollDivider: true,
       showsOverviewButton: false,
       isCwdUnset: cwdUnset
     };

@@ -1,10 +1,11 @@
 import { common } from '@kit.AbilityKit';
-import { UIUtils, curves } from '@kit.ArkUI';
+import { LengthMetrics, UIUtils, curves } from '@kit.ArkUI';
 import {
   ContextOccupancyBreakdownDto,
   HostCardDto,
   isSubagentActiveStatus
 } from '../../model/OrbitTypes';
+import { isAgentSessionInFlight } from '../../model/OrbitAgentDisplayModel';
 import {
   OrbitHarmonyStore,
   OrbitWorktreeHandoffContext
@@ -51,6 +52,7 @@ import {
   OrbitHeaderIconButton,
   OrbitHostStatusDot,
   OrbitIcon,
+  OrbitInsetScrollBar,
   OrbitMenuActionParams,
   OrbitMenuActionRow,
   OrbitSpinner,
@@ -60,6 +62,7 @@ import {
 import {
   TopBarDisplayModel,
   TopBarSubtitleParts,
+  TopBarTitleAction,
   isWorkspaceCwdUnset,
   resolveConnectionStateResource,
   resolveTopBarDisplayModel,
@@ -71,6 +74,7 @@ import {
   handleOrbitCompactDrawerHostTouch,
   hasCompetingHorizontalRecognizer,
   isTaggedCustomPanRecognizer,
+  notifyOrbitDrawerSheetDismissed,
   orbitDrawerHorizontalScrollArbiter
 } from './DrawerGestureLogic';
 import { FleetSidebar } from './FleetSidebar';
@@ -143,10 +147,14 @@ export struct AdaptiveWorkspace {
   @Local private stageStore: OrbitStageStore = orbitRuntime().stageStore;
   @Local private isDraggingSidebarWidth: boolean = false;
   @Local private isInNativeHoverMode: boolean = false;
-  @Local private bottomDockHeightVp: number = 112;
-  @Local private composerCardHeightVp: number = 96;
+  @Local private bottomDockHeightVp: number = 116;
+  @Local private composerCardHeightVp: number = 100;
+  @Local private autocompletePopoverHeightVp: number = 0;
   @Local private topBarRowHeightVp: number = OrbitTokens.TOP_BAR_HEIGHT;
   @Local private isStageScrolledFromTop: boolean = false;
+  @Local private headerVeilOpacity: number = 0;
+  @Local private headerVeilAnimParam: AnimateParam = { duration: 0, curve: Curve.Linear };
+  @Local private headerBackdropBlurMounted: boolean = false;
   @Local private isTitleMenuOpen: boolean = false;
   @Local private isMoreMenuOpen: boolean = false;
   @Local private isTitlePressed: boolean = false;
@@ -156,12 +164,16 @@ export struct AdaptiveWorkspace {
   @Local private compactDrawerTranslateX: number = -324;
   @Local private drawerScrimOpacity: number = 0;
   @Local private compactDrawerAnimParam: AnimateParam = { duration: 0, curve: Curve.Linear };
+  private rawBottomDockHeightVp: number = 116;
+  private headerBlurUnmountTimerId: number = -1;
+  private wasCompactSidePanelOpen: boolean = false;
   private lastSidebarBreakpoint: string = '';
   private lastLeadingSymbolKey: string = '';
   private isSwipingCompactDrawer: boolean = false;
   private isEdgePullingOpenDrawer: boolean = false;
   private isCompactDrawerOpenBlocked: boolean = false;
   private compactDrawerPanAxisDecided: boolean = false;
+  private readonly stageListScroller: Scroller = new Scroller();
   private compactDrawerDragStartX: number = 0;
   private compactDrawerDragOffsetVp: number = 0;
   private compactDrawerScrimTimerId: number = -1;
@@ -181,6 +193,7 @@ export struct AdaptiveWorkspace {
     const open = this.shellLayout.sidebarVisible;
     this.lastSidebarBreakpoint = this.shellStore.breakpoint;
     this.lastLeadingSymbolKey = this.resolveLeadingSymbolKey();
+    this.wasCompactSidePanelOpen = !this.shellLayout.sidePanelInline && this.sidePanelStore.isOpen;
     this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
     this.renderedSidebarVisible = open;
     this.compactDrawerScrimBlocking = this.isCompactLayout() && open;
@@ -189,9 +202,15 @@ export struct AdaptiveWorkspace {
   }
 
   aboutToDisappear(): void {
+    this.clearHeaderBlurUnmountTimer();
     this.clearCompactDrawerScrimTimer();
     this.resetCompactDrawerSwipeState();
     this.resetPressedModifiers();
+  }
+
+  private setCompactDrawerSwipeActive(active: boolean): void {
+    this.store.shellStore.setCompactDrawerSwipeActive(active);
+    orbitDrawerHorizontalScrollArbiter.setDrawerSwipeActive(active);
   }
 
   private resetCompactDrawerSwipeState(): void {
@@ -200,8 +219,54 @@ export struct AdaptiveWorkspace {
     this.isEdgePullingOpenDrawer = false;
     this.isCompactDrawerOpenBlocked = false;
     this.compactDrawerPanAxisDecided = false;
+    orbitDrawerHorizontalScrollArbiter.setDrawerSwipeActive(false);
     if (hadActiveSwipe) {
       this.store.shellStore.setCompactDrawerSwipeActive(false);
+    }
+  }
+
+  private clearHeaderBlurUnmountTimer(): void {
+    if (this.headerBlurUnmountTimerId !== -1) {
+      clearTimeout(this.headerBlurUnmountTimerId);
+      this.headerBlurUnmountTimerId = -1;
+    }
+  }
+
+  private syncHeaderScrollEffect(active: boolean, immediate: boolean): void {
+    this.clearHeaderBlurUnmountTimer();
+    const shouldSnap = immediate || this.shellStore.reducedMotion;
+    const nextAnim: AnimateParam = shouldSnap
+      ? { duration: 0, curve: Curve.Linear }
+      : { duration: OrbitTokens.DUR_DISCLOSURE, curve: Curve.FastOutSlowIn };
+    if (active) {
+      this.headerBackdropBlurMounted = true;
+      this.headerVeilAnimParam = nextAnim;
+      this.headerVeilOpacity = 1;
+      return;
+    }
+    this.headerVeilAnimParam = nextAnim;
+    this.headerVeilOpacity = 0;
+    if (shouldSnap || !this.headerBackdropBlurMounted) {
+      this.headerBackdropBlurMounted = false;
+      return;
+    }
+    this.headerBlurUnmountTimerId = setTimeout((): void => {
+      this.headerBlurUnmountTimerId = -1;
+      if (!this.isHeaderScrollEffectActive()) {
+        this.headerBackdropBlurMounted = false;
+      }
+    }, OrbitTokens.DUR_DISCLOSURE + 16);
+  }
+
+  private handleStageScrolledFromTopChange(scrolled: boolean, immediate: boolean = false): void {
+    const prevActive = this.isHeaderScrollEffectActive();
+    if (this.isStageScrolledFromTop !== scrolled) {
+      this.isStageScrolledFromTop = scrolled;
+    }
+    const nextActive = this.isHeaderScrollEffectActive();
+    const targetOpacity = nextActive ? 1 : 0;
+    if (nextActive !== prevActive || (immediate && this.headerVeilOpacity !== targetOpacity)) {
+      this.syncHeaderScrollEffect(nextActive, immediate);
     }
   }
 
@@ -265,11 +330,18 @@ export struct AdaptiveWorkspace {
     'sidePanelStore.stateRevision'
   )
   onSidebarLayoutStateChanged(_mon: IMonitor): void {
+    const compactSidePanelOpen = !this.shellLayout.sidePanelInline && this.sidePanelStore.isOpen;
+    if (this.wasCompactSidePanelOpen && !compactSidePanelOpen) {
+      notifyOrbitDrawerSheetDismissed();
+    }
+    this.wasCompactSidePanelOpen = compactSidePanelOpen;
+
     const target = this.shellLayout.sidebarVisible;
     const bpChanged = this.lastSidebarBreakpoint !== this.shellStore.breakpoint;
     this.lastSidebarBreakpoint = this.shellStore.breakpoint;
 
     if (bpChanged) {
+      this.closeHeaderMenus();
       this.clearCompactDrawerScrimTimer();
       this.resetCompactDrawerSwipeState();
       this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
@@ -319,10 +391,35 @@ export struct AdaptiveWorkspace {
   )
   onHeaderSessionScopeChanged(_mon: IMonitor): void {
     this.isStageScrolledFromTop = false;
-    this.isTitleMenuOpen = false;
-    this.isMoreMenuOpen = false;
-    this.isTitlePressed = false;
+    this.syncHeaderScrollEffect(false, true);
+    this.closeHeaderMenus();
     this.syncLeadingSymbolTrigger();
+  }
+
+  @Computed
+  get headerTitleAction(): TopBarTitleAction {
+    return this.headerModel.titleAction;
+  }
+
+  @Computed
+  get pairedHostsCount(): number {
+    return this.fleetStore.hosts.length;
+  }
+
+  @Monitor(
+    'headerTitleAction',
+    'shellStore.modalRoute',
+    'pairedHostsCount',
+    'store.appBackgroundSeq'
+  )
+  onHeaderMenuInvalidationChanged(_mon: IMonitor): void {
+    this.closeHeaderMenus();
+    if (
+      !this.headerModel.allowsScrollDivider &&
+      (this.headerVeilOpacity !== 0 || this.headerBackdropBlurMounted)
+    ) {
+      this.syncHeaderScrollEffect(false, true);
+    }
   }
 
   @Monitor('shellStore.isSidebarCollapsed', 'shellStore.breakpoint')
@@ -348,6 +445,11 @@ export struct AdaptiveWorkspace {
     this.lastLeadingSymbolKey = nextKey;
   }
 
+  @Computed
+  get hasStageRows(): boolean {
+    return this.store.stageRows.length > 0;
+  }
+
   private effectiveTopHeaderHeightVp(): number {
     return this.store.safeTopVp + Math.max(OrbitTokens.TOP_BAR_HEIGHT, this.topBarRowHeightVp);
   }
@@ -359,10 +461,66 @@ export struct AdaptiveWorkspace {
     return Math.max(
       0,
       this.composerCardHeightVp + resolveComposerOuterBottomPaddingVp(
-        this.store.keyboardHeightVp,
+        this.stageKeyboardAvoidanceHeightVp(),
         this.store.safeBottomVp
       )
     );
+  }
+
+  private updateEffectiveBottomDockHeight(): void {
+    const popoverExtraVp = this.autocompletePopoverHeightVp > 0
+      ? this.autocompletePopoverHeightVp + OrbitTokens.SPACE_SM
+      : 0;
+    const adjusted = Math.max(
+      this.effectiveComposerBottomInsetVp(),
+      this.rawBottomDockHeightVp - popoverExtraVp
+    );
+    if (adjusted > 0 && Math.abs(adjusted - this.bottomDockHeightVp) >= 2) {
+      this.bottomDockHeightVp = adjusted;
+    }
+  }
+
+  private floatingDockMaxCardHeightVp(): number {
+    const winH = this.store.windowHeightVp;
+    if (!Number.isFinite(winH) || winH <= 0) {
+      return 320;
+    }
+    const composerReserve = Math.max(
+      this.composerCardHeightVp,
+      this.effectiveComposerBottomInsetVp()
+    );
+    const available =
+      winH -
+      this.effectiveTopHeaderHeightVp() -
+      this.stageKeyboardAvoidanceHeightVp() -
+      composerReserve -
+      120;
+    return Math.max(120, Math.floor(available));
+  }
+
+  private floatingDockMaxHeightVp(): number {
+    const winH = this.store.windowHeightVp;
+    if (!Number.isFinite(winH) || winH <= 0) {
+      return 640;
+    }
+    const visibleH = Math.max(
+      0,
+      winH - this.effectiveTopHeaderHeightVp() - this.stageKeyboardAvoidanceHeightVp()
+    );
+    const minStageReserve = this.autocompletePopoverHeightVp > 0
+      ? 12
+      : (visibleH >= 360 ? 120 : 64);
+    const budget = Math.floor(visibleH - minStageReserve);
+    return Math.max(this.effectiveComposerBottomInsetVp() + 24, budget);
+  }
+
+  @Computed
+  get hasActiveStageApprovalGate(): boolean {
+    if (this.stageStore.activePendingPlanApproval !== null) {
+      return true;
+    }
+    const sess = this.stageStore.activeSession;
+    return sess !== null && (sess.pendingPermissions.length > 0 || sess.pendingQuestions.length > 0);
   }
 
   private topHeaderVeilTotalHeightVp(): number {
@@ -381,14 +539,15 @@ export struct AdaptiveWorkspace {
   get topHeaderVeilColors(): Array<[ResourceColor, number]> {
     const headerH = this.effectiveTopHeaderHeightVp();
     const totalH = Math.max(headerH + 1, this.topHeaderVeilTotalHeightVp());
-    const safeRatio = Math.max(0.15, Math.min(0.55, this.store.safeTopVp / totalH));
-    const titleMidStop = Math.max(safeRatio + 0.08, Math.min(0.72, (headerH - 18) / totalH));
-    const headerEdgeStop = Math.max(titleMidStop + 0.06, Math.min(0.84, (headerH + 2) / totalH));
-    const fadeMidStop = Math.max(headerEdgeStop + 0.04, Math.min(0.91, (headerH + 14) / totalH));
-    const fadeTailStop = Math.max(fadeMidStop + 0.04, Math.min(0.97, (headerH + 23) / totalH));
+    const solidEndStop = Math.max(0.25, Math.min(0.84, (headerH - 2) / totalH));
+    const veil96Stop = Math.max(solidEndStop + 0.015, Math.min(0.87, (headerH + 1) / totalH));
+    const headerEdgeStop = Math.max(veil96Stop + 0.02, Math.min(0.90, (headerH + 6) / totalH));
+    const fadeMidStop = Math.max(headerEdgeStop + 0.03, Math.min(0.94, (headerH + 15) / totalH));
+    const fadeTailStop = Math.max(fadeMidStop + 0.03, Math.min(0.98, (headerH + 24) / totalH));
     return [
       [ORBIT_COLOR.canvas, 0.0],
-      [ORBIT_COLOR.headerVeil96, titleMidStop],
+      [ORBIT_COLOR.canvas, solidEndStop],
+      [ORBIT_COLOR.headerVeil96, veil96Stop],
       [ORBIT_COLOR.headerVeil84, headerEdgeStop],
       [ORBIT_COLOR.headerVeil56, fadeMidStop],
       [ORBIT_COLOR.headerVeil22, fadeTailStop],
@@ -399,6 +558,7 @@ export struct AdaptiveWorkspace {
   private closeHeaderMenus(): void {
     this.isTitleMenuOpen = false;
     this.isMoreMenuOpen = false;
+    this.isTitlePressed = false;
   }
 
   @Computed
@@ -515,6 +675,16 @@ export struct AdaptiveWorkspace {
   private hostDisplayName(host: HostCardDto): string {
     const rawHost = host.display_name.trim();
     return rawHost.length > 0 ? rawHost : host.host_id;
+  }
+
+  @Computed
+  get hostDisplayNames(): string[] {
+    const hosts = this.fleetStore.hosts;
+    const names: string[] = [];
+    for (let i = 0; i < hosts.length; i += 1) {
+      names.push(this.hostDisplayName(hosts[i]));
+    }
+    return names;
   }
 
   private selectedHostDisplayName(): string {
@@ -730,6 +900,132 @@ export struct AdaptiveWorkspace {
       return ORBIT_COLOR.statusDirect;
     }
     return null;
+  }
+
+  @Computed
+  get headerOverviewBadgeHint(): Resource | undefined {
+    if (this.headerModel.mode === 'personal_agent') {
+      return this.paNeedsYouCount() > 0
+        ? $r('app.string.a11y_header_badge_attention')
+        : undefined;
+    }
+    if (this.headerModel.mode !== 'active_session') {
+      return undefined;
+    }
+    const tone = this.scopedSubagentSummary.tone;
+    if (tone === 'awaiting_permission') {
+      return $r('app.string.a11y_header_badge_attention');
+    }
+    if (tone === 'active') {
+      return $r('app.string.a11y_header_badge_active');
+    }
+    return undefined;
+  }
+
+  @Computed
+  get isHeaderOverviewActive(): boolean {
+    if (this.headerModel.mode === 'personal_agent') {
+      return this.usesDockedBriefingRail()
+        ? this.store.showBriefingPanel
+        : this.store.showBriefingSheet;
+    }
+    const _rev = this.sidePanelStore.stateRevision;
+    if (_rev < 0 || !this.shellLayout.sidePanelInline || !this.sidePanelStore.isOpen) {
+      return false;
+    }
+    const activeTab = this.sidePanelStore.activeTab;
+    if (activeTab === null) {
+      return false;
+    }
+    return activeTab.kind === 'review' || activeTab.kind === 'subagent';
+  }
+
+  private showsSidebarAttentionBadge(): boolean {
+    return (
+      (this.isCompactLayout() || this.store.shellStore.isSidebarCollapsed) &&
+      this.store.totalPendingApprovals > 0
+    );
+  }
+
+  private isCompactTelemetryMenu(): boolean {
+    const winH = this.store.windowHeightVp;
+    return Number.isFinite(winH) && winH > 0 && winH < 500;
+  }
+
+  private shouldConfirmArchiveCurrentSession(): boolean {
+    const cur = this.store.currentAgent;
+    if (cur === null) {
+      return false;
+    }
+    if (
+      isAgentSessionInFlight(cur) ||
+      cur.is_awaiting_permission === true ||
+      this.hasActiveStageApprovalGate ||
+      this.scopedSubagentSummary.tone === 'awaiting_permission' ||
+      this.store.isVoiceRecording
+    ) {
+      return true;
+    }
+    return (
+      this.store.isStagingAttachment ||
+      this.store.stagedAttachments.length > 0 ||
+      this.store.composerText.trim().length > 0 ||
+      this.store.composerBadges.length > 0 ||
+      this.store.quotedSnippets.length > 0 ||
+      this.store.activeSlashDirective.trim().length > 0 ||
+      this.store.activeQueuedPrompts.length > 0
+    );
+  }
+
+  private performArchiveSession(
+    hostId: string,
+    agentId: string,
+    parentHost: string,
+    parentAgent: string
+  ): void {
+    const wasViewingTarget =
+      this.store.selectedHostId === hostId && this.store.selectedAgentId === agentId;
+    const archived = this.store.archiveSession(agentId, hostId);
+    if (archived && wasViewingTarget && parentHost.length > 0 && parentAgent.length > 0) {
+      this.store.openSessionFromDeepLink(parentHost, parentAgent, '');
+    }
+  }
+
+  private requestArchiveCurrentSession(): void {
+    const cur = this.store.currentAgent;
+    if (cur === null) {
+      return;
+    }
+    const targetHostId = this.store.selectedHostId;
+    const targetAgentId = cur.agent_id;
+    const parentHost = this.focusedSubagentParentHostId();
+    const parentAgent = this.focusedSubagentParentAgentId();
+    if (!this.shouldConfirmArchiveCurrentSession()) {
+      this.performArchiveSession(targetHostId, targetAgentId, parentHost, parentAgent);
+      return;
+    }
+    const buttons: AlertDialogButtonOptions[] = [
+      {
+        value: $r('app.string.common_archive'),
+        fontColor: ORBIT_COLOR.statusDanger,
+        action: (): void => {
+          this.performArchiveSession(targetHostId, targetAgentId, parentHost, parentAgent);
+        }
+      },
+      {
+        value: $r('app.string.common_cancel'),
+        fontColor: ORBIT_COLOR.fgSecondary,
+        action: (): void => {}
+      }
+    ];
+    this.getUIContext().showAlertDialog({
+      title: $r('app.string.archive_confirm_title'),
+      message: $r('app.string.archive_confirm_message'),
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      buttonDirection: DialogButtonDirection.VERTICAL,
+      buttons: buttons
+    });
   }
 
   @Computed
@@ -990,6 +1286,7 @@ export struct AdaptiveWorkspace {
     }
     this.lastShortcutSig = action;
     this.lastShortcutTs = now;
+    this.closeHeaderMenus();
     if (action === 'toggle_sidebar') {
       this.store.toggleSidebar();
       return true;
@@ -1127,8 +1424,9 @@ export struct AdaptiveWorkspace {
           onNativeAppear: (id: number) => {
             this.shellStore.onModalSheetAppear(id);
           },
-          onNativeDisappear: (id: number) => {
+          onNativeDisappear: (id: number): void => {
             this.shellStore.onModalSheetDisappear(id);
+            notifyOrbitDrawerSheetDismissed();
           }
         })
       },
@@ -1266,7 +1564,7 @@ export struct AdaptiveWorkspace {
 
   @Builder
   private renderWorkspaceTelemetryBody(host: HostCardDto) {
-    Column({ space: 4 }) {
+    Column({ space: this.isCompactTelemetryMenu() ? 2 : 4 }) {
       Row({ space: 6 }) {
         Row() {
           OrbitHostStatusDot({
@@ -1282,7 +1580,7 @@ export struct AdaptiveWorkspace {
         Text(this.hostDisplayName(host))
           .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
           .lineHeight(20)
-          .maxLines(2)
+          .maxLines(this.isCompactTelemetryMenu() ? 1 : 2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .wordBreak(WordBreak.BREAK_ALL)
           .layoutWeight(1)
@@ -1334,7 +1632,7 @@ export struct AdaptiveWorkspace {
         .alignItems(VerticalAlign.Center)
       }
 
-      if (!this.isWorkspaceCwdUnset()) {
+      if (!this.isWorkspaceCwdUnset() && !this.isCompactTelemetryMenu()) {
         Text(this.store.activeCwd)
           .attributeModifier(TELEMETRY_MONO_FAINT_MOD)
           .maxLines(1)
@@ -1348,8 +1646,8 @@ export struct AdaptiveWorkspace {
     .padding({
       left: 0,
       right: 0,
-      top: OrbitTokens.MENU_TELEMETRY_PAD_Y,
-      bottom: OrbitTokens.MENU_TELEMETRY_PAD_Y
+      top: this.isCompactTelemetryMenu() ? 6 : OrbitTokens.MENU_TELEMETRY_PAD_Y,
+      bottom: this.isCompactTelemetryMenu() ? 6 : OrbitTokens.MENU_TELEMETRY_PAD_Y
     })
     .alignItems(HorizontalAlign.Start)
     .focusable(false)
@@ -1521,23 +1819,25 @@ export struct AdaptiveWorkspace {
 
   @Builder
   private renderContextOccupancyMenuItem(): void {
-    ContextOccupancyMenuSection({ showChevron: true })
+    Column() {
+      ContextOccupancyMenuSection({ showChevron: true })
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 70 })
+    .justifyContent(FlexAlign.Center)
   }
 
   @Builder
   private renderMoreMenu() {
     Menu() {
       if (this.hasActiveConversation()) {
-        if (
-          !this.isInPaSession &&
-          this.activeContextOccupancy !== null
-        ) {
+        if (!this.isInPaSession) {
           MenuItemGroup() {
             MenuItem(() => {
               this.renderContextOccupancyMenuItem();
             })
               .attributeModifier(orbitNativeHeaderMenuItem(false))
-              .onClick(() => {
+              .onClick((): void => {
                 this.closeHeaderMenus();
                 this.store.openContextOccupancySheet();
               })
@@ -1554,9 +1854,9 @@ export struct AdaptiveWorkspace {
             });
           })
             .attributeModifier(orbitNativeHeaderMenuItem(false))
-            .onClick(() => {
+            .onClick((): void => {
               this.closeHeaderMenus();
-              this.store.openGlobalSearch();
+              this.store.openGlobalSearch(this.store.selectedAgentId);
             })
 
           if (!this.isInPaSession) {
@@ -1722,8 +2022,14 @@ export struct AdaptiveWorkspace {
             })
         }
 
-        MenuItemGroup() {
-          if (this.focusedSubagentParentAgentId().length > 0) {
+        if (!this.isInPaSession && this.headerModel.titleAction !== 'workspace_menu') {
+          // Offline / reconnecting / focused subagent modes lack the title workspace menu; keep
+          // workspace environment tools directly reachable inside `•••`.
+          this.renderWorkspaceEnvironmentMenuGroups()
+        }
+
+        if (this.focusedSubagentParentAgentId().length > 0) {
+          MenuItemGroup() {
             MenuItem(() => {
               this.renderMenuAction({
                 symbol: $r('sys.symbol.arrow_up_right'),
@@ -1732,14 +2038,16 @@ export struct AdaptiveWorkspace {
               });
             })
               .attributeModifier(orbitNativeHeaderMenuItem(false))
-              .onClick(() => {
+              .onClick((): void => {
                 this.closeHeaderMenus();
                 if (this.store.currentAgent !== null) {
                   this.store.detachSession(this.store.currentAgent.agent_id, this.store.selectedHostId);
                 }
               })
           }
+        }
 
+        MenuItemGroup() {
           MenuItem(() => {
             this.renderMenuAction({
               symbol: $r('sys.symbol.archivebox'),
@@ -1749,16 +2057,9 @@ export struct AdaptiveWorkspace {
             });
           })
             .attributeModifier(orbitNativeHeaderMenuItem(false))
-            .onClick(() => {
+            .onClick((): void => {
               this.closeHeaderMenus();
-              if (this.store.currentAgent !== null) {
-                const parentHost = this.focusedSubagentParentHostId();
-                const parentAgent = this.focusedSubagentParentAgentId();
-                const archived = this.store.archiveSession(this.store.currentAgent.agent_id);
-                if (archived && parentHost.length > 0 && parentAgent.length > 0) {
-                  this.store.openSessionFromDeepLink(parentHost, parentAgent, '');
-                }
-              }
+              this.requestArchiveCurrentSession();
             })
         }
       } else {
@@ -1771,7 +2072,7 @@ export struct AdaptiveWorkspace {
 
   @Computed
   get headerSubtitleParts(): TopBarSubtitleParts {
-    return resolveTopBarSubtitleParts(this.headerModel);
+    return resolveTopBarSubtitleParts(this.headerModel, this.hostDisplayNames);
   }
 
   @Builder
@@ -1818,7 +2119,8 @@ export struct AdaptiveWorkspace {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .wordBreak(WordBreak.BREAK_ALL)
-          .flexShrink(2)
+          .constraintSize({ minWidth: this.headerSubtitleParts.leadingMinWidthVp })
+          .flexShrink(this.headerSubtitleParts.leadingFlexShrink)
 
         Text(this.headerSubtitleParts.separator)
           .attributeModifier(orbitTextHeaderSubtitle(this.store.palette.fgFaint, FontWeight.Normal))
@@ -1837,8 +2139,8 @@ export struct AdaptiveWorkspace {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .wordBreak(WordBreak.BREAK_ALL)
-          .constraintSize({ minWidth: 28 })
-          .flexShrink(1)
+          .constraintSize({ minWidth: this.headerSubtitleParts.trailingMinWidthVp })
+          .flexShrink(this.headerSubtitleParts.trailingFlexShrink)
       } else {
         Text(this.topBarSubtitleResource(this.headerModel))
           .attributeModifier(
@@ -1883,6 +2185,7 @@ export struct AdaptiveWorkspace {
         )
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .wordBreak(WordBreak.BREAK_ALL)
         .constraintSize({ maxWidth: '100%' })
 
       if (this.headerModel.subtitleKind !== 'none') {
@@ -1936,11 +2239,12 @@ export struct AdaptiveWorkspace {
             : (this.store.shellStore.isSidebarCollapsed
               ? $r('app.string.sidebar_expandSidebarAria')
               : $r('app.string.sidebar_collapseSidebarAria')),
-          badgeColor:
-            (this.isCompactLayout() || this.store.shellStore.isSidebarCollapsed) &&
-              this.store.totalPendingApprovals > 0
-              ? this.store.palette.statusWarning
-              : null,
+          accessibilityHint: this.showsSidebarAttentionBadge()
+            ? $r('app.string.a11y_header_badge_attention')
+            : undefined,
+          badgeColor: this.showsSidebarAttentionBadge()
+            ? this.store.palette.statusWarning
+            : null,
           symbolTrigger: this.leadingSymbolTrigger,
           triggerHaptic: false,
           onAction: () => {
@@ -2017,7 +2321,11 @@ export struct AdaptiveWorkspace {
           .onTouch((ev: TouchEvent): void => {
             this.handleTitleTouch(ev);
           })
-          .onClick(() => {
+          .onClick((): void => {
+            if (this.store.isNetworkOffline) {
+              this.store.showToastResource($r('app.string.header_no_internet'), false);
+              return;
+            }
             this.store.triggerHapticPreset('selection');
             const h = this.activeSelectedHost;
             if (h !== null) {
@@ -2102,10 +2410,7 @@ export struct AdaptiveWorkspace {
               iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
               iconWeight: FontWeight.Normal,
               iconColor: this.store.palette.iconPrimary,
-              isActive: this.headerModel.mode === 'personal_agent' &&
-                (this.usesDockedBriefingRail()
-                  ? this.store.showBriefingPanel
-                  : this.store.showBriefingSheet),
+              isActive: this.isHeaderOverviewActive,
               accessibilityLabel: this.headerModel.mode === 'personal_agent'
                 ? ((this.usesDockedBriefingRail()
                   ? this.store.showBriefingPanel
@@ -2113,6 +2418,7 @@ export struct AdaptiveWorkspace {
                   ? $r('app.string.briefing_hideBriefing')
                   : $r('app.string.briefing_showBriefing'))
                 : $r('app.string.topbar_showOverview'),
+              accessibilityHint: this.headerOverviewBadgeHint,
               badgeColor: this.headerOverviewDotColor,
               triggerHaptic: false,
               onAction: () => {
@@ -2178,11 +2484,14 @@ export struct AdaptiveWorkspace {
       )
     })
     .alignItems(VerticalAlign.Center)
-    .hitTestBehavior(HitTestMode.Transparent)
+    .hitTestBehavior(
+      this.isHeaderScrollEffectActive() ? HitTestMode.Default : HitTestMode.Transparent
+    )
     .onAreaChange((_oldArea: Area, newArea: Area) => {
       const h = Math.round(Number(newArea.height));
       if (h >= OrbitTokens.TOP_BAR_HEIGHT && Math.abs(h - this.topBarRowHeightVp) >= 1) {
         this.topBarRowHeightVp = h;
+        this.store.shellStore.topBarRowHeightVp = h;
       }
     })
     .parallelGesture(
@@ -2196,32 +2505,39 @@ export struct AdaptiveWorkspace {
 
   @Builder
   private renderFloatingHeaderBackdrop() {
-    // Single lightweight blur (mounted strictly when scrolled) + cached 6-stop exact-canvas feather veil
-    // scoped to the scrolling StreamStage column (zero bleed over docked right panes, zero idle blur cost).
+    // Separate the non-animated sized wrapper from the opacity-animated inner layer so rotation
+    // and font-scale width/height updates never lag behind the 180ms veil fade; keep
+    // `backdropBlur(8)` mounted through fade-out and unmount only after the timer fires.
     Stack({ alignContent: Alignment.Top }) {
-      if (this.isHeaderScrollEffectActive()) {
+      Stack({ alignContent: Alignment.Top }) {
+        if (this.headerBackdropBlurMounted) {
+          Column()
+            .width('100%')
+            .height(this.effectiveTopHeaderHeightVp())
+            .backdropBlur(8)
+            .hitTestBehavior(HitTestMode.None)
+        }
+
         Column()
           .width('100%')
-          .height(this.effectiveTopHeaderHeightVp())
-          .backdropBlur(8)
+          .height('100%')
+          .linearGradient({
+            direction: GradientDirection.Bottom,
+            colors: this.topHeaderVeilColors
+          })
           .hitTestBehavior(HitTestMode.None)
       }
-
-      Column()
-        .width('100%')
-        .height(this.topHeaderVeilTotalHeightVp())
-        .linearGradient({
-          direction: GradientDirection.Bottom,
-          colors: this.topHeaderVeilColors
-        })
-        .hitTestBehavior(HitTestMode.None)
+      .opacity(this.headerVeilOpacity)
+      .animation(this.headerVeilAnimParam)
+      .width('100%')
+      .height('100%')
+      .hitTestBehavior(HitTestMode.None)
     }
     .width('100%')
     .height(this.topHeaderVeilTotalHeightVp())
-    .opacity(this.isHeaderScrollEffectActive() ? 1 : 0)
-    .animation(OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion))
     .hitTestBehavior(HitTestMode.None)
     .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP])
+    .zIndex(1)
   }
 
   @Builder
@@ -2252,25 +2568,54 @@ export struct AdaptiveWorkspace {
                       bottomDockInsetVp: this.isInNativeHoverMode
                         ? 0
                         : (this.hasPairedHosts() ? this.bottomDockHeightVp : 0),
-                      scrollBarBottomInsetVp: this.effectiveComposerBottomInsetVp(),
-                      onScrolledFromTopChange: (scrolled: boolean): void => {
-                        if (this.isStageScrolledFromTop !== scrolled) {
-                          this.isStageScrolledFromTop = scrolled;
-                        }
+                      listScroller: this.stageListScroller,
+                      onScrolledFromTopChange: (scrolled: boolean, immediate?: boolean): void => {
+                        this.handleStageScrolledFromTopChange(scrolled, immediate === true);
                       }
                     })
                   }
                   .width('100%')
                   .height('100%')
-                  .parallelGesture(
-                    TapGesture({ count: 1 }).onAction(() => {
+                  .gesture(
+                    TapGesture({ count: 1 }).onAction((): void => {
                       if (this.store.canDismissKeyboardOnTap()) {
                         dismissHarmonyKeyboard(this.getUIContext());
                       }
                     })
                   )
+                  .zIndex(0)
 
                   this.renderFloatingHeaderBackdrop()
+
+                  // Block ghost taps on messages scrolled underneath the solid header band
+                  // (`0..effectiveTopHeaderHeightVp()`) while keeping the 32vp feather tail
+                  // strictly `HitTestMode.None` and preserving ancestor drawer swipe gestures.
+                  if (this.isHeaderScrollEffectActive()) {
+                    Column()
+                      .width('100%')
+                      .height(this.effectiveTopHeaderHeightVp())
+                      .hitTestBehavior(HitTestMode.Default)
+                      .onTouch((_ev: TouchEvent): void => {})
+                      .zIndex(1)
+                  }
+
+                  // Render native ScrollBar ABOVE both the top Header feather veil (zIndex 1) and
+                  // StreamStage's bottom feather veil (zIndex 0) so neither gradient washes out the
+                  // scrollbar thumb near either edge. Bottom bound stays aligned to the top edge of
+                  // `OmniComposer`'s main input card (extending below `计划进度` in the right 16vp gutter).
+                  if (this.hasPairedHosts() && this.hasStageRows) {
+                    OrbitInsetScrollBar({
+                      scroller: this.stageListScroller,
+                      state: BarState.Auto,
+                      topInsetVp: Math.max(0, this.effectiveTopHeaderHeightVp()) + OrbitTokens.SPACE_XS,
+                      bottomInsetVp: Math.max(0, this.effectiveComposerBottomInsetVp()) + OrbitTokens.SPACE_XS
+                    })
+                      .position({
+                        end: LengthMetrics.vp(this.shellLayout.sidePanelInline ? 4 : 0),
+                        top: LengthMetrics.vp(0)
+                      })
+                      .zIndex(2)
+                  }
                 }
                 .id('orbit_stage_upper')
                 .width('100%')
@@ -2279,26 +2624,67 @@ export struct AdaptiveWorkspace {
 
                 if (this.hasPairedHosts()) {
                   Column() {
-                    PlanReviewCard()
-                    StickyDecisionDock()
+                    if (this.hasActiveStageApprovalGate) {
+                      Scroll() {
+                        Column() {
+                          if (this.stageStore.activePendingPlanApproval !== null) {
+                            PlanReviewCard({
+                              maxCardHeightVp: this.floatingDockMaxCardHeightVp()
+                            })
+                          } else {
+                            StickyDecisionDock({
+                              maxCardHeightVp: this.floatingDockMaxCardHeightVp()
+                            })
+                          }
+                        }
+                        .width('100%')
+                        .alignItems(HorizontalAlign.Center)
+                        .hitTestBehavior(HitTestMode.Transparent)
+                      }
+                      .width('100%')
+                      .flexShrink(1)
+                      .constraintSize({ maxHeight: this.floatingDockMaxCardHeightVp() })
+                      .scrollable(
+                        this.floatingDockMaxCardHeightVp() < 420
+                          ? ScrollDirection.Vertical
+                          : ScrollDirection.None
+                      )
+                      .scrollBar(BarState.Off)
+                      .edgeEffect(EdgeEffect.None)
+                      .hitTestBehavior(HitTestMode.Transparent)
+                    }
                     OmniComposer({
+                      effectiveKeyboardHeightVp: this.stageKeyboardAvoidanceHeightVp(),
                       onComposerCardHeightChange: (heightVp: number): void => {
                         const nextH = Math.ceil(heightVp);
                         if (nextH > 0 && Math.abs(nextH - this.composerCardHeightVp) >= 1) {
                           this.composerCardHeightVp = nextH;
+                          this.updateEffectiveBottomDockHeight();
+                        }
+                      },
+                      onAutocompleteHeightChange: (heightVp: number): void => {
+                        const nextH = Math.max(0, Math.ceil(heightVp));
+                        if (Math.abs(nextH - this.autocompletePopoverHeightVp) >= 1) {
+                          this.autocompletePopoverHeightVp = nextH;
+                          this.updateEffectiveBottomDockHeight();
                         }
                       }
                     })
                   }
                   .width('100%')
+                  .constraintSize({
+                    maxHeight: this.isInNativeHoverMode ? '100%' : this.floatingDockMaxHeightVp()
+                  })
+                  .justifyContent(FlexAlign.End)
                   .alignItems(HorizontalAlign.Center)
                   .backgroundColor(Color.Transparent)
+                  .hitTestBehavior(HitTestMode.Transparent)
                   .zIndex(2)
-                  .onTouch((_ev: TouchEvent): void => {})
-                  .onAreaChange((_oldArea: Area, newArea: Area) => {
-                    const h = Math.round(Number(newArea.height));
-                    if (h > 0 && Math.abs(h - this.bottomDockHeightVp) >= 2) {
-                      this.bottomDockHeightVp = h;
+                  .onAreaChange((_oldArea: Area, newArea: Area): void => {
+                    const h = Math.ceil(Number(newArea.height));
+                    if (Number.isFinite(h) && h > 0 && Math.abs(h - this.rawBottomDockHeightVp) >= 1) {
+                      this.rawBottomDockHeightVp = h;
+                      this.updateEffectiveBottomDockHeight();
                     }
                   })
                 }
@@ -2372,7 +2758,9 @@ export struct AdaptiveWorkspace {
         }
         .width('100%')
         .padding({ top: this.store.safeTopVp })
-        .hitTestBehavior(HitTestMode.Transparent)
+        .hitTestBehavior(
+          this.isHeaderScrollEffectActive() ? HitTestMode.Default : HitTestMode.Transparent
+        )
         .zIndex(3)
       }
       .width('100%')
@@ -2460,10 +2848,10 @@ export struct AdaptiveWorkspace {
     if (!this.canSwipeOpenCompactDrawer()) {
       return;
     }
-    if (this.isCompactDrawerOpenBlocked || orbitDrawerHorizontalScrollArbiter.shouldBlockDrawerOpen()) {
-      if (this.isEdgePullingOpenDrawer) {
-        this.handleStageSwipeOpenCancel();
-      }
+    if (
+      !this.isEdgePullingOpenDrawer &&
+      (this.isCompactDrawerOpenBlocked || orbitDrawerHorizontalScrollArbiter.shouldBlockDrawerOpen())
+    ) {
       this.isCompactDrawerOpenBlocked = true;
       this.compactDrawerPanAxisDecided = true;
       return;
@@ -2480,7 +2868,7 @@ export struct AdaptiveWorkspace {
         this.isSwipingCompactDrawer = true;
         this.clearCompactDrawerScrimTimer();
         this.compactDrawerScrimBlocking = true;
-        this.store.shellStore.setCompactDrawerSwipeActive(true);
+        this.setCompactDrawerSwipeActive(true);
         this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
       } else {
         this.isEdgePullingOpenDrawer = false;
@@ -2507,7 +2895,7 @@ export struct AdaptiveWorkspace {
     if (!wasPulling) {
       return;
     }
-    this.store.shellStore.setCompactDrawerSwipeActive(false);
+    this.setCompactDrawerSwipeActive(false);
     const width = Math.max(240, this.shellLayout.sidebarWidthVp);
     const shouldOpen = this.compactDrawerDragOffsetVp > -width * 0.72 || velocityX > 420;
     const targetX = shouldOpen ? 0 : this.compactDrawerClosedX();
@@ -2532,7 +2920,7 @@ export struct AdaptiveWorkspace {
     this.isSwipingCompactDrawer = false;
     this.compactDrawerPanAxisDecided = false;
     if (wasPulling) {
-      this.store.shellStore.setCompactDrawerSwipeActive(false);
+      this.setCompactDrawerSwipeActive(false);
       this.animateCompactDrawerTo(false, 0);
     }
   }
@@ -2548,7 +2936,7 @@ export struct AdaptiveWorkspace {
     this.compactDrawerDragStartX = this.compactDrawerTranslateX;
     this.compactDrawerDragOffsetVp = this.compactDrawerTranslateX;
     if (!requireHorizontalDominance) {
-      this.store.shellStore.setCompactDrawerSwipeActive(true);
+      this.setCompactDrawerSwipeActive(true);
       this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
     }
   }
@@ -2563,7 +2951,7 @@ export struct AdaptiveWorkspace {
       this.compactDrawerPanAxisDecided = true;
       if (offsetX < 0 && absX > absY * 1.2) {
         this.isSwipingCompactDrawer = true;
-        this.store.shellStore.setCompactDrawerSwipeActive(true);
+        this.setCompactDrawerSwipeActive(true);
         this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
       } else {
         this.isSwipingCompactDrawer = false;
@@ -2588,7 +2976,7 @@ export struct AdaptiveWorkspace {
     if (!wasSwiping) {
       return;
     }
-    this.store.shellStore.setCompactDrawerSwipeActive(false);
+    this.setCompactDrawerSwipeActive(false);
     const width = Math.max(240, this.shellLayout.sidebarWidthVp);
     const shouldClose = this.compactDrawerDragOffsetVp < -width * 0.28 || velocityX < -420;
     const targetX = shouldClose ? this.compactDrawerClosedX() : 0;
@@ -2610,7 +2998,7 @@ export struct AdaptiveWorkspace {
     this.isSwipingCompactDrawer = false;
     this.compactDrawerPanAxisDecided = false;
     if (wasSwiping) {
-      this.store.shellStore.setCompactDrawerSwipeActive(false);
+      this.setCompactDrawerSwipeActive(false);
       this.animateCompactDrawerTo(this.store.shellStore.sidebarOpen, 0);
     }
   }
@@ -2849,12 +3237,13 @@ export struct AdaptiveWorkspace {
           radius: { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 },
           keyboardAvoidMode: SheetKeyboardAvoidMode.NONE,
           backgroundColor: this.modalSheetBgColor(),
-          onWillDismiss: (action: DismissSheetAction) => {
+          onWillDismiss: (action: DismissSheetAction): void => {
             if (action.reason === DismissReason.PRESS_BACK && this.store.keyboardHeightVp > 0) {
               dismissHarmonyKeyboard(this.getUIContext());
               return;
             }
             dismissHarmonyKeyboard(this.getUIContext());
+            notifyOrbitDrawerSheetDismissed();
             action.dismiss();
           }
         })

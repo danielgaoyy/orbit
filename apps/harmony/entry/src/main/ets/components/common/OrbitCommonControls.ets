@@ -41,7 +41,11 @@ export function dismissHarmonyKeyboard(uiContext: UIContext): void {
 }
 
 export function isUserInitiatedScrollSource(source: ScrollSource): boolean {
-  return source === ScrollSource.DRAG || source === ScrollSource.SCROLL_BAR;
+  return (
+    source === ScrollSource.DRAG ||
+    source === ScrollSource.SCROLL_BAR ||
+    source === ScrollSource.OTHER_USER_INPUT
+  );
 }
 
 export function resolveHostStatusColor(
@@ -139,6 +143,46 @@ export struct OrbitIcon {
  * - Optional ringed shoulder status dot (`6vp` core + `1.5vp` cutout border) that never bleeds
  *   into icon strokes across light and dark surfaces.
  */
+class HeaderButtonA11yHintModifier implements AttributeModifier<ButtonAttribute> {
+  private readonly hint: Resource | undefined;
+
+  constructor(hint: Resource | undefined) {
+    this.hint = hint;
+  }
+
+  applyNormalAttribute(instance: ButtonAttribute): void {
+    if (this.hint !== undefined) {
+      instance.accessibilityDescription(this.hint);
+    } else {
+      instance.accessibilityDescription('');
+    }
+  }
+}
+
+const EMPTY_HEADER_A11Y_HINT_MODIFIER: HeaderButtonA11yHintModifier =
+  new HeaderButtonA11yHintModifier(undefined);
+const HEADER_A11Y_HINT_MODIFIER_CACHE: Map<string, HeaderButtonA11yHintModifier> =
+  new Map<string, HeaderButtonA11yHintModifier>();
+
+function resolveHeaderA11yHintModifier(
+  hint: Resource | undefined
+): HeaderButtonA11yHintModifier {
+  if (hint === undefined) {
+    return EMPTY_HEADER_A11Y_HINT_MODIFIER;
+  }
+  const key: string = `${hint.id ?? 0}_${hint.bundleName ?? ''}_${hint.moduleName ?? ''}`;
+  const cached: HeaderButtonA11yHintModifier | undefined =
+    HEADER_A11Y_HINT_MODIFIER_CACHE.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const mod: HeaderButtonA11yHintModifier = new HeaderButtonA11yHintModifier(hint);
+  if (HEADER_A11Y_HINT_MODIFIER_CACHE.size < 64) {
+    HEADER_A11Y_HINT_MODIFIER_CACHE.set(key, mod);
+  }
+  return mod;
+}
+
 @ComponentV2
 export struct OrbitHeaderIconButton {
   @Param @Require symbol: Resource;
@@ -146,6 +190,7 @@ export struct OrbitHeaderIconButton {
   @Param iconWeight: FontWeight = FontWeight.Normal;
   @Param iconColor: ResourceColor = ORBIT_COLOR.iconPrimary;
   @Param @Require accessibilityLabel: Resource;
+  @Param accessibilityHint: Resource | undefined = undefined;
   @Param buttonSize: number = OrbitTokens.HIT_COMPACT;
   @Param badgeColor: ResourceColor | null = null;
   @Param useImmersiveMaterial: boolean = true;
@@ -188,6 +233,35 @@ export struct OrbitHeaderIconButton {
     return this.isPressed ? 0.95 : 1;
   }
 
+  private resolvedResponseRegion(): Rectangle {
+    const targetSize: number = Math.max(OrbitTokens.HIT_MIN, this.buttonSize);
+    const offset: number = -Math.max(0, (OrbitTokens.HIT_MIN - this.buttonSize) / 2);
+    return {
+      x: offset,
+      y: offset,
+      width: targetSize,
+      height: targetSize
+    };
+  }
+
+  private resolvedMaterialIconWeight(): FontWeight {
+    if (!this.isActive) {
+      return this.iconWeight;
+    }
+    if (
+      this.iconWeight === FontWeight.Bold ||
+      this.iconWeight === FontWeight.Bolder ||
+      this.iconWeight === FontWeight.Medium
+    ) {
+      return this.iconWeight;
+    }
+    return FontWeight.Medium;
+  }
+
+  private resolvedMaterialIconColor(): ResourceColor {
+    return this.isActive ? ORBIT_COLOR.accentPrimary : this.iconColor;
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopEnd }) {
       if (this.isMaterialActive()) {
@@ -199,9 +273,8 @@ export struct OrbitHeaderIconButton {
             .fontSize(this.iconSize)
             .minFontScale(1)
             .maxFontScale(1)
-            .fontWeight(this.iconWeight)
-            .fontColor([this.iconColor])
-            .opacity(this.isEnabled ? 1 : 0.45)
+            .fontWeight(this.resolvedMaterialIconWeight())
+            .fontColor([this.resolvedMaterialIconColor()])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             .symbolEffect(
               new ReplaceSymbolEffect(EffectScope.WHOLE),
@@ -214,7 +287,10 @@ export struct OrbitHeaderIconButton {
         .enabled(this.isEnabled)
         .systemMaterial(this.resolvedMaterial())
         .hoverEffect(this.isEnabled ? HoverEffect.Highlight : HoverEffect.None)
+        .responseRegion(this.resolvedResponseRegion())
         .accessibilityText(this.accessibilityLabel)
+        .accessibilitySelected(this.isActive)
+        .attributeModifier(resolveHeaderA11yHintModifier(this.accessibilityHint))
         .onClick((): void => {
           if (!this.isEnabled) {
             return;
@@ -232,7 +308,6 @@ export struct OrbitHeaderIconButton {
             .maxFontScale(1)
             .fontWeight(this.iconWeight)
             .fontColor([this.iconColor])
-            .opacity(this.isEnabled ? 1 : 0.45)
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             .symbolEffect(
               new ReplaceSymbolEffect(EffectScope.WHOLE),
@@ -252,11 +327,10 @@ export struct OrbitHeaderIconButton {
               : { width: 0, color: Color.Transparent })
         )
         .hoverEffect(this.isEnabled ? HoverEffect.Highlight : HoverEffect.None)
-        .scale({ x: this.resolvedScale(), y: this.resolvedScale() })
-        .animation(
-          OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion)
-        )
+        .responseRegion(this.resolvedResponseRegion())
         .accessibilityText(this.accessibilityLabel)
+        .accessibilitySelected(this.isActive)
+        .attributeModifier(resolveHeaderA11yHintModifier(this.accessibilityHint))
         .onTouch((ev: TouchEvent): void => {
           if (!this.isEnabled) {
             this.isPressed = false;
@@ -291,10 +365,18 @@ export struct OrbitHeaderIconButton {
           })
           .margin({ top: 1, right: 1 })
           .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
       }
     }
     .width(this.buttonSize)
     .height(this.buttonSize)
+    .opacity(this.isEnabled ? 1 : 0.45)
+    .scale({ x: this.resolvedScale(), y: this.resolvedScale() })
+    .animation(
+      this.isMaterialActive()
+        ? OrbitTheme.MOTION_ZERO
+        : OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion)
+    )
     .flexShrink(0)
   }
 }
@@ -318,6 +400,7 @@ export interface OrbitBottomScrollHost {
   getTargetIndex: () => number;
   isStillValid: () => boolean;
   onSettled: (atBottom: boolean) => void;
+  onCancelled?: () => void;
 }
 
 const EXPLICIT_JUMP_CHECK_DELAYS_MS: number[] = [40, 110, 220, 380];
@@ -344,7 +427,8 @@ export function isScrollerTrulyAtBottom(scroller: Scroller, targetIdx: number): 
         return false;
       }
     } catch (_err) {
-      // Ignore transient scroller errors during list mount/unmount.
+      // Transient scroller/layout error means the trailing ListItem rect is not confirmed visible.
+      return false;
     }
   }
   return true;
@@ -457,6 +541,9 @@ export class OrbitBottomScrollSettler {
       }
       if (!this.host.isStillValid()) {
         this.cancel();
+        if (this.host.onCancelled !== undefined) {
+          this.host.onCancelled();
+        }
         return;
       }
       const targetIdx = this.host.getTargetIndex();
@@ -513,6 +600,9 @@ export class OrbitBottomScrollSettler {
       }
       if (!this.host.isStillValid()) {
         this.cancel();
+        if (this.host.onCancelled !== undefined) {
+          this.host.onCancelled();
+        }
         return;
       }
       const targetIdx = this.host.getTargetIndex();
@@ -586,24 +676,17 @@ export struct OrbitJumpToBottomButton {
     return -Math.max(0, (OrbitTokens.HIT_MIN - this.buttonSize) / 2);
   }
 
-  private resolvedBorderColor(): ResourceColor {
-    return this.store.palette.isDark ? ORBIT_COLOR.borderStrong : ORBIT_COLOR.borderDefault;
-  }
-
   private resolvedShadow(): ShadowOptions {
-    if (this.store.palette.isDark) {
-      return {
-        radius: 16,
-        color: '#66000000',
-        offsetX: 0,
-        offsetY: 4
-      };
-    }
+    const isDark: boolean = this.store.palette.isDark;
     return {
-      radius: 14,
-      color: '#2414161D',
+      radius: OrbitTheme.shadowPx(
+        isDark ? OrbitTokens.SHADOW_FAB_RADIUS_DARK_VP : OrbitTokens.SHADOW_FAB_RADIUS_LIGHT_VP
+      ),
+      color: ORBIT_COLOR.shadowFab,
       offsetX: 0,
-      offsetY: 3
+      offsetY: OrbitTheme.shadowPx(
+        isDark ? OrbitTokens.SHADOW_FAB_OFFSET_Y_DARK_VP : OrbitTokens.SHADOW_FAB_OFFSET_Y_LIGHT_VP
+      )
     };
   }
 
@@ -617,14 +700,16 @@ export struct OrbitJumpToBottomButton {
           .fontWeight(FontWeight.Medium)
           .fontColor([ORBIT_COLOR.iconPrimary])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .accessibilityLevel('no')
       }
+      .id('orbit_jump_to_bottom_btn')
       .width(this.buttonSize)
       .height(this.buttonSize)
       .padding(0)
       .backgroundColor(ORBIT_COLOR.overlay)
       .border({
         width: OrbitTokens.HAIRLINE,
-        color: this.resolvedBorderColor()
+        color: ORBIT_COLOR.borderDefault
       })
       .shadow(this.resolvedShadow())
       .hoverEffect(HoverEffect.Highlight)
@@ -641,6 +726,7 @@ export struct OrbitJumpToBottomButton {
         width: Math.max(OrbitTokens.HIT_MIN, this.buttonSize),
         height: Math.max(OrbitTokens.HIT_MIN, this.buttonSize)
       })
+      .accessibilityGroup(true)
       .accessibilityText(this.accessibilityLabel)
       .onTouch((ev: TouchEvent): void => {
         if (ev.type === TouchType.Down) {
@@ -795,6 +881,28 @@ export struct OrbitSpinner {
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private isAttached: boolean = false;
+  private motionTimerId: number = -1;
+
+  private clearMotionTimer(): void {
+    if (this.motionTimerId !== -1) {
+      clearTimeout(this.motionTimerId);
+      this.motionTimerId = -1;
+    }
+  }
+
+  private scheduleMotionStart(): void {
+    this.clearMotionTimer();
+    if (!this.isAttached) {
+      return;
+    }
+    this.motionTimerId = setTimeout((): void => {
+      this.motionTimerId = -1;
+      if (!this.isAttached) {
+        return;
+      }
+      this.startMotion();
+    }, 0);
+  }
 
   private resolvedStrokeWidth(): number {
     if (this.strokeWidth > 0) {
@@ -877,20 +985,22 @@ export struct OrbitSpinner {
     if (!this.isAttached) {
       return;
     }
-    this.startMotion();
+    this.scheduleMotionStart();
   }
 
   aboutToReuse(): void {
     this.isAttached = true;
-    this.startMotion();
+    this.scheduleMotionStart();
   }
 
   aboutToRecycle(): void {
+    this.clearMotionTimer();
     this.isAttached = false;
     this.stopMotion(false);
   }
 
   aboutToDisappear(): void {
+    this.clearMotionTimer();
     this.isAttached = false;
     this.stopMotion(false);
   }
@@ -912,9 +1022,10 @@ export struct OrbitSpinner {
           .rotate({ angle: this.spinAngle })
           .onAppear((): void => {
             this.isAttached = true;
-            this.startMotion();
+            this.scheduleMotionStart();
           })
           .onDisAppear((): void => {
+            this.clearMotionTimer();
             this.isAttached = false;
             this.stopMotion(false);
           })
@@ -944,9 +1055,10 @@ export struct OrbitSpinner {
         .rotate({ angle: this.spinAngle })
         .onAppear((): void => {
           this.isAttached = true;
-          this.startMotion();
+          this.scheduleMotionStart();
         })
         .onDisAppear((): void => {
+          this.clearMotionTimer();
           this.isAttached = false;
           this.stopMotion(false);
         })

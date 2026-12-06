@@ -1899,7 +1899,8 @@ export default function orbitPr3Test(): void {
       expect(store.shellStore.modalRoute?.kind ?? '').assertEqual('diagram_viewer');
       expect(store.shellStore.modalRoute?.lightboxContentKind ?? '').assertEqual('diagram');
       expect(store.shellStore.modalRoute?.diagramSvg ?? '').assertEqual(diagramSvg);
-      expect(store.shellStore.modalRoute?.lightboxHtml ?? '').assertContain(diagramSvg);
+      // Lightbox HTML is built lazily inside OrbitWebviewHost from `diagramSvg` to avoid duplicate multi-MiB copies in modalRoute.
+      expect(store.shellStore.modalRoute?.lightboxHtml ?? '').assertEqual('');
       expect(store.shellStore.isLightboxPresented).assertTrue();
       expect(store.shellStore.isSheetModalPresented).assertFalse();
       expect(store.shellStore.isModalSheetPresented).assertTrue();

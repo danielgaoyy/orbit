@@ -1,5 +1,10 @@
-import { SlashCommandDto, slashCommandSymbol } from '../../model/OrbitTypes';
+import {
+  SlashCommandDto,
+  isHostConnectionOnline,
+  slashCommandSymbol
+} from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import {
   ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
@@ -18,11 +23,14 @@ import {
   OrbitIcon,
   OrbitSectionHeader,
   OrbitSheetHeader,
+  OrbitSpinner,
   dismissHarmonyKeyboard,
-  isUserInitiatedScrollSource
+  isUserInitiatedScrollSource,
+  resolveSelectedHost
 } from '../common/OrbitCommonControls';
 
 const CONTEXT_FILE_FILTER_DEBOUNCE_MS: number = 80;
+const CONTEXT_FILES_LOADING_GRACE_MS: number = 4000;
 
 interface ContextSlashCommandRow {
   cmd: SlashCommandDto;
@@ -34,8 +42,10 @@ export struct ContextPickerSheet {
   @Local fileQuery: string = '';
   @Local debouncedFileQuery: string = '';
   @Local worktreeDraft: string = '';
+  @Local private isLoadingWorkspaceFiles: boolean = false;
 
-  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
   private readonly worktreeInputMod: OrbitInputModifier = orbitInputMono(
     ORBIT_COLOR.fgPrimary,
     ORBIT_COLOR.fgMuted,
@@ -43,9 +53,58 @@ export struct ContextPickerSheet {
   );
   private readonly searchIconsMod: OrbitSearchIconModifier = orbitSearchIcons(ORBIT_COLOR);
   private fileFilterTimerId: number = -1;
+  private fileLoadGraceTimerId: number = -1;
+
+  aboutToAppear(): void {
+    this.worktreeDraft = this.store.worktreeBranch;
+    this.beginWorkspaceFilesLoadingGraceIfNeeded();
+  }
 
   aboutToDisappear(): void {
     this.clearFileFilterTimer();
+    this.clearFileLoadGraceTimer();
+  }
+
+  @Monitor('store.workspaceFiles')
+  onWorkspaceFilesUpdated(_mon: IMonitor): void {
+    if (this.store.workspaceFiles.length > 0 && this.isLoadingWorkspaceFiles) {
+      this.clearFileLoadGraceTimer();
+      this.isLoadingWorkspaceFiles = false;
+    }
+  }
+
+  @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId', 'store.activeCwd')
+  onContextScopeChanged(_mon: IMonitor): void {
+    this.worktreeDraft = this.store.worktreeBranch;
+    this.beginWorkspaceFilesLoadingGraceIfNeeded();
+  }
+
+  private clearFileLoadGraceTimer(): void {
+    if (this.fileLoadGraceTimerId !== -1) {
+      clearTimeout(this.fileLoadGraceTimerId);
+      this.fileLoadGraceTimerId = -1;
+    }
+  }
+
+  private beginWorkspaceFilesLoadingGraceIfNeeded(): void {
+    this.clearFileLoadGraceTimer();
+    const host = resolveSelectedHost(this.store);
+    const hostOnline = host !== null && isHostConnectionOnline(host.connection_state);
+    if (
+      this.store.workspaceFiles.length === 0 &&
+      !this.store.isNetworkOffline &&
+      hostOnline &&
+      this.store.selectedHostId.length > 0 &&
+      this.store.activeCwd.length > 0
+    ) {
+      this.isLoadingWorkspaceFiles = true;
+      this.fileLoadGraceTimerId = setTimeout((): void => {
+        this.fileLoadGraceTimerId = -1;
+        this.isLoadingWorkspaceFiles = false;
+      }, CONTEXT_FILES_LOADING_GRACE_MS);
+    } else {
+      this.isLoadingWorkspaceFiles = false;
+    }
   }
 
   private clearFileFilterTimer(): void {
@@ -71,7 +130,7 @@ export struct ContextPickerSheet {
 
   @Computed
   get slashCommandRows(): ContextSlashCommandRow[] {
-    const cmds = this.store.slashCommands;
+    const cmds = this.store.filterSlashCommands('');
     const out: ContextSlashCommandRow[] = [];
     for (let i = 0; i < cmds.length; i++) {
       const cmd = cmds[i];
@@ -212,7 +271,7 @@ export struct ContextPickerSheet {
             Row({ space: OrbitTokens.SPACE_SM }) {
               TextInput({
                 placeholder: $r('app.string.context_picker_worktree_placeholder'),
-                text: this.worktreeDraft.length > 0 ? this.worktreeDraft : this.store.worktreeBranch
+                text: this.worktreeDraft
               })
                 .attributeModifier(this.worktreeInputMod)
                 .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
@@ -339,13 +398,42 @@ export struct ContextPickerSheet {
 
         if (this.filteredFiles.length === 0) {
           ListItem() {
-            Text($r('app.string.context_picker_files_empty'))
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            if (
+              this.debouncedFileQuery.trim().length > 0 ||
+              (this.fileQuery.trim().length > 0 && this.store.workspaceFiles.length > 0)
+            ) {
+              Text($r('app.string.composer_no_matches_query'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .padding({
+                  left: OrbitTokens.SPACE_XS,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
+            } else if (this.isLoadingWorkspaceFiles) {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                OrbitSpinner({
+                  spinnerSize: 13,
+                  tone: 'muted'
+                })
+                Text($r('app.string.composer_loading_files'))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                  .maxLines(1)
+              }
+              .alignItems(VerticalAlign.Center)
               .padding({
                 left: OrbitTokens.SPACE_XS,
                 top: OrbitTokens.SPACE_SM,
                 bottom: OrbitTokens.SPACE_SM
               })
+            } else {
+              Text($r('app.string.context_picker_files_empty'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .padding({
+                  left: OrbitTokens.SPACE_XS,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
+            }
           }
         } else {
           ListItemGroup() {
@@ -408,7 +496,7 @@ export struct ContextPickerSheet {
         right: OrbitTokens.SPACE_LG,
         top: OrbitTokens.SPACE_XS,
         bottom: this.store.keyboardHeightVp > 0
-          ? OrbitTokens.SPACE_MD
+          ? this.store.keyboardHeightVp + OrbitTokens.SPACE_MD
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)

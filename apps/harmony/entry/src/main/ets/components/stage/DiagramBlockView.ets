@@ -32,6 +32,8 @@ interface ResolvedDiagramMemEntry {
 
 const DIAGRAM_MEM_CACHE_MAX: number = 48;
 const DIAGRAM_HEADER_COMPACT_WIDTH_VP: number = 400;
+const DIAGRAM_INPUT_DEBOUNCE_MS: number = 280;
+const DIAGRAM_COLD_PLACEHOLDER_MIN_HEIGHT_VP: number = 180;
 const diagramMemCache: Map<string, ResolvedDiagramMemEntry> = new Map<string, ResolvedDiagramMemEntry>();
 const DIAGRAM_PREVIEW_PRESS_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
   Color.Transparent,
@@ -88,32 +90,123 @@ export struct DiagramBlockView {
   @Param diagramLines: HighlightedLineDto[] = [];
   @Param diagramContentKey: string = '';
   @Param diagramBlockId: string = '';
+  @Param isStreaming: boolean = false;
 
   @Local renderedView: RenderDiagramViewDto | null = null;
   @Local svgFilePath: string = '';
   @Local renderFailed: boolean = false;
   @Local isLoading: boolean = true;
+  @Local isRetrying: boolean = false;
+  @Local errorCaptionExpanded: boolean = false;
   @Local viewMode: string = 'diagram'; // 'diagram' | 'code'
   @Local showCodeLineNumbers: boolean = true;
   @Local isNarrowHeader: boolean = false;
 
   private requestSeq: number = 0;
   private lastInputSignature: string = '';
+  private lastRenderedIsDark: boolean | null = null;
   private errorRetryMemKey: string = '';
+  private debounceTimerId: number = -1;
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   aboutToAppear(): void {
-    void this.requestRender(false);
+    if (this.isStreaming) {
+      this.enterStreamingCodeMode();
+      return;
+    }
+    if (this.tryHydrateFromMemCacheSync(true)) {
+      return;
+    }
+    void this.requestRender(false, false);
+  }
+
+  aboutToRecycle(): void {
+    this.requestSeq += 1;
+    this.clearDebounceTimer();
+  }
+
+  aboutToReuse(): void {
+    this.clearDebounceTimer();
+    this.lastInputSignature = '';
+    this.lastRenderedIsDark = null;
+    this.errorRetryMemKey = '';
+    this.isRetrying = false;
+    this.errorCaptionExpanded = false;
+    this.showCodeLineNumbers = true;
+    if (this.isStreaming) {
+      this.enterStreamingCodeMode();
+      return;
+    }
+    if (this.tryHydrateFromMemCacheSync(true)) {
+      return;
+    }
+    this.renderedView = null;
+    this.svgFilePath = '';
+    this.renderFailed = false;
+    this.isLoading = true;
+    this.viewMode = 'diagram';
+    void this.requestRender(false, false);
   }
 
   aboutToDisappear(): void {
     this.requestSeq += 1;
+    this.clearDebounceTimer();
   }
 
-  @Monitor('diagramKind', 'diagramSource', 'diagramContentKey', 'store.palette')
+  @Monitor('diagramKind', 'diagramSource', 'diagramContentKey', 'isStreaming', 'store.palette')
   onDiagramInputsChanged(_mon: IMonitor): void {
-    void this.requestRender(false);
+    if (this.isStreaming) {
+      this.enterStreamingCodeMode();
+      return;
+    }
+    const inputSig: string = this.buildInputSignature();
+    const isDark: boolean = this.store.palette.isDark;
+    if (
+      this.hasRenderableImage &&
+      inputSig === this.lastInputSignature &&
+      this.lastRenderedIsDark === isDark
+    ) {
+      return;
+    }
+    this.scheduleDebouncedRender();
+  }
+
+  private clearDebounceTimer(): void {
+    if (this.debounceTimerId !== -1) {
+      clearTimeout(this.debounceTimerId);
+      this.debounceTimerId = -1;
+    }
+  }
+
+  private enterStreamingCodeMode(): void {
+    this.clearDebounceTimer();
+    this.requestSeq += 1;
+    this.lastInputSignature = '';
+    this.lastRenderedIsDark = null;
+    this.renderedView = null;
+    this.svgFilePath = '';
+    this.isLoading = false;
+    this.isRetrying = false;
+    this.renderFailed = false;
+    this.errorCaptionExpanded = false;
+    this.viewMode = 'code';
+  }
+
+  private scheduleDebouncedRender(): void {
+    this.clearDebounceTimer();
+    this.debounceTimerId = setTimeout((): void => {
+      this.debounceTimerId = -1;
+      if (this.isStreaming) {
+        this.enterStreamingCodeMode();
+        return;
+      }
+      void this.requestRender(false, true);
+    }, DIAGRAM_INPUT_DEBOUNCE_MS);
+  }
+
+  private buildInputSignature(): string {
+    return `${this.diagramKind}::${this.diagramSource}`;
   }
 
   private buildMemKey(isDark: boolean): string {
@@ -122,31 +215,62 @@ export struct DiagramBlockView {
     return `${this.diagramKind}|${themeKey}|${keyBody}`;
   }
 
+  private tryHydrateFromMemCacheSync(resetViewMode: boolean): boolean {
+    const isDark: boolean = this.store.palette.isDark;
+    const memKey: string = this.buildMemKey(isDark);
+    const memHit: ResolvedDiagramMemEntry | undefined = getDiagramMemCache(memKey);
+    if (memHit === undefined || memHit.filePath.length === 0) {
+      return false;
+    }
+    this.renderedView = memHit.view;
+    this.svgFilePath = memHit.filePath;
+    this.isLoading = false;
+    this.isRetrying = false;
+    this.renderFailed = false;
+    this.errorCaptionExpanded = false;
+    this.lastInputSignature = this.buildInputSignature();
+    this.lastRenderedIsDark = isDark;
+    if (resetViewMode) {
+      this.viewMode = 'diagram';
+    }
+    return true;
+  }
+
   private handleImageLoadError(): void {
     const memKey = this.buildMemKey(this.store.palette.isDark);
     diagramMemCache.delete(memKey);
     if (this.errorRetryMemKey !== memKey) {
       this.errorRetryMemKey = memKey;
-      void this.requestRender(true);
+      void this.requestRender(true, false);
       return;
     }
     this.svgFilePath = '';
     this.renderFailed = true;
+    this.isRetrying = false;
     this.viewMode = 'code';
   }
 
-  private async requestRender(forceRetry: boolean): Promise<void> {
+  private async requestRender(
+    forceRetry: boolean,
+    preservePriorPreview: boolean = false
+  ): Promise<void> {
+    if (this.isStreaming) {
+      this.enterStreamingCodeMode();
+      return;
+    }
+    this.clearDebounceTimer();
     this.requestSeq += 1;
     const curSeq = this.requestSeq;
     const isDark = this.store.palette.isDark;
     const themeKey = isDark ? 'dark' : 'light';
     const memKey = this.buildMemKey(isDark);
-    const inputSig = `${this.diagramKind}::${this.diagramSource}`;
+    const inputSig = this.buildInputSignature();
     const sourceChanged = inputSig !== this.lastInputSignature;
     this.lastInputSignature = inputSig;
     if (sourceChanged) {
       this.errorRetryMemKey = '';
       this.showCodeLineNumbers = true;
+      this.errorCaptionExpanded = false;
     }
 
     const svgCache = OrbitDiagramSvgCache.getInstance();
@@ -160,8 +284,10 @@ export struct DiagramBlockView {
         if (fileStillExists) {
           this.renderedView = memHit.view;
           this.svgFilePath = memHit.filePath;
+          this.lastRenderedIsDark = isDark;
           this.renderFailed = false;
           this.isLoading = false;
+          this.isRetrying = false;
           if (sourceChanged) {
             this.viewMode = 'diagram';
           }
@@ -173,11 +299,12 @@ export struct DiagramBlockView {
           memHit.view.svg !== null &&
           memHit.view.svg.trim().length > 0
         ) {
-          if (sourceChanged) {
+          if (sourceChanged && !preservePriorPreview) {
             this.renderedView = null;
             this.svgFilePath = '';
           }
           this.isLoading = true;
+          this.isRetrying = false;
           this.renderFailed = false;
           const rewritten = await svgCache.getOrWriteSvgFileAsync(memHit.view.svg, themeKey);
           if (curSeq !== this.requestSeq) {
@@ -186,8 +313,10 @@ export struct DiagramBlockView {
           if (rewritten !== null && rewritten.length > 0) {
             this.renderedView = memHit.view;
             this.svgFilePath = rewritten;
+            this.lastRenderedIsDark = isDark;
             this.renderFailed = false;
             this.isLoading = false;
+            this.isRetrying = false;
             putDiagramMemCache(memKey, { view: memHit.view, filePath: rewritten });
             if (sourceChanged) {
               this.viewMode = 'diagram';
@@ -201,14 +330,18 @@ export struct DiagramBlockView {
     }
 
     const prevSvg = (!sourceChanged && this.renderedView !== null) ? this.renderedView.svg : null;
-    if (sourceChanged) {
-      // Clear stale preview immediately when source changes so Lightbox/Image never flash prior SVG;
-      // preserve prior preview strictly during dark/light theme-only swaps.
+    const retryingFromCode: boolean = forceRetry && this.viewMode === 'code';
+    if (sourceChanged && !preservePriorPreview) {
+      // Clear stale preview on initial mount or recycled row swap so Image/Lightbox never flash
+      // another row's SVG; preserve prior preview during idle debounced edits & theme swaps.
       this.renderedView = null;
       this.svgFilePath = '';
     }
     this.isLoading = true;
-    this.renderFailed = false;
+    this.isRetrying = retryingFromCode;
+    if (!retryingFromCode) {
+      this.renderFailed = false;
+    }
 
     if (forceRetry && prevSvg !== null) {
       svgCache.invalidateEntry(prevSvg, themeKey);
@@ -217,12 +350,12 @@ export struct DiagramBlockView {
     const view = await this.store.renderDiagram(
       this.diagramKind,
       this.diagramSource,
-      isDark
+      isDark,
+      forceRetry
     );
     if (curSeq !== this.requestSeq) {
       return;
     }
-    this.renderedView = view;
     if (
       view !== null &&
       view.error === null &&
@@ -236,24 +369,32 @@ export struct DiagramBlockView {
       if (curSeq !== this.requestSeq) {
         return;
       }
+      this.renderedView = view;
+      this.lastRenderedIsDark = isDark;
       if (path !== null && path.length > 0) {
         this.svgFilePath = path;
         this.renderFailed = false;
+        this.errorCaptionExpanded = false;
         putDiagramMemCache(memKey, { view: view, filePath: path });
         if (forceRetry || sourceChanged) {
           this.viewMode = 'diagram';
         }
       } else {
+        // Valid SVG exists in memory (e.g. > 2 MiB bypassed disk cache): fall back to code view
+        // while keeping `renderedView.svg` so the user can still open fullscreen Lightbox.
         this.svgFilePath = '';
         this.renderFailed = true;
         this.viewMode = 'code';
       }
     } else {
+      this.renderedView = view;
+      this.lastRenderedIsDark = isDark;
       this.svgFilePath = '';
       this.renderFailed = true;
       this.viewMode = 'code';
     }
     this.isLoading = false;
+    this.isRetrying = false;
   }
 
   @Computed
@@ -274,6 +415,25 @@ export struct DiagramBlockView {
       return `${this.kindBaseTitle} · ${typeLabel}`;
     }
     return this.kindBaseTitle;
+  }
+
+  @Computed
+  get hasInMemorySvg(): boolean {
+    return (
+      this.renderedView !== null &&
+      this.renderedView.error === null &&
+      this.renderedView.svg !== null &&
+      this.renderedView.svg.trim().length > 0
+    );
+  }
+
+  @Computed
+  get errorDetailText(): string {
+    const err = this.renderedView?.error;
+    if (err === null || err === undefined) {
+      return '';
+    }
+    return err.trim();
   }
 
   @Computed
@@ -504,15 +664,14 @@ export struct DiagramBlockView {
             .backgroundColor(Color.Transparent)
             .accessibilityText($r('app.string.diagram_expand_a11y'))
             .onClick((): void => {
-              this.store.triggerHapticPreset('selection');
               this.openLightbox();
             })
           } else {
             this.renderLineNumberToggleButton()
           }
-        } else if (!this.isLoading) {
+        } else if (!this.isLoading || this.viewMode === 'code') {
           this.renderLineNumberToggleButton()
-          if (!this.renderFailed) {
+          if (!this.isStreaming && !this.isLoading && !this.renderFailed) {
             Button($r('app.string.diagram_render_action'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(
                 orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.accentPrimarySoft)
@@ -526,7 +685,7 @@ export struct DiagramBlockView {
               })
               .onClick((): void => {
                 this.store.triggerHapticPreset('selection');
-                void this.requestRender(true);
+                void this.requestRender(true, true);
               })
           }
         }
@@ -577,7 +736,6 @@ export struct DiagramBlockView {
           )
         )
         .onClick((): void => {
-          this.store.triggerHapticPreset('selection');
           this.openLightbox();
         })
       } else if (this.isLoading && this.viewMode === 'diagram') {
@@ -591,30 +749,111 @@ export struct DiagramBlockView {
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
         }
         .width('100%')
-        .constraintSize({ minHeight: 88 })
+        .constraintSize({ minHeight: DIAGRAM_COLD_PLACEHOLDER_MIN_HEIGHT_VP })
         .justifyContent(FlexAlign.Center)
       } else {
         Column() {
-          if (this.renderFailed) {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              Text($r('app.string.diagram_preview_unavailable'))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning, FontWeight.Medium))
+          if (!this.isStreaming && (this.renderFailed || this.isRetrying)) {
+            Column({ space: OrbitTokens.SPACE_XS }) {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                Column({ space: OrbitTokens.SPACE_MICRO }) {
+                  Text($r('app.string.diagram_preview_unavailable'))
+                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning, FontWeight.Medium))
+                  if (this.errorDetailText.length > 0) {
+                    Text(this.errorDetailText)
+                      .fontSize(OrbitTokens.FONT_META)
+                      .fontFamily(OrbitTokens.FAMILY_MONO)
+                      .fontColor(ORBIT_COLOR.fgMuted)
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(this.errorCaptionExpanded ? 8 : 1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .onClick((): void => {
+                        this.errorCaptionExpanded = !this.errorCaptionExpanded;
+                      })
+                  }
+                }
+                .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
-              Button($r('app.string.common_retry'), { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(
-                  orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
-                )
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                .padding({
-                  left: OrbitTokens.SPACE_MD,
-                  right: OrbitTokens.SPACE_MD,
-                  top: OrbitTokens.SPACE_XS,
-                  bottom: OrbitTokens.SPACE_XS
-                })
-                .onClick((): void => {
-                  this.store.triggerHapticPreset('selection');
-                  void this.requestRender(true);
-                })
+
+                if (this.isRetrying) {
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    OrbitSpinner({
+                      spinnerSize: 14,
+                      tone: 'muted'
+                    })
+                    Text($r('app.string.diagram_retrying'))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(1)
+                  }
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({
+                    left: OrbitTokens.SPACE_SM,
+                    right: OrbitTokens.SPACE_SM
+                  })
+                  .alignItems(VerticalAlign.Center)
+                } else if (!this.hasInMemorySvg) {
+                  Button($r('app.string.common_retry'), { type: ButtonType.Capsule, stateEffect: true })
+                    .attributeModifier(
+                      orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+                    )
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({
+                      left: OrbitTokens.SPACE_MD,
+                      right: OrbitTokens.SPACE_MD,
+                      top: OrbitTokens.SPACE_XS,
+                      bottom: OrbitTokens.SPACE_XS
+                    })
+                    .onClick((): void => {
+                      this.store.triggerHapticPreset('selection');
+                      void this.requestRender(true, true);
+                    })
+                }
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              if (this.hasInMemorySvg) {
+                Row({ space: OrbitTokens.SPACE_SM }) {
+                  Button(
+                    $r('app.string.diagram_open_lightbox_hint'),
+                    { type: ButtonType.Capsule, stateEffect: true }
+                  )
+                    .attributeModifier(
+                      orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.accentPrimarySoft)
+                    )
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({
+                      left: OrbitTokens.SPACE_MD,
+                      right: OrbitTokens.SPACE_MD,
+                      top: OrbitTokens.SPACE_XS,
+                      bottom: OrbitTokens.SPACE_XS
+                    })
+                    .onClick((): void => {
+                      this.openLightbox();
+                    })
+
+                  if (!this.isRetrying) {
+                    Button($r('app.string.common_retry'), { type: ButtonType.Capsule, stateEffect: true })
+                      .attributeModifier(
+                        orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+                      )
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({
+                        left: OrbitTokens.SPACE_MD,
+                        right: OrbitTokens.SPACE_MD,
+                        top: OrbitTokens.SPACE_XS,
+                        bottom: OrbitTokens.SPACE_XS
+                      })
+                      .onClick((): void => {
+                        this.store.triggerHapticPreset('selection');
+                        void this.requestRender(true, true);
+                      })
+                  }
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+              }
             }
             .width('100%')
             .padding({
@@ -623,7 +862,6 @@ export struct DiagramBlockView {
               top: OrbitTokens.SPACE_XS,
               bottom: OrbitTokens.SPACE_XS
             })
-            .alignItems(VerticalAlign.Center)
             .border({
               width: { bottom: OrbitTokens.HAIRLINE },
               color: ORBIT_COLOR.hairline

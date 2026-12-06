@@ -96,7 +96,8 @@ export function isSafeNonWebSchemeLink(rawUrl: string): boolean {
     return false;
   }
   if (afterColon.startsWith('//')) {
-    return afterColon.length > 2;
+    const afterSlashes = afterColon.slice(2);
+    return afterSlashes.length > 0 && !/^\s/.test(afterSlashes);
   }
   return OPAQUE_SAFE_NON_WEB_SCHEMES.has(scheme);
 }

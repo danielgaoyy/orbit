@@ -1,7 +1,8 @@
 import { common } from '@kit.AbilityKit';
-import { LengthMetrics } from '@kit.ArkUI';
+import { LengthMetrics, UIContext } from '@kit.ArkUI';
 import {
   HighlightedLineDto,
+  HighlightedTokenDto,
   InlineSpanDto,
   RichBlockDto,
   resolveScopedCwd
@@ -12,7 +13,8 @@ import {
   OrbitTableRowModel,
   RenderedQuoteRangeMapping,
   deriveRichBlockKey,
-  extractQuotedSourceText
+  extractQuotedSourceText,
+  resolveInlineMathCapsulePiece
 } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { openExternalLinkSmart } from '../../model/OrbitDeviceBridge';
@@ -30,34 +32,200 @@ import {
   handleOrbitHorizontalWillScroll
 } from '../shell/DrawerGestureLogic';
 import { DiagramBlockView } from './DiagramBlockView';
+import { buildTableLightboxHtml } from './OrbitLightboxHtml';
 import {
   InlineDefaultColorKind,
   buildOrGetCodeStyledString,
   buildOrGetInlineStyledString,
-  computeCodeContentFingerprint
+  computeCodeContentFingerprint,
+  stripInlineCodePadding
 } from './OrbitStyledTextCache';
 
 const EMPTY_INLINE_SPANS: InlineSpanDto[] = [];
+const EMPTY_HEADER_SPANS: OrbitInlineSpanModel[][] = [];
 const UNKEYED_CODE_CACHE_MAX_CHARS: number = 65536;
+const CODE_COLLAPSE_THRESHOLD_LINES: number = 30;
+const CODE_COLLAPSED_VISIBLE_LINES: number = 24;
+const MAX_DISPLAY_CODE_LINE_CHARS: number = 4096;
+const TABLE_MIN_COL_WIDTH_VP: number = 60;
+const TABLE_MAX_COL_WIDTH_VP: number = 264;
+const TABLE_FALLBACK_VIEWPORT_WIDTH_VP: number = 390;
+let latestStageHostContext: common.Context | undefined = undefined;
+
+function recordStageHostContext(uiContext: UIContext): void {
+  try {
+    const ctx = uiContext.getHostContext();
+    if (ctx !== undefined) {
+      latestStageHostContext = ctx;
+    }
+  } catch (_err) {
+    // Ignore when detached during recycle.
+  }
+}
+
+export function clearStageHostContext(ctx?: common.Context): void {
+  if (ctx === undefined || latestStageHostContext === ctx) {
+    latestStageHostContext = undefined;
+  }
+}
+
+function stripSyntheticInlinePadding(text: string): string {
+  return stripInlineCodePadding(text);
+}
+
+function dispatchCachedMarkdownLink(
+  href: string,
+  hostId: string,
+  cwd: string,
+  baseFilePath: string = ''
+): void {
+  const store = OrbitHarmonyStore.getInstance();
+  openStageMarkdownLink(store, latestStageHostContext, href, hostId, cwd, baseFilePath);
+}
+
+function dispatchCachedMathLightbox(tex: string, mathMl: string): void {
+  const store = OrbitHarmonyStore.getInstance();
+  store.openMathLightbox(tex, mathMl, store.palette.isDark);
+}
+
+function resolveHeadingFontSize(level: number): number {
+  if (level === 1) {
+    return 18;
+  }
+  if (level === 2) {
+    return OrbitTokens.FONT_SHEET_TITLE;
+  }
+  if (level === 3) {
+    return 14.5;
+  }
+  return OrbitTokens.FONT_BODY;
+}
+
+function resolveHeadingLineHeight(level: number): number {
+  if (level === 1) {
+    return 26;
+  }
+  if (level === 2) {
+    return OrbitTokens.LINE_HEIGHT_HEADING;
+  }
+  if (level >= 3) {
+    return OrbitTokens.LINE_HEIGHT_HEADING_SM;
+  }
+  return OrbitTokens.LINE_HEIGHT_PROSE;
+}
+
+function resolveHeadingFontWeight(level: number): FontWeight {
+  if (level >= 1 && level <= 3) {
+    return FontWeight.Bold;
+  }
+  if (level > 3) {
+    return FontWeight.Medium;
+  }
+  return FontWeight.Normal;
+}
 
 function estimateDisplayUnits(text: string): number {
-  let units = 0;
+  let units: number = 0;
   for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
+    const code: number = text.charCodeAt(i);
+    if (
+      (code >= 0x200B && code <= 0x200D) ||
+      code === 0xFE0E ||
+      code === 0xFE0F ||
+      code === 0xFEFF ||
+      code === 0x2009 ||
+      code === 0x202F
+    ) {
+      continue;
+    }
     if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
+      const next: number = text.charCodeAt(i + 1);
       if (next >= 0xDC00 && next <= 0xDFFF) {
         units += 1.8;
         i += 1;
         continue;
       }
     }
-    units += code >= 0x2E80 ? 1.7 : 1.0;
+    if ((code >= 0x2600 && code <= 0x27BF) || code >= 0x2E80) {
+      units += 1.7;
+    } else {
+      units += 1.0;
+    }
   }
   return units;
 }
 
+function computeInitialTableViewportWidthVp(windowWidthVp: number): number {
+  const safeWidth: number = Number.isFinite(windowWidthVp) && windowWidthVp > 0
+    ? windowWidthVp
+    : TABLE_FALLBACK_VIEWPORT_WIDTH_VP;
+  return Math.min(
+    OrbitTokens.STAGE_MAX_READING_WIDTH,
+    Math.max(280, Math.floor(safeWidth - OrbitTokens.SPACE_LG * 2))
+  );
+}
+
+function resolveClampedTableFontScale(uiContext: UIContext): number {
+  try {
+    const rawCtx = uiContext.getHostContext();
+    if (rawCtx !== undefined) {
+      const uiAbilityCtx = rawCtx as common.UIAbilityContext;
+      const rawScale = uiAbilityCtx.config?.fontSizeScale;
+      if (rawScale !== undefined && Number.isFinite(rawScale) && rawScale > 0) {
+        return Math.max(1.0, Math.min(1.6, rawScale));
+      }
+    }
+  } catch (_err) {
+    // Fall back cleanly when host context is detached.
+  }
+  return 1.0;
+}
+
+function isInlineMathDto(sp: InlineSpanDto): boolean {
+  return (
+    (sp.math_ml !== undefined && sp.math_ml !== null && sp.math_ml.length > 0) ||
+    (sp.math_unicode !== undefined && sp.math_unicode !== null && sp.math_unicode.length > 0) ||
+    sp.math_complex === true
+  );
+}
+
+function isInlineMathModel(sp: OrbitInlineSpanModel): boolean {
+  return sp.mathMl.length > 0 || sp.mathUnicode.length > 0 || sp.mathComplex;
+}
+
+function resolveInlineMathDtoDisplayText(sp: InlineSpanDto): string {
+  if (sp.math_unicode !== undefined && sp.math_unicode !== null && sp.math_unicode.length > 0) {
+    return sp.math_unicode;
+  }
+  return sp.text;
+}
+
+function resolveInlineMathModelDisplayText(sp: OrbitInlineSpanModel): string {
+  return sp.mathUnicode.length > 0 ? sp.mathUnicode : sp.text;
+}
+
+function resolveInlineMathModelCapsuleText(sp: OrbitInlineSpanModel): string {
+  return sp.mathCapsulePiece.length > 0 ? sp.mathCapsulePiece : resolveInlineMathCapsulePiece();
+}
+
 function hashTableSpanKey(cIdx: number, sIdx: number, sp: InlineSpanDto): string {
+  let h = 2166136261;
+  for (let i = 0; i < sp.text.length; i++) {
+    h = Math.imul((h ^ sp.text.charCodeAt(i)) >>> 0, 16777619) >>> 0;
+  }
+  const hasMathMl = sp.math_ml !== undefined && sp.math_ml !== null && sp.math_ml.length > 0;
+  const mathUni = sp.math_unicode ?? '';
+  const flags =
+    (sp.bold ? 1 : 0) |
+    (sp.italic ? 2 : 0) |
+    (sp.strikethrough ? 4 : 0) |
+    (sp.inline_code ? 8 : 0) |
+    (sp.math_complex === true ? 16 : 0) |
+    (hasMathMl ? 32 : 0);
+  return `tc_${cIdx}_${sIdx}_${flags}_${sp.text.length}_${mathUni.length}_${h.toString(36)}_${sp.link_url ?? ''}`;
+}
+
+function hashTableHeaderSpanKey(cIdx: number, sIdx: number, sp: OrbitInlineSpanModel): string {
   let h = 2166136261;
   for (let i = 0; i < sp.text.length; i++) {
     h = Math.imul((h ^ sp.text.charCodeAt(i)) >>> 0, 16777619) >>> 0;
@@ -66,8 +234,357 @@ function hashTableSpanKey(cIdx: number, sIdx: number, sp: InlineSpanDto): string
     (sp.bold ? 1 : 0) |
     (sp.italic ? 2 : 0) |
     (sp.strikethrough ? 4 : 0) |
-    (sp.inline_code ? 8 : 0);
-  return `tc_${cIdx}_${sIdx}_${flags}_${sp.text.length}_${h.toString(36)}_${sp.link_url ?? ''}`;
+    (sp.inlineCode ? 8 : 0) |
+    (sp.mathComplex ? 16 : 0) |
+    (sp.mathMl.length > 0 ? 32 : 0);
+  return `thc_${cIdx}_${sIdx}_${flags}_${sp.text.length}_${sp.mathUnicode.length}_${h.toString(36)}_${sp.href}`;
+}
+
+function headerCellHasRichFormatting(spans: OrbitInlineSpanModel[]): boolean {
+  for (let i = 0; i < spans.length; i++) {
+    const sp = spans[i];
+    if (
+      sp.href.length > 0 ||
+      sp.italic ||
+      sp.strikethrough ||
+      sp.inlineCode ||
+      isInlineMathModel(sp)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function joinInlineSpanModelTexts(spans: OrbitInlineSpanModel[]): string {
+  let out: string = '';
+  for (let i = 0; i < spans.length; i++) {
+    const sp = spans[i];
+    if (isInlineMathModel(sp) && !sp.mathComplex && sp.mathUnicode.length > 0) {
+      out += sp.mathUnicode;
+    } else {
+      out += sp.text;
+    }
+  }
+  return out;
+}
+
+export function extractRichHeaderSpans(cells: InlineSpanDto[][]): OrbitInlineSpanModel[][] {
+  if (cells.length === 0) {
+    return EMPTY_HEADER_SPANS;
+  }
+  let anyRich: boolean = false;
+  for (let c = 0; c < cells.length && !anyRich; c++) {
+    const spans = cells[c];
+    for (let s = 0; s < spans.length; s++) {
+      const sp = spans[s];
+      if (
+        (sp.link_url !== null && sp.link_url.length > 0) ||
+        sp.italic ||
+        sp.strikethrough ||
+        sp.inline_code ||
+        isInlineMathDto(sp)
+      ) {
+        anyRich = true;
+        break;
+      }
+    }
+  }
+  if (!anyRich) {
+    return EMPTY_HEADER_SPANS;
+  }
+  const out: OrbitInlineSpanModel[][] = [];
+  for (let c = 0; c < cells.length; c++) {
+    const dtoSpans = cells[c];
+    const cellModels: OrbitInlineSpanModel[] = [];
+    for (let s = 0; s < dtoSpans.length; s++) {
+      cellModels.push(new OrbitInlineSpanModel(`th_${c}_${s}`, dtoSpans[s]));
+    }
+    out.push(cellModels);
+  }
+  return out;
+}
+
+function escapeMarkdownTableCell(raw: string): string {
+  return stripSyntheticInlinePadding(raw)
+    .replace(/\r\n|\r|\n/g, ' ')
+    .replace(/\|/g, '\\|')
+    .trim();
+}
+
+function buildMarkdownTableCopyText(
+  headers: string[],
+  headerSpans: OrbitInlineSpanModel[][],
+  rows: OrbitTableRowModel[],
+  alignments: string[],
+  colCount: number
+): string {
+  if (colCount <= 0) {
+    return '';
+  }
+  const lines: string[] = [];
+  const headerCells: string[] = [];
+  const sepCells: string[] = [];
+  for (let c = 0; c < colCount; c++) {
+    const rawHeader: string = c < headers.length && headers[c].length > 0
+      ? headers[c]
+      : (c < headerSpans.length ? joinInlineSpanModelTexts(headerSpans[c]) : '');
+    headerCells.push(escapeMarkdownTableCell(rawHeader));
+    const align: string = c < alignments.length ? alignments[c] : 'left';
+    if (align === 'center') {
+      sepCells.push(':---:');
+    } else if (align === 'right') {
+      sepCells.push('---:');
+    } else {
+      sepCells.push('---');
+    }
+  }
+  lines.push(`| ${headerCells.join(' | ')} |`);
+  lines.push(`| ${sepCells.join(' | ')} |`);
+  for (let r = 0; r < rows.length; r++) {
+    const rowCells: string[] = [];
+    const srcCells = rows[r].cells;
+    for (let c = 0; c < colCount; c++) {
+      rowCells.push(c < srcCells.length ? escapeMarkdownTableCell(srcCells[c]) : '');
+    }
+    lines.push(`| ${rowCells.join(' | ')} |`);
+  }
+  return lines.join('\n');
+}
+
+interface OrbitCodePreparedHighlightedLines {
+  lines: HighlightedLineDto[];
+  truncatedLine: boolean;
+}
+
+interface OrbitCodePreparedRawLines {
+  lines: string[];
+  truncatedLine: boolean;
+}
+
+interface OrbitCodePreparedRawCode {
+  text: string;
+  truncatedLine: boolean;
+}
+
+function safeSliceCodePrefix(text: string, maxChars: number): string {
+  if (maxChars <= 0) {
+    return '';
+  }
+  if (text.length <= maxChars) {
+    return text;
+  }
+  let cut: number = maxChars;
+  const lastCode: number = text.charCodeAt(cut - 1);
+  if (lastCode >= 0xD800 && lastCode <= 0xDBFF) {
+    cut -= 1;
+  }
+  return text.substring(0, cut);
+}
+
+function truncateDisplayCodeLine(line: string, maxChars: number): string {
+  if (line.length <= maxChars) {
+    return line;
+  }
+  return `${safeSliceCodePrefix(line, maxChars)}…`;
+}
+
+function prepareHighlightedLinesForDisplay(
+  lines: HighlightedLineDto[],
+  lineLimit: number,
+  maxLineChars: number
+): OrbitCodePreparedHighlightedLines {
+  const count: number = Math.min(lines.length, lineLimit);
+  let needsRewrite: boolean = count < lines.length;
+  let truncatedAny: boolean = false;
+  for (let i = 0; i < count; i++) {
+    const tokens = lines[i].tokens;
+    let lineLen: number = 0;
+    for (let t = 0; t < tokens.length; t++) {
+      lineLen += tokens[t].text.length;
+      if (lineLen > maxLineChars) {
+        needsRewrite = true;
+        truncatedAny = true;
+        break;
+      }
+    }
+    if (truncatedAny) {
+      break;
+    }
+  }
+  if (!needsRewrite) {
+    return { lines: lines, truncatedLine: false };
+  }
+  const out: HighlightedLineDto[] = [];
+  for (let i = 0; i < count; i++) {
+    const ln = lines[i];
+    const tokens = ln.tokens;
+    let lineLen: number = 0;
+    let lineTooLong: boolean = false;
+    for (let t = 0; t < tokens.length; t++) {
+      lineLen += tokens[t].text.length;
+      if (lineLen > maxLineChars) {
+        lineTooLong = true;
+        break;
+      }
+    }
+    if (!lineTooLong) {
+      out.push(ln);
+      continue;
+    }
+    truncatedAny = true;
+    const clippedTokens: HighlightedTokenDto[] = [];
+    let remaining: number = maxLineChars;
+    for (let t = 0; t < tokens.length; t++) {
+      const tok = tokens[t];
+      if (tok.text.length <= remaining) {
+        clippedTokens.push(tok);
+        remaining -= tok.text.length;
+      } else {
+        const prefix: string = safeSliceCodePrefix(tok.text, remaining);
+        clippedTokens.push({
+          text: `${prefix}…`,
+          fg_hex: tok.fg_hex,
+          light_fg_hex: tok.light_fg_hex,
+          bold: tok.bold,
+          italic: tok.italic
+        });
+        break;
+      }
+    }
+    out.push({
+      line_number: ln.line_number,
+      tokens: clippedTokens
+    });
+  }
+  return { lines: out, truncatedLine: truncatedAny };
+}
+
+function prepareRawLinesForDisplay(
+  rawLines: string[],
+  lineLimit: number,
+  maxLineChars: number
+): OrbitCodePreparedRawLines {
+  const count: number = Math.min(rawLines.length, lineLimit);
+  let needsRewrite: boolean = count < rawLines.length;
+  let truncatedAny: boolean = false;
+  for (let i = 0; i < count; i++) {
+    if (rawLines[i].length > maxLineChars) {
+      needsRewrite = true;
+      truncatedAny = true;
+      break;
+    }
+  }
+  if (!needsRewrite) {
+    return { lines: rawLines, truncatedLine: false };
+  }
+  const out: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const ln = rawLines[i];
+    if (ln.length > maxLineChars) {
+      truncatedAny = true;
+      out.push(truncateDisplayCodeLine(ln, maxLineChars));
+    } else {
+      out.push(ln);
+    }
+  }
+  return { lines: out, truncatedLine: truncatedAny };
+}
+
+function prepareRawCodeForDisplay(
+  rawCode: string,
+  lineLimit: number,
+  maxLineChars: number
+): OrbitCodePreparedRawCode {
+  if (rawCode.length === 0) {
+    return { text: '', truncatedLine: false };
+  }
+  let scanPos: number = 0;
+  let scanLineIdx: number = 0;
+  let needsRewrite: boolean = false;
+  while (true) {
+    const nlIdx: number = rawCode.indexOf('\n', scanPos);
+    const end: number = nlIdx >= 0 ? nlIdx : rawCode.length;
+    if (end - scanPos > maxLineChars) {
+      needsRewrite = true;
+      break;
+    }
+    scanLineIdx += 1;
+    if (nlIdx < 0) {
+      break;
+    }
+    if (scanLineIdx >= lineLimit) {
+      needsRewrite = true;
+      break;
+    }
+    scanPos = nlIdx + 1;
+  }
+  if (!needsRewrite) {
+    return { text: rawCode, truncatedLine: false };
+  }
+  const outLines: string[] = [];
+  let pos: number = 0;
+  let lineIdx: number = 0;
+  let truncatedAny: boolean = false;
+  while (true) {
+    const nlIdx: number = rawCode.indexOf('\n', pos);
+    const end: number = nlIdx >= 0 ? nlIdx : rawCode.length;
+    if (end - pos > maxLineChars) {
+      truncatedAny = true;
+      outLines.push(`${safeSliceCodePrefix(rawCode.substring(pos, end), maxLineChars)}…`);
+    } else {
+      outLines.push(rawCode.substring(pos, end));
+    }
+    lineIdx += 1;
+    if (nlIdx < 0 || lineIdx >= lineLimit) {
+      break;
+    }
+    pos = nlIdx + 1;
+  }
+  return { text: outLines.join('\n'), truncatedLine: truncatedAny };
+}
+
+function buildCodeGutterText(lines: HighlightedLineDto[], visibleCount: number): string {
+  if (visibleCount <= 0) {
+    return '';
+  }
+  const nums: string[] = [];
+  if (lines.length > 0) {
+    const count: number = Math.min(visibleCount, lines.length);
+    for (let i = 0; i < count; i++) {
+      const lineNo: number = lines[i].line_number > 0 ? lines[i].line_number : i + 1;
+      nums.push(lineNo.toString());
+    }
+  } else {
+    for (let i = 0; i < visibleCount; i++) {
+      nums.push((i + 1).toString());
+    }
+  }
+  return nums.join('\n');
+}
+
+function computeTotalCodeChars(
+  rawCode: string,
+  rawCodeLines: string[],
+  lines: HighlightedLineDto[]
+): number {
+  if (rawCode.length > 0) {
+    return rawCode.length;
+  }
+  let total: number = 0;
+  if (rawCodeLines.length > 0) {
+    for (let i = 0; i < rawCodeLines.length; i++) {
+      total += rawCodeLines[i].length;
+    }
+    return total + Math.max(0, rawCodeLines.length - 1);
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const tokens = lines[i].tokens;
+    for (let t = 0; t < tokens.length; t++) {
+      total += tokens[t].text.length;
+    }
+  }
+  return total + Math.max(0, lines.length - 1);
 }
 
 const QUOTE_MENU_ID: string = 'orbit_quote';
@@ -134,9 +651,10 @@ export struct OrbitPlainQuotableText {
   @Param text: string = '';
   @Param colorKind: InlineDefaultColorKind = 'primary';
   @Param headingLevel: number = 0;
-  @Param turnIndex: number = 0;
+  @Param turnIndex: number = -1;
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly textController: TextController = new TextController();
 
   private readonly quoteEditMenu: EditMenuOptions = {
     onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
@@ -144,11 +662,13 @@ export struct OrbitPlainQuotableText {
       for (let i = 0; i < menuItems.length; i++) {
         out.push(menuItems[i]);
       }
-      out.push(QUOTE_TEXT_MENU_ITEM);
+      if (this.turnIndex >= 0) {
+        out.push(QUOTE_TEXT_MENU_ITEM);
+      }
       return out;
     },
     onMenuItemClick: (menuItem: TextMenuItem, textRange: TextRange): boolean => {
-      if (menuItem.id.equals(QUOTE_MENU_ITEM_ID)) {
+      if (this.turnIndex >= 0 && menuItem.id.equals(QUOTE_MENU_ITEM_ID)) {
         const rawStart = textRange.start ?? 0;
         const rawEnd = textRange.end ?? 0;
         const s = Math.max(0, Math.min(rawStart, rawEnd));
@@ -157,6 +677,11 @@ export struct OrbitPlainQuotableText {
         if (selected.length > 0) {
           this.store.quoteAssistantReplyIntoComposer(selected, this.turnIndex);
         }
+        try {
+          this.textController.closeSelectionMenu();
+        } catch (_err) {
+          // Ignore when controller is detached.
+        }
         return true;
       }
       return false;
@@ -164,25 +689,13 @@ export struct OrbitPlainQuotableText {
   };
 
   build() {
-    Text(this.text)
+    Text(this.text, { controller: this.textController })
       .width('100%')
-      .fontSize(
-        this.headingLevel > 0 && this.headingLevel <= 2
-          ? OrbitTokens.FONT_SHEET_TITLE
-          : OrbitTokens.FONT_BODY
-      )
-      .fontWeight(
-        this.headingLevel > 0
-          ? (this.headingLevel <= 3 ? FontWeight.Bold : FontWeight.Medium)
-          : FontWeight.Normal
-      )
+      .fontSize(resolveHeadingFontSize(this.headingLevel))
+      .fontWeight(resolveHeadingFontWeight(this.headingLevel))
       .fontColor(resolveInlineColor(this.colorKind))
-      .lineHeight(
-        this.headingLevel > 0
-          ? (this.headingLevel <= 2 ? OrbitTokens.LINE_HEIGHT_HEADING : OrbitTokens.LINE_HEIGHT_HEADING_SM)
-          : OrbitTokens.LINE_HEIGHT_PROSE
-      )
-      .letterSpacing(this.headingLevel > 0 && this.headingLevel <= 2 ? -0.15 : 0.15)
+      .lineHeight(resolveHeadingLineHeight(this.headingLevel))
+      .letterSpacing(this.headingLevel === 1 ? -0.2 : (this.headingLevel === 2 ? -0.15 : 0.15))
       .wordBreak(WordBreak.BREAK_WORD)
       .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
       .copyOption(CopyOptions.LocalDevice)
@@ -200,10 +713,15 @@ function openStageMarkdownLink(
   hostContext: common.Context | undefined,
   href: string,
   hostIdOverride: string = '',
-  cwdOverride: string = ''
+  cwdOverride: string = '',
+  baseFilePath: string = ''
 ): void {
   const target = parseStageLinkTarget(href);
-  if (target === null || target.kind === 'anchor') {
+  if (target === null) {
+    return;
+  }
+  if (target.kind === 'anchor') {
+    store.showToastResource($r('app.string.stage_anchor_not_supported'), false);
     return;
   }
   const effectiveHostId = hostIdOverride.trim().length > 0
@@ -215,7 +733,8 @@ function openStageMarkdownLink(
     const resolvedPath = resolveStageFileLinkPath(
       target.rawPath,
       effectiveCwd,
-      cachedFiles
+      cachedFiles,
+      baseFilePath.length > 0 ? baseFilePath : undefined
     );
     if (resolvedPath.length > 0) {
       store.openFileExplorerScoped(
@@ -230,9 +749,17 @@ function openStageMarkdownLink(
   }
   if (
     target.kind === 'external' &&
-    openExternalLinkSmart(hostContext, target.url, (url: string): void => {
-      store.openExternalBrowserUrl(url);
-    })
+    openExternalLinkSmart(
+      hostContext,
+      target.url,
+      (url: string): void => {
+        store.openExternalBrowserUrl(url);
+      },
+      'smart',
+      (): void => {
+        store.copyToClipboard(href, $r('app.string.stage_copied_link'));
+      }
+    )
   ) {
     return;
   }
@@ -249,9 +776,11 @@ export struct OrbitQuotableSpanText {
   @Param quoteMappings: RenderedQuoteRangeMapping[] = [];
   @Param colorKind: InlineDefaultColorKind = 'primary';
   @Param headingLevel: number = 0;
-  @Param turnIndex: number = 0;
+  @Param turnIndex: number = -1;
   @Param hostId: string = '';
   @Param cwd: string = '';
+  @Param baseFilePath: string = '';
+  @Param isStreaming: boolean = false;
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly textController: TextController = new TextController();
@@ -264,21 +793,49 @@ export struct OrbitQuotableSpanText {
       for (let i = 0; i < menuItems.length; i++) {
         out.push(menuItems[i]);
       }
-      out.push(QUOTE_TEXT_MENU_ITEM);
+      if (this.turnIndex >= 0) {
+        out.push(QUOTE_TEXT_MENU_ITEM);
+      }
       return out;
     },
     onMenuItemClick: (menuItem: TextMenuItem, textRange: TextRange): boolean => {
-      if (menuItem.id.equals(QUOTE_MENU_ITEM_ID)) {
+      if (menuItem.id.equals(TextMenuItemId.COPY)) {
         const rawStart = textRange.start ?? 0;
         const rawEnd = textRange.end ?? 0;
-        const selected = extractQuotedSourceText(
-          this.renderedPlainText,
-          this.quoteMappings,
-          rawStart,
-          rawEnd
-        );
+        const s = Math.max(0, Math.min(rawStart, rawEnd));
+        const e = Math.min(this.renderedPlainText.length, Math.max(rawStart, rawEnd));
+        if (e > s) {
+          const cleanSlice = stripSyntheticInlinePadding(this.renderedPlainText.substring(s, e));
+          if (cleanSlice.length > 0) {
+            this.store.copyToClipboard(cleanSlice);
+            try {
+              this.textController.closeSelectionMenu();
+            } catch (_err) {
+              // Ignore when controller is detached.
+            }
+            return true;
+          }
+        }
+        return false;
+      }
+      if (this.turnIndex >= 0 && menuItem.id.equals(QUOTE_MENU_ITEM_ID)) {
+        const rawStart = textRange.start ?? 0;
+        const rawEnd = textRange.end ?? 0;
+        const selected = stripSyntheticInlinePadding(
+          extractQuotedSourceText(
+            this.renderedPlainText,
+            this.quoteMappings,
+            rawStart,
+            rawEnd
+          )
+        ).trim();
         if (selected.length > 0) {
           this.store.quoteAssistantReplyIntoComposer(selected, this.turnIndex);
+        }
+        try {
+          this.textController.closeSelectionMenu();
+        } catch (_err) {
+          // Ignore when controller is detached.
         }
         return true;
       }
@@ -286,61 +843,99 @@ export struct OrbitQuotableSpanText {
     }
   };
 
-  @Monitor('rowKey', 'contentKey', 'blockVersion', 'spans', 'renderedPlainText', 'headingLevel', 'colorKind', 'store.palette')
+  aboutToAppear(): void {
+    try {
+      recordStageHostContext(this.getUIContext());
+    } catch (_err) {
+      // Ignore if detached.
+    }
+    try {
+      this.applyStyledString(false);
+    } catch (_err) {
+      this.lastAppliedSig = '';
+    }
+  }
+
+  @Monitor(
+    'rowKey',
+    'contentKey',
+    'blockVersion',
+    'spans',
+    'renderedPlainText',
+    'headingLevel',
+    'colorKind',
+    'hostId',
+    'cwd',
+    'baseFilePath',
+    'store.palette'
+  )
   onRichTextInputsChanged(_mon: IMonitor): void {
     if (this.isTextAttached) {
       this.applyStyledString(false);
     }
   }
 
-  private handleMarkdownLinkTap(href: string): void {
-    this.store.triggerHapticPreset('selection');
-    openStageMarkdownLink(
-      this.store,
-      this.getUIContext().getHostContext(),
-      href,
-      this.hostId,
-      this.cwd
-    );
+  aboutToRecycle(): void {
+    this.isTextAttached = false;
+    this.lastAppliedSig = '';
+  }
+
+  aboutToReuse(): void {
+    try {
+      recordStageHostContext(this.getUIContext());
+    } catch (_err) {
+      // Ignore if detached.
+    }
+    this.isTextAttached = true;
+    this.applyStyledString(true);
   }
 
   private applyStyledString(force: boolean): void {
     const isDark = this.store.palette.isDark;
-    const sig = `${this.rowKey}|${this.contentKey}|v${this.blockVersion}|h${this.headingLevel}|${this.colorKind}|${isDark ? 1 : 0}|${this.spans.length}|${this.renderedPlainText.length}`;
+    const scopeHostId = this.hostId;
+    const scopeCwd = this.cwd;
+    const scopeBaseFilePath = this.baseFilePath;
+    const sig = `${this.rowKey}|${this.contentKey}|v${this.blockVersion}|h${this.headingLevel}|${this.colorKind}|${isDark ? 1 : 0}|${this.spans.length}|${this.renderedPlainText.length}|${scopeHostId}|${scopeCwd}|${scopeBaseFilePath}`;
     if (!force && sig === this.lastAppliedSig) {
       return;
     }
-    this.lastAppliedSig = sig;
+    const interactiveScopeKey = `${scopeHostId}\u0000${scopeCwd}\u0000${scopeBaseFilePath}`;
     const styled = buildOrGetInlineStyledString(
       this.contentKey,
       this.spans,
       this.headingLevel,
       isDark,
       this.colorKind,
-      (href: string) => {
-        this.handleMarkdownLinkTap(href);
+      (href: string): void => {
+        dispatchCachedMarkdownLink(href, scopeHostId, scopeCwd, scopeBaseFilePath);
       },
-      (tex: string, mathMl: string): void => {
-        this.store.triggerHapticPreset('selection');
-        this.store.openMathLightbox(tex, mathMl, this.store.palette.isDark);
-      }
+      dispatchCachedMathLightbox,
+      !this.isStreaming,
+      interactiveScopeKey
     );
     try {
       this.textController.setStyledString(styled);
+      this.lastAppliedSig = sig;
     } catch (_err) {
-      // Ignore if controller is not yet attached; `Text.onAppear` re-applies cleanly.
+      // Clear sig so `Text.onAppear` reliably retries once controller attaches.
+      this.lastAppliedSig = '';
     }
   }
 
   build() {
     Text(undefined, { controller: this.textController })
       .width('100%')
-      .letterSpacing(this.headingLevel > 0 && this.headingLevel <= 2 ? -0.15 : 0.15)
+      .letterSpacing(this.headingLevel === 1 ? -0.2 : (this.headingLevel === 2 ? -0.15 : 0.15))
       .wordBreak(WordBreak.BREAK_WORD)
       .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
       .copyOption(CopyOptions.LocalDevice)
       .editMenuOptions(this.quoteEditMenu)
       .onAppear(() => {
+        try {
+          recordStageHostContext(this.getUIContext());
+        } catch (_err) {
+          // Ignore if detached.
+        }
         this.isTextAttached = true;
         this.applyStyledString(false);
       })
@@ -361,6 +956,7 @@ struct MarkdownTableRowView {
   @Param alignments: string[] = [];
   @Param hostId: string = '';
   @Param cwd: string = '';
+  @Param baseFilePath: string = '';
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
@@ -381,7 +977,8 @@ struct MarkdownTableRowView {
         sp.bold ||
         sp.italic ||
         sp.strikethrough ||
-        sp.inline_code
+        sp.inline_code ||
+        isInlineMathDto(sp)
       ) {
         return true;
       }
@@ -400,56 +997,99 @@ struct MarkdownTableRowView {
                 ForEach(
                   this.cellSpansAt(cIdx),
                   (sp: InlineSpanDto) => {
-                    if (sp.link_url !== null && sp.link_url.length > 0) {
+                    if (isInlineMathDto(sp)) {
+                      if (sp.math_complex === true) {
+                        Span(resolveInlineMathCapsulePiece())
+                          .fontSize(OrbitTokens.FONT_META)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(ORBIT_COLOR.fgPrimary)
+                          .fontFamily(OrbitTokens.FAMILY_MONO)
+                          .textBackgroundStyle({ color: ORBIT_COLOR.accentPrimarySoft, radius: 4 })
+                          .onClick((): void => {
+                            this.store.openMathLightbox(
+                              sp.text,
+                              sp.math_ml ?? '',
+                              this.store.palette.isDark
+                            );
+                          })
+                      } else if (sp.math_ml !== undefined && sp.math_ml !== null && sp.math_ml.length > 0) {
+                        Span(resolveInlineMathDtoDisplayText(sp))
+                          .fontSize(OrbitTokens.FONT_META)
+                          .fontWeight(sp.bold ? FontWeight.Bold : FontWeight.Normal)
+                          .fontStyle(FontStyle.Italic)
+                          .fontColor(sp.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary)
+                          .fontFamily(OrbitTokens.FAMILY_MONO)
+                          .decoration({
+                            type: sp.strikethrough ? TextDecorationType.LineThrough : TextDecorationType.None,
+                            color: sp.strikethrough ? ORBIT_COLOR.fgMuted : Color.Transparent
+                          })
+                          .onClick((): void => {
+                            this.store.openMathLightbox(
+                              sp.text,
+                              sp.math_ml ?? '',
+                              this.store.palette.isDark
+                            );
+                          })
+                      } else {
+                        Span(resolveInlineMathDtoDisplayText(sp))
+                          .fontSize(OrbitTokens.FONT_META)
+                          .fontWeight(sp.bold ? FontWeight.Bold : FontWeight.Normal)
+                          .fontStyle(FontStyle.Italic)
+                          .fontColor(sp.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary)
+                          .fontFamily(OrbitTokens.FAMILY_MONO)
+                          .decoration({
+                            type: sp.strikethrough ? TextDecorationType.LineThrough : TextDecorationType.None,
+                            color: sp.strikethrough ? ORBIT_COLOR.fgMuted : Color.Transparent
+                          })
+                      }
+                    } else if (sp.link_url !== null && sp.link_url.length > 0) {
                       Span(sp.inline_code ? `\u202F${sp.text}\u202F` : sp.text)
                         .fontSize(OrbitTokens.FONT_META)
                         .fontWeight(sp.bold ? FontWeight.Bold : FontWeight.Medium)
                         .fontStyle(sp.italic ? FontStyle.Italic : FontStyle.Normal)
-                        .fontColor(ORBIT_COLOR.fgPrimary)
+                        .fontColor(sp.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary)
                         .fontFamily(sp.inline_code ? OrbitTokens.FAMILY_MONO : undefined)
                         .textBackgroundStyle({
                           color: sp.inline_code ? ORBIT_COLOR.subtleSurface : Color.Transparent,
                           radius: sp.inline_code ? 4 : 0
                         })
                         .decoration({
-                          type: TextDecorationType.Underline,
-                          color: ORBIT_COLOR.fgPrimary
+                          type: sp.strikethrough
+                            ? TextDecorationType.LineThrough
+                            : TextDecorationType.Underline,
+                          color: sp.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary
                         })
                         .onClick((): void => {
                           if (sp.link_url !== null) {
-                            this.store.triggerHapticPreset('selection');
                             openStageMarkdownLink(
                               this.store,
                               this.getUIContext().getHostContext(),
                               sp.link_url,
                               this.hostId,
-                              this.cwd
+                              this.cwd,
+                              this.baseFilePath
                             );
                           }
                         })
-                    } else if (sp.inline_code) {
-                      Span(`\u202F${sp.text}\u202F`)
-                        .fontSize(OrbitTokens.FONT_META)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(ORBIT_COLOR.fgPrimary)
-                        .fontFamily(OrbitTokens.FAMILY_MONO)
-                        .textBackgroundStyle({ color: ORBIT_COLOR.subtleSurface, radius: 4 })
-                    } else if (sp.strikethrough) {
-                      Span(sp.text)
-                        .fontSize(OrbitTokens.FONT_META)
-                        .fontWeight(sp.bold ? FontWeight.Bold : FontWeight.Normal)
-                        .fontStyle(sp.italic ? FontStyle.Italic : FontStyle.Normal)
-                        .fontColor(ORBIT_COLOR.fgMuted)
-                        .decoration({
-                          type: TextDecorationType.LineThrough,
-                          color: ORBIT_COLOR.fgMuted
-                        })
                     } else {
-                      Span(sp.text)
+                      Span(sp.inline_code ? `\u202F${sp.text}\u202F` : sp.text)
                         .fontSize(OrbitTokens.FONT_META)
-                        .fontWeight(sp.bold ? FontWeight.Bold : FontWeight.Normal)
+                        .fontWeight(
+                          sp.bold
+                            ? FontWeight.Bold
+                            : (sp.inline_code ? FontWeight.Medium : FontWeight.Normal)
+                        )
                         .fontStyle(sp.italic ? FontStyle.Italic : FontStyle.Normal)
-                        .fontColor(ORBIT_COLOR.fgPrimary)
+                        .fontColor(sp.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary)
+                        .fontFamily(sp.inline_code ? OrbitTokens.FAMILY_MONO : undefined)
+                        .textBackgroundStyle({
+                          color: sp.inline_code ? ORBIT_COLOR.subtleSurface : Color.Transparent,
+                          radius: sp.inline_code ? 4 : 0
+                        })
+                        .decoration({
+                          type: sp.strikethrough ? TextDecorationType.LineThrough : TextDecorationType.None,
+                          color: sp.strikethrough ? ORBIT_COLOR.fgMuted : Color.Transparent
+                        })
                     }
                   },
                   (sp: InlineSpanDto, sIdx: number): string => hashTableSpanKey(cIdx, sIdx, sp)
@@ -474,7 +1114,7 @@ struct MarkdownTableRowView {
                 .copyOption(CopyOptions.LocalDevice)
             }
           }
-          .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
+          .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 88)
           .padding({
             left: OrbitTokens.SPACE_MD,
             right: OrbitTokens.SPACE_MD,
@@ -490,7 +1130,7 @@ struct MarkdownTableRowView {
     .constraintSize({ minWidth: '100%' })
     .alignItems(VerticalAlign.Top)
     .backgroundColor(
-      this.rowIndex % 2 === 1 ? ORBIT_COLOR.listCard : ORBIT_COLOR.canvas
+      this.rowIndex % 2 === 1 ? $r('app.color.orbit_table_stripe') : ORBIT_COLOR.canvas
     )
     .border({
       width: { bottom: this.rowIndex < this.totalRows - 1 ? OrbitTokens.HAIRLINE : 0 },
@@ -499,26 +1139,66 @@ struct MarkdownTableRowView {
   }
 }
 
+@ReusableV2
 @ComponentV2
 export struct MarkdownTableBox {
   @Param blockId: string = '';
   @Param headers: string[] = [];
+  @Param headerSpans: OrbitInlineSpanModel[][] = [];
   @Param rows: string[][] = [];
   @Param rowModels: OrbitTableRowModel[] = [];
   @Param contentVersion: number = 0;
   @Param alignments: string[] = [];
   @Param hostId: string = '';
   @Param cwd: string = '';
-  @Local private viewportWidthVp: number = 0;
+  @Param baseFilePath: string = '';
+  @Param inSheet: boolean = false;
+
+  @Local private viewportWidthVp: number = computeInitialTableViewportWidthVp(
+    OrbitHarmonyStore.getInstance().windowWidthVp
+  );
+  @Local private fontScaleFactor: number = 1.0;
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly tableHScroller: Scroller = new Scroller();
 
-  @Monitor('blockId')
-  onTableBlockIdChanged(_mon: IMonitor): void {
+  private resetHorizontalScroll(): void {
     try {
       this.tableHScroller.scrollTo({ xOffset: 0, yOffset: 0 });
     } catch (_err) {
       // Ignore when scroller is detached during recycle.
     }
+  }
+
+  private refreshFontScale(): void {
+    try {
+      const next: number = resolveClampedTableFontScale(this.getUIContext());
+      if (Math.abs(next - this.fontScaleFactor) >= 0.05) {
+        this.fontScaleFactor = next;
+      }
+    } catch (_err) {
+      // Ignore when detached.
+    }
+  }
+
+  aboutToAppear(): void {
+    if (this.viewportWidthVp <= 0) {
+      this.viewportWidthVp = computeInitialTableViewportWidthVp(this.store.windowWidthVp);
+    }
+    this.refreshFontScale();
+  }
+
+  aboutToRecycle(): void {
+    this.resetHorizontalScroll();
+  }
+
+  aboutToReuse(): void {
+    this.resetHorizontalScroll();
+    this.refreshFontScale();
+  }
+
+  @Monitor('blockId')
+  onTableBlockIdChanged(_mon: IMonitor): void {
+    this.resetHorizontalScroll();
   }
 
   @Computed
@@ -536,8 +1216,13 @@ export struct MarkdownTableBox {
   }
 
   @Computed
+  get hasHeaderRow(): boolean {
+    return this.headers.length > 0 || this.headerSpans.length > 0;
+  }
+
+  @Computed
   get colCount(): number {
-    let maxCols = this.headers.length;
+    let maxCols = Math.max(this.headers.length, this.headerSpans.length);
     const rows = this.effectiveRowModels;
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].cells.length > maxCols) {
@@ -556,13 +1241,35 @@ export struct MarkdownTableBox {
     return out;
   }
 
+  private headerPlainTextAt(cIdx: number): string {
+    if (cIdx < this.headers.length && this.headers[cIdx].length > 0) {
+      return this.headers[cIdx];
+    }
+    if (cIdx < this.headerSpans.length) {
+      return joinInlineSpanModelTexts(this.headerSpans[cIdx]);
+    }
+    return '';
+  }
+
+  private headerSpansAt(cIdx: number): OrbitInlineSpanModel[] {
+    return cIdx < this.headerSpans.length ? this.headerSpans[cIdx] : [];
+  }
+
+  private isHeaderCellRich(cIdx: number): boolean {
+    return cIdx < this.headerSpans.length && headerCellHasRichFormatting(this.headerSpans[cIdx]);
+  }
+
   @Computed
   get colWidths(): number[] {
     const widths: number[] = [];
     const rows = this.effectiveRowModels;
+    const headerLen: number = Math.max(this.headers.length, this.headerSpans.length);
+    const effectiveScale: number = 1.0 + (this.fontScaleFactor - 1.0) * 0.65;
+    const unitVp: number = 7.8 * effectiveScale;
+    const maxColVp: number = Math.round(TABLE_MAX_COL_WIDTH_VP * effectiveScale);
     let totalNatural = 0;
     for (let c = 0; c < this.colCount; c++) {
-      let maxUnits = c < this.headers.length ? estimateDisplayUnits(this.headers[c]) : 4;
+      let maxUnits = c < headerLen ? estimateDisplayUnits(this.headerPlainTextAt(c)) : 4;
       for (let r = 0; r < rows.length; r++) {
         if (c < rows[r].cells.length) {
           const cellUnits = estimateDisplayUnits(rows[r].cells[c]);
@@ -571,8 +1278,8 @@ export struct MarkdownTableBox {
           }
         }
       }
-      const rawVp = Math.ceil((maxUnits * 7.8 + 28) / 4) * 4;
-      const clamped = Math.min(264, Math.max(96, rawVp));
+      const rawVp = Math.ceil((maxUnits * unitVp + 28) / 4) * 4;
+      const clamped = Math.min(maxColVp, Math.max(TABLE_MIN_COL_WIDTH_VP, rawVp));
       widths.push(clamped);
       totalNatural += clamped;
     }
@@ -592,36 +1299,269 @@ export struct MarkdownTableBox {
     return widths;
   }
 
+  @Computed
+  get markdownTableText(): string {
+    return buildMarkdownTableCopyText(
+      this.headers,
+      this.headerSpans,
+      this.effectiveRowModels,
+      this.alignments,
+      this.colCount
+    );
+  }
+
   private colAlignAt(cIdx: number): string {
     return cIdx < this.alignments.length ? this.alignments[cIdx] : 'left';
   }
 
+  private resolveTableLightboxTitle(): string {
+    const res = $r('app.string.stage_table_fullscreen');
+    const resolved = this.store.resolveResourceText(res, '');
+    if (resolved.length > 0) {
+      return resolved;
+    }
+    try {
+      const ctx = this.getUIContext().getHostContext();
+      if (ctx !== undefined) {
+        const text = ctx.resourceManager.getStringSync(res.id);
+        if (typeof text === 'string' && text.trim().length > 0) {
+          return text.trim();
+        }
+      }
+    } catch (_err) {
+      // Fall back cleanly when host context is unavailable.
+    }
+    return '';
+  }
+
+  private openTableLightbox(): void {
+    const headerTexts: string[] = [];
+    for (let c = 0; c < this.colCount; c++) {
+      headerTexts.push(this.headerPlainTextAt(c));
+    }
+    const bodyRows: string[][] = [];
+    const models = this.effectiveRowModels;
+    for (let r = 0; r < models.length; r++) {
+      bodyRows.push(models[r].cells);
+    }
+    const html: string = buildTableLightboxHtml(
+      headerTexts,
+      bodyRows,
+      this.alignments,
+      this.store.palette.isDark,
+      this.store.safeBottomVp
+    );
+    const title: string = this.resolveTableLightboxTitle();
+    this.store.shellStore.openModal({
+      kind: 'diagram_viewer',
+      title: title,
+      diagramKind: '',
+      diagramLanguage: 'markdown',
+      diagramSource: this.markdownTableText,
+      diagramSvg: '',
+      lightboxContentKind: 'table',
+      lightboxHtml: html
+    });
+    this.store.triggerHapticPreset('selection');
+  }
+
   build() {
     Column() {
+      if (this.colCount > 0) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Text($r('app.string.stage_table_dimensions', this.effectiveRowModels.length, this.colCount))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .fontFeature('"tnum" 1')
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+
+          Blank()
+
+          OrbitCopyIconButton({
+            content: this.markdownTableText,
+            accessibilityLabel: $r('app.string.action_copy'),
+            buttonSize: OrbitTokens.CONTROL_PILL_MD,
+            iconSize: 14,
+            minHitSize: OrbitTokens.HIT_COMPACT
+          })
+
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
+              .fontSize(14)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.iconSecondary])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          }
+          .width(OrbitTokens.CONTROL_PILL_MD)
+          .height(OrbitTokens.CONTROL_PILL_MD)
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .responseRegion({
+            x: -4,
+            y: -4,
+            width: OrbitTokens.HIT_COMPACT,
+            height: OrbitTokens.HIT_COMPACT
+          })
+          .accessibilityText($r('app.string.action_expand'))
+          .onClick((): void => {
+            this.openTableLightbox();
+          })
+        }
+        .width('100%')
+        .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_XS,
+          top: OrbitTokens.SPACE_MICRO,
+          bottom: OrbitTokens.SPACE_MICRO
+        })
+        .backgroundColor(ORBIT_COLOR.code)
+        .alignItems(VerticalAlign.Center)
+        .border({
+          width: { bottom: OrbitTokens.HAIRLINE },
+          color: ORBIT_COLOR.hairline
+        })
+      }
+
       // Place horizontal Scroll directly inside the bordered Column (never inside an auto-height
       // Stack alongside a `height('100%')` sibling, which expands the ListItem to viewport height
       // and leaves large vertical whitespace above & below the table). Use native `fadingEdge`
       // for wide-table horizontal scroll cues with zero extra layout nodes.
       Scroll(this.tableHScroller) {
         Column() {
-          if (this.headers.length > 0) {
+          if (this.hasHeaderRow) {
             Row() {
               ForEach(
                 this.colIndices,
                 (cIdx: number) => {
                   Row() {
-                    Text(cIdx < this.headers.length ? this.headers[cIdx] : '')
+                    if (this.isHeaderCellRich(cIdx)) {
+                      Text() {
+                        ForEach(
+                          this.headerSpansAt(cIdx),
+                          (hSpan: OrbitInlineSpanModel) => {
+                            if (isInlineMathModel(hSpan)) {
+                              if (hSpan.mathComplex) {
+                                Span(resolveInlineMathModelCapsuleText(hSpan))
+                                  .fontSize(OrbitTokens.FONT_META)
+                                  .fontWeight(FontWeight.Bold)
+                                  .fontColor(ORBIT_COLOR.fgPrimary)
+                                  .fontFamily(OrbitTokens.FAMILY_MONO)
+                                  .textBackgroundStyle({ color: ORBIT_COLOR.accentPrimarySoft, radius: 4 })
+                                  .onClick((): void => {
+                                    this.store.openMathLightbox(
+                                      hSpan.text,
+                                      hSpan.mathMl,
+                                      this.store.palette.isDark
+                                    );
+                                  })
+                              } else if (hSpan.mathMl.length > 0) {
+                                Span(resolveInlineMathModelDisplayText(hSpan))
+                                  .fontSize(OrbitTokens.FONT_META)
+                                  .fontWeight(FontWeight.Bold)
+                                  .fontStyle(FontStyle.Italic)
+                                  .fontColor(hSpan.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary)
+                                  .fontFamily(OrbitTokens.FAMILY_MONO)
+                                  .decoration({
+                                    type: hSpan.strikethrough
+                                      ? TextDecorationType.LineThrough
+                                      : TextDecorationType.None,
+                                    color: hSpan.strikethrough ? ORBIT_COLOR.fgMuted : Color.Transparent
+                                  })
+                                  .onClick((): void => {
+                                    this.store.openMathLightbox(
+                                      hSpan.text,
+                                      hSpan.mathMl,
+                                      this.store.palette.isDark
+                                    );
+                                  })
+                              } else {
+                                Span(resolveInlineMathModelDisplayText(hSpan))
+                                  .fontSize(OrbitTokens.FONT_META)
+                                  .fontWeight(FontWeight.Bold)
+                                  .fontStyle(FontStyle.Italic)
+                                  .fontColor(hSpan.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary)
+                                  .fontFamily(OrbitTokens.FAMILY_MONO)
+                                  .decoration({
+                                    type: hSpan.strikethrough
+                                      ? TextDecorationType.LineThrough
+                                      : TextDecorationType.None,
+                                    color: hSpan.strikethrough ? ORBIT_COLOR.fgMuted : Color.Transparent
+                                  })
+                              }
+                            } else if (hSpan.href.length > 0) {
+                              Span(hSpan.inlineCode ? `\u202F${hSpan.text}\u202F` : hSpan.text)
+                                .fontSize(OrbitTokens.FONT_META)
+                                .fontWeight(FontWeight.Bold)
+                                .fontStyle(hSpan.italic ? FontStyle.Italic : FontStyle.Normal)
+                                .fontColor(hSpan.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary)
+                                .fontFamily(hSpan.inlineCode ? OrbitTokens.FAMILY_MONO : undefined)
+                                .textBackgroundStyle({
+                                  color: hSpan.inlineCode ? ORBIT_COLOR.canvas : Color.Transparent,
+                                  radius: hSpan.inlineCode ? 4 : 0
+                                })
+                                .decoration({
+                                  type: hSpan.strikethrough
+                                    ? TextDecorationType.LineThrough
+                                    : TextDecorationType.Underline,
+                                  color: hSpan.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary
+                                })
+                                .onClick((): void => {
+                                  openStageMarkdownLink(
+                                    this.store,
+                                    this.getUIContext().getHostContext(),
+                                    hSpan.href,
+                                    this.hostId,
+                                    this.cwd,
+                                    this.baseFilePath
+                                  );
+                                })
+                            } else {
+                              Span(hSpan.inlineCode ? `\u202F${hSpan.text}\u202F` : hSpan.text)
+                                .fontSize(OrbitTokens.FONT_META)
+                                .fontWeight(FontWeight.Bold)
+                                .fontStyle(hSpan.italic ? FontStyle.Italic : FontStyle.Normal)
+                                .fontColor(hSpan.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary)
+                                .fontFamily(hSpan.inlineCode ? OrbitTokens.FAMILY_MONO : undefined)
+                                .textBackgroundStyle({
+                                  color: hSpan.inlineCode ? ORBIT_COLOR.canvas : Color.Transparent,
+                                  radius: hSpan.inlineCode ? 4 : 0
+                                })
+                                .decoration({
+                                  type: hSpan.strikethrough
+                                    ? TextDecorationType.LineThrough
+                                    : TextDecorationType.None,
+                                  color: hSpan.strikethrough ? ORBIT_COLOR.fgMuted : Color.Transparent
+                                })
+                            }
+                          },
+                          (hSpan: OrbitInlineSpanModel, hsIdx: number): string =>
+                            hashTableHeaderSpanKey(cIdx, hsIdx, hSpan)
+                        )
+                      }
                       .width('100%')
-                      .fontSize(OrbitTokens.FONT_META)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(ORBIT_COLOR.fgPrimary)
                       .lineHeight(OrbitTokens.LINE_HEIGHT_META)
                       .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
                       .wordBreak(WordBreak.BREAK_WORD)
                       .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
                       .copyOption(CopyOptions.LocalDevice)
+                    } else {
+                      Text(this.headerPlainTextAt(cIdx))
+                        .width('100%')
+                        .fontSize(OrbitTokens.FONT_META)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(ORBIT_COLOR.fgPrimary)
+                        .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                        .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
+                        .wordBreak(WordBreak.BREAK_WORD)
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                        .copyOption(CopyOptions.LocalDevice)
+                    }
                   }
-                  .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
+                  .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 88)
                   .padding({
                     left: OrbitTokens.SPACE_MD,
                     right: OrbitTokens.SPACE_MD,
@@ -655,7 +1595,8 @@ export struct MarkdownTableBox {
                   colWidths: this.colWidths,
                   alignments: this.alignments,
                   hostId: this.hostId,
-                  cwd: this.cwd
+                  cwd: this.cwd,
+                  baseFilePath: this.baseFilePath
                 })
               },
               (rowModel: OrbitTableRowModel, rIdx: number): string => `${rowModel.rowKey}_${rIdx}`
@@ -679,15 +1620,21 @@ export struct MarkdownTableBox {
         }
       })
       .onTouch((event: TouchEvent): void => {
-        handleOrbitHorizontalScrollTouch(event, this.tableHScroller);
+        if (!this.inSheet) {
+          handleOrbitHorizontalScrollTouch(event, this.tableHScroller);
+        }
       })
       .onWillScroll(
-        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.tableHScroller);
+        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+          if (!this.inSheet) {
+            return handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.tableHScroller);
+          }
         }
       )
       .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
-        handleOrbitHorizontalDidScroll(xOffset, scrollState);
+        if (!this.inSheet) {
+          handleOrbitHorizontalDidScroll(xOffset, scrollState);
+        }
       })
       .width('100%')
     }
@@ -716,8 +1663,12 @@ export struct CodeHighlightBox {
   @Param blockVersion: number = 0;
   @Param embedded: boolean = false;
   @Param showLineNumbersOverride: number = -1; // -1 = self-managed, 0 = hidden, 1 = shown
+  @Param isStreaming: boolean = false;
+  @Param inSheet: boolean = false;
 
   @Local showLineNumbers: boolean = true;
+  @Local private codeExpanded: boolean = false;
+  @Local private hasTruncatedCodeLine: boolean = false;
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly textController: TextController = new TextController();
   private readonly codeHScroller: Scroller = new Scroller();
@@ -727,10 +1678,57 @@ export struct CodeHighlightBox {
   private lastAppliedRawCodeLines: string[] | null = null;
   private isTextAttached: boolean = false;
 
+  private clearAppliedCache(): void {
+    this.lastAppliedSig = '';
+    this.lastAppliedRawCode = '';
+    this.lastAppliedLines = null;
+    this.lastAppliedRawCodeLines = null;
+  }
+
+  aboutToAppear(): void {
+    try {
+      this.applyCodeStyledString(false);
+    } catch (_err) {
+      this.clearAppliedCache();
+    }
+  }
+
+  aboutToRecycle(): void {
+    this.isTextAttached = false;
+    this.codeExpanded = false;
+    this.hasTruncatedCodeLine = false;
+    this.clearAppliedCache();
+  }
+
+  aboutToReuse(): void {
+    if (!this.showLineNumbers) {
+      this.showLineNumbers = true;
+    }
+    if (this.codeExpanded) {
+      this.codeExpanded = false;
+    }
+    if (this.hasTruncatedCodeLine) {
+      this.hasTruncatedCodeLine = false;
+    }
+    try {
+      this.codeHScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+    } catch (_err) {
+      // Ignore when scroller is detached during recycle.
+    }
+    this.isTextAttached = true;
+    this.applyCodeStyledString(true);
+  }
+
   @Monitor('blockId')
   onBlockIdChanged(_mon: IMonitor): void {
     if (!this.showLineNumbers) {
       this.showLineNumbers = true;
+    }
+    if (this.codeExpanded) {
+      this.codeExpanded = false;
+    }
+    if (this.hasTruncatedCodeLine) {
+      this.hasTruncatedCodeLine = false;
     }
     try {
       this.codeHScroller.scrollTo({ xOffset: 0, yOffset: 0 });
@@ -749,8 +1747,7 @@ export struct CodeHighlightBox {
     'rawCode',
     'rawCodeLines',
     'lines',
-    'showLineNumbers',
-    'showLineNumbersOverride',
+    'codeExpanded',
     'store.palette'
   )
   onCodeInputChanged(_mon: IMonitor): void {
@@ -792,59 +1789,128 @@ export struct CodeHighlightBox {
     return count;
   }
 
+  @Computed
+  get isCollapsibleCode(): boolean {
+    return this.displayedLineCount > CODE_COLLAPSE_THRESHOLD_LINES;
+  }
+
+  @Computed
+  get isCodeCollapsed(): boolean {
+    return this.isCollapsibleCode && !this.codeExpanded;
+  }
+
+  @Computed
+  get visibleLineCount(): number {
+    if (this.isCodeCollapsed) {
+      return Math.min(CODE_COLLAPSED_VISIBLE_LINES, this.displayedLineCount);
+    }
+    return this.displayedLineCount;
+  }
+
+  @Computed
+  get gutterLineNumbersText(): string {
+    if (!this.effectiveShowLineNumbers || this.visibleLineCount <= 0) {
+      return '';
+    }
+    return buildCodeGutterText(this.lines, this.visibleLineCount);
+  }
+
+  @Computed
+  get totalRawCharCount(): number {
+    return computeTotalCodeChars(this.rawCode, this.rawCodeLines, this.lines);
+  }
+
   private applyCodeStyledString(force: boolean): void {
     const isDark = this.store.palette.isDark;
-    const showNums = this.effectiveShowLineNumbers;
-    const modeSuffix = `${isDark ? 1 : 0}|${showNums ? 1 : 0}`;
+    const isCollapsed = this.isCodeCollapsed;
+    const lineLimit: number = isCollapsed ? CODE_COLLAPSED_VISIBLE_LINES : Number.MAX_SAFE_INTEGER;
+    const collapseTag: string = isCollapsed ? `c${CODE_COLLAPSED_VISIBLE_LINES}` : 'f';
+    const modeSuffix = `${isDark ? 1 : 0}|${collapseTag}`;
     let effectiveKey = '';
-    let canCache = true;
+    let nextSig = '';
+    let canCache: boolean = !this.isStreaming;
     if (this.contentKey.length > 0) {
-      effectiveKey = this.contentKey;
-      const sig = `k:${effectiveKey}|${modeSuffix}`;
-      if (!force && sig === this.lastAppliedSig) {
+      nextSig = `k:${this.contentKey}|${modeSuffix}`;
+      if (!force && nextSig === this.lastAppliedSig) {
         return;
       }
-      this.lastAppliedSig = sig;
+      effectiveKey = isCollapsed ? `${this.contentKey}|${collapseTag}` : this.contentKey;
     } else {
       const sameRefs =
         this.rawCode === this.lastAppliedRawCode &&
         this.lines === this.lastAppliedLines &&
         this.rawCodeLines === this.lastAppliedRawCodeLines;
-      const refSig = `u:${this.language}|${this.blockVersion}|${modeSuffix}`;
-      if (!force && sameRefs && refSig === this.lastAppliedSig) {
+      nextSig = `u:${this.language}|${this.blockVersion}|${modeSuffix}`;
+      if (!force && sameRefs && nextSig === this.lastAppliedSig) {
         return;
       }
-      if (this.rawCode.length <= UNKEYED_CODE_CACHE_MAX_CHARS) {
-        effectiveKey = computeCodeContentFingerprint(
+      if (canCache && this.rawCode.length <= UNKEYED_CODE_CACHE_MAX_CHARS) {
+        const baseFp = computeCodeContentFingerprint(
           this.language,
           this.rawCode,
           this.rawCodeLines,
           this.lines
         );
+        effectiveKey = isCollapsed ? `${baseFp}|${collapseTag}` : baseFp;
       } else {
         canCache = false;
       }
-      this.lastAppliedSig = refSig;
-      this.lastAppliedRawCode = this.rawCode;
-      this.lastAppliedLines = this.lines;
-      this.lastAppliedRawCodeLines = this.rawCodeLines;
     }
 
-    const useRawLines = this.lines.length === 0 && this.rawCodeLines.length > 0;
-    const useDirectRawCode = this.lines.length === 0 && this.rawCodeLines.length === 0;
+    let displayLines: HighlightedLineDto[] = [];
+    let displayRawLines: string[] = [];
+    let displayRawCode: string = '';
+    let truncatedLine: boolean = false;
+    if (this.lines.length > 0) {
+      const prepared = prepareHighlightedLinesForDisplay(
+        this.lines,
+        lineLimit,
+        MAX_DISPLAY_CODE_LINE_CHARS
+      );
+      displayLines = prepared.lines;
+      truncatedLine = prepared.truncatedLine;
+    } else if (this.rawCodeLines.length > 0) {
+      const prepared = prepareRawLinesForDisplay(
+        this.rawCodeLines,
+        lineLimit,
+        MAX_DISPLAY_CODE_LINE_CHARS
+      );
+      displayRawLines = prepared.lines;
+      truncatedLine = prepared.truncatedLine;
+    } else {
+      const prepared = prepareRawCodeForDisplay(
+        this.rawCode,
+        lineLimit,
+        MAX_DISPLAY_CODE_LINE_CHARS
+      );
+      displayRawCode = prepared.text;
+      truncatedLine = prepared.truncatedLine;
+    }
+
+    if (this.hasTruncatedCodeLine !== truncatedLine) {
+      this.hasTruncatedCodeLine = truncatedLine;
+    }
+
     const styled = buildOrGetCodeStyledString(
       effectiveKey,
-      this.lines,
-      useRawLines ? this.rawCodeLines : [],
+      displayLines,
+      displayRawLines,
       isDark,
-      showNums,
-      useDirectRawCode ? this.rawCode : '',
+      false,
+      displayRawCode,
       canCache
     );
     try {
       this.textController.setStyledString(styled);
+      this.lastAppliedSig = nextSig;
+      if (this.contentKey.length === 0) {
+        this.lastAppliedRawCode = this.rawCode;
+        this.lastAppliedLines = this.lines;
+        this.lastAppliedRawCodeLines = this.rawCodeLines;
+      }
     } catch (_err) {
-      // Re-applied cleanly in `Text.onAppear`.
+      // Clear cached signature so `Text.onAppear` reliably retries once attached.
+      this.clearAppliedCache();
     }
   }
 
@@ -924,43 +1990,146 @@ export struct CodeHighlightBox {
         })
       }
 
-      Scroll(this.codeHScroller) {
-        Column() {
-          Text(undefined, { controller: this.textController })
-            .fontFeature('"tnum" 1')
+      Row() {
+        if (this.effectiveShowLineNumbers && this.visibleLineCount > 0) {
+          Text(this.gutterLineNumbersText)
+            .fontSize(OrbitTokens.FONT_META)
+            .fontFamily(OrbitTokens.FAMILY_MONO)
+            .fontColor(ORBIT_COLOR.fgMuted)
+            .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
-            .copyOption(CopyOptions.LocalDevice)
-            .onAppear((): void => {
-              this.isTextAttached = true;
-              this.applyCodeStyledString(false);
+            .fontFeature('"tnum" 1')
+            .textAlign(TextAlign.End)
+            .copyOption(CopyOptions.None)
+            .accessibilityLevel('no')
+            .constraintSize({ minWidth: 34 })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_SM,
+              top: OrbitTokens.SPACE_MD,
+              bottom: OrbitTokens.SPACE_MD
             })
-            .onDisAppear((): void => {
-              this.isTextAttached = false;
-              this.lastAppliedSig = '';
-              this.lastAppliedRawCode = '';
-              this.lastAppliedLines = null;
-              this.lastAppliedRawCodeLines = null;
+            .border({
+              width: { right: OrbitTokens.HAIRLINE },
+              color: ORBIT_COLOR.hairline
             })
+            .flexShrink(0)
         }
-        .alignItems(HorizontalAlign.Start)
-        .padding(OrbitTokens.SPACE_MD)
+
+        Scroll(this.codeHScroller) {
+          Column() {
+            Text(undefined, { controller: this.textController })
+              .fontFeature('"tnum" 1')
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+              .copyOption(CopyOptions.LocalDevice)
+              .onAppear((): void => {
+                this.isTextAttached = true;
+                this.applyCodeStyledString(false);
+              })
+              .onDisAppear((): void => {
+                this.isTextAttached = false;
+                this.clearAppliedCache();
+              })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .padding({
+            left: (this.effectiveShowLineNumbers && this.visibleLineCount > 0)
+              ? OrbitTokens.SPACE_SM
+              : OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_MD,
+            bottom: OrbitTokens.SPACE_MD
+          })
+        }
+        .align(Alignment.TopStart)
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Auto)
+        .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
+        .onTouch((event: TouchEvent): void => {
+          if (!this.inSheet) {
+            handleOrbitHorizontalScrollTouch(event, this.codeHScroller);
+          }
+        })
+        .onWillScroll(
+          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+            if (!this.inSheet) {
+              return handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.codeHScroller);
+            }
+          }
+        )
+        .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+          if (!this.inSheet) {
+            handleOrbitHorizontalDidScroll(xOffset, scrollState);
+          }
+        })
+        .layoutWeight(1)
       }
-      .align(Alignment.TopStart)
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Auto)
-      .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
-      .onTouch((event: TouchEvent): void => {
-        handleOrbitHorizontalScrollTouch(event, this.codeHScroller);
-      })
-      .onWillScroll(
-        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.codeHScroller);
-        }
-      )
-      .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
-        handleOrbitHorizontalDidScroll(xOffset, scrollState);
-      })
       .width('100%')
+      .alignItems(VerticalAlign.Top)
+
+      if (this.hasTruncatedCodeLine) {
+        Text($r('app.string.stage_output_truncated_hint', this.totalRawCharCount))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+          .fontFeature('"tnum" 1')
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .width('100%')
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: this.isCollapsibleCode ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_SM
+          })
+          .border({
+            width: { top: OrbitTokens.HAIRLINE },
+            color: ORBIT_COLOR.hairline
+          })
+      }
+
+      if (this.isCollapsibleCode) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            SymbolGlyph(
+              this.codeExpanded
+                ? $r('sys.symbol.chevron_up')
+                : $r('sys.symbol.chevron_down')
+            )
+              .fontSize(12)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.fgSecondary])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+
+            Text(
+              this.codeExpanded
+                ? $r('app.string.stage_code_collapse')
+                : $r('app.string.git_show_all_lines', this.displayedLineCount)
+            )
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+              .fontFeature('"tnum" 1')
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .width('100%')
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_XS
+        })
+        .backgroundColor(Color.Transparent)
+        .border({
+          width: { top: OrbitTokens.HAIRLINE },
+          color: ORBIT_COLOR.hairline
+        })
+        .onClick((): void => {
+          this.codeExpanded = !this.codeExpanded;
+          this.store.triggerHapticPreset('selection');
+        })
+      }
     }
     .width('100%')
     .backgroundColor(this.embedded ? Color.Transparent : ORBIT_COLOR.code)
@@ -983,13 +2152,39 @@ export struct CodeHighlightBox {
 @ComponentV2
 export struct OrbitMathBlockCard {
   @Param @Require block: OrbitRichBlockModel;
+  @Param inSheet: boolean = false;
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly mathHScroller: Scroller = new Scroller();
   private lastBlockKey: string = '';
 
+  @Computed
+  get rawLatexSource(): string {
+    return this.block.mathTex.length > 0 ? this.block.mathTex : this.block.plainText;
+  }
+
+  private openFormulaLightbox(): void {
+    this.store.openMathLightbox(
+      this.rawLatexSource,
+      this.block.mathMl,
+      this.store.palette.isDark
+    );
+  }
+
   aboutToAppear(): void {
     this.lastBlockKey = this.block.blockKey;
+  }
+
+  aboutToReuse(): void {
+    const nextKey = this.block.blockKey;
+    if (nextKey !== this.lastBlockKey) {
+      this.lastBlockKey = nextKey;
+      try {
+        this.mathHScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+      } catch (_err) {
+        // Ignore when scroller is detached during recycle.
+      }
+    }
   }
 
   @Monitor('block')
@@ -1012,10 +2207,18 @@ export struct OrbitMathBlockCard {
           Text($r('app.string.math_block_label'))
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
           Blank()
+          if (this.rawLatexSource.length > 0) {
+            OrbitCopyIconButton({
+              content: this.rawLatexSource,
+              accessibilityLabel: $r('app.string.action_copy'),
+              buttonSize: OrbitTokens.HIT_COMPACT
+            })
+          }
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
             Row({ space: 4 }) {
               Text($r('app.string.action_expand'))
                 .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
               SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
                 .fontSize(12)
                 .minFontScale(1)
@@ -1035,12 +2238,7 @@ export struct OrbitMathBlockCard {
           .backgroundColor(ORBIT_COLOR.subtleSurface)
           .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
           .onClick((): void => {
-            this.store.triggerHapticPreset('selection');
-            this.store.openMathLightbox(
-              this.block.mathTex.length > 0 ? this.block.mathTex : this.block.plainText,
-              this.block.mathMl,
-              this.store.palette.isDark
-            );
+            this.openFormulaLightbox();
           })
         }
         .width('100%')
@@ -1070,15 +2268,21 @@ export struct OrbitMathBlockCard {
         .scrollBar(BarState.Auto)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
         .onTouch((event: TouchEvent): void => {
-          handleOrbitHorizontalScrollTouch(event, this.mathHScroller);
+          if (!this.inSheet) {
+            handleOrbitHorizontalScrollTouch(event, this.mathHScroller);
+          }
         })
         .onWillScroll(
-          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-            handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.mathHScroller);
+          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+            if (!this.inSheet) {
+              return handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.mathHScroller);
+            }
           }
         )
         .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
-          handleOrbitHorizontalDidScroll(xOffset, scrollState);
+          if (!this.inSheet) {
+            handleOrbitHorizontalDidScroll(xOffset, scrollState);
+          }
         })
         .width('100%')
       }
@@ -1089,10 +2293,11 @@ export struct OrbitMathBlockCard {
       .clip(true)
       .alignItems(HorizontalAlign.Start)
     } else {
-      Button({ type: ButtonType.Normal, stateEffect: true }) {
+      Row({ space: OrbitTokens.SPACE_XS }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
           Text($r('app.string.math_block_label'))
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Bold))
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
             .padding({
               left: OrbitTokens.SPACE_SM,
               right: OrbitTokens.SPACE_SM,
@@ -1116,7 +2321,24 @@ export struct OrbitMathBlockCard {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+        }
+        .layoutWeight(1)
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .alignItems(VerticalAlign.Center)
+        .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
+        .onClick((): void => {
+          this.openFormulaLightbox();
+        })
 
+        if (this.rawLatexSource.length > 0) {
+          OrbitCopyIconButton({
+            content: this.rawLatexSource,
+            accessibilityLabel: $r('app.string.action_copy'),
+            buttonSize: OrbitTokens.HIT_COMPACT
+          })
+        }
+
+        Button({ type: ButtonType.Circle, stateEffect: true }) {
           SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
             .fontSize(14)
             .minFontScale(1)
@@ -1124,24 +2346,27 @@ export struct OrbitMathBlockCard {
             .fontColor([ORBIT_COLOR.accentPrimary])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
+        .onClick((): void => {
+          this.openFormulaLightbox();
+        })
       }
       .width('100%')
       .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_XS,
+        top: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
+      })
       .backgroundColor(ORBIT_COLOR.code)
       .borderRadius(OrbitTokens.RADIUS_MD)
       .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-      .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
-      .onClick((): void => {
-        this.store.triggerHapticPreset('selection');
-        this.store.openMathLightbox(
-          this.block.mathTex.length > 0 ? this.block.mathTex : this.block.plainText,
-          this.block.mathMl,
-          this.store.palette.isDark
-        );
-      })
+      .alignItems(VerticalAlign.Center)
     }
   }
 }
@@ -1157,9 +2382,12 @@ export struct RichMarkdownView {
   @Param modelBlocks: OrbitRichBlockModel[] = [];
   @Param blocks: RichBlockDto[] = [];
   @Param fallbackText: string = '';
-  @Param turnIndex: number = 0;
+  @Param turnIndex: number = -1;
   @Param hostId: string = '';
   @Param cwd: string = '';
+  @Param baseFilePath: string = '';
+  @Param isStreaming: boolean = false;
+  @Param inSheet: boolean = false;
 
   @Local private convertedDtoBlocks: OrbitRichBlockModel[] = [];
 
@@ -1167,7 +2395,11 @@ export struct RichMarkdownView {
     this.rebuildDtoBlocksIfNeeded();
   }
 
-  @Monitor('blocks')
+  aboutToReuse(): void {
+    this.rebuildDtoBlocksIfNeeded();
+  }
+
+  @Monitor('blocks', 'modelBlocks')
   onDtoBlocksChanged(_mon: IMonitor): void {
     this.rebuildDtoBlocksIfNeeded();
   }
@@ -1215,7 +2447,9 @@ export struct RichMarkdownView {
         headingLevel: headingLevel,
         turnIndex: this.turnIndex,
         hostId: this.hostId,
-        cwd: this.cwd
+        cwd: this.cwd,
+        baseFilePath: this.baseFilePath,
+        isStreaming: this.isStreaming
       })
     }
   }
@@ -1241,22 +2475,33 @@ export struct RichMarkdownView {
             } else if (blk.kind === 'list_item') {
               if (blk.checked !== null) {
                 Row({ space: OrbitTokens.SPACE_SM }) {
-                  SymbolGlyph(
-                    blk.checked === true
-                      ? $r('sys.symbol.checkmark_square_fill')
-                      : $r('sys.symbol.square')
-                  )
-                    .fontSize(16)
-                    .minFontScale(1)
-                    .maxFontScale(1)
-                    .fontColor([
+                  Stack({ alignContent: Alignment.Center }) {
+                    // Zero-width prose-line spacer keeps the checkbox vertically centered against
+                    // the first line of text at every font scale (1.0x–2.0x) without fixed top-margin drift.
+                    Text(' ') // i18n-ignore
+                      .fontSize(OrbitTokens.FONT_BODY)
+                      .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                      .width(0)
+                      .accessibilityLevel('no')
+
+                    SymbolGlyph(
                       blk.checked === true
-                        ? ORBIT_COLOR.statusDirect
-                        : ORBIT_COLOR.fgMuted
-                    ])
-                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                    .accessibilityLevel('no')
-                    .margin({ top: 4 })
+                        ? $r('sys.symbol.checkmark_square_fill')
+                        : $r('sys.symbol.square')
+                    )
+                      .fontSize(16)
+                      .minFontScale(1)
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .fontColor([
+                        blk.checked === true
+                          ? ORBIT_COLOR.statusDirect
+                          : ORBIT_COLOR.fgMuted
+                      ])
+                      .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                      .accessibilityLevel('no')
+                  }
+                  .flexShrink(0)
 
                   Column() {
                     this.renderInlineBlockContent(blk, blk.checked === true ? 'muted' : 'primary', 0)
@@ -1278,7 +2523,7 @@ export struct RichMarkdownView {
                     .fontFeature('"tnum" 1')
                     .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
-                    .constraintSize({ minWidth: 18 })
+                    .constraintSize({ minWidth: 24 })
                     .textAlign(TextAlign.End)
                     .flexShrink(0)
 
@@ -1300,7 +2545,7 @@ export struct RichMarkdownView {
                     .fontColor(ORBIT_COLOR.fgMuted)
                     .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
-                    .width(12)
+                    .constraintSize({ minWidth: 12 })
                     .textAlign(TextAlign.Center)
                     .flexShrink(0)
                     .accessibilityLevel('no')
@@ -1325,7 +2570,7 @@ export struct RichMarkdownView {
               .padding({ left: OrbitTokens.SPACE_MD, top: 2, bottom: 2 })
               .border({
                 width: { left: 2.5 },
-                color: ORBIT_COLOR.borderStrong
+                color: $r('app.color.orbit_blockquote_bar')
               })
             } else if (blk.kind === 'code_block') {
               if (blk.diagramKind.length > 0) {
@@ -1336,7 +2581,8 @@ export struct RichMarkdownView {
                   diagramRawCodeLines: blk.rawCodeLines,
                   diagramLines: blk.codeLines,
                   diagramContentKey: blk.contentSig,
-                  diagramBlockId: blk.blockKey
+                  diagramBlockId: blk.blockKey,
+                  isStreaming: this.isStreaming
                 })
                   .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
               } else {
@@ -1347,7 +2593,9 @@ export struct RichMarkdownView {
                   rawCodeLines: blk.rawCodeLines,
                   lines: blk.codeLines,
                   contentKey: blk.contentSig,
-                  blockVersion: blk.blockVersion
+                  blockVersion: blk.blockVersion,
+                  isStreaming: this.isStreaming,
+                  inSheet: this.inSheet
                 })
                   .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
               }
@@ -1355,16 +2603,19 @@ export struct RichMarkdownView {
               MarkdownTableBox({
                 blockId: blk.blockKey,
                 headers: blk.tableHeaderTexts,
+                headerSpans: extractRichHeaderSpans(blk.tableHeaderSpans),
                 rows: blk.tableRowTexts,
                 rowModels: blk.tableRowModels,
                 contentVersion: blk.tableContentVersion,
                 alignments: blk.tableAlignments,
                 hostId: this.hostId,
-                cwd: this.cwd
+                cwd: this.cwd,
+                baseFilePath: this.baseFilePath,
+                inSheet: this.inSheet
               })
                 .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
             } else if (blk.kind === 'math_block') {
-              OrbitMathBlockCard({ block: blk })
+              OrbitMathBlockCard({ block: blk, inSheet: this.inSheet })
                 .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
             } else if (blk.kind === 'horizontal_rule') {
               Divider()

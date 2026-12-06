@@ -1,4 +1,4 @@
-import { UIContext, UIUtils } from '@kit.ArkUI';
+import { curves, UIContext, UIUtils } from '@kit.ArkUI';
 import { orbitResolveThemeDisplayDensity } from '../model/OrbitWindowTheme';
 import {
   DARK_PALETTE,
@@ -22,12 +22,36 @@ export {
   resolveOrbitPalette
 };
 
-// Calibrated Orbital Quiet Precision shadow alphas (~4.3% cool-slate light / quiet black dark).
-// Kept verbatim until dedicated dual-mode `orbit_shadow_*` color.json tokens are added.
-const SHADOW_COLOR_RAISED_LIGHT: string = '#0B14161D';
-const SHADOW_COLOR_RAISED_DARK: string = '#28000000';
-const SHADOW_COLOR_DOCKED_LIGHT: string = '#0B14161D';
-const SHADOW_COLOR_DOCKED_DARK: string = '#2E000000';
+let cachedJumpToLatestTransition: TransitionEffect | null = null;
+
+/**
+ * Shared cached enter/exit transition for the floating jump-to-latest button across
+ * `StreamStage` and `StageScopedRowsList` (zero per-`build()` allocation).
+ */
+export function resolveJumpToLatestTransition(reducedMotion: boolean): TransitionEffect {
+  if (reducedMotion) {
+    return TransitionEffect.IDENTITY;
+  }
+  if (cachedJumpToLatestTransition === null) {
+    cachedJumpToLatestTransition = TransitionEffect.asymmetric(
+      TransitionEffect.OPACITY
+        .combine(TransitionEffect.translate({ y: 12 }))
+        .combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }))
+        .animation({
+          duration: OrbitTokens.DUR_DISCLOSURE,
+          curve: curves.cubicBezierCurve(0.16, 1, 0.3, 1)
+        }),
+      TransitionEffect.OPACITY
+        .combine(TransitionEffect.translate({ y: 8 }))
+        .combine(TransitionEffect.scale({ x: 0.95, y: 0.95 }))
+        .animation({
+          duration: OrbitTokens.DUR_EXIT,
+          curve: curves.cubicBezierCurve(0.2, 0, 0, 1)
+        })
+    );
+  }
+  return cachedJumpToLatestTransition;
+}
 
 export interface OrbitMotionConfig {
   duration: number;
@@ -112,8 +136,7 @@ export class OrbitTheme {
 
   private static cachedDisclosureTransition: TransitionEffect | null = null;
   private static cachedShadowDensity: number = -1;
-  private static cachedRaisedCardLight: OrbitSurfaceModifier | null = null;
-  private static cachedRaisedCardDark: OrbitSurfaceModifier | null = null;
+  private static cachedRaisedCard: OrbitSurfaceModifier | null = null;
   private static cachedDockedCardLight: OrbitSurfaceModifier | null = null;
   private static cachedDockedCardDark: OrbitSurfaceModifier | null = null;
   private static cachedRecessedWell: OrbitSurfaceModifier | null = null;
@@ -123,19 +146,21 @@ export class OrbitTheme {
     const density = orbitResolveThemeDisplayDensity();
     if (OrbitTheme.cachedShadowDensity !== density) {
       OrbitTheme.cachedShadowDensity = density;
-      OrbitTheme.cachedRaisedCardLight = null;
-      OrbitTheme.cachedRaisedCardDark = null;
+      OrbitTheme.cachedRaisedCard = null;
       OrbitTheme.cachedDockedCardLight = null;
       OrbitTheme.cachedDockedCardDark = null;
+      OrbitTheme.cachedOverlayPopover = null;
     }
     return density;
   }
 
-  private static shadowPx(vp: number, density: number): number {
+  public static shadowPx(vp: number, density?: number): number {
     if (vp <= 0) {
       return 0;
     }
-    return Math.max(1, Math.round(vp * density));
+    const resolvedDensity: number =
+      density !== undefined ? density : orbitResolveThemeDisplayDensity();
+    return Math.max(1, Math.round(vp * resolvedDensity));
   }
 
   public static disclosureTransition(reducedMotion: boolean): TransitionEffect {
@@ -167,7 +192,7 @@ export class OrbitTheme {
   ): OrbitSurfaceModifier {
     const quietShadow: ShadowOptions = {
       radius: OrbitTheme.shadowPx(OrbitTokens.SHADOW_RAISED_RADIUS_VP, density),
-      color: palette.isDark ? SHADOW_COLOR_RAISED_DARK : SHADOW_COLOR_RAISED_LIGHT,
+      color: palette.shadowRaised,
       offsetX: 0,
       offsetY: OrbitTheme.shadowPx(OrbitTokens.SHADOW_RAISED_OFFSET_Y_VP, density)
     };
@@ -183,13 +208,13 @@ export class OrbitTheme {
     palette: OrbitThemePalette,
     density: number
   ): OrbitSurfaceModifier {
-    // Precision restrained elevation matching Desktop `.composer-surface` (~4.3% light / quiet dark rim)
+    // Precision restrained elevation backed by dual-mode `$r('app.color.orbit_shadow_docked')`.
     const composerShadow: ShadowOptions = {
       radius: OrbitTheme.shadowPx(
         palette.isDark ? OrbitTokens.SHADOW_DOCKED_RADIUS_DARK_VP : OrbitTokens.SHADOW_DOCKED_RADIUS_LIGHT_VP,
         density
       ),
-      color: palette.isDark ? SHADOW_COLOR_DOCKED_DARK : SHADOW_COLOR_DOCKED_LIGHT,
+      color: palette.shadowDocked,
       offsetX: 0,
       offsetY: OrbitTheme.shadowPx(
         palette.isDark ? OrbitTokens.SHADOW_DOCKED_OFFSET_Y_DARK_VP : OrbitTokens.SHADOW_DOCKED_OFFSET_Y_LIGHT_VP,
@@ -204,19 +229,31 @@ export class OrbitTheme {
     );
   }
 
+  private static buildOverlayPopover(
+    palette: OrbitThemePalette,
+    density: number
+  ): OrbitSurfaceModifier {
+    const popoverShadow: ShadowOptions = {
+      radius: OrbitTheme.shadowPx(OrbitTokens.SHADOW_POPOVER_RADIUS_VP, density),
+      color: palette.shadowPopover,
+      offsetX: 0,
+      offsetY: OrbitTheme.shadowPx(OrbitTokens.SHADOW_POPOVER_OFFSET_Y_VP, density)
+    };
+    return orbitSurface(
+      palette.overlay,
+      palette.borderDefault,
+      OrbitTokens.HAIRLINE,
+      popoverShadow
+    );
+  }
+
   public static raisedCard(palette: OrbitThemePalette): OrbitSurfaceModifier {
     const density = OrbitTheme.syncShadowCacheDensity();
-    if (palette === LIGHT_PALETTE) {
-      if (OrbitTheme.cachedRaisedCardLight === null) {
-        OrbitTheme.cachedRaisedCardLight = OrbitTheme.buildRaisedCard(LIGHT_PALETTE, density);
+    if (palette === LIGHT_PALETTE || palette === DARK_PALETTE) {
+      if (OrbitTheme.cachedRaisedCard === null) {
+        OrbitTheme.cachedRaisedCard = OrbitTheme.buildRaisedCard(LIGHT_PALETTE, density);
       }
-      return OrbitTheme.cachedRaisedCardLight;
-    }
-    if (palette === DARK_PALETTE) {
-      if (OrbitTheme.cachedRaisedCardDark === null) {
-        OrbitTheme.cachedRaisedCardDark = OrbitTheme.buildRaisedCard(DARK_PALETTE, density);
-      }
-      return OrbitTheme.cachedRaisedCardDark;
+      return OrbitTheme.cachedRaisedCard;
     }
     return OrbitTheme.buildRaisedCard(palette, density);
   }
@@ -257,22 +294,13 @@ export class OrbitTheme {
   }
 
   public static overlayPopover(palette: OrbitThemePalette): OrbitSurfaceModifier {
+    const density = OrbitTheme.syncShadowCacheDensity();
     if (palette === LIGHT_PALETTE || palette === DARK_PALETTE) {
       if (OrbitTheme.cachedOverlayPopover === null) {
-        OrbitTheme.cachedOverlayPopover = orbitSurface(
-          LIGHT_PALETTE.overlay,
-          LIGHT_PALETTE.borderDefault,
-          OrbitTokens.HAIRLINE,
-          ShadowStyle.OUTER_DEFAULT_MD
-        );
+        OrbitTheme.cachedOverlayPopover = OrbitTheme.buildOverlayPopover(LIGHT_PALETTE, density);
       }
       return OrbitTheme.cachedOverlayPopover;
     }
-    return orbitSurface(
-      palette.overlay,
-      palette.borderDefault,
-      OrbitTokens.HAIRLINE,
-      ShadowStyle.OUTER_DEFAULT_MD
-    );
+    return OrbitTheme.buildOverlayPopover(palette, density);
   }
 }

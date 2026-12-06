@@ -43,7 +43,6 @@ ENFORCED_ETS_PATHS=(
   "apps/harmony/entry/src/main/ets/components/stage/RichMarkdownView.ets"
   "apps/harmony/entry/src/main/ets/components/stage/StageAgentMessageCard.ets"
   "apps/harmony/entry/src/main/ets/components/stage/StagePromptBubble.ets"
-  "apps/harmony/entry/src/main/ets/components/stage/StageTurnView.ets"
   "apps/harmony/entry/src/main/ets/components/stage/StickyDecisionDock.ets"
   "apps/harmony/entry/src/main/ets/components/stage/StreamStage.ets"
   "apps/harmony/entry/src/main/ets/components/settings"

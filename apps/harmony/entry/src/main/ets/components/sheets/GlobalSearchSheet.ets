@@ -10,6 +10,7 @@ import {
   OrbitSearchIconModifier,
   OrbitSurfaceModifier,
   OrbitTokens,
+  orbitButtonMeta,
   orbitButtonSubhead,
   orbitSearchIcons,
   orbitTextBody,
@@ -32,18 +33,66 @@ interface GlobalSearchHitRowVm {
   trimmedSnippet: string;
 }
 
+type GlobalSearchScopeMode = 'current_chat' | 'all_hosts';
+
+interface GlobalSearchScopeOption {
+  id: GlobalSearchScopeMode;
+  label: Resource;
+}
+
+const GLOBAL_SEARCH_SCOPE_OPTIONS: GlobalSearchScopeOption[] = [
+  { id: 'current_chat', label: $r('app.string.search_scope_current_chat') },
+  { id: 'all_hosts', label: $r('app.string.search_scope_all_hosts') }
+];
+
 const LOCAL_SEARCH_DEBOUNCE_MS: number = 180;
 
 @ComponentV2
 export struct GlobalSearchSheet {
+  @Param initialAgentId: string = '';
   @Local private queryText: string = '';
+  @Local private scopedHostId: string = '';
+  @Local private scopedAgentId: string = '';
+  @Local private scopeMode: GlobalSearchScopeMode = 'all_hosts';
 
   private searchDebounceTimerId: number = -1;
+  private lastRemoteSearchScoped: boolean = false;
   private readonly searchIconsMod: OrbitSearchIconModifier = orbitSearchIcons(ORBIT_COLOR);
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   aboutToAppear(): void {
     this.queryText = this.store.globalSearchQuery;
+    const route = this.store.shellStore.modalRoute ?? this.store.shellStore.effectiveModalRoute;
+    const paramAgentId = this.initialAgentId.trim();
+    const routeAgentId =
+      paramAgentId.length > 0
+        ? paramAgentId
+        : (route !== null && route.agentId !== undefined ? route.agentId.trim() : '');
+    const routeHostId = route !== null && route.hostId !== undefined ? route.hostId.trim() : '';
+    if (routeAgentId.length > 0) {
+      this.scopedAgentId = routeAgentId;
+      this.scopedHostId = routeHostId.length > 0 ? routeHostId : this.store.selectedHostId.trim();
+      this.scopeMode = 'current_chat';
+    } else if (!this.store.isNewSessionDraft && this.store.selectedAgentId.trim().length > 0) {
+      this.scopedAgentId = this.store.selectedAgentId.trim();
+      this.scopedHostId = this.store.selectedHostId.trim();
+      this.scopeMode = 'all_hosts';
+    } else {
+      this.scopedAgentId = '';
+      this.scopedHostId = '';
+      this.scopeMode = 'all_hosts';
+    }
+    const prevScopedAgent = this.store.globalSearchScopedAgentId;
+    this.lastRemoteSearchScoped = prevScopedAgent.length > 0;
+    if (
+      this.queryText.trim().length > 0 &&
+      prevScopedAgent.length > 0 &&
+      (this.scopeMode === 'all_hosts' || prevScopedAgent !== this.scopedAgentId)
+    ) {
+      this.lastRemoteSearchScoped = false;
+      this.resetRemoteSearchIndicators();
+      this.store.runLocalGlobalSearch(this.queryText);
+    }
   }
 
   aboutToDisappear(): void {
@@ -59,6 +108,7 @@ export struct GlobalSearchSheet {
   }
 
   private resetRemoteSearchIndicators(): void {
+    this.lastRemoteSearchScoped = false;
     this.store.globalSearchBusy = false;
     this.store.globalSearchRemoteQueried = 0;
     this.store.globalSearchRemoteFailed = 0;
@@ -71,6 +121,7 @@ export struct GlobalSearchSheet {
     this.queryText = val;
     this.clearSearchDebounce();
     if (val.trim().length === 0) {
+      this.lastRemoteSearchScoped = false;
       this.store.runLocalGlobalSearch(val);
       return;
     }
@@ -92,7 +143,33 @@ export struct GlobalSearchSheet {
     this.clearSearchDebounce();
     dismissHarmonyKeyboard(this.getUIContext());
     this.queryText = query;
-    void this.store.runRemoteGlobalSearch(query);
+    const isScoped = this.scopeMode === 'current_chat' && this.scopedAgentId.length > 0;
+    this.lastRemoteSearchScoped = isScoped;
+    if (isScoped) {
+      void this.store.runRemoteGlobalSearch(
+        query,
+        this.scopedHostId.length > 0 ? this.scopedHostId : null,
+        this.scopedAgentId
+      );
+    } else {
+      void this.store.runRemoteGlobalSearch(query);
+    }
+  }
+
+  private selectScopeMode(nextMode: GlobalSearchScopeMode): void {
+    if (this.scopeMode === nextMode) {
+      return;
+    }
+    this.scopeMode = nextMode;
+    this.store.triggerHapticPreset('selection');
+    if (this.queryText.trim().length === 0) {
+      return;
+    }
+    if (nextMode === 'all_hosts' && this.lastRemoteSearchScoped) {
+      this.lastRemoteSearchScoped = false;
+      this.resetRemoteSearchIndicators();
+      this.store.runLocalGlobalSearch(this.queryText);
+    }
   }
 
   @Computed
@@ -103,10 +180,20 @@ export struct GlobalSearchSheet {
   @Computed
   get searchHitRows(): GlobalSearchHitRowVm[] {
     const hits = this.store.globalSearchHits;
+    const filterToCurrentChat =
+      this.scopeMode === 'current_chat' && this.scopedAgentId.length > 0;
     const seen: Map<string, number> = new Map<string, number>();
     const out: GlobalSearchHitRowVm[] = [];
     for (let i = 0; i < hits.length; i++) {
       const hit = hits[i];
+      if (filterToCurrentChat) {
+        if (hit.agent_id !== this.scopedAgentId) {
+          continue;
+        }
+        if (this.scopedHostId.length > 0 && hit.host_id !== this.scopedHostId) {
+          continue;
+        }
+      }
       const baseKey = `${hit.host_id}:${hit.agent_id}:${hit.seq}:${hit.turn_id ?? ''}:${hit.role}`;
       const dupCount = seen.get(baseKey) ?? 0;
       seen.set(baseKey, dupCount + 1);
@@ -129,7 +216,7 @@ export struct GlobalSearchSheet {
       OrbitSheetHeader({
         title: $r('app.string.search_title'),
         subtitle: this.store.globalSearchRemoteQueried > 0
-          ? $r('app.string.search_subtitle_hits', this.store.globalSearchHits.length, this.store.globalSearchRemoteQueried)
+          ? $r('app.string.search_subtitle_hits', this.searchHitRows.length, this.store.globalSearchRemoteQueried)
           : $r('app.string.search_subtitle_hosts', this.store.hosts.length),
         onClose: (): void => {
           this.clearSearchDebounce();
@@ -162,6 +249,45 @@ export struct GlobalSearchSheet {
           .onSubmit((val: string): void => {
             this.triggerRemoteSearch(val);
           })
+
+        if (this.scopedAgentId.length > 0) {
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            Repeat<GlobalSearchScopeOption>(GLOBAL_SEARCH_SCOPE_OPTIONS)
+              .each((ri: RepeatItem<GlobalSearchScopeOption>): void => {
+                Button(ri.item.label, { type: ButtonType.Capsule, stateEffect: true })
+                  .attributeModifier(
+                    orbitButtonMeta(
+                      this.scopeMode === ri.item.id
+                        ? this.store.palette.onAccent
+                        : this.store.palette.fgPrimary,
+                      this.scopeMode === ri.item.id
+                        ? this.store.palette.accentPrimaryFill
+                        : this.store.palette.listCard
+                    )
+                  )
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({
+                    left: OrbitTokens.SPACE_MD,
+                    right: OrbitTokens.SPACE_MD,
+                    top: OrbitTokens.SPACE_XS,
+                    bottom: OrbitTokens.SPACE_XS
+                  })
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                  .border(
+                    this.scopeMode === ri.item.id
+                      ? { width: 0, color: Color.Transparent }
+                      : { width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline }
+                  )
+                  .accessibilitySelected(this.scopeMode === ri.item.id)
+                  .onClick((): void => {
+                    this.selectScopeMode(ri.item.id);
+                  })
+              })
+              .key((opt: GlobalSearchScopeOption): string => opt.id)
+          }
+          .width('100%')
+        }
 
         Row({ space: OrbitTokens.SPACE_SM }) {
           Button($r('app.string.search_remote_action'), { type: ButtonType.Capsule, stateEffect: true })

@@ -45,8 +45,24 @@
       "value": "Fast mode on"
     },
     {
+      "name": "a11y_fork_menu_hint",
+      "value": "Opens fork options menu"
+    },
+    {
+      "name": "a11y_header_badge_active",
+      "value": "Has active subagents"
+    },
+    {
+      "name": "a11y_header_badge_attention",
+      "value": "Has pending approvals"
+    },
+    {
       "name": "a11y_hide_line_numbers",
       "value": "Hide line numbers"
+    },
+    {
+      "name": "a11y_model_selector",
+      "value": "Model: %s"
     },
     {
       "name": "a11y_move_queued_prompt_down",
@@ -73,12 +89,24 @@
       "value": "Previous pending decision"
     },
     {
+      "name": "a11y_preview_item",
+      "value": "Preview %s"
+    },
+    {
       "name": "a11y_queue_prompt",
       "value": "Send or queue prompt"
     },
     {
+      "name": "a11y_remove_item",
+      "value": "Remove %s"
+    },
+    {
       "name": "a11y_remove_queued_prompt",
       "value": "Remove queued prompt"
+    },
+    {
+      "name": "a11y_remove_slash_directive",
+      "value": "Remove %s command"
     },
     {
       "name": "a11y_scroll_latest_message",
@@ -87,6 +115,10 @@
     {
       "name": "a11y_scroll_latest_streaming",
       "value": "Scroll to latest streaming output"
+    },
+    {
+      "name": "a11y_send_long_press_hint",
+      "value": "Long press to choose steer, queue, or stop"
     },
     {
       "name": "a11y_show_line_numbers",
@@ -99,6 +131,18 @@
     {
       "name": "a11y_stage_project",
       "value": "Project: %s"
+    },
+    {
+      "name": "a11y_state_collapsed",
+      "value": "Collapsed"
+    },
+    {
+      "name": "a11y_state_expanded",
+      "value": "Expanded"
+    },
+    {
+      "name": "a11y_steer_prompt",
+      "value": "Steer active turn"
     },
     {
       "name": "a11y_stop_agent",
@@ -263,6 +307,18 @@
     {
       "name": "approval_viewDiff",
       "value": "View Diff"
+    },
+    {
+      "name": "archive_confirm_message",
+      "value": "This session is active or has unsent draft items. You can restore it later from Archived."
+    },
+    {
+      "name": "archive_confirm_title",
+      "value": "Archive conversation?"
+    },
+    {
+      "name": "archive_done_toast",
+      "value": "Conversation archived"
     },
     {
       "name": "archived_delete_a11y",
@@ -1761,6 +1817,14 @@
       "value": "Photos"
     },
     {
+      "name": "composer_autocomplete_empty",
+      "value": "No matches"
+    },
+    {
+      "name": "composer_autocomplete_searching",
+      "value": "Searching…"
+    },
+    {
       "name": "composer_delivery_header",
       "value": "Delivery Mode"
     },
@@ -1789,6 +1853,10 @@
       "value": "Queued"
     },
     {
+      "name": "composer_draft_truncated_toast",
+      "value": "Long draft trimmed to fit storage limit"
+    },
+    {
       "name": "composer_editQueuedAria",
       "value": "Edit queued message"
     },
@@ -1799,6 +1867,22 @@
     {
       "name": "composer_imageCountOne",
       "value": "1 image"
+    },
+    {
+      "name": "composer_loading_files",
+      "value": "Loading workspace files…"
+    },
+    {
+      "name": "composer_no_matches_query",
+      "value": "No matching files"
+    },
+    {
+      "name": "composer_offline_label",
+      "value": "Offline"
+    },
+    {
+      "name": "composer_paste_failed_toast",
+      "value": "Unable to read clipboard image"
     },
     {
       "name": "composer_perm_accept_edits_hint",
@@ -1825,8 +1909,16 @@
       "value": "Execution Permissions"
     },
     {
+      "name": "composer_picker_failed_toast",
+      "value": "Unable to open picker"
+    },
+    {
       "name": "composer_placeholder",
       "value": "Ask anything, @ to mention, / for actions"
+    },
+    {
+      "name": "composer_plan_placeholder",
+      "value": "Describe what to plan…"
     },
     {
       "name": "composer_plan_progress",
@@ -1839,6 +1931,14 @@
     {
       "name": "composer_queue_waiting",
       "value": "Waiting"
+    },
+    {
+      "name": "composer_select_host_toast",
+      "value": "Select a host first"
+    },
+    {
+      "name": "composer_staging_wait_toast",
+      "value": "Waiting for attachment upload…"
     },
     {
       "name": "composer_steerAction",
@@ -1922,15 +2022,27 @@
     },
     {
       "name": "context_occupancy_compact",
-      "value": "/compact Context"
+      "value": "Compact Context"
     },
     {
       "name": "context_occupancy_compact_now",
-      "value": "/compact Context Now"
+      "value": "Compact Context Now"
     },
     {
       "name": "context_occupancy_compacting",
       "value": "Compacting…"
+    },
+    {
+      "name": "context_occupancy_error_hint",
+      "value": "Unable to fetch context usage from host."
+    },
+    {
+      "name": "context_occupancy_loading",
+      "value": "Loading context…"
+    },
+    {
+      "name": "context_occupancy_stale",
+      "value": "Last known"
     },
     {
       "name": "context_occupancy_title",
@@ -1939,6 +2051,10 @@
     {
       "name": "context_occupancy_tokens_ratio",
       "value": "%1$s / %2$s tokens"
+    },
+    {
+      "name": "context_occupancy_unavailable",
+      "value": "Context unavailable"
     },
     {
       "name": "context_picker_attach_action",
@@ -2021,8 +2137,20 @@
       "value": "Tool outputs"
     },
     {
+      "name": "decision_collapse_command",
+      "value": "Show less"
+    },
+    {
       "name": "decision_custom_answer_placeholder",
       "value": "Custom answer…"
+    },
+    {
+      "name": "decision_guardian_banner",
+      "value": "Guardian · %s risk (%s)"
+    },
+    {
+      "name": "decision_inspect_command",
+      "value": "Show full command"
     },
     {
       "name": "decision_inspect_full_command",
@@ -2073,6 +2201,10 @@
       "value": "View Full Diagram"
     },
     {
+      "name": "diagram_open_lightbox_hint",
+      "value": "Open Fullscreen"
+    },
+    {
       "name": "diagram_preview_unavailable",
       "value": "Code view · diagram preview unavailable"
     },
@@ -2087,6 +2219,10 @@
     {
       "name": "diagram_rendering",
       "value": "Rendering %s…"
+    },
+    {
+      "name": "diagram_retrying",
+      "value": "Retrying render…"
     },
     {
       "name": "diagram_tab_code",
@@ -2211,6 +2347,30 @@
     {
       "name": "effort_off",
       "value": "Off"
+    },
+    {
+      "name": "effort_short_high",
+      "value": "High"
+    },
+    {
+      "name": "effort_short_low",
+      "value": "Low"
+    },
+    {
+      "name": "effort_short_max",
+      "value": "Max"
+    },
+    {
+      "name": "effort_short_medium",
+      "value": "Med"
+    },
+    {
+      "name": "effort_short_off",
+      "value": "Off"
+    },
+    {
+      "name": "effort_short_xhigh",
+      "value": "XHigh"
     },
     {
       "name": "effort_ultra",
@@ -2729,6 +2889,18 @@
       "value": "Working Tree"
     },
     {
+      "name": "goal_dismiss_confirm_message",
+      "value": "The goal will keep running in the background."
+    },
+    {
+      "name": "goal_dismiss_confirm_title",
+      "value": "Hide goal banner?"
+    },
+    {
+      "name": "goal_dismiss_toast",
+      "value": "Goal banner hidden (still running)"
+    },
+    {
       "name": "goal_shelf_criteria_label",
       "value": "Criteria (one per line)"
     },
@@ -2743,6 +2915,18 @@
     {
       "name": "goal_shelf_status_complete",
       "value": "Goal Complete"
+    },
+    {
+      "name": "goal_stop_confirm_message",
+      "value": "This will cancel the running goal."
+    },
+    {
+      "name": "goal_stop_confirm_title",
+      "value": "Stop goal run?"
+    },
+    {
+      "name": "goal_verify_exit_code",
+      "value": "Verify exit %d"
     },
     {
       "name": "handoff_allow_three_way",
@@ -3181,8 +3365,20 @@
       "value": "Dismiss"
     },
     {
+      "name": "plan_dismiss_confirm_message",
+      "value": "Your unsaved edits and feedback will be lost."
+    },
+    {
+      "name": "plan_dismiss_confirm_title",
+      "value": "Discard plan edits?"
+    },
+    {
       "name": "plan_edit_markdown",
       "value": "Edit Plan"
+    },
+    {
+      "name": "plan_edited_badge",
+      "value": "Edited"
     },
     {
       "name": "plan_feedback_placeholder",
@@ -3195,6 +3391,10 @@
     {
       "name": "plan_request_changes",
       "value": "Request Changes"
+    },
+    {
+      "name": "plan_request_changes_hint",
+      "value": "Add feedback or edit the plan first"
     },
     {
       "name": "plan_review_title",
@@ -3223,6 +3423,18 @@
     {
       "name": "push_title",
       "value": "Push Kit & Notifications"
+    },
+    {
+      "name": "queue_count_label",
+      "value": "Queued (%d)"
+    },
+    {
+      "name": "queue_remove_confirm_message",
+      "value": "Any attached draft files in this queued message will also be removed."
+    },
+    {
+      "name": "queue_remove_confirm_title",
+      "value": "Remove queued message?"
     },
     {
       "name": "router_agent_ready_badge",
@@ -3375,6 +3587,14 @@
     {
       "name": "search_remote_action",
       "value": "Search Remote Daemons"
+    },
+    {
+      "name": "search_scope_all_hosts",
+      "value": "All Hosts"
+    },
+    {
+      "name": "search_scope_current_chat",
+      "value": "This Chat"
     },
     {
       "name": "search_subtitle_hits",
@@ -4905,8 +5125,24 @@
       "value": "Discard unsaved changes?"
     },
     {
+      "name": "slash_copied_toast",
+      "value": "Copied last reply"
+    },
+    {
+      "name": "slash_fast_toggled_toast",
+      "value": "Fast mode updated"
+    },
+    {
+      "name": "slash_unsupported_toast",
+      "value": "Command %s is not available here"
+    },
+    {
       "name": "stage_activity_awaiting_subagents",
       "value": "%d subagent waiting for approval"
+    },
+    {
+      "name": "stage_activity_awaiting_subagents_plural",
+      "value": "%d subagents waiting for approval"
     },
     {
       "name": "stage_activity_goal",
@@ -4917,12 +5153,32 @@
       "value": "%d subagent running"
     },
     {
+      "name": "stage_activity_running_subagents_plural",
+      "value": "%d subagents running"
+    },
+    {
       "name": "stage_activity_timers",
       "value": "%d timer armed"
     },
     {
+      "name": "stage_activity_timers_plural",
+      "value": "%d timers armed"
+    },
+    {
+      "name": "stage_anchor_not_supported",
+      "value": "In-page anchor link not supported"
+    },
+    {
       "name": "stage_browse_directories",
       "value": "Browse Directories…"
+    },
+    {
+      "name": "stage_code_collapse",
+      "value": "Collapse code"
+    },
+    {
+      "name": "stage_collapse_output",
+      "value": "Show less"
     },
     {
       "name": "stage_context_compacted",
@@ -4961,6 +5217,10 @@
       "value": "Settled"
     },
     {
+      "name": "stage_diff_more_lines",
+      "value": "+%d more lines"
+    },
+    {
       "name": "stage_discover_local_daemon",
       "value": "Discover Local Daemon"
     },
@@ -4989,8 +5249,16 @@
       "value": "From %s"
     },
     {
+      "name": "stage_hide_earlier_steps",
+      "value": "Hide earlier steps"
+    },
+    {
       "name": "stage_image_gallery_counter",
       "value": "%d / %d"
+    },
+    {
+      "name": "stage_image_too_large_short",
+      "value": "Too large"
     },
     {
       "name": "stage_interrupt_and_continue",
@@ -5025,6 +5293,14 @@
       "value": "Host is offline · Changes will sync when reconnected"
     },
     {
+      "name": "stage_open_subagent",
+      "value": "Open Subagent"
+    },
+    {
+      "name": "stage_output_truncated_hint",
+      "value": "Preview truncated (%d chars total)"
+    },
+    {
       "name": "stage_pair_first_host_body",
       "value": "Connect to orbit daemon on your workstation, Linux devbox, or Mac mini over LAN, SSH, or E2EE Noise Relay."
     },
@@ -5041,6 +5317,14 @@
       "value": "Preview %s"
     },
     {
+      "name": "stage_quoted_reply_toast",
+      "value": "Quoted reply into composer"
+    },
+    {
+      "name": "stage_quoted_text_toast",
+      "value": "Quoted selection into composer"
+    },
+    {
       "name": "stage_reconnecting_banner",
       "value": "Reconnecting to host…"
     },
@@ -5053,12 +5337,20 @@
       "value": "Review"
     },
     {
+      "name": "stage_rewind_failed",
+      "value": "Failed to rewind session"
+    },
+    {
       "name": "stage_rewind_message",
       "value": "Rewinds this conversation before this message and restores your prompt to the composer."
     },
     {
       "name": "stage_rewind_messages_only",
       "value": "Undo messages"
+    },
+    {
+      "name": "stage_rewind_preview_turns",
+      "value": "Will undo %d turn(s) and discard later messages."
     },
     {
       "name": "stage_rewind_restore_files",
@@ -5069,12 +5361,24 @@
       "value": "Undo to this message?"
     },
     {
+      "name": "stage_session_empty",
+      "value": "No messages yet"
+    },
+    {
+      "name": "stage_session_loading",
+      "value": "Loading conversation…"
+    },
+    {
       "name": "stage_show_earlier_step",
       "value": "Show 1 earlier step"
     },
     {
       "name": "stage_show_earlier_steps",
       "value": "Show %d earlier steps"
+    },
+    {
+      "name": "stage_show_full_output",
+      "value": "Show all"
     },
     {
       "name": "stage_show_less",
@@ -5086,7 +5390,15 @@
     },
     {
       "name": "stage_stalled_hint",
-      "value": "No visible progress for over 2 minutes"
+      "value": "No visible progress for over 90 seconds"
+    },
+    {
+      "name": "stage_table_dimensions",
+      "value": "%d × %d"
+    },
+    {
+      "name": "stage_table_fullscreen",
+      "value": "Table"
     },
     {
       "name": "stage_thinking_active",
@@ -5491,6 +5803,18 @@
     {
       "name": "topbar_showOverview",
       "value": "Show overview"
+    },
+    {
+      "name": "voice_interrupted",
+      "value": "Voice recognition interrupted"
+    },
+    {
+      "name": "voice_permission_denied",
+      "value": "Microphone permission denied"
+    },
+    {
+      "name": "voice_unavailable",
+      "value": "Voice dictation unavailable on this device"
     },
     {
       "name": "workspace_archive",

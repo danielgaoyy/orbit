@@ -1532,6 +1532,7 @@ export struct OrbitScopedTerminalTabView {
 export struct OrbitScopedBoardTabView {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param compactSheetMode: boolean = false;
 
   @Local private subTab: string = 'board'; // 'board' | 'peers'
   @Local private editing: boolean = false;
@@ -1568,6 +1569,14 @@ export struct OrbitScopedBoardTabView {
   // Retained as @Local because ArkUI V2 @Monitor requires decorated path roots for store/fleetStore.
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
+
+  private get isRunningInCompactSheet(): boolean {
+    if (this.compactSheetMode) {
+      return true;
+    }
+    const shell = this.store.shellStore;
+    return shell.breakpoint === 'sm' || !shell.resolveLayout(this.store.sidePanelStore.isOpen).sidePanelInline;
+  }
 
   private tabIdentityKey(): string {
     const ws = this.tab.workspaceId !== undefined && this.tab.workspaceId !== null ? this.tab.workspaceId : '';
@@ -2422,8 +2431,10 @@ export struct OrbitScopedBoardTabView {
                 RichMarkdownView({
                   blocks: this.parsedBoardBlocks,
                   fallbackText: this.boardData.content,
+                  turnIndex: -1,
                   hostId: this.tab.hostId,
-                  cwd: this.boardData.workspace?.cwd ?? (this.tab.cwd ?? '')
+                  cwd: this.boardData.workspace?.cwd ?? (this.tab.cwd ?? ''),
+                  inSheet: this.isRunningInCompactSheet
                 })
               } else {
                 Text($r('app.string.board_empty_notice'))
@@ -2544,7 +2555,7 @@ export struct OrbitScopedBoardTabView {
             .width('100%')
             .padding(OrbitTokens.SPACE_MD)
             .borderRadius(OrbitTokens.RADIUS_LG)
-            .attributeModifier(OrbitTheme.raisedCard(ORBIT_COLOR))
+            .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
             .alignItems(HorizontalAlign.Start)
           }
 

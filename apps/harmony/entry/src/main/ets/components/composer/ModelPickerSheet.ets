@@ -34,6 +34,123 @@ function normalizeEffortSlug(raw: string): string {
   return clean;
 }
 
+/**
+ * Shared localized compact effort label (`effort_short_*`) used by `OmniComposer` and
+ * `ModelPickerSheet` so narrow phone widths at 1.45x font scale stay readable across locales.
+ */
+export function localizedShortEffortResource(
+  effort: string,
+  fallbackLabel?: string
+): ResourceStr {
+  const clean = normalizeEffortSlug(effort);
+  if (clean === 'off') {
+    return $r('app.string.effort_short_off');
+  }
+  if (clean === 'low') {
+    return $r('app.string.effort_short_low');
+  }
+  if (clean === 'medium') {
+    return $r('app.string.effort_short_medium');
+  }
+  if (clean === 'high') {
+    return $r('app.string.effort_short_high');
+  }
+  if (clean === 'xhigh') {
+    return $r('app.string.effort_short_xhigh');
+  }
+  if (clean === 'max') {
+    return $r('app.string.effort_short_max');
+  }
+  if (clean === 'ultra') {
+    return $r('app.string.effort_ultra');
+  }
+  const source = fallbackLabel !== undefined && fallbackLabel.trim().length > 0
+    ? fallbackLabel.trim()
+    : effort;
+  return formatShortEffortLabel(source);
+}
+
+class ModelPickerA11yTextModifier implements AttributeModifier<ButtonAttribute> {
+  private readonly label: ResourceStr;
+
+  constructor(label: ResourceStr) {
+    this.label = label;
+  }
+
+  applyNormalAttribute(instance: ButtonAttribute): void {
+    if (typeof this.label === 'string') {
+      instance.accessibilityText(this.label);
+    } else {
+      instance.accessibilityText(this.label);
+    }
+  }
+}
+
+function resolveProviderMonogram(provider: string): string {
+  const clean = provider.trim().toLowerCase();
+  if (clean === 'opencode' || clean === 'open_code' || clean === 'open-code') {
+    return 'OC';
+  }
+  if (clean === 'pi' || clean === 'pi-coding-agent' || clean === 'pi_coding_agent') {
+    return 'PI';
+  }
+  if (clean === 'cline') {
+    return 'CL';
+  }
+  if (clean === 'goose') {
+    return 'GS';
+  }
+  if (clean === 'kimi' || clean === 'kimi_cli' || clean === 'kimi-cli') {
+    return 'KM';
+  }
+  if (clean === 'cursor_agent' || clean === 'cursor-agent' || clean === 'cursor') {
+    return 'CU';
+  }
+  if (
+    clean === 'copilot' ||
+    clean === 'github_copilot' ||
+    clean === 'github-copilot' ||
+    clean === 'gh-copilot'
+  ) {
+    return 'CP';
+  }
+  if (
+    clean === 'mistral_vibe' ||
+    clean === 'mistral-vibe' ||
+    clean === 'vibe' ||
+    clean === 'vibe_acp' ||
+    clean === 'vibe-acp'
+  ) {
+    return 'VB';
+  }
+  if (
+    clean === 'augment' ||
+    clean === 'auggie' ||
+    clean === 'augment_code' ||
+    clean === 'augment-code'
+  ) {
+    return 'AU';
+  }
+  if (clean === 'acp') {
+    return 'AC';
+  }
+  const raw = clean.startsWith('acp:')
+    ? provider.trim().slice(4).trim()
+    : formatProviderLabel(provider).trim();
+  const words = raw
+    .split(/[\s\-_/:]+/)
+    .filter((w: string): boolean => w.length > 0);
+  if (words.length >= 2) {
+    return `${words[0].charAt(0)}${words[1].charAt(0)}`.toUpperCase();
+  }
+  if (words.length === 1) {
+    const compact = words[0].replace(/[^A-Za-z0-9]/g, '');
+    const src = compact.length > 0 ? compact : words[0];
+    return src.slice(0, 2).toUpperCase();
+  }
+  return 'AI';
+}
+
 function findMatchingThinkingEffort(
   options: ThinkingOptionSpecDto[],
   candidate: string | null | undefined
@@ -103,43 +220,13 @@ export struct OrbitProviderBrandIcon {
     return null;
   }
 
-  private fallbackSymbolResource(): Resource {
+  private isGeminiFallback(): boolean {
     const clean = this.provider.trim().toLowerCase();
-    if (clean === 'gemini_cli' || clean === 'gemini-cli' || clean === 'gemini') {
-      return $r('sys.symbol.wand_and_stars');
-    }
-    if (
-      clean === 'opencode' ||
-      clean === 'open_code' ||
-      clean === 'open-code' ||
-      clean === 'pi' ||
-      clean === 'pi-coding-agent' ||
-      clean === 'pi_coding_agent' ||
-      clean === 'cline' ||
-      clean === 'goose' ||
-      clean === 'kimi' ||
-      clean === 'kimi_cli' ||
-      clean === 'kimi-cli' ||
-      clean === 'cursor_agent' ||
-      clean === 'cursor-agent' ||
-      clean === 'cursor' ||
-      clean === 'copilot' ||
-      clean === 'github_copilot' ||
-      clean === 'github-copilot' ||
-      clean === 'gh-copilot' ||
-      clean === 'mistral_vibe' ||
-      clean === 'mistral-vibe' ||
-      clean === 'vibe' ||
-      clean === 'vibe_acp' ||
-      clean === 'vibe-acp' ||
-      clean === 'augment' ||
-      clean === 'auggie' ||
-      clean === 'augment_code' ||
-      clean === 'augment-code'
-    ) {
-      return $r('sys.symbol.code_square');
-    }
-    return $r('sys.symbol.robot');
+    return clean === 'gemini_cli' || clean === 'gemini-cli' || clean === 'gemini';
+  }
+
+  private monogramLabel(): string {
+    return resolveProviderMonogram(this.provider);
   }
 
   build() {
@@ -151,14 +238,35 @@ export struct OrbitProviderBrandIcon {
         .interpolation(ImageInterpolation.High)
         .draggable(false)
         .flexShrink(0)
-    } else {
-      SymbolGlyph(this.fallbackSymbolResource())
+    } else if (this.isGeminiFallback()) {
+      SymbolGlyph($r('sys.symbol.wand_and_stars'))
         .fontSize(this.iconSize)
         .minFontScale(1)
         .maxFontScale(1)
         .fontColor([this.fallbackIconColor])
         .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         .flexShrink(0)
+    } else {
+      Stack({ alignContent: Alignment.Center }) {
+        Row()
+          .width(this.iconSize)
+          .height(this.iconSize)
+          .borderRadius(Math.max(3, Math.round(this.iconSize * 0.25)))
+          .border({ width: OrbitTokens.HAIRLINE, color: this.fallbackIconColor })
+          .opacity(0.38)
+        Text(this.monogramLabel())
+          .fontFamily(OrbitTokens.FAMILY_MONO)
+          .fontSize(Math.max(7, Math.round(this.iconSize * 0.48)))
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.fallbackIconColor)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .maxLines(1)
+          .textAlign(TextAlign.Center)
+      }
+      .width(this.iconSize)
+      .height(this.iconSize)
+      .flexShrink(0)
     }
   }
 }
@@ -287,7 +395,7 @@ export struct ModelPickerSheet {
         spec: spec,
         cleanLabel: label,
         effortSlug: effortSlug,
-        effortLabel: hasEffort ? this.localizedEffortResource(effortSlug, false) : '',
+        effortLabel: hasEffort ? localizedShortEffortResource(effortSlug) : '',
         hasEffort: hasEffort,
         isSelected: isSelected
       });
@@ -308,7 +416,10 @@ export struct ModelPickerSheet {
   }
 
   private localizedEffortResource(effort: string, compact: boolean): ResourceStr {
-    const clean = effort.trim().toLowerCase();
+    if (compact) {
+      return localizedShortEffortResource(effort);
+    }
+    const clean = normalizeEffortSlug(effort);
     if (clean === 'off') {
       return $r('app.string.effort_off');
     }
@@ -316,13 +427,13 @@ export struct ModelPickerSheet {
       return $r('app.string.effort_low');
     }
     if (clean === 'medium') {
-      return compact ? $r('app.string.effort_medium_short') : $r('app.string.effort_medium');
+      return $r('app.string.effort_medium');
     }
     if (clean === 'high') {
       return $r('app.string.effort_high');
     }
-    if (clean === 'xhigh' || clean === 'extra_high') {
-      return compact ? $r('app.string.effort_xhigh_short') : $r('app.string.effort_xhigh');
+    if (clean === 'xhigh') {
+      return $r('app.string.effort_xhigh');
     }
     if (clean === 'max') {
       return $r('app.string.effort_max');
@@ -330,7 +441,15 @@ export struct ModelPickerSheet {
     if (clean === 'ultra') {
       return $r('app.string.effort_ultra');
     }
-    return compact ? formatShortEffortLabel(effort) : formatEffortLabel(effort);
+    return formatEffortLabel(effort);
+  }
+
+  private resolveModelListMaxHeightVp(): number {
+    const winH = this.store.windowHeightVp;
+    if (!Number.isFinite(winH) || winH <= 0) {
+      return 240;
+    }
+    return Math.max(120, Math.min(240, Math.floor(winH - 240)));
   }
 
   private effortFullLabel(opt: ThinkingOptionSpecDto): ResourceStr {
@@ -566,7 +685,9 @@ export struct ModelPickerSheet {
                         Text(ri.item.effortLabel)
                           .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                           .maxLines(1)
-                          .flexShrink(0)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ minWidth: 22 })
+                          .flexShrink(2)
                       }
                     }
                     .layoutWeight(1)
@@ -628,7 +749,7 @@ export struct ModelPickerSheet {
       }
       .align(Alignment.TopStart)
       .width('100%')
-      .constraintSize({ maxHeight: 240 })
+      .constraintSize({ maxHeight: this.resolveModelListMaxHeightVp() })
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.Spring)
 
@@ -696,11 +817,7 @@ export struct ModelPickerSheet {
                         : Color.Transparent
                     )
                     .hoverEffect(HoverEffect.Highlight)
-                    .accessibilityText(
-                      ri.item.label.trim().length > 0
-                        ? ri.item.label.trim()
-                        : formatEffortLabel(ri.item.effort)
-                    )
+                    .attributeModifier(new ModelPickerA11yTextModifier(this.effortFullLabel(ri.item)))
                     .accessibilitySelected(this.isSelectedEffort(ri.item))
                     .onClick((): void => {
                       this.store.selectEffort(ri.item.effort);
@@ -752,7 +869,7 @@ export struct ModelPickerSheet {
                       : Color.Transparent
                   )
                   .hoverEffect(HoverEffect.Highlight)
-                  .accessibilityText(formatEffortLabel(ri.item.effort))
+                  .attributeModifier(new ModelPickerA11yTextModifier(this.effortFullLabel(ri.item)))
                   .accessibilitySelected(this.isSelectedEffort(ri.item))
                   .onClick((): void => {
                     this.store.selectEffort(ri.item.effort);

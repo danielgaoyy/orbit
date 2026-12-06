@@ -1,3 +1,4 @@
+import { UIUtils } from '@kit.ArkUI';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
@@ -22,6 +23,22 @@ export {
 const BREATH_HALF_CYCLE_MS: number = 600;
 const VISIBLE_AREA_RATIOS: number[] = [0.0, 0.01];
 
+function flushAvatarUiUpdatesSafely(): void {
+  try {
+    UIUtils.flushUIUpdates();
+  } catch (_err) {
+    // Fallback when invoked outside a normal flush context (e.g., mid-layout recycle).
+  }
+}
+
+function applyAvatarSyncSafely(mutate: () => void): void {
+  try {
+    UIUtils.applySync(mutate);
+  } catch (_err) {
+    mutate();
+  }
+}
+
 @ComponentV2
 export struct OrbitSubagentAvatar {
   @Param characterId: string = '';
@@ -36,20 +53,55 @@ export struct OrbitSubagentAvatar {
   private isMounted: boolean = false;
   private isVisible: boolean = true;
   private isAnimating: boolean = false;
+  private reuseBreathTimerId: number = -1;
+
+  private clearReuseBreathTimer(): void {
+    if (this.reuseBreathTimerId !== -1) {
+      clearTimeout(this.reuseBreathTimerId);
+      this.reuseBreathTimerId = -1;
+    }
+  }
+
+  private scheduleBreathSync(): void {
+    this.clearReuseBreathTimer();
+    if (!this.isMounted) {
+      this.stopBreathAnimation(false);
+      return;
+    }
+    this.reuseBreathTimerId = setTimeout((): void => {
+      this.reuseBreathTimerId = -1;
+      if (!this.isMounted) {
+        return;
+      }
+      this.syncBreathAnimation();
+    }, 0);
+  }
 
   aboutToRecycle(): void {
+    this.clearReuseBreathTimer();
     this.isMounted = false;
     this.isVisible = false;
     this.stopBreathAnimation(false);
   }
 
   aboutToReuse(): void {
+    this.clearReuseBreathTimer();
     this.isMounted = true;
     this.isVisible = true;
-    this.syncBreathAnimation();
+    if (!this.isMounted || !this.isVisible || !this.shouldAnimate()) {
+      this.stopBreathAnimation(false);
+      return;
+    }
+    this.reuseBreathTimerId = setTimeout((): void => {
+      this.reuseBreathTimerId = -1;
+      if (this.isMounted && this.isVisible) {
+        this.syncBreathAnimation();
+      }
+    }, 0);
   }
 
   aboutToDisappear(): void {
+    this.clearReuseBreathTimer();
     this.isMounted = false;
     this.isVisible = false;
     this.stopBreathAnimation(false);
@@ -57,7 +109,7 @@ export struct OrbitSubagentAvatar {
 
   @Monitor('status', 'shellStore.reducedMotion')
   onMotionStateChanged(_mon: IMonitor): void {
-    this.syncBreathAnimation();
+    this.scheduleBreathSync();
   }
 
   private isActiveStatus(): boolean {
@@ -84,7 +136,9 @@ export struct OrbitSubagentAvatar {
     this.breathOn = false;
     this.isAnimating = true;
     try {
-      this.getUIContext().animateTo(
+      const uiCtx: UIContext = this.getUIContext();
+      flushAvatarUiUpdatesSafely();
+      uiCtx.animateTo(
         {
           duration: duration,
           curve: Curve.EaseInOut,
@@ -92,7 +146,9 @@ export struct OrbitSubagentAvatar {
           playMode: PlayMode.Alternate
         },
         (): void => {
-          this.breathOn = true;
+          applyAvatarSyncSafely((): void => {
+            this.breathOn = true;
+          });
         }
       );
     } catch (_err) {
@@ -111,8 +167,12 @@ export struct OrbitSubagentAvatar {
       return;
     }
     try {
-      this.getUIContext().animateTo(OrbitTheme.MOTION_ZERO, (): void => {
-        this.breathOn = false;
+      const uiCtx: UIContext = this.getUIContext();
+      flushAvatarUiUpdatesSafely();
+      uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
+        applyAvatarSyncSafely((): void => {
+          this.breathOn = false;
+        });
       });
     } catch (_err) {
       this.breathOn = false;
@@ -213,11 +273,17 @@ export struct OrbitSubagentAvatar {
     .accessibilityText(this.resolvedAsset.nameResource)
     .onAppear((): void => {
       this.isMounted = true;
-      this.syncBreathAnimation();
+      this.scheduleBreathSync();
+    })
+    .onDisAppear((): void => {
+      this.clearReuseBreathTimer();
+      this.isMounted = false;
+      this.isVisible = false;
+      this.stopBreathAnimation(false);
     })
     .onVisibleAreaChange(VISIBLE_AREA_RATIOS, (isExpanding: boolean, currentRatio: number): void => {
       this.isVisible = currentRatio > 0 || isExpanding;
-      this.syncBreathAnimation();
+      this.scheduleBreathSync();
     })
   }
 }

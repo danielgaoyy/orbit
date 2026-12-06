@@ -15,6 +15,7 @@ import {
   GitFork,
   GitMerge,
   Hash,
+  Import,
   Inbox,
   Layers,
   MoreHorizontal,
@@ -590,6 +591,7 @@ export function SharedProjectMenu({
   onStartRenameProject,
   onRequestDelete,
   onRequestCreateWorkspace,
+  onRequestImportSession,
 }: {
   target: ActiveProjectMenuState | null;
   isMac: boolean;
@@ -597,6 +599,7 @@ export function SharedProjectMenu({
   onStartRenameProject: (project: SidebarProjectGroupView) => void;
   onRequestDelete: (project: SidebarProjectGroupView) => void;
   onRequestCreateWorkspace?: (req: CreateWorkspaceRequest) => void;
+  onRequestImportSession?: (project: SidebarProjectGroupView, host: HostCardView) => void;
 }) {
   const { t } = useI18n();
   if (!target) return null;
@@ -674,6 +677,21 @@ export function SharedProjectMenu({
               <span>{t("sidebar.copyPath")}</span>
             </span>
           </DropdownMenuItem>
+
+          {onRequestImportSession && (
+            <DropdownMenuItem
+              disabled={isDisconnected}
+              onSelect={() => {
+                onClose();
+                window.requestAnimationFrame(() => onRequestImportSession(proj, host));
+              }}
+            >
+              <span className="flex items-center gap-2 whitespace-nowrap">
+                <Import className="text-ink-muted size-[13.5px] stroke-[1.75]" />
+                <span>{t("sidebar.importSession")}</span>
+              </span>
+            </DropdownMenuItem>
+          )}
 
           {!isLocal && isDisconnected && (
             <DropdownMenuItem

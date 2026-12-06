@@ -4210,6 +4210,37 @@ async fn execute_android_action(
 }
 
 #[tauri::command]
+async fn list_external_sessions(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    providers: Option<Vec<ProviderKind>>,
+    query: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<orbit_protocol::ExternalSessionSummary>, String> {
+    state
+        .core
+        .list_external_sessions(&host_id, providers.unwrap_or_default(), query, limit)
+        .await
+}
+
+#[tauri::command]
+async fn import_external_session(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    provider: ProviderKind,
+    session_id: String,
+    cwd: String,
+    title: Option<String>,
+) -> Result<orbit_protocol::AgentSummary, String> {
+    let agent = state
+        .core
+        .import_external_session(&host_id, provider, session_id, cwd, title)
+        .await?;
+    state.core.refresh_host(&host_id);
+    Ok(agent)
+}
+
+#[tauri::command]
 async fn open_remote_preview_tunnel(
     state: State<'_, DesktopAppState>,
     host_id: String,
@@ -6097,6 +6128,8 @@ pub fn run() {
             update_browser_policy,
             get_android_status,
             execute_android_action,
+            list_external_sessions,
+            import_external_session,
             open_remote_preview_tunnel,
             close_remote_preview_tunnel,
             start_batch_fanout,

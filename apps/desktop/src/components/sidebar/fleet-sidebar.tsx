@@ -36,6 +36,10 @@ import { useImeCompositionGuard } from "@/lib/ime";
 import { useI18n } from "@/lib/i18n";
 import { SidebarConversationRow } from "@/components/sidebar/sidebar-conversation-row";
 import {
+  ImportSessionDialog,
+  type ImportSessionTarget,
+} from "@/components/sidebar/import-session-dialog";
+import {
   type ActiveConversationMenuState,
   type ActiveProjectMenuState,
   type ActiveWorkspaceMenuState,
@@ -184,6 +188,9 @@ export const FleetSidebar = memo(function FleetSidebar() {
 
   const [expandedMoreProjects, setExpandedMoreProjects] = useState<Record<string, boolean>>({});
   const [filterOpen, setFilterOpen] = useState(false);
+  const [importSessionTarget, setImportSessionTarget] = useState<ImportSessionTarget | null>(
+    null,
+  );
   const [filterQuery, setFilterQuery] = useState("");
   const [isFilterFocused, setIsFilterFocused] = useState(false);
   const [keyboardFocusedNavId, setKeyboardFocusedNavId] = useState<string | null>(null);
@@ -1322,6 +1329,13 @@ export const FleetSidebar = memo(function FleetSidebar() {
         onStartRenameProject={handleStartRenameProject}
         onRequestDelete={setDeleteProjectTarget}
         onRequestCreateWorkspace={startInlineCreateGroup}
+        onRequestImportSession={(project, host) =>
+          setImportSessionTarget({
+            hostId: host.host_id,
+            hostName: host.display_name,
+            projectCwd: project.primary_cwd,
+          })
+        }
       />
       <SharedWorkspaceMenu
         target={wsMenu}
@@ -1336,6 +1350,10 @@ export const FleetSidebar = memo(function FleetSidebar() {
         project={deleteProjectTarget}
         archivedThreads={archivedThreads}
         onClose={() => setDeleteProjectTarget(null)}
+      />
+      <ImportSessionDialog
+        target={importSessionTarget}
+        onClose={() => setImportSessionTarget(null)}
       />
 
       <DragShield active={isAnyDragging} cursor="grabbing" />

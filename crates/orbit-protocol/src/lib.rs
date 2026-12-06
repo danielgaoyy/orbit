@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod acp;
 pub mod android;
+pub mod session_import;
 pub mod artifacts;
 pub mod browser;
 pub mod git_collab;
@@ -35,6 +36,7 @@ pub mod workflows;
 pub use accounts::*;
 pub use acp::*;
 pub use android::*;
+pub use session_import::*;
 pub use artifacts::*;
 pub use browser::*;
 pub use git_collab::*;
@@ -4597,6 +4599,35 @@ pub enum WireMessage {
         status: AndroidDeviceSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ui_tree_json: Option<String>,
+    },
+
+    // --- Import native Claude Code / Codex / Antigravity sessions started outside Orbit ---
+    ListExternalSessions {
+        request_id: Uuid,
+        /// Empty = all supported providers.
+        #[serde(default)]
+        providers: Vec<ProviderKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ExternalSessionsSnapshot {
+        request_id: Uuid,
+        sessions: Vec<ExternalSessionSummary>,
+    },
+    ImportExternalSession {
+        request_id: Uuid,
+        provider: ProviderKind,
+        session_id: String,
+        /// Project directory the imported conversation is filed under.
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    ExternalSessionImported {
+        request_id: Uuid,
+        agent: AgentSummary,
     },
 
     // --- Batch CSV Fan-Out, Programmable DAG Workflows & Best-of-N Parallel Arena ---

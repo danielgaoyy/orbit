@@ -2289,6 +2289,29 @@ export interface AndroidActionResponseView {
   ui_tree_json?: string | null;
 }
 
+/** Providers whose native sessions can be imported into Orbit. */
+export const IMPORTABLE_SESSION_PROVIDERS: readonly ProviderKind[] = [
+  "antigravity",
+  "claude_code",
+  "codex",
+];
+
+export interface ExternalSessionSummary {
+  provider: ProviderKind;
+  session_id: string;
+  title: string;
+  cwd?: string | null;
+  updated_at_ms: number;
+  imported_agent_id?: string | null;
+}
+
+export interface ImportedAgentSummary {
+  agent_id: string;
+  title: string;
+  cwd: string;
+  provider: ProviderKind;
+}
+
 export interface RemotePreviewTunnelView {
   host_id: string;
   target_port: number;
@@ -8802,6 +8825,37 @@ export const orbitIpc = {
     return invoke<BrowserSessionsSnapshotView>("close_browser_session", {
       hostId,
       sessionId,
+    });
+  },
+
+  listExternalSessions: async (req: {
+    hostId: string;
+    providers?: ProviderKind[];
+    query?: string | null;
+    limit?: number;
+  }): Promise<ExternalSessionSummary[]> => {
+    if (!transport()) return [];
+    return invoke<ExternalSessionSummary[]>("list_external_sessions", {
+      hostId: req.hostId,
+      providers: req.providers ?? [],
+      query: req.query ?? null,
+      limit: req.limit ?? 300,
+    });
+  },
+
+  importExternalSession: async (req: {
+    hostId: string;
+    provider: ProviderKind;
+    sessionId: string;
+    cwd: string;
+    title?: string | null;
+  }): Promise<ImportedAgentSummary> => {
+    return invoke<ImportedAgentSummary>("import_external_session", {
+      hostId: req.hostId,
+      provider: req.provider,
+      sessionId: req.sessionId,
+      cwd: req.cwd,
+      title: req.title ?? null,
     });
   },
 

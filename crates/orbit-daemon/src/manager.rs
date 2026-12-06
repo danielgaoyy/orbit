@@ -368,6 +368,10 @@ pub struct CreateWorkspaceSpec {
 /// daemon from overwriting explicit `Ask` / `SessionMode::Default` with `profile.mode`).
 pub const LABEL_MODE_EXACT: &str = "orbit.mode_exact";
 
+/// Internal create-time label carrying a native provider session id for imported sessions.
+/// Server-owned: stripped from every wire `CreateAgent` payload and never persisted.
+pub const LABEL_IMPORT_RESUME_REF: &str = "orbit.import_resume_ref";
+
 /// Server-owned agent labels that define security isolation, router identity, ownership/routing
 /// lineage, MCP tool pack capabilities, or internal create-time semantics.
 /// These labels are strictly immutable via `update_agent` and MCP tool label updates.
@@ -380,6 +384,8 @@ pub(crate) const SERVER_OWNED_AGENT_LABELS: &[&str] = &[
     orbit_protocol::LABEL_ROUTED_BY_HOST,
     crate::tools::LABEL_MCP_PACKS,
     LABEL_MODE_EXACT,
+    LABEL_IMPORT_RESUME_REF,
+    orbit_protocol::LABEL_IMPORTED_SESSION,
 ];
 
 /// Strip all server-owned authorization, routing, mesh, and capability labels from a mutable
@@ -7057,6 +7063,12 @@ impl AgentOrchestrator {
         mut spec: CreateAgentSpec,
         initial_labels: HashMap<String, String>,
     ) -> anyhow::Result<AgentSummary> {
+        // Imported native sessions carry their provider session id here; the agent is persisted
+        // idle with that `persistence_ref` so the first prompt natively resumes the conversation.
+        let mut initial_labels = initial_labels;
+        let import_resume_ref = initial_labels
+            .remove(LABEL_IMPORT_RESUME_REF)
+            .filter(|s| !s.trim().is_empty());
         // Normalize same-host `parent_host_id` (e.g. from CLI `ORBIT_HOST_ID` env var) to `None`.
         if spec.parent_host_id.as_deref() == Some(self.host_id.as_str()) {
             spec.parent_host_id = None;
@@ -7474,7 +7486,11 @@ impl AgentOrchestrator {
             effort,
             fast_mode,
             mode,
-            status: AgentStatus::Initializing,
+            status: if import_resume_ref.is_some() {
+                AgentStatus::Idle
+            } else {
+                AgentStatus::Initializing
+            },
             parent_agent_id: spec.parent_agent_id,
             parent_host_id: spec.parent_host_id,
             latest_seq: 0,
@@ -7512,9 +7528,10 @@ impl AgentOrchestrator {
         let ws_id_insert = ws.workspace_id.clone();
         let aid_insert = agent_id.clone();
         let handle_insert = allocated_handle.clone();
+        let import_ref_insert = import_resume_ref.clone();
         let (peer_joined_ev, refreshed_ws_opt) = self
             .try_store(move |s| -> anyhow::Result<_> {
-                s.upsert_agent(&summary_insert, None)?;
+                s.upsert_agent(&summary_insert, import_ref_insert.as_deref())?;
                 if !extra_dirs_insert.is_empty() {
                     let _ = s.set_agent_extra_dirs(&aid_insert, &extra_dirs_insert);
                 }
@@ -7652,6 +7669,12 @@ impl AgentOrchestrator {
             let final_ag = self.try_store(move |s| s.get_agent(&aid_p)).await?;
             (None, final_ag)
         };
+
+        if import_resume_ref.is_some() {
+            // Imported sessions stay idle until the user sends a prompt (lazy native resume).
+            self.keep_awake.mark_agent_idle(&agent_id);
+            return Ok(final_agent_opt.unwrap_or(summary));
+        }
 
         let mgr = Arc::clone(self);
         let summary_bg = summary.clone();
@@ -7796,6 +7819,177 @@ impl AgentOrchestrator {
         });
 
         Ok(final_agent_opt.unwrap_or(summary))
+    }
+
+    /// Import a native Claude Code / Codex / Antigravity session as an idle Orbit conversation:
+    /// copies its trailing user/assistant history into the timeline and binds the native session
+    /// id as `persistence_ref`, so the next prompt resumes the original provider session.
+    pub async fn import_external_session(
+        self: &Arc<Self>,
+        provider: ProviderKind,
+        session_id: String,
+        cwd: String,
+        title: Option<String>,
+    ) -> anyhow::Result<AgentSummary> {
+        anyhow::ensure!(
+            crate::session_import::SUPPORTED_PROVIDERS.contains(&provider),
+            "{} sessions cannot be imported",
+            provider.display_name()
+        );
+        anyhow::ensure!(
+            crate::session_import::is_valid_session_id(&session_id),
+            "invalid session id"
+        );
+        let key = crate::session_import::imported_session_key(provider, &session_id);
+        let key_lookup = key.clone();
+        let existing = self
+            .try_store(move |s| -> anyhow::Result<Option<AgentSummary>> {
+                Ok(s.list_agents(None)?.into_iter().find(|a| {
+                    a.archived_at.is_none()
+                        && a.labels.get(orbit_protocol::LABEL_IMPORTED_SESSION)
+                            == Some(&key_lookup)
+                }))
+            })
+            .await?;
+        if let Some(agent) = existing {
+            return Ok(agent);
+        }
+        info!(provider = provider.slug(), session_id = %session_id, "importing external session: loading history");
+
+        let sid = session_id.clone();
+        let history = tokio::task::spawn_blocking(move || {
+            crate::session_import::load_external_history(provider, &sid)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("history import task failed: {e}"))??;
+
+        let target_cwd = if cwd.trim().is_empty() {
+            history.cwd.clone().unwrap_or_default()
+        } else {
+            cwd
+        };
+        anyhow::ensure!(!target_cwd.trim().is_empty(), "a project directory is required");
+        let expanded_cwd = crate::expand_host_path(&target_cwd)
+            .to_string_lossy()
+            .to_string();
+        if provider == ProviderKind::ClaudeCode {
+            let sid = session_id.clone();
+            let cwd_c = expanded_cwd.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::session_import::prepare_claude_resume(&sid, &cwd_c)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("claude resume task failed: {e}"))??;
+        }
+
+        let final_title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .or_else(|| history.title.clone())
+            .unwrap_or_else(|| format!("{} session", provider.display_name()));
+        info!(entries = history.entries.len(), cwd = %expanded_cwd, "importing external session: creating agent");
+        let mut labels = HashMap::new();
+        labels.insert(LABEL_IMPORT_RESUME_REF.to_string(), session_id.clone());
+        labels.insert(orbit_protocol::LABEL_IMPORTED_SESSION.to_string(), key);
+        let agent = Box::pin(self.create_and_start_agent_with_labels(
+            CreateAgentSpec {
+                cwd: expanded_cwd,
+                extra_dirs: Vec::new(),
+                title: Some(final_title),
+                provider,
+                model: None,
+                effort: None,
+                fast_mode: None,
+                mode: SessionMode::Default,
+                profile_mode_resolution: ProfileModeResolution::FallbackIfDefault,
+                initial_prompt: String::new(),
+                initial_display_prompt: None,
+                initial_badges: Vec::new(),
+                worktree: false,
+                workspace_id: None,
+                parent_agent_id: None,
+                parent_host_id: None,
+                initial_prompt_source: None,
+                initial_prompt_from_human: true,
+                profile_id: None,
+                background: false,
+                auto_archive: false,
+                base_ref: None,
+                worktree_mode: WorktreeCreateMode::BranchOff,
+                branch: None,
+                pr_number: None,
+                handle: None,
+                auto_cluster: Some(false),
+                acp_agent_id: None,
+                mesh_scope: None,
+            },
+            labels,
+        ))
+        .await?;
+
+        info!(agent_id = %agent.agent_id, "importing external session: writing timeline");
+        let aid = agent.agent_id.clone();
+        let entries = history.entries;
+        let skipped = history.total_entries.saturating_sub(entries.len());
+        let provider_name = provider.display_name().to_string();
+        let (events, refreshed) = self
+            .try_store(move |s| -> anyhow::Result<_> {
+                let mut events = Vec::with_capacity(entries.len() + 1);
+                let notice = if skipped > 0 {
+                    format!(
+                        "Imported from {provider_name} (showing the latest {} of {} messages). Sending a message resumes the original session.",
+                        entries.len(),
+                        entries.len() + skipped
+                    )
+                } else {
+                    format!(
+                        "Imported from {provider_name}. Sending a message resumes the original session."
+                    )
+                };
+                events.push(s.append_timeline_event(
+                    &aid,
+                    1,
+                    None,
+                    TimelinePayload::Notice {
+                        level: "info".into(),
+                        message: notice,
+                    },
+                )?);
+                let mut turn_id = format!("turn_import_{}", Uuid::new_v4().simple());
+                for entry in entries {
+                    let payload = match entry {
+                        crate::session_import::HistoryEntry::User(text) => {
+                            turn_id = format!("turn_import_{}", Uuid::new_v4().simple());
+                            TimelinePayload::UserPrompt {
+                                message_id: format!("u_{}", Uuid::new_v4().simple()),
+                                text,
+                                badges: Vec::new(),
+                            }
+                        }
+                        crate::session_import::HistoryEntry::Assistant(text) => {
+                            TimelinePayload::AssistantMessage {
+                                item_id: format!("am_{}", Uuid::new_v4().simple()),
+                                text,
+                                streaming: false,
+                            }
+                        }
+                    };
+                    events.push(s.append_timeline_event(&aid, 1, Some(&turn_id), payload)?);
+                }
+                if let Some(last) = events.last() {
+                    let _ = s.mark_agent_read_seq(&aid, Some(last.seq));
+                }
+                Ok((events, s.get_agent(&aid)?))
+            })
+            .await?;
+        for ev in events {
+            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+        }
+        let agent = refreshed.unwrap_or(agent);
+        let _ = self
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(agent.clone()));
+        Ok(agent)
     }
 
     /// Fork/branch an existing conversation into a new session (either in the same directory

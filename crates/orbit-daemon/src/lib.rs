@@ -49,6 +49,7 @@ pub mod qa_verifier;
 pub mod rules;
 pub mod sandbox;
 pub mod scheduler;
+pub mod session_import;
 pub mod side_context;
 pub mod side_session;
 pub mod skills;
@@ -4737,6 +4738,8 @@ fn check_mesh_token_forbidden_request_id(req: &WireMessage) -> Option<Uuid> {
         | WireMessage::TestPushNotification { request_id, .. }
         | WireMessage::InspectExternalIdeMigration { request_id, .. }
         | WireMessage::ExecuteExternalIdeMigration { request_id, .. }
+        | WireMessage::ListExternalSessions { request_id, .. }
+        | WireMessage::ImportExternalSession { request_id, .. }
         | WireMessage::ExportAuditChain { request_id, .. }
         | WireMessage::GetAuditChainStatus { request_id, .. }
         | WireMessage::ExportDiagnosticBundle { request_id, .. }
@@ -7047,6 +7050,8 @@ async fn handle_wire_rpc(
                 // may only be assigned locally by `PersonalRouterManager`, never via wire RPC.
                 let mut labels = labels;
                 labels.remove(orbit_protocol::LABEL_AGENT_ROLE);
+                labels.remove(crate::manager::LABEL_IMPORT_RESUME_REF);
+                labels.remove(orbit_protocol::LABEL_IMPORTED_SESSION);
                 let reply = match Box::pin(rt.orchestrator.create_and_start_agent_with_labels(
                     CreateAgentSpec {
                         cwd,
@@ -11618,6 +11623,73 @@ async fn handle_wire_rpc(
                         zstd,
                     })
                     .await;
+            });
+            None
+        }
+        WireMessage::ListExternalSessions {
+            request_id,
+            providers,
+            query,
+            limit,
+        } => {
+            let limit = limit.unwrap_or(300) as usize;
+            let listed = tokio::task::spawn_blocking(move || {
+                session_import::list_external_sessions(&providers, query.as_deref(), limit)
+            })
+            .await;
+            Some(match listed {
+                Ok(mut sessions) => {
+                    if let Ok(agents) = runtime.store.list_agents(None) {
+                        let imported: std::collections::HashMap<String, String> = agents
+                            .into_iter()
+                            .filter(|a| a.archived_at.is_none())
+                            .filter_map(|a| {
+                                a.labels
+                                    .get(orbit_protocol::LABEL_IMPORTED_SESSION)
+                                    .cloned()
+                                    .map(|k| (k, a.agent_id))
+                            })
+                            .collect();
+                        for s in &mut sessions {
+                            s.imported_agent_id = imported
+                                .get(&session_import::imported_session_key(s.provider, &s.session_id))
+                                .cloned();
+                        }
+                    }
+                    WireMessage::ExternalSessionsSnapshot {
+                        request_id,
+                        sessions,
+                    }
+                }
+                Err(e) => rpc_err(request_id, "list_external_sessions_failed", e),
+            })
+        }
+        WireMessage::ImportExternalSession {
+            request_id,
+            provider,
+            session_id,
+            cwd,
+            title,
+        } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            let subs = Arc::clone(subscribed_agents);
+            tokio::spawn(async move {
+                let reply = match Box::pin(rt.orchestrator.import_external_session(
+                    provider, session_id, cwd, title,
+                ))
+                .await
+                {
+                    Ok(agent) => {
+                        subs.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(agent.agent_id.clone());
+                        WireMessage::ExternalSessionImported { request_id, agent }
+                    }
+                    Err(e) => rpc_err(request_id, "import_external_session_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
             });
             None
         }

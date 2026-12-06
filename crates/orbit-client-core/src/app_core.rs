@@ -25915,6 +25915,74 @@ impl OrbitAppCore {
         }
     }
 
+    pub async fn list_external_sessions(
+        &self,
+        host_id: &str,
+        providers: Vec<ProviderKind>,
+        query: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Vec<orbit_protocol::ExternalSessionSummary>, String> {
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                host_id,
+                request_id,
+                WireMessage::ListExternalSessions {
+                    request_id,
+                    providers,
+                    query,
+                    limit,
+                },
+                Duration::from_secs(45),
+                move |m| {
+                    matches!(
+                        m,
+                        WireMessage::ExternalSessionsSnapshot { request_id: rid, .. } if *rid == request_id
+                    )
+                },
+            )
+            .await?
+        {
+            WireMessage::ExternalSessionsSnapshot { sessions, .. } => Ok(sessions),
+            _ => Err("unexpected daemon reply for list_external_sessions".into()),
+        }
+    }
+
+    pub async fn import_external_session(
+        &self,
+        host_id: &str,
+        provider: ProviderKind,
+        session_id: String,
+        cwd: String,
+        title: Option<String>,
+    ) -> Result<orbit_protocol::AgentSummary, String> {
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                host_id,
+                request_id,
+                WireMessage::ImportExternalSession {
+                    request_id,
+                    provider,
+                    session_id,
+                    cwd,
+                    title,
+                },
+                Duration::from_secs(120),
+                move |m| {
+                    matches!(
+                        m,
+                        WireMessage::ExternalSessionImported { request_id: rid, .. } if *rid == request_id
+                    )
+                },
+            )
+            .await?
+        {
+            WireMessage::ExternalSessionImported { agent, .. } => Ok(agent),
+            _ => Err("unexpected daemon reply for import_external_session".into()),
+        }
+    }
+
     pub async fn inspect_external_ide_migration(
         &self,
         host_id: &str,

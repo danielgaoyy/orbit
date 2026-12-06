@@ -15,6 +15,7 @@ export const preferenceDefaults = {
   notifyQuietHoursEnabled: false,
   notifyQuietStartHour: 23,
   notifyQuietEndHour: 7,
+  stepDisplayMode: "expand_active",
   coalesceExploration: true,
   worktreeBranchPrefix: "auto",
   preferredEditor: null,

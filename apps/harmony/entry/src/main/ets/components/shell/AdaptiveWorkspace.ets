@@ -353,6 +353,11 @@ export struct AdaptiveWorkspace {
     }
 
     if (this.isCompactLayout()) {
+      if (this.store.shellStore.sidebarOpen) {
+        this.store.scheduleSidebarSessionPrewarm();
+      } else {
+        this.store.cancelSidebarSessionPrewarm();
+      }
       if (this.isSwipingCompactDrawer) {
         return;
       }
@@ -366,6 +371,11 @@ export struct AdaptiveWorkspace {
 
     if (target === this.renderedSidebarVisible) {
       return;
+    }
+    if (target) {
+      this.store.scheduleSidebarSessionPrewarm();
+    } else {
+      this.store.cancelSidebarSessionPrewarm();
     }
     if (this.shellStore.reducedMotion) {
       this.renderedSidebarVisible = target;

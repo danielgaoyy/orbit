@@ -15,6 +15,7 @@ export {
   OrbitSidebarRowDisplayState,
   buildProviderModelLabelIndex,
   isAgentAsyncWorkRunning,
+  isAgentCardArchived,
   isAgentListItemActiveStatus,
   isAgentSessionInFlight,
   isAgentTimerOnlyWaiting,
@@ -24,6 +25,8 @@ export {
   mapAgentCardToSidebarRowStatus,
   mapBriefingStateToListStatus,
   mapCrewSubagentStatus,
+  mapManagedSubagentCardStatus,
+  mapProviderSubagentStatus,
   resolveAgentEffortDisplay,
   resolveAgentFallbackLabel,
   resolveAgentListStatusResource,
@@ -31,6 +34,7 @@ export {
   resolveCompactAgentModelLabelFromIndex,
   resolveCrewSubagentDepth,
   resolveCrewSubagentHostId,
+  resolveCrewSubagentRowStatus,
   resolveSidebarRowDisplayState
 } from '../../model/OrbitAgentDisplayModel';
 

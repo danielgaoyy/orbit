@@ -13,6 +13,10 @@ import {
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
 import { OrbitIcon } from '../common/OrbitCommonControls';
+import {
+  OrbitSubagentTabAvatar,
+  isIndividualSubagentTab
+} from './OrbitScopedAgentTabs';
 
 export function isSidePanelKindSystemSymbol(kind: OrbitSidePanelKind): boolean {
   return kind !== 'terminal';
@@ -183,7 +187,17 @@ export struct OrbitSidePanelTabBar {
                 this.tabs,
                 (tab: OrbitSidePanelTab): void => {
                   Row({ space: OrbitTokens.SPACE_XS }) {
-                    if (tab.kind === 'file' && tab.path !== null && tab.path.trim().length > 0) {
+                    if (isIndividualSubagentTab(tab)) {
+                      OrbitSubagentTabAvatar({
+                        tab: tab,
+                        avatarSize: 18,
+                        showStatusBadge: false,
+                        cutoutColor: this.activeTabId === tab.tabId
+                          ? this.store.palette.elevated
+                          : this.store.palette.subtleSurface,
+                        decorative: true
+                      })
+                    } else if (tab.kind === 'file' && tab.path !== null && tab.path.trim().length > 0) {
                       OrbitIcon({
                         icon: resolveSemanticFileSymbol(basenameOfPath(tab.path)),
                         iconSize: 13,

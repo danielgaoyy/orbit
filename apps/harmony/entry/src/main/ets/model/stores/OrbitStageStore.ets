@@ -39,7 +39,7 @@ export const ORBIT_STAGE_TAIL_LIMIT_COMPACT: number = 24;
 export const ORBIT_STAGE_TAIL_LIMIT_WIDE: number = 40;
 export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 6;
 export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 60;
-const MAX_CACHED_STAGE_SESSIONS: number = 8;
+const MAX_CACHED_STAGE_SESSIONS: number = 14;
 const ORBIT_STAGE_LOADING_OLDER_TIMEOUT_MS: number = 10_000;
 const ORBIT_STAGE_REFETCH_PACE_MS: number = 16;
 
@@ -1021,6 +1021,7 @@ export class OrbitStageSession {
     this.activeTurnKey = nextActiveTurnKey;
     this.syncActiveTurnFlagsIncremental();
     this.rebuildStageRows(canForkSession);
+    this.commitRevision += 1;
   }
 
   /**
@@ -1279,8 +1280,8 @@ export interface OrbitStageDeltaAppliedCallback {
 }
 
 /**
- * Domain store for active & LRU-cached (up to 8) semantic Stage sessions.
- * Implements the 8-step in-place `@ObservedV2` `applyDelta` pipeline, strict
+ * Domain store for active & LRU-cached (up to 14, tail-windowed when inactive) semantic Stage
+ * sessions. Implements the 8-step in-place `@ObservedV2` `applyDelta` pipeline, strict
  * 3-condition aux guard, generation-based stale response rejection, and tail pagination.
  */
 @ObservedV2
@@ -1613,24 +1614,29 @@ export class OrbitStageStore {
     }
   }
 
-  public trimBackgroundCaches(): void {
+  public trimBackgroundCaches(keepRecentCount: number = 0): void {
     const activeKey = this.activeSession !== null ? this.activeSession.key : '';
-    const keysToDrop: string[] = [];
-    this.sessionByKey.forEach((_sess: OrbitStageSession, k: string): void => {
+    const keepLimit = keepRecentCount > 0 ? Math.floor(keepRecentCount) : 0;
+    const candidates: OrbitStageSession[] = [];
+    this.sessionByKey.forEach((sess: OrbitStageSession, k: string): void => {
       if (k !== activeKey && !this.isSessionPinned(k)) {
-        keysToDrop.push(k);
+        candidates.push(sess);
       }
     });
-    for (let i = 0; i < keysToDrop.length; i++) {
-      const k = keysToDrop[i];
-      const sess = this.sessionByKey.get(k);
+    if (candidates.length <= keepLimit) {
+      return;
+    }
+    if (keepLimit > 0) {
+      candidates.sort((a: OrbitStageSession, b: OrbitStageSession): number => {
+        return a.lastAccessOrder - b.lastAccessOrder;
+      });
+    }
+    const dropCount = candidates.length - keepLimit;
+    for (let i = 0; i < dropCount; i++) {
+      const sess = candidates[i];
+      const k = sess.key;
       this.sessionByKey.delete(k);
-      if (sess !== undefined) {
-        this.releaseSessionResources(sess);
-      } else {
-        this.clearLoadingOlderWatchdog(k);
-        this.clearInFlightForKey(k);
-      }
+      this.releaseSessionResources(sess);
     }
   }
 

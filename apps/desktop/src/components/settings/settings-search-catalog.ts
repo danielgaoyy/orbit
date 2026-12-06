@@ -25,7 +25,7 @@ export const SETTING_ENTRIES = [
   ["appearance", "settings.contentFont", "conversation font typeface serif reading 对话字体 字体 衬线 会話フォント フォント"],
   ["appearance", "settings.codeFont", "code font monospace typeface terminal editor 代码字体 等宽 字体 コードフォント 等幅 フォント"],
   ["appearance", "settings.diffLayout", "git code review diff layout unified split 统一 分栏 差分 並列"],
-  ["appearance", "settings.collapseExploration", "coalesce exploration steps collapse 折叠探索 探索ステップ"],
+  ["appearance", "settings.stepDisplay", "step display coalesce exploration thinking tool steps collapse expand active 折叠步骤 展开折叠步骤 思考 工具 仅展开当前 ステップ 折りたたみ 展開"],
 
   ["workspace", "settings.isolateWorktrees", "git isolate worktree 隔离 工作树 分離 作業ツリー"],
   ["workspace", "settings.branchPrefix", "worktree branch prefix git 分支前缀 ブランチ接頭辞"],

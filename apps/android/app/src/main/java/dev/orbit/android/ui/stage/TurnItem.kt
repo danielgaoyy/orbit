@@ -48,7 +48,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -106,6 +108,7 @@ import uniffi.orbit_ffi_uniffi.FfiDiffLineKind
 import uniffi.orbit_ffi_uniffi.FfiPromptBadge
 import uniffi.orbit_ffi_uniffi.FfiRewindPreview
 import uniffi.orbit_ffi_uniffi.FfiRichBlock
+import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolCallDetail
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
@@ -121,20 +124,123 @@ internal fun startsWithOrbitProtocolEnvelope(raw: String): Boolean {
         trimmed.startsWith("<ATTACHED_CONTEXT", ignoreCase = true)
 }
 
+private val ORBIT_SYSTEM_FULL_REGEX = Regex(
+    """^<orbit-system\b[^>]*>\s*\n?([\s\S]*?)\n?\s*</orbit-system>$""",
+    RegexOption.IGNORE_CASE,
+)
+private val ORBIT_SYSTEM_OPEN_REGEX = Regex("""^<orbit-system\b[^>]*>\s*""", RegexOption.IGNORE_CASE)
+private val ORBIT_SYSTEM_CLOSE_REGEX = Regex("""\s*</orbit-system>\s*$""", RegexOption.IGNORE_CASE)
+private val ORBIT_FLEET_NOISE_REGEX = Regex(
+    """<orbit-fleet-(?:state|delta)\b[^>]*>[\s\S]*?</orbit-fleet-(?:state|delta)>""",
+    RegexOption.IGNORE_CASE,
+)
+private val ORBIT_SYSTEM_NOISE_ENVELOPE_REGEX = Regex(
+    """^<orbit-system\b[^>]*\bkind\s*=\s*["'](?:agent-notification|heartbeat)["']""",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun unescapeBasicXml(raw: String): String = raw
+    .replace("&lt;", "<")
+    .replace("&gt;", ">")
+    .replace("&quot;", "\"")
+    .replace("&#39;", "'")
+    .replace("&apos;", "'")
+    .replace("&amp;", "&")
+
+/**
+ * Unwraps leading/enclosing `<orbit-system>` envelopes, strips `<orbit-fleet-state>` /
+ * `<orbit-fleet-delta>` and `<WORKFLOW_INSTRUCTION>` scaffolding, and returns `""` for pure
+ * system noise (`agent-notification`, `heartbeat`, or bare protocol envelopes). Leaves regular
+ * prose untouched even if it quotes `<orbit-system>` inline.
+ */
+internal fun cleanDelegatedDirectiveText(raw: String): String {
+    var text = raw.replace("\r\n", "\n").replace('\r', '\n').trim()
+    if (text.isEmpty()) return ""
+    if (ORBIT_SYSTEM_NOISE_ENVELOPE_REGEX.containsMatchIn(text)) return ""
+
+    var unwrappedEnvelope = false
+    val fullMatch = ORBIT_SYSTEM_FULL_REGEX.matchEntire(text)
+    if (fullMatch != null) {
+        text = unescapeBasicXml(fullMatch.groupValues[1]).trim()
+        unwrappedEnvelope = true
+    } else if (text.startsWith("<orbit-system", ignoreCase = true)) {
+        text = unescapeBasicXml(
+            text.replaceFirst(ORBIT_SYSTEM_OPEN_REGEX, "")
+                .replaceFirst(ORBIT_SYSTEM_CLOSE_REGEX, "")
+        ).trim()
+        unwrappedEnvelope = true
+    }
+
+    if (unwrappedEnvelope || text.startsWith("<orbit-fleet-", ignoreCase = true)) {
+        text = text.replace(ORBIT_FLEET_NOISE_REGEX, "").trim()
+    }
+    if (text.startsWith("<WORKFLOW_INSTRUCTION", ignoreCase = true)) {
+        text = text.replace(LEGACY_WORKFLOW_BLOCK_REGEX, "").trim()
+    }
+    if (startsWithOrbitProtocolEnvelope(text)) {
+        return ""
+    }
+    return text
+}
+
+/**
+ * Scheme B prompt classification:
+ * - Provider-native subagent transcripts always render `UserPrompt` with outside top-right
+ *   source provenance via [DelegatedDirectiveCard] (reusing [StagePromptBubbleRow]).
+ * - Legacy managed child subagent sessions render only their opening `turnIndex == 0` prompt
+ *   (when it carries no attachment `badges` and `parentAgentId` is non-blank) with provenance;
+ *   real human follow-ups stay plain right-aligned user prompt bubbles with no source label.
+ */
+internal fun shouldRenderUserPromptAsDelegatedDirective(
+    isProviderSubagent: Boolean,
+    turnIndex: UInt,
+    hasBadges: Boolean,
+    parentAgentId: String?,
+): Boolean {
+    if (isProviderSubagent) return true
+    return turnIndex == 0u && !hasBadges && !parentAgentId.isNullOrBlank()
+}
+
+/**
+ * "Silent when normal" delivery status filter:
+ * hides routine `DISPATCHED` and `SETTLED` statuses, surfacing only `QUEUED` and `DROPPED`.
+ */
+internal fun visibleAgentMessageDeliveryStatus(
+    status: FfiAgentMessageDeliveryStatus?,
+): FfiAgentMessageDeliveryStatus? = when (status) {
+    FfiAgentMessageDeliveryStatus.QUEUED,
+    FfiAgentMessageDeliveryStatus.DROPPED -> status
+    FfiAgentMessageDeliveryStatus.DISPATCHED,
+    FfiAgentMessageDeliveryStatus.SETTLED,
+    null -> null
+}
+
+private fun extractFirstRichBlockText(blocks: List<FfiRichBlock>): String =
+    when (val firstBlock = blocks.firstOrNull()) {
+        is FfiRichBlock.Paragraph -> firstBlock.spans.firstOrNull()?.text.orEmpty()
+        is FfiRichBlock.Heading -> firstBlock.spans.firstOrNull()?.text.orEmpty()
+        is FfiRichBlock.BlockQuote -> firstBlock.spans.firstOrNull()?.text.orEmpty()
+        is FfiRichBlock.ListItem -> firstBlock.spans.firstOrNull()?.text.orEmpty()
+        else -> ""
+    }
+
+internal fun resolveUserPromptCleanBody(prompt: FfiTimelineItem.UserPrompt): Pair<String, String?> =
+    if (prompt.displayText.isNotEmpty() ||
+        prompt.slashDirective != null ||
+        prompt.inferredBadges.isNotEmpty() ||
+        startsWithOrbitProtocolEnvelope(prompt.text)
+    ) {
+        prompt.displayText to prompt.slashDirective
+    } else {
+        cleanLegacyPromptText(prompt.text)
+    }
+
 internal fun canRenderAgentMessageBlocks(message: FfiTimelineItem.AgentMessage): Boolean {
     if (message.blocks.isEmpty()) return false
     val cleanBody = message.cleanText
     if (cleanBody == null || cleanBody.trim() == message.text.trim()) return true
     if (message.kind == FfiAgentMessageKind.DIRECT_MESSAGE && message.permissionContext == null) {
-        val firstBlock = message.blocks.firstOrNull()
-        val firstText = when (firstBlock) {
-            is FfiRichBlock.Paragraph -> firstBlock.spans.firstOrNull()?.text.orEmpty()
-            is FfiRichBlock.Heading -> firstBlock.spans.firstOrNull()?.text.orEmpty()
-            is FfiRichBlock.BlockQuote -> firstBlock.spans.firstOrNull()?.text.orEmpty()
-            is FfiRichBlock.ListItem -> firstBlock.spans.firstOrNull()?.text.orEmpty()
-            else -> ""
-        }
-        return !startsWithOrbitProtocolEnvelope(firstText)
+        return !startsWithOrbitProtocolEnvelope(extractFirstRichBlockText(message.blocks))
     }
     return false
 }
@@ -455,11 +561,129 @@ internal fun StageWorkingRow(
 }
 
 /**
- * User prompt bubble with:
+ * Optional outside top-right provenance metadata for delegated / subagent / inter-agent messages
+ * rendered inside the unified right-aligned [StagePromptBubbleRow] (`Scheme B`).
+ */
+@Immutable
+internal data class PromptBubbleProvenance(
+    val sourceTitle: String? = null,
+    val sourceAgentId: String? = null,
+    val sourceHostId: String? = null,
+    val currentAgentId: String? = null,
+    val deliveryStatus: FfiAgentMessageDeliveryStatus? = null,
+    val onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
+)
+
+@Composable
+private fun PromptBubbleProvenanceRow(
+    provenance: PromptBubbleProvenance,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = rememberOrbitHaptics()
+
+    val cleanSourceTitle = provenance.sourceTitle?.trim().orEmpty()
+    val cleanSourceAgentId = provenance.sourceAgentId?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanSourceHostId = provenance.sourceHostId?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanCurrentAgentId = provenance.currentAgentId?.trim()?.takeIf { it.isNotEmpty() }
+    val openSource = provenance.onOpenSourceAgent
+    val visibleStatus = visibleAgentMessageDeliveryStatus(provenance.deliveryStatus)
+    val isDropped = visibleStatus == FfiAgentMessageDeliveryStatus.DROPPED
+    val canOpenSource = cleanSourceAgentId != null &&
+        cleanSourceHostId != null &&
+        cleanSourceAgentId != cleanCurrentAgentId &&
+        openSource != null
+
+    val sourceLabel = if (cleanSourceTitle.isNotEmpty()) {
+        stringResource(R.string.stage_w1_from_source, cleanSourceTitle)
+    } else {
+        stringResource(R.string.stage_delegated_directive)
+    }
+
+    Row(
+        modifier = modifier
+            .widthIn(max = 320.dp)
+            .padding(end = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .then(
+                    if (canOpenSource) {
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(role = Role.Button) {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                openSource.invoke(cleanSourceHostId, cleanSourceAgentId)
+                            }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    } else {
+                        Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
+                    }
+                ),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OrbitLucideIcon(
+                iconRes = if (isDropped) {
+                    OrbitLucideIcons.TriangleAlert
+                } else {
+                    OrbitLucideIcons.MessageSquareText
+                },
+                contentDescription = null,
+                tint = if (isDropped) colors.dangerRemoved else colors.fgMuted,
+                size = 11.dp,
+            )
+            Text(
+                text = sourceLabel,
+                style = typography.metaMedium,
+                color = colors.fgMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (canOpenSource) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.ArrowUpRight,
+                    contentDescription = null,
+                    tint = colors.fgMuted,
+                    size = 11.dp,
+                )
+            }
+        }
+
+        if (visibleStatus != null) {
+            val statusLabelRes = when (visibleStatus) {
+                FfiAgentMessageDeliveryStatus.QUEUED -> R.string.stage_delivery_queued
+                FfiAgentMessageDeliveryStatus.DROPPED -> R.string.stage_delivery_dropped
+                FfiAgentMessageDeliveryStatus.DISPATCHED,
+                FfiAgentMessageDeliveryStatus.SETTLED -> null
+            }
+            if (statusLabelRes != null) {
+                Text(
+                    text = stringResource(statusLabelRes),
+                    style = typography.metaMedium,
+                    color = if (isDropped) colors.dangerRemoved else colors.warning,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * User prompt bubble (also reused by [DelegatedDirectiveCard] with optional outside top-right
+ * [provenance] under `Scheme B`):
+ * - Optional quiet right-aligned source provenance row directly ABOVE the bubble
  * - Right-aligned 56dp thumbnail gallery strip ABOVE the bubble (`H-16`)
  * - Clickable file context badges (`H-14`)
  * - 8-line fold + bottom fade + Show more / Show less
- * - Quiet right-aligned action bar BELOW the bubble: Timestamp + Copy + Undo/Rewind (`H-15`)
+ * - Quiet right-aligned action bar BELOW the bubble: Timestamp + Copy + Undo/Rewind (`H-15`,
+ *   always suppressed when [provenance] is non-null)
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -470,6 +694,7 @@ internal fun StagePromptBubbleRow(
     activeCwd: String,
     store: OrbitAndroidStore?,
     showRewindAction: Boolean,
+    provenance: PromptBubbleProvenance? = null,
     onOpenImageGallery: ((items: List<PromptGalleryItem>, initialIndex: Int) -> Unit)? = null,
     onOpenFileBadge: ((path: String) -> Unit)? = null,
     onCopyPrompt: ((String) -> Unit)? = null,
@@ -491,15 +716,7 @@ internal fun StagePromptBubbleRow(
         prompt.slashDirective,
         prompt.inferredBadges,
     ) {
-        if (prompt.displayText.isNotEmpty() ||
-            prompt.slashDirective != null ||
-            prompt.inferredBadges.isNotEmpty() ||
-            startsWithOrbitProtocolEnvelope(prompt.text)
-        ) {
-            prompt.displayText to prompt.slashDirective
-        } else {
-            cleanLegacyPromptText(prompt.text)
-        }
+        resolveUserPromptCleanBody(prompt)
     }
     val slashLabel = remember(effectiveBadges, inferredSlash) {
         effectiveBadges.firstOrNull { it.kind == "slash" }?.label ?: inferredSlash
@@ -544,11 +761,22 @@ internal fun StagePromptBubbleRow(
         listOfNotNull(slashLabel, cleanBody.takeIf { it.isNotEmpty() }).joinToString(" ").trim()
     }
 
+    val hasVisibleContent = cleanBody.isNotEmpty() ||
+        slashLabel != null ||
+        imageBadges.isNotEmpty() ||
+        contextBadges.isNotEmpty()
+    if (provenance != null && !hasVisibleContent) return
+
     Column(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
     ) {
+        // 0. Quiet outside top-right provenance row for delegated/subagent messages (`Scheme B`)
+        if (provenance != null) {
+            PromptBubbleProvenanceRow(provenance = provenance)
+        }
+
         // 1. Prompt image thumbnails ABOVE bubble (`H-16`)
         if (imageBadges.isNotEmpty()) {
             FlowRow(
@@ -697,7 +925,7 @@ internal fun StagePromptBubbleRow(
 
         // 3. Quiet right-aligned metadata & action bar BELOW bubble: Timestamp + Copy + Undo (`H-15`)
         val canCopy = copyPayload.isNotEmpty()
-        val canRewind = showRewindAction && anchorSeq > 0uL && onRequestRewind != null
+        val canRewind = showRewindAction && provenance == null && anchorSeq > 0uL && onRequestRewind != null
         if (relTime.isNotEmpty() || canCopy || canRewind) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
@@ -756,221 +984,181 @@ internal fun StagePromptBubbleRow(
 }
 
 /**
- * Left-aligned recessed hairline directive card for incoming inter-agent / Personal Agent
- * direct messages (never right-aligned human user bubbles).
+ * Canonical delegated / subagent / inter-agent prompt renderer (`Scheme B`):
+ * directly reuses [StagePromptBubbleRow] (identical right-aligned elevated white bubble, border,
+ * shadow, typography, 8-line fold, copy action, optional timestamp, and Undo/Rewind suppressed)
+ * with a quiet outside top-right provenance row (`From {source}`).
+ */
+@Composable
+internal fun DelegatedDirectiveCard(
+    stableKey: String,
+    bodyText: String,
+    sourceTitle: String? = null,
+    sourceAgentId: String? = null,
+    sourceHostId: String? = null,
+    currentAgentId: String? = null,
+    deliveryStatus: FfiAgentMessageDeliveryStatus? = null,
+    timestampMs: Long? = null,
+    onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
+    onCopyPrompt: ((String) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val cleanedBody = remember(bodyText) { cleanDelegatedDirectiveText(bodyText) }
+    if (cleanedBody.isEmpty()) return
+
+    val syntheticPrompt = remember(stableKey, cleanedBody, timestampMs) {
+        FfiTimelineItem.UserPrompt(
+            seq = 0uL,
+            messageId = stableKey,
+            text = cleanedBody,
+            displayText = cleanedBody,
+            slashDirective = null,
+            badges = emptyList(),
+            inferredBadges = emptyList(),
+            blocks = emptyList(),
+            timestampMs = timestampMs,
+        )
+    }
+    StagePromptBubbleRow(
+        prompt = syntheticPrompt,
+        anchorSeq = 0uL,
+        hostId = "",
+        activeCwd = "",
+        store = null,
+        showRewindAction = false,
+        provenance = PromptBubbleProvenance(
+            sourceTitle = sourceTitle,
+            sourceAgentId = sourceAgentId,
+            sourceHostId = sourceHostId,
+            currentAgentId = currentAgentId,
+            deliveryStatus = deliveryStatus,
+            onOpenSourceAgent = onOpenSourceAgent,
+        ),
+        onCopyPrompt = onCopyPrompt,
+        onRequestRewind = null,
+        modifier = modifier,
+    )
+}
+
+/**
+ * Incoming inter-agent / Personal Agent direct message adapter for [DelegatedDirectiveCard].
  */
 @Composable
 internal fun DelegatedPromptBubbleRow(
     message: FfiTimelineItem.AgentMessage,
     onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
     currentHostId: String? = null,
-    onInterruptDeliver: (() -> Unit)? = null,
+    currentAgentId: String? = null,
+    onCopyPrompt: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val colors = OrbitTheme.colors
-    val typography = OrbitTheme.typography
-    val context = LocalContext.current
-    val haptics = rememberOrbitHaptics()
-    val sourceTitle = (message.displaySourceTitle ?: message.sourceTitle)?.trim().orEmpty()
+    val sourceTitle = (message.displaySourceTitle ?: message.sourceTitle)?.trim()?.takeIf { it.isNotEmpty() }
     val sourceAgentId = (message.displaySourceAgentId ?: message.sourceAgentId)?.takeIf { it.isNotBlank() }
     val targetHostId = (message.displaySourceHostId ?: message.sourceHostId)?.takeIf { it.isNotBlank() } ?: currentHostId
-    val cleanBody = message.cleanText
-    val useRawBlocks = canRenderAgentMessageBlocks(message)
-    val resolvedBody = cleanBody ?: message.text
-    val isLong = remember(resolvedBody) {
-        resolvedBody.length > 240 || resolvedBody.count { it == '\n' } >= 4
-    }
-    var expanded by rememberSaveable(message.messageId) { mutableStateOf(false) }
-    var copied by remember(message.messageId) { mutableStateOf(false) }
+    val resolvedBody = message.cleanText ?: message.text
+    DelegatedDirectiveCard(
+        stableKey = message.messageId.ifBlank { "agent_msg:${message.seq}" },
+        bodyText = resolvedBody,
+        sourceTitle = sourceTitle,
+        sourceAgentId = sourceAgentId,
+        sourceHostId = targetHostId,
+        currentAgentId = currentAgentId,
+        deliveryStatus = message.deliveryStatus,
+        timestampMs = message.timestampMs,
+        onOpenSourceAgent = onOpenSourceAgent,
+        onCopyPrompt = onCopyPrompt,
+        modifier = modifier,
+    )
+}
 
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(1500L)
-            copied = false
-        }
-    }
-
-    val cardShape = RoundedCornerShape(10.dp)
-    val timestampSecs = (message.timestampMs ?: 0L) / 1000L
-    val relTime = remember(timestampSecs) {
-        if (timestampSecs > 0L) OrbitFormatters.relativeTimeLabel(timestampSecs) else ""
-    }
-
-    Surface(
-        shape = cardShape,
-        color = colors.subtleFill,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        modifier = modifier
-            .fillMaxWidth()
-            .border(OrbitSpacing.hairline, colors.hairline, cardShape),
+/**
+ * Provider-native subagent or legacy managed child opening `UserPrompt` adapter (`Scheme B`),
+ * routing plain text prompts through [DelegatedDirectiveCard] and badge/slash-bearing prompts
+ * through [StagePromptBubbleRow] with `showRewindAction = false` and identical provenance.
+ */
+@Composable
+internal fun DelegatedUserPromptRow(
+    prompt: FfiTimelineItem.UserPrompt,
+    hostId: String,
+    activeCwd: String,
+    store: OrbitAndroidStore?,
+    sourceTitle: String?,
+    sourceAgentId: String?,
+    sourceHostId: String?,
+    currentAgentId: String?,
+    onOpenImageGallery: ((items: List<PromptGalleryItem>, initialIndex: Int) -> Unit)? = null,
+    onOpenFileBadge: ((path: String) -> Unit)? = null,
+    onCopyPrompt: ((String) -> Unit)? = null,
+    onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val (rawCleanBody, slashDirective) = remember(
+        prompt.text,
+        prompt.displayText,
+        prompt.slashDirective,
+        prompt.inferredBadges,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.Start,
-            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+        resolveUserPromptCleanBody(prompt)
+    }
+    val cleanedBody = remember(rawCleanBody, slashDirective, prompt.inferredBadges, prompt.text) {
+        val candidate = if (rawCleanBody.isNotBlank() ||
+            slashDirective != null ||
+            prompt.inferredBadges.isNotEmpty()
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val canOpenSource = sourceAgentId != null && !targetHostId.isNullOrBlank() && onOpenSourceAgent != null
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .then(
-                            if (canOpenSource) {
-                                Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable(role = Role.Button) {
-                                        haptics.perform(OrbitHapticTier.SELECTION)
-                                        onOpenSourceAgent?.invoke(targetHostId.orEmpty(), sourceAgentId.orEmpty())
-                                    }
-                                    .heightIn(min = 36.dp)
-                                    .padding(vertical = 6.dp)
-                            } else {
-                                Modifier.padding(vertical = 4.dp)
-                            }
-                        ),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.Bot,
-                        contentDescription = null,
-                        tint = colors.fgMuted,
-                        size = 12.dp,
-                    )
-                    Text(
-                        text = if (sourceTitle.isNotEmpty()) {
-                            stringResource(R.string.stage_w1_from_source, sourceTitle)
-                        } else {
-                            stringResource(R.string.stage_lineage_subagents)
-                        },
-                        style = typography.metaMedium,
-                        color = colors.fgSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                if (resolvedBody.isNotBlank()) {
-                    OrbitCompactIconAction(
-                        contentDescription = stringResource(
-                            if (copied) R.string.nav_copied else R.string.nav_copy
-                        ),
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("delegated_directive", resolvedBody))
-                            copied = true
-                        },
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                            contentDescription = null,
-                            tint = if (copied) colors.directAdded else colors.fgMuted,
-                            size = 13.dp,
-                        )
-                    }
-                }
-
-                if (isLong) {
-                    OrbitCompactIconAction(
-                        contentDescription = stringResource(
-                            if (expanded) R.string.stage_w1_show_less else R.string.stage_w1_show_more
-                        ),
-                        hapticTier = OrbitHapticTier.SELECTION,
-                        stateDescription = disclosureStateText(expanded),
-                        onClick = { expanded = !expanded },
-                    ) {
-                        OrbitDisclosureChevron(
-                            expanded = expanded,
-                            tint = colors.fgMuted,
-                            size = 13.dp,
-                            label = "delegated_directive_chevron",
-                        )
-                    }
-                }
-            }
-
-            if (isLong && !expanded) {
-                Text(
-                    text = resolvedBody,
-                    style = typography.body,
-                    color = colors.fgSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(
-                            role = Role.Button,
-                            onClickLabel = stringResource(R.string.stage_w1_show_more),
-                        ) {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            expanded = true
-                        },
-                )
-            } else {
-                MarkdownBlocks(
-                    blocks = if (useRawBlocks) message.blocks else emptyList(),
-                    fallbackText = resolvedBody,
-                    textColor = colors.fgSecondary,
-                )
-            }
-
-            if (message.deliveryStatus != null || relTime.isNotEmpty()) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    message.deliveryStatus?.let { status ->
-                        val statusLabel = when (status) {
-                            FfiAgentMessageDeliveryStatus.QUEUED -> R.string.stage_delivery_queued
-                            FfiAgentMessageDeliveryStatus.DISPATCHED -> R.string.stage_delivery_dispatched
-                            FfiAgentMessageDeliveryStatus.SETTLED -> R.string.stage_delivery_settled
-                            FfiAgentMessageDeliveryStatus.DROPPED -> R.string.stage_delivery_dropped
-                        }
-                        Text(
-                            text = stringResource(statusLabel),
-                            style = typography.meta,
-                            color = if (status == FfiAgentMessageDeliveryStatus.DROPPED) colors.dangerRemoved else colors.fgMuted,
-                        )
-                        if (status == FfiAgentMessageDeliveryStatus.QUEUED && onInterruptDeliver != null) {
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable(role = Role.Button) {
-                                        haptics.perform(OrbitHapticTier.ACTION)
-                                        onInterruptDeliver()
-                                    }
-                                    .heightIn(min = 36.dp)
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.stage_interrupt_deliver),
-                                    style = typography.metaMedium,
-                                    color = colors.primary,
-                                )
-                            }
-                        }
-                    }
-                    if (relTime.isNotEmpty()) {
-                        Text(
-                            text = relTime,
-                            style = typography.meta,
-                            color = colors.fgMuted,
-                        )
-                    }
-                }
-            }
+            rawCleanBody
+        } else {
+            prompt.text
         }
+        cleanDelegatedDirectiveText(candidate)
+    }
+    val effectiveBadges = remember(prompt.badges, prompt.inferredBadges) {
+        prompt.badges.ifEmpty { prompt.inferredBadges }
+    }
+    if (cleanedBody.isEmpty() && slashDirective == null && effectiveBadges.isEmpty()) return
+
+    val stableKey = prompt.messageId.ifBlank { "prompt:${prompt.seq}" }
+    if (effectiveBadges.isEmpty() && slashDirective == null) {
+        DelegatedDirectiveCard(
+            stableKey = stableKey,
+            bodyText = cleanedBody,
+            sourceTitle = sourceTitle,
+            sourceAgentId = sourceAgentId,
+            sourceHostId = sourceHostId,
+            currentAgentId = currentAgentId,
+            timestampMs = prompt.timestampMs,
+            onOpenSourceAgent = onOpenSourceAgent,
+            onCopyPrompt = onCopyPrompt,
+            modifier = modifier,
+        )
+    } else {
+        val normalizedPrompt = remember(prompt, stableKey, cleanedBody, slashDirective) {
+            prompt.copy(
+                messageId = stableKey,
+                text = cleanedBody,
+                displayText = cleanedBody,
+                slashDirective = slashDirective,
+            )
+        }
+        StagePromptBubbleRow(
+            prompt = normalizedPrompt,
+            anchorSeq = 0uL,
+            hostId = hostId,
+            activeCwd = activeCwd,
+            store = store,
+            showRewindAction = false,
+            provenance = PromptBubbleProvenance(
+                sourceTitle = sourceTitle,
+                sourceAgentId = sourceAgentId,
+                sourceHostId = sourceHostId,
+                currentAgentId = currentAgentId,
+                onOpenSourceAgent = onOpenSourceAgent,
+            ),
+            onOpenImageGallery = onOpenImageGallery,
+            onOpenFileBadge = onOpenFileBadge,
+            onCopyPrompt = onCopyPrompt,
+            onRequestRewind = null,
+            modifier = modifier,
+        )
     }
 }
 
@@ -1647,12 +1835,18 @@ private fun StepGroupHeaderLabel(
     )
 }
 
+private class StepGroupAutoCollapseTracker(
+    var prevCandidate: Boolean,
+    var prevMode: FfiStepDisplayMode,
+)
+
 /**
  * Collapsible step-group disclosure row (`H-17`):
  * - `Worked for X` / `Thought for X` / natural summary
  * - Appends `%d failed` ONLY for `countTrailingUnrecoveredFailures` (`row.unrecoveredFailureCount`)
- * - Never auto-expands old folded steps on streaming updates (`userExpandState` keyed by `row.stableKey`)
- * - `Show N earlier steps` fold toggle when steps exceed `threshold` (12 -> show recent 8)
+ * - Outer-only expansion governed by `stepDisplayMode` (`ALWAYS_COLLAPSED` / `EXPAND_ACTIVE` /
+ *   `ALWAYS_EXPANDED`) with a zero-flicker 300ms auto-collapse debounce keyed strictly by `row.stableKey`
+ * - Never auto-expands `earlierStepsRevealed` (`> 12` steps -> show recent 8) or inner thinking/tool rows
  */
 @Composable
 internal fun StageStepGroupRow(
@@ -1661,8 +1855,10 @@ internal fun StageStepGroupRow(
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
     onOpenDiffFile: (String) -> Unit,
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
+    stepDisplayMode: FfiStepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
     onInterruptDeliver: (() -> Unit)? = null,
     currentHostId: String? = null,
+    currentAgentId: String? = null,
     onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -1674,9 +1870,49 @@ internal fun StageStepGroupRow(
     var userExpandState by rememberSaveable(row.stableKey) { mutableIntStateOf(0) }
     var earlierStepsRevealed by rememberSaveable("${row.stableKey}:earlier") { mutableStateOf(false) }
 
+    val isAutoExpandCandidate = isStepGroupAutoExpandCandidate(
+        stepDisplayMode = stepDisplayMode,
+        isActive = row.isActive,
+        isTrailingLatest = row.isTrailingLatest,
+    )
+    // Remembered strictly by `row.stableKey` for LazyColumn recycling safety.
+    // On initial mount of a historical/settled group, `prevCandidate` is false -> 0ms, zero flash.
+    val collapseTracker = remember(row.stableKey) {
+        StepGroupAutoCollapseTracker(
+            prevCandidate = isAutoExpandCandidate,
+            prevMode = stepDisplayMode,
+        )
+    }
+    var holdingState by remember(row.stableKey) { mutableStateOf(false) }
+    val holdingAutoCollapse = computeStepGroupAutoCollapseHold(
+        prevCandidate = collapseTracker.prevCandidate,
+        prevMode = collapseTracker.prevMode,
+        wasHolding = holdingState,
+        isAutoExpandCandidate = isAutoExpandCandidate,
+        stepDisplayMode = stepDisplayMode,
+        userExpandState = userExpandState,
+        autoOpenForError = row.autoOpenForError,
+    )
+    SideEffect {
+        collapseTracker.prevCandidate = isAutoExpandCandidate
+        collapseTracker.prevMode = stepDisplayMode
+        if (holdingState != holdingAutoCollapse) {
+            holdingState = holdingAutoCollapse
+        }
+    }
+    LaunchedEffect(row.stableKey, holdingAutoCollapse) {
+        if (holdingAutoCollapse) {
+            delay(STEP_GROUP_AUTO_COLLAPSE_DELAY_MS)
+            holdingState = false
+        }
+    }
+
     val effectiveExpanded = resolveStepGroupEffectiveExpanded(
         userExpandState = userExpandState,
         autoOpenForError = row.autoOpenForError,
+        stepDisplayMode = stepDisplayMode,
+        isAutoExpandCandidate = isAutoExpandCandidate,
+        holdingAutoCollapse = holdingAutoCollapse,
     )
 
     val thoughtOnly = remember(row.items) { isThoughtOnlyStepGroup(row.items) }
@@ -1774,6 +2010,7 @@ internal fun StageStepGroupRow(
                 onQuoteDiffLine = onQuoteDiffLine,
                 onInterruptDeliver = onInterruptDeliver,
                 currentHostId = currentHostId,
+                currentAgentId = currentAgentId,
                 onOpenSourceAgent = onOpenSourceAgent,
                 modifier = Modifier.padding(top = OrbitSpacing.xs),
             )
@@ -1795,6 +2032,7 @@ private fun HairlineStepRail(
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
     onInterruptDeliver: (() -> Unit)? = null,
     currentHostId: String? = null,
+    currentAgentId: String? = null,
     onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -1846,7 +2084,7 @@ private fun HairlineStepRail(
         steps.forEachIndexed { localIdx, step ->
             val originalIndex = startIndexOffset + localIdx
             val stableKey = stableTimelineItemKey(step)
-            val autoExpand = shouldAutoExpandToolStep(originalIndex, step, trailingFailureStart)
+            val autoExpand = !isTurnActive && shouldAutoExpandToolStep(originalIndex, step, trailingFailureStart)
             key(stableKey) {
                 StepRow(
                     item = step,
@@ -1859,6 +2097,7 @@ private fun HairlineStepRail(
                     onQuoteDiffLine = onQuoteDiffLine,
                     onInterruptDeliver = onInterruptDeliver,
                     currentHostId = currentHostId,
+                    currentAgentId = currentAgentId,
                     onOpenSourceAgent = onOpenSourceAgent,
                 )
             }
@@ -1878,6 +2117,7 @@ private fun StepRow(
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
     onInterruptDeliver: (() -> Unit)? = null,
     currentHostId: String? = null,
+    currentAgentId: String? = null,
     onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
 ) {
     val colors = OrbitTheme.colors
@@ -1991,6 +2231,7 @@ private fun StepRow(
                 onInterruptDeliver = onInterruptDeliver,
                 onOpenSourceAgent = onOpenSourceAgent,
                 currentHostId = currentHostId,
+                currentAgentId = currentAgentId,
             )
         }
         is FfiTimelineItem.PermissionRequest,

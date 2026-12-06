@@ -1,7 +1,6 @@
 import {
   AgentCardDto,
   SessionSubagentEntryDto,
-  isSubagentActiveStatus,
   isSubagentSettledStatus,
   resolveSubagentActualHostId,
   resolveSubagentDirectParentAgentId,
@@ -21,7 +20,6 @@ import {
   orbitButtonMeta,
   orbitInputSubhead,
   orbitTextBody,
-  orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
@@ -33,11 +31,11 @@ import {
 import {
   OrbitAgentListItem,
   buildProviderModelLabelIndex,
-  mapCrewSubagentStatus,
   resolveAgentEffortDisplay,
   resolveAgentFallbackLabel,
   resolveCompactAgentModelLabelFromIndex,
-  resolveCrewSubagentDepth
+  resolveCrewSubagentDepth,
+  resolveCrewSubagentRowStatus
 } from '../common/OrbitAgentListItem';
 
 const CREW_STEER_INPUT_MOD: OrbitInputModifier = orbitInputSubhead(
@@ -45,6 +43,105 @@ const CREW_STEER_INPUT_MOD: OrbitInputModifier = orbitInputSubhead(
   ORBIT_COLOR.fgMuted,
   ORBIT_COLOR.recessed
 );
+
+export function isCrewSubagentTab(tab: OrbitSidePanelTab | null): boolean {
+  return tab !== null && tab.kind === 'subagent' && tab.tabId.startsWith('crew:');
+}
+
+export function resolveCrewBoundHostId(tab: OrbitSidePanelTab): string {
+  if (tab.parentHostId !== null && tab.parentHostId.length > 0) {
+    return tab.parentHostId;
+  }
+  return tab.hostId;
+}
+
+export function resolveCrewBoundRootAgentId(tab: OrbitSidePanelTab): string {
+  if (tab.parentAgentId !== undefined && tab.parentAgentId !== null && tab.parentAgentId.length > 0) {
+    return tab.parentAgentId;
+  }
+  return tab.agentId !== null ? tab.agentId : '';
+}
+
+export function readCrewSubagentsForTab(
+  store: OrbitHarmonyStore,
+  tab: OrbitSidePanelTab
+): SessionSubagentEntryDto[] {
+  const hostId = resolveCrewBoundHostId(tab);
+  const rootAgentId = resolveCrewBoundRootAgentId(tab);
+  if (hostId.length === 0 || rootAgentId.length === 0) {
+    return [];
+  }
+  const sess = store.stageStore.getSession(hostId, rootAgentId);
+  const sessAuxRev = sess !== null ? sess.auxRevision : 0;
+  const sessTurnKey = sess !== null ? sess.activeTurnKey : '';
+  const _rev =
+    sessAuxRev +
+    store.stageStore.activeAuxRevision +
+    store.panelDataRevision +
+    store.fleetStore.hostDetailRevision +
+    store.archivedSubagentKeys.length;
+  if (_rev < 0 || sessTurnKey === '\u0000') {
+    return [];
+  }
+  return store.getScopedSubagentsForSession(hostId, rootAgentId);
+}
+
+export function countSettledCrewSubagents(
+  store: OrbitHarmonyStore,
+  tab: OrbitSidePanelTab
+): number {
+  let n = 0;
+  const list = readCrewSubagentsForTab(store, tab);
+  for (let i = 0; i < list.length; i += 1) {
+    if (isSubagentSettledStatus(list[i].status)) {
+      n += 1;
+    }
+  }
+  return n;
+}
+
+/**
+ * Compact capsule button for batch-archiving settled subagents in a Crew tab header.
+ * Visually `CONTROL_PILL_MD` (`32vp`) to pair cleanly with the `40vp` circular close button,
+ * expanded to `HIT_COMPACT` (`40vp`) vertical touch target via `responseRegion`.
+ */
+@ComponentV2
+export struct OrbitCrewArchiveDoneButton {
+  @Param @Require tab: OrbitSidePanelTab;
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  build() {
+    Button($r('app.string.subagent_archive_done'), { type: ButtonType.Capsule, stateEffect: true })
+      .attributeModifier(
+        orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+      )
+      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
+      })
+      .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+      .responseRegion({
+        x: 0,
+        y: -4,
+        width: '100%',
+        height: OrbitTokens.HIT_COMPACT
+      })
+      .hoverEffect(HoverEffect.Highlight)
+      .accessibilityText($r('app.string.subagent_archive_done'))
+      .flexShrink(0)
+      .onClick((): void => {
+        const list = readCrewSubagentsForTab(this.store, this.tab);
+        this.store.archiveSettledSubagentsForSession(
+          resolveCrewBoundHostId(this.tab),
+          resolveCrewBoundRootAgentId(this.tab),
+          list
+        );
+      })
+  }
+}
 
 interface OrbitCrewRowProjection {
   readonly stableKey: string;
@@ -63,19 +160,6 @@ interface OrbitCrewRowProjection {
   readonly secondaryMeta: string;
   readonly secondaryMetaEllipsisMode: EllipsisMode;
   readonly canSteer: boolean;
-}
-
-function resolveCrewRowStatus(sub: SessionSubagentEntryDto, live: AgentCardDto | null): string {
-  if (live === null) {
-    const wire = (sub.status ?? '').trim().toLowerCase();
-    if (wire === 'working' || wire === 'streaming' || wire === 'initializing') {
-      return 'running';
-    }
-    if (wire === 'idle') {
-      return 'idle';
-    }
-  }
-  return mapCrewSubagentStatus(sub, live);
 }
 
 /**
@@ -232,6 +316,7 @@ export struct OrbitSubagentCrewPanel {
   @Local private steerDraft: string = '';
 
   private lastTargetKey: string = '';
+  private lastPrewarmSig: string = '';
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   aboutToAppear(): void {
@@ -239,6 +324,7 @@ export struct OrbitSubagentCrewPanel {
     if (this.boundHostId.length > 0) {
       this.store.ensureScopedHostDetailAsync(this.boundHostId);
     }
+    this.scheduleProviderPrewarmIfNeeded();
   }
 
   aboutToDisappear(): void {
@@ -250,6 +336,7 @@ export struct OrbitSubagentCrewPanel {
     const nextKey = this.computeTargetKey();
     if (nextKey !== this.lastTargetKey) {
       this.lastTargetKey = nextKey;
+      this.lastPrewarmSig = '';
       if (this.steeringSubagentKey.length > 0) {
         this.store.shellStore.setTextInputFocused(false);
       }
@@ -258,7 +345,26 @@ export struct OrbitSubagentCrewPanel {
       if (this.boundHostId.length > 0) {
         this.store.ensureScopedHostDetailAsync(this.boundHostId);
       }
+      this.scheduleProviderPrewarmIfNeeded();
     }
+  }
+
+  @Monitor('subagents')
+  onSubagentsChanged(_mon: IMonitor): void {
+    this.scheduleProviderPrewarmIfNeeded();
+  }
+
+  private scheduleProviderPrewarmIfNeeded(): void {
+    const list = this.subagents;
+    if (this.boundHostId.length === 0 || this.boundRootAgentId.length === 0 || list.length === 0) {
+      return;
+    }
+    const sig = `${this.boundHostId}|${this.boundRootAgentId}|${list.length}`;
+    if (sig === this.lastPrewarmSig) {
+      return;
+    }
+    this.lastPrewarmSig = sig;
+    this.store.prewarmCrewProviderSubagents(this.boundHostId, this.boundRootAgentId, list);
   }
 
   private computeTargetKey(): string {
@@ -267,38 +373,17 @@ export struct OrbitSubagentCrewPanel {
 
   @Computed
   get boundHostId(): string {
-    if (this.tab.parentHostId !== null && this.tab.parentHostId.length > 0) {
-      return this.tab.parentHostId;
-    }
-    return this.tab.hostId;
+    return resolveCrewBoundHostId(this.tab);
   }
 
   @Computed
   get boundRootAgentId(): string {
-    if (this.tab.parentAgentId !== undefined && this.tab.parentAgentId !== null && this.tab.parentAgentId.length > 0) {
-      return this.tab.parentAgentId;
-    }
-    return this.tab.agentId !== null ? this.tab.agentId : '';
+    return resolveCrewBoundRootAgentId(this.tab);
   }
 
   @Computed
   get subagents(): SessionSubagentEntryDto[] {
-    if (this.boundHostId.length === 0 || this.boundRootAgentId.length === 0) {
-      return [];
-    }
-    const sess = this.store.stageStore.getSession(this.boundHostId, this.boundRootAgentId);
-    const sessAuxRev = sess !== null ? sess.auxRevision : 0;
-    const sessTurnKey = sess !== null ? sess.activeTurnKey : '';
-    const _rev =
-      sessAuxRev +
-      this.store.stageStore.activeAuxRevision +
-      this.store.panelDataRevision +
-      this.store.fleetStore.hostDetailRevision +
-      this.store.archivedSubagentKeys.length;
-    if (_rev < 0 || sessTurnKey === '\u0000') {
-      return [];
-    }
-    return this.store.getScopedSubagentsForSession(this.boundHostId, this.boundRootAgentId);
+    return readCrewSubagentsForTab(this.store, this.tab);
   }
 
   @Computed
@@ -362,7 +447,7 @@ export struct OrbitSubagentCrewPanel {
         stableKey: stableKey,
         sub: sub,
         title: roleTrim.length > 0 ? roleTrim : defaultRole,
-        status: resolveCrewRowStatus(sub, liveCard),
+        status: resolveCrewSubagentRowStatus(sub, liveCard),
         statusLabel: wireLower === 'denied' ? $r('app.string.subagent_status_denied') : '',
         characterId: (sub.avatar_slug ?? '').trim(),
         avatarSeedKey: childId.length > 0 ? childId : (provId.length > 0 ? provId : sub.id),
@@ -383,22 +468,10 @@ export struct OrbitSubagentCrewPanel {
   }
 
   @Computed
-  get activeCount(): number {
-    let n = 0;
-    const list = this.subagents;
-    for (let i = 0; i < list.length; i++) {
-      if (isSubagentActiveStatus(list[i].status)) {
-        n += 1;
-      }
-    }
-    return n;
-  }
-
-  @Computed
   get settledCount(): number {
     let n = 0;
     const list = this.subagents;
-    for (let i = 0; i < list.length; i++) {
+    for (let i = 0; i < list.length; i += 1) {
       if (isSubagentSettledStatus(list[i].status)) {
         n += 1;
       }
@@ -449,62 +522,32 @@ export struct OrbitSubagentCrewPanel {
 
   build() {
     Column({ space: 0 }) {
-      // Header bar with counts + Archive done batch action
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Column({ space: OrbitTokens.SPACE_MICRO }) {
-          if (!this.compactSheetMode) {
-            Text($r('app.string.sidepanel_tile_subagent'))
-              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          Text($r('app.string.subagent_crew_counts', this.activeCount, this.subagents.length))
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-            .fontFeature('"tnum" 1')
+      if (!this.compactSheetMode) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          Text($r('app.string.sidepanel_tile_subagent'))
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+            .layoutWeight(1)
 
-        if (this.settledCount > 0) {
-          Button($r('app.string.subagent_archive_done'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
-            )
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-            .hoverEffect(HoverEffect.Highlight)
-            .accessibilityText($r('app.string.subagent_archive_done'))
-            .flexShrink(0)
-            .onClick((): void => {
-              this.store.archiveSettledSubagentsForSession(
-                this.boundHostId,
-                this.boundRootAgentId,
-                this.subagents
-              );
-            })
+          if (this.settledCount > 0) {
+            OrbitCrewArchiveDoneButton({ tab: this.tab })
+          }
         }
-      }
-      .width('100%')
-      .padding({
-        left: this.compactSheetMode ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD,
-        right: this.compactSheetMode ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD,
-        top: this.compactSheetMode ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_SM,
-        bottom: this.compactSheetMode ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_SM
-      })
-      .alignItems(VerticalAlign.Center)
-
-      Divider()
-        .strokeWidth(OrbitTokens.HAIRLINE)
-        .color(ORBIT_COLOR.hairline)
         .width('100%')
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_SM,
+          bottom: OrbitTokens.SPACE_SM
+        })
+        .alignItems(VerticalAlign.Center)
+
+        Divider()
+          .strokeWidth(OrbitTokens.HAIRLINE)
+          .color(ORBIT_COLOR.hairline)
+          .width('100%')
+      }
 
       if (this.crewRows.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
@@ -576,7 +619,7 @@ export struct OrbitSubagentCrewPanel {
         .padding({
           left: this.compactSheetMode ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD,
           right: this.compactSheetMode ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD,
-          top: OrbitTokens.SPACE_SM,
+          top: this.compactSheetMode ? OrbitTokens.SPACE_MD : OrbitTokens.SPACE_SM,
           bottom: this.store.keyboardHeightVp > 0
             ? OrbitTokens.SPACE_SM
             : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)

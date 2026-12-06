@@ -192,6 +192,26 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
   public override openAgentTimeline(hostId: string, agentId: string): void {
     this.openTimelineCalls.push(`${hostId}|${agentId}`);
   }
+  public override async openAgentTimelineAsync(hostId: string, agentId: string): Promise<boolean> {
+    this.openAgentTimeline(hostId, agentId);
+    return true;
+  }
+  public override async prewarmAgentTimelineAsync(
+    _hostId: string,
+    _agentId: string,
+    _fetchRemote: boolean,
+    _warmStageCache: boolean
+  ): Promise<boolean> {
+    return false;
+  }
+  public override prewarmProviderSubagentTimeline(
+    _hostId: string,
+    _parentAgentId: string,
+    _subagentId: string,
+    _onlyIfEmpty: boolean
+  ): boolean {
+    return false;
+  }
   public override fetchWorkspaceFiles(hostId: string, cwd: string): void {
     this.fetchWorkspaceFilesCalls.push(`${hostId}|${cwd}`);
   }

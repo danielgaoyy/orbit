@@ -87,7 +87,7 @@ export function isDirectAgentPromptBubble(item: AgentMessage): boolean {
  * silent across both main stage and subagent/peer conversation streams.
  *
  * Preserves:
- * - visible `direct_message` dispatch prompts (rendered via left-aligned `DelegatedDirectiveCard`)
+ * - visible `direct_message` dispatch prompts (rendered via right-aligned `DelegatedDirectiveCard` / `UserPromptBubble` with outside top-right source provenance)
  * - regular `heartbeat` wakeup dividers (rendered via `AgentMessageCard`, except internal `conditional_timer`)
  * - `permission_context` approval checkpoints (rendered via `AgentMessageCard` while pending)
  * - failed `finish_notification` alerts (rendered via `AgentMessageCard`)

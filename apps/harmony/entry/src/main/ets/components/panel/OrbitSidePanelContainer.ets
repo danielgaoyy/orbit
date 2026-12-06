@@ -10,11 +10,20 @@ import {
   clampSidePanelWidthForBreakpoint,
   syncCompactSidePanelSheetHost
 } from '../../model/stores/OrbitShellStore';
-import { OrbitTokens } from '../../theme/OrbitTokens';
+import { ORBIT_COLOR, OrbitTokens } from '../../theme/OrbitTokens';
 import { OrbitSheetHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  OrbitSubagentTabAvatar,
+  isIndividualSubagentTab
+} from './OrbitScopedAgentTabs';
 import { OrbitSidePanelLaunchpad } from './OrbitSidePanelLaunchpad';
 import { OrbitSidePanelTabBar } from './OrbitSidePanelTabBar';
 import { OrbitSidePanelTabContent } from './OrbitSidePanelTabContent';
+import {
+  OrbitCrewArchiveDoneButton,
+  countSettledCrewSubagents,
+  isCrewSubagentTab
+} from './OrbitSubagentCrewPanel';
 
 /**
  * Pure title resolver for compact mobile side-panel sheets (no Desktop tab bar).
@@ -77,6 +86,7 @@ struct OrbitCompactSheetPanelContent {
   @Event onRequestClose: () => void = () => {};
 
   @Local private filesInPlacePreviewing: boolean = false;
+  @Local private sidePanelStore: OrbitSidePanelStore = orbitRuntime().sidePanelStore;
   private capturedPresentationId: number = 0;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
@@ -94,14 +104,57 @@ struct OrbitCompactSheetPanelContent {
     }
   }
 
-  private get activeTab(): OrbitSidePanelTab | null {
-    return this.store.sidePanelStore.activeSnapshot.getActiveTab();
+  @Computed
+  get activeTab(): OrbitSidePanelTab | null {
+    const _rev = this.sidePanelStore.stateRevision;
+    if (_rev < 0) {
+      return null;
+    }
+    return this.sidePanelStore.activeSnapshot.getActiveTab();
+  }
+
+  @Computed
+  get hasCrewArchiveDoneAction(): boolean {
+    const tab = this.activeTab;
+    if (!isCrewSubagentTab(tab)) {
+      return false;
+    }
+    return countSettledCrewSubagents(this.store, tab as OrbitSidePanelTab) > 0;
+  }
+
+  @Builder
+  private renderLeadingHeaderAvatar() {
+    if (isIndividualSubagentTab(this.activeTab)) {
+      OrbitSubagentTabAvatar({
+        tab: this.activeTab as OrbitSidePanelTab,
+        avatarSize: 28,
+        showStatusBadge: true,
+        cutoutColor: ORBIT_COLOR.canvas
+      })
+    }
+  }
+
+  @Builder
+  private renderTrailingHeaderActions() {
+    if (this.hasCrewArchiveDoneAction && this.activeTab !== null) {
+      OrbitCrewArchiveDoneButton({
+        tab: this.activeTab as OrbitSidePanelTab
+      })
+    }
   }
 
   build() {
     Column({ space: 0 }) {
       OrbitSheetHeader({
         title: resolveCompactSidePanelTitle(this.activeTab, this.filesInPlacePreviewing),
+        showLeadingContent: isIndividualSubagentTab(this.activeTab),
+        showTrailingActions: this.hasCrewArchiveDoneAction,
+        leadingContent: (): void => {
+          this.renderLeadingHeaderAvatar();
+        },
+        trailingActions: (): void => {
+          this.renderTrailingHeaderActions();
+        },
         onClose: () => {
           this.onRequestClose();
         }

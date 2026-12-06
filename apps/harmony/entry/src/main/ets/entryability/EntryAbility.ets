@@ -492,13 +492,15 @@ export default class EntryAbility extends UIAbility {
   }
 
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
-    if (
-      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL ||
-      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW ||
-      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE
-    ) {
-      orbitLogWarn('OrbitEntry', `Memory pressure level ${level}, trimming caches`);
-      OrbitHarmonyStore.getInstance().onMemoryPressure();
+    if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL) {
+      orbitLogWarn('OrbitEntry', `Memory pressure CRITICAL (${level}), trimming all caches`);
+      OrbitHarmonyStore.getInstance().onMemoryPressure(true, 0);
+    } else if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW) {
+      orbitLogWarn('OrbitEntry', `Memory pressure LOW (${level}), trimming background caches`);
+      OrbitHarmonyStore.getInstance().onMemoryPressure(false, 0);
+    } else if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE) {
+      orbitLogWarn('OrbitEntry', `Memory pressure MODERATE (${level}), retaining top 3 tail-windowed sessions`);
+      OrbitHarmonyStore.getInstance().onMemoryPressure(false, 3);
     }
   }
 

@@ -638,6 +638,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             sidebarProjectSort: "recent",
             sidebarThreadFilter: "running",
             drawerFilter: "all",
+            stepDisplayMode: "expand_active",
             coalesceExploration: true,
             defaultPermissionMode: "accept_edits",
             appearanceMode: "dark"
@@ -1408,6 +1409,131 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         )
     }
 
+    func testDelegatedDirectiveLongBoundaryThresholds() throws {
+        try checkFalse(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong(""))
+        try checkFalse(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong("   \n\n  "))
+
+        let exact240 = String(repeating: "a", count: 240)
+        try checkFalse(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong(exact240))
+        try checkFalse(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong("  \n\(exact240)\n  "))
+
+        let over240 = String(repeating: "a", count: 241)
+        try checkTrue(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong(over240))
+
+        let fourLines = "l1\nl2\nl3\nl4"
+        try checkFalse(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong(fourLines))
+        try checkFalse(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong("l1\n\n\nl4"))
+
+        let fiveLines = "l1\nl2\nl3\nl4\nl5"
+        try checkTrue(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong(fiveLines))
+        try checkTrue(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong("l1\n\n\n\nl5"))
+        try checkTrue(OrbitSubagentDisplayLogic.isDelegatedDirectiveLong("l1\r\nl2\r\nl3\r\nl4\r\nl5"))
+    }
+
+    func testShouldRenderUserPromptAsDelegatedDirectiveRules() throws {
+        // Provider-native subagents always render userPrompt as DelegatedDirectiveCard
+        try checkTrue(OrbitSubagentDisplayLogic.shouldRenderUserPromptAsDelegatedDirective(
+            isProviderSubagent: true,
+            turnIndex: 0,
+            parentAgentId: "parent-1",
+            badgeCount: 0
+        ))
+        try checkTrue(OrbitSubagentDisplayLogic.shouldRenderUserPromptAsDelegatedDirective(
+            isProviderSubagent: true,
+            turnIndex: 3,
+            parentAgentId: nil,
+            badgeCount: 2
+        ))
+
+        // Historical managed child subagent opening turn with no badges -> DelegatedDirectiveCard
+        try checkTrue(OrbitSubagentDisplayLogic.shouldRenderUserPromptAsDelegatedDirective(
+            isProviderSubagent: false,
+            turnIndex: 0,
+            parentAgentId: "parent-1",
+            badgeCount: 0
+        ))
+
+        // Managed child opening turn WITH attachment badges -> human UserPromptBubble
+        try checkFalse(OrbitSubagentDisplayLogic.shouldRenderUserPromptAsDelegatedDirective(
+            isProviderSubagent: false,
+            turnIndex: 0,
+            parentAgentId: "parent-1",
+            badgeCount: 1
+        ))
+
+        // Managed child subsequent turn -> plain human UserPromptBubble (Scheme B)
+        try checkFalse(OrbitSubagentDisplayLogic.shouldRenderUserPromptAsDelegatedDirective(
+            isProviderSubagent: false,
+            turnIndex: 1,
+            parentAgentId: "parent-1",
+            badgeCount: 0
+        ))
+
+        // Root session opening turn (nil / empty / whitespace parentAgentId) -> UserPromptBubble
+        try checkFalse(OrbitSubagentDisplayLogic.shouldRenderUserPromptAsDelegatedDirective(
+            isProviderSubagent: false,
+            turnIndex: 0,
+            parentAgentId: nil,
+            badgeCount: 0
+        ))
+        try checkFalse(OrbitSubagentDisplayLogic.shouldRenderUserPromptAsDelegatedDirective(
+            isProviderSubagent: false,
+            turnIndex: 0,
+            parentAgentId: "   ",
+            badgeCount: 0
+        ))
+    }
+
+    func testVisibleDeliveryStatusSuppressesRoutineStates() throws {
+        try checkNil(OrbitSubagentDisplayLogic.visibleDeliveryStatus(nil))
+        try checkNil(OrbitSubagentDisplayLogic.visibleDeliveryStatus(.dispatched))
+        try checkNil(OrbitSubagentDisplayLogic.visibleDeliveryStatus(.settled))
+        try checkNil(OrbitSubagentDisplayLogic.visibleDeliveryStatusLabel(.dispatched))
+        try checkNil(OrbitSubagentDisplayLogic.visibleDeliveryStatusLabel(.settled))
+
+        let queued = OrbitSubagentDisplayLogic.visibleDeliveryStatus(.queued)
+        try checkEqual(queued, .queued)
+        try checkEqual(queued?.isFailure, false)
+        try checkEqual(OrbitSubagentDisplayLogic.visibleDeliveryStatusLabel(.queued), "Queued")
+
+        let dropped = OrbitSubagentDisplayLogic.visibleDeliveryStatus(.dropped)
+        try checkEqual(dropped, .dropped)
+        try checkEqual(dropped?.isFailure, true)
+        try checkEqual(OrbitSubagentDisplayLogic.visibleDeliveryStatusLabel(.dropped), "Canceled")
+    }
+
+    func testSanitizeDelegatedDirectiveTextUnwrapsAndFiltersNoise() throws {
+        try checkEqual(OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText("   \n  "), "")
+        try checkEqual(
+            OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText("<orbit-fleet-state>{\"hosts\":[]}</orbit-fleet-state>"),
+            ""
+        )
+        try checkEqual(
+            OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText("<orbit-fleet-delta>truncated"),
+            ""
+        )
+        try checkEqual(
+            OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(
+                "<orbit-system kind=\"direct_message\" source-agent-id=\"p1\">\nCheck &lt;auth&gt; &amp; &quot;tokens&quot;\n</orbit-system>"
+            ),
+            "Check <auth> & \"tokens\""
+        )
+        try checkEqual(
+            OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(
+                "<orbit-fleet-delta>{}</orbit-fleet-delta>\n<orbit-system kind=\"direct_message\">\n<USER_REQUEST>\nAudit header layout\n</USER_REQUEST>\n</orbit-system>"
+            ),
+            "Audit header layout"
+        )
+        try checkEqual(
+            OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText("<orbit-system kind=\"heartbeat\">\n   \n</orbit-system>"),
+            ""
+        )
+        try checkEqual(
+            OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText("Discuss <orbit-system> tag syntax in docs"),
+            "Discuss <orbit-system> tag syntax in docs"
+        )
+    }
+
     func testHeaderDisplayLogicAllStatesAndSilentWhenHealthy() throws {
         let unpaired = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(hasPairedHosts: false))
         try checkEqual(unpaired.mode, .unpaired)
@@ -1833,6 +1959,313 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkTrue(OrbitAgentLogic.isBackgroundWaitingStatusLabel("Running(background task)"))
         try checkFalse(OrbitAgentLogic.isBackgroundWaitingStatusLabel("Running smoothly"))
     }
+
+    func testStepDisplayModeLegacyFallbackAndSeedPreference() throws {
+        try checkEqual(OrbitStepDisplayMode.defaultMode, .expandActive)
+        try checkEqual(OrbitStepDisplayMode.alwaysCollapsed.rawValue, "always_collapsed")
+        try checkEqual(OrbitStepDisplayMode.expandActive.rawValue, "expand_active")
+        try checkEqual(OrbitStepDisplayMode.alwaysExpanded.rawValue, "always_expanded")
+
+        // Coalesce compatibility bridge (`false` only for `.alwaysExpanded`)
+        try checkTrue(OrbitStepDisplayMode.alwaysCollapsed.coalescesExploration)
+        try checkTrue(OrbitStepDisplayMode.expandActive.coalescesExploration)
+        try checkFalse(OrbitStepDisplayMode.alwaysExpanded.coalescesExploration)
+
+        // Legacy fallback when `stepDisplayMode` is unset / empty / invalid
+        try checkEqual(OrbitStepDisplayMode.fromStorage(rawMode: nil, legacyCoalesceExploration: nil), .expandActive)
+        try checkEqual(OrbitStepDisplayMode.fromStorage(rawMode: nil, legacyCoalesceExploration: false), .alwaysExpanded)
+        try checkEqual(OrbitStepDisplayMode.fromStorage(rawMode: nil, legacyCoalesceExploration: true), .expandActive)
+        try checkEqual(OrbitStepDisplayMode.fromStorage(rawMode: "   ", legacyCoalesceExploration: false), .alwaysExpanded)
+        try checkEqual(OrbitStepDisplayMode.fromStorage(rawMode: "unknown_mode", legacyCoalesceExploration: false), .alwaysExpanded)
+        try checkEqual(OrbitStepDisplayMode.fromStorage(rawMode: "unknown_mode", legacyCoalesceExploration: true), .expandActive)
+
+        // Explicit `stepDisplayMode` takes precedence over legacy boolean
+        try checkEqual(OrbitStepDisplayMode.fromStorage(rawMode: "always_collapsed", legacyCoalesceExploration: false), .alwaysCollapsed)
+        try checkEqual(OrbitStepDisplayMode.fromStorage(rawMode: "expand_active", legacyCoalesceExploration: false), .expandActive)
+        try checkEqual(OrbitStepDisplayMode.fromStorage(rawMode: "always_expanded", legacyCoalesceExploration: true), .alwaysExpanded)
+
+        // Seed only explicit UserDefaults values (never overwrite synced remote prefs with default)
+        let unsetSeed = OrbitStepDisplayMode.initialSeedPreference(rawMode: nil, legacyCoalesceExploration: nil)
+        try checkEqual(unsetSeed.stepDisplayMode, nil)
+        try checkEqual(unsetSeed.legacyCoalesceExploration, nil)
+
+        let legacyFalseSeed = OrbitStepDisplayMode.initialSeedPreference(rawMode: nil, legacyCoalesceExploration: false)
+        try checkEqual(legacyFalseSeed.stepDisplayMode, nil)
+        try checkEqual(legacyFalseSeed.legacyCoalesceExploration, false)
+
+        let legacyTrueSeed = OrbitStepDisplayMode.initialSeedPreference(rawMode: nil, legacyCoalesceExploration: true)
+        try checkEqual(legacyTrueSeed.stepDisplayMode, nil)
+        try checkEqual(legacyTrueSeed.legacyCoalesceExploration, true)
+
+        let explicitSeed = OrbitStepDisplayMode.initialSeedPreference(rawMode: "always_collapsed", legacyCoalesceExploration: true)
+        try checkEqual(explicitSeed.stepDisplayMode, .alwaysCollapsed)
+        try checkEqual(explicitSeed.legacyCoalesceExploration, nil)
+    }
+
+    func testStepGroupOuterExpansionModesOverridesAndTrailingFailure() throws {
+        // Auto-expand candidate eligibility: ONLY trailing active outer group in latest turn under `.expandActive`
+        try checkTrue(OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+            stepDisplayMode: .expandActive,
+            isLiveActive: true,
+            hasFollowingContent: false,
+            isLastVisibleSegment: true,
+            isLastTurn: true,
+            itemCount: 2
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+            stepDisplayMode: .alwaysCollapsed,
+            isLiveActive: true,
+            hasFollowingContent: false,
+            isLastVisibleSegment: true,
+            isLastTurn: true,
+            itemCount: 2
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+            stepDisplayMode: .alwaysExpanded,
+            isLiveActive: true,
+            hasFollowingContent: false,
+            isLastVisibleSegment: true,
+            isLastTurn: true,
+            itemCount: 2
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+            stepDisplayMode: .expandActive,
+            isLiveActive: false,
+            hasFollowingContent: false,
+            isLastVisibleSegment: true,
+            isLastTurn: true,
+            itemCount: 2
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+            stepDisplayMode: .expandActive,
+            isLiveActive: true,
+            hasFollowingContent: true,
+            isLastVisibleSegment: true,
+            isLastTurn: true,
+            itemCount: 2
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+            stepDisplayMode: .expandActive,
+            isLiveActive: true,
+            hasFollowingContent: false,
+            isLastVisibleSegment: false,
+            isLastTurn: true,
+            itemCount: 2
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+            stepDisplayMode: .expandActive,
+            isLiveActive: true,
+            hasFollowingContent: false,
+            isLastVisibleSegment: true,
+            isLastTurn: false,
+            itemCount: 2
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+            stepDisplayMode: .expandActive,
+            isLiveActive: true,
+            hasFollowingContent: false,
+            isLastVisibleSegment: true,
+            isLastTurn: true,
+            itemCount: 0
+        ))
+
+        // Mode defaults when `userExpanded == nil`
+        try checkFalse(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .alwaysCollapsed,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .expandActive,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false
+        ))
+        try checkTrue(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .expandActive,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false,
+            isAutoExpandCandidate: true,
+            holdingAutoCollapse: false
+        ))
+        try checkTrue(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .expandActive,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: true
+        ))
+        try checkTrue(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .alwaysExpanded,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false
+        ))
+
+        // Trailing unrecovered failure keeps outer group open unless user explicitly collapsed it
+        try checkTrue(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .alwaysCollapsed,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: true,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false
+        ))
+        try checkTrue(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .expandActive,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: true,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .expandActive,
+            userExpanded: false,
+            keepOpenForTrailingFailure: true,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false
+        ))
+
+        // Manual user override ALWAYS wins over automatic modes and debounce hold
+        try checkTrue(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .alwaysCollapsed,
+            userExpanded: true,
+            keepOpenForTrailingFailure: false,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .expandActive,
+            userExpanded: false,
+            keepOpenForTrailingFailure: false,
+            isAutoExpandCandidate: true,
+            holdingAutoCollapse: true
+        ))
+        try checkFalse(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .alwaysExpanded,
+            userExpanded: false,
+            keepOpenForTrailingFailure: false,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false
+        ))
+        try checkTrue(OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: .alwaysCollapsed,
+            userExpanded: false,
+            keepOpenForTrailingFailure: false,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false,
+            forceExpanded: true
+        ))
+    }
+
+    func testStepGroupAutoCollapseHoldStateTransitionsAndRecycling() throws {
+        try checkEqual(OrbitStepGroupExpansionLogic.autoCollapseDelayMs, 300)
+        try checkEqual(OrbitStepGroupExpansionLogic.autoCollapseDelayNanoseconds, 300_000_000)
+
+        // Settled group on initial appear never enters cooldown (`0ms` collapsed)
+        let settledInitial = OrbitStepAutoCollapseHoldState(
+            scopeKey: "grp::1",
+            mode: .expandActive,
+            wasCandidate: false,
+            holding: false
+        )
+        let settledNext = OrbitStepGroupExpansionLogic.advanceHoldState(
+            settledInitial,
+            scopeKey: "grp::1",
+            mode: .expandActive,
+            isAutoExpandCandidate: false,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false
+        )
+        try checkFalse(settledNext.holding)
+
+        // Active trailing candidate -> settled enters 300ms hold
+        let active = OrbitStepAutoCollapseHoldState(
+            scopeKey: "grp::1",
+            mode: .expandActive,
+            wasCandidate: true,
+            holding: false
+        )
+        let cooling = OrbitStepGroupExpansionLogic.advanceHoldState(
+            active,
+            scopeKey: "grp::1",
+            mode: .expandActive,
+            isAutoExpandCandidate: false,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false
+        )
+        try checkTrue(cooling.holding)
+        try checkFalse(cooling.wasCandidate)
+
+        // Returning to active candidate within 300ms cancels hold with zero flicker
+        let reactivated = OrbitStepGroupExpansionLogic.advanceHoldState(
+            cooling,
+            scopeKey: "grp::1",
+            mode: .expandActive,
+            isAutoExpandCandidate: true,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false
+        )
+        try checkFalse(reactivated.holding)
+        try checkTrue(reactivated.wasCandidate)
+
+        // Switching mode in Settings clears hold immediately (`0ms`)
+        let switchedMode = OrbitStepGroupExpansionLogic.advanceHoldState(
+            cooling,
+            scopeKey: "grp::1",
+            mode: .alwaysCollapsed,
+            isAutoExpandCandidate: false,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false
+        )
+        try checkFalse(switchedMode.holding)
+
+        let activeSwitchedMode = OrbitStepGroupExpansionLogic.advanceHoldState(
+            active,
+            scopeKey: "grp::1",
+            mode: .alwaysCollapsed,
+            isAutoExpandCandidate: false,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false
+        )
+        try checkFalse(activeSwitchedMode.holding)
+
+        // View recycling to a different groupId resets hold immediately (`0ms`)
+        let recycled = OrbitStepGroupExpansionLogic.advanceHoldState(
+            active,
+            scopeKey: "grp::2",
+            mode: .expandActive,
+            isAutoExpandCandidate: false,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: false
+        )
+        try checkFalse(recycled.holding)
+        try checkEqual(recycled.scopeKey, "grp::2")
+
+        // Manual override or trailing failure during cooldown clears hold immediately
+        let overriddenDuringCooldown = OrbitStepGroupExpansionLogic.advanceHoldState(
+            cooling,
+            scopeKey: "grp::1",
+            mode: .expandActive,
+            isAutoExpandCandidate: false,
+            userExpanded: false,
+            keepOpenForTrailingFailure: false
+        )
+        try checkFalse(overriddenDuringCooldown.holding)
+
+        let failedOnSettle = OrbitStepGroupExpansionLogic.advanceHoldState(
+            active,
+            scopeKey: "grp::1",
+            mode: .expandActive,
+            isAutoExpandCandidate: false,
+            userExpanded: nil,
+            keepOpenForTrailingFailure: true
+        )
+        try checkFalse(failedOnSettle.holding)
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -1908,12 +2341,19 @@ enum OrbitLogicCliMain {
             ("testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering", suite.testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering),
             ("testFullMentionTokenReplacementAtMidTokenCaret", suite.testFullMentionTokenReplacementAtMidTokenCaret),
             ("testSubagentDisplayLogicProjectedPromptAndSanitization", suite.testSubagentDisplayLogicProjectedPromptAndSanitization),
+            ("testDelegatedDirectiveLongBoundaryThresholds", suite.testDelegatedDirectiveLongBoundaryThresholds),
+            ("testShouldRenderUserPromptAsDelegatedDirectiveRules", suite.testShouldRenderUserPromptAsDelegatedDirectiveRules),
+            ("testVisibleDeliveryStatusSuppressesRoutineStates", suite.testVisibleDeliveryStatusSuppressesRoutineStates),
+            ("testSanitizeDelegatedDirectiveTextUnwrapsAndFiltersNoise", suite.testSanitizeDelegatedDirectiveTextUnwrapsAndFiltersNoise),
             ("testHeaderDisplayLogicAllStatesAndSilentWhenHealthy", suite.testHeaderDisplayLogicAllStatesAndSilentWhenHealthy),
             ("testHostLabelCompactionLocalStrippingAndPreservation", suite.testHostLabelCompactionLocalStrippingAndPreservation),
             ("testHostLabelCollisionDisambiguation", suite.testHostLabelCollisionDisambiguation),
             ("testDrawerGestureArbitrationOpenCloseRtlAndSafeEdge", suite.testDrawerGestureArbitrationOpenCloseRtlAndSafeEdge),
             ("testContextOccupancyLogicTiersRoundingSymbolsAndTokens", suite.testContextOccupancyLogicTiersRoundingSymbolsAndTokens),
             ("testMathFormatterPrefixCommandsAndUnicodePlanExtractionSafety", suite.testMathFormatterPrefixCommandsAndUnicodePlanExtractionSafety),
+            ("testStepDisplayModeLegacyFallbackAndSeedPreference", suite.testStepDisplayModeLegacyFallbackAndSeedPreference),
+            ("testStepGroupOuterExpansionModesOverridesAndTrailingFailure", suite.testStepGroupOuterExpansionModesOverridesAndTrailingFailure),
+            ("testStepGroupAutoCollapseHoldStateTransitionsAndRecycling", suite.testStepGroupAutoCollapseHoldStateTransitionsAndRecycling),
         ]
 
         var passed = 0

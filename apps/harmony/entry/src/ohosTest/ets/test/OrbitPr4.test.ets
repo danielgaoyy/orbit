@@ -389,8 +389,32 @@ class FakeOrbitCoreBridgeForStore extends OrbitCoreBridge {
     this.openedTimelines.push(`${hostId}::${agentId}`);
   }
 
+  public override async openAgentTimelineAsync(hostId: string, agentId: string): Promise<boolean> {
+    this.openAgentTimeline(hostId, agentId);
+    return true;
+  }
+
+  public override async prewarmAgentTimelineAsync(
+    _hostId: string,
+    _agentId: string,
+    _fetchRemote: boolean,
+    _warmStageCache: boolean
+  ): Promise<boolean> {
+    return false;
+  }
+
   public override openProviderSubagentTimeline(hostId: string, parentAgentId: string, subagentId: string): void {
     this.openedProviderTimelines.push(`${hostId}::${parentAgentId}::${subagentId}`);
+  }
+
+  public override prewarmProviderSubagentTimeline(
+    hostId: string,
+    parentAgentId: string,
+    subagentId: string,
+    _onlyIfEmpty: boolean
+  ): boolean {
+    this.openedProviderTimelines.push(`${hostId}::${parentAgentId}::${subagentId}`);
+    return false;
   }
 
   public override providerSubagentTurnsJson(

@@ -240,6 +240,7 @@ export class OrbitHarmonyCore {
   listSyncedComposerDraftsJson(hostId: string): string;
   debugReplayStageDeltasJson(hostId: string, agentId: string, framesJson: string): void;
   markAgentRead(hostId: string, agentId: string): void;
+  prewarmProviderSubagentTimeline(hostId: string, parentAgentId: string, subagentId: string, onlyIfEmpty: boolean): boolean;
   providerSubagentTurnsJson(hostId: string, parentAgentId: string, subagentId: string, fallbackPrompt?: string | null): string;
   getUiPreferencesJson(): string;
   updateUiPreferencesJson(patchJson: string): string;
@@ -301,5 +302,7 @@ export class OrbitHarmonyCore {
   agentStageTurnsSliceJsonAsync(hostId: string, agentId: string, startTurnIndex: number, count: number): Promise<string>;
   agentStagePrependDeltaJsonAsync(reqJson: string): Promise<string>;
   loadOlderAgentTimelineAsync(hostId: string, agentId: string, limitEvents: number): Promise<boolean>;
+  openAgentTimelineAsync(hostId: string, agentId: string): Promise<boolean>;
+  prewarmAgentTimelineAsync(hostId: string, agentId: string, fetchRemote: boolean, warmStageCache: boolean): Promise<boolean>;
 }
 export { OrbitHarmonyCore as OhosOrbitCore };

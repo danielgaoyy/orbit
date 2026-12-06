@@ -854,6 +854,16 @@ export const ja: MessageDictionary = {
   "settings.collapseExploration": "思考とツール呼び出しを折りたたむ",
   "settings.collapseExplorationDesc":
     "思考過程とツール呼び出しを 1 行のライブ要約に集約します。クリックでいつでも展開できます。",
+  "settings.stepDisplay": "ステップの表示",
+  "settings.stepDisplayDesc":
+    "思考とツールステップグループ外枠の展開方法を制御します。以前の手順や各詳細は折りたたまれたままになります。",
+  "settings.stepDisplayCollapsed": "常に折りたたむ",
+  "settings.stepDisplayCollapsedDesc": "未回復のエラーがある場合を除き、すべて折りたたみます。",
+  "settings.stepDisplayActive": "実行中のみ",
+  "settings.stepDisplayActiveDesc":
+    "最新の実行中グループのみ展開し、完了または本文出力時に自動で折りたたみます。",
+  "settings.stepDisplayExpanded": "常に展開",
+  "settings.stepDisplayExpandedDesc": "すべてのターンで外枠のステップグループを展開します。",
   "settings.externalEditor": "外部エディタ",
   "settings.externalEditorDesc": "{mod}O で開くデフォルトのエディタ。",
   "settings.noEditorsFound": "エディタが見つかりません",
@@ -1715,6 +1725,9 @@ export const ja: MessageDictionary = {
   "stage.delegatedDirective": "委任ディレクティブ",
   "stage.showFullDirective": "ディレクティブをすべて表示",
   "stage.hideFullDirective": "ディレクティブを折りたたむ",
+  "stage.deliveryQueued": "待機中",
+  "stage.deliveryDropped": "破棄",
+  "stage.deliveryFailed": "配信失敗",
   "stage.waitingForSubagent": "サブエージェントを待機中",
   "stage.waitingForSubagents": "{count} 件のサブエージェントを待機中",
   "stage.waitedForSubagent": "サブエージェントの完了を待機しました",

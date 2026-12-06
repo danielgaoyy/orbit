@@ -987,7 +987,6 @@ struct OrbitSidebarConversationRow {
               return;
             }
             dismissHarmonyKeyboard(this.getUIContext());
-            this.store.triggerHapticPreset('selection');
             this.store.selectAgentOnHost(this.conv.host_id, this.conv.agent.agent_id, true);
           }
         })

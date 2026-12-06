@@ -142,6 +142,7 @@ import uniffi.orbit_ffi_uniffi.FfiHostRouteMode
 import uniffi.orbit_ffi_uniffi.FfiProviderQuota
 import uniffi.orbit_ffi_uniffi.FfiPushRegistrationStatus
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
+import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
 import kotlin.math.roundToInt
 
 // ---------------------------------------------------------------------------
@@ -272,6 +273,20 @@ internal val ORBIT_SETTINGS_SEARCH_CATALOG: List<SettingsSearchEntry> = listOf(
         groupZh = "偏好设置",
         groupJa = "環境設定",
         keywords = "appearance theme mode system light dark color scheme 外观 主题 深色 浅色 跟随系统 外観 テーマ ダーク ライト システム",
+    ),
+    SettingsSearchEntry(
+        id = "pref_step_display",
+        group = SettingsGroupId.PREFERENCES,
+        destination = SettingsDestination.APPEARANCE,
+        focusKey = "step_display",
+        requiresHost = false,
+        titleEn = "Step display",
+        titleZh = "步骤展示方式",
+        titleJa = "ステップの表示",
+        groupEn = "Preferences",
+        groupZh = "偏好设置",
+        groupJa = "環境設定",
+        keywords = "step display steps thinking tool group expand collapse active only always collapsed expanded coalesce exploration 步骤 展示方式 展开 折叠 思考 工具 仅展开当前 始终折叠 始终展开 ステップ 表示 思考 ツール 展開 折りたたむ 実行中のみ 常に展開 常に折りたたむ",
     ),
     SettingsSearchEntry(
         id = "pref_notifications",
@@ -577,6 +592,7 @@ private fun settingsUiStateFlow(store: OrbitAndroidStore): Flow<OrbitUiState> =
             old.guardianSnapshot == new.guardianSnapshot &&
             old.permissionRules == new.permissionRules &&
             old.localDaemonUri == new.localDaemonUri &&
+            old.stepDisplayMode == new.stepDisplayMode &&
             old.lastError == new.lastError
     }
 
@@ -715,12 +731,14 @@ internal fun OrbitSettingsPullRefreshContainer(
 fun SettingsSheet(
     onRouter: () -> Unit,
     appearanceMode: OrbitAppearanceMode,
+    stepDisplayMode: FfiStepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
     hosts: List<FfiHostCard>,
     selectedHostId: String?,
     quotas: List<FfiProviderQuota>,
     cloudSyncStatus: FfiCloudSyncStatus? = null,
     pushRegistrationStatus: FfiPushRegistrationStatus? = null,
     onSelectAppearance: (OrbitAppearanceMode) -> Unit,
+    onSelectStepDisplayMode: ((FfiStepDisplayMode) -> Unit)? = null,
     onSelectHost: (String) -> Unit,
     onOpenPairHost: () -> Unit,
     onOpenCloudSync: () -> Unit = {},
@@ -756,6 +774,7 @@ fun SettingsSheet(
     val effectiveSelectedHostId = liveUi?.selectedHostId ?: selectedHostId
     val effectiveCloudSyncStatus = liveUi?.cloudSyncStatus ?: cloudSyncStatus
     val effectiveQuotas = liveUi?.hostDetail?.quotas ?: quotas
+    val effectiveStepDisplayMode = liveUi?.stepDisplayMode ?: stepDisplayMode
 
     var targetHostId by remember {
         mutableStateOf(effectiveSelectedHostId ?: effectiveHosts.firstOrNull()?.hostId.orEmpty())
@@ -887,6 +906,7 @@ fun SettingsSheet(
                 SettingsDestination.ROOT -> {
                     SettingsRootScreen(
                         appearanceMode = appearanceMode,
+                        stepDisplayMode = effectiveStepDisplayMode,
                         hosts = effectiveHosts,
                         resolvedHostId = resolvedHostId,
                         cloudSyncStatus = effectiveCloudSyncStatus,
@@ -939,7 +959,16 @@ fun SettingsSheet(
                 SettingsDestination.APPEARANCE -> {
                     SettingsAppearanceSubpage(
                         appearanceMode = appearanceMode,
+                        stepDisplayMode = effectiveStepDisplayMode,
+                        focusKey = route.focusKey,
                         onSelectAppearance = onSelectAppearance,
+                        onSelectStepDisplayMode = { mode ->
+                            if (onSelectStepDisplayMode != null) {
+                                onSelectStepDisplayMode(mode)
+                            } else {
+                                store?.setStepDisplayMode(mode)
+                            }
+                        },
                         onBack = { popOrClose() },
                     )
                 }
@@ -1136,6 +1165,7 @@ fun SettingsSheet(
 @Composable
 private fun SettingsRootScreen(
     appearanceMode: OrbitAppearanceMode,
+    stepDisplayMode: FfiStepDisplayMode,
     hosts: List<FfiHostCard>,
     resolvedHostId: String,
     cloudSyncStatus: FfiCloudSyncStatus?,
@@ -1161,11 +1191,17 @@ private fun SettingsRootScreen(
     }
     val searchHits = remember(searchQuery) { searchOrbitSettings(searchQuery) }
 
-    val appearanceSummary = when (appearanceMode) {
+    val themeSummary = when (appearanceMode) {
         OrbitAppearanceMode.SYSTEM -> stringResource(R.string.w2_settings_appearance_system)
         OrbitAppearanceMode.LIGHT -> stringResource(R.string.w2_settings_appearance_light)
         OrbitAppearanceMode.DARK -> stringResource(R.string.w2_settings_appearance_dark)
     }
+    val stepDisplaySummary = when (stepDisplayMode) {
+        FfiStepDisplayMode.ALWAYS_COLLAPSED -> stringResource(R.string.w2_settings_step_display_always_collapsed)
+        FfiStepDisplayMode.EXPAND_ACTIVE -> stringResource(R.string.w2_settings_step_display_expand_active)
+        FfiStepDisplayMode.ALWAYS_EXPANDED -> stringResource(R.string.w2_settings_step_display_always_expanded)
+    }
+    val appearanceSummary = "$themeSummary · $stepDisplaySummary"
 
     val savedDefaultModeOverride by OrbitDefaultPermissionModeFlow.collectAsStateWithLifecycle()
     val normalizedDefaultMode = remember(savedDefaultModeOverride, liveUi?.composer?.mode, context) {
@@ -1931,6 +1967,7 @@ internal fun OrbitSettingsChoiceRow(
     selected: Boolean,
     onClick: () -> Unit,
     subtitle: String? = null,
+    subtitleMaxLines: Int = 2,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -1964,7 +2001,7 @@ internal fun OrbitSettingsChoiceRow(
                     text = subtitle,
                     style = typography.meta,
                     color = colors.fgTertiary,
-                    maxLines = 2,
+                    maxLines = subtitleMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

@@ -364,6 +364,7 @@ export interface OrbitCrossSliceActions {
   setFontChoice(slot: FontSlot, id: string, custom?: string | null): void;
   applyUiZoomState(state: Pick<UiZoomState, "zoom_percent">): void;
   setActiveTurnSendBehavior(behavior: ActiveTurnSendBehavior): void;
+  setStepDisplayMode(mode: "always_collapsed" | "expand_active" | "always_expanded"): void;
   inspectGitRepos(
     hostId: string,
     path: string,

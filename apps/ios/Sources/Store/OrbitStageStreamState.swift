@@ -91,7 +91,7 @@ public final class OrbitStageStreamState: ObservableObject {
         var isLatestTurnActive = false
         var agentStatusLabel: String?
         var hasLiveBackgroundTasks = false
-        var coalesceExploration = true
+        var stepDisplayMode: OrbitStepDisplayMode = .defaultMode
         var isPersonalAgentSession = false
     }
     private var projectionOptions = ProjectionOptions()
@@ -102,14 +102,14 @@ public final class OrbitStageStreamState: ObservableObject {
         isLatestTurnActive: Bool,
         agentStatusLabel: String?,
         hasLiveBackgroundTasks: Bool,
-        coalesceExploration: Bool,
+        stepDisplayMode: OrbitStepDisplayMode,
         isPersonalAgentSession: Bool
     ) {
         projectionOptions = ProjectionOptions(
             isLatestTurnActive: isLatestTurnActive,
             agentStatusLabel: agentStatusLabel,
             hasLiveBackgroundTasks: hasLiveBackgroundTasks,
-            coalesceExploration: coalesceExploration,
+            stepDisplayMode: stepDisplayMode,
             isPersonalAgentSession: isPersonalAgentSession
         )
     }
@@ -118,14 +118,14 @@ public final class OrbitStageStreamState: ObservableObject {
         isLatestTurnActive: Bool,
         agentStatusLabel: String?,
         hasLiveBackgroundTasks: Bool,
-        coalesceExploration: Bool,
+        stepDisplayMode: OrbitStepDisplayMode,
         isPersonalAgentSession: Bool
     ) {
         let options = ProjectionOptions(
             isLatestTurnActive: isLatestTurnActive,
             agentStatusLabel: agentStatusLabel,
             hasLiveBackgroundTasks: hasLiveBackgroundTasks,
-            coalesceExploration: coalesceExploration,
+            stepDisplayMode: stepDisplayMode,
             isPersonalAgentSession: isPersonalAgentSession
         )
         guard options != projectionOptions || lastFlattenedOptions != options else { return }
@@ -186,7 +186,7 @@ public final class OrbitStageStreamState: ObservableObject {
             isLatestTurnActive: options.isLatestTurnActive,
             agentStatusLabel: options.agentStatusLabel,
             hasLiveBackgroundTasks: options.hasLiveBackgroundTasks,
-            coalesceExploration: options.coalesceExploration,
+            stepDisplayMode: options.stepDisplayMode,
             isPersonalAgentSession: options.isPersonalAgentSession
         )
     }
@@ -693,7 +693,7 @@ extension OrbitIosStore {
                     isLatestTurnActive: running,
                     agentStatusLabel: running ? card?.statusLabel : nil,
                     hasLiveBackgroundTasks: running && !stage.insights.backgroundTasks.isEmpty,
-                    coalesceExploration: coalesceExploration,
+                    stepDisplayMode: stepDisplayMode,
                     isPersonalAgentSession: selectedAgentId != nil && card?.isPersonalRouter == true
                 )
                 let added = stageState.applyPrependedTurnSlice(slice, newWindowStart: start, hostId: hostId)
@@ -756,7 +756,7 @@ extension OrbitIosStore {
                 isLatestTurnActive: projectedRunning,
                 agentStatusLabel: projectedRunning ? projectionCard?.statusLabel : nil,
                 hasLiveBackgroundTasks: projectedRunning && !nextInsights.backgroundTasks.isEmpty,
-                coalesceExploration: coalesceExploration,
+                stepDisplayMode: stepDisplayMode,
                 isPersonalAgentSession: selectedAgentId != nil && projectionCard?.isPersonalRouter == true
             )
             switch stageState.applyPrependDelta(delta, hostId: hostId) {

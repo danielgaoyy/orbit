@@ -105,7 +105,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 Rust 质量任务通过 `bash scripts/check-ohos-dts-sync.sh --print-count` 核对 N-API 声明。脚本先读 crate 根文件，再按路径字典序读取 `src/napi/**/*.rs`。同一类重名或签名漂移会导致失败。修改导出后使用 `--write` 重新生成声明。
 
-[HarmonyOS PR Build](../../.github/workflows/harmony-ci.yml)（Job `harmony-build`）在鸿蒙相关 PR 上依次执行：N-API 声明同步（`bash scripts/check-ohos-dts-sync.sh --print-count`，当前基线 **301** 导出）、Rust DTO fixture 可再生性（`export_dto_fixtures --check`）与 ArkTS 契约比对（`node scripts/check-harmony-dto-contract.mjs`，**29** 份 fixture 覆盖 **28** 个接口）、三项 HarmonyOS 资源与文案门禁（均运行于 Node 24）及 500 帧宿主回放测试（`cargo test -p orbit-ffi-ohos --features perf-hooks --test stage_replay`），随后交叉编译 `x86_64` `.so` 并组装 unsigned debug HAP（`entry@default`）。工具链沿用 Release 的 Temurin 17 与 API 26（26.0.0.821），关闭 SDK 缓存。该任务独立显示结果，稳定运行两周后再评估纳入 Ruleset。
+[HarmonyOS PR Build](../../.github/workflows/harmony-ci.yml)（Job `harmony-build`）在鸿蒙相关 PR 上依次执行：N-API 声明同步（`bash scripts/check-ohos-dts-sync.sh --print-count`，当前基线 **304** 导出）、Rust DTO fixture 可再生性（`export_dto_fixtures --check`）与 ArkTS 契约比对（`node scripts/check-harmony-dto-contract.mjs`，**29** 份 fixture 覆盖 **28** 个接口）、三项 HarmonyOS 资源与文案门禁（均运行于 Node 24）及 500 帧宿主回放测试（`cargo test -p orbit-ffi-ohos --features perf-hooks --test stage_replay`），随后交叉编译 `x86_64` `.so` 并组装 unsigned debug HAP（`entry@default`）。工具链沿用 Release 的 Temurin 17 与 API 26（26.0.0.821），关闭 SDK 缓存。该任务独立显示结果，稳定运行两周后再评估纳入 Ruleset。
 
 ### 任务路由、QA 契约与多账号切换端到端验证
 

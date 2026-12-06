@@ -713,28 +713,37 @@ export const RelativeTimestampPill = memo(function RelativeTimestampPill({
  *   expand, and click outside while expanded to collapse back.
  * - Quiet bottom-right hover toolbar (`timestamp` + `Copy` + `Undo to this point`) with zero layout shift.
  */
+const NOOP_HOLD_VIEWPORT: ViewportAnchorHoldFn = (_anchor, apply) => apply();
+const NOOP_PREVIEW_IMAGE = (_img: PromptImagePreviewTarget) => {};
+
 export const UserPromptBubble = memo(function UserPromptBubble({
   item,
   hostId,
   agentId,
   cwd,
-  holdViewport,
+  holdViewport = NOOP_HOLD_VIEWPORT,
   animateEntrance = false,
   source,
+  fallbackSourceLabel,
+  deliveryStatus,
+  wrapperSlot,
   onSelectSource,
   onRequestRewind,
-  onPreviewImage,
+  onPreviewImage = NOOP_PREVIEW_IMAGE,
 }: {
   item: Extract<TimelineItemView, { item_type: "user_prompt" | "agent_message" }>;
   hostId: string;
   agentId: string;
   cwd?: string;
-  holdViewport: ViewportAnchorHoldFn;
+  holdViewport?: ViewportAnchorHoldFn;
   animateEntrance?: boolean;
   source?: PromptSourceMeta | null;
+  fallbackSourceLabel?: string;
+  deliveryStatus?: string | null;
+  wrapperSlot?: string;
   onSelectSource?: (targetHostId: string, targetAgentId: string) => void;
   onRequestRewind?: (seq: number, promptText: string, badges: readonly PromptBadge[]) => void;
-  onPreviewImage: (img: PromptImagePreviewTarget) => void;
+  onPreviewImage?: (img: PromptImagePreviewTarget) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
@@ -859,7 +868,28 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 
   const sourceLabel = sourceDisplayName
     ? t("stage.fromSource", { source: sourceDisplayName })
-    : "";
+    : (fallbackSourceLabel ?? "");
+  const rawDeliveryStatus =
+    deliveryStatus !== undefined
+      ? deliveryStatus
+      : item.item_type === "agent_message"
+        ? item.delivery_status
+        : null;
+  const visibleDelivery =
+    rawDeliveryStatus === "queued" ||
+    rawDeliveryStatus === "dropped" ||
+    rawDeliveryStatus === "failed"
+      ? rawDeliveryStatus
+      : null;
+  const isDeliveryFailure = visibleDelivery === "dropped" || visibleDelivery === "failed";
+  const deliveryLabel =
+    visibleDelivery === "queued"
+      ? t("stage.deliveryQueued")
+      : visibleDelivery === "dropped"
+        ? t("stage.deliveryDropped")
+        : visibleDelivery === "failed"
+          ? t("stage.deliveryFailed")
+          : null;
   const canJumpToSource = Boolean(
     sourceAgentId &&
       resolvedSourceHostId &&
@@ -878,6 +908,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 
   const canRenderPrecomputedBlocks = useMemo(() => {
     if (sanitizedLegacy || !item.blocks || item.blocks.length === 0) return false;
+    if (item.item_type === "agent_message" && cleanText !== item.text.trim()) return false;
     const firstBlock = item.blocks[0];
     if (firstBlock?.kind === "paragraph") {
       const firstSpanText = firstBlock.spans[0]?.text?.trimStart() ?? "";
@@ -886,7 +917,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
       }
     }
     return true;
-  }, [sanitizedLegacy, item.blocks]);
+  }, [sanitizedLegacy, item.blocks, item.item_type, item.text, cleanText]);
 
   const conversationFontSize = useOrbitSelector((s) => s.conversationFontSize);
   const previewMaxPx = useMemo(
@@ -984,39 +1015,66 @@ export const UserPromptBubble = memo(function UserPromptBubble({
     return null;
   }
 
-  const SourceIcon = isPersonalSource ? Bot : MessageSquareText;
+  const SourceIcon = isDeliveryFailure
+    ? AlertTriangle
+    : isPersonalSource
+      ? Bot
+      : MessageSquareText;
 
   return (
     <div
+      data-slot={wrapperSlot}
       className={cn(
         "group/user flex flex-col items-end",
         animateEntrance && "orbit-bubble-enter",
       )}
     >
-      {sourceLabel && (
+      {(sourceLabel || deliveryLabel) && (
         <div
           ref={sourceRef}
-          className="mb-1 flex max-w-[80%] items-center justify-end pr-2 select-none"
+          className="mb-1 flex max-w-[80%] items-center justify-end gap-1.5 pr-2 select-none"
         >
-          {canJumpToSource ? (
-            <button
-              type="button"
-              data-slot="prompt-source"
-              title={t("stage.openSourceSession", { source: sourceDisplayName })}
-              onClick={handleJumpToSource}
-              className="group/src text-ink-tertiary hover:text-ink-primary inline-flex max-w-full cursor-pointer items-center gap-1 rounded-[6px] px-1 py-0.5 text-[11px] leading-tight transition-colors"
-            >
-              <SourceIcon className="size-3 shrink-0 stroke-[1.75] opacity-75" />
-              <span className="truncate font-medium">{sourceLabel}</span>
-              <ArrowUpRight className="size-2.5 shrink-0 opacity-60 transition-transform duration-150 group-hover/src:translate-x-[0.5px] group-hover/src:-translate-y-[0.5px] group-hover/src:opacity-100" />
-            </button>
-          ) : (
+          {sourceLabel &&
+            (canJumpToSource ? (
+              <button
+                type="button"
+                data-slot="prompt-source"
+                title={t("stage.openSourceSession", { source: sourceDisplayName })}
+                onClick={handleJumpToSource}
+                className="group/src text-ink-tertiary hover:text-ink-primary inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-[6px] px-1 py-0.5 text-[11px] leading-tight transition-colors"
+              >
+                <SourceIcon
+                  className={cn(
+                    "size-3 shrink-0 stroke-[1.75]",
+                    isDeliveryFailure ? "text-signal-danger" : "opacity-75",
+                  )}
+                />
+                <span className="truncate font-medium">{sourceLabel}</span>
+                <ArrowUpRight className="size-2.5 shrink-0 opacity-60 transition-transform duration-150 group-hover/src:translate-x-[0.5px] group-hover/src:-translate-y-[0.5px] group-hover/src:opacity-100" />
+              </button>
+            ) : (
+              <span
+                data-slot="prompt-source"
+                className="text-ink-muted inline-flex min-w-0 max-w-full items-center gap-1 px-1 py-0.5 text-[11px] leading-tight"
+              >
+                <SourceIcon
+                  className={cn(
+                    "size-3 shrink-0 stroke-[1.75]",
+                    isDeliveryFailure ? "text-signal-danger" : "opacity-70",
+                  )}
+                />
+                <span className="truncate font-medium">{sourceLabel}</span>
+              </span>
+            ))}
+          {deliveryLabel && (
             <span
-              data-slot="prompt-source"
-              className="text-ink-muted inline-flex max-w-full items-center gap-1 px-1 py-0.5 text-[11px] leading-tight"
+              data-slot="directive-delivery-status"
+              className={cn(
+                "shrink-0 text-[11px] leading-tight font-medium",
+                isDeliveryFailure ? "text-signal-danger" : "text-signal-warning",
+              )}
             >
-              <SourceIcon className="size-3 shrink-0 stroke-[1.75] opacity-70" />
-              <span className="truncate font-medium">{sourceLabel}</span>
+              {deliveryLabel}
             </span>
           )}
         </div>

@@ -1444,6 +1444,29 @@ export interface FleetSidebarDto {
   pinned_conversations: SidebarConversationDto[];
 }
 
+export type StepDisplayMode = 'always_collapsed' | 'expand_active' | 'always_expanded';
+
+export function normalizeStepDisplayMode(raw: string | null | undefined): StepDisplayMode | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const clean = raw.trim().toLowerCase();
+  if (clean === 'always_collapsed' || clean === 'alwayscollapsed' || clean === 'collapsed') {
+    return 'always_collapsed';
+  }
+  if (clean === 'expand_active' || clean === 'expandactive' || clean === 'active' || clean === 'auto') {
+    return 'expand_active';
+  }
+  if (clean === 'always_expanded' || clean === 'alwaysexpanded' || clean === 'expanded') {
+    return 'always_expanded';
+  }
+  return null;
+}
+
+export function stepDisplayModeCoalesces(mode: StepDisplayMode): boolean {
+  return mode !== 'always_expanded';
+}
+
 export interface ClientUiPreferencesDto {
   revision: number;
   updated_at_ms: number;
@@ -1454,6 +1477,7 @@ export interface ClientUiPreferencesDto {
   hidden_project_keys: string[];
   thread_manual_order: Record<string, string[]>;
   active_turn_send_behavior: string;
+  step_display_mode?: string;
   coalesce_exploration: boolean;
   default_session_mode: string;
   default_provider?: string | null;

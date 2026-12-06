@@ -88,6 +88,7 @@ export class OrbitStageRow {
   // Step-group precomputed display metadata (zero recomputation inside build())
   @Trace stepDisclosureMode: string = 'activity'; // 'worked' | 'activity'
   @Trace stepIsActive: boolean = false;
+  @Trace stepIsTrailingLatest: boolean = false;
   @Trace stepAutoOpenForError: boolean = false;
   @Trace stepUnrecoveredFailureCount: number = 0;
   @Trace stepWorkSummaryLabel: string = '';
@@ -152,6 +153,9 @@ export class OrbitStageRow {
       }
       if (this.stepIsActive !== other.stepIsActive) {
         this.stepIsActive = other.stepIsActive;
+      }
+      if (this.stepIsTrailingLatest !== other.stepIsTrailingLatest) {
+        this.stepIsTrailingLatest = other.stepIsTrailingLatest;
       }
       if (this.stepAutoOpenForError !== other.stepAutoOpenForError) {
         this.stepAutoOpenForError = other.stepAutoOpenForError;
@@ -571,6 +575,7 @@ export function projectTurnToStageRows(
       stepRow.stepItems = combinedWorked;
       stepRow.stepFoldHint = turn.foldHint;
       stepRow.stepIsActive = false;
+      stepRow.stepIsTrailingLatest = false;
       stepRow.stepUnrecoveredFailureCount = failCount;
       stepRow.stepAutoOpenForError = turn.hasUnrecoveredError && failCount > 0;
       stepRow.stepWorkSummaryLabel = turn.workSummaryLabel;
@@ -600,6 +605,7 @@ export function projectTurnToStageRows(
         const seg = visibleSegs[segIdx];
         if (seg.kind === 'step_group') {
           const active = isSegmentGroupActive(visibleSegs, seg, segIdx, opts.isTurnActive);
+          const isLastVisibleSeg = segIdx === visibleSegs.length - 1;
           const failCount = seg.unrecoveredFailureCount > 0
             ? seg.unrecoveredFailureCount
             : countTrailingUnrecoveredFailures(seg.items);
@@ -609,6 +615,7 @@ export function projectTurnToStageRows(
           stepRow.stepItems = seg.items;
           stepRow.stepFoldHint = seg.foldHint;
           stepRow.stepIsActive = active;
+          stepRow.stepIsTrailingLatest = opts.isLastTurn && isLastVisibleSeg && !seg.hasFollowingContent;
           stepRow.stepUnrecoveredFailureCount = failCount;
           stepRow.stepAutoOpenForError = !active && !seg.hasFollowingContent && failCount > 0;
           stepRow.stepWorkSummaryLabel =
@@ -688,6 +695,7 @@ export function projectTurnToStageRows(
       stepRow.stepItems = turn.foldedSteps;
       stepRow.stepFoldHint = turn.foldHint;
       stepRow.stepIsActive = false;
+      stepRow.stepIsTrailingLatest = false;
       stepRow.stepUnrecoveredFailureCount = failCount;
       stepRow.stepAutoOpenForError = turn.hasUnrecoveredError && failCount > 0;
       stepRow.stepWorkSummaryLabel = turn.workSummaryLabel;

@@ -854,6 +854,16 @@ export const en = {
   "settings.collapseExploration": "Collapse thinking and tool calls",
   "settings.collapseExplorationDesc":
     "Fold all thinking and tool calls into a single live summary row; click anytime to expand all.",
+  "settings.stepDisplay": "Step display",
+  "settings.stepDisplayDesc":
+    "Control how thinking and tool step groups expand during runs. Earlier folded steps and item details always stay collapsed.",
+  "settings.stepDisplayCollapsed": "Collapsed",
+  "settings.stepDisplayCollapsedDesc": "Keep all step groups collapsed unless a step fails.",
+  "settings.stepDisplayActive": "Active only",
+  "settings.stepDisplayActiveDesc":
+    "Expand only the latest active step group, then collapse once settled or reply text starts.",
+  "settings.stepDisplayExpanded": "Expanded",
+  "settings.stepDisplayExpandedDesc": "Keep outer step groups expanded for all turns.",
   "settings.externalEditor": "External editor",
   "settings.externalEditorDesc": "Default editor opened with {mod}O.",
   "settings.noEditorsFound": "No editors found",
@@ -1715,6 +1725,9 @@ export const en = {
   "stage.delegatedDirective": "Delegated directive",
   "stage.showFullDirective": "Show full directive",
   "stage.hideFullDirective": "Collapse directive",
+  "stage.deliveryQueued": "Queued",
+  "stage.deliveryDropped": "Dropped",
+  "stage.deliveryFailed": "Failed",
   "stage.waitingForSubagent": "Waiting for subagent",
   "stage.waitingForSubagents": "Waiting for {count} subagents",
   "stage.waitedForSubagent": "Waited for subagent",

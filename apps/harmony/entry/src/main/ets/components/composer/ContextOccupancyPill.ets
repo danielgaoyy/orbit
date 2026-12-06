@@ -586,14 +586,6 @@ export struct ContextOccupancyDetailSheet {
     );
   }
 
-  @Computed
-  get sheetSubtitle(): string {
-    if (this.occupancy !== null && this.occupancy.model.trim().length > 0) {
-      return this.occupancy.model.trim();
-    }
-    return '';
-  }
-
   private compactButtonFg(): ResourceColor {
     if (this.occupancyLevel === 'critical') {
       return ORBIT_COLOR.onAccent;
@@ -635,8 +627,6 @@ export struct ContextOccupancyDetailSheet {
     Column({ space: 0 }) {
       OrbitSheetHeader({
         title: $r('app.string.context_occupancy_title'),
-        subtitle: this.sheetSubtitle,
-        subtitleMono: true,
         onClose: () => {
           this.onClose();
         }

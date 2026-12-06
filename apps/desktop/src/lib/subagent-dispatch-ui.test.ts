@@ -428,9 +428,10 @@ it("reuses dispatch maps until a resolved entry or timeline key changes", async 
   assert.notEqual(results[4], results[5]);
 });
 
-it("renders direct agent dispatches via left-aligned DelegatedDirectiveCard with source provenance and hides routine finish/conditional-timer noise", async () => {
+it("renders direct agent dispatches via right-aligned UserPromptBubble with outside top-right source provenance and hides routine finish/conditional-timer noise", async () => {
   const { TurnStageSection } = await server.ssrLoadModule("/src/components/stage/stage-turn-card.tsx");
   const { DelegatedDirectiveCard } = await server.ssrLoadModule("/src/components/stage/subagents-track.tsx");
+  const { UserPromptBubble } = await server.ssrLoadModule("/src/components/stage/stage-prompt-controls.tsx");
   const { selected } = await server.ssrLoadModule("/src/state/orbit-store.ts");
   const { translate } = await server.ssrLoadModule("/src/lib/i18n/index.ts");
 
@@ -487,8 +488,9 @@ it("renders direct agent dispatches via left-aligned DelegatedDirectiveCard with
   assert.match(failedHtml, /border-signal-danger-border bg-signal-danger-bg\/45/);
   assert.match(failedHtml, /Final notification/);
 
-  // 3. Direct message from Personal Agent (even wrapped in <orbit-system>) renders in left-aligned
-  //    DelegatedDirectiveCard (never human UserPromptBubble) with clickable jump to source
+  // 3. Direct message from Personal Agent (even wrapped in <orbit-system>) renders via the same
+  //    right-aligned elevated UserPromptBubble with outside top-right clickable source provenance
+  //    and zero Undo/Rewind action (Scheme B)
   const personalDispatch = {
     item_type: "agent_message", kind: "direct_message", seq: 1, message_id: "dm-personal",
     source_agent_id: "ag_router", source_host_id: "local", source_title: "Personal Router",
@@ -504,17 +506,24 @@ it("renders direct agent dispatches via left-aligned DelegatedDirectiveCard with
     hostId: "local", agentId: "ag_worker", cwd: "/", hostArtifacts: [], turn: personalTurn, isTurnActive: false,
   });
   assert.match(personalEn.html, /data-slot="delegated-directive-card"/);
-  assert.doesNotMatch(personalEn.html, /prompt-bubble-surface/);
+  assert.match(personalEn.html, /prompt-bubble-surface/);
+  assert.match(personalEn.html, /items-end/);
   assert.match(personalEn.html, /data-slot="prompt-source"/);
+  assert.ok(
+    personalEn.html.indexOf('data-slot="prompt-source"') < personalEn.html.indexOf("prompt-bubble-surface"),
+    "provenance label should sit outside above the prompt bubble",
+  );
   assert.match(personalEn.html, /From Personal Agent/);
   assert.match(personalEn.html, /Investigate &lt;Trace&gt; icon alignment\./);
   assert.doesNotMatch(personalEn.html, /orbit-system|Undo to this point/);
 
   // Clicking the source button navigates directly to the source agent session
   const beforeJump = selected.length;
-  const directiveRender = renderRow(DelegatedDirectiveCard, {
+  const directiveRender = renderRow(UserPromptBubble, {
     hostId: "local", agentId: "ag_worker",
     item: personalDispatch,
+    fallbackSourceLabel: "Delegated directive",
+    wrapperSlot: "delegated-directive-card",
     holdViewport: (_a: unknown, apply: () => void) => apply(),
   });
   directiveRender.clicks[0]();
@@ -535,7 +544,8 @@ it("renders direct agent dispatches via left-aligned DelegatedDirectiveCard with
     "パーソナルエージェント から",
   );
 
-  // 4. Inline peer message (e.g. message_peer from @backend) renders via left-aligned DelegatedDirectiveCard
+  // 4. Inline peer message (e.g. message_peer from @backend) renders via right-aligned UserPromptBubble
+  //    with outside top-right source label
   const peerMsg = {
     item_type: "agent_message", kind: "direct_message", seq: 20, message_id: "pm-1",
     source_agent_id: "ag_backend", source_host_id: "local", source_title: "@backend", event: "peer_message",
@@ -550,12 +560,13 @@ it("renders direct agent dispatches via left-aligned DelegatedDirectiveCard with
     hostId: "local", agentId: "ag_frontend", cwd: "/", hostArtifacts: [], turn: peerTurn, isTurnActive: false,
   }).html;
   assert.match(peerHtml, /data-slot="delegated-directive-card"/);
-  assert.doesNotMatch(peerHtml, /prompt-bubble-surface/);
+  assert.match(peerHtml, /prompt-bubble-surface/);
   assert.match(peerHtml, /From @backend/);
   assert.match(peerHtml, /Updated OpenAPI schema for login\./);
+  assert.doesNotMatch(peerHtml, /Undo to this point/);
 
   // 5. Historical create_agent worker (turn 0 persisted as UserPrompt with parent_agent_id=ag_router)
-  //    automatically attributes turn 0 bubble to Personal Agent
+  //    renders with the elevated bubble + outside top-right attribution to Personal Agent (Scheme B)
   const legacyTurn = {
     turn_index: 0, anchor_seq: 1,
     user_prompt: {
@@ -568,9 +579,102 @@ it("renders direct agent dispatches via left-aligned DelegatedDirectiveCard with
   const legacyHtml = renderRow(TurnStageSection, {
     hostId: "local", agentId: "ag_worker_legacy", cwd: "/", hostArtifacts: [], turn: legacyTurn, isTurnActive: false,
   }).html;
+  assert.match(legacyHtml, /data-slot="delegated-directive-card"/);
   assert.match(legacyHtml, /prompt-bubble-surface/);
   assert.match(legacyHtml, /From Personal Agent/);
   assert.match(legacyHtml, /Audit stage folding/);
+  assert.doesNotMatch(legacyHtml, /Undo to this point/);
+
+  // 6. Subsequent human follow-up on managed child (turn_index > 0) stays a plain right-aligned UserPromptBubble
+  //    without the delegated top-right source label
+  const humanFollowUpTurn = {
+    turn_index: 1, anchor_seq: 9,
+    user_prompt: {
+      item_type: "user_prompt", seq: 9, message_id: "u-human-followup",
+      text: "Please also check dark mode", badges: [], blocks: [],
+    },
+    folded_steps: [], notices: [], compactions: [], turn_diffs: [],
+    live_segments: [],
+  };
+  const humanFollowUpHtml = renderRow(TurnStageSection, {
+    hostId: "local", agentId: "ag_worker_legacy", cwd: "/", hostArtifacts: [], turn: humanFollowUpTurn, isTurnActive: false,
+  }).html;
+  assert.match(humanFollowUpHtml, /prompt-bubble-surface/);
+  assert.doesNotMatch(humanFollowUpHtml, /data-slot="delegated-directive-card"/);
+  assert.doesNotMatch(humanFollowUpHtml, /data-slot="prompt-source"/);
+
+  // 7. Provider-native subagent prompts ALWAYS carry outside top-right provenance (even turn_index > 0)
+  const providerSubHtml = renderRow(TurnStageSection, {
+    hostId: "local",
+    agentId: "sub_native_1",
+    cwd: "/",
+    hostArtifacts: [],
+    turn: humanFollowUpTurn,
+    isTurnActive: false,
+    isProviderSubagent: true,
+    delegatedPromptSource: { agentId: "ag_router", hostId: "local" },
+  }).html;
+  assert.match(providerSubHtml, /data-slot="delegated-directive-card"/);
+  assert.match(providerSubHtml, /prompt-bubble-surface/);
+  assert.match(providerSubHtml, /From Personal Agent/);
+  assert.doesNotMatch(providerSubHtml, /Undo to this point/);
+
+  // 7b. Unknown-source delegated message falls back to localized "Delegated directive" above the bubble
+  const unknownSourceHtml = renderRow(DelegatedDirectiveCard, {
+    hostId: "local",
+    agentId: "ag_worker",
+    item: {
+      ...personalDispatch,
+      source_agent_id: null,
+      source_host_id: null,
+      source_title: null,
+      text: "Fallback task text",
+      clean_text: "Fallback task text",
+      visibility: "direct_prompt_bubble",
+    },
+  }).html;
+  assert.match(unknownSourceHtml, /prompt-bubble-surface/);
+  assert.match(unknownSourceHtml, /data-slot="prompt-source"/);
+  assert.match(unknownSourceHtml, /Delegated directive/);
+
+  // 8. "Silent when normal" delivery status filter: hide dispatched/settled, surface queued/dropped/failed
+  const { isDelegatedDirectiveLong, visibleAgentMessageDeliveryStatus } = await server.ssrLoadModule(
+    "/src/components/stage/subagents-track.tsx",
+  );
+  assert.equal(visibleAgentMessageDeliveryStatus("dispatched"), null);
+  assert.equal(visibleAgentMessageDeliveryStatus("settled"), null);
+  assert.equal(visibleAgentMessageDeliveryStatus("queued"), "queued");
+  assert.equal(visibleAgentMessageDeliveryStatus("dropped"), "dropped");
+  assert.equal(visibleAgentMessageDeliveryStatus("failed"), "failed");
+
+  const dispatchedHtml = renderRow(DelegatedDirectiveCard, {
+    hostId: "local",
+    agentId: "ag_worker",
+    item: { ...personalDispatch, delivery_status: "dispatched" },
+  }).html;
+  assert.doesNotMatch(dispatchedHtml, /data-slot="directive-delivery-status"/);
+
+  const queuedHtml = renderRow(DelegatedDirectiveCard, {
+    hostId: "local",
+    agentId: "ag_worker",
+    item: { ...personalDispatch, delivery_status: "queued" },
+  }).html;
+  assert.match(queuedHtml, /data-slot="directive-delivery-status"/);
+  assert.match(queuedHtml, /Queued/);
+
+  const droppedHtml = renderRow(DelegatedDirectiveCard, {
+    hostId: "local",
+    agentId: "ag_worker",
+    item: { ...personalDispatch, delivery_status: "dropped" },
+  }).html;
+  assert.match(droppedHtml, /data-slot="directive-delivery-status"/);
+  assert.match(droppedHtml, /Dropped/);
+
+  // 9. Canonical collapse threshold (> 240 chars or > 4 lines)
+  assert.equal(isDelegatedDirectiveLong("a".repeat(240)), false);
+  assert.equal(isDelegatedDirectiveLong("a".repeat(241)), true);
+  assert.equal(isDelegatedDirectiveLong("1\n2\n3\n4"), false);
+  assert.equal(isDelegatedDirectiveLong("1\n2\n3\n4\n5"), true);
 });
 
 it("renders timer steps inside step groups with Timer icon, semantic labels, and copyable prompt detail", async () => {

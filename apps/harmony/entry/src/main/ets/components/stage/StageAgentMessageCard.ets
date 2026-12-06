@@ -14,7 +14,12 @@ import {
 } from '../../theme/OrbitTokens';
 import { OrbitIcon } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
-import { resolveAgentVisibility } from './StageFoldLogic';
+import {
+  resolveAgentVisibility,
+  visibleAgentMessageDeliveryStatus
+} from './StageFoldLogic';
+import { StagePromptBubble } from './StagePromptBubble';
+import { TRACE_HEADER_ROW_MIN_HEIGHT_VP } from './StageToolRow';
 
 const AGENT_HEADER_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
   Color.Transparent,
@@ -35,6 +40,87 @@ const AGENT_CARD_PAD_STATIC: Padding = {
   top: OrbitTokens.SPACE_MD,
   bottom: OrbitTokens.SPACE_MD
 };
+
+function resolveVisibleDeliveryStatusResource(rawStatus: string): ResourceStr | null {
+  const visible = visibleAgentMessageDeliveryStatus(rawStatus);
+  if (visible === 'queued') {
+    return $r('app.string.stage_delivery_queued');
+  }
+  if (visible === 'dropped') {
+    return $r('app.string.stage_delivery_dropped');
+  }
+  if (visible === 'failed') {
+    return $r('app.string.stage_delivery_failed');
+  }
+  return null;
+}
+
+function isVisibleDeliveryFailure(rawStatus: string): boolean {
+  const visible = visibleAgentMessageDeliveryStatus(rawStatus);
+  return visible === 'dropped' || visible === 'failed';
+}
+
+function shortenAgentIdForLabel(agentId: string): string {
+  const clean = agentId.trim();
+  if (clean.length <= 14) {
+    return clean;
+  }
+  return `${clean.slice(0, 12)}…`;
+}
+
+/**
+ * Canonical right-aligned elevated bubble wrapper (Scheme B) shared across:
+ * - Direct inter-agent / Personal Agent messages (`visibility === 'direct_prompt_bubble'`)
+ * - All provider-native subagent prompts (including the pre-reply `providerEmptyPrompt` fallback)
+ * - Legacy managed child subagent opening prompts (`turnIndex === 0`, no attachment badges)
+ *
+ * Delegates directly to `StagePromptBubble` so the bubble surface, subtle shadow, typography,
+ * collapse, and Copy toolbar match human prompts 1:1, with `canRewind = false` and a quiet
+ * provenance label outside above the top-right corner (`From {source} ↗`, hiding routine
+ * `dispatched` / `settled` states and surfacing only non-normal `queued` / `dropped` / `failed`).
+ */
+@ComponentV2
+export struct StageDelegatedDirectiveCard {
+  @Param itemModel: OrbitTimelineItemModel | null = null;
+  @Param bodyText: string = '';
+  @Param sourceAgentId: string = '';
+  @Param sourceHostId: string = '';
+  @Param sourceTitle: string = '';
+  @Param deliveryStatus: string = '';
+  @Param timestampMs: number = 0;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
+  @Event onBeforeCollapse: () => void = (): void => {};
+
+  @Computed
+  get cleanBody(): string {
+    return this.bodyText.trim();
+  }
+
+  build() {
+    if (this.cleanBody.length > 0) {
+      StagePromptBubble({
+        itemModel: this.itemModel,
+        displayText: this.cleanBody,
+        hostId: this.hostId,
+        agentId: this.agentId,
+        cwd: this.cwd,
+        timestampMs: this.timestampMs,
+        showActions: true,
+        canRewind: false,
+        showDelegatedSource: true,
+        sourceAgentId: this.sourceAgentId,
+        sourceHostId: this.sourceHostId,
+        sourceTitle: this.sourceTitle,
+        deliveryStatus: this.deliveryStatus,
+        onBeforeCollapse: (): void => {
+          this.onBeforeCollapse();
+        }
+      })
+    }
+  }
+}
 
 @ComponentV2
 export struct StageAgentMessageCard {
@@ -62,6 +148,13 @@ export struct StageAgentMessageCard {
   }
 
   private syncParsedCleanBlocks(): void {
+    if (this.resolvedVisibility !== 'inline_card') {
+      if (this.lastParsedCleanText.length > 0 || this.parsedCleanBlocks.length > 0) {
+        this.lastParsedCleanText = '';
+        this.parsedCleanBlocks = [];
+      }
+      return;
+    }
     const needsCleanParse: boolean =
       this.hasCleanedWrapperDiff ||
       (this.item.blocks.length === 0 && this.displayBodyText.length > 0);
@@ -115,15 +208,20 @@ export struct StageAgentMessageCard {
   }
 
   @Computed
-  get sourceLabelText(): string {
+  get resolvedSourceTitleRaw(): string {
     if (this.item.displaySourceTitle.trim().length > 0) {
       return this.item.displaySourceTitle.trim();
     }
-    if (this.item.sourceTitle.trim().length > 0) {
-      return this.item.sourceTitle.trim();
+    return this.item.sourceTitle.trim();
+  }
+
+  @Computed
+  get sourceLabelText(): string {
+    if (this.resolvedSourceTitleRaw.length > 0) {
+      return this.resolvedSourceTitleRaw;
     }
     if (this.resolvedSourceAgentId.length > 0) {
-      return this.resolvedSourceAgentId;
+      return shortenAgentIdForLabel(this.resolvedSourceAgentId);
     }
     return '';
   }
@@ -137,32 +235,12 @@ export struct StageAgentMessageCard {
 
   @Computed
   get isDeliveryFailure(): boolean {
-    const status = this.item.deliveryStatus;
-    return status === 'dropped' || status === 'failed';
+    return isVisibleDeliveryFailure(this.item.deliveryStatus);
   }
 
   @Computed
   get deliveryStatusLabel(): ResourceStr | null {
-    const status = this.item.deliveryStatus;
-    if (status.length === 0) {
-      return null;
-    }
-    if (status === 'queued') {
-      return $r('app.string.stage_delivery_queued');
-    }
-    if (status === 'dispatched') {
-      return $r('app.string.stage_delivery_dispatched');
-    }
-    if (status === 'settled') {
-      return $r('app.string.stage_delivery_settled');
-    }
-    if (status === 'dropped') {
-      return $r('app.string.stage_delivery_dropped');
-    }
-    if (status === 'failed') {
-      return $r('app.string.stage_delivery_failed');
-    }
-    return status;
+    return resolveVisibleDeliveryStatusResource(this.item.deliveryStatus);
   }
 
   @Computed
@@ -204,7 +282,12 @@ export struct StageAgentMessageCard {
   }
 
   private canNavigateToSource(): boolean {
-    return this.resolvedSourceAgentId.length > 0;
+    const sid = this.resolvedSourceAgentId;
+    if (sid.length === 0) {
+      return false;
+    }
+    const curAgent = this.agentId.trim();
+    return curAgent.length === 0 || sid !== curAgent;
   }
 
   private navigateToSourceAgent(): void {
@@ -230,7 +313,7 @@ export struct StageAgentMessageCard {
           iconSize: 12,
           iconColor: this.isDeliveryFailure
             ? ORBIT_COLOR.statusDanger
-            : ORBIT_COLOR.accentPrimary
+            : ORBIT_COLOR.fgMuted
         })
           .accessibilityLevel('no')
       }
@@ -250,7 +333,8 @@ export struct StageAgentMessageCard {
         Text(this.deliveryStatusLabel)
           .attributeModifier(
             orbitTextMeta(
-              this.isDeliveryFailure ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted
+              this.isDeliveryFailure ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.statusWarning,
+              FontWeight.Medium
             )
           )
           .lineHeight(OrbitTokens.LINE_HEIGHT_META)
@@ -293,21 +377,32 @@ export struct StageAgentMessageCard {
   build() {
     if (this.resolvedVisibility === 'hidden') {
       // Hidden system/ack agent message renders nothing
+    } else if (this.resolvedVisibility === 'direct_prompt_bubble') {
+      StageDelegatedDirectiveCard({
+        itemModel: this.item,
+        bodyText: this.displayBodyText,
+        sourceAgentId: this.resolvedSourceAgentId,
+        sourceHostId: this.resolvedSourceHostId,
+        sourceTitle: this.resolvedSourceTitleRaw,
+        deliveryStatus: this.item.deliveryStatus,
+        timestampMs: this.item.startedAtMs,
+        hostId: this.hostId,
+        agentId: this.agentId,
+        cwd: this.cwd
+      })
     } else {
-      // Both incoming delegated direct messages and inline agent cards render as left-aligned
-      // hairline recessed surfaces (never impersonating human right-aligned StagePromptBubble).
       Column({ space: this.canNavigateToSource() ? 0 : OrbitTokens.SPACE_XS }) {
         if (this.canNavigateToSource()) {
           Column() {
             this.renderHeaderRow()
           }
           .width('100%')
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .constraintSize({ minHeight: TRACE_HEADER_ROW_MIN_HEIGHT_VP })
           .padding({
             left: OrbitTokens.SPACE_SM,
             right: OrbitTokens.SPACE_SM,
-            top: OrbitTokens.SPACE_SM,
-            bottom: OrbitTokens.SPACE_SM
+            top: OrbitTokens.SPACE_MICRO,
+            bottom: OrbitTokens.SPACE_MICRO
           })
           .justifyContent(FlexAlign.Center)
           .borderRadius(OrbitTokens.RADIUS_SM)

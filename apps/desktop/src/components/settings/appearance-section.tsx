@@ -6,7 +6,6 @@ import {
   SettingRow,
   SettingSectionHeader,
   SettingSelect,
-  ToggleSwitch,
   type SettingSelectOption,
 } from "@/components/settings/settings-primitives";
 import { Button } from "@/components/ui/button";
@@ -14,7 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Segmented, type SegmentedOption } from "@/components/ui/segmented";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
-import { isMacDesktop, isTauriRuntime, orbitIpc } from "@/lib/orbit-ipc";
+import { type StepDisplayMode, isMacDesktop, isTauriRuntime, orbitIpc } from "@/lib/orbit-ipc";
 import {
   CODE_SIZES,
   DEFAULT_CODE_SIZE,
@@ -266,7 +265,7 @@ export const AppearanceSection = memo(function AppearanceSection() {
   const { t } = useI18n();
   const theme = useOrbitSelector((s) => s.theme);
   const diffLayout = useOrbitSelector((s) => s.diffLayout);
-  const coalesceExploration = useOrbitSelector((s) => s.coalesceExploration);
+  const stepDisplayMode = useOrbitSelector((s) => s.stepDisplayMode);
   const conversationFontSize = useOrbitSelector((s) => s.conversationFontSize);
   const codeFontSize = useOrbitSelector((s) => s.codeFontSize);
   const uiFontId = useOrbitSelector((s) => s.uiFontId);
@@ -319,6 +318,28 @@ export const AppearanceSection = memo(function AppearanceSection() {
         value: "split",
         label: t("settings.diffSplit"),
         description: t("settings.diffSplitDesc"),
+      },
+    ],
+    [t],
+  );
+
+  const stepDisplayOptions = useMemo<SettingSelectOption<StepDisplayMode>[]>(
+    () => [
+      {
+        value: "always_collapsed",
+        label: t("settings.stepDisplayCollapsed"),
+        description: t("settings.stepDisplayCollapsedDesc"),
+      },
+      {
+        value: "expand_active",
+        label: t("settings.stepDisplayActive"),
+        description: t("settings.stepDisplayActiveDesc"),
+        badge: t("common.default"),
+      },
+      {
+        value: "always_expanded",
+        label: t("settings.stepDisplayExpanded"),
+        description: t("settings.stepDisplayExpandedDesc"),
       },
     ],
     [t],
@@ -451,14 +472,16 @@ export const AppearanceSection = memo(function AppearanceSection() {
         <SettingGroupLabel>{t("settings.groupDisplay")}</SettingGroupLabel>
         <SettingCard>
           <SettingRow
-            settingId="settings.collapseExploration"
-            title={t("settings.collapseExploration")}
-            description={t("settings.collapseExplorationDesc")}
+            settingId="settings.stepDisplay"
+            title={t("settings.stepDisplay")}
+            description={t("settings.stepDisplayDesc")}
           >
-            <ToggleSwitch
-              ariaLabel={t("settings.collapseExploration")}
-              checked={coalesceExploration}
-              onChange={(v) => orbitActions.setWorktreePrefs({ coalesceExploration: v })}
+            <SettingSelect
+              ariaLabel={t("settings.stepDisplay")}
+              value={stepDisplayMode}
+              options={stepDisplayOptions}
+              onChange={(mode) => orbitActions.setStepDisplayMode(mode)}
+              menuClassName="w-[264px]"
             />
           </SettingRow>
         </SettingCard>

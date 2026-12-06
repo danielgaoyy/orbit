@@ -1885,6 +1885,7 @@ export class OrbitLiveSegmentModel {
     for (let i = 0; i < count; i++) {
       const it = this.items[i];
       const nextTrailing =
+        !isGroupActive &&
         trailingFailureStart !== null &&
         i >= trailingFailureStart &&
         it.itemType === 'tool_call' &&

@@ -2102,57 +2102,63 @@ export struct PersonalAgentBriefingPanel {
     }
   }
 
+  @Builder
+  private renderSheetTrailingActions() {
+    if (this.isRefreshing) {
+      Stack({ alignContent: Alignment.Center }) {
+        OrbitSpinner({
+          spinnerSize: 16,
+          tone: 'secondary'
+        })
+      }
+      .width(OrbitTokens.HIT_COMPACT)
+      .height(OrbitTokens.HIT_COMPACT)
+      .borderRadius(OrbitTokens.HIT_COMPACT / 2)
+      .backgroundColor(ORBIT_COLOR.subtleSurface)
+      .enabled(false)
+      .accessibilityText($r('app.string.action_refresh'))
+    } else {
+      OrbitHeaderIconButton({
+        symbol: $r('sys.symbol.arrow_clockwise'),
+        iconSize: 18,
+        iconColor: ORBIT_COLOR.iconSecondary,
+        accessibilityLabel: $r('app.string.action_refresh'),
+        buttonSize: OrbitTokens.HIT_COMPACT,
+        showFallbackBorder: false,
+        triggerHaptic: false,
+        onAction: (): void => {
+          this.handleRefresh();
+        }
+      })
+    }
+
+    OrbitHeaderIconButton({
+      symbol: $r('sys.symbol.slider_horizontal_2'),
+      iconSize: 18,
+      iconColor: ORBIT_COLOR.iconSecondary,
+      accessibilityLabel: $r('app.string.briefing_openSettings'),
+      buttonSize: OrbitTokens.HIT_COMPACT,
+      showFallbackBorder: false,
+      onAction: (): void => {
+        this.onClose();
+        this.store.openRouterMeshSheet();
+      }
+    })
+  }
+
   build() {
     Column({ space: 0 }) {
       // Header bar: canonical OrbitSheetHeader in modal sheet mode, compact flat rail header when embedded.
       if (!this.embedded) {
         OrbitSheetHeader({
           title: $r('app.string.briefing_title'),
+          trailingActions: (): void => {
+            this.renderSheetTrailingActions();
+          },
           onClose: (): void => {
             this.onClose();
           }
-        }) {
-          if (this.isRefreshing) {
-            Stack({ alignContent: Alignment.Center }) {
-              OrbitSpinner({
-                spinnerSize: 16,
-                tone: 'secondary'
-              })
-            }
-            .width(OrbitTokens.HIT_COMPACT)
-            .height(OrbitTokens.HIT_COMPACT)
-            .borderRadius(OrbitTokens.HIT_COMPACT / 2)
-            .backgroundColor(ORBIT_COLOR.subtleSurface)
-            .enabled(false)
-            .accessibilityText($r('app.string.action_refresh'))
-          } else {
-            OrbitHeaderIconButton({
-              symbol: $r('sys.symbol.arrow_clockwise'),
-              iconSize: 18,
-              iconColor: ORBIT_COLOR.iconSecondary,
-              accessibilityLabel: $r('app.string.action_refresh'),
-              buttonSize: OrbitTokens.HIT_COMPACT,
-              showFallbackBorder: false,
-              triggerHaptic: false,
-              onAction: (): void => {
-                this.handleRefresh();
-              }
-            })
-          }
-
-          OrbitHeaderIconButton({
-            symbol: $r('sys.symbol.slider_horizontal_2'),
-            iconSize: 18,
-            iconColor: ORBIT_COLOR.iconSecondary,
-            accessibilityLabel: $r('app.string.briefing_openSettings'),
-            buttonSize: OrbitTokens.HIT_COMPACT,
-            showFallbackBorder: false,
-            onAction: (): void => {
-              this.onClose();
-              this.store.openRouterMeshSheet();
-            }
-          })
-        }
+        })
       } else {
         Row({ space: OrbitTokens.SPACE_XS }) {
           SymbolGlyph($r('sys.symbol.AI_person'))

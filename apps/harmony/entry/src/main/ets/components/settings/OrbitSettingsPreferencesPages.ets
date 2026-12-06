@@ -29,6 +29,7 @@ import {
 } from './OrbitSettingsNavModel';
 
 const DEFAULT_PERMISSION_MODES: string[] = ['default', 'auto', 'accept_edits', 'full_access'];
+const STEP_DISPLAY_MODES: string[] = ['always_collapsed', 'expand_active', 'always_expanded'];
 
 interface GeneralOptionBinding {
   value: string;
@@ -488,7 +489,7 @@ export struct OrbitSettingsGeneralPage {
 
 @ComponentV2
 export struct OrbitSettingsAppearancePage {
-  private readonly store: OrbitHarmonyStore = orbitRuntime();
+  @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private visibleEpoch: number = 1;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
@@ -550,6 +551,55 @@ export struct OrbitSettingsAppearancePage {
     return resolveOrbitAppearanceIndex(this.store.themeMode);
   }
 
+  @Computed
+  get boundStepDisplayModes(): GeneralOptionBinding[] {
+    const hostId = this.store.selectedHostId.trim();
+    const out: GeneralOptionBinding[] = [];
+    for (let i = 0; i < STEP_DISPLAY_MODES.length; i += 1) {
+      const val = STEP_DISPLAY_MODES[i];
+      out.push({
+        value: val,
+        control: createSettingsControlBinding(
+          hostId,
+          this.store.hostSelectionEpoch,
+          0,
+          this.visibleEpoch,
+          `step_display_${val}`
+        )
+      });
+    }
+    return out;
+  }
+
+  private stepDisplayLabel(mode: string): Resource {
+    if (mode === 'always_collapsed') {
+      return $r('app.string.settings_stepDisplayCollapsed');
+    }
+    if (mode === 'always_expanded') {
+      return $r('app.string.settings_stepDisplayExpanded');
+    }
+    return $r('app.string.settings_stepDisplayActive');
+  }
+
+  private stepDisplayDesc(mode: string): Resource {
+    if (mode === 'always_collapsed') {
+      return $r('app.string.settings_stepDisplayCollapsedDesc');
+    }
+    if (mode === 'always_expanded') {
+      return $r('app.string.settings_stepDisplayExpandedDesc');
+    }
+    return $r('app.string.settings_stepDisplayActiveDesc');
+  }
+
+  private selectStepDisplayMode(binding: OrbitSettingsControlBinding, mode: string): void {
+    if (!this.isAppearanceControlActive(binding)) {
+      return;
+    }
+    if (this.store.stepDisplayMode !== mode) {
+      this.store.setStepDisplayMode(mode);
+    }
+  }
+
   build() {
     NavDestination() {
       Column({ space: 0 }) {
@@ -589,6 +639,86 @@ export struct OrbitSettingsAppearancePage {
             .backgroundColor(ORBIT_COLOR.listCard)
             .borderRadius(OrbitTokens.RADIUS_LG)
             .alignItems(HorizontalAlign.Start)
+          }
+
+          ListItem() {
+            OrbitSectionHeader({ title: $r('app.string.settings_stepDisplay') })
+          }
+
+          ListItemGroup() {
+            ForEach(
+              this.boundStepDisplayModes,
+              (row: GeneralOptionBinding): void => {
+                ListItem() {
+                  Row({ space: OrbitTokens.SPACE_SM }) {
+                    Column({ space: 2 }) {
+                      Text(this.stepDisplayLabel(row.value))
+                        .attributeModifier(
+                          orbitTextSubhead(
+                            this.store.stepDisplayMode === row.value
+                              ? ORBIT_COLOR.accentPrimary
+                              : ORBIT_COLOR.fgPrimary,
+                            FontWeight.Medium
+                          )
+                        )
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      Text(this.stepDisplayDesc(row.value))
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+
+                    if (this.store.stepDisplayMode === row.value) {
+                      SymbolGlyph($r('sys.symbol.checkmark'))
+                        .fontSize(15)
+                        .minFontScale(1)
+                        .maxFontScale(1)
+                        .fontColor([ORBIT_COLOR.accentPrimary])
+                        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                        .accessibilityLevel('no')
+                        .flexShrink(0)
+                    }
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
+                  .padding({
+                    left: OrbitTokens.SPACE_LG,
+                    right: OrbitTokens.SPACE_LG,
+                    top: OrbitTokens.SPACE_SM,
+                    bottom: OrbitTokens.SPACE_SM
+                  })
+                  .alignItems(VerticalAlign.Center)
+                  .focusable(true)
+                  .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+                  .hoverEffect(HoverEffect.Highlight)
+                  .accessibilityGroup(true)
+                  .accessibilityRole(AccessibilityRoleType.BUTTON)
+                  .accessibilitySelected(this.store.stepDisplayMode === row.value)
+                  .onClick((): void => {
+                    this.selectStepDisplayMode(row.control, row.value);
+                  })
+                }
+              },
+              (row: GeneralOptionBinding): string => `step_display_${row.control.renderKey}_${row.value}`
+            )
+          }
+          .backgroundColor(ORBIT_COLOR.listCard)
+          .borderRadius(OrbitTokens.RADIUS_LG)
+          .clip(true)
+          .divider({
+            strokeWidth: OrbitTokens.HAIRLINE,
+            color: ORBIT_COLOR.hairline,
+            startMargin: OrbitTokens.SPACE_LG,
+            endMargin: OrbitTokens.SPACE_LG
+          })
+
+          ListItem() {
+            Text($r('app.string.settings_stepDisplayDesc'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .width('100%')
+              .padding({ left: OrbitTokens.SPACE_XS, top: OrbitTokens.SPACE_XS })
           }
         }
         .width('100%')

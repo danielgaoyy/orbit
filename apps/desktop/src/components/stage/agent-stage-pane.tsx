@@ -106,6 +106,7 @@ export const AgentStagePane = memo(function AgentStagePane({
     hostId ? s.hostDetails[hostId]?.pending_permissions : undefined,
   );
   const customTitle = useOrbitSelector((s) => s.threadCustomTitles[tKey] ?? null);
+  const stepDisplayMode = useOrbitSelector((s) => s.stepDisplayMode);
   const coalesceExploration = useOrbitSelector((s) => s.coalesceExploration);
   const activeTurnSendBehavior = useOrbitSelector((s) => s.activeTurnSendBehavior);
   const connectionState = useOrbitSelector((s) =>
@@ -355,6 +356,7 @@ export const AgentStagePane = memo(function AgentStagePane({
                 hasLiveBackgroundTasks={runningBackgroundTasks.length > 0}
                 isNetworkOffline={isNetworkOffline}
                 autoFoldCompleted={coalesceExploration}
+                stepDisplayMode={stepDisplayMode}
                 hostArtifacts={stableHostArtifacts}
                 scrollRef={viewportRef}
                 stickToBottomRef={stickToBottomRef}

@@ -402,6 +402,131 @@ final class StageTurnActions {
         }
         store?.selectAgent(hostId: hostId, agentId: agentId)
     }
+    var currentAgentId: String? {
+        scopedAgentId ?? store?.selectedAgentId
+    }
+    var currentHostId: String? {
+        scopedHostId ?? store?.selectedHostId
+    }
+    static func resolveDirectiveSourceTitle(
+        store: OrbitIosStore?,
+        hostId: String?,
+        agentId: String?,
+        explicitTitle: String?
+    ) -> String? {
+        let trimmedExplicit = explicitTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if OrbitSubagentDisplayLogic.isPersonalAgentSourceTitle(trimmedExplicit) {
+            return OrbitL10n.tr("Personal Agent")
+        }
+        if let store, let rawAid = agentId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawAid.isEmpty {
+            let preferredHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lookup: (FfiHostDetail?) -> FfiAgentCard? = { detail in
+                guard let detail else { return nil }
+                return detail.agents.first(where: { $0.agentId == rawAid })
+                    ?? detail.archivedAgents.first(where: { $0.agentId == rawAid })
+            }
+            var card: FfiAgentCard? = nil
+            if let ph = preferredHost, !ph.isEmpty {
+                card = lookup(store.detail(forHostId: ph))
+            }
+            if card == nil {
+                for host in store.hosts {
+                    if let found = lookup(store.detail(forHostId: host.hostId)) {
+                        card = found
+                        break
+                    }
+                }
+            }
+            if let card {
+                if card.isPersonalRouter {
+                    return OrbitL10n.tr("Personal Agent")
+                }
+                if let trimmedExplicit, !trimmedExplicit.isEmpty {
+                    return trimmedExplicit
+                }
+                let rawHandle = card.handle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let cleanHandle = rawHandle.drop { $0 == "@" }
+                if !cleanHandle.isEmpty {
+                    return "@\(cleanHandle)"
+                }
+                let liveTitle = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !liveTitle.isEmpty {
+                    return liveTitle
+                }
+            }
+        }
+        if let trimmedExplicit, !trimmedExplicit.isEmpty {
+            return trimmedExplicit
+        }
+        return nil
+    }
+    func resolveDirectiveSourceTitle(
+        hostId: String?,
+        agentId: String?,
+        explicitTitle: String?
+    ) -> String? {
+        Self.resolveDirectiveSourceTitle(
+            store: store,
+            hostId: hostId ?? currentHostId,
+            agentId: agentId,
+            explicitTitle: explicitTitle
+        )
+    }
+    static func resolveNavigableSourceTarget(
+        store: OrbitIosStore?,
+        sourceHostId: String?,
+        sourceAgentId: String?,
+        selectedHostId: String?,
+        currentAgentId: String?
+    ) -> (hostId: String, agentId: String)? {
+        guard let aid = sourceAgentId?.trimmingCharacters(in: .whitespacesAndNewlines), !aid.isEmpty else {
+            return nil
+        }
+        let cleanSelectedHost = (selectedHostId ?? store?.selectedHostId)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSourceHost = sourceHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost: String
+        if let sh = cleanSourceHost, !sh.isEmpty {
+            if let store {
+                guard sh == cleanSelectedHost || store.hosts.contains(where: { $0.hostId == sh }) else {
+                    return nil
+                }
+            } else if sh != cleanSelectedHost {
+                return nil
+            }
+            resolvedHost = sh
+        } else if let sel = cleanSelectedHost, !sel.isEmpty {
+            resolvedHost = sel
+        } else {
+            return nil
+        }
+        let cleanCurrentAgent = (currentAgentId ?? store?.selectedAgentId)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if aid == cleanCurrentAgent && (cleanSelectedHost == nil || cleanSelectedHost == resolvedHost) {
+            return nil
+        }
+        if let detail = store?.detail(forHostId: resolvedHost) {
+            if let live = detail.agents.first(where: { $0.agentId == aid }) {
+                if live.archivedAtRfc3339 != nil { return nil }
+            } else if detail.archivedAgents.contains(where: { $0.agentId == aid }) {
+                return nil
+            }
+        }
+        return (resolvedHost, aid)
+    }
+    func resolveNavigableSourceTarget(
+        sourceHostId: String?,
+        sourceAgentId: String?,
+        selectedHostId: String?
+    ) -> (hostId: String, agentId: String)? {
+        Self.resolveNavigableSourceTarget(
+            store: store,
+            sourceHostId: sourceHostId,
+            sourceAgentId: sourceAgentId,
+            selectedHostId: selectedHostId ?? currentHostId,
+            currentAgentId: currentAgentId
+        )
+    }
     func resolveChildPermission(
         childHostId: String?,
         childAgentId: String,
@@ -420,6 +545,31 @@ final class StageTurnActions {
     }
 }
 
+struct StageDelegatedPromptContext: Equatable, Sendable {
+    let isProviderSubagent: Bool
+    let parentHostId: String?
+    let parentAgentId: String?
+    let parentTitle: String?
+
+    static let none = StageDelegatedPromptContext(
+        isProviderSubagent: false,
+        parentHostId: nil,
+        parentAgentId: nil,
+        parentTitle: nil
+    )
+}
+
+extension FfiAgentMessageDeliveryStatus {
+    var logicKind: OrbitAgentMessageDeliveryStatusKind {
+        switch self {
+        case .queued: return .queued
+        case .dispatched: return .dispatched
+        case .settled: return .settled
+        case .dropped: return .dropped
+        }
+    }
+}
+
 struct StageTurnView: View, Equatable {
     let turn: FfiStageTurn
     var isTurnActive: Bool = false
@@ -429,7 +579,7 @@ struct StageTurnView: View, Equatable {
     var activeCwd: String = ""
     var selectedHostId: String? = nil
     var isActiveAgentTurnBusy: Bool = false
-    var coalesceExploration: Bool = true
+    var stepDisplayMode: OrbitStepDisplayMode = .defaultMode
     var expandAllWorkGroupsByDefault: Bool = false
     var expandFirstStepByDefault: Bool = false
     var expandFirstTurnByDefault: Bool = false
@@ -437,6 +587,7 @@ struct StageTurnView: View, Equatable {
     var isFirstTurn: Bool = false
     var isLastTurn: Bool = false
     var isPersonalAgentSession: Bool = false
+    var delegatedPromptContext: StageDelegatedPromptContext = .none
     var livePendingPermissionIds: Set<String> = []
     var hostDisplayNames: [String: String] = [:]
     let actions: StageTurnActions
@@ -473,7 +624,7 @@ struct StageTurnView: View, Equatable {
             && lhs.activeCwd == rhs.activeCwd
             && lhs.selectedHostId == rhs.selectedHostId
             && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
-            && lhs.coalesceExploration == rhs.coalesceExploration
+            && lhs.stepDisplayMode == rhs.stepDisplayMode
             && lhs.expandAllWorkGroupsByDefault == rhs.expandAllWorkGroupsByDefault
             && lhs.expandFirstStepByDefault == rhs.expandFirstStepByDefault
             && lhs.expandFirstTurnByDefault == rhs.expandFirstTurnByDefault
@@ -481,13 +632,14 @@ struct StageTurnView: View, Equatable {
             && lhs.isFirstTurn == rhs.isFirstTurn
             && lhs.isLastTurn == rhs.isLastTurn
             && lhs.isPersonalAgentSession == rhs.isPersonalAgentSession
+            && lhs.delegatedPromptContext == rhs.delegatedPromptContext
             && lhs.livePendingPermissionIds == rhs.livePendingPermissionIds
             && lhs.hostDisplayNames == rhs.hostDisplayNames
     }
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isFoldedStepsExpanded = false
+    @State private var foldedStepsUserExpanded: Bool? = nil
     @State private var rewindRequest: OrbitRewindRequest? = nil
     @State private var imageGalleryPresentation: PromptImageGalleryPresentation? = nil
 
@@ -552,7 +704,7 @@ struct StageTurnView: View, Equatable {
     }
 
     private var canFoldPreReplyWork: Bool {
-        turn.liveSegments.isEmpty && coalesceExploration && turn.terminalReply != nil && !turn.foldedSteps.isEmpty
+        turn.liveSegments.isEmpty && turn.terminalReply != nil && !turn.foldedSteps.isEmpty
     }
 
     private var terminalReplyText: String? {
@@ -603,33 +755,62 @@ struct StageTurnView: View, Equatable {
                             slashDirective: slashDirective,
                             rawText: text
                         )
-                        UserPromptBubbleView(
-                            text: text,
-                            badges: badges,
-                            displayText: displayText,
-                            slashDirective: slashDirective,
-                            inferredBadges: inferredBadges,
-                            blocks: blocks,
-                            timestampMs: timestampMs,
-                            hostId: selectedHostId,
-                            cwd: activeCwd,
-                            isBusy: isActiveAgentTurnBusy,
-                            onCopy: {
-                                actions.copyPromptText(resolvedCopyText)
-                            },
-                            onRewind: (actions.allowRewind && !isActiveAgentTurnBusy) ? {
-                                rewindRequest = OrbitRewindRequest(seq: promptSeq, promptText: resolvedCopyText)
-                            } : nil,
-                            onOpenFileLink: { path, line, endLine in
-                                actions.openWorkspaceFiles(initialPath: path, line: line, endLine: endLine)
-                            },
-                            onOpenImageGallery: { presentation in
-                                imageGalleryPresentation = presentation
-                            },
-                            imageReader: { hostId, cwd, path in
-                                await actions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
-                            }
-                        )
+                        if OrbitSubagentDisplayLogic.shouldRenderUserPromptAsDelegatedDirective(
+                            isProviderSubagent: delegatedPromptContext.isProviderSubagent,
+                            turnIndex: Int(turn.turnIndex),
+                            parentAgentId: delegatedPromptContext.parentAgentId,
+                            badgeCount: badges.count
+                        ) {
+                            let cleanDisplay = displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let hasSlash = !(slashDirective?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                            let bubbleText = cleanDisplay.isEmpty ? (hasSlash ? "" : resolvedCopyText) : cleanDisplay
+                            DelegatedDirectiveCardView(
+                                selectedHostId: selectedHostId,
+                                actions: actions,
+                                sourceHostId: delegatedPromptContext.parentHostId,
+                                sourceAgentId: delegatedPromptContext.parentAgentId,
+                                sourceTitle: delegatedPromptContext.parentTitle,
+                                text: bubbleText,
+                                rawText: text,
+                                copyText: resolvedCopyText,
+                                slashDirective: slashDirective,
+                                badges: badges,
+                                inferredBadges: inferredBadges,
+                                blocks: hasSlash ? [] : blocks,
+                                timestampMs: timestampMs,
+                                onOpenImageGallery: { presentation in
+                                    imageGalleryPresentation = presentation
+                                }
+                            )
+                        } else {
+                            UserPromptBubbleView(
+                                text: text,
+                                badges: badges,
+                                displayText: displayText,
+                                slashDirective: slashDirective,
+                                inferredBadges: inferredBadges,
+                                blocks: blocks,
+                                timestampMs: timestampMs,
+                                hostId: selectedHostId,
+                                cwd: activeCwd,
+                                isBusy: isActiveAgentTurnBusy,
+                                onCopy: {
+                                    actions.copyPromptText(resolvedCopyText)
+                                },
+                                onRewind: (actions.allowRewind && !isActiveAgentTurnBusy) ? {
+                                    rewindRequest = OrbitRewindRequest(seq: promptSeq, promptText: resolvedCopyText)
+                                } : nil,
+                                onOpenFileLink: { path, line, endLine in
+                                    actions.openWorkspaceFiles(initialPath: path, line: line, endLine: endLine)
+                                },
+                                onOpenImageGallery: { presentation in
+                                    imageGalleryPresentation = presentation
+                                },
+                                imageReader: { hostId, cwd, path in
+                                    await actions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+                                }
+                            )
+                        }
                     }
 
                     if let agentMsg = turn.agentMessage,
@@ -650,6 +831,19 @@ struct StageTurnView: View, Equatable {
                                 text: resolvedBody,
                                 hostName: reportHostName(sourceHostId: resolvedSourceHostId),
                                 actions: actions
+                            )
+                        } else if visibility == .directPromptBubble && permissionContext == nil {
+                            DelegatedDirectiveCardView(
+                                selectedHostId: selectedHostId,
+                                actions: actions,
+                                sourceHostId: resolvedSourceHostId,
+                                sourceAgentId: resolvedSourceAgentId,
+                                sourceTitle: resolvedSourceTitle,
+                                text: resolvedBody,
+                                rawText: text,
+                                blocks: blocks,
+                                timestampMs: timestampMs,
+                                deliveryStatus: deliveryStatus
                             )
                         } else {
                             AgentMessageCardView(
@@ -789,30 +983,29 @@ struct StageTurnView: View, Equatable {
             }
         }
         .onAppear {
-            if expandAllWorkGroupsByDefault {
-                isFoldedStepsExpanded = true
-            } else if expandFirstStepByDefault && isFirstStepBearingTurn {
-                isFoldedStepsExpanded = true
-            } else if expandFirstTurnByDefault,
-                      (turn.turnIndex == 0 || isFirstTurn || isFirstStepBearingTurn) {
-                isFoldedStepsExpanded = true
+            if foldedStepsUserExpanded == nil {
+                if expandAllWorkGroupsByDefault
+                    || (expandFirstStepByDefault && isFirstStepBearingTurn)
+                    || (expandFirstTurnByDefault && (turn.turnIndex == 0 || isFirstTurn || isFirstStepBearingTurn)) {
+                    foldedStepsUserExpanded = true
+                }
             }
         }
         .onChange(of: expandAllWorkGroupsByDefault) { expandAll in
-            if expandAll {
-                isFoldedStepsExpanded = true
+            if expandAll && foldedStepsUserExpanded == nil {
+                foldedStepsUserExpanded = true
             }
         }
         .onChange(of: expandFirstStepByDefault) { expandFirstStep in
-            if expandFirstStep && isFirstStepBearingTurn {
-                isFoldedStepsExpanded = true
+            if expandFirstStep && isFirstStepBearingTurn && foldedStepsUserExpanded == nil {
+                foldedStepsUserExpanded = true
             }
         }
     }
 
     // MARK: - Assistant Markdown (Native Range Selection + Quote)
 
-    @State private var expandedSegmentKeys: Set<String> = []
+    @State private var segmentUserExpanded: [String: Bool] = [:]
 
     @ViewBuilder
     private func assistantMarkdownBlock(text: String, blocks: [FfiRichBlock], streaming: Bool = false) -> some View {
@@ -843,12 +1036,24 @@ struct StageTurnView: View, Equatable {
             foldHint: turn.foldHint,
             summaryUnrecoveredCount: turn.workCounts.unrecoveredFailureCount
         )
+        let keepOpenForTrailingFailure = turn.hasUnrecoveredError && unrecoveredCount > 0
+        let forceExpanded = expandAllWorkGroupsByDefault
+            || (expandFirstStepByDefault && isFirstStepBearingTurn)
+            || (expandFirstTurnByDefault && (turn.turnIndex == 0 || isFirstTurn || isFirstStepBearingTurn))
+        let isExpanded = OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: stepDisplayMode,
+            userExpanded: foldedStepsUserExpanded,
+            keepOpenForTrailingFailure: keepOpenForTrailingFailure,
+            isAutoExpandCandidate: false,
+            holdingAutoCollapse: false,
+            forceExpanded: forceExpanded
+        )
         return VStack(alignment: .leading, spacing: 0) {
             StepSummaryDisclosureButton(
                 label: settledSummaryLabel,
                 unrecoveredFailureCount: unrecoveredCount,
                 labelIncludesFailure: turn.workSummaryIncludesFailure,
-                isExpanded: isFoldedStepsExpanded,
+                isExpanded: isExpanded,
                 showInlineDiffStat: false,
                 additions: turn.workCounts.additions,
                 deletions: turn.workCounts.deletions,
@@ -856,18 +1061,19 @@ struct StageTurnView: View, Equatable {
                 isThoughtOnly: isFoldedStepsThoughtOnly
             ) {
                 actions.hapticLight()
+                let nextExpanded = !isExpanded
                 if turn.foldedSteps.count > 12 {
-                    isFoldedStepsExpanded.toggle()
+                    foldedStepsUserExpanded = nextExpanded
                 } else {
                     OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                        isFoldedStepsExpanded.toggle()
+                        foldedStepsUserExpanded = nextExpanded
                     }
                 }
             }
             .equatable()
             .zIndex(1)
 
-            if isFoldedStepsExpanded {
+            if isExpanded {
                 if let singleThought {
                     let cleanThought = singleThought.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !cleanThought.isEmpty {
@@ -916,8 +1122,15 @@ struct StageTurnView: View, Equatable {
                         isLastVisibleSegment: isLastVisible,
                         unrecoveredFailureCount: unrecovered
                     )
-                    let keepOpenForTrailingFailure = !hasFollowingContent && unrecovered > 0
-                    let shouldFold = coalesceExploration && !isSegLiveActive && !keepOpenForTrailingFailure
+                    let keepOpenForTrailingFailure = !isSegLiveActive && !hasFollowingContent && unrecovered > 0
+                    let isAutoExpandCandidate = OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+                        stepDisplayMode: stepDisplayMode,
+                        isLiveActive: isSegLiveActive,
+                        hasFollowingContent: hasFollowingContent,
+                        isLastVisibleSegment: isLastVisible,
+                        isLastTurn: isLastTurn,
+                        itemCount: items.count
+                    )
                     let isThoughtOnly = OrbitStageFoldLogic.isThoughtOnlyGroup(
                         items,
                         actionSteps: summary.counts.actionSteps
@@ -954,18 +1167,16 @@ struct StageTurnView: View, Equatable {
                         startedAtMs: segStartedAtMs ?? turn.startedAtMs,
                         latestActivityMs: segLatestActivityMs,
                         isHostOnline: isHostOnline,
-                        shouldFold: shouldFold,
+                        stepDisplayMode: stepDisplayMode,
+                        keepOpenForTrailingFailure: keepOpenForTrailingFailure,
+                        isAutoExpandCandidate: isAutoExpandCandidate,
                         isLiveActive: isSegLiveActive,
                         showInlineDiffStat: isTurnActive,
                         foldHint: effectiveFoldHint,
-                        isManualExpanded: Binding(
-                            get: { expandedSegmentKeys.contains(segKey) },
+                        userExpanded: Binding(
+                            get: { segmentUserExpanded[segKey] },
                             set: { next in
-                                if next {
-                                    expandedSegmentKeys.insert(segKey)
-                                } else {
-                                    expandedSegmentKeys.remove(segKey)
-                                }
+                                segmentUserExpanded[segKey] = next
                             }
                         )
                     )
@@ -1006,6 +1217,19 @@ struct StageTurnView: View, Equatable {
                                     actions: actions
                                 )
                             }
+                        } else if visibility == .directPromptBubble && permissionContext == nil {
+                            DelegatedDirectiveCardView(
+                                selectedHostId: selectedHostId,
+                                actions: actions,
+                                sourceHostId: resolvedSourceHostId,
+                                sourceAgentId: resolvedSourceAgentId,
+                                sourceTitle: resolvedSourceTitle,
+                                text: resolvedBody,
+                                rawText: text,
+                                blocks: blocks,
+                                timestampMs: timestampMs,
+                                deliveryStatus: deliveryStatus
+                            )
                         } else {
                             AgentMessageCardView(
                                 selectedHostId: selectedHostId,
@@ -2499,32 +2723,100 @@ struct StepSummaryDisclosureButton: View, Equatable {
 
 struct LiveStepGroupView: View, Equatable {
     let selectedHostId: String?
-    var activeCwd: String = ""
+    let activeCwd: String
     let expandAllWorkGroupsByDefault: Bool
     let expandFirstStepByDefault: Bool
     let actions: StageTurnActions
     let segmentKey: String
     let items: [FfiTimelineItem]
     let summary: FfiWorkSummaryResult
-    var settledLabel: String? = nil
-    var settledDurationMs: Int64? = nil
-    var labelIncludesDuration: Bool = false
-    var unrecoveredFailureCountOverride: UInt32? = nil
+    let settledLabel: String?
+    let settledDurationMs: Int64?
+    let labelIncludesDuration: Bool
+    let unrecoveredFailureCountOverride: UInt32?
     let fallbackLiveLabel: String
-    var fallbackLiveDetail: String? = nil
-    var startedAtMs: Int64? = nil
-    var latestActivityMs: Int64? = nil
-    var isHostOnline: Bool = true
-    let shouldFold: Bool
+    let fallbackLiveDetail: String?
+    let startedAtMs: Int64?
+    let latestActivityMs: Int64?
+    let isHostOnline: Bool
+    let stepDisplayMode: OrbitStepDisplayMode
+    let keepOpenForTrailingFailure: Bool
+    let isAutoExpandCandidate: Bool
     let isLiveActive: Bool
     let showInlineDiffStat: Bool
-    var foldHint: FfiTurnFoldHint? = nil
-    @Binding var isManualExpanded: Bool
-    var isLiveCollapsedOverride: Binding<Bool>? = nil
+    let foldHint: FfiTurnFoldHint?
+    @Binding var userExpanded: Bool?
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var localIsLiveCollapsed = true
+    @State private var holdState: OrbitStepAutoCollapseHoldState
+    @State private var autoCollapseTask: Task<Void, Never>? = nil
+
+    private struct AutoCollapseSyncToken: Equatable {
+        let segmentKey: String
+        let stepDisplayMode: OrbitStepDisplayMode
+        let isAutoExpandCandidate: Bool
+        let userExpanded: Bool?
+        let keepOpenForTrailingFailure: Bool
+    }
+
+    init(
+        selectedHostId: String?,
+        activeCwd: String = "",
+        expandAllWorkGroupsByDefault: Bool,
+        expandFirstStepByDefault: Bool,
+        actions: StageTurnActions,
+        segmentKey: String,
+        items: [FfiTimelineItem],
+        summary: FfiWorkSummaryResult,
+        settledLabel: String? = nil,
+        settledDurationMs: Int64? = nil,
+        labelIncludesDuration: Bool = false,
+        unrecoveredFailureCountOverride: UInt32? = nil,
+        fallbackLiveLabel: String,
+        fallbackLiveDetail: String? = nil,
+        startedAtMs: Int64? = nil,
+        latestActivityMs: Int64? = nil,
+        isHostOnline: Bool = true,
+        stepDisplayMode: OrbitStepDisplayMode = .defaultMode,
+        keepOpenForTrailingFailure: Bool = false,
+        isAutoExpandCandidate: Bool = false,
+        isLiveActive: Bool,
+        showInlineDiffStat: Bool,
+        foldHint: FfiTurnFoldHint? = nil,
+        userExpanded: Binding<Bool?>
+    ) {
+        self.selectedHostId = selectedHostId
+        self.activeCwd = activeCwd
+        self.expandAllWorkGroupsByDefault = expandAllWorkGroupsByDefault
+        self.expandFirstStepByDefault = expandFirstStepByDefault
+        self.actions = actions
+        self.segmentKey = segmentKey
+        self.items = items
+        self.summary = summary
+        self.settledLabel = settledLabel
+        self.settledDurationMs = settledDurationMs
+        self.labelIncludesDuration = labelIncludesDuration
+        self.unrecoveredFailureCountOverride = unrecoveredFailureCountOverride
+        self.fallbackLiveLabel = fallbackLiveLabel
+        self.fallbackLiveDetail = fallbackLiveDetail
+        self.startedAtMs = startedAtMs
+        self.latestActivityMs = latestActivityMs
+        self.isHostOnline = isHostOnline
+        self.stepDisplayMode = stepDisplayMode
+        self.keepOpenForTrailingFailure = keepOpenForTrailingFailure
+        self.isAutoExpandCandidate = isAutoExpandCandidate
+        self.isLiveActive = isLiveActive
+        self.showInlineDiffStat = showInlineDiffStat
+        self.foldHint = foldHint
+        self._userExpanded = userExpanded
+        self._holdState = State(initialValue: OrbitStepAutoCollapseHoldState(
+            scopeKey: segmentKey,
+            mode: stepDisplayMode,
+            wasCandidate: isAutoExpandCandidate,
+            holding: false
+        ))
+    }
 
     static func == (lhs: LiveStepGroupView, rhs: LiveStepGroupView) -> Bool {
         lhs.actions === rhs.actions
@@ -2534,9 +2826,10 @@ struct LiveStepGroupView: View, Equatable {
             && lhs.expandAllWorkGroupsByDefault == rhs.expandAllWorkGroupsByDefault
             && lhs.expandFirstStepByDefault == rhs.expandFirstStepByDefault
             && lhs.isLiveActive == rhs.isLiveActive
-            && lhs.shouldFold == rhs.shouldFold
-            && lhs.isManualExpanded == rhs.isManualExpanded
-            && lhs.isLiveCollapsedOverride?.wrappedValue == rhs.isLiveCollapsedOverride?.wrappedValue
+            && lhs.stepDisplayMode == rhs.stepDisplayMode
+            && lhs.keepOpenForTrailingFailure == rhs.keepOpenForTrailingFailure
+            && lhs.isAutoExpandCandidate == rhs.isAutoExpandCandidate
+            && lhs.userExpanded == rhs.userExpanded
             && lhs.settledLabel == rhs.settledLabel
             && lhs.settledDurationMs == rhs.settledDurationMs
             && lhs.labelIncludesDuration == rhs.labelIncludesDuration
@@ -2554,16 +2847,100 @@ struct LiveStepGroupView: View, Equatable {
             && lhs.items == rhs.items
     }
 
-    private var isLiveCollapsed: Bool {
-        if forceExpanded { return false }
-        return isLiveCollapsedOverride?.wrappedValue ?? localIsLiveCollapsed
+    private var syncToken: AutoCollapseSyncToken {
+        AutoCollapseSyncToken(
+            segmentKey: segmentKey,
+            stepDisplayMode: stepDisplayMode,
+            isAutoExpandCandidate: isAutoExpandCandidate,
+            userExpanded: userExpanded,
+            keepOpenForTrailingFailure: keepOpenForTrailingFailure
+        )
     }
 
-    private func toggleLiveCollapsed() {
-        if let overrideBinding = isLiveCollapsedOverride {
-            overrideBinding.wrappedValue.toggle()
+    private var effectiveHoldState: OrbitStepAutoCollapseHoldState {
+        OrbitStepGroupExpansionLogic.advanceHoldState(
+            holdState,
+            scopeKey: segmentKey,
+            mode: stepDisplayMode,
+            isAutoExpandCandidate: isAutoExpandCandidate,
+            userExpanded: userExpanded,
+            keepOpenForTrailingFailure: keepOpenForTrailingFailure
+        )
+    }
+
+    private var forceExpanded: Bool {
+        expandAllWorkGroupsByDefault || expandFirstStepByDefault
+    }
+
+    private var isExpanded: Bool {
+        OrbitStepGroupExpansionLogic.resolveTargetExpanded(
+            stepDisplayMode: stepDisplayMode,
+            userExpanded: userExpanded,
+            keepOpenForTrailingFailure: keepOpenForTrailingFailure,
+            isAutoExpandCandidate: isAutoExpandCandidate,
+            holdingAutoCollapse: effectiveHoldState.holding,
+            forceExpanded: forceExpanded
+        )
+    }
+
+    private func cancelAutoCollapseTask() {
+        autoCollapseTask?.cancel()
+        autoCollapseTask = nil
+    }
+
+    private func syncAutoCollapseState() {
+        let next = effectiveHoldState
+        let scopeOrModeChanged = holdState.scopeKey != next.scopeKey || holdState.mode != next.mode
+        if scopeOrModeChanged || !next.holding {
+            cancelAutoCollapseTask()
+        }
+        if holdState != next {
+            holdState = next
+        }
+        if next.holding, autoCollapseTask == nil {
+            let expectedScope = next.scopeKey
+            autoCollapseTask = Task { @MainActor in
+                do {
+                    try await Task.sleep(nanoseconds: OrbitStepGroupExpansionLogic.autoCollapseDelayNanoseconds)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                autoCollapseTask = nil
+                guard holdState.scopeKey == expectedScope, holdState.holding else { return }
+                let clearHold = {
+                    holdState = OrbitStepAutoCollapseHoldState(
+                        scopeKey: holdState.scopeKey,
+                        mode: holdState.mode,
+                        wasCandidate: holdState.wasCandidate,
+                        holding: false
+                    )
+                }
+                OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+                    clearHold()
+                }
+            }
+        }
+    }
+
+    private func toggleManualExpansion() {
+        let nextExpanded = !isExpanded
+        cancelAutoCollapseTask()
+        let resetHold = OrbitStepAutoCollapseHoldState(
+            scopeKey: segmentKey,
+            mode: stepDisplayMode,
+            wasCandidate: isAutoExpandCandidate,
+            holding: false
+        )
+        if holdState != resetHold {
+            holdState = resetHold
+        }
+        if items.count > 12 {
+            userExpanded = nextExpanded
         } else {
-            localIsLiveCollapsed.toggle()
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+                userExpanded = nextExpanded
+            }
         }
     }
 
@@ -2628,28 +3005,17 @@ struct LiveStepGroupView: View, Equatable {
         return parts.joined(separator: ", ")
     }
 
-    private var forceExpanded: Bool {
-        expandAllWorkGroupsByDefault || expandFirstStepByDefault
-    }
-
-    private var isFoldOpen: Bool {
-        forceExpanded || isManualExpanded
-    }
-
     var body: some View {
-        if isLiveActive {
-            // Desktop parity (`TurnActivityDisclosure`): calm `[icon] [active label] [elapsed] [chevron]`
-            // directly above the active step rail with full 44pt tap target.
-            VStack(alignment: .leading, spacing: 0) {
+        let expanded = isExpanded
+        // Single outer container preserves inner `StepRailListView` fold state and timers
+        // seamlessly when an active trailing group transitions to settled during the 300ms hold.
+        VStack(alignment: .leading, spacing: 0) {
+            if isLiveActive {
+                // Desktop parity (`TurnActivityDisclosure`): calm `[icon] [active label] [elapsed] [chevron]`
+                // directly above the active step rail with full 44pt tap target.
                 Button {
                     actions.hapticLight()
-                    if items.count > 12 {
-                        toggleLiveCollapsed()
-                    } else {
-                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                            toggleLiveCollapsed()
-                        }
-                    }
+                    toggleManualExpansion()
                 } label: {
                     HStack(spacing: 8) {
                         PulsingDotView(color: palette.primary, size: 6)
@@ -2672,7 +3038,7 @@ struct LiveStepGroupView: View, Equatable {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.fgMuted.opacity(0.75))
-                            .rotationEffect(.degrees(isLiveCollapsed ? 0 : 90))
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
                             .fixedSize()
                             .layoutPriority(1)
                             .accessibilityHidden(true)
@@ -2686,56 +3052,16 @@ struct LiveStepGroupView: View, Equatable {
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(liveAccessibilityLabel)
-                .accessibilityValue(isLiveCollapsed ? OrbitL10n.tr("Collapsed") : OrbitL10n.tr("Expanded"))
+                .accessibilityValue(expanded ? OrbitL10n.tr("Expanded") : OrbitL10n.tr("Collapsed"))
                 .zIndex(1)
-
-                if !isLiveCollapsed {
-                    if let singleThought = OrbitStageFoldLogic.singleThoughtItem(in: items) {
-                        let cleanThought = singleThought.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        // Avoid double-disclosure and phantom vertical gaps on live single-thought groups (H-17)
-                        if !cleanThought.isEmpty {
-                            SingleThoughtDirectBodyView(text: cleanThought)
-                                .equatable()
-                                .padding(.top, OrbitSpacing.xs)
-                                .transition(orbitDisclosureTransition(reduceMotion: reduceMotion))
-                        }
-                    } else {
-                        StepRailListView(
-                            selectedHostId: selectedHostId,
-                            activeCwd: activeCwd,
-                            actions: actions,
-                            items: items,
-                            expandFirstToolStep: expandFirstStepByDefault,
-                            isLiveActive: true,
-                            autoExpandErrors: false,
-                            foldHint: foldHint
-                        )
-                        .padding(.top, OrbitSpacing.xs)
-                        .transition(orbitDisclosureTransition(reduceMotion: reduceMotion))
-                    }
-                }
-            }
-        } else if !shouldFold || forceExpanded {
-            StepRailListView(
-                selectedHostId: selectedHostId,
-                activeCwd: activeCwd,
-                actions: actions,
-                items: items,
-                expandFirstToolStep: expandFirstStepByDefault,
-                isLiveActive: false,
-                autoExpandErrors: effectiveUnrecoveredFailureCount > 0,
-                foldHint: foldHint
-            )
-        } else {
-            let singleThought = OrbitStageFoldLogic.singleThoughtItem(in: items)
-            let resolved = resolvedSettledSummary
-            VStack(alignment: .leading, spacing: 0) {
+            } else {
+                let resolved = resolvedSettledSummary
                 StepSummaryDisclosureButton(
                     label: resolved.label,
                     durationBadge: settledDurationBadge,
                     unrecoveredFailureCount: effectiveUnrecoveredFailureCount,
                     labelIncludesFailure: summary.labelIncludesFailure && effectiveUnrecoveredFailureCount > 0,
-                    isExpanded: isFoldOpen,
+                    isExpanded: expanded,
                     showInlineDiffStat: showInlineDiffStat,
                     additions: summary.counts.additions,
                     deletions: summary.counts.deletions,
@@ -2743,42 +3069,53 @@ struct LiveStepGroupView: View, Equatable {
                     isThoughtOnly: isThoughtOnly
                 ) {
                     actions.hapticLight()
-                    if items.count > 12 {
-                        isManualExpanded.toggle()
-                    } else {
-                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                            isManualExpanded.toggle()
-                        }
-                    }
+                    toggleManualExpansion()
                 }
                 .equatable()
                 .zIndex(1)
+            }
 
-                if isFoldOpen {
-                    if let singleThought {
-                        let cleanThought = singleThought.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleanThought.isEmpty {
-                            // Single-thought 1-tap direct expand (H-17)
-                            SingleThoughtDirectBodyView(text: cleanThought)
-                                .equatable()
-                                .padding(.top, OrbitSpacing.xs)
-                                .transition(orbitDisclosureTransition(reduceMotion: reduceMotion))
-                        }
-                    } else {
-                        StepRailListView(
-                            selectedHostId: selectedHostId,
-                            activeCwd: activeCwd,
-                            actions: actions,
-                            items: items,
-                            expandFirstToolStep: expandFirstStepByDefault,
-                            isLiveActive: false,
-                            autoExpandErrors: effectiveUnrecoveredFailureCount > 0,
-                            foldHint: foldHint
-                        )
-                        .padding(.top, OrbitSpacing.xs)
-                        .transition(orbitDisclosureTransition(reduceMotion: reduceMotion))
+            if expanded && !items.isEmpty {
+                if let singleThought = OrbitStageFoldLogic.singleThoughtItem(in: items) {
+                    let cleanThought = singleThought.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Avoid double-disclosure and phantom vertical gaps on single-thought groups (H-17)
+                    if !cleanThought.isEmpty {
+                        SingleThoughtDirectBodyView(text: cleanThought)
+                            .equatable()
+                            .padding(.top, OrbitSpacing.xs)
+                            .transition(orbitDisclosureTransition(reduceMotion: reduceMotion))
                     }
+                } else {
+                    StepRailListView(
+                        selectedHostId: selectedHostId,
+                        activeCwd: activeCwd,
+                        actions: actions,
+                        items: items,
+                        expandFirstToolStep: expandFirstStepByDefault,
+                        isLiveActive: isLiveActive,
+                        autoExpandErrors: !isLiveActive && effectiveUnrecoveredFailureCount > 0,
+                        foldHint: foldHint
+                    )
+                    .padding(.top, OrbitSpacing.xs)
+                    .transition(orbitDisclosureTransition(reduceMotion: reduceMotion))
                 }
+            }
+        }
+        .onAppear {
+            syncAutoCollapseState()
+        }
+        .onChange(of: syncToken) { _ in
+            syncAutoCollapseState()
+        }
+        .onDisappear {
+            cancelAutoCollapseTask()
+            if holdState.holding {
+                holdState = OrbitStepAutoCollapseHoldState(
+                    scopeKey: holdState.scopeKey,
+                    mode: holdState.mode,
+                    wasCandidate: holdState.wasCandidate,
+                    holding: false
+                )
             }
         }
     }
@@ -3122,24 +3459,45 @@ struct StepRowView: View, Equatable {
             case let .notice(_, level, message, retry, _):
                 TurnNoticeRow(level: level, message: message, retry: retry)
 
-            case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, displaySourceAgentId, displaySourceHostId, displaySourceTitle, displayEvent, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, _, cleanText, blocks, timestampMs):
-                AgentMessageCardView(
-                    selectedHostId: selectedHostId,
-                    actions: actions,
-                    kind: kind,
-                    sourceAgentId: displaySourceAgentId ?? sourceAgentId,
-                    sourceHostId: displaySourceHostId ?? sourceHostId,
-                    sourceTitle: displaySourceTitle ?? sourceTitle,
-                    event: displayEvent ?? event,
-                    text: cleanText ?? text,
-                    permissionContext: permissionContext,
-                    deliveryStatus: deliveryStatus,
-                    queuedAtMs: queuedAtMs,
-                    dispatchedAtMs: dispatchedAtMs,
-                    settledAtMs: settledAtMs,
-                    blocks: blocks,
-                    timestampMs: timestampMs
-                )
+            case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, displaySourceAgentId, displaySourceHostId, displaySourceTitle, displayEvent, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, visibility, cleanText, blocks, timestampMs):
+                let resolvedSourceAgentId = displaySourceAgentId ?? sourceAgentId
+                let resolvedSourceHostId = displaySourceHostId ?? sourceHostId
+                let resolvedSourceTitle = displaySourceTitle ?? sourceTitle
+                let resolvedBody = cleanText ?? text
+                if visibility == .hidden {
+                    EmptyView()
+                } else if visibility == .directPromptBubble && permissionContext == nil {
+                    DelegatedDirectiveCardView(
+                        selectedHostId: selectedHostId,
+                        actions: actions,
+                        sourceHostId: resolvedSourceHostId,
+                        sourceAgentId: resolvedSourceAgentId,
+                        sourceTitle: resolvedSourceTitle,
+                        text: resolvedBody,
+                        rawText: text,
+                        blocks: blocks,
+                        timestampMs: timestampMs,
+                        deliveryStatus: deliveryStatus
+                    )
+                } else {
+                    AgentMessageCardView(
+                        selectedHostId: selectedHostId,
+                        actions: actions,
+                        kind: kind,
+                        sourceAgentId: resolvedSourceAgentId,
+                        sourceHostId: resolvedSourceHostId,
+                        sourceTitle: resolvedSourceTitle,
+                        event: displayEvent ?? event,
+                        text: resolvedBody,
+                        permissionContext: permissionContext,
+                        deliveryStatus: deliveryStatus,
+                        queuedAtMs: queuedAtMs,
+                        dispatchedAtMs: dispatchedAtMs,
+                        settledAtMs: settledAtMs,
+                        blocks: blocks,
+                        timestampMs: timestampMs
+                    )
+                }
 
             case .userPrompt:
                 EmptyView()
@@ -4434,6 +4792,315 @@ struct PersonalAgentReportDetailDisclosure: View {
     }
 }
 
+// MARK: - Unified Delegated Directive Bubble (Scheme B Parity with Desktop)
+
+/// Renders delegated inter-agent directives, provider-native subagent prompts, and legacy
+/// managed child opening prompts using the exact same right-aligned elevated `UserPromptBubbleView`
+/// surface as human prompts (never showing Undo/Rewind), paired with a quiet outside top-right
+/// provenance eyebrow (`From {source}` / fallback `"Delegated directive"`).
+struct DelegatedDirectiveCardView: View {
+    let sourceTitle: String?
+    let text: String
+    var rawText: String? = nil
+    var copyText: String? = nil
+    var slashDirective: String? = nil
+    var badges: [FfiPromptBadge] = []
+    var inferredBadges: [FfiPromptBadge] = []
+    var blocks: [FfiRichBlock] = []
+    var timestampMs: Int64? = nil
+    var deliveryStatus: FfiAgentMessageDeliveryStatus? = nil
+    var hostId: String? = nil
+    var workspaceCwd: String? = nil
+    var onOpenSource: (() -> Void)? = nil
+    var onCopy: (() -> Void)? = nil
+    var onOpenFileLink: ((OrbitPathLogic.FileTarget) -> Void)? = nil
+    var onOpenImageGallery: ((PromptImageGalleryPresentation) -> Void)? = nil
+    private var imageReaderActions: StageTurnActions? = nil
+
+    @Environment(\.orbitPalette) private var palette
+
+    init(
+        sourceTitle: String?,
+        text: String,
+        rawText: String? = nil,
+        copyText: String? = nil,
+        slashDirective: String? = nil,
+        badges: [FfiPromptBadge] = [],
+        inferredBadges: [FfiPromptBadge] = [],
+        blocks: [FfiRichBlock] = [],
+        timestampMs: Int64? = nil,
+        deliveryStatus: FfiAgentMessageDeliveryStatus? = nil,
+        hostId: String? = nil,
+        workspaceCwd: String? = nil,
+        onOpenSource: (() -> Void)? = nil,
+        onCopy: (() -> Void)? = nil,
+        onOpenFileLink: ((OrbitPathLogic.FileTarget) -> Void)? = nil,
+        onOpenImageGallery: ((PromptImageGalleryPresentation) -> Void)? = nil,
+        imageReaderActions: StageTurnActions? = nil
+    ) {
+        self.sourceTitle = sourceTitle
+        self.text = text
+        self.rawText = rawText
+        self.copyText = copyText
+        self.slashDirective = slashDirective
+        self.badges = badges
+        self.inferredBadges = inferredBadges
+        self.blocks = blocks
+        self.timestampMs = timestampMs
+        self.deliveryStatus = deliveryStatus
+        self.hostId = hostId
+        self.workspaceCwd = workspaceCwd
+        self.onOpenSource = onOpenSource
+        self.onCopy = onCopy
+        self.onOpenFileLink = onOpenFileLink
+        self.onOpenImageGallery = onOpenImageGallery
+        self.imageReaderActions = imageReaderActions
+    }
+
+    @MainActor
+    init(
+        selectedHostId: String?,
+        actions: StageTurnActions,
+        sourceHostId: String?,
+        sourceAgentId: String?,
+        sourceTitle: String?,
+        text: String,
+        rawText: String? = nil,
+        copyText: String? = nil,
+        slashDirective: String? = nil,
+        badges: [FfiPromptBadge] = [],
+        inferredBadges: [FfiPromptBadge] = [],
+        blocks: [FfiRichBlock] = [],
+        timestampMs: Int64? = nil,
+        deliveryStatus: FfiAgentMessageDeliveryStatus? = nil,
+        onOpenImageGallery: ((PromptImageGalleryPresentation) -> Void)? = nil
+    ) {
+        let resolvedTitle = actions.resolveDirectiveSourceTitle(
+            hostId: sourceHostId,
+            agentId: sourceAgentId,
+            explicitTitle: sourceTitle
+        )
+        let navigableTarget = actions.resolveNavigableSourceTarget(
+            sourceHostId: sourceHostId,
+            sourceAgentId: sourceAgentId,
+            selectedHostId: selectedHostId
+        )
+        let sanitizedBody = OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(text)
+        let effectiveCopy: String = {
+            if let explicitCopy = copyText {
+                let cleaned = OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(explicitCopy)
+                if !cleaned.isEmpty { return cleaned }
+            }
+            let cleanSlash = slashDirective?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !cleanSlash.isEmpty {
+                return sanitizedBody.isEmpty ? cleanSlash : "\(cleanSlash) \(sanitizedBody)"
+            }
+            return sanitizedBody
+        }()
+        self.init(
+            sourceTitle: resolvedTitle,
+            text: text,
+            rawText: rawText,
+            copyText: effectiveCopy,
+            slashDirective: slashDirective,
+            badges: badges,
+            inferredBadges: inferredBadges,
+            blocks: blocks,
+            timestampMs: timestampMs,
+            deliveryStatus: deliveryStatus,
+            hostId: selectedHostId,
+            workspaceCwd: actions.activeCwd,
+            onOpenSource: navigableTarget.map { target in
+                {
+                    actions.hapticLight()
+                    actions.openSourceAgent(target.hostId, target.agentId)
+                }
+            },
+            onCopy: effectiveCopy.isEmpty ? nil : {
+                actions.copyPromptText(effectiveCopy)
+            },
+            onOpenFileLink: { target in
+                actions.openWorkspaceFiles(
+                    initialPath: target.path,
+                    line: target.line,
+                    endLine: target.endLine
+                )
+            },
+            onOpenImageGallery: onOpenImageGallery,
+            imageReaderActions: actions
+        )
+    }
+
+    private static func isProvenanceBadge(_ badge: FfiPromptBadge) -> Bool {
+        badge.kind == "source" || badge.kind == "provenance" || badge.kind == "channel"
+    }
+
+    private var cleanText: String {
+        OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(text)
+    }
+
+    private var filteredBadges: [FfiPromptBadge] {
+        badges.filter { !Self.isProvenanceBadge($0) }
+    }
+
+    private var filteredInferredBadges: [FfiPromptBadge] {
+        inferredBadges.filter { !Self.isProvenanceBadge($0) }
+    }
+
+    private var hasSlashDirective: Bool {
+        !(slashDirective?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private var visibleDelivery: OrbitVisibleDeliveryStatus? {
+        OrbitSubagentDisplayLogic.visibleDeliveryStatus(deliveryStatus?.logicKind)
+    }
+
+    private var isDeliveryFailure: Bool {
+        visibleDelivery?.isFailure == true
+    }
+
+    private var sourceLabel: String {
+        let trimmed = sourceTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            return OrbitL10n.fmt("From %@", trimmed)
+        }
+        return OrbitL10n.tr("Delegated directive")
+    }
+
+    private func canRenderPrecomputedBlocks(for content: String) -> Bool {
+        guard !blocks.isEmpty else { return false }
+        if let rawText, content != rawText.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return false
+        }
+        if case let .paragraph(spans)? = blocks.first,
+           let firstSpan = spans.first?.text,
+           OrbitSubagentDisplayLogic.isInternalDirectiveWrapperPrefix(firstSpan) {
+            return false
+        }
+        return true
+    }
+
+    private func resolvedCopyPayload(for content: String) -> String {
+        if let copyText {
+            let cleaned = OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(copyText)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        let cleanSlash = slashDirective?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleanSlash.isEmpty {
+            return content.isEmpty ? cleanSlash : "\(cleanSlash) \(content)"
+        }
+        return content
+    }
+
+    var body: some View {
+        let content = cleanText
+        let promptBadges = filteredBadges
+        let promptInferred = filteredInferredBadges
+        let hasContent = !content.isEmpty || !promptBadges.isEmpty || !promptInferred.isEmpty || hasSlashDirective
+        if hasContent {
+            let copyPayload = resolvedCopyPayload(for: content)
+            let usePrecomputedBlocks = canRenderPrecomputedBlocks(for: content)
+            let scopedImageReader: (@Sendable (_ hostId: String, _ cwd: String, _ path: String) async -> FfiWorkspaceFile?)? = {
+                guard let scopedActions = imageReaderActions else { return nil }
+                return { @Sendable hostId, cwd, path in
+                    await scopedActions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+                }
+            }()
+            VStack(alignment: .trailing, spacing: 3) {
+                provenanceRow
+
+                UserPromptBubbleView(
+                    text: rawText ?? content,
+                    badges: promptBadges,
+                    displayText: content,
+                    slashDirective: slashDirective,
+                    inferredBadges: promptInferred,
+                    blocks: usePrecomputedBlocks ? blocks : [],
+                    timestampMs: timestampMs,
+                    hostId: hostId,
+                    cwd: workspaceCwd ?? "",
+                    isBusy: false,
+                    onCopy: copyPayload.isEmpty ? nil : {
+                        if let onCopy {
+                            onCopy()
+                        } else {
+                            UIPasteboard.general.string = copyPayload
+                            OrbitHaptics.trigger(.light)
+                        }
+                    },
+                    onRewind: nil,
+                    onOpenFileLink: onOpenFileLink.map { handler in
+                        { path, line, endLine in
+                            handler(OrbitPathLogic.FileTarget(path: path, line: line, endLine: endLine))
+                        }
+                    },
+                    onOpenImageGallery: onOpenImageGallery,
+                    imageReader: scopedImageReader
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    private var provenanceRow: some View {
+        HStack(spacing: 6) {
+            sourceLabelView
+
+            if let delivery = visibleDelivery {
+                Text(OrbitL10n.tr(delivery.localizationKey))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(delivery.isFailure ? palette.danger : palette.warning)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+            }
+        }
+        .padding(.leading, 52)
+        .padding(.trailing, 6)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    @ViewBuilder
+    private var sourceLabelView: some View {
+        let labelContent = HStack(spacing: 4) {
+            Image(systemName: isDeliveryFailure ? "exclamationmark.triangle" : "text.bubble")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(isDeliveryFailure ? palette.danger : palette.fgMuted)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityHidden(true)
+
+            Text(sourceLabel)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.fgMuted)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            if onOpenSource != nil {
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(palette.fgMuted.opacity(0.75))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.vertical, 2)
+
+        if let onOpenSource {
+            Button(action: onOpenSource) {
+                labelContent
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(sourceLabel)
+            .accessibilityHint(OrbitL10n.tr("Open"))
+        } else {
+            labelContent
+                .accessibilityElement(children: .combine)
+        }
+    }
+}
+
 // MARK: - Inter-Agent Peer Message / Finish Notification / Heartbeat / Child Permission Card
 
 struct AgentMessageCardView: View {
@@ -4460,20 +5127,10 @@ struct AgentMessageCardView: View {
     @State private var resolvedChildDecision: String? = nil
 
     private var deliveryBadgeSpec: (label: String, color: Color)? {
-        guard let status = deliveryStatus else { return nil }
-        switch status {
-        case .queued:
-            return (OrbitL10n.tr("Queued"), palette.warning)
-        case .dispatched:
-            return (OrbitL10n.tr("Processing"), palette.primary)
-        case .settled:
-            if let q = queuedAtMs, let d = dispatchedAtMs, d - q >= 2000 {
-                return (OrbitL10n.tr("Delivered"), palette.fgMuted)
-            }
+        guard let visible = OrbitSubagentDisplayLogic.visibleDeliveryStatus(deliveryStatus?.logicKind) else {
             return nil
-        case .dropped:
-            return (OrbitL10n.tr("Canceled"), palette.danger)
         }
+        return (OrbitL10n.tr(visible.localizationKey), visible.isFailure ? palette.danger : palette.warning)
     }
 
     private var headerTitle: String {

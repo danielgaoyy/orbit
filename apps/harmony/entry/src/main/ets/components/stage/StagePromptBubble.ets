@@ -13,11 +13,9 @@ import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
   OrbitInteractiveRowModifier,
-  OrbitSurfaceModifier,
   OrbitTextModifier,
   OrbitTokens,
   orbitInteractiveRowBg,
-  orbitSurface,
   orbitTextBody,
   orbitTextMeta,
   resolveSemanticFileSymbol
@@ -38,7 +36,8 @@ import {
 } from './OrbitPromptImageCache';
 import {
   RelativeTimestampParts,
-  formatRelativeTimestampParts
+  formatRelativeTimestampParts,
+  visibleAgentMessageDeliveryStatus
 } from './StageFoldLogic';
 import { parseStageLinkTarget } from './StageLinkLogic';
 import {
@@ -88,18 +87,29 @@ const WRAPPED_PILL_HIT_REGION: Rectangle = {
   height: OrbitTokens.CONTROL_PILL_SM + 6
 };
 
+const SOURCE_LABEL_HIT_REGION: Rectangle = {
+  x: 0,
+  y: -8,
+  width: '100%',
+  height: OrbitTokens.HIT_COMPACT
+};
+
 interface OrbitPendingGalleryImageLoad {
   index: number;
   path: string;
 }
 
-// Cached static surface/text/press modifiers (zero `@Trace store.palette` read, zero per-build alloc).
-const USER_BUBBLE_SURFACE_MOD: OrbitSurfaceModifier = orbitSurface(
-  ORBIT_COLOR.userBubble,
-  ORBIT_COLOR.hairline,
-  OrbitTokens.HAIRLINE,
-  ShadowStyle.OUTER_DEFAULT_XS
-);
+function shortenPromptSourceAgentId(agentId: string): string {
+  const clean: string = agentId.trim();
+  if (clean.length <= 14) {
+    return clean;
+  }
+  return `${clean.slice(0, 12)}…`;
+}
+
+// Cached static text/press modifiers (zero `@Trace store.palette` read, zero per-build alloc).
+// Bubble elevation itself reuses `OrbitTheme.raisedCard(ORBIT_COLOR)` (pre-7a0cb109 quiet shadow:
+// dual-mode `$r('app.color.orbit_shadow_raised')`, 8vp radius, 1vp Y-offset, zero `@Trace` read).
 
 const CHIP_MONO_TEXT_MOD: OrbitTextModifier = new OrbitTextModifier(
   OrbitTokens.FONT_META,
@@ -642,6 +652,11 @@ export struct StagePromptBubble {
   @Param timestampMs: number = 0;
   @Param showActions: boolean = false;
   @Param canRewind: boolean = false;
+  @Param showDelegatedSource: boolean = false;
+  @Param sourceAgentId: string = '';
+  @Param sourceHostId: string = '';
+  @Param sourceTitle: string = '';
+  @Param deliveryStatus: string = '';
   @Event onBeforeCollapse: () => void = (): void => {};
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
@@ -791,6 +806,97 @@ export struct StagePromptBubble {
   @Computed
   get hasAnyVisibleContent(): boolean {
     return this.hasBubbleContent || this.separated.imageBadges.length > 0;
+  }
+
+  @Computed
+  get cleanSourceAgentId(): string {
+    return this.sourceAgentId.trim();
+  }
+
+  @Computed
+  get cleanSourceHostId(): string {
+    const raw: string = this.sourceHostId.trim();
+    if (raw.length > 0) {
+      return raw;
+    }
+    const localHost: string = this.hostId.trim();
+    return localHost.length > 0 ? localHost : this.store.selectedHostId.trim();
+  }
+
+  @Computed
+  get resolvedSourceName(): string {
+    const _rev: number = this.store.fleetStore.hostDetailRevision;
+    const explicit: string = this.sourceTitle.trim();
+    if (explicit.length > 0) {
+      return explicit;
+    }
+    const sid: string = this.cleanSourceAgentId;
+    if (_rev >= 0 && sid.length > 0) {
+      const shost: string = this.cleanSourceHostId;
+      if (shost.length > 0) {
+        const card = this.store.findAgentCardOnHost(shost, sid);
+        if (card !== null && card.title.trim().length > 0) {
+          return card.title.trim();
+        }
+      }
+      return shortenPromptSourceAgentId(sid);
+    }
+    return '';
+  }
+
+  @Computed
+  get hasDelegatedSourceHeader(): boolean {
+    return this.showDelegatedSource || this.resolvedSourceName.length > 0;
+  }
+
+  @Computed
+  get delegatedSourceLabel(): Resource {
+    const name: string = this.resolvedSourceName;
+    if (name.length > 0) {
+      return $r('app.string.stage_from_source', name);
+    }
+    return $r('app.string.stage_delegatedDirective');
+  }
+
+  @Computed
+  get canNavigateToSource(): boolean {
+    const sid: string = this.cleanSourceAgentId;
+    if (sid.length === 0) {
+      return false;
+    }
+    const curAgent: string = this.agentId.trim();
+    return curAgent.length === 0 || sid !== curAgent;
+  }
+
+  @Computed
+  get isDeliveryFailure(): boolean {
+    const visible = visibleAgentMessageDeliveryStatus(this.deliveryStatus);
+    return visible === 'dropped' || visible === 'failed';
+  }
+
+  @Computed
+  get deliveryStatusResource(): Resource | null {
+    const visible = visibleAgentMessageDeliveryStatus(this.deliveryStatus);
+    if (visible === 'queued') {
+      return $r('app.string.stage_delivery_queued');
+    }
+    if (visible === 'dropped') {
+      return $r('app.string.stage_delivery_dropped');
+    }
+    if (visible === 'failed') {
+      return $r('app.string.stage_delivery_failed');
+    }
+    return null;
+  }
+
+  private navigateToSourceAgent(): void {
+    const targetAgent: string = this.cleanSourceAgentId;
+    if (targetAgent.length === 0) {
+      return;
+    }
+    const targetHost: string = this.cleanSourceHostId;
+    this.store.triggerHapticPreset('selection');
+    this.store.selectAgentOnHost(targetHost, targetAgent);
   }
 
   @Computed
@@ -1297,6 +1403,37 @@ export struct StagePromptBubble {
   }
 
   @Builder
+  private renderSourceChipContent() {
+    OrbitIcon({
+      icon: this.isDeliveryFailure
+        ? $r('app.media.ic_lucide_triangle_alert')
+        : $r('app.media.ic_lucide_message_square_text'),
+      iconSize: 11,
+      iconColor: this.isDeliveryFailure ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted
+    })
+      .flexShrink(0)
+      .accessibilityLevel('no')
+
+    Text(this.delegatedSourceLabel)
+      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+      .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .flexShrink(1)
+
+    if (this.canNavigateToSource) {
+      OrbitIcon({
+        icon: $r('app.media.ic_lucide_arrow_up_right'),
+        iconSize: 10,
+        iconColor: ORBIT_COLOR.fgMuted
+      })
+        .opacity(0.75)
+        .flexShrink(0)
+        .accessibilityLevel('no')
+    }
+  }
+
+  @Builder
   private renderBubbleInner() {
     // Non-image context & attachment badges inside the top of the bubble (Desktop parity)
     if (this.separated.attachmentBadges.length === 1) {
@@ -1387,6 +1524,70 @@ export struct StagePromptBubble {
   build() {
     if (this.hasAnyVisibleContent) {
       Column({ space: 0 }) {
+        // Quiet right-aligned provenance label outside, above the top-right corner of delegated bubbles
+        if (this.hasDelegatedSourceHeader || this.deliveryStatusResource !== null) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            if (this.hasDelegatedSourceHeader) {
+              if (this.canNavigateToSource) {
+                Row({ space: OrbitTokens.SPACE_XS }) {
+                  this.renderSourceChipContent()
+                }
+                .padding({
+                  left: OrbitTokens.SPACE_XS,
+                  right: OrbitTokens.SPACE_XS,
+                  top: 2,
+                  bottom: 2
+                })
+                .borderRadius(OrbitTokens.RADIUS_SM)
+                .attributeModifier(TRANSPARENT_PRESS_BG_MOD)
+                .hoverEffect(HoverEffect.Highlight)
+                .responseRegion(SOURCE_LABEL_HIT_REGION)
+                .alignItems(VerticalAlign.Center)
+                .flexShrink(1)
+                .accessibilityGroup(true)
+                .accessibilityRole(AccessibilityRoleType.BUTTON)
+                .accessibilityText(this.delegatedSourceLabel)
+                .accessibilityDescription($r('app.string.action_open'))
+                .onClick((): void => {
+                  this.navigateToSourceAgent();
+                })
+              } else {
+                Row({ space: OrbitTokens.SPACE_XS }) {
+                  this.renderSourceChipContent()
+                }
+                .padding({
+                  left: OrbitTokens.SPACE_XS,
+                  right: OrbitTokens.SPACE_XS,
+                  top: 2,
+                  bottom: 2
+                })
+                .alignItems(VerticalAlign.Center)
+                .flexShrink(1)
+              }
+            }
+
+            if (this.deliveryStatusResource !== null) {
+              Text(this.deliveryStatusResource)
+                .attributeModifier(
+                  orbitTextMeta(
+                    this.isDeliveryFailure ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.statusWarning,
+                    FontWeight.Medium
+                  )
+                )
+                .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                .maxLines(1)
+                .flexShrink(0)
+            }
+          }
+          .constraintSize({ maxWidth: '86%' })
+          .padding({
+            right: this.deliveryStatusResource !== null ? OrbitTokens.SPACE_SM : OrbitTokens.SPACE_XS
+          })
+          .margin({ bottom: OrbitTokens.SPACE_XS })
+          .justifyContent(FlexAlign.End)
+          .alignItems(VerticalAlign.Center)
+        }
+
         // Right-aligned 56x56vp rounded-12 image thumbnails cleanly ABOVE the bubble (Desktop parity)
         if (this.separated.imageBadges.length >= PROMPT_IMAGE_HORIZONTAL_THRESHOLD) {
           Stack({ alignContent: Alignment.BottomEnd }) {
@@ -1500,7 +1701,7 @@ export struct StagePromptBubble {
             bottom: 10
           })
           .borderRadius(OrbitTokens.RADIUS_XL)
-          .attributeModifier(USER_BUBBLE_SURFACE_MOD)
+          .attributeModifier(OrbitTheme.raisedCard(ORBIT_COLOR))
           .constraintSize({ maxWidth: '86%' })
           .alignItems(HorizontalAlign.Start)
           .clip(true)

@@ -2864,6 +2864,29 @@
         }
       }
     },
+    "Active only": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行中のみ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅展开当前"
+          }
+        }
+      }
+    },
     "Active update": {
       "localizations": {
         "en": {
@@ -7463,29 +7486,6 @@
         }
       }
     },
-    "Collapse Thinking & Tool Steps": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Collapse Thinking & Tool Steps"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "折叠思考与工具步骤"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "思考とツール手順を折りたたむ"
-          }
-        }
-      }
-    },
     "Collapse goal details": {
       "localizations": {
         "en": {
@@ -8628,6 +8628,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Control Z，挂起"
+          }
+        }
+      }
+    },
+    "Control how thinking and tool step groups expand during runs. Earlier folded steps and item details always stay collapsed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Control how thinking and tool step groups expand during runs. Earlier folded steps and item details always stay collapsed."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "思考とツールステップグループ外枠の展開方法を制御します。以前の手順や各詳細は折りたたまれたままになります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "控制思考与工具步骤组外层的展开方式。更早的历史步骤与单步详情默认保持折叠。"
           }
         }
       }
@@ -10920,6 +10943,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "已委派"
+          }
+        }
+      }
+    },
+    "Delegated directive": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delegated directive"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "委任ディレクティブ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "委派指令"
           }
         }
       }
@@ -18054,29 +18099,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Theirs を採用"
-          }
-        }
-      }
-    },
-    "Keep completed exploration folded behind compact summaries": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Keep completed exploration folded behind compact summaries"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将已完成的探索步骤折叠为紧凑摘要"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "完了した探索手順を簡潔なサマリーに折りたたみます"
           }
         }
       }
@@ -33051,6 +33073,29 @@
         }
       }
     },
+    "Step display": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Step display"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ステップの表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "步骤展示方式"
+          }
+        }
+      }
+    },
     "Step name": {
       "localizations": {
         "en": {
@@ -39100,6 +39145,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "ピア"
+          }
+        }
+      }
+    },
+    "stepDisplay.alwaysCollapsed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collapsed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常に折りたたむ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "始终折叠"
+          }
+        }
+      }
+    },
+    "stepDisplay.alwaysExpanded": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expanded"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常に展開"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "始终展开"
           }
         }
       }

@@ -12076,6 +12076,8 @@ data class FfiClientUiPreferences (
     , 
     var `activeTurnSendBehavior`: FfiActiveTurnSendBehavior
     , 
+    var `stepDisplayMode`: FfiStepDisplayMode
+    , 
     var `coalesceExploration`: kotlin.Boolean
     , 
     var `defaultSessionMode`: kotlin.String
@@ -12142,6 +12144,7 @@ public object FfiConverterTypeFfiClientUiPreferences: FfiConverterRustBuffer<Ffi
             FfiConverterSequenceString.read(buf),
             FfiConverterMapStringSequenceString.read(buf),
             FfiConverterTypeFfiActiveTurnSendBehavior.read(buf),
+            FfiConverterTypeFfiStepDisplayMode.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
@@ -12176,6 +12179,7 @@ public object FfiConverterTypeFfiClientUiPreferences: FfiConverterRustBuffer<Ffi
             FfiConverterSequenceString.allocationSize(value.`hiddenProjectKeys`) +
             FfiConverterMapStringSequenceString.allocationSize(value.`threadManualOrder`) +
             FfiConverterTypeFfiActiveTurnSendBehavior.allocationSize(value.`activeTurnSendBehavior`) +
+            FfiConverterTypeFfiStepDisplayMode.allocationSize(value.`stepDisplayMode`) +
             FfiConverterBoolean.allocationSize(value.`coalesceExploration`) +
             FfiConverterString.allocationSize(value.`defaultSessionMode`) +
             FfiConverterOptionalString.allocationSize(value.`defaultProvider`) +
@@ -12209,6 +12213,7 @@ public object FfiConverterTypeFfiClientUiPreferences: FfiConverterRustBuffer<Ffi
             FfiConverterSequenceString.write(value.`hiddenProjectKeys`, buf)
             FfiConverterMapStringSequenceString.write(value.`threadManualOrder`, buf)
             FfiConverterTypeFfiActiveTurnSendBehavior.write(value.`activeTurnSendBehavior`, buf)
+            FfiConverterTypeFfiStepDisplayMode.write(value.`stepDisplayMode`, buf)
             FfiConverterBoolean.write(value.`coalesceExploration`, buf)
             FfiConverterString.write(value.`defaultSessionMode`, buf)
             FfiConverterOptionalString.write(value.`defaultProvider`, buf)
@@ -12249,6 +12254,8 @@ data class FfiClientUiPreferencesPatch (
     var `threadManualOrder`: Map<kotlin.String, List<kotlin.String>>? = null 
     , 
     var `activeTurnSendBehavior`: FfiActiveTurnSendBehavior? = null 
+    , 
+    var `stepDisplayMode`: FfiStepDisplayMode? = null 
     , 
     var `coalesceExploration`: kotlin.Boolean? = null 
     , 
@@ -12292,6 +12299,7 @@ public object FfiConverterTypeFfiClientUiPreferencesPatch: FfiConverterRustBuffe
             FfiConverterOptionalMapStringBoolean.read(buf),
             FfiConverterOptionalMapStringSequenceString.read(buf),
             FfiConverterOptionalTypeFfiActiveTurnSendBehavior.read(buf),
+            FfiConverterOptionalTypeFfiStepDisplayMode.read(buf),
             FfiConverterOptionalBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
@@ -12313,6 +12321,7 @@ public object FfiConverterTypeFfiClientUiPreferencesPatch: FfiConverterRustBuffe
             FfiConverterOptionalMapStringBoolean.allocationSize(value.`hiddenProjectKeys`) +
             FfiConverterOptionalMapStringSequenceString.allocationSize(value.`threadManualOrder`) +
             FfiConverterOptionalTypeFfiActiveTurnSendBehavior.allocationSize(value.`activeTurnSendBehavior`) +
+            FfiConverterOptionalTypeFfiStepDisplayMode.allocationSize(value.`stepDisplayMode`) +
             FfiConverterOptionalBoolean.allocationSize(value.`coalesceExploration`) +
             FfiConverterOptionalString.allocationSize(value.`defaultSessionMode`) +
             FfiConverterOptionalString.allocationSize(value.`defaultProvider`) +
@@ -12333,6 +12342,7 @@ public object FfiConverterTypeFfiClientUiPreferencesPatch: FfiConverterRustBuffe
             FfiConverterOptionalMapStringBoolean.write(value.`hiddenProjectKeys`, buf)
             FfiConverterOptionalMapStringSequenceString.write(value.`threadManualOrder`, buf)
             FfiConverterOptionalTypeFfiActiveTurnSendBehavior.write(value.`activeTurnSendBehavior`, buf)
+            FfiConverterOptionalTypeFfiStepDisplayMode.write(value.`stepDisplayMode`, buf)
             FfiConverterOptionalBoolean.write(value.`coalesceExploration`, buf)
             FfiConverterOptionalString.write(value.`defaultSessionMode`, buf)
             FfiConverterOptionalString.write(value.`defaultProvider`, buf)
@@ -28870,6 +28880,41 @@ public object FfiConverterTypeFfiSlashDirective: FfiConverterRustBuffer<FfiSlash
 
 
 
+enum class FfiStepDisplayMode {
+    
+    ALWAYS_COLLAPSED,
+    EXPAND_ACTIVE,
+    ALWAYS_EXPANDED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStepDisplayMode: FfiConverterRustBuffer<FfiStepDisplayMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiStepDisplayMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiStepDisplayMode) = 4UL
+
+    override fun write(value: FfiStepDisplayMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiTableAlignment {
     
     NONE,
@@ -33529,6 +33574,38 @@ public object FfiConverterOptionalTypeFfiSlashDirective: FfiConverterRustBuffer<
         } else {
             buf.put(1)
             FfiConverterTypeFfiSlashDirective.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiStepDisplayMode: FfiConverterRustBuffer<FfiStepDisplayMode?> {
+    override fun read(buf: ByteBuffer): FfiStepDisplayMode? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiStepDisplayMode.read(buf)
+    }
+
+    override fun allocationSize(value: FfiStepDisplayMode?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiStepDisplayMode.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiStepDisplayMode?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiStepDisplayMode.write(value, buf)
         }
     }
 }

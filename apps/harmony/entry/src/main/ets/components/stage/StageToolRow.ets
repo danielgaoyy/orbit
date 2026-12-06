@@ -26,6 +26,8 @@ import {
 import { formatElapsedDurationSec } from './StageFoldLogic';
 
 export const TRACE_ICON_SLOT_VP: number = 16;
+export const TRACE_HEADER_ROW_MIN_HEIGHT_VP: number = OrbitTokens.CONTROL_PILL_SM; // 28vp: fold disclosure & agent card headers
+export const TRACE_CHILD_ROW_MIN_HEIGHT_VP: number = 24;                           // 24vp: compact inner trace steps (10vp visual text gap)
 
 export interface ToolStepIconSpec {
   isSymbol: boolean;
@@ -100,6 +102,13 @@ export const STAGE_ALERT_ICON_SPEC: ToolStepIconSpec = {
 const TOOL_SNIPPET_PREVIEW_MAX_CHARS: number = 4096;
 const MINI_DIFF_MAX_PREVIEW_LINES: number = 16;
 const MINI_DIFF_MAX_LINE_CHARS: number = 512;
+
+function collapseSingleLineTraceText(raw: string): string {
+  if (raw.indexOf('\n') < 0 && raw.indexOf('\r') < 0 && raw.indexOf('\t') < 0) {
+    return raw;
+  }
+  return raw.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+}
 
 class StageToolInteractiveRowModifier implements AttributeModifier<CommonAttribute> {
   private readonly label: ResourceStr;
@@ -505,12 +514,29 @@ export struct StageToolRow {
   }
 
   @Computed
-  get descriptorSecondaryMeta(): string {
+  get descriptorTargetText(): string {
     const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
-    if (desc === null || desc.secondary_meta === null) {
+    if (desc === null || desc.target.length === 0) {
       return '';
     }
-    return desc.secondary_meta;
+    return collapseSingleLineTraceText(desc.target);
+  }
+
+  @Computed
+  get descriptorSecondaryMeta(): string {
+    const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
+    if (desc === null || desc.secondary_meta === null || desc.secondary_meta.length === 0) {
+      return '';
+    }
+    return collapseSingleLineTraceText(desc.secondary_meta);
+  }
+
+  @Computed
+  get fallbackTitleText(): string {
+    if (this.item.title.length === 0) {
+      return '';
+    }
+    return collapseSingleLineTraceText(this.item.title);
   }
 
   @Computed
@@ -876,17 +902,22 @@ export struct StageToolRow {
             )
           )
           .maxLines(1)
+          .wordBreak(WordBreak.BREAK_ALL)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .flexShrink(1)
+          .constraintSize(
+            this.descriptorTargetText.length > 0 ? { maxWidth: '42%' } : {}
+          )
+          .flexShrink(this.descriptorTargetText.length > 0 ? 0 : 1)
 
-        if (this.item.stepDescriptor.target.length > 0) {
-          Text(this.item.stepDescriptor.target)
+        if (this.descriptorTargetText.length > 0) {
+          Text(this.descriptorTargetText)
             .attributeModifier(
               this.item.stepDescriptor.is_failed || this.item.stepDescriptor.is_denied
                 ? TOOL_MONO_DANGER_CHROME_MOD
                 : TOOL_MONO_PRIMARY_CHROME_MOD
             )
             .maxLines(1)
+            .wordBreak(WordBreak.BREAK_ALL)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .ellipsisMode(
               isFilePathStepKind(this.item.stepDescriptor.kind)
@@ -901,8 +932,12 @@ export struct StageToolRow {
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
             .fontFeature('"tnum" 1')
             .maxLines(1)
+            .wordBreak(WordBreak.BREAK_ALL)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .flexShrink(2)
+            .constraintSize(
+              this.descriptorTargetText.length > 0 ? { maxWidth: '35%' } : {}
+            )
+            .flexShrink(this.descriptorSecondaryMeta.length <= 16 ? 0 : 1)
         }
       }
       .alignItems(VerticalAlign.Center)
@@ -987,13 +1022,14 @@ export struct StageToolRow {
         slotSize: TRACE_ICON_SLOT_VP
       })
     }
-    Text(this.item.title.length > 0 ? this.item.title : $r('app.string.timeline_type_tool'))
+    Text(this.fallbackTitleText.length > 0 ? this.fallbackTitleText : $r('app.string.timeline_type_tool'))
       .attributeModifier(
         this.item.status === 'failed' || this.item.status === 'denied'
           ? TOOL_MONO_DANGER_NORMAL_CHROME_MOD
           : TOOL_MONO_SECONDARY_CHROME_MOD
       )
       .maxLines(1)
+      .wordBreak(WordBreak.BREAK_ALL)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .layoutWeight(1)
     if (this.liveStepElapsedLabel.length > 0) {
@@ -1022,8 +1058,8 @@ export struct StageToolRow {
           this.renderDescriptorRowContent()
         }
         .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-        .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+        .constraintSize({ minHeight: TRACE_CHILD_ROW_MIN_HEIGHT_VP })
+        .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
         .borderRadius(OrbitTokens.RADIUS_SM)
         .attributeModifier(this.descriptorInteractiveRowModifier)
         .hoverEffect(HoverEffect.Highlight)
@@ -1045,8 +1081,8 @@ export struct StageToolRow {
           this.renderDescriptorRowContent()
         }
         .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-        .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+        .constraintSize({ minHeight: TRACE_CHILD_ROW_MIN_HEIGHT_VP })
+        .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
         .borderRadius(OrbitTokens.RADIUS_SM)
         .backgroundColor(Color.Transparent)
         .hoverEffect(HoverEffect.None)
@@ -1059,8 +1095,8 @@ export struct StageToolRow {
           this.renderFallbackRowContent()
         }
         .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-        .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+        .constraintSize({ minHeight: TRACE_CHILD_ROW_MIN_HEIGHT_VP })
+        .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
         .borderRadius(OrbitTokens.RADIUS_SM)
         .attributeModifier(this.fallbackInteractiveRowModifier)
         .hoverEffect(HoverEffect.Highlight)
@@ -1080,8 +1116,8 @@ export struct StageToolRow {
           this.renderFallbackRowContent()
         }
         .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-        .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+        .constraintSize({ minHeight: TRACE_CHILD_ROW_MIN_HEIGHT_VP })
+        .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
         .borderRadius(OrbitTokens.RADIUS_SM)
         .backgroundColor(Color.Transparent)
         .hoverEffect(HoverEffect.None)
@@ -1481,7 +1517,7 @@ export struct StageToolRow {
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_XS }) {
+    Column({ space: 0 }) {
       this.renderDescriptorRow()
 
       if (this.effectiveExpanded) {
@@ -1489,6 +1525,7 @@ export struct StageToolRow {
           this.renderExpandedToolDetail()
         }
         .width('100%')
+        .margin({ bottom: OrbitTokens.SPACE_XS })
         .alignItems(HorizontalAlign.Start)
       }
 
@@ -1546,6 +1583,7 @@ export struct StageToolRow {
         .backgroundColor(ORBIT_COLOR.statusWarningSoft)
         .borderRadius(OrbitTokens.RADIUS_SM)
         .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+        .margin({ bottom: OrbitTokens.SPACE_XS })
         .alignItems(HorizontalAlign.Start)
       }
     }

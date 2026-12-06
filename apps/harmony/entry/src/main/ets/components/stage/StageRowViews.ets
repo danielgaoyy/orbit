@@ -39,7 +39,7 @@ import {
   OrbitPlainQuotableText,
   OrbitQuotableSpanText
 } from './RichMarkdownView';
-import { StageAgentMessageCard } from './StageAgentMessageCard';
+import { StageAgentMessageCard, StageDelegatedDirectiveCard } from './StageAgentMessageCard';
 import { StageChangesBar } from './StageChangesBar';
 import {
   RelativeTimestampParts,
@@ -47,7 +47,8 @@ import {
   formatRelativeTimestampParts,
   isThoughtOnlyStepGroup,
   resolveStepFoldSlice,
-  resolveStepGroupEffectiveExpanded
+  resolveStepGroupEffectiveExpanded,
+  shouldRenderUserPromptAsDelegatedDirective
 } from './StageFoldLogic';
 import { StagePromptBubble } from './StagePromptBubble';
 import { StageStepGroup } from './StageStepGroup';
@@ -174,7 +175,20 @@ export function resolveStepGroupReuseId(row: OrbitStageRow): string {
       return 'step_group:static';
     }
   }
-  const expanded: boolean = resolveStepGroupEffectiveExpanded(userExpand, row.stepAutoOpenForError);
+  const stepMode = OrbitHarmonyStore.getInstance().stepDisplayMode;
+  const candidate =
+    stepMode === 'expand_active' &&
+    row.stepDisclosureMode !== 'worked' &&
+    row.stepIsActive &&
+    row.stepIsTrailingLatest &&
+    row.stepItems.length > 0;
+  const expanded: boolean = resolveStepGroupEffectiveExpanded(
+    userExpand,
+    row.stepAutoOpenForError,
+    stepMode,
+    candidate,
+    false
+  );
   if (!expanded) {
     return 'step_group:collapsed';
   }
@@ -193,31 +207,117 @@ export struct StagePromptRow {
   @Param agentId: string = '';
   @Param cwd: string = '';
   @Param allowRewind: boolean = true;
+  @Param isProviderSubagent: boolean = false;
+  @Param delegatedParentHostId: string = '';
+  @Param delegatedParentAgentId: string = '';
   @Event onBeforeCollapse: () => void = (): void => {};
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
+  private get effectiveHostId(): string {
+    return this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId;
+  }
+
+  private get effectiveAgentId(): string {
+    return this.agentId.trim().length > 0 ? this.agentId.trim() : this.store.selectedAgentId;
+  }
+
+  @Computed
+  get historicalParentAgentId(): string {
+    if (this.isProviderSubagent) {
+      return this.delegatedParentAgentId.trim();
+    }
+    if (this.row.turn.plainTurnIndex !== 0) {
+      return '';
+    }
+    const _rev = this.store.fleetStore.hostDetailRevision;
+    const hid = this.effectiveHostId;
+    const aid = this.effectiveAgentId;
+    if (_rev < 0 || hid.length === 0 || aid.length === 0) {
+      return '';
+    }
+    const card = this.store.findAgentCardOnHost(hid, aid);
+    return card !== null && card.parent_agent_id !== null ? card.parent_agent_id.trim() : '';
+  }
+
+  @Computed
+  get historicalParentHostId(): string {
+    if (this.isProviderSubagent) {
+      const explicit = this.delegatedParentHostId.trim();
+      return explicit.length > 0 ? explicit : this.effectiveHostId;
+    }
+    const parentId = this.historicalParentAgentId;
+    if (parentId.length === 0) {
+      return '';
+    }
+    const hid = this.effectiveHostId;
+    const card = this.store.findAgentCardOnHost(hid, this.effectiveAgentId);
+    const parentHost =
+      card !== null && card.parent_host_id !== undefined && card.parent_host_id !== null
+        ? card.parent_host_id.trim()
+        : '';
+    return parentHost.length > 0 ? parentHost : hid;
+  }
+
+  @Computed
+  get shouldRenderAsDirective(): boolean {
+    const item = this.row.item;
+    if (item === null) {
+      return false;
+    }
+    const badgeCount = item.badges.length > 0 ? item.badges.length : item.inferredBadges.length;
+    const directiveText = item.displayText.trim().length > 0 ? item.displayText.trim() : item.rawText.trim();
+    if (directiveText.length === 0) {
+      return false;
+    }
+    return shouldRenderUserPromptAsDelegatedDirective(
+      this.isProviderSubagent,
+      this.row.turn.plainTurnIndex,
+      this.historicalParentAgentId.length > 0,
+      badgeCount
+    );
+  }
+
   build() {
     Column() {
       if (this.row.item !== null) {
-        StagePromptBubble({
-          itemModel: this.row.item,
-          displayText: this.row.item.displayText,
-          slashDirective: this.row.item.slashDirective,
-          badges: this.row.item.badges,
-          inferredBadges: this.row.item.inferredBadges,
-          hostId: this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId,
-          agentId: this.agentId.trim().length > 0 ? this.agentId.trim() : this.store.selectedAgentId,
-          cwd: resolveScopedCwd(this.hostId, this.cwd, this.store.selectedHostId, this.store.activeCwd),
-          promptSeq: this.row.item.seq,
-          timestampMs: this.row.item.startedAtMs,
-          showActions: true,
-          canRewind: this.allowRewind && this.row.item.seq > 0 && !this.row.isTurnActive,
-          onBeforeCollapse: (): void => {
-            this.onBeforeCollapse();
-          }
-        })
-          .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        if (this.shouldRenderAsDirective) {
+          StageDelegatedDirectiveCard({
+            itemModel: this.row.item,
+            bodyText: this.row.item.displayText.trim().length > 0
+              ? this.row.item.displayText
+              : this.row.item.rawText,
+            sourceAgentId: this.historicalParentAgentId,
+            sourceHostId: this.historicalParentHostId,
+            timestampMs: this.row.item.startedAtMs,
+            hostId: this.effectiveHostId,
+            agentId: this.effectiveAgentId,
+            cwd: resolveScopedCwd(this.hostId, this.cwd, this.store.selectedHostId, this.store.activeCwd),
+            onBeforeCollapse: (): void => {
+              this.onBeforeCollapse();
+            }
+          })
+            .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        } else {
+          StagePromptBubble({
+            itemModel: this.row.item,
+            displayText: this.row.item.displayText,
+            slashDirective: this.row.item.slashDirective,
+            badges: this.row.item.badges,
+            inferredBadges: this.row.item.inferredBadges,
+            hostId: this.effectiveHostId,
+            agentId: this.effectiveAgentId,
+            cwd: resolveScopedCwd(this.hostId, this.cwd, this.store.selectedHostId, this.store.activeCwd),
+            promptSeq: this.row.item.seq,
+            timestampMs: this.row.item.startedAtMs,
+            showActions: true,
+            canRewind: this.allowRewind && this.row.item.seq > 0 && !this.row.isTurnActive,
+            onBeforeCollapse: (): void => {
+              this.onBeforeCollapse();
+            }
+          })
+            .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        }
       }
     }
     .width('100%')
@@ -271,7 +371,7 @@ export struct StageStepGroupRow {
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
 
-  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   private handleToggleExpanded(nextExpanded: boolean): void {
     const nextState = nextExpanded ? 1 : -1;
@@ -319,13 +419,16 @@ export struct StageStepGroupRow {
         earlierStepsRevealed: this.row.segment !== null
           ? this.row.segment.earlierStepsRevealed
           : this.row.turn.earlierStepsRevealed,
+        groupKey: this.row.rowKey,
         disclosureMode: this.row.stepDisclosureMode,
+        stepDisplayMode: this.store.stepDisplayMode,
         userExpandState: this.row.segment !== null
           ? this.row.segment.userStepsExpandState
           : this.row.turn.userStepsExpandState,
         autoOpenForError: this.row.stepAutoOpenForError,
         showSummaryHeader: true,
         isActive: this.row.stepIsActive,
+        isTrailingLatest: this.row.stepIsTrailingLatest,
         workSummaryLabel: this.row.stepWorkSummaryLabel,
         workSummaryLiveLabel: this.row.stepWorkSummaryLiveLabel,
         workSummaryIncludesFailure: this.row.stepWorkSummaryIncludesFailure,
@@ -773,6 +876,7 @@ export struct StageMarkdownTableRow {
       if (this.row.block !== null) {
         MarkdownTableBox({
           blockId: this.row.rowKey,
+          blockModel: this.row.block,
           headers: this.row.block.tableHeaderTexts,
           headerSpans: this.richHeaderSpans,
           rows: this.row.block.tableRowTexts,
@@ -1386,6 +1490,9 @@ export struct StageRowItemView {
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
   @Param inSheet: boolean = false;
+  @Param isProviderSubagent: boolean = false;
+  @Param delegatedParentHostId: string = '';
+  @Param delegatedParentAgentId: string = '';
   @Event onBeforeCollapse: () => void = (): void => {};
 
   build() {
@@ -1396,11 +1503,14 @@ export struct StageRowItemView {
         agentId: this.agentId,
         cwd: this.cwd,
         allowRewind: this.allowRewind,
+        isProviderSubagent: this.isProviderSubagent,
+        delegatedParentHostId: this.delegatedParentHostId,
+        delegatedParentAgentId: this.delegatedParentAgentId,
         onBeforeCollapse: (): void => {
           this.onBeforeCollapse();
         }
       })
-        .reuse({ reuseId: (): string => 'user_prompt' })
+        .reuse({ reuseId: (): string => this.isProviderSubagent ? 'user_prompt_directive' : 'user_prompt' })
     } else if (this.row.kind === 'agent_msg') {
       StageAgentMessageRow({
         row: this.row,
@@ -1481,6 +1591,9 @@ export struct StageScopedRowsList {
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
   @Param inSheet: boolean = false;
+  @Param isProviderSubagent: boolean = false;
+  @Param delegatedParentHostId: string = '';
+  @Param delegatedParentAgentId: string = '';
   @Param jumpButtonBottomOffsetVp: number = 0;
 
   @Local private showJumpToLatestBtn: boolean = false;
@@ -1813,9 +1926,12 @@ export struct StageScopedRowsList {
                       hostId: this.hostId,
                       agentId: this.agentId,
                       cwd: this.cwd,
-                      allowRewind: false
+                      allowRewind: false,
+                      isProviderSubagent: this.isProviderSubagent,
+                      delegatedParentHostId: this.delegatedParentHostId,
+                      delegatedParentAgentId: this.delegatedParentAgentId
                     })
-                      .reuse({ reuseId: (): string => 'user_prompt' })
+                      .reuse({ reuseId: (): string => this.isProviderSubagent ? 'user_prompt_directive' : 'user_prompt' })
                   } else if (row.kind === 'notice_divider') {
                     StageNoticeDividerRow({
                       row: row,
@@ -1845,7 +1961,10 @@ export struct StageScopedRowsList {
                       allowInterrupt: this.allowInterrupt,
                       crewHostId: this.crewHostId,
                       crewAgentId: this.crewAgentId,
-                      inSheet: this.inSheet
+                      inSheet: this.inSheet,
+                      isProviderSubagent: this.isProviderSubagent,
+                      delegatedParentHostId: this.delegatedParentHostId,
+                      delegatedParentAgentId: this.delegatedParentAgentId
                     })
                   }
                 }

@@ -2663,8 +2663,8 @@ impl HostMemoryState {
     }
 
     fn enforce_memory_cache_bounds(&mut self, keep_agent_id: &str) {
-        const MAX_CACHED_STAGES_PER_HOST: usize = 8;
-        const MAX_CACHED_TIMELINES_PER_HOST: usize = 12;
+        const MAX_CACHED_STAGES_PER_HOST: usize = 12;
+        const MAX_CACHED_TIMELINES_PER_HOST: usize = 16;
         const MAX_MARKDOWN_CACHE_ENTRIES: usize = 2048;
         const MAX_STREAMING_MARKDOWN_CACHE_ENTRIES: usize = 256;
 
@@ -15300,6 +15300,90 @@ impl OrbitAppCore {
         );
     }
 
+    /// Passively warms a session's local SQLite replica, optional projected `stage_cache`, and
+    /// (when `fetch_remote` is true and the host is online with newer events) issues a bounded
+    /// `SubscribeTimeline` catchup **without** overwriting `active_timeline_agent_id`.
+    /// Returns `true` when local timeline events are already warm in memory.
+    pub fn prewarm_agent_timeline(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        fetch_remote: bool,
+        warm_stage_cache: bool,
+    ) -> bool {
+        let host_id = host_id.trim();
+        let agent_id = agent_id.trim();
+        if host_id.is_empty() || agent_id.is_empty() || agent_id.starts_with("opt_") {
+            return false;
+        }
+        self.prehydrate_timeline_outside_lock(host_id, agent_id);
+        let state_snapshot = self.hosts.read().ok().and_then(|guard| {
+            let h = guard.get(host_id)?;
+            let timeline = h.timelines.get(agent_id);
+            let has_events = timeline.is_some_and(|list| !list.events.is_empty());
+            let mem_max_seq = timeline.map_or(0, |list| list.max_seq);
+            let remote_seq_opt = h.agents.get(agent_id).map(|a| a.latest_seq);
+            let is_online = h.session.is_some();
+            let pending_tail = h.pending_tail_catchups.contains(agent_id);
+            let caught_up = h.caught_up_agents.contains(agent_id);
+            Some((
+                has_events,
+                mem_max_seq,
+                remote_seq_opt,
+                is_online,
+                pending_tail,
+                caught_up,
+            ))
+        });
+        let Some((has_events, mem_max_seq, remote_seq_opt, is_online, pending_tail, caught_up)) =
+            state_snapshot
+        else {
+            return false;
+        };
+
+        let needs_remote = fetch_remote
+            && is_online
+            && !pending_tail
+            && match remote_seq_opt {
+                Some(remote_seq) => remote_seq > mem_max_seq,
+                None => mem_max_seq == 0 && !caught_up,
+            };
+
+        if needs_remote {
+            let since_seq = self.safe_catchup_since_seq(agent_id, mem_max_seq);
+            let should_send = if let Ok(mut guard) = self.hosts.write()
+                && let Some(h) = guard.get_mut(host_id)
+                && h.session.is_some()
+                && !h.pending_tail_catchups.contains(agent_id)
+            {
+                h.subscribed_timelines.insert(agent_id.to_string());
+                h.caught_up_agents.remove(agent_id);
+                if since_seq == 0 {
+                    h.pending_tail_catchups.insert(agent_id.to_string());
+                }
+                true
+            } else {
+                false
+            };
+            if should_send {
+                self.dispatch_wire_queued(
+                    host_id,
+                    WireMessage::SubscribeTimeline {
+                        request_id: Uuid::new_v4(),
+                        agent_id: agent_id.to_string(),
+                        since_seq,
+                        tail_limit: Some(300),
+                    },
+                );
+            }
+        }
+
+        if warm_stage_cache && has_events {
+            self.ensure_stage_fresh_and_read(host_id, agent_id, |_, _| ());
+        }
+        has_events
+    }
+
     pub fn load_older_agent_timeline(
         self: &Arc<Self>,
         host_id: &str,
@@ -21259,6 +21343,66 @@ impl OrbitAppCore {
                 since_seq,
             },
         );
+    }
+
+    /// Passively pre-warms a provider-native subagent timeline without overwriting
+    /// `active_provider_subagent`. When `only_if_empty` is true and events are already cached in
+    /// RAM, touches LRU and returns `true` with zero wire traffic.
+    pub fn prewarm_provider_subagent_timeline(
+        self: &Arc<Self>,
+        host_id: &str,
+        parent_agent_id: &str,
+        subagent_id: &str,
+        only_if_empty: bool,
+    ) -> bool {
+        let host_id = host_id.trim();
+        let parent_agent_id = parent_agent_id.trim();
+        let subagent_id = subagent_id.trim();
+        if host_id.is_empty() || parent_agent_id.is_empty() || subagent_id.is_empty() {
+            return false;
+        }
+        let key = (parent_agent_id.to_string(), subagent_id.to_string());
+        let decision = self.hosts.write().ok().and_then(|mut g| {
+            let host_state = g.get_mut(host_id)?;
+            let had_entry = host_state.provider_subagent_timelines.contains_key(&key);
+            let (has_events, since_seq) = host_state
+                .provider_subagent_timelines
+                .get(&key)
+                .map(|list| {
+                    (
+                        !list.is_empty(),
+                        list.iter().map(|e| e.seq).max().unwrap_or(0),
+                    )
+                })
+                .unwrap_or((false, 0));
+            if only_if_empty && has_events {
+                host_state.touch_provider_subagent_lru(&key);
+                return Some((true, None));
+            }
+            if host_state.session.is_none() {
+                return Some((has_events, None));
+            }
+            host_state.subscribed_provider_subagents.insert(key.clone());
+            if had_entry {
+                host_state.touch_provider_subagent_lru(&key);
+            }
+            Some((has_events, Some(since_seq)))
+        });
+        let Some((has_events, maybe_since)) = decision else {
+            return false;
+        };
+        if let Some(since_seq) = maybe_since {
+            self.dispatch_wire_queued(
+                host_id,
+                WireMessage::SubscribeProviderSubagent {
+                    request_id: Uuid::new_v4(),
+                    parent_agent_id: parent_agent_id.to_string(),
+                    subagent_id: subagent_id.to_string(),
+                    since_seq,
+                },
+            );
+        }
+        has_events
     }
 
     pub fn provider_subagent_timeline(
@@ -42776,7 +42920,7 @@ mod tests {
                 mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
-            for idx in 0..12 {
+            for idx in 0..16 {
                 let id = format!("ag_{idx}");
                 mem.agents.insert(
                     id.clone(),
@@ -42828,14 +42972,14 @@ mod tests {
             hosts.insert("h_lru".into(), mem);
         }
 
-        for idx in 0..12 {
+        for idx in 0..16 {
             let _ = core.agent_stage("h_lru", &format!("ag_{idx}"));
         }
 
         let hosts = core.hosts.read().expect("hosts");
         let mem = hosts.get("h_lru").expect("h_lru");
         assert!(
-            mem.stage_cache.len() <= 8,
+            mem.stage_cache.len() <= 12,
             "stage cache should stay bounded (got {})",
             mem.stage_cache.len()
         );
@@ -42844,7 +42988,7 @@ mod tests {
             "active running agent must never be evicted"
         );
         assert!(
-            mem.stage_cache.contains_key("ag_11"),
+            mem.stage_cache.contains_key("ag_15"),
             "most recently accessed agent must remain cached"
         );
     }
@@ -61443,6 +61587,181 @@ mod tests {
             assert!(
                 unexpected.is_err(),
                 "watchdog should stay silent when TimelineLive closes the gap, got {unexpected:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn prewarm_preserves_active_pins_and_skips_up_to_date_wire_traffic() {
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let (session, mut out) = HostSessionHandle::new_test_channel();
+        let now = Utc::now();
+        let make_agent = |id: &str, latest_seq: u64| AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_pw".into(),
+            cwd: "/tmp/pw".into(),
+            title: id.into(),
+            provider: ProviderKind::Antigravity,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            profile_id: None,
+            background: false,
+            auto_archive: false,
+            attention: AttentionState::None,
+            archived_at: None,
+            last_activity_at: None,
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            labels: HashMap::new(),
+            latest_seq,
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        {
+            let mut guard = core.hosts.write().expect("lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_pw".into(),
+                hostname: "pw-host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_pw".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            mem.session = Some(session);
+            mem.active_timeline_agent_id = Some("ag_primary".into());
+            mem.active_provider_subagent = Some(("ag_primary".into(), "ps_open".into()));
+            mem.provider_subagent_timelines.insert(
+                ("ag_primary".into(), "ps_warm".into()),
+                vec![ProviderSubagentEvent {
+                    parent_agent_id: "ag_primary".into(),
+                    subagent_id: "ps_warm".into(),
+                    seq: 1,
+                    timestamp: now,
+                    payload: TimelinePayload::UserPrompt {
+                        message_id: "u_sub".into(),
+                        text: "already warm".into(),
+                        badges: Vec::new(),
+                    },
+                }],
+            );
+            guard.insert("h_pw".into(), mem);
+        }
+        core.handle_inbound_wire(
+            "h_pw",
+            WireMessage::AgentsSnapshot {
+                request_id: Uuid::new_v4(),
+                agents: vec![
+                    make_agent("ag_primary", 0),
+                    make_agent("ag_cold", 10),
+                    make_agent("ag_empty", 0),
+                ],
+            },
+        );
+
+        // Cold agent with latest_seq=10 dispatches SubscribeTimeline WITHOUT clobbering active pin
+        // and WITHOUT materializing a bogus empty stage_cache entry.
+        assert!(!core.prewarm_agent_timeline("h_pw", "ag_cold", true, true));
+        // Empty agent (latest_seq=0) sends no remote traffic.
+        assert!(!core.prewarm_agent_timeline("h_pw", "ag_empty", true, true));
+        // Warm settled provider subagent with only_if_empty=true skips wire traffic & keeps active pin.
+        assert!(core.prewarm_provider_subagent_timeline("h_pw", "ag_primary", "ps_warm", true));
+        // Cold provider subagent sends SubscribeProviderSubagent & keeps active pin.
+        assert!(!core.prewarm_provider_subagent_timeline("h_pw", "ag_primary", "ps_cold", true));
+
+        {
+            let guard = core.hosts.read().expect("lock");
+            let h = guard.get("h_pw").expect("host");
+            assert_eq!(h.active_timeline_agent_id.as_deref(), Some("ag_primary"));
+            assert_eq!(
+                h.active_provider_subagent.as_ref(),
+                Some(&("ag_primary".into(), "ps_open".into()))
+            );
+            assert!(!h.stage_cache.contains_key("ag_cold"));
+        }
+
+        core.runtime.block_on(async {
+            let m1 = tokio::time::timeout(Duration::from_secs(2), out.recv())
+                .await
+                .expect("m1 timeout")
+                .expect("m1");
+            assert!(matches!(
+                m1,
+                crate::OutboundPayload::Wire(WireMessage::SubscribeTimeline { ref agent_id, .. })
+                    if agent_id == "ag_cold"
+            ));
+            let m2 = tokio::time::timeout(Duration::from_secs(2), out.recv())
+                .await
+                .expect("m2 timeout")
+                .expect("m2");
+            assert!(matches!(
+                m2,
+                crate::OutboundPayload::Wire(WireMessage::SubscribeProviderSubagent {
+                    ref subagent_id,
+                    ..
+                }) if subagent_id == "ps_cold"
+            ));
+            let extra = tokio::time::timeout(Duration::from_millis(80), out.recv()).await;
+            assert!(extra.is_err(), "unexpected extra wire frame: {extra:?}");
+        });
+
+        // Once ag_cold catches up to seq 10, prewarm warms stage_cache with zero wire traffic.
+        core.handle_inbound_wire(
+            "h_pw",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_cold".into(),
+                has_more: false,
+                has_older_history: false,
+                outline_prompts: Vec::new(),
+                events: vec![TimelineEvent {
+                    seq: 10,
+                    epoch: 1,
+                    agent_id: "ag_cold".into(),
+                    turn_id: Some("t10".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::UserPrompt {
+                        message_id: "u10".into(),
+                        text: "cached".into(),
+                        badges: Vec::new(),
+                    },
+                }],
+            },
+        );
+        assert!(core.prewarm_agent_timeline("h_pw", "ag_cold", true, true));
+        {
+            let guard = core.hosts.read().expect("lock");
+            let h = guard.get("h_pw").expect("host");
+            assert!(h.stage_cache.contains_key("ag_cold"));
+        }
+        core.runtime.block_on(async {
+            let extra = tokio::time::timeout(Duration::from_millis(80), out.recv()).await;
+            assert!(
+                extra.is_err(),
+                "up-to-date prewarm sent wire frame: {extra:?}"
             );
         });
     }

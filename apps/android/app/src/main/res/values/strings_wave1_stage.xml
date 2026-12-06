@@ -14,6 +14,7 @@
     <string name="stage_w1_rewind_done_files">Rewound and restored %1$d file(s)</string>
 
     <string name="stage_w1_from_source">From %1$s</string>
+    <string name="stage_delegated_directive">Delegated directive</string>
     <string name="stage_w1_show_more">Show more</string>
     <string name="stage_w1_show_less">Show less</string>
     <string name="stage_w1_copied_prompt">Copied prompt</string>

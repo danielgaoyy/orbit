@@ -56,6 +56,7 @@ import type {
   SlashCommandView,
   SlashDirective,
   SshHostItem,
+  StepDisplayMode,
   WorkspaceFileConflict,
   WorkspaceFileView,
   WorktreeHandoffDirection,
@@ -69,6 +70,7 @@ export type {
   SettingsSectionTarget,
   SettingsSubTabId,
   SlashDirective,
+  StepDisplayMode,
 };
 
 export interface HostDaemonUpgradeState {
@@ -806,6 +808,7 @@ export interface OrbitUiState {
   notifyQuietHoursEnabled: boolean;
   notifyQuietStartHour: number;
   notifyQuietEndHour: number;
+  stepDisplayMode: StepDisplayMode;
   coalesceExploration: boolean;
   worktreeBranchPrefix: string;
   preferredEditor: ExternalEditorKind | null;
@@ -841,6 +844,7 @@ export interface PersistedPrefs {
   notifyQuietHoursEnabled?: boolean;
   notifyQuietStartHour?: number;
   notifyQuietEndHour?: number;
+  stepDisplayMode?: StepDisplayMode;
   coalesceExploration?: boolean;
   worktreeBranchPrefix?: string;
   preferredEditor?: ExternalEditorKind | null;

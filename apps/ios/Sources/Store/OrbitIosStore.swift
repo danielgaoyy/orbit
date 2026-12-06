@@ -2195,8 +2195,12 @@ public final class OrbitIosStore: ObservableObject {
             pendingForegroundAfterCoreReady = true
             return
         }
-        if let host = activeHost, host.connectionState != .disconnected, let agentId = selectedAgentId {
-            reloadAgentStage(hostId: host.hostId, agentId: agentId)
+        // Immediately refresh UI state from local SQLite cache so returning from background
+        // never stalls on a blank screen while remote sockets reconnect.
+        reloadFleet()
+        refreshSidebar()
+        if let hostId = selectedHostId, let agentId = selectedAgentId {
+            reloadAgentStage(hostId: hostId, agentId: agentId)
         }
         coreWriteQueue.async { [weak self] in
             core.onAppForeground()
@@ -2211,6 +2215,9 @@ public final class OrbitIosStore: ObservableObject {
                     self.reloadFleet()
                 }
             }
+        }
+        // Run local daemon discovery off the serial coreWriteQueue so network probes never block resume.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let localUri = core.discoverLocalDaemonUri()
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.foregroundGeneration == generation, !self.isAppInBackground else { return }
@@ -2226,8 +2233,21 @@ public final class OrbitIosStore: ObservableObject {
         saveCurrentComposerDraft()
         flushPersistedComposerDraftsNow()
         if let core {
+            var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "OrbitBackgroundFlush") {
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                    bgTaskId = .invalid
+                }
+            }
             coreWriteQueue.async {
                 core.onAppBackground()
+                DispatchQueue.main.async {
+                    if bgTaskId != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgTaskId)
+                        bgTaskId = .invalid
+                    }
+                }
             }
         }
     }

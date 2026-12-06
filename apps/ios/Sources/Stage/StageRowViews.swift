@@ -1595,24 +1595,41 @@ struct StageDisplayRowView: View, Equatable {
             .equatable()
 
         case let .markdownBlock(blocks, fallbackText, isStreaming, blockVersion):
-            RichMarkdownView(
-                blocks: blocks,
-                fallbackText: fallbackText,
-                isStreaming: isStreaming,
-                workspaceCwd: activeCwd,
-                rowKey: row.id,
-                blockVersion: blockVersion,
-                onQuoteSelection: { selected in
-                    actions.quoteAssistantReply(turnKey: row.turnKey, text: selected)
-                },
-                onOpenFileLink: { target in
-                    actions.openWorkspaceFiles(
-                        initialPath: target.path,
-                        line: target.line,
-                        endLine: target.endLine
-                    )
+            VStack(alignment: .leading, spacing: 4) {
+                RichMarkdownView(
+                    blocks: blocks,
+                    fallbackText: fallbackText,
+                    isStreaming: isStreaming,
+                    workspaceCwd: activeCwd,
+                    rowKey: row.id,
+                    blockVersion: blockVersion,
+                    onQuoteSelection: { selected in
+                        actions.quoteAssistantReply(turnKey: row.turnKey, text: selected)
+                    },
+                    onOpenFileLink: { target in
+                        actions.openWorkspaceFiles(
+                            initialPath: target.path,
+                            line: target.line,
+                            endLine: target.endLine
+                        )
+                    }
+                )
+                if !isStreaming,
+                   let hostId = selectedHostId,
+                   !activeCwd.isEmpty {
+                    let mediaItems = InlineMediaExtractor.extract(from: blocks, fallbackText: fallbackText)
+                    if !mediaItems.isEmpty {
+                        InlineMediaPreviewStrip(
+                            hostId: hostId,
+                            cwd: activeCwd,
+                            items: mediaItems,
+                            readFile: { h, c, p in
+                                await actions.readWorkspaceFile(hostId: h, cwd: c, path: p)
+                            }
+                        )
+                    }
                 }
-            )
+            }
 
         case let .diagram(kind, language, rawCode, lines, isStreaming):
             DiagramBlockView(

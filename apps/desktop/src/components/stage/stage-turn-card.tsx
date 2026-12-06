@@ -1,6 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, ChevronRight, RotateCw } from "lucide-react";
 import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
+import {
+  InlineMediaStrip,
+  extractMediaFilePathsFromMessage,
+} from "@/components/stage/inline-media-preview";
 import { AgentMessageCard, DelegatedDirectiveCard } from "@/components/stage/subagents-track";
 import { ContextBanner } from "@/components/ui/context-banner";
 import { useLiveSecondClock } from "@/lib/live-clock";
@@ -220,6 +224,10 @@ const StageAssistantMessageSegment = memo(function StageAssistantMessageSegment(
     () => (!item.streaming ? parseArtifactRefsFromMessage(item.text, hostArtifacts, locale) : []),
     [item.streaming, item.text, hostArtifacts, locale],
   );
+  const msgMediaRefs = useMemo(
+    () => (!item.streaming ? extractMediaFilePathsFromMessage(item.text) : []),
+    [item.streaming, item.text],
+  );
 
   return (
     <div className="space-y-2">
@@ -232,6 +240,9 @@ const StageAssistantMessageSegment = memo(function StageAssistantMessageSegment(
       >
         <MarkdownBlocksView blocks={item.blocks} streaming={item.streaming} />
       </MarkdownLinkProvider>
+      {msgMediaRefs.length > 0 && (
+        <InlineMediaStrip hostId={hostId} cwd={cwd} items={msgMediaRefs} />
+      )}
       {msgArtifacts.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           {msgArtifacts.map((ref) => (

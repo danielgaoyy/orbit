@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use chrono::Utc;
-use orbit_protocol::{AndroidActionRequest, AndroidDeviceSnapshot};
+use orbit_protocol::{
+    AndroidActionRequest, AndroidDeviceSnapshot, AppPlatform, LiveFrameCodec, LiveStreamFrame,
+};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
 const MAX_FRAME_BYTES: usize = 6 * 1024 * 1024;
 const ADB_CMD_TIMEOUT: Duration = Duration::from_secs(8);
@@ -23,6 +26,7 @@ pub struct AndroidActionOutcome {
 
 pub struct AndroidManager {
     adb_bin: RwLock<Option<String>>,
+    cached_device: RwLock<Option<(String, u32, u32, String)>>,
     action_lock: Mutex<()>,
 }
 
@@ -31,6 +35,7 @@ impl AndroidManager {
         let adb_bin = discover_adb_binary();
         Arc::new(Self {
             adb_bin: RwLock::new(adb_bin),
+            cached_device: RwLock::new(None),
             action_lock: Mutex::new(()),
         })
     }
@@ -84,6 +89,8 @@ impl AndroidManager {
 
         let (width, height) = query_screen_size(&adb_bin, &serial).await;
         let top_activity = query_top_activity(&adb_bin, &serial).await;
+        *self.cached_device.write().await =
+            Some((serial.clone(), width, height, top_activity.clone()));
         let (frame_mime, frame_base64, error) = if include_frame {
             match capture_device_frame(&adb_bin, &serial).await {
                 Ok((mime, b64)) => (Some(mime), Some(b64), None),
@@ -126,17 +133,31 @@ impl AndroidManager {
             });
         }
 
-        let serial = match pick_connected_serial(&adb_bin).await {
-            Some(s) => s,
-            None => {
-                ensure_emulator_online(&adb_bin).await?;
-                pick_connected_serial(&adb_bin)
-                    .await
-                    .ok_or_else(|| "No online Android device or emulator found".to_string())?
-            }
+        let (serial, width, height, cached_activity) = if !include_frame
+            && let Some(cached) = self.cached_device.read().await.clone()
+        {
+            cached
+        } else {
+            let serial = match pick_connected_serial(&adb_bin).await {
+                Some(s) => s,
+                None => {
+                    ensure_emulator_online(&adb_bin).await?;
+                    pick_connected_serial(&adb_bin)
+                        .await
+                        .ok_or_else(|| "No online Android device or emulator found".to_string())?
+                }
+            };
+            let (w, h) = query_screen_size(&adb_bin, &serial).await;
+            let act = self
+                .cached_device
+                .read()
+                .await
+                .as_ref()
+                .map(|c| c.3.clone())
+                .unwrap_or_default();
+            *self.cached_device.write().await = Some((serial.clone(), w, h, act.clone()));
+            (serial, w, h, act)
         };
-
-        let (width, height) = query_screen_size(&adb_bin, &serial).await;
         let mut ui_tree_json: Option<String> = None;
 
         match action {
@@ -270,6 +291,24 @@ impl AndroidManager {
             }
         }
 
+        if !include_frame && ui_tree_json.is_none() {
+            return Ok(AndroidActionOutcome {
+                status: AndroidDeviceSnapshot {
+                    available: true,
+                    connected: true,
+                    serial,
+                    width,
+                    height,
+                    top_activity: cached_activity,
+                    frame_mime: None,
+                    frame_base64: None,
+                    error: None,
+                    updated_at_ms: now_ms(),
+                },
+                ui_tree_json: None,
+            });
+        }
+
         if include_frame && ui_tree_json.is_none() {
             tokio::time::sleep(Duration::from_millis(90)).await;
         }
@@ -278,6 +317,256 @@ impl AndroidManager {
             status: self.status(include_frame).await,
             ui_tree_json,
         })
+    }
+
+    /// Unified APP live video stream (Android H.264 `screenrecord` today; iOS Simulator ready).
+    /// Runs until `stop_rx` signals `true` or the client channel closes, then terminates capture immediately.
+    pub async fn run_live_stream(
+        &self,
+        stream_key: String,
+        platform: AppPlatform,
+        preferred_serial: Option<String>,
+        _fps: u8,
+        tx: mpsc::Sender<LiveStreamFrame>,
+        stop_rx: watch::Receiver<bool>,
+    ) {
+        match platform {
+            AppPlatform::Ios => {
+                // Reserved for future macOS iOS Simulator (`xcrun simctl` / ScreenCaptureKit) streaming.
+                tracing::debug!(stream_key = %stream_key, "iOS simulator live stream not yet attached on this host");
+            }
+            AppPlatform::Auto | AppPlatform::Android => {
+                self.run_android_h264_stream(stream_key, preferred_serial, tx, stop_rx)
+                    .await;
+            }
+        }
+    }
+
+    async fn run_android_h264_stream(
+        &self,
+        stream_key: String,
+        preferred_serial: Option<String>,
+        tx: mpsc::Sender<LiveStreamFrame>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        let Some(adb_bin) = self.resolve_adb().await else {
+            return;
+        };
+        let serial = match preferred_serial
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) if is_serial_online(&adb_bin, s).await => s.to_string(),
+            _ => match pick_connected_serial(&adb_bin).await {
+                Some(s) => s,
+                None => return,
+            },
+        };
+        let (width, height) = query_screen_size(&adb_bin, &serial).await;
+        let top_activity = query_top_activity(&adb_bin, &serial).await;
+        *self.cached_device.write().await =
+            Some((serial.clone(), width, height, top_activity.clone()));
+
+        // H.264 encoders require even dimensions; keep crisp resolution with low latency.
+        let (enc_w, enc_h) = even_scaled_size(width, height, 1560);
+        let size_arg = format!("{enc_w}x{enc_h}");
+        let mut seq: u64 = 0;
+
+        while !*stop_rx.borrow() && !tx.is_closed() {
+            let mut cmd = Command::new(&adb_bin);
+            if !serial.is_empty() {
+                cmd.arg("-s").arg(&serial);
+            }
+            cmd.args([
+                "exec-out",
+                "screenrecord",
+                "--output-format=h264",
+                "--bit-rate=3000000",
+                "--size",
+                &size_arg,
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+            let Ok(mut child) = cmd.spawn() else {
+                break;
+            };
+            let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill().await;
+                break;
+            };
+
+            let mut buf: Vec<u8> = Vec::with_capacity(128 * 1024);
+            let mut tmp = [0u8; 32 * 1024];
+            let mut sps: Option<Vec<u8>> = None;
+            let mut pps: Option<Vec<u8>> = None;
+            let mut stream_closed = false;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            stream_closed = true;
+                            break;
+                        }
+                    }
+                    read_res = stdout.read(&mut tmp) => {
+                        match read_res {
+                            Ok(0) => break, // 180s screenrecord cap reached -> respawn seamlessly
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                let nalus = drain_annex_b_nalus(&mut buf);
+                                for nalu in nalus {
+                                    let Some(nal_type) = annex_b_nal_type(&nalu) else {
+                                        continue;
+                                    };
+                                    match nal_type {
+                                        7 => {
+                                            sps = Some(nalu);
+                                        }
+                                        8 => {
+                                            pps = Some(nalu);
+                                        }
+                                        5 => {
+                                            // Keyframe (IDR): bundle SPS + PPS + IDR so WebCodecs VideoDecoder can decode immediately
+                                            let mut au = Vec::with_capacity(
+                                                sps.as_ref().map_or(0, Vec::len)
+                                                    + pps.as_ref().map_or(0, Vec::len)
+                                                    + nalu.len(),
+                                            );
+                                            if let Some(ref s) = sps {
+                                                au.extend_from_slice(s);
+                                            }
+                                            if let Some(ref p) = pps {
+                                                au.extend_from_slice(p);
+                                            }
+                                            au.extend_from_slice(&nalu);
+                                            seq += 1;
+                                            let frame = LiveStreamFrame {
+                                                stream_key: stream_key.clone(),
+                                                codec: LiveFrameCodec::H264AnnexB,
+                                                width: enc_w,
+                                                height: enc_h,
+                                                seq,
+                                                timestamp_ms: now_ms(),
+                                                is_keyframe: true,
+                                                data_base64: base64::engine::general_purpose::STANDARD.encode(&au),
+                                                top_activity: Some(top_activity.clone()),
+                                                url: None,
+                                                platform: Some(AppPlatform::Android),
+                                            };
+                                            if tx.send(frame).await.is_err() {
+                                                stream_closed = true;
+                                                break;
+                                            }
+                                        }
+                                        1 => {
+                                            // Delta P-frame
+                                            seq += 1;
+                                            let frame = LiveStreamFrame {
+                                                stream_key: stream_key.clone(),
+                                                codec: LiveFrameCodec::H264AnnexB,
+                                                width: enc_w,
+                                                height: enc_h,
+                                                seq,
+                                                timestamp_ms: now_ms(),
+                                                is_keyframe: false,
+                                                data_base64: base64::engine::general_purpose::STANDARD.encode(&nalu),
+                                                top_activity: None,
+                                                url: None,
+                                                platform: Some(AppPlatform::Android),
+                                            };
+                                            if tx.send(frame).await.is_err() {
+                                                stream_closed = true;
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if stream_closed {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if stream_closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+}
+
+fn even_scaled_size(w: u32, h: u32, max_h: u32) -> (u32, u32) {
+    let (rw, rh) = if h > max_h && h > 0 {
+        let scale = f64::from(max_h) / f64::from(h);
+        (((f64::from(w) * scale).round() as u32).max(2), max_h)
+    } else {
+        (w.max(2), h.max(2))
+    };
+    (rw & !1, rh & !1)
+}
+
+fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                return Some((i, 3));
+            }
+            if data[i + 2] == 0 && data[i + 3] == 1 {
+                return Some((i, 4));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extract all complete Annex-B NAL units from `buf`, leaving any trailing partial unit in `buf`.
+fn drain_annex_b_nalus(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let Some((first_pos, first_len)) = find_start_code(buf, 0) else {
+        if buf.len() > 4 {
+            let keep = buf.len() - 4;
+            buf.drain(..keep);
+        }
+        return out;
+    };
+    let mut cur_start = first_pos;
+    let mut search_from = first_pos + first_len;
+    while let Some((next_pos, next_len)) = find_start_code(buf, search_from) {
+        if next_pos > cur_start {
+            out.push(buf[cur_start..next_pos].to_vec());
+        }
+        cur_start = next_pos;
+        search_from = next_pos + next_len;
+    }
+    if cur_start > 0 {
+        buf.drain(..cur_start);
+    }
+    out
+}
+
+fn annex_b_nal_type(nalu: &[u8]) -> Option<u8> {
+    if nalu.len() >= 5 && nalu[0] == 0 && nalu[1] == 0 && nalu[2] == 0 && nalu[3] == 1 {
+        Some(nalu[4] & 0x1F)
+    } else if nalu.len() >= 4 && nalu[0] == 0 && nalu[1] == 0 && nalu[2] == 1 {
+        Some(nalu[3] & 0x1F)
+    } else {
+        None
     }
 }
 

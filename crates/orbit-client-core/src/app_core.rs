@@ -2973,6 +2973,7 @@ pub struct OrbitAppCore {
     subscribers: Arc<Mutex<Vec<Arc<dyn CoreEventSubscriber>>>>,
     terminal_binary_subscribers: Arc<Mutex<Vec<TerminalBinarySubscriberEntry>>>,
     terminal_binary_sub_seq: Arc<AtomicU64>,
+    live_stream_tx: tokio::sync::broadcast::Sender<(String, orbit_protocol::LiveStreamFrame)>,
     revision: Arc<AtomicU64>,
     cloud_sync_client: Arc<RwLock<GitHubCloudClient>>,
     cloud_sync_in_flight: Arc<AtomicBool>,
@@ -3338,6 +3339,7 @@ impl OrbitAppCore {
             subscribers: Arc::new(Mutex::new(Vec::new())),
             terminal_binary_subscribers: Arc::new(Mutex::new(Vec::new())),
             terminal_binary_sub_seq: Arc::new(AtomicU64::new(1)),
+            live_stream_tx: tokio::sync::broadcast::channel(32).0,
             revision: Arc::new(AtomicU64::new(1)),
             cloud_sync_client: Arc::new(RwLock::new(GitHubCloudClient::new())),
             cloud_sync_in_flight: Arc::new(AtomicBool::new(false)),
@@ -12693,6 +12695,9 @@ impl OrbitAppCore {
                         }));
                     }
                 }
+                WireMessage::LiveStreamFrame { frame } => {
+                    let _ = self.live_stream_tx.send((host_id.to_string(), frame));
+                }
                 WireMessage::PreviewTunnelOpened {
                     request_id,
                     target_port,
@@ -16770,6 +16775,22 @@ impl OrbitAppCore {
             host_id: host_id.to_string(),
             agent_id: agent_id.to_string(),
         });
+    }
+
+    pub fn set_codex_service_tier(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        service_tier: Option<String>,
+    ) {
+        self.dispatch_wire_queued(
+            host_id,
+            WireMessage::SetCodexServiceTier {
+                request_id: Uuid::new_v4(),
+                agent_id: agent_id.to_string(),
+                service_tier,
+            },
+        );
     }
 
     pub fn set_agent_model(self: &Arc<Self>, host_id: &str, agent_id: &str, model: Option<String>) {
@@ -30936,6 +30957,58 @@ impl OrbitAppCore {
         res_rx
             .await
             .map_err(|_| "GetAndroidStatus task cancelled".to_string())?
+    }
+
+    pub fn subscribe_live_frames(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(String, orbit_protocol::LiveStreamFrame)> {
+        self.live_stream_tx.subscribe()
+    }
+
+    pub async fn start_live_stream_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        target: orbit_protocol::LiveStreamTarget,
+        fps: u8,
+        quality: u8,
+    ) -> Result<(), String> {
+        let session = self.require_online_session(host_id)?;
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let out = session
+                .send_wire(WireMessage::StartLiveStream {
+                    target,
+                    fps,
+                    quality,
+                })
+                .await
+                .map_err(|e| format!("failed to send StartLiveStream: {e}"));
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "StartLiveStream task cancelled".to_string())?
+    }
+
+    pub async fn stop_live_stream_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        target: orbit_protocol::LiveStreamTarget,
+    ) -> Result<(), String> {
+        let Ok(session) = self.require_online_session(host_id) else {
+            return Ok(());
+        };
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let out = session
+                .send_wire(WireMessage::StopLiveStream { target })
+                .await
+                .map_err(|e| format!("failed to send StopLiveStream: {e}"));
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "StopLiveStream task cancelled".to_string())?
     }
 
     pub async fn execute_android_action_on_host(

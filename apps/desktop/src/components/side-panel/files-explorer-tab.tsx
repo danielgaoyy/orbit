@@ -13,7 +13,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { FileViewerTab } from "@/components/side-panel/file-viewer-tab";
+import { MediaLightboxModal } from "@/components/stage/inline-media-preview";
 import { resolveSemanticFileIcon } from "@/components/composer/mention-menu";
+import { orbitIpc } from "@/lib/orbit-ipc";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   cancelHoverPrefetch,
@@ -67,7 +70,13 @@ function buildFileTree(
   for (const raw of paths) {
     const clean = raw.replace(/\\/g, "/").replace(/^\/+/, "");
     if (!clean) continue;
-    const parts = clean.split("/");
+    // Trailing slash denotes a directory (e.g., nested git repo / submodule), never a file
+    if (clean.endsWith("/")) {
+      ensureDir(clean);
+      continue;
+    }
+    const parts = clean.split("/").filter(Boolean);
+    if (parts.length === 0) continue;
     let curPath = "";
     let parent = root;
 
@@ -77,12 +86,14 @@ function buildFileTree(
       curPath = curPath ? `${curPath}/${part}` : part;
 
       if (isLast) {
-        parent.children.push({
-          name: part,
-          path: clean,
-          isDir: false,
-          children: [],
-        });
+        if (!parent.children.some((c) => !c.isDir && c.path === curPath)) {
+          parent.children.push({
+            name: part,
+            path: curPath,
+            isDir: false,
+            children: [],
+          });
+        }
       } else {
         let dir = dirIndex.get(curPath);
         if (!dir) {
@@ -132,9 +143,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
   const hostId = tab.hostId ?? null;
   const cwd = tab.cwd ?? "";
   const cacheKey = hostId && cwd ? `${hostId}::${cwd}` : "";
-  const files = useOrbitSelector((s) =>
-    cacheKey ? (s.workspaceFilesCache[cacheKey] ?? EMPTY_FILES) : EMPTY_FILES,
-  );
+  const allWorkspaceFilesCache = useOrbitSelector((s) => s.workspaceFilesCache);
   const emptyDirs = useOrbitSelector((s) =>
     cacheKey ? (s.workspaceEmptyDirsCache[cacheKey] ?? EMPTY_FILES) : EMPTY_FILES,
   );
@@ -144,6 +153,25 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
 
   const [query, setQuery] = useState("");
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [subDirFiles, setSubDirFiles] = useState<Record<string, string[]>>({});
+  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+  const [mediaModal, setMediaModal] = useState<{ path: string; kind: "video" | "image" } | null>(
+    null,
+  );
+
+  const files = useMemo(() => {
+    const base = cacheKey ? (allWorkspaceFilesCache[cacheKey] ?? EMPTY_FILES) : EMPTY_FILES;
+    const extras: string[] = [];
+    for (const [dirRel, list] of Object.entries(subDirFiles)) {
+      const prefix = dirRel.replace(/^\/+|\/+$/g, "");
+      for (const f of list) {
+        const clean = f.replace(/\\/g, "/").replace(/^\/+/, "");
+        if (clean) extras.push(prefix ? `${prefix}/${clean}` : clean);
+      }
+    }
+    return extras.length > 0 ? [...base, ...extras] : base;
+  }, [allWorkspaceFilesCache, cacheKey, subDirFiles]);
 
   // Inline Create state
   const [createMode, setCreateMode] = useState<"file" | "dir" | null>(null);
@@ -169,6 +197,10 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
   useEffect(() => {
     setQuery("");
     setExpandedDirs({});
+    setSubDirFiles({});
+    setLoadingDirs({});
+    setSelectedFilePath(null);
+    setMediaModal(null);
     setCreateMode(null);
     setCreateValue("");
     setRenamingPath(null);
@@ -176,6 +208,35 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
     setConfirmDeleteTarget(null);
     setActionError(null);
   }, [hostId, cwd]);
+
+  const openFileInLeftEditor = (filePath: string) => {
+    if (!hostId || !cwd) return;
+    if (/\.(mp4|mov|webm|m4v)$/i.test(filePath)) {
+      setMediaModal({ path: filePath, kind: "video" });
+      return;
+    }
+    if (/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(filePath)) {
+      setMediaModal({ path: filePath, kind: "image" });
+      return;
+    }
+    setSelectedFilePath(filePath);
+    void orbitActions.loadWorkspaceFile(hostId, cwd, filePath, false).then(() => {
+      orbitActions.enterFileEditMode(hostId, cwd, filePath);
+    });
+  };
+
+  const selectedFileTab = useMemo<SidePanelTab | null>(() => {
+    if (!selectedFilePath || !hostId || !cwd) return null;
+    const name = selectedFilePath.split("/").pop() || selectedFilePath;
+    return {
+      id: `tab:files-inline:${hostId}::${cwd}::${selectedFilePath}`,
+      kind: "file",
+      title: name,
+      filePath: selectedFilePath,
+      hostId,
+      cwd,
+    };
+  }, [selectedFilePath, hostId, cwd]);
 
   // Allow Escape key to dismiss inline delete confirmation cleanly
   useEffect(() => {
@@ -388,13 +449,40 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
   const filteredList = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return null;
-    return files.filter((p) => p.toLowerCase().includes(q)).slice(0, 150);
+    return files
+      .filter((p) => !p.endsWith("/") && p.toLowerCase().includes(q))
+      .slice(0, 150);
   }, [files, query]);
 
   const tree = useMemo(() => buildFileTree(files, emptyDirs), [files, emptyDirs]);
 
-  const toggleDir = (dirPath: string, currentlyOpen: boolean) => {
-    setExpandedDirs((prev) => ({ ...prev, [dirPath]: !currentlyOpen }));
+  const loadSubDirFiles = async (dirPath: string) => {
+    if (!hostId || !cwd) return;
+    const subCwd = `${cwd.replace(/\/+$/, "")}/${dirPath.replace(/^\/+/, "")}`;
+    setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
+    try {
+      // First call triggers async remote fetch_workspace_files; poll cache until daemon replies
+      let list = await orbitIpc.getWorkspaceFiles(hostId, subCwd, false);
+      const delays = [250, 500, 900, 1400, 2000];
+      for (const ms of delays) {
+        if (list.length > 0) break;
+        await new Promise((r) => setTimeout(r, ms));
+        list = await orbitIpc.getWorkspaceFiles(hostId, subCwd, false);
+      }
+      if (list.length > 0) {
+        setSubDirFiles((prev) => ({ ...prev, [dirPath]: list }));
+      }
+    } finally {
+      setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
+    }
+  };
+
+  const toggleDir = (dirPath: string, currentlyOpen: boolean, hasChildren: boolean) => {
+    const nextOpen = !currentlyOpen;
+    setExpandedDirs((prev) => ({ ...prev, [dirPath]: nextOpen }));
+    if (nextOpen && !hasChildren && !loadingDirs[dirPath] && hostId && cwd) {
+      void loadSubDirFiles(dirPath);
+    }
   };
 
   const renderTree = (nodes: TreeNode[], depth: number): React.ReactNode =>
@@ -402,7 +490,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
       const isRenaming = renamingPath === node.path;
 
       if (node.isDir) {
-        const isOpen = expandedDirs[node.path] ?? depth === 0;
+        const isOpen = Boolean(expandedDirs[node.path]);
         const isDirty = dirtyDirs.has(node.path);
         return (
           <div key={node.path}>
@@ -440,15 +528,19 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                 <>
                   <button
                     type="button"
-                    onClick={() => toggleDir(node.path, isOpen)}
+                    onClick={() => toggleDir(node.path, isOpen, node.children.length > 0)}
                     className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
                   >
-                    <ChevronRight
-                      className={cn(
-                        "text-muted-foreground h-[12px] w-[12px] shrink-0 transition-transform duration-150",
-                        isOpen && "rotate-90",
-                      )}
-                    />
+                    {loadingDirs[node.path] ? (
+                      <Loader2 className="text-muted-foreground h-[12px] w-[12px] shrink-0 animate-spin" />
+                    ) : (
+                      <ChevronRight
+                        className={cn(
+                          "text-muted-foreground h-[12px] w-[12px] shrink-0 transition-transform duration-150",
+                          isOpen && "rotate-90",
+                        )}
+                      />
+                    )}
                     {isOpen ? (
                       <FolderOpen className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
                     ) : (
@@ -577,9 +669,12 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                 }}
                 onClick={() => {
                   cancelHoverPrefetch();
-                  if (hostId) orbitActions.openFileInSidePanel(node.path, { hostId, cwd });
+                  openFileInLeftEditor(node.path);
                 }}
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                className={cn(
+                  "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left",
+                  selectedFilePath === node.path && "text-foreground font-medium",
+                )}
               >
                 <Icon className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
                 <span className="truncate">{node.name}</span>
@@ -672,7 +767,35 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
     });
 
   return (
-    <div className="orbit-stage-enter flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div className="orbit-stage-enter flex min-h-0 flex-1 flex-row overflow-hidden">
+      {/* Left Inline Remote Code Editor (opens when a file is clicked in the tree) */}
+      {selectedFileTab && (
+        <div className="border-border relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-r">
+          <div className="border-border bg-elevated/40 flex h-[28px] shrink-0 items-center justify-between gap-2 border-b px-2.5">
+            <span className="text-muted-foreground min-w-0 truncate font-mono text-[11px]">
+              {selectedFileTab.filePath}
+            </span>
+            <button
+              type="button"
+              title="Close editor"
+              aria-label="Close editor"
+              onClick={() => setSelectedFilePath(null)}
+              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[20px] w-[20px] shrink-0 cursor-pointer items-center justify-center rounded transition-colors"
+            >
+              <X className="h-[12px] w-[12px]" />
+            </button>
+          </div>
+          <FileViewerTab tab={selectedFileTab} />
+        </div>
+      )}
+
+      {/* Right Expandable Workspace File Tree */}
+      <div
+        className={cn(
+          "flex min-h-0 flex-col overflow-hidden",
+          selectedFileTab ? "w-[236px] shrink-0" : "min-w-0 flex-1",
+        )}
+      >
       {/* Compact Search & File Tree Actions Header */}
       <div className="border-border flex h-[36px] shrink-0 items-center gap-1.5 border-b px-3">
         <Search className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0" />
@@ -885,9 +1008,12 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                     }}
                     onClick={() => {
                       cancelHoverPrefetch();
-                      if (hostId) orbitActions.openFileInSidePanel(filePath, { hostId, cwd });
+                      openFileInLeftEditor(filePath);
                     }}
-                    className="hover:bg-accent/60 text-foreground/85 hover:text-foreground flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors"
+                    className={cn(
+                      "hover:bg-accent/60 text-foreground/85 hover:text-foreground flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors",
+                      selectedFilePath === filePath && "bg-accent text-foreground font-medium",
+                    )}
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <Icon className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
@@ -907,6 +1033,17 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
           <div className="space-y-0.5">{renderTree(tree, 0)}</div>
         )}
       </ScrollArea>
+      </div>
+
+      {mediaModal && hostId && cwd && (
+        <MediaLightboxModal
+          hostId={hostId}
+          cwd={cwd}
+          path={mediaModal.path}
+          kind={mediaModal.kind}
+          onClose={() => setMediaModal(null)}
+        />
+      )}
     </div>
   );
 });

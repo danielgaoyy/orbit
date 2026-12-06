@@ -4,6 +4,7 @@ import {
   CornerDownLeft,
   File,
   FileDiff,
+  FolderTree,
   Globe,
   MessageCircleQuestion,
   Search,
@@ -308,10 +309,17 @@ export const SidePanelLaunchpad = memo(function SidePanelLaunchpad({
       },
       {
         id: "files",
-        label: t("sidePanel.actionOpenFile"),
-        keywords: ["open file", "files", "explorer", "tree", "folder"],
-        icon: <File className="text-muted-foreground h-[15px] w-[15px] shrink-0 stroke-[1.75]" />,
+        label: "Files",
+        keywords: ["files", "explorer", "tree", "folder", "directory", "文件"],
+        icon: <FolderTree className="text-muted-foreground h-[15px] w-[15px] shrink-0 stroke-[1.75]" />,
         onSelect: () => orbitActions.openFilesExplorerTab(),
+      },
+      {
+        id: "open-file",
+        label: t("sidePanel.actionOpenFile"),
+        keywords: ["open file", "quick open", "search file"],
+        icon: <File className="text-muted-foreground h-[15px] w-[15px] shrink-0 stroke-[1.75]" />,
+        onSelect: () => orbitActions.setQuickOpenFilesOpen(true),
       },
       {
         id: "artifacts",

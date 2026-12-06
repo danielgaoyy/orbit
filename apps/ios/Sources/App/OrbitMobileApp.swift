@@ -64,6 +64,15 @@ struct OrbitMobileApp: App {
                     appDelegate.flushIfReady()
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                if didEnterBackground {
+                    didEnterBackground = false
+                    clearAppIconBadge()
+                    OrbitLiveActivityManager.shared.refreshOnForeground()
+                    appDelegate.refreshRemoteNotificationRegistrationIfAuthorized()
+                    store.onForeground()
+                }
+            }
         }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {

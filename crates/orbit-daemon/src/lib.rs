@@ -612,6 +612,8 @@ pub struct DaemonRuntime {
     pub lsp: Arc<LspManager>,
     pub browser: Arc<BrowserManager>,
     pub android: Arc<crate::android::AndroidManager>,
+    pub active_live_streams:
+        Arc<AsyncMutex<HashMap<(Uuid, String), tokio::sync::watch::Sender<bool>>>>,
     pub side_sessions: Arc<crate::side_session::SideSessionManager>,
     pub hooks: Arc<HooksEngine>,
     pub im_channels: Arc<ImChannelBridge>,
@@ -1070,6 +1072,7 @@ impl DaemonRuntime {
             lsp,
             browser,
             android,
+            active_live_streams: Arc::new(AsyncMutex::new(HashMap::new())),
             side_sessions,
             hooks,
             im_channels,
@@ -4876,6 +4879,11 @@ fn wire_target_agent_id(req: &WireMessage) -> Option<(Uuid, &str)> {
             agent_id,
             ..
         }
+        | WireMessage::SetCodexServiceTier {
+            request_id,
+            agent_id,
+            ..
+        }
         | WireMessage::SetAgentModel {
             request_id,
             agent_id,
@@ -7495,6 +7503,21 @@ async fn handle_wire_rpc(
             Ok(()) => Some(WireMessage::Ack { request_id }),
             Err(e) => Some(rpc_err(request_id, "set_config_failed", e)),
         },
+        WireMessage::SetCodexServiceTier {
+            request_id,
+            agent_id,
+            service_tier,
+        } => {
+            orbit_providers::codex::set_agent_service_tier(&agent_id, service_tier.as_deref());
+            let enable_fast = matches!(service_tier.as_deref(), Some("fast" | "ultrafast" | "priority"));
+            if !agent_id.is_empty() && agent_id != "__default__" {
+                let _ = runtime
+                    .orchestrator
+                    .set_agent_config_with_fast_mode(&agent_id, None, None, Some(enable_fast))
+                    .await;
+            }
+            Some(WireMessage::Ack { request_id })
+        }
         WireMessage::SetAgentModel {
             request_id,
             agent_id,
@@ -9771,6 +9794,154 @@ async fn handle_wire_rpc(
             });
             None
         }
+
+        WireMessage::StartLiveStream {
+            target,
+            fps,
+            quality,
+        } => {
+            let stream_key = target.stream_key();
+            let streams = Arc::clone(&runtime.active_live_streams);
+            let browser = Arc::clone(&runtime.browser);
+            let android = Arc::clone(&runtime.android);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            let map_key = (session_id, stream_key.clone());
+
+            tokio::spawn(async move {
+                let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+                {
+                    let mut guard = streams.lock().await;
+                    if let Some(prev) = guard.insert(map_key.clone(), stop_tx) {
+                        let _ = prev.send(true);
+                    }
+                }
+
+                match target {
+                    orbit_protocol::LiveStreamTarget::Browser {
+                        session_id: br_sid,
+                    } => {
+                        if let Ok((mut rx, initial)) =
+                            browser.subscribe_screencast(&br_sid, quality).await
+                        {
+                            let mut seq: u64 = 0;
+                            if let Some(init) = initial {
+                                seq += 1;
+                                let msg = WireMessage::LiveStreamFrame {
+                                    frame: orbit_protocol::LiveStreamFrame {
+                                        stream_key: stream_key.clone(),
+                                        codec: orbit_protocol::LiveFrameCodec::Jpeg,
+                                        width: init.width,
+                                        height: init.height,
+                                        seq,
+                                        timestamp_ms: init.timestamp_ms,
+                                        is_keyframe: true,
+                                        data_base64: init.data_base64,
+                                        top_activity: None,
+                                        url: Some(init.url),
+                                        platform: None,
+                                    },
+                                };
+                                let _ = tx.send(SessionFrame::Wire { msg, zstd }).await;
+                            }
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    changed = stop_rx.changed() => {
+                                        if changed.is_err() || *stop_rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    item = rx.recv() => {
+                                        match item {
+                                            Ok(frame) => {
+                                                seq += 1;
+                                                let msg = WireMessage::LiveStreamFrame {
+                                                    frame: orbit_protocol::LiveStreamFrame {
+                                                        stream_key: stream_key.clone(),
+                                                        codec: orbit_protocol::LiveFrameCodec::Jpeg,
+                                                        width: frame.width,
+                                                        height: frame.height,
+                                                        seq,
+                                                        timestamp_ms: frame.timestamp_ms,
+                                                        is_keyframe: true,
+                                                        data_base64: frame.data_base64,
+                                                        top_activity: None,
+                                                        url: Some(frame.url),
+                                                        platform: None,
+                                                    },
+                                                };
+                                                if tx.send(SessionFrame::Wire { msg, zstd }).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                        }
+                                    }
+                                }
+                            }
+                            browser.unsubscribe_screencast(&br_sid).await;
+                        }
+                    }
+                    orbit_protocol::LiveStreamTarget::App { platform, serial } => {
+                        let (frame_tx, mut frame_rx) =
+                            mpsc::channel::<orbit_protocol::LiveStreamFrame>(4);
+                        let stop_for_worker = stop_rx.clone();
+                        let key_for_worker = stream_key.clone();
+                        let worker = tokio::spawn(async move {
+                            android
+                                .run_live_stream(
+                                    key_for_worker,
+                                    platform,
+                                    serial,
+                                    fps,
+                                    frame_tx,
+                                    stop_for_worker,
+                                )
+                                .await;
+                        });
+                        loop {
+                            tokio::select! {
+                                biased;
+                                changed = stop_rx.changed() => {
+                                    if changed.is_err() || *stop_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                maybe_frame = frame_rx.recv() => {
+                                    let Some(frame) = maybe_frame else { break; };
+                                    let msg = WireMessage::LiveStreamFrame { frame };
+                                    if tx.send(SessionFrame::Wire { msg, zstd }).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        worker.abort();
+                    }
+                }
+
+                let mut guard = streams.lock().await;
+                guard.remove(&map_key);
+            });
+            None
+        }
+
+        WireMessage::StopLiveStream { target } => {
+            let stream_key = target.stream_key();
+            let streams = Arc::clone(&runtime.active_live_streams);
+            let map_key = (session_id, stream_key);
+            tokio::spawn(async move {
+                let mut guard = streams.lock().await;
+                if let Some(stop_tx) = guard.remove(&map_key) {
+                    let _ = stop_tx.send(true);
+                }
+            });
+            None
+        }
+
+        WireMessage::LiveStreamFrame { .. } => None,
 
         // Batch CSV Fan-Out, Programmable DAG Workflows & Best-of-N Parallel Arena
         WireMessage::StartBatchFanout {

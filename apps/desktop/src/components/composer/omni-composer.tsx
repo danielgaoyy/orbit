@@ -28,6 +28,7 @@ import { ComposerModePicker } from "@/components/composer/composer-mode-picker";
 import { ComposerModelPicker } from "@/components/composer/composer-model-picker";
 import { ComposerQueueStrip } from "@/components/composer/composer-queue-strip";
 import { ContextOccupancyPill } from "@/components/composer/context-occupancy-pill";
+import { ComposerQuotaPill } from "@/components/composer/composer-quota-pill";
 import { ContextTray } from "@/components/composer/context-tray";
 import {
   MENTION_MENU_LISTBOX_ID,
@@ -2587,6 +2588,10 @@ const ComposerBottomBar = memo(function ComposerBottomBar({
           )
         ) : (
           <>
+            <ComposerQuotaPill
+              hostId={selectedHostId}
+              provider={effectiveProvider}
+            />
             <ContextOccupancyPill />
             <ComposerModePicker
               mode={activeMode}

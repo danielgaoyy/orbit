@@ -972,11 +972,46 @@ async fn resolve_contained_file_path_with_roots(
         if is_same_repo_worktree_file(&canonical_cwd, &canonical, worktree_roots) {
             return Ok(canonical);
         }
+        // Allow read-only preview of media files (.mp4/.mov/.webm/.png/.jpg/.webp/.gif)
+        // under $HOME (excluding dotfiles/dotdirs like .ssh) or /tmp so chat inline players work
+        // even when media assets live in sibling data directories outside the project cwd.
+        if is_allowed_external_media_preview_path(&canonical) {
+            return Ok(canonical);
+        }
     }
 
     Err(format!(
         "Access denied: `{trimmed}` is outside the workspace directory"
     ))
+}
+
+fn is_allowed_external_media_preview_path(canonical: &Path) -> bool {
+    let Some(ext) = canonical.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let is_media_ext = matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "webm" | "m4v" | "png" | "jpg" | "jpeg" | "webp" | "gif"
+    );
+    if !is_media_ext {
+        return false;
+    }
+    if canonical.starts_with("/tmp") || canonical.starts_with("/var/tmp") {
+        return true;
+    }
+    if let Some(home) = crate::platform::resolve_user_home_dir()
+        && let Ok(rel) = canonical.strip_prefix(&home)
+    {
+        // Reject sensitive hidden directories like ~/.ssh, ~/.gnupg, ~/.aws
+        let has_sensitive_dotdir = rel.components().any(|c| {
+            matches!(c, Component::Normal(os) if matches!(
+                os.to_str(),
+                Some(".ssh" | ".gnupg" | ".aws" | ".kube" | ".netrc")
+            ))
+        });
+        return !has_sensitive_dotdir;
+    }
+    false
 }
 
 async fn compute_workspace_file_writable(

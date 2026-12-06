@@ -25,7 +25,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -39,7 +39,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -792,6 +792,88 @@ impl BrowserManager {
         Ok(sess.summary(true).await)
     }
 
+    /// Subscribe to real-time 30-60 FPS CDP `Page.startScreencast` frames for a session.
+    /// Returns a broadcast receiver and an optional immediate initial JPEG frame.
+    pub async fn subscribe_screencast(
+        &self,
+        session_id: &str,
+        quality: u8,
+    ) -> Result<(broadcast::Receiver<BrowserScreencastFrame>, Option<BrowserScreencastFrame>), String> {
+        let sess = {
+            let guard = self.sessions.read().await;
+            match guard.get(session_id) {
+                Some(SessionSlot::Active(s)) => Arc::clone(s),
+                _ => return Err(format!("browser session `{session_id}` not found")),
+            }
+        };
+        let rx = sess.cdp.screencast_tx.subscribe();
+        let prev = sess.screencast_subscribers.fetch_add(1, Ordering::SeqCst);
+        let q = quality.clamp(35, 92);
+        if prev == 0 {
+            let _ = sess
+                .cdp
+                .send_command(
+                    "Page.startScreencast",
+                    json!({
+                        "format": "jpeg",
+                        "quality": q,
+                        "maxWidth": 1280,
+                        "maxHeight": 960,
+                        "everyNthFrame": 1,
+                    }),
+                )
+                .await;
+        }
+        // Capture one immediate initial frame so even a static page renders instantly.
+        let initial = match sess
+            .cdp
+            .send_command(
+                "Page.captureScreenshot",
+                json!({
+                    "format": "jpeg",
+                    "quality": q,
+                    "fromSurface": true,
+                }),
+            )
+            .await
+        {
+            Ok(val) => val.get("data").and_then(Value::as_str).map(|b64| {
+                let url = sess
+                    .state
+                    .try_read()
+                    .map(|s| s.url.clone())
+                    .unwrap_or_default();
+                BrowserScreencastFrame {
+                    data_base64: b64.to_string(),
+                    width: sess.viewport_width,
+                    height: sess.viewport_height,
+                    timestamp_ms: now_ms(),
+                    url,
+                }
+            }),
+            Err(_) => None,
+        };
+        Ok((rx, initial))
+    }
+
+    /// Unsubscribe from real-time CDP screencast; calls `Page.stopScreencast` when the last subscriber leaves.
+    pub async fn unsubscribe_screencast(&self, session_id: &str) {
+        let sess = {
+            let guard = self.sessions.read().await;
+            match guard.get(session_id) {
+                Some(SessionSlot::Active(s)) => Arc::clone(s),
+                _ => return,
+            }
+        };
+        let prev = sess
+            .screencast_subscribers
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)))
+            .unwrap_or(0);
+        if prev == 1 {
+            let _ = sess.cdp.send_command("Page.stopScreencast", json!({})).await;
+        }
+    }
+
     /// Close all sessions that have been idle longer than `max_idle`.
     pub async fn reap_idle_sessions(&self, max_idle: Duration) -> usize {
         let candidate_ids: Vec<(String, Arc<BrowserSession>)> = {
@@ -1224,11 +1306,22 @@ struct CachedElement {
     captcha_like: bool,
 }
 
+/// Live frame pushed by Chrome CDP `Page.screencastFrame` at 30-60 FPS.
+#[derive(Debug, Clone)]
+pub struct BrowserScreencastFrame {
+    pub data_base64: String,
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_ms: u64,
+    pub url: String,
+}
+
 /// Pure-Rust CDP JSON-RPC WebSocket client multiplexing commands, events, and live `Fetch` guards.
 struct CdpClient {
     out_tx: mpsc::Sender<TungMsg>,
     next_id: Arc<AtomicU64>,
     pending: PendingCdpReplies,
+    screencast_tx: broadcast::Sender<BrowserScreencastFrame>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
     writer_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1258,6 +1351,8 @@ impl CdpClient {
         let (out_tx, mut out_rx) = mpsc::channel::<TungMsg>(128);
         let next_id = Arc::new(AtomicU64::new(1));
         let pending: PendingCdpReplies = Arc::new(Mutex::new(HashMap::new()));
+        let (screencast_tx, _) = broadcast::channel::<BrowserScreencastFrame>(8);
+        let screencast_tx_reader = screencast_tx.clone();
 
         let writer_task = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
@@ -1303,6 +1398,41 @@ impl CdpClient {
                                     out_tx_reader.clone(),
                                     Arc::clone(&next_id_reader),
                                 );
+                            } else if method == "Page.screencastFrame" {
+                                if let Some(sid) = params.get("sessionId").and_then(Value::as_u64) {
+                                    let ack_id = next_id_reader.fetch_add(1, Ordering::Relaxed);
+                                    let ack = json!({
+                                        "id": ack_id,
+                                        "method": "Page.screencastFrameAck",
+                                        "params": { "sessionId": sid },
+                                    });
+                                    if let Ok(txt) = serde_json::to_string(&ack) {
+                                        let _ = out_tx_reader.try_send(TungMsg::Text(txt.into()));
+                                    }
+                                }
+                                if let Some(data_b64) = params.get("data").and_then(Value::as_str)
+                                    && !data_b64.is_empty()
+                                {
+                                    let meta = params.get("metadata");
+                                    let width = meta
+                                        .and_then(|m| m.get("deviceWidth"))
+                                        .and_then(Value::as_f64)
+                                        .map(|v| v.round().max(1.0) as u32)
+                                        .unwrap_or(DEFAULT_VIEWPORT_WIDTH);
+                                    let height = meta
+                                        .and_then(|m| m.get("deviceHeight"))
+                                        .and_then(Value::as_f64)
+                                        .map(|v| v.round().max(1.0) as u32)
+                                        .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
+                                    let url = state_reader.read().await.url.clone();
+                                    let _ = screencast_tx_reader.send(BrowserScreencastFrame {
+                                        data_base64: data_b64.to_string(),
+                                        width,
+                                        height,
+                                        timestamp_ms: now_ms(),
+                                        url,
+                                    });
+                                }
                             } else {
                                 handle_cdp_event(method, &params, &state_reader).await;
                             }
@@ -1325,6 +1455,7 @@ impl CdpClient {
             out_tx,
             next_id,
             pending,
+            screencast_tx,
             reader_task: Mutex::new(Some(reader_task)),
             writer_task: Mutex::new(Some(writer_task)),
         })
@@ -1553,6 +1684,7 @@ struct BrowserSession {
     cdp: CdpClient,
     state: Arc<RwLock<SessionMutableState>>,
     action_lock: Mutex<()>,
+    screencast_subscribers: AtomicUsize,
     process: Mutex<Option<BrowserProcessHandle>>,
 }
 
@@ -1661,6 +1793,7 @@ impl BrowserSession {
             cdp,
             state,
             action_lock: Mutex::new(()),
+            screencast_subscribers: AtomicUsize::new(0),
             process: Mutex::new(process),
         }))
     }

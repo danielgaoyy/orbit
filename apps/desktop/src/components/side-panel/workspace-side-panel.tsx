@@ -212,7 +212,9 @@ function resolveSidePanelTabTitle(
     case "browser":
       return tab.title === "Browser" ? t("sidePanel.actionBrowser") : tab.title;
     case "android":
-      return tab.title === "Android" ? t("sidePanel.actionAndroid") : tab.title;
+      return tab.title === "Android" || tab.title === "APP"
+        ? t("sidePanel.actionAndroid")
+        : tab.title;
     case "side_question":
       return tab.title === "Side Question" ? t("sidePanel.actionSideQuestion") : tab.title;
     default:
@@ -799,7 +801,10 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
                         panelName="Browser"
                         resetKey={`${scopeResetPrefix}:${browserTab.url ?? ""}`}
                       >
-                        <BrowserTab tab={browserTab} visible={browserVisible} />
+                        <BrowserTab
+                          tab={browserTab}
+                          visible={shouldOpen && panelVisible && browserVisible}
+                        />
                       </PanelErrorBoundary>
                     </div>
                   );
@@ -821,10 +826,13 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
                       )}
                     >
                       <PanelErrorBoundary
-                        panelName="Android"
+                        panelName="APP"
                         resetKey={`${scopeResetPrefix}:${androidTab.hostId ?? selectedHostId}`}
                       >
-                        <AndroidTab tab={androidTab} visible={androidVisible} />
+                        <AndroidTab
+                          tab={androidTab}
+                          visible={shouldOpen && panelVisible && androidVisible}
+                        />
                       </PanelErrorBoundary>
                     </div>
                   );

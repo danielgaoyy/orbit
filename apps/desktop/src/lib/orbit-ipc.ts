@@ -2289,6 +2289,28 @@ export interface AndroidActionResponseView {
   ui_tree_json?: string | null;
 }
 
+export type AppPlatform = "auto" | "android" | "ios";
+
+export type LiveStreamTarget =
+  | { kind: "browser"; session_id: string }
+  | { kind: "app"; platform?: AppPlatform; serial?: string | null };
+
+export type LiveFrameCodec = "jpeg" | "png" | "h264_annex_b";
+
+export interface LiveStreamFrame {
+  stream_key: string;
+  codec: LiveFrameCodec;
+  width: number;
+  height: number;
+  seq: number;
+  timestamp_ms: number;
+  is_keyframe: boolean;
+  data_base64: string;
+  top_activity?: string | null;
+  url?: string | null;
+  platform?: AppPlatform | null;
+}
+
 /** Providers whose native sessions can be imported into Orbit. */
 export const IMPORTABLE_SESSION_PROVIDERS: readonly ProviderKind[] = [
   "antigravity",
@@ -5427,6 +5449,19 @@ export const orbitIpc = {
       model,
       effort,
       ...(fastMode !== undefined ? { fastMode } : {}),
+    });
+  },
+
+  setCodexServiceTier: async (
+    hostId: string,
+    agentId: string,
+    serviceTier: string | null,
+  ): Promise<void> => {
+    if (!transport()) return;
+    await invoke<void>("set_codex_service_tier", {
+      hostId,
+      agentId,
+      serviceTier,
     });
   },
 
@@ -8905,6 +8940,36 @@ export const orbitIpc = {
       hostId: req.hostId,
       action: req.action,
       includeFrame: req.includeFrame ?? true,
+    });
+  },
+
+  startLiveStream: async (req: {
+    hostId: string;
+    target: LiveStreamTarget;
+    fps?: number;
+    quality?: number;
+    onFrame: (frame: LiveStreamFrame) => void;
+  }): Promise<string> => {
+    if (!isTauriRuntime()) return "";
+    const channel = new Channel<LiveStreamFrame>();
+    channel.onmessage = req.onFrame;
+    return invoke<string>("start_live_stream", {
+      hostId: req.hostId,
+      target: req.target,
+      fps: req.fps ?? 30,
+      quality: req.quality ?? 72,
+      onFrame: channel,
+    });
+  },
+
+  stopLiveStream: async (req: {
+    hostId: string;
+    target: LiveStreamTarget;
+  }): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("stop_live_stream", {
+      hostId: req.hostId,
+      target: req.target,
     });
   },
 

@@ -28,16 +28,20 @@ import { ShortcutKbd } from "@/components/ui/kbd";
 import { Select } from "@/components/ui/select";
 import { useI18n } from "@/lib/i18n";
 import {
+  type LiveStreamFrame,
   type PickedElementBox,
   type RemotePreviewTunnelView,
   type WorkspaceScriptInfo,
   orbitIpc,
 } from "@/lib/orbit-ipc";
+import { LiveDebugButton } from "@/components/side-panel/live-debug-button";
 import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
 
 type ViewportPreset = "fluid" | "desktop" | "tablet" | "mobile";
-type BrowserPanelMode = "preview" | "cdp";
+type BrowserPanelMode = "preview" | "cdp" | "stage";
+
+const DEFAULT_EXTERNAL_STAGE_URL = "http://127.0.0.1:7900";
 
 const VIEWPORT_WIDTHS: Record<ViewportPreset, number | null> = {
   fluid: null,
@@ -244,6 +248,9 @@ export const BrowserTab = memo(function BrowserTab({
     viewportHeight: number;
   } | null>(null);
   const [liveCdpFrameB64, setLiveCdpFrameB64] = useState<string | null>(null);
+  const [debugLive, setDebugLive] = useState<boolean>(visible);
+  const [cdpLiveFps, setCdpLiveFps] = useState(0);
+  const cdpFpsTimestampsRef = useRef<number[]>([]);
   const [cdpTextInput, setCdpTextInput] = useState("");
   const cdpImgRef = useRef<HTMLImageElement | null>(null);
   const cdpKeyboardRef = useRef<HTMLInputElement | null>(null);
@@ -252,7 +259,6 @@ export const BrowserTab = memo(function BrowserTab({
   const cdpTextTimerRef = useRef<number | null>(null);
   const cdpWheelTimerRef = useRef<number | null>(null);
   const cdpWheelAccumRef = useRef({ dx: 0, dy: 0, x: 640, y: 400 });
-  const cdpLivePollBusyRef = useRef(false);
   const autoSwitchedCdpRef = useRef(false);
   const [remoteTunnel, setRemoteTunnel] = useState<{
     key: string;
@@ -261,10 +267,58 @@ export const BrowserTab = memo(function BrowserTab({
   const [remoteTunnelOpeningKey, setRemoteTunnelOpeningKey] = useState<string | null>(null);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const stageIframeRef = useRef<HTMLIFrameElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const activeUrl = navState.idx >= 0 ? sanitizeHttpUrl(navState.entries[navState.idx] ?? "") : "";
+  const [externalStageUrl] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("orbit.externalStageUrl") || DEFAULT_EXTERNAL_STAGE_URL;
+    } catch {
+      return DEFAULT_EXTERNAL_STAGE_URL;
+    }
+  });
+  const [externalStageAvailable, setExternalStageAvailable] = useState(false);
+
+  // Probe decoupled external 60fps stage plugin (e.g., Mac mini Metal Chrome at :7900)
+  useEffect(() => {
+    let cancelled = false;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 800);
+    fetch(`${externalStageUrl}/healthz`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ok?: boolean; chrome?: boolean } | null) => {
+        if (cancelled) return;
+        const ok = Boolean(data?.ok && data?.chrome);
+        setExternalStageAvailable(ok);
+        if (ok && !initialUrl && !activeUrl) {
+          setMode("stage");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setExternalStageAvailable(false);
+      })
+      .finally(() => window.clearTimeout(timer));
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      window.clearTimeout(timer);
+    };
+  }, [externalStageUrl]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Sync tab/side-panel visibility to external stage player (auto-start on visible, auto-stop on hide)
+  useEffect(() => {
+    if (mode !== "stage") return;
+    try {
+      stageIframeRef.current?.contentWindow?.postMessage(
+        { type: "orbit:live", active: visible },
+        "*",
+      );
+    } catch {
+      // ignore cross-origin postMessage errors
+    }
+  }, [mode, visible]);
 
   const isRemoteHost = Boolean(
     hostCard &&
@@ -409,52 +463,76 @@ export const BrowserTab = memo(function BrowserTab({
     setLiveCdpFrameB64(null);
   }, [activeCdpSession?.session_id]);
 
-  // Real-time low-latency JPEG frame streaming + periodic tab sync while Live CDP is visible
+  // Auto-sync DEBUG live state with tab & side-panel visibility:
+  // Opening side panel or switching to Browser turns DEBUG ON; switching away or closing side panel turns DEBUG OFF.
   useEffect(() => {
-    if (!visible || !isCdpMode || !selectedHostId || !activeCdpSession) return;
+    setDebugLive(visible);
+  }, [visible]);
+
+  // Real-time 30-60 FPS Chrome CDP `Page.startScreencast` stream when DEBUG is ON; zero refresh when OFF.
+  useEffect(() => {
+    if (!visible || !debugLive || !isCdpMode || !selectedHostId || !activeCdpSession) {
+      setCdpLiveFps(0);
+      cdpFpsTimestampsRef.current = [];
+      return;
+    }
     let cancelled = false;
-    let tick = 0;
-    const poll = async () => {
-      if (
-        cancelled ||
-        cdpLivePollBusyRef.current ||
-        cdpBusy ||
-        document.documentElement.classList.contains("orbit-window-hidden")
-      ) {
-        return;
+    cdpFpsTimestampsRef.current = [];
+    const sessionId = activeCdpSession.session_id;
+    const target = { kind: "browser" as const, session_id: sessionId };
+
+    const onFrame = (frame: LiveStreamFrame) => {
+      if (cancelled || !frame.data_base64) return;
+      const now = performance.now();
+      const list = cdpFpsTimestampsRef.current;
+      list.push(now);
+      while (list.length > 0 && now - list[0]! > 1000) {
+        list.shift();
       }
-      cdpLivePollBusyRef.current = true;
-      try {
-        tick += 1;
-        if (tick % 6 === 0) {
-          void orbitActions.loadBrowserSessions(selectedHostId);
-        }
-        const res = await orbitIpc.executeBrowserAction({
-          hostId: selectedHostId,
-          sessionId: activeCdpSession.session_id,
-          action: { kind: "screenshot_jpeg", quality: 72 },
-        });
-        if (!cancelled && res.screenshot_base64) {
-          setLiveCdpFrameB64(res.screenshot_base64);
-          if (res.session.url && res.session.url !== "about:blank") {
-            setCdpAddressInput((prev) =>
-              document.activeElement === addressInputRef.current ? prev : res.session.url,
-            );
-          }
-        }
-      } catch {
-        // Ignore transient navigation/tab-close races during live polling
-      } finally {
-        cdpLivePollBusyRef.current = false;
+      setCdpLiveFps(list.length);
+      setLiveCdpFrameB64(frame.data_base64);
+      if (frame.url && frame.url !== "about:blank") {
+        setCdpAddressInput((prev) =>
+          document.activeElement === addressInputRef.current ? prev : frame.url!,
+        );
       }
     };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 480);
+
+    void orbitIpc
+      .startLiveStream({
+        hostId: selectedHostId,
+        target,
+        fps: 30,
+        quality: 72,
+        onFrame,
+      })
+      .catch(() => {
+        // Fallback: ignored if host daemon is older or session closed
+      });
+
+    // Periodic lightweight tab list sync (every 3s) + FPS counter decay
+    const tabSyncTimer = window.setInterval(() => {
+      if (!cancelled && !document.documentElement.classList.contains("orbit-window-hidden")) {
+        void orbitActions.loadBrowserSessions(selectedHostId);
+      }
+    }, 3000);
+
+    const fpsDecayTimer = window.setInterval(() => {
+      const now = performance.now();
+      const list = cdpFpsTimestampsRef.current;
+      while (list.length > 0 && now - list[0]! > 1000) {
+        list.shift();
+      }
+      setCdpLiveFps(list.length);
+    }, 500);
+
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearInterval(tabSyncTimer);
+      window.clearInterval(fpsDecayTimer);
+      void orbitIpc.stopLiveStream({ hostId: selectedHostId, target }).catch(() => {});
     };
-  }, [visible, isCdpMode, selectedHostId, activeCdpSession?.session_id, cdpBusy]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [visible, debugLive, isCdpMode, selectedHostId, activeCdpSession?.session_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const flushCdpText = () => {
     if (cdpTextTimerRef.current !== null) {
@@ -485,7 +563,7 @@ export const BrowserTab = memo(function BrowserTab({
 
   useEffect(() => {
     const el = stageRef.current;
-    if (!el || !isCdpMode || !selectedHostId || !activeCdpSession) return;
+    if (!el || !isCdpMode || !debugLive || !selectedHostId || !activeCdpSession) return;
     const sid = activeCdpSession.session_id;
     const vpW = activeCdpSession.viewport_width || 1280;
     const vpH = activeCdpSession.viewport_height || 960;
@@ -867,6 +945,47 @@ export const BrowserTab = memo(function BrowserTab({
     ? sanitizeHttpUrl(activeCdpSession?.url ?? "")
     : resolvedPreviewUrl;
 
+  if (mode === "stage" && externalStageAvailable) {
+    return (
+      <div
+        className={cn(
+          "orbit-stage-enter flex min-h-0 flex-1 flex-col overflow-hidden",
+          !visible && "hidden",
+        )}
+      >
+        <div className="border-border bg-sidebar flex h-[26px] shrink-0 items-center justify-between border-b px-2.5 text-[10.5px]">
+          <span className="text-muted-foreground flex items-center gap-1.5 font-medium">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+            Mac mini Metal Chrome · 60fps Plugin
+          </span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setMode("cdp")}
+              className="text-muted-foreground hover:text-foreground cursor-pointer rounded px-1.5 py-0.5 transition-colors"
+            >
+              CDP
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("preview")}
+              className="text-muted-foreground hover:text-foreground cursor-pointer rounded px-1.5 py-0.5 transition-colors"
+            >
+              Preview
+            </button>
+          </div>
+        </div>
+        <iframe
+          ref={stageIframeRef}
+          src={`${externalStageUrl}/view/chrome?live=${visible ? "1" : "0"}`}
+          title="Mac mini Remote Chrome"
+          allow="clipboard-read; clipboard-write"
+          className="min-h-0 w-full flex-1 border-0 bg-transparent"
+        />
+      </div>
+    );
+  }
+
   return (
     <div
       className={cn(
@@ -980,6 +1099,12 @@ export const BrowserTab = memo(function BrowserTab({
               )}
             />
           </button>
+          <LiveDebugButton
+            active={debugLive}
+            disabled={!isCdpMode || !selectedHostId || !activeCdpSession}
+            fps={cdpLiveFps}
+            onToggle={() => setDebugLive((v) => !v)}
+          />
         </div>
 
         <form

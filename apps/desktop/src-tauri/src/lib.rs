@@ -1138,6 +1138,18 @@ fn set_agent_config(
 }
 
 #[tauri::command]
+fn set_codex_service_tier(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: String,
+    service_tier: Option<String>,
+) {
+    state
+        .core
+        .set_codex_service_tier(&host_id, &agent_id, service_tier);
+}
+
+#[tauri::command]
 fn sync_composer_draft(
     state: State<'_, DesktopAppState>,
     host_id: String,
@@ -4210,6 +4222,55 @@ async fn execute_android_action(
 }
 
 #[tauri::command]
+async fn start_live_stream(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    target: orbit_protocol::LiveStreamTarget,
+    fps: Option<u8>,
+    quality: Option<u8>,
+    on_frame: Channel<orbit_protocol::LiveStreamFrame>,
+) -> Result<String, String> {
+    let stream_key = target.stream_key();
+    let mut rx = state.core.subscribe_live_frames();
+    let filter_host = host_id.clone();
+    let filter_key = stream_key.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok((h_id, frame)) => {
+                    if h_id == filter_host && frame.stream_key == filter_key {
+                        if on_frame.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    state
+        .core
+        .start_live_stream_on_host(
+            &host_id,
+            target,
+            fps.unwrap_or(30),
+            quality.unwrap_or(72),
+        )
+        .await?;
+    Ok(stream_key)
+}
+
+#[tauri::command]
+async fn stop_live_stream(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    target: orbit_protocol::LiveStreamTarget,
+) -> Result<(), String> {
+    state.core.stop_live_stream_on_host(&host_id, target).await
+}
+
+#[tauri::command]
 async fn list_external_sessions(
     state: State<'_, DesktopAppState>,
     host_id: String,
@@ -5897,6 +5958,7 @@ pub fn run() {
             interrupt_agent_and_continue,
             set_session_mode,
             set_agent_config,
+            set_codex_service_tier,
             sync_composer_draft,
             get_synced_composer_draft,
             list_synced_composer_drafts,
@@ -6128,6 +6190,8 @@ pub fn run() {
             update_browser_policy,
             get_android_status,
             execute_android_action,
+            start_live_stream,
+            stop_live_stream,
             list_external_sessions,
             import_external_session,
             open_remote_preview_tunnel,

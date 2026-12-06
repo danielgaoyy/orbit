@@ -131,6 +131,14 @@ fn wire_default_true() -> bool {
     true
 }
 
+fn wire_default_live_fps() -> u8 {
+    30
+}
+
+fn wire_default_live_quality() -> u8 {
+    72
+}
+
 fn wire_default_symbol_limit() -> u32 {
     30
 }
@@ -2591,6 +2599,13 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fast_mode: Option<bool>,
     },
+    /// Set explicit Codex speed tier ("standard" | "fast" | "ultrafast") for an agent or "__default__".
+    SetCodexServiceTier {
+        request_id: Uuid,
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<String>,
+    },
     SetAgentModel {
         request_id: Uuid,
         agent_id: String,
@@ -4599,6 +4614,21 @@ pub enum WireMessage {
         status: AndroidDeviceSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ui_tree_json: Option<String>,
+    },
+
+    // --- Real-time 30+ FPS Live Debug Streams (Browser CDP Screencast & Unified APP H.264/JPEG) ---
+    StartLiveStream {
+        target: LiveStreamTarget,
+        #[serde(default = "wire_default_live_fps")]
+        fps: u8,
+        #[serde(default = "wire_default_live_quality")]
+        quality: u8,
+    },
+    StopLiveStream {
+        target: LiveStreamTarget,
+    },
+    LiveStreamFrame {
+        frame: LiveStreamFrame,
     },
 
     // --- Import native Claude Code / Codex / Antigravity sessions started outside Orbit ---

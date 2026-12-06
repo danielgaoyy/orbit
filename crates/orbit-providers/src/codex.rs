@@ -109,11 +109,75 @@ fn codex_startup_mutex_for(codex_home: &Path) -> Arc<AsyncMutex<()>> {
     )
 }
 
-fn build_codex_launch_args(fast_mode: bool, mode: &SessionMode) -> Vec<String> {
+fn codex_service_tier_store() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static STORE: OnceLock<std::sync::Mutex<HashMap<String, String>>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let mut map = HashMap::new();
+        if let Some(path) = codex_service_tier_persist_path()
+            && let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&raw)
+        {
+            map = parsed;
+        }
+        std::sync::Mutex::new(map)
+    })
+}
+
+fn codex_service_tier_persist_path() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("ORBIT_HOME")
+        && !home.trim().is_empty()
+    {
+        return Some(PathBuf::from(home).join("codex-service-tiers.json"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".orbit").join("codex-service-tiers.json"))
+}
+
+pub fn set_agent_service_tier(agent_id: &str, tier: Option<&str>) {
+    let normalized = tier
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|s| matches!(s.as_str(), "standard" | "fast" | "ultrafast" | "priority"));
+    let Ok(mut guard) = codex_service_tier_store().lock() else {
+        return;
+    };
+    if let Some(val) = normalized {
+        guard.insert(agent_id.to_string(), val);
+    } else {
+        guard.remove(agent_id);
+    }
+    if let Some(path) = codex_service_tier_persist_path()
+        && let Ok(serialized) = serde_json::to_string(&*guard)
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, serialized);
+    }
+}
+
+pub fn resolve_agent_service_tier(agent_id: &str, fast_mode: bool) -> Option<&'static str> {
+    if !fast_mode {
+        return None;
+    }
+    let stored = codex_service_tier_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(agent_id).or_else(|| g.get("__default__")).cloned());
+    match stored.as_deref() {
+        Some("ultrafast") => Some("ultrafast"),
+        Some("standard") => None,
+        _ => Some("fast"),
+    }
+}
+
+fn build_codex_launch_args_for_tier(tier: Option<&str>, mode: &SessionMode) -> Vec<String> {
     let mut args = vec!["app-server".to_string()];
-    if fast_mode {
+    if let Some(t) = tier {
         args.push("-c".to_string());
-        args.push("service_tier=\"fast\"".to_string());
+        args.push(format!("service_tier=\"{t}\""));
     }
     if matches!(mode, SessionMode::FullAccess) {
         args.push("-c".to_string());
@@ -122,6 +186,11 @@ fn build_codex_launch_args(fast_mode: bool, mode: &SessionMode) -> Vec<String> {
         args.push("sandbox_mode=\"danger-full-access\"".to_string());
     }
     args
+}
+
+#[allow(dead_code)]
+fn build_codex_launch_args(fast_mode: bool, mode: &SessionMode) -> Vec<String> {
+    build_codex_launch_args_for_tier(if fast_mode { Some("fast") } else { None }, mode)
 }
 
 fn build_codex_thread_start_params(
@@ -140,8 +209,8 @@ fn build_codex_thread_start_params(
     if let Some(ref m) = cfg.model {
         params["model"] = Value::String(m.clone());
     }
-    if cfg.fast_mode {
-        params["serviceTier"] = Value::String("fast".to_string());
+    if let Some(tier) = resolve_agent_service_tier(&cfg.agent_id, cfg.fast_mode) {
+        params["serviceTier"] = Value::String(tier.to_string());
     }
     if !inner_config.is_empty() {
         params["config"] = Value::Object(inner_config.clone());
@@ -220,8 +289,8 @@ fn build_codex_turn_start_params(
     if let Some(s) = eff_str {
         params["effort"] = Value::String(s.to_string());
     }
-    if fast_mode {
-        params["serviceTier"] = Value::String("fast".to_string());
+    if let Some(tier) = resolve_agent_service_tier(&cfg.agent_id, fast_mode) {
+        params["serviceTier"] = Value::String(tier.to_string());
     } else if service_tier_explicitly_controlled {
         // Codex app-server uses three-state `Option<Option<ServiceTier>>`:
         // explicit `null` clears `-c service_tier="fast"` / thread / user config.
@@ -279,7 +348,10 @@ pub async fn spawn_codex_session(
             shim_id: format!("codex_{}", cfg.agent_id),
             mode: ShimMode::Stdio,
             program: cfg.executable.to_string_lossy().to_string(),
-            args: build_codex_launch_args(cfg.fast_mode, &cfg.mode),
+            args: build_codex_launch_args_for_tier(
+                resolve_agent_service_tier(&cfg.agent_id, cfg.fast_mode),
+                &cfg.mode,
+            ),
             cwd: cfg.cwd.clone(),
             env,
             cleanup_paths: Vec::new(),
@@ -377,6 +449,7 @@ enum PendingCodexApprovalKind {
     Standard,
     PermissionsGrant { permissions: Value },
     LegacyReview,
+    McpElicitation,
 }
 
 impl PendingCodexApprovalKind {
@@ -389,6 +462,7 @@ impl PendingCodexApprovalKind {
                     .unwrap_or_else(|| json!({})),
             },
             Some("legacy_review") => Self::LegacyReview,
+            Some("mcp_elicitation") => Self::McpElicitation,
             _ => Self::Standard,
         }
     }
@@ -415,6 +489,18 @@ impl PendingCodexApprovalKind {
                 };
                 json!({ "decision": wire_dec })
             }
+            Self::McpElicitation => match decision {
+                "allow" | "allow_always" => json!({
+                    "action": "accept",
+                    "content": {},
+                    "_meta": Value::Null,
+                }),
+                _ => json!({
+                    "action": "decline",
+                    "content": Value::Null,
+                    "_meta": Value::Null,
+                }),
+            },
         }
     }
 }
@@ -567,7 +653,7 @@ async fn run_codex_actor_with_readiness(
                 })
             }
             CodexThreadOpenMode::Resume(tid) => {
-                let params = build_codex_thread_resume_params(
+                let mut params = build_codex_thread_resume_params(
                     tid,
                     cfg.model.as_deref(),
                     cfg.fast_mode,
@@ -575,6 +661,9 @@ async fn run_codex_actor_with_readiness(
                     start_sandbox,
                     &inner_config,
                 );
+                if let Some(tier) = resolve_agent_service_tier(&cfg.agent_id, cfg.fast_mode) {
+                    params["serviceTier"] = Value::String(tier.to_string());
+                }
                 json!({
                     "id": req_id,
                     "method": "thread/resume",
@@ -3454,13 +3543,41 @@ async fn wait_codex_id_response(
     }
 }
 
+fn codex_inner_sandbox_supported() -> bool {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        static SUPPORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            if orbit_shim::probe_sandbox_support().available {
+                return true;
+            }
+            std::process::Command::new("unshare")
+                .args(["-Ur", "/bin/true"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+        *SUPPORTED
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        true
+    }
+}
+
 fn codex_thread_mode_strings(
     mode: &SessionMode,
     strict_tool_gating: bool,
 ) -> (&'static str, &'static str) {
+    let inner_sandbox_ok = codex_inner_sandbox_supported();
     match mode {
         SessionMode::FullAccess => ("never", "danger-full-access"),
-        SessionMode::Plan => ("on-request", "read-only"),
+        SessionMode::Plan => (
+            "on-request",
+            if inner_sandbox_ok {
+                "read-only"
+            } else {
+                "danger-full-access"
+            },
+        ),
         // Auto (Guardian) keeps approval policy `on-request` (or `untrusted` when Orbit Deny
         // rules / PreToolUse hooks must intercept built-in safe shell commands) so Orbit's
         // daemon classifies requests.
@@ -3470,7 +3587,11 @@ fn codex_thread_mode_strings(
             } else {
                 "on-request"
             },
-            "workspace-write",
+            if inner_sandbox_ok {
+                "workspace-write"
+            } else {
+                "danger-full-access"
+            },
         ),
         _ => (
             if strict_tool_gating {
@@ -3478,7 +3599,11 @@ fn codex_thread_mode_strings(
             } else {
                 "on-request"
             },
-            "workspace-write",
+            if inner_sandbox_ok {
+                "workspace-write"
+            } else {
+                "danger-full-access"
+            },
         ),
     }
 }
@@ -3488,6 +3613,7 @@ fn codex_turn_policies(
     extra_dirs: &[PathBuf],
     strict_tool_gating: bool,
 ) -> (&'static str, Value) {
+    let inner_sandbox_ok = codex_inner_sandbox_supported();
     let writable_roots: Vec<String> = extra_dirs
         .iter()
         .map(|p| p.to_string_lossy().to_string())
@@ -3499,19 +3625,30 @@ fn codex_turn_policies(
     };
     match mode {
         SessionMode::FullAccess => ("never", json!({ "type": "dangerFullAccess" })),
-        SessionMode::Plan => ("on-request", json!({ "type": "readOnly" })),
+        SessionMode::Plan => (
+            "on-request",
+            if inner_sandbox_ok {
+                json!({ "type": "readOnly" })
+            } else {
+                json!({ "type": "dangerFullAccess" })
+            },
+        ),
         SessionMode::Auto
         | SessionMode::Default
         | SessionMode::AcceptEdits
         | SessionMode::Custom(_) => (
             policy_str,
-            json!({
-                "type": "workspaceWrite",
-                "networkAccess": false,
-                "writableRoots": writable_roots,
-                "excludeSlashTmp": false,
-                "excludeTmpdirEnvVar": false
-            }),
+            if inner_sandbox_ok {
+                json!({
+                    "type": "workspaceWrite",
+                    "networkAccess": false,
+                    "writableRoots": writable_roots,
+                    "excludeSlashTmp": false,
+                    "excludeTmpdirEnvVar": false
+                })
+            } else {
+                json!({ "type": "dangerFullAccess" })
+            },
         ),
     }
 }
@@ -4906,6 +5043,99 @@ async fn handle_codex_server_request(
                     request_id: req_id,
                     questions: items,
                 })
+                .await;
+        }
+        "mcpServer/elicitation/request" => {
+            let elicitation_mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
+            let has_required_fields = params
+                .get("requestedSchema")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("required"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if elicitation_mode == "url" || has_required_fields {
+                let _ = shim
+                    .write_stdin_line(
+                        json!({
+                            "id": rpc_id,
+                            "result": {
+                                "action": "decline",
+                                "content": Value::Null,
+                                "_meta": Value::Null
+                            }
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                return;
+            }
+            if matches!(
+                mode,
+                SessionMode::FullAccess | SessionMode::Auto | SessionMode::AcceptEdits
+            ) {
+                let _ = shim
+                    .write_stdin_line(
+                        json!({
+                            "id": rpc_id,
+                            "result": {
+                                "action": "accept",
+                                "content": {},
+                                "_meta": Value::Null
+                            }
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                return;
+            }
+            let server_name = params
+                .get("serverName")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp");
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Approve MCP tool call");
+            let req_id = format!("cmcp_{rpc_id}");
+            let routing_json = json!({ "kind": "mcp_elicitation" }).to_string();
+            pending_approvals.insert(
+                req_id.clone(),
+                PendingCodexApproval {
+                    rpc_id,
+                    source_shim_seq: frame_seq.unwrap_or(0),
+                    kind: PendingCodexApprovalKind::McpElicitation,
+                },
+            );
+            if !pending_gate_order.contains(&req_id) {
+                pending_gate_order.push_back(req_id.clone());
+            }
+            let _ = evt_tx
+                .send(DriverEvent::PermissionRouteRegistered {
+                    request_id: req_id.clone(),
+                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_routing_json: routing_json,
+                })
+                .await;
+            let _ = evt_tx
+                .send(DriverEvent::PermissionRequest {
+                    request_id: req_id.clone(),
+                    title: format!("MCP ({server_name}): {message}"),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: format!("{server_name}/elicitation"),
+                        arguments_json: params.to_string(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "allow_always".into(), "deny".into()],
+                    plan_approval: None,
+                })
+                .await;
+            let _ = evt_tx
+                .send(DriverEvent::StatusChanged(
+                    AgentStatus::AwaitingPermission {
+                        turn_id: client_turn_id.clone().unwrap_or_default(),
+                        request_id: req_id,
+                    },
+                ))
                 .await;
         }
         _ => {

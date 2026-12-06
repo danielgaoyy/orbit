@@ -53,6 +53,53 @@ const EMPTY_ACP_AGENTS: readonly AcpAgentAvailability[] = [];
 
 const HOVER_INTENT_MS = 90;
 
+type CodexSpeedTier = "standard" | "fast" | "ultrafast";
+const CODEX_SPEED_STORAGE_KEY = "orbit:codex-speed-tier";
+const CODEX_SPEED_TIERS: ReadonlyArray<{
+  id: CodexSpeedTier;
+  label: string;
+  description: string;
+}> = [
+  { id: "standard", label: "标准", description: "默认速度" },
+  { id: "fast", label: "快速", description: "1.5 倍速度，用量更多" },
+  {
+    id: "ultrafast",
+    label: "超快",
+    description: "The fastest available responses for latency-sensitive work.",
+  },
+];
+
+function readStoredCodexSpeedTier(): CodexSpeedTier {
+  try {
+    const v = window.localStorage.getItem(CODEX_SPEED_STORAGE_KEY);
+    if (v === "standard" || v === "fast" || v === "ultrafast") return v;
+  } catch {}
+  return "standard";
+}
+
+function UltrafastBoltIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 18 18"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+    >
+      <path
+        d="M9.6 1.8 3.4 9.7h4.2L6.4 16.2l6.2-7.9H8.4l1.2-6.5Z"
+        fill="currentColor"
+      />
+      <path
+        d="M14.8 4.4 11.1 9.2h2.3l-1.5 5.4"
+        stroke="currentColor"
+        strokeWidth="1.55"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 /**
  * Isolated Agent + Model + Thinking Mode Selector (`[ProviderIcon Model Effort ⚡ ▾]`).
  * - Never subscribes to `composerDrafts`, and packs active-agent config into 1 primitive selector
@@ -151,6 +198,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const [browsedProvider, setBrowsedProvider] = useState<ProviderKind>("codex");
   const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
   const [hoveredSubKey, setHoveredSubKey] = useState<string | null>(null);
+  const [speedSubmenuOpen, setSpeedSubmenuOpen] = useState(false);
+  const [codexSpeedTier, setCodexSpeedTier] = useState<CodexSpeedTier>(readStoredCodexSpeedTier);
   const [submenuPos, setSubmenuPos] = useState<{ top: number; flipLeft: boolean }>({
     top: -1,
     flipLeft: false,
@@ -180,6 +229,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         hoveredRowElRef.current = rowEl;
         setHoveredModelKey(rowKey);
         setHoveredSubKey(null);
+        setSpeedSubmenuOpen(false);
         hoveredSubElRef.current = null;
         return;
       }
@@ -188,6 +238,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         hoveredRowElRef.current = rowEl;
         setHoveredModelKey(rowKey);
         setHoveredSubKey(null);
+        setSpeedSubmenuOpen(false);
         hoveredSubElRef.current = null;
       }, HOVER_INTENT_MS);
     },
@@ -545,6 +596,21 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     modelSupportsFastMode(activeProvider, activeModelSpec) &&
       (!canSwitchAgentEngine ? activeAgentFastMode : draftFastMode),
   );
+  const effectiveCodexSpeedTier: CodexSpeedTier =
+    activeProvider === "codex"
+      ? !isFastActive
+        ? "standard"
+        : codexSpeedTier === "ultrafast"
+          ? "ultrafast"
+          : "fast"
+      : "standard";
+
+  const persistCodexSpeedTier = useCallback((tier: CodexSpeedTier) => {
+    setCodexSpeedTier(tier);
+    try {
+      window.localStorage.setItem(CODEX_SPEED_STORAGE_KEY, tier);
+    } catch {}
+  }, []);
   const activeEffortLabel =
     !activeDraftProfile && effectiveActiveEffort
       ? formatEffortLabel(effectiveActiveEffort, t)
@@ -583,8 +649,19 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
           {activeEffortLabel}
         </span>
       )}
-      {isFastActive && (
-        <Zap className="text-signal-info size-3 shrink-0 stroke-[2.1]" aria-hidden="true" />
+      {isFastActive && activeProvider === "codex" ? (
+        effectiveCodexSpeedTier === "ultrafast" ? (
+          <UltrafastBoltIcon className="text-ink-primary size-3.5 shrink-0" />
+        ) : (
+          <Zap
+            className="text-signal-info size-3 shrink-0 fill-current stroke-[2.1]"
+            aria-hidden="true"
+          />
+        )
+      ) : (
+        isFastActive && (
+          <Zap className="text-signal-info size-3 shrink-0 stroke-[2.1]" aria-hidden="true" />
+        )
       )}
       <ChevronDown className="text-ink-faint size-3.5 shrink-0 stroke-[1.75]" />
     </>
@@ -617,6 +694,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
           setBrowsedProvider(activeProvider);
           setHoveredModelKey(null);
           setHoveredSubKey(null);
+          setSpeedSubmenuOpen(false);
           if (selectedHostId && providerCatalogs.length === 0) {
             void orbitIpc.refreshProviderModels(selectedHostId, false);
           }
@@ -1476,6 +1554,129 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                   hoveredRow.thinkingOptions[0]?.effort ??
                                   null)
                               : null;
+
+                          if (effectiveBrowsedProvider === "codex") {
+                            const currentTier: CodexSpeedTier = isHoveredModelActive
+                              ? effectiveCodexSpeedTier
+                              : "standard";
+                            const currentTierLabel =
+                              CODEX_SPEED_TIERS.find((x) => x.id === currentTier)?.label ?? "标准";
+                            return (
+                              <>
+                                {hoveredRow.thinkingOptions.length > 0 && (
+                                  <div className="bg-border-subtle my-0.5 h-px" />
+                                )}
+                                <div className="relative">
+                                  <button
+                                    data-l2-item="true"
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSpeedSubmenuOpen((prev) => !prev);
+                                    }}
+                                    className={cn(
+                                      "focus-visible:ring-ring/40 flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2 text-left outline-none transition-colors focus-visible:ring-1",
+                                      speedSubmenuOpen || currentTier !== "standard"
+                                        ? "bg-accent text-ink-primary"
+                                        : "hover:bg-accent/65",
+                                    )}
+                                  >
+                                    <span
+                                      className={cn(
+                                        "inline-flex items-center gap-1.5 truncate text-[13px] leading-normal",
+                                        currentTier !== "standard"
+                                          ? "text-ink-primary font-medium"
+                                          : "text-ink-secondary font-normal",
+                                      )}
+                                    >
+                                      {currentTier === "ultrafast" ? (
+                                        <UltrafastBoltIcon className="text-ink-primary size-3.5 shrink-0" />
+                                      ) : (
+                                        <Zap
+                                          className={cn(
+                                            "size-3 shrink-0 stroke-[2]",
+                                            currentTier === "fast"
+                                              ? "text-signal-info fill-current"
+                                              : "text-ink-muted",
+                                          )}
+                                        />
+                                      )}
+                                      <span>{t("composer.fast")}</span>
+                                    </span>
+                                    <span className="text-ink-muted inline-flex shrink-0 items-center gap-0.5 text-[11.5px]">
+                                      <span>{currentTierLabel}</span>
+                                      <ChevronRight className="size-3.5 shrink-0 stroke-[1.75]" />
+                                    </span>
+                                  </button>
+
+                                  {speedSubmenuOpen && (
+                                    <div
+                                      onClick={(e) => e.stopPropagation()}
+                                      className={cn(
+                                        "text-popover-foreground floating-surface border-border-default absolute bottom-0 z-50 flex w-[236px] flex-col gap-0.5 rounded-[12px] border p-1.5 shadow-lg",
+                                        submenuPos.flipLeft
+                                          ? "right-full mr-1.5"
+                                          : "left-full ml-1.5",
+                                      )}
+                                    >
+                                      {CODEX_SPEED_TIERS.map((tier) => {
+                                        const selected = currentTier === tier.id;
+                                        return (
+                                          <button
+                                            key={tier.id}
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              const nextFast = tier.id !== "standard";
+                                              persistCodexSpeedTier(tier.id);
+                                              if (selectedHostId) {
+                                                void orbitIpc.setCodexServiceTier(
+                                                  selectedHostId,
+                                                  selectedAgentId ?? "__default__",
+                                                  tier.id,
+                                                );
+                                              }
+                                              if (isHoveredModelActive) {
+                                                orbitActions.toggleActiveFastMode(nextFast);
+                                              } else {
+                                                handleSelectModelAndEffort(
+                                                  effectiveBrowsedProvider,
+                                                  hoveredRow.id,
+                                                  targetEffort,
+                                                  nextFast,
+                                                );
+                                              }
+                                              setSpeedSubmenuOpen(false);
+                                              setModelPopoverOpen(false);
+                                            }}
+                                            className={cn(
+                                              "flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[8px] px-2.5 py-2 text-left transition-colors",
+                                              selected
+                                                ? "bg-accent text-ink-primary"
+                                                : "hover:bg-accent/65",
+                                            )}
+                                          >
+                                            <span className="min-w-0 flex-1">
+                                              <span className="text-ink-primary block text-[13px] font-medium leading-tight">
+                                                {tier.label}
+                                              </span>
+                                              <span className="text-ink-muted mt-0.5 block text-[11.5px] leading-snug">
+                                                {tier.description}
+                                              </span>
+                                            </span>
+                                            {selected && (
+                                              <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
+                                            )}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              </>
+                            );
+                          }
+
                           return (
                             <>
                               {hoveredRow.thinkingOptions.length > 0 && (

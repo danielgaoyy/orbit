@@ -26,6 +26,79 @@ pub struct AndroidDeviceSnapshot {
     pub updated_at_ms: u64,
 }
 
+/// Unified mobile/app simulator platform selector (Android ADB today, iOS Simulator ready).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppPlatform {
+    #[default]
+    Auto,
+    Android,
+    Ios,
+}
+
+/// Target of a daemon-to-client high-FPS live debug stream.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LiveStreamTarget {
+    Browser {
+        session_id: String,
+    },
+    App {
+        #[serde(default)]
+        platform: AppPlatform,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serial: Option<String>,
+    },
+}
+
+impl LiveStreamTarget {
+    pub fn stream_key(&self) -> String {
+        match self {
+            Self::Browser { session_id } => format!("browser:{session_id}"),
+            Self::App { platform, serial } => {
+                let p = match platform {
+                    AppPlatform::Auto => "auto",
+                    AppPlatform::Android => "android",
+                    AppPlatform::Ios => "ios",
+                };
+                match serial.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => format!("app:{p}:{s}"),
+                    None => format!("app:{p}"),
+                }
+            }
+        }
+    }
+}
+
+/// Codec of an individual live debug frame pushed from the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveFrameCodec {
+    Jpeg,
+    Png,
+    H264AnnexB,
+}
+
+/// Server-pushed real-time video/image frame for Browser (CDP screencast) or APP (H.264/JPEG).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStreamFrame {
+    pub stream_key: String,
+    pub codec: LiveFrameCodec,
+    pub width: u32,
+    pub height: u32,
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub is_keyframe: bool,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<AppPlatform>,
+}
+
 /// Typed interactive or automation action executed against the host Android emulator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

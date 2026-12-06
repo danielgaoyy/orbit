@@ -1904,7 +1904,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
           {
             id: tabId,
             kind: "android",
-            title: "Android",
+            title: "APP",
             url: cleanUrl,
           },
           {

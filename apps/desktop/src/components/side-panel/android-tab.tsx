@@ -21,8 +21,10 @@ import { useI18n } from "@/lib/i18n";
 import {
   type AndroidActionRequest,
   type AndroidDeviceSnapshot,
+  type LiveStreamFrame,
   orbitIpc,
 } from "@/lib/orbit-ipc";
+import { LiveDebugButton } from "@/components/side-panel/live-debug-button";
 import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
 
@@ -57,6 +59,24 @@ function normalizeAndroidUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
+interface ExternalAppTarget {
+  id: string;
+  name: string;
+  platform: string;
+  udid?: string;
+}
+
+const DEFAULT_EXTERNAL_STAGE_URL = "http://127.0.0.1:7900";
+
+function base64ToUint8Array(b64: string): Uint8Array {
+  const bin = window.atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export const AndroidTab = memo(function AndroidTab({
   tab,
   visible = true,
@@ -82,8 +102,69 @@ export const AndroidTab = memo(function AndroidTab({
   const [urlInput, setUrlInput] = useState(tab.url ?? "");
   const [textInput, setTextInput] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [debugLive, setDebugLive] = useState<boolean>(visible);
+  const [hasCanvasFrame, setHasCanvasFrame] = useState(false);
+  const [liveFps, setLiveFps] = useState(0);
+  const [externalStageUrl] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("orbit.externalStageUrl") || DEFAULT_EXTERNAL_STAGE_URL;
+    } catch {
+      return DEFAULT_EXTERNAL_STAGE_URL;
+    }
+  });
+  const [externalTargets, setExternalTargets] = useState<ExternalAppTarget[]>([]);
+  const [selectedTargetId, setSelectedTargetId] = useState<string>("auto");
+  const externalIframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  // Discover generic external app simulators (iOS Simulator, Android Emulator, etc.) from decoupled stage plugin
+  useEffect(() => {
+    let cancelled = false;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 1200);
+    fetch(`${externalStageUrl}/api/targets`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { apps?: ExternalAppTarget[] } | null) => {
+        if (cancelled) return;
+        const apps = Array.isArray(data?.apps) ? data.apps : [];
+        setExternalTargets(apps);
+        if (apps.length > 0) {
+          setSelectedTargetId((prev) => (prev === "auto" ? apps[0]!.id : prev));
+        }
+      })
+      .catch(() => {})
+      .finally(() => window.clearTimeout(timer));
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      window.clearTimeout(timer);
+    };
+  }, [externalStageUrl]);
+
+  const activeExternalTarget = useMemo(
+    () => externalTargets.find((t) => t.id === selectedTargetId) ?? null,
+    [externalTargets, selectedTargetId],
+  );
+
+  // Sync tab/side-panel visibility to external simulator player
+  useEffect(() => {
+    if (!activeExternalTarget) return;
+    try {
+      externalIframeRef.current?.contentWindow?.postMessage(
+        { type: "orbit:live", active: visible },
+        "*",
+      );
+    } catch {
+      // ignore
+    }
+  }, [activeExternalTarget, visible]);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const decoderRef = useRef<VideoDecoder | null>(null);
+  const seenKeyframeRef = useRef(false);
+  const fpsTimestampsRef = useRef<number[]>([]);
+  const debugLiveRef = useRef(debugLive);
+  debugLiveRef.current = debugLive;
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const hiddenKeyboardRef = useRef<HTMLInputElement | null>(null);
   const composingRef = useRef(false);
@@ -121,23 +202,40 @@ export const AndroidTab = memo(function AndroidTab({
   const runActionImmediate = useCallback(
     async (action: AndroidActionRequest) => {
       if (!selectedHostId) return;
-      inFlightRef.current = true;
-      setBusy(true);
+      const streaming = debugLiveRef.current;
+      if (!streaming) {
+        inFlightRef.current = true;
+        setBusy(true);
+      }
       try {
         const res = await orbitIpc.executeAndroidAction({
           hostId: selectedHostId,
           action,
-          includeFrame: true,
+          includeFrame: !streaming,
         });
-        setSnapshot(res.status);
+        if (!streaming || !res.status.frame_base64) {
+          setSnapshot((prev) =>
+            prev && !res.status.frame_base64
+              ? {
+                  ...res.status,
+                  frame_base64: prev.frame_base64,
+                  frame_mime: prev.frame_mime,
+                }
+              : res.status,
+          );
+        } else {
+          setSnapshot(res.status);
+        }
         setErrorMsg(res.status.error ?? null);
       } catch (err) {
         const msg = String(err);
         setErrorMsg(msg);
         orbitActions.showToast(msg);
       } finally {
-        setBusy(false);
-        inFlightRef.current = false;
+        if (!streaming) {
+          setBusy(false);
+          inFlightRef.current = false;
+        }
       }
     },
     [selectedHostId],
@@ -188,16 +286,170 @@ export const AndroidTab = memo(function AndroidTab({
     };
   }, []);
 
-  // Poll live Android frames when visible and online
+  // Auto-sync DEBUG live state with tab & side-panel visibility:
+  // Opening side panel or switching to APP turns DEBUG ON; switching away or closing side panel turns DEBUG OFF.
   useEffect(() => {
-    if (!visible || !selectedHostId || !hostOnline) return;
+    setDebugLive(visible);
+  }, [visible]);
+
+  // Real-time 30+ FPS H.264 / JPEG live stream when DEBUG is ON; zero background refresh when OFF.
+  useEffect(() => {
+    if (activeExternalTarget || !visible || !debugLive || !selectedHostId || !hostOnline) {
+      setLiveFps(0);
+      fpsTimestampsRef.current = [];
+      return;
+    }
+
+    let cancelled = false;
+    seenKeyframeRef.current = false;
+    fpsTimestampsRef.current = [];
+
+    // Fetch initial metadata + fallback frame once so device info displays immediately
     void refreshStatus(true);
-    const interval = window.setInterval(() => {
-      if (document.documentElement.classList.contains("orbit-window-hidden")) return;
-      void refreshStatus(true);
-    }, 420);
-    return () => window.clearInterval(interval);
-  }, [visible, selectedHostId, hostOnline, refreshStatus]);
+
+    const recordFrameFps = () => {
+      const now = performance.now();
+      const list = fpsTimestampsRef.current;
+      list.push(now);
+      while (list.length > 0 && now - list[0]! > 1000) {
+        list.shift();
+      }
+      setLiveFps(list.length);
+    };
+
+    const ensureDecoder = () => {
+      if (decoderRef.current && decoderRef.current.state !== "closed") {
+        return decoderRef.current;
+      }
+      if (typeof VideoDecoder === "undefined") return null;
+      const dec = new VideoDecoder({
+        output: (videoFrame) => {
+          const canvas = videoCanvasRef.current;
+          if (canvas) {
+            if (
+              canvas.width !== videoFrame.displayWidth ||
+              canvas.height !== videoFrame.displayHeight
+            ) {
+              canvas.width = videoFrame.displayWidth;
+              canvas.height = videoFrame.displayHeight;
+            }
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(videoFrame, 0, 0, canvas.width, canvas.height);
+              setHasCanvasFrame(true);
+            }
+          }
+          videoFrame.close();
+          recordFrameFps();
+        },
+        error: () => {
+          seenKeyframeRef.current = false;
+        },
+      });
+      dec.configure({
+        codec: "avc1.42E01F",
+        optimizeForLatency: true,
+      });
+      decoderRef.current = dec;
+      return dec;
+    };
+
+    const onFrame = (frame: LiveStreamFrame) => {
+      if (cancelled) return;
+      if (frame.codec === "h264_annex_b") {
+        const dec = ensureDecoder();
+        if (!dec) return;
+        if (!seenKeyframeRef.current && !frame.is_keyframe) return;
+        if (frame.is_keyframe) {
+          seenKeyframeRef.current = true;
+        }
+        try {
+          const bytes = base64ToUint8Array(frame.data_base64);
+          const chunk = new EncodedVideoChunk({
+            type: frame.is_keyframe ? "key" : "delta",
+            timestamp: frame.timestamp_ms * 1000,
+            data: bytes,
+          });
+          dec.decode(chunk);
+        } catch {
+          seenKeyframeRef.current = false;
+        }
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                connected: true,
+                width: frame.width || prev.width,
+                height: frame.height || prev.height,
+                top_activity: frame.top_activity || prev.top_activity,
+                updated_at_ms: frame.timestamp_ms,
+              }
+            : {
+                available: true,
+                connected: true,
+                serial: "",
+                width: frame.width || 720,
+                height: frame.height || 1560,
+                top_activity: frame.top_activity || "APP",
+                frame_mime: null,
+                frame_base64: null,
+                error: null,
+                updated_at_ms: frame.timestamp_ms,
+              },
+        );
+      } else {
+        recordFrameFps();
+        setSnapshot((prev) => ({
+          available: true,
+          connected: true,
+          serial: prev?.serial ?? "",
+          width: frame.width || prev?.width || 720,
+          height: frame.height || prev?.height || 1560,
+          top_activity: frame.top_activity || prev?.top_activity || "APP",
+          frame_mime: frame.codec === "png" ? "image/png" : "image/jpeg",
+          frame_base64: frame.data_base64,
+          error: null,
+          updated_at_ms: frame.timestamp_ms,
+        }));
+      }
+    };
+
+    const target = { kind: "app" as const, platform: "auto" as const };
+    void orbitIpc
+      .startLiveStream({
+        hostId: selectedHostId,
+        target,
+        fps: 30,
+        quality: 72,
+        onFrame,
+      })
+      .catch((err) => {
+        if (!cancelled) setErrorMsg(String(err));
+      });
+
+    const fpsDecayTimer = window.setInterval(() => {
+      const now = performance.now();
+      const list = fpsTimestampsRef.current;
+      while (list.length > 0 && now - list[0]! > 1000) {
+        list.shift();
+      }
+      setLiveFps(list.length);
+    }, 500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(fpsDecayTimer);
+      void orbitIpc.stopLiveStream({ hostId: selectedHostId, target }).catch(() => {});
+      if (decoderRef.current) {
+        try {
+          if (decoderRef.current.state !== "closed") decoderRef.current.close();
+        } catch {
+          // ignore
+        }
+        decoderRef.current = null;
+      }
+    };
+  }, [visible, debugLive, selectedHostId, hostOnline, refreshStatus]);
 
   // Open initial URL if passed via tab.url
   useEffect(() => {
@@ -214,13 +466,21 @@ export const AndroidTab = memo(function AndroidTab({
 
   const mapPointerToUnit = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
-      const img = imgRef.current;
-      if (!img) return null;
-      const rect = img.getBoundingClientRect();
-      const cw = img.clientWidth;
-      const ch = img.clientHeight;
-      const nw = img.naturalWidth || snapshot?.width || 720;
-      const nh = img.naturalHeight || snapshot?.height || 1560;
+      const surface: HTMLCanvasElement | HTMLImageElement | null = hasCanvasFrame
+        ? videoCanvasRef.current
+        : imgRef.current;
+      if (!surface) return null;
+      const rect = surface.getBoundingClientRect();
+      const cw = surface.clientWidth;
+      const ch = surface.clientHeight;
+      const nw =
+        (surface instanceof HTMLCanvasElement ? surface.width : surface.naturalWidth) ||
+        snapshot?.width ||
+        720;
+      const nh =
+        (surface instanceof HTMLCanvasElement ? surface.height : surface.naturalHeight) ||
+        snapshot?.height ||
+        1560;
       if (rect.width <= 0 || rect.height <= 0 || cw <= 0 || ch <= 0 || nw <= 0 || nh <= 0) {
         return null;
       }
@@ -240,13 +500,14 @@ export const AndroidTab = memo(function AndroidTab({
         y: clamp01(localY / renderedH),
       };
     },
-    [snapshot?.width, snapshot?.height],
+    [hasCanvasFrame, snapshot?.width, snapshot?.height],
   );
 
   useEffect(() => {
     const el = canvasWrapRef.current;
     if (!el || !snapshot?.connected) return;
     const onWheel = (ev: WheelEvent) => {
+      if (!debugLiveRef.current) return;
       const pt = mapPointerToUnit(ev.clientX, ev.clientY);
       if (!pt) return;
       ev.preventDefault();
@@ -270,18 +531,18 @@ export const AndroidTab = memo(function AndroidTab({
     return () => el.removeEventListener("wheel", onWheel);
   }, [enqueueAction, mapPointerToUnit, snapshot?.connected]);
 
-  const handlePointerDown = (e: ReactPointerEvent<HTMLImageElement>) => {
-    if (e.button !== 0 || !snapshot?.connected) return;
+  const handlePointerDown = (e: ReactPointerEvent<HTMLElement>) => {
+    if (e.button !== 0 || !snapshot?.connected || !debugLive) return;
     const pt = mapPointerToUnit(e.clientX, e.clientY);
     if (!pt) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStartRef.current = { x: pt.x, y: pt.y, clientX: e.clientX, clientY: e.clientY };
   };
 
-  const handlePointerUp = (e: ReactPointerEvent<HTMLImageElement>) => {
+  const handlePointerUp = (e: ReactPointerEvent<HTMLElement>) => {
     const start = dragStartRef.current;
     dragStartRef.current = null;
-    if (!start || !snapshot?.connected) return;
+    if (!start || !snapshot?.connected || !debugLive) return;
     const end = mapPointerToUnit(e.clientX, e.clientY) ?? { x: start.x, y: start.y };
     const distPx = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
     flushBufferedText();
@@ -334,6 +595,48 @@ export const AndroidTab = memo(function AndroidTab({
 
   const isConnected = Boolean(snapshot?.connected);
 
+  if (activeExternalTarget) {
+    const qs = new URLSearchParams({
+      mode: "app",
+      live: visible ? "1" : "0",
+    });
+    if (activeExternalTarget.udid) qs.set("udid", activeExternalTarget.udid);
+    return (
+      <div
+        className={cn(
+          "orbit-stage-enter flex min-h-0 flex-1 flex-col overflow-hidden",
+          !visible && "hidden",
+        )}
+      >
+        <div className="border-border bg-sidebar flex h-[28px] shrink-0 items-center justify-between gap-2 border-b px-2.5 text-[10.5px]">
+          <span className="text-muted-foreground flex items-center gap-1.5 font-medium">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+            {activeExternalTarget.platform.toUpperCase()} · {activeExternalTarget.name}
+          </span>
+          <select
+            value={selectedTargetId}
+            onChange={(e) => setSelectedTargetId(e.target.value)}
+            className="border-border bg-canvas text-foreground h-[20px] rounded border px-1.5 text-[10.5px] outline-none"
+          >
+            {externalTargets.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.platform.toUpperCase()} · {item.name}
+              </option>
+            ))}
+            <option value="builtin-android">Built-in ADB (Android)</option>
+          </select>
+        </div>
+        <iframe
+          ref={externalIframeRef}
+          src={`${externalStageUrl}/view/app?${qs.toString()}`}
+          title={`${activeExternalTarget.platform} Simulator`}
+          allow="clipboard-read; clipboard-write"
+          className="min-h-0 w-full flex-1 border-0 bg-transparent"
+        />
+      </div>
+    );
+  }
+
   return (
     <div
       className={cn(
@@ -380,6 +683,12 @@ export const AndroidTab = memo(function AndroidTab({
           >
             <Square className="h-[11.5px] w-[11.5px]" />
           </button>
+          <LiveDebugButton
+            active={debugLive}
+            disabled={!selectedHostId || !hostOnline}
+            fps={liveFps}
+            onToggle={() => setDebugLive((v) => !v)}
+          />
         </div>
 
         <form
@@ -414,12 +723,18 @@ export const AndroidTab = memo(function AndroidTab({
       {isConnected && snapshot && (
         <div className="border-border bg-sidebar/60 flex h-[28px] shrink-0 items-center justify-between gap-2 border-b px-2.5 text-[11px]">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+            <span
+              className={cn(
+                "h-1.5 w-1.5 shrink-0 rounded-full",
+                debugLive ? "bg-red-500" : "bg-emerald-500",
+              )}
+            />
             <span className="text-muted-foreground truncate font-mono text-[10.5px]">
               {snapshot.top_activity || snapshot.serial}
             </span>
           </div>
           <span className="text-muted-foreground shrink-0 font-mono text-[10.5px] tabular-nums">
+            {debugLive && liveFps > 0 ? `${liveFps} fps · ` : debugLive ? "LIVE · " : "PAUSED · "}
             {snapshot.width}×{snapshot.height}
           </span>
         </div>
@@ -430,20 +745,38 @@ export const AndroidTab = memo(function AndroidTab({
         ref={canvasWrapRef}
         className="bg-canvas relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden p-3"
       >
-        {isConnected && frameDataUri ? (
+        {isConnected && (hasCanvasFrame || frameDataUri) ? (
           <div className="relative flex max-h-full max-w-full items-center justify-center">
-            <img
-              ref={imgRef}
-              src={frameDataUri}
-              alt={snapshot?.top_activity || "Android Emulator"}
-              draggable={false}
+            <canvas
+              ref={videoCanvasRef}
               onPointerDown={handlePointerDown}
               onPointerUp={handlePointerUp}
               onPointerCancel={() => {
                 dragStartRef.current = null;
               }}
-              className="border-border block max-h-full max-w-full cursor-pointer rounded-xl border bg-black object-contain shadow-sm select-none"
+              className={cn(
+                "border-border max-h-full max-w-full rounded-xl border bg-black object-contain shadow-sm select-none",
+                debugLive ? "cursor-pointer" : "cursor-default",
+                hasCanvasFrame ? "block" : "hidden",
+              )}
             />
+            {!hasCanvasFrame && frameDataUri && (
+              <img
+                ref={imgRef}
+                src={frameDataUri}
+                alt={snapshot?.top_activity || "APP"}
+                draggable={false}
+                onPointerDown={handlePointerDown}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={() => {
+                  dragStartRef.current = null;
+                }}
+                className={cn(
+                  "border-border block max-h-full max-w-full rounded-xl border bg-black object-contain shadow-sm select-none",
+                  debugLive ? "cursor-pointer" : "cursor-default",
+                )}
+              />
+            )}
             <input
               ref={hiddenKeyboardRef}
               aria-label="Android keyboard input"

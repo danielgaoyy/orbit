@@ -223,10 +223,6 @@ extension OrbitIosStore {
         }
         composerState.undismissGoalInShelf(record.goalId)
     }
-        } else {
-            goalRuns.insert(record, at: 0)
-        }
-    }
 
     // MARK: - 3. Monitors
 

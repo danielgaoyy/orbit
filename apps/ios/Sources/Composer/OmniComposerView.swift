@@ -3,10 +3,45 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+private struct QueueRowAccessibilityActionsModifier: ViewModifier {
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onMergeNext: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(ConditionalAccessibilityAction(isEnabled: canMoveUp, label: OrbitL10n.tr("Move Up"), action: onMoveUp))
+            .modifier(ConditionalAccessibilityAction(isEnabled: canMoveDown, label: OrbitL10n.tr("Move Down"), action: onMoveDown))
+            .modifier(ConditionalAccessibilityAction(isEnabled: canMoveDown, label: OrbitL10n.tr("Merge with Next"), action: onMergeNext))
+    }
+}
+
+private struct ConditionalAccessibilityAction: ViewModifier {
+    let isEnabled: Bool
+    let label: String
+    let action: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.accessibilityAction(named: Text(label), action)
+        } else {
+            content
+        }
+    }
+}
+
 struct OmniComposerView: View {
     private static let controlVisualSize: CGFloat = 32
     private static let controlHitHeight: CGFloat = 44
     private static let rightActionHitSize: CGFloat = 48
+    private static let queueRowMinHeight: CGFloat = 36
+    private static let queueRowSpacing: CGFloat = 2
+    private static let queueTrayVerticalPadding: CGFloat = 5
+    private static let queueTrayHorizontalPadding: CGFloat = 6
+    private static let queueReorderCoordSpace = "orbitQueueReorderSpace"
 
     @ObservedObject var store: OrbitIosStore
     let autocompleteHeightLimit: CGFloat
@@ -22,7 +57,19 @@ struct OmniComposerView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isCameraPickerPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
-    @State private var isQueueExpanded = false
+    @State private var expandedQueuedPromptId: String?
+    @State private var queueRowHeights: [String: CGFloat] = [:]
+    @State private var queueContentHeight: CGFloat = 0
+    @State private var draggedQueueItemId: String?
+    @State private var draggedQueueStartIndex: Int = 0
+    @State private var draggedQueueTargetIndex: Int = 0
+    @State private var draggedQueueOffsetY: CGFloat = 0
+    @State private var settlingQueueItemId: String?
+    @State private var settlingQueueOffsetY: CGFloat = 0
+    @State private var settleQueueTask: Task<Void, Never>?
+    @State private var settleQueueGeneration: UInt64 = 0
+    @State private var lastQueueDragEndedAt: Date?
+    @GestureState private var isQueueGestureActive: Bool = false
     @State private var isGoalEditorPresented = false
     @State private var isExtraDirsSheetPresented: Bool = false
     @State private var extraDirDraft: String = ""
@@ -376,40 +423,51 @@ struct OmniComposerView: View {
     }
 
     var body: some View {
+        let activeQueuedList = store.activeQueuedPrompts
+        let hasQueuedPrompts = !activeQueuedList.isEmpty
+        let autocompleteKind: Int = cachedSlashTrigger != nil ? 1 : (cachedMentionTrigger != nil ? 2 : 0)
+
         VStack(alignment: .leading, spacing: 0) {
-            if let slashMatch = cachedSlashTrigger {
-                ComposerSlashCommandPanel(
-                    commands: slashMatch.commands,
-                    maxHeight: autocompleteMaxHeight,
-                    selectedIndex: selectedAutocompleteIndex
-                ) { cmd in
-                    executeSlashCommand(cmd, trigger: slashMatch)
+            Group {
+                if let slashMatch = cachedSlashTrigger {
+                    ComposerSlashCommandPanel(
+                        commands: slashMatch.commands,
+                        maxHeight: autocompleteMaxHeight,
+                        selectedIndex: selectedAutocompleteIndex
+                    ) { cmd in
+                        executeSlashCommand(cmd, trigger: slashMatch)
+                    }
+                    .padding(.top, autocompleteTopPadding)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                } else if let mentionMatch = cachedMentionTrigger {
+                    ComposerMentionPanel(
+                        candidates: mentionMatch.candidates,
+                        maxHeight: autocompleteMaxHeight,
+                        selectedIndex: selectedAutocompleteIndex
+                    ) { candidate in
+                        executeMentionSelect(candidate, key: mentionMatch.key)
+                    }
+                    .padding(.top, autocompleteTopPadding)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
-                .padding(.top, autocompleteTopPadding)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if let mentionMatch = cachedMentionTrigger {
-                ComposerMentionPanel(
-                    candidates: mentionMatch.candidates,
-                    maxHeight: autocompleteMaxHeight,
-                    selectedIndex: selectedAutocompleteIndex
-                ) { candidate in
-                    executeMentionSelect(candidate, key: mentionMatch.key)
-                }
-                .padding(.top, autocompleteTopPadding)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                value: autocompleteKind
+            )
 
             VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
                 if !store.isActiveAgentPersonalAgent {
                     ComposerGoalShelfView(store: store, isEditing: $isGoalEditorPresented)
                 }
 
-                if !store.activeQueuedPrompts.isEmpty {
-                    queuedPromptsTray
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                if hasQueuedPrompts {
+                    queuedPromptsTray(activeQueuedList)
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
 
                 composerCard
+                    .zIndex(1)
                     .photosPicker(
                         isPresented: $isPhotosPickerPresented,
                         selection: $selectedPhotoItems,
@@ -420,6 +478,10 @@ struct OmniComposerView: View {
                         handlePickedPhotos(items)
                     }
             }
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                value: hasQueuedPrompts
+            )
             .padding(.top, OrbitSpacing.sm)
             .padding(.bottom, OrbitSpacing.sm)
             .background {
@@ -510,9 +572,16 @@ struct OmniComposerView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(palette.canvas)
             .environment(\.orbitPalette, palette)
+            .presentationBackground(palette.canvas)
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .onChange(of: currentDraftScope) { _ in
+                extraDirDraft = ""
+                isExtraDirsSheetPresented = false
+            }
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .fullScreenCover(isPresented: $isCameraPickerPresented) {
@@ -551,6 +620,7 @@ struct OmniComposerView: View {
         }
         .onDisappear {
             isMounted = false
+            resetQueueDragState()
             cancelAllAttachmentImports(notifyScopeChange: false)
             clearAutocompleteState(clearMentionCache: true)
             composer.flushSqliteDraftNow(store: store)
@@ -562,11 +632,36 @@ struct OmniComposerView: View {
             clearAutocompleteState(clearMentionCache: true)
             voiceController.invalidate()
             cancelAllAttachmentImports(notifyScopeChange: true)
-            isQueueExpanded = false
+            expandedQueuedPromptId = nil
+            resetQueueDragState()
+            queueRowHeights.removeAll()
+            queueContentHeight = 0
             refreshAutocompleteCache()
         }
-        .onChange(of: store.activeQueuedPrompts.isEmpty) { isEmpty in
-            if isEmpty { isQueueExpanded = false }
+        .onChange(of: store.activeQueuedPrompts.map(\.id)) { ids in
+            let idSet = Set(ids)
+            if let expandedId = expandedQueuedPromptId, !idSet.contains(expandedId) {
+                expandedQueuedPromptId = nil
+            }
+            if !queueRowHeights.isEmpty {
+                queueRowHeights = queueRowHeights.filter { idSet.contains($0.key) }
+            }
+            if let activeId = draggedQueueItemId {
+                let liveIdx = ids.firstIndex(of: activeId)
+                if liveIdx == nil || ids.count < 2 || liveIdx != draggedQueueStartIndex {
+                    resetQueueDragState()
+                }
+            }
+            if ids.isEmpty {
+                queueContentHeight = 0
+            }
+        }
+        .onChange(of: isQueueGestureActive) { active in
+            // System gesture cancellation (e.g. incoming call, scroll conflict, sheet dismiss)
+            // must discard the drag safely rather than committing an unintended reorder.
+            if !active && draggedQueueItemId != nil {
+                resetQueueDragState()
+            }
         }
         .onChange(of: sqliteScopeFingerprint) { _ in
             composer.activateSqliteDraftScope(
@@ -577,6 +672,7 @@ struct OmniComposerView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background || phase == .inactive {
+                resetQueueDragState()
                 composer.flushSqliteDraftNow(store: store)
             }
         }
@@ -586,15 +682,10 @@ struct OmniComposerView: View {
                 cursorUtf16Offset = utf16Len
             }
             promoteTrailingSpaceSlashDirectiveIfNeeded(in: newText)
-            refreshAutocompleteCache()
         }
-        .onChange(of: store.activeCwd) { _ in
-            refreshAutocompleteCache()
-        }
-        .onChange(of: store.composerWorkspaceId) { _ in
-            refreshAutocompleteCache()
-        }
-        .onChange(of: cursorUtf16Offset) { _ in
+        .onChange(
+            of: "\(composer.text.utf16.count):\(composer.text.hashValue):\(cursorUtf16Offset):\(store.activeCwd):\(store.composerWorkspaceId ?? "")"
+        ) { _ in
             refreshAutocompleteCache()
         }
     }
@@ -631,7 +722,8 @@ struct OmniComposerView: View {
     }
 
     private func promoteTrailingSpaceSlashDirectiveIfNeeded(in text: String) {
-        guard composer.slashDirective == nil, !text.isEmpty else { return }
+        // Never auto-rewrite and echo back a remote-synced draft typed on another device.
+        guard composer.slashDirective == nil, !text.isEmpty, !composer.isActiveDraftFromRemote else { return }
         let safeUtf16 = min(max(0, cursorUtf16Offset), text.utf16.count)
         guard safeUtf16 > 0 else { return }
         let endIdx = stringIndex(fromUtf16Offset: safeUtf16, in: text)
@@ -697,7 +789,7 @@ struct OmniComposerView: View {
                 if let active = store.activeGoalRunForSelectedAgent {
                     store.controlGoal(goalId: active.goalId, action: .cancel)
                 } else {
-                    store.showToast(OrbitL10n.tr("No active goal on this session"))
+                    store.showToast(OrbitL10n.tr("No active goal on this session"), isWarning: true)
                 }
                 return
             case .edit:
@@ -830,241 +922,730 @@ struct OmniComposerView: View {
                 composer.text = collapsed.text
                 cursorUtf16Offset = collapsed.cursorUtf16
                 store.requestComposerFocus()
-                store.showToast(OrbitL10n.tr("No active terminal output yet"))
+                store.showToast(OrbitL10n.tr("No active terminal output yet"), isWarning: true)
             }
         default:
             break
         }
     }
 
-    // MARK: - Queued Prompts Tray (H-30: Flat Desktop Actions + Safe Flush Gate)
+    // MARK: - Queued Prompts Tray (Headerless Desktop / HarmonyOS Parity + Inline Drag Reorder)
 
-    private var queuedPromptsTray: some View {
-        let queuedList = store.activeQueuedPrompts
+    private struct QueuedRowBadge: Identifiable {
+        let id: String
+        let kind: String
+        let label: String
+        let sfSymbol: String?
+    }
+
+    private func queuedPromptsTray(_ queuedList: [QueuedPromptItem]) -> some View {
         let awaitingDecision = store.isActiveAgentAwaitingDecision
         let canSafelyFlush = store.canSafelyFlushActiveQueuedPrompts
         let isPersonalAgent = store.isActiveAgentPersonalAgent
-        let maxListHeight: CGFloat = verticalSizeClass == .compact ? 88 : 148
+        let maxListHeight: CGFloat = verticalSizeClass == .compact ? 96 : 156
+        let fallbackHeight =
+            CGFloat(queuedList.count) * Self.queueRowMinHeight
+            + CGFloat(max(0, queuedList.count - 1)) * Self.queueRowSpacing
+            + Self.queueTrayVerticalPadding * 2
+        let measuredOrFallback = queueContentHeight > 1 ? queueContentHeight : fallbackHeight
+        let resolvedHeight = min(maxListHeight, measuredOrFallback)
+        let isDraggingQueue = draggedQueueItemId != nil
+        let canScrollTray = measuredOrFallback > maxListHeight + 1
+        let canReorder = queuedList.count > 1
 
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: OrbitSpacing.sm) {
-                Button {
-                    withAnimation(reduceMotion ? nil : OrbitMotion.ui) {
-                        isQueueExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: OrbitSpacing.xs) {
-                        Image(systemName: isQueueExpanded ? "chevron.down" : "chevron.right")
-                            .font(OrbitTypography.iconMicro)
-                            .accessibilityHidden(true)
-                        Text("\(OrbitL10n.tr("Queued")) (\(queuedList.count))")
-                            .font(OrbitTypography.meta(.semibold))
-                            .monospacedDigit()
-                            .fixedSize()
-                        if !isQueueExpanded, let first = queuedList.first {
-                            Text(first.summaryPreview)
-                                .font(OrbitTypography.meta(.regular))
-                                .lineLimit(1)
-                        }
-                    }
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget, alignment: .leading)
-                    .contentShape(Rectangle())
+        return ScrollViewReader { trayProxy in
+            ScrollView(.vertical, showsIndicators: canScrollTray) {
+                VStack(alignment: .leading, spacing: Self.queueRowSpacing) {
+                    queuedPromptRows(
+                        queuedList,
+                        awaitingDecision: awaitingDecision,
+                        canSafelyFlush: canSafelyFlush,
+                        isPersonalAgent: isPersonalAgent,
+                        isDraggingQueue: isDraggingQueue
+                    )
                 }
-                .buttonStyle(.plain)
-                .accessibilityHint(OrbitL10n.tr(isQueueExpanded ? "Collapse queued prompts" : "Expand queued prompts"))
-
-                if isQueueExpanded && queuedList.count > 1 && !isPersonalAgent && canSafelyFlush {
-                    Button {
-                        store.flushAllQueuedPrompts()
-                    } label: {
-                        Text(OrbitL10n.tr("Flush All"))
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.danger)
-                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
+                .padding(.horizontal, Self.queueTrayHorizontalPadding)
+                .padding(.vertical, Self.queueTrayVerticalPadding)
+                .coordinateSpace(name: Self.queueReorderCoordSpace)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { queueContentHeight = geo.size.height }
+                            .onChange(of: geo.size.height) { newHeight in
+                                if abs(newHeight - queueContentHeight) > 0.5 {
+                                    queueContentHeight = newHeight
+                                }
+                            }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.tr("Flush All Queued Prompts"))
                 }
             }
-            .padding(.horizontal, OrbitSpacing.md)
-
-            if isQueueExpanded {
-                OrbitHairline()
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        queuedPromptRows(queuedList, awaitingDecision: awaitingDecision, canSafelyFlush: canSafelyFlush)
-                    }
+            .onChange(of: draggedQueueTargetIndex) { targetIdx in
+                guard canScrollTray, draggedQueueItemId != nil, queuedList.indices.contains(targetIdx) else { return }
+                let targetId = queuedList[targetIdx].id
+                OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+                    trayProxy.scrollTo(targetId)
                 }
-                .frame(maxHeight: min(maxListHeight, CGFloat(queuedList.count) * (OrbitSpacing.hitTarget + 5) - 1))
-                .scrollDismissesKeyboard(.never)
-                .orbitSoftScrollEdgeEffect()
             }
         }
+        .frame(height: resolvedHeight)
+        .scrollDisabled(isDraggingQueue || !canScrollTray)
+        .scrollDismissesKeyboard(.never)
+        .orbitExcludeFromDrawerSwipe(canReorder)
         .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.compactCardOuterRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: OrbitDockMetrics.compactCardOuterRadius, style: .continuous)
+                .strokeBorder(
+                    palette.borderDefault,
+                    lineWidth: OrbitDockMetrics.cardBorderWidth(isDark: palette.isDark)
+                )
         )
         .shadow(
-            color: palette.isDark
-                ? Color.black.opacity(0.18)
-                : Color(hex: "#14161D").opacity(0.043),
-            radius: 8,
-            y: 2
+            color: OrbitDockMetrics.cardShadowColor(palette: palette),
+            radius: OrbitDockMetrics.cardShadowRadius,
+            y: OrbitDockMetrics.cardShadowY
         )
     }
 
     private func queuedPromptRows(
-        _ queuedList: [QueuedPromptItem], awaitingDecision: Bool, canSafelyFlush: Bool
+        _ queuedList: [QueuedPromptItem],
+        awaitingDecision: Bool,
+        canSafelyFlush: Bool,
+        isPersonalAgent: Bool,
+        isDraggingQueue: Bool
     ) -> some View {
-        ForEach(Array(queuedList.enumerated()), id: \.element.id) { idx, item in
-            if idx > 0 {
-                OrbitHairline()
+        let canReorder = queuedList.count > 1
+        let draggedHeight: Double = {
+            guard let activeId = draggedQueueItemId else { return Double(Self.queueRowMinHeight) }
+            return Double(queueRowHeights[activeId] ?? Self.queueRowMinHeight)
+        }()
+
+        return ForEach(Array(queuedList.enumerated()), id: \.element.id) { idx, item in
+            queuedPromptRow(
+                item: item,
+                idx: idx,
+                totalCount: queuedList.count,
+                canReorder: canReorder,
+                draggedHeight: draggedHeight,
+                awaitingDecision: awaitingDecision,
+                canSafelyFlush: canSafelyFlush,
+                isPersonalAgent: isPersonalAgent,
+                isDraggingQueue: isDraggingQueue
+            )
+        }
+    }
+
+    private func queuedPromptRow(
+        item: QueuedPromptItem,
+        idx: Int,
+        totalCount: Int,
+        canReorder: Bool,
+        draggedHeight: Double,
+        awaitingDecision: Bool,
+        canSafelyFlush: Bool,
+        isPersonalAgent: Bool,
+        isDraggingQueue: Bool
+    ) -> some View {
+        let isDragged = draggedQueueItemId == item.id
+        let isSettling = settlingQueueItemId == item.id
+        let isExpanded = expandedQueuedPromptId == item.id
+        let trimmedPrompt = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let totalImages = queuedImageTotalCount(for: item)
+        let otherBadges = queuedOtherBadges(for: item)
+        let rowOffsetY = resolvedQueueRowOffsetY(
+            index: idx,
+            isDragged: isDragged,
+            isSettling: isSettling,
+            isDraggingQueue: isDraggingQueue,
+            draggedHeight: draggedHeight
+        )
+        let isElevated = isDragged || isSettling
+        let liftedFill: Color = isElevated
+            ? (palette.isDark ? palette.recessed : palette.elevated)
+            : .clear
+        let liftedShadow: Color = isElevated
+            ? (palette.isDark ? Color.black.opacity(0.36) : palette.fgPrimary.opacity(0.12))
+            : .clear
+
+        return HStack(alignment: isExpanded ? .top : .center, spacing: 6) {
+            queuedPromptLeadingHandle(item: item, canReorder: canReorder, isDragged: isElevated)
+            queuedPromptContentArea(
+                item: item,
+                canReorder: canReorder,
+                isExpanded: isExpanded,
+                trimmedPrompt: trimmedPrompt,
+                totalImages: totalImages,
+                otherBadges: otherBadges
+            )
+            queuedPromptTrailingActions(
+                item: item,
+                awaitingDecision: awaitingDecision,
+                canSafelyFlush: canSafelyFlush,
+                isPersonalAgent: isPersonalAgent,
+                isDraggingQueue: isDraggingQueue
+            )
+            .layoutPriority(2)
+        }
+        .id(item.id)
+        .padding(.leading, canReorder ? 0 : 6)
+        .padding(.trailing, 2)
+        .frame(minHeight: Self.queueRowMinHeight)
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { queueRowHeights[item.id] = geo.size.height }
+                    .onChange(of: geo.size.height) { newHeight in
+                        if abs((queueRowHeights[item.id] ?? 0) - newHeight) > 0.5 {
+                            queueRowHeights[item.id] = newHeight
+                        }
+                    }
             }
-            HStack(spacing: OrbitSpacing.xs) {
-                Image(systemName: queuedList.count > 1 ? "line.3.horizontal" : "arrow.turn.down.right")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(queuedList.count > 1 ? palette.fgMuted : palette.fgFaint)
-                    .accessibilityHidden(true)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(liftedFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(isElevated ? palette.borderDefault : Color.clear, lineWidth: 0.75)
+        )
+        .shadow(color: liftedShadow, radius: isElevated ? 10 : 0, y: isElevated ? 4 : 0)
+        .scaleEffect(isDragged && !reduceMotion ? 1.015 : 1.0)
+        .offset(y: rowOffsetY)
+        .zIndex(isDragged ? 10 : (isSettling ? 5 : 0))
+        .modifier(
+            QueueRowAccessibilityActionsModifier(
+                canMoveUp: idx > 0,
+                canMoveDown: idx + 1 < totalCount,
+                onMoveUp: { store.moveQueuedPrompt(fromIndex: idx, toIndex: idx - 1) },
+                onMoveDown: { store.moveQueuedPrompt(fromIndex: idx, toIndex: idx + 1) },
+                onMergeNext: { store.mergeQueuedPromptWithNext(item) }
+            )
+        )
+    }
 
+    private func resolvedQueueRowOffsetY(
+        index: Int,
+        isDragged: Bool,
+        isSettling: Bool,
+        isDraggingQueue: Bool,
+        draggedHeight: Double
+    ) -> CGFloat {
+        if isDragged { return draggedQueueOffsetY }
+        if isSettling { return settlingQueueOffsetY }
+        guard isDraggingQueue else { return 0 }
+        return CGFloat(
+            OrbitQueueReorderLogic.neighborOffsetY(
+                forIndex: index,
+                fromIndex: draggedQueueStartIndex,
+                targetIndex: draggedQueueTargetIndex,
+                draggedRowHeight: draggedHeight,
+                rowSpacing: Double(Self.queueRowSpacing)
+            )
+        )
+    }
+
+    @ViewBuilder
+    private func queuedPromptLeadingHandle(
+        item: QueuedPromptItem,
+        canReorder: Bool,
+        isDragged: Bool
+    ) -> some View {
+        if canReorder {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isDragged ? palette.fgPrimary : palette.fgMuted)
+                .frame(width: 34, height: Self.queueRowMinHeight)
+                .contentShape(Rectangle())
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 3, coordinateSpace: .named(Self.queueReorderCoordSpace))
+                        .updating($isQueueGestureActive) { _, state, _ in
+                            state = true
+                        }
+                        .onChanged { value in
+                            updateQueueDrag(
+                                itemId: item.id,
+                                rawTranslationY: value.translation.height
+                            )
+                        }
+                        .onEnded { _ in
+                            finishQueueDrag()
+                        }
+                )
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "arrow.turn.down.right")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(palette.fgFaint)
+                .frame(width: 18, height: Self.queueRowMinHeight)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func queuedPromptContentArea(
+        item: QueuedPromptItem,
+        canReorder: Bool,
+        isExpanded: Bool,
+        trimmedPrompt: String,
+        totalImages: Int,
+        otherBadges: [QueuedRowBadge]
+    ) -> some View {
+        let visibleOtherBadges = Array(otherBadges.prefix(2))
+        let hiddenOtherCount = max(0, otherBadges.count - visibleOtherBadges.count)
+        let hasPromptText = !trimmedPrompt.isEmpty
+
+        return HStack(alignment: isExpanded ? .top : .center, spacing: 6) {
+            if totalImages > 0 {
                 queuedImageThumbsStrip(for: item)
+                    .padding(.top, isExpanded ? 1 : 0)
+            }
 
-                if let directive = item.slashDirective {
-                    Text(directive.badgeLabel)
-                        .font(OrbitTypography.code(.medium))
-                        .foregroundStyle(palette.primary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .fixedSize()
-                } else if let slashBadge = item.badges.first(where: { $0.kind == "slash" }) {
-                    Text(slashBadge.label)
-                        .font(OrbitTypography.code(.medium))
-                        .foregroundStyle(palette.primary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .fixedSize()
-                }
+            ForEach(visibleOtherBadges) { badge in
+                queuedPromptBadgePill(badge, hasPromptText: hasPromptText)
+            }
 
-                Text(item.summaryPreview)
+            if hiddenOtherCount > 0 {
+                Text("+\(hiddenOtherCount)")
+                    .font(OrbitTypography.code(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(palette.recessed, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .fixedSize()
+            }
+
+            if hasPromptText {
+                Text(trimmedPrompt)
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(isExpanded ? 20 : 1)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: isExpanded)
+                    .frame(minWidth: 36, maxWidth: .infinity, alignment: .leading)
+            } else if otherBadges.isEmpty && totalImages > 0 {
+                Text(
+                    totalImages == 1
+                        ? OrbitL10n.tr("composer.imageCountOne")
+                        : OrbitL10n.fmtKey("composer.imageCountMany", defaultValue: "%d images", totalImages)
+                )
+                .font(OrbitTypography.meta(.regular))
+                .foregroundStyle(palette.fgSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 36, maxWidth: .infinity, alignment: .leading)
+            } else if otherBadges.isEmpty {
+                Text(item.summaryPreview)
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgSecondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(minWidth: 36, maxWidth: .infinity, alignment: .leading)
+            } else {
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.vertical, isExpanded ? 9 : 0)
+        .frame(minHeight: Self.queueRowMinHeight, alignment: isExpanded ? .topLeading : .leading)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard hasPromptText, draggedQueueItemId == nil else { return }
+            if let endedAt = lastQueueDragEndedAt, Date().timeIntervalSince(endedAt) < 0.22 {
+                return
+            }
+            withAnimation(reduceMotion ? nil : OrbitMotion.ui) {
+                expandedQueuedPromptId = isExpanded ? nil : item.id
+            }
+            store.hapticSelection()
+        }
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: OrbitSpacing.longPressDuration)
+                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.queueReorderCoordSpace)))
+                .updating($isQueueGestureActive) { value, state, _ in
+                    if case .second(true, _) = value {
+                        state = true
+                    }
+                }
+                .onChanged { value in
+                    guard canReorder else { return }
+                    if case let .second(true, drag) = value {
+                        updateQueueDrag(
+                            itemId: item.id,
+                            rawTranslationY: drag?.translation.height ?? 0
+                        )
+                    }
+                }
+                .onEnded { value in
+                    switch value {
+                    case .second(true, _):
+                        finishQueueDrag()
+                    default:
+                        if draggedQueueItemId == item.id {
+                            resetQueueDragState()
+                        }
+                    }
+                },
+            including: canReorder ? .gesture : .none
+        )
+        .accessibilityHint(
+            hasPromptText
+                ? OrbitL10n.tr(isExpanded ? "Collapse queued prompts" : "Expand queued prompts")
+                : ""
+        )
+    }
 
-                let nonImageAttachments = queuedNonImageAttachmentCount(for: item)
-                if nonImageAttachments > 0 && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text("+\(nonImageAttachments)")
-                        .font(OrbitTypography.code(.medium))
-                        .monospacedDigit()
+    @ViewBuilder
+    private func queuedPromptBadgePill(_ badge: QueuedRowBadge, hasPromptText: Bool) -> some View {
+        if badge.kind == "slash" {
+            HStack(spacing: 3) {
+                if let symbol = badge.sfSymbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.primary)
+                        .accessibilityHidden(true)
+                }
+                Text(badge.label)
+                    .font(OrbitTypography.code(.medium))
+                    .foregroundStyle(palette.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: 96, alignment: .leading)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                palette.primary.opacity(palette.isDark ? 0.18 : 0.10),
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .layoutPriority(0.5)
+        } else {
+            HStack(spacing: 3) {
+                if let symbol = badge.sfSymbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, OrbitSpacing.xs + 2)
-                        .padding(.vertical, 1.5)
-                        .background(palette.recessed, in: Capsule())
-                        .fixedSize()
+                        .accessibilityHidden(true)
                 }
+                Text(badge.label)
+                    .font(OrbitTypography.code(.regular))
+                    .foregroundStyle(palette.fgSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: hasPromptText ? 88 : 160, alignment: .leading)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.recessed, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .layoutPriority(0.5)
+        }
+    }
 
-                if queuedList.count > 1 {
-                    Menu {
-                        Section(OrbitL10n.tr("Queue Options")) {
-                            if idx > 0 {
-                                Button {
-                                    store.reorderQueuedPrompts(fromIndex: idx, toOffset: idx - 1)
-                                } label: {
-                                    Label(OrbitL10n.tr("Move Up"), systemImage: "arrow.up")
-                                }
-                            }
-                            if idx + 1 < queuedList.count {
-                                Button {
-                                    store.reorderQueuedPrompts(fromIndex: idx, toOffset: idx + 2)
-                                } label: {
-                                    Label(OrbitL10n.tr("Move Down"), systemImage: "arrow.down")
-                                }
-                                Button {
-                                    store.mergeQueuedPromptWithNext(item)
-                                } label: {
-                                    Label(OrbitL10n.tr("Merge with Next"), systemImage: "arrow.triangle.merge")
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .menuOrder(.fixed)
-                    .accessibilityLabel(OrbitL10n.tr("Queue Options"))
-                }
-
-                // Flat Desktop-parity right-side actions: Steer/Send + Edit + Remove
-                if !store.isActiveAgentPersonalAgent {
-                    if awaitingDecision {
-                        Text(OrbitL10n.tr("Waiting"))
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .padding(.horizontal, OrbitSpacing.xs + 2)
-                            .fixedSize()
-                    } else if !canSafelyFlush {
-                        Text(OrbitL10n.tr("Queued"))
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .padding(.horizontal, OrbitSpacing.xs + 2)
-                            .fixedSize()
-                    } else {
-                        let isSteerAction = store.isActiveAgentTurnBusy
-                        Button {
-                            guard store.checkComposerAttachments(item.attachedContexts) else { return }
-                            store.steerOrSendQueuedPrompt(item)
-                        } label: {
-                            Text(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
-                                .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.fgSecondary)
-                                .padding(.horizontal, OrbitSpacing.xs)
-                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
-                    }
-                }
-
-                Button {
-                    store.editQueuedPrompt(item)
-                    composer.requestFocus()
-                } label: {
-                    Text(OrbitL10n.tr("Edit"))
+    private func queuedPromptTrailingActions(
+        item: QueuedPromptItem,
+        awaitingDecision: Bool,
+        canSafelyFlush: Bool,
+        isPersonalAgent: Bool,
+        isDraggingQueue: Bool
+    ) -> some View {
+        HStack(spacing: 2) {
+            if !isPersonalAgent {
+                if awaitingDecision {
+                    Text(OrbitL10n.tr("Waiting"))
                         .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, OrbitSpacing.xs)
-                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(OrbitL10n.tr("Edit Queued Prompt"))
-
-                Button {
-                    store.removeQueuedPrompt(item)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(OrbitTypography.iconMicro)
+                        .padding(.horizontal, 6)
+                        .fixedSize()
+                } else if !canSafelyFlush {
+                    Text(OrbitL10n.tr("Queued"))
+                        .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
+                        .padding(.horizontal, 6)
+                        .fixedSize()
+                } else {
+                    let isSteerAction = store.isActiveAgentTurnBusy
+                    Button {
+                        guard store.checkComposerAttachments(item.attachedContexts) else { return }
+                        if expandedQueuedPromptId == item.id {
+                            expandedQueuedPromptId = nil
+                        }
+                        store.steerOrSendQueuedPrompt(item)
+                    } label: {
+                        Text(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                            .padding(.horizontal, 6)
+                            .frame(minHeight: Self.queueRowMinHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityLabel(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(OrbitL10n.tr("Remove Queued Prompt"))
             }
-            .padding(.leading, OrbitSpacing.md)
-            .padding(.trailing, OrbitSpacing.xs)
-            .padding(.vertical, 2)
-            .frame(minHeight: OrbitSpacing.hitTarget)
+
+            Button {
+                if expandedQueuedPromptId == item.id {
+                    expandedQueuedPromptId = nil
+                }
+                store.editQueuedPrompt(item)
+                composer.requestFocus()
+            } label: {
+                Text(OrbitL10n.tr("Edit"))
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: Self.queueRowMinHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(OrbitL10n.tr("Edit Queued Prompt"))
+
+            Button {
+                if expandedQueuedPromptId == item.id {
+                    expandedQueuedPromptId = nil
+                }
+                store.removeQueuedPrompt(item)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(width: 28, height: Self.queueRowMinHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Remove Queued Prompt"))
+        }
+        .opacity(isDraggingQueue ? 0.45 : 1.0)
+        .allowsHitTesting(!isDraggingQueue)
+        .animation(reduceMotion ? nil : OrbitMotion.ui, value: isDraggingQueue)
+    }
+
+    private func updateQueueDrag(itemId: String, rawTranslationY: CGFloat) {
+        let queuedList = store.activeQueuedPrompts
+        guard queuedList.count > 1 else {
+            resetQueueDragState()
+            return
+        }
+        if draggedQueueItemId == nil {
+            guard let liveIdx = queuedList.firstIndex(where: { $0.id == itemId }) else { return }
+            settleQueueTask?.cancel()
+            settleQueueTask = nil
+            settleQueueGeneration &+= 1
+            if expandedQueuedPromptId != nil {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    expandedQueuedPromptId = nil
+                }
+            }
+            settlingQueueItemId = nil
+            settlingQueueOffsetY = 0
+            draggedQueueItemId = itemId
+            draggedQueueStartIndex = liveIdx
+            draggedQueueTargetIndex = liveIdx
+            draggedQueueOffsetY = 0
+            store.hapticMedium()
+        }
+        guard draggedQueueItemId == itemId else { return }
+
+        let heights = queuedList.map { Double(queueRowHeights[$0.id] ?? Self.queueRowMinHeight) }
+        let clamped = OrbitQueueReorderLogic.clampedTranslationY(
+            fromIndex: draggedQueueStartIndex,
+            rawTranslationY: Double(rawTranslationY),
+            rowHeights: heights,
+            rowSpacing: Double(Self.queueRowSpacing),
+            fallbackRowHeight: Double(Self.queueRowMinHeight)
+        )
+        let nextTarget = OrbitQueueReorderLogic.targetIndex(
+            fromIndex: draggedQueueStartIndex,
+            translationY: clamped,
+            rowHeights: heights,
+            rowSpacing: Double(Self.queueRowSpacing),
+            fallbackRowHeight: Double(Self.queueRowMinHeight)
+        )
+        draggedQueueOffsetY = CGFloat(clamped)
+        if nextTarget != draggedQueueTargetIndex {
+            if reduceMotion {
+                draggedQueueTargetIndex = nextTarget
+            } else {
+                withAnimation(OrbitMotion.ui) {
+                    draggedQueueTargetIndex = nextTarget
+                }
+            }
+            store.hapticSelection()
+        }
+    }
+
+    private func finishQueueDrag() {
+        guard let activeId = draggedQueueItemId else { return }
+        let queuedList = store.activeQueuedPrompts
+        let startIdx = draggedQueueStartIndex
+        let finalIdx = draggedQueueTargetIndex
+        let currentOffset = draggedQueueOffsetY
+        let heights = queuedList.map { Double(queueRowHeights[$0.id] ?? Self.queueRowMinHeight) }
+        lastQueueDragEndedAt = Date()
+
+        let didMove =
+            startIdx != finalIdx
+            && queuedList.indices.contains(startIdx)
+            && queuedList.indices.contains(finalIdx)
+            && queuedList[startIdx].id == activeId
+
+        let residual: CGFloat
+        if didMove {
+            let slotDelta = CGFloat(
+                OrbitQueueReorderLogic.slotDeltaY(
+                    fromIndex: startIdx,
+                    targetIndex: finalIdx,
+                    rowHeights: heights,
+                    rowSpacing: Double(Self.queueRowSpacing),
+                    fallbackRowHeight: Double(Self.queueRowMinHeight)
+                )
+            )
+            residual = currentOffset - slotDelta
+        } else {
+            residual = currentOffset
+        }
+
+        let shouldAnimateSettle = !reduceMotion && abs(residual) > 0.5
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            if didMove {
+                store.moveQueuedPrompt(fromIndex: startIdx, toIndex: finalIdx, playHaptic: false)
+            }
+            draggedQueueItemId = nil
+            draggedQueueStartIndex = 0
+            draggedQueueTargetIndex = 0
+            draggedQueueOffsetY = 0
+            settlingQueueItemId = shouldAnimateSettle ? activeId : nil
+            settlingQueueOffsetY = shouldAnimateSettle ? residual : 0
+        }
+
+        settleQueueTask?.cancel()
+        settleQueueTask = nil
+        settleQueueGeneration &+= 1
+        let mySettleGen = settleQueueGeneration
+
+        if shouldAnimateSettle {
+            settleQueueTask = Task { @MainActor in
+                await Task.yield()
+                guard !Task.isCancelled, settleQueueGeneration == mySettleGen,
+                      settlingQueueItemId == activeId else { return }
+                withAnimation(OrbitMotion.ui) {
+                    settlingQueueOffsetY = 0
+                }
+                do {
+                    try await Task.sleep(nanoseconds: 280_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, settleQueueGeneration == mySettleGen,
+                      settlingQueueItemId == activeId, abs(settlingQueueOffsetY) <= 0.5 else { return }
+                settlingQueueItemId = nil
+                settleQueueTask = nil
+            }
+        }
+        if didMove {
+            store.hapticLight()
+        }
+    }
+
+    private func resetQueueDragState() {
+        settleQueueTask?.cancel()
+        settleQueueTask = nil
+        settleQueueGeneration &+= 1
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            draggedQueueItemId = nil
+            draggedQueueStartIndex = 0
+            draggedQueueTargetIndex = 0
+            draggedQueueOffsetY = 0
+            settlingQueueItemId = nil
+            settlingQueueOffsetY = 0
+        }
+    }
+
+    private func queuedImageTotalCount(for item: QueuedPromptItem) -> Int {
+        let localImages = item.attachedContexts.reduce(into: 0) { count, ctx in
+            if case .stagedImage = ctx { count += 1 }
+        }
+        let serverImages = item.badges.reduce(into: 0) { count, badge in
+            if badge.kind == "image" { count += 1 }
+        }
+        return max(localImages, serverImages)
+    }
+
+    private func queuedOtherBadges(for item: QueuedPromptItem) -> [QueuedRowBadge] {
+        var result: [QueuedRowBadge] = []
+        let serverNonImages = item.badges.filter { $0.kind != "image" }
+        if !serverNonImages.isEmpty {
+            if let directive = item.slashDirective,
+               !serverNonImages.contains(where: { $0.kind == "slash" }) {
+                result.append(QueuedRowBadge(
+                    id: "slash:\(directive.badgeLabel)",
+                    kind: "slash",
+                    label: directive.badgeLabel,
+                    sfSymbol: nil
+                ))
+            }
+            for (idx, badge) in serverNonImages.enumerated() {
+                result.append(QueuedRowBadge(
+                    id: "b:\(idx):\(badge.kind):\(badge.label)",
+                    kind: badge.kind,
+                    label: badge.label,
+                    sfSymbol: queuedBadgeSymbol(for: badge.kind)
+                ))
+            }
+            return result
+        }
+
+        if let directive = item.slashDirective {
+            result.append(QueuedRowBadge(
+                id: "slash:\(directive.badgeLabel)",
+                kind: "slash",
+                label: directive.badgeLabel,
+                sfSymbol: nil
+            ))
+        }
+        for ctx in item.attachedContexts {
+            if case .stagedImage = ctx { continue }
+            result.append(QueuedRowBadge(
+                id: "ctx:\(ctx.id)",
+                kind: "context",
+                label: ctx.chipLabel,
+                sfSymbol: ctx.icon
+            ))
+        }
+        for quote in item.quotedDiffSnippets {
+            result.append(QueuedRowBadge(
+                id: "q:\(quote.id)",
+                kind: "quote",
+                label: quote.chipLabel,
+                sfSymbol: "doc.text"
+            ))
+        }
+        return result
+    }
+
+    private func queuedBadgeSymbol(for kind: String) -> String? {
+        switch kind {
+        case "skill":
+            return "sparkles"
+        case "command":
+            return "terminal"
+        case "folder":
+            return "folder"
+        case "pr":
+            return "arrow.triangle.branch"
+        case "web":
+            return "globe"
+        case "file", "diff", "quote":
+            return "doc.text"
+        default:
+            return nil
         }
     }
 
@@ -1120,27 +1701,23 @@ struct OmniComposerView: View {
         }
     }
 
-    private func queuedNonImageAttachmentCount(for item: QueuedPromptItem) -> Int {
-        let nonImageContexts = item.attachedContexts.filter { ctx in
-            if case .stagedImage = ctx { return false }
-            return true
-        }.count
-        let localCount = nonImageContexts + item.quotedDiffSnippets.count
-        let badgeCount = item.badges.filter { $0.kind != "image" && $0.kind != "slash" }.count
-        return max(localCount, badgeCount)
-    }
-
     // MARK: - Main Composer Pill
 
     private var composerCard: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if voiceController.isRecording {
-                OrbitVoiceRecordingStrip(controller: voiceController) {
-                    store.hapticLight()
-                    voiceController.stopRecording(discard: true)
+            Group {
+                if voiceController.isRecording {
+                    OrbitVoiceRecordingStrip(controller: voiceController) {
+                        store.hapticLight()
+                        voiceController.stopRecording(discard: true)
+                    }
+                    .transition(.orbitDisclosure(reduceMotion: reduceMotion, fadeWhenReduced: true))
                 }
-                .transition(.move(edge: .top).combined(with: .opacity))
             }
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                value: voiceController.isRecording
+            )
 
             if hasTrayItems {
                 attachmentsTray
@@ -1211,11 +1788,12 @@ struct OmniComposerView: View {
                                 weight: .regular
                             )
                         )
-                        .foregroundStyle(palette.fgMuted.opacity(0.58))
+                        .foregroundStyle(palette.fgMuted.opacity(0.88))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .padding(.top, 2)
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
 
                 ComposerTextView(
@@ -1307,7 +1885,7 @@ struct OmniComposerView: View {
                                     cameraPickerScope = currentDraftScope
                                     isCameraPickerPresented = true
                                 } else {
-                                    store.showToast(OrbitL10n.tr("Camera is unavailable on this device"))
+                                    store.showToast(OrbitL10n.tr("Camera is unavailable on this device"), isWarning: true)
                                 }
                             } label: {
                                 Label(OrbitL10n.tr("Camera"), systemImage: "camera")
@@ -1403,6 +1981,12 @@ struct OmniComposerView: View {
                                 systemImage: "shield"
                             )
                             permissionMenuOption(
+                                mode: .auto,
+                                title: OrbitL10n.tr("Auto (Guardian)"),
+                                subtitle: OrbitL10n.tr("Auto-approve safe actions using your Guardian policy"),
+                                systemImage: "checkmark.shield.fill"
+                            )
+                            permissionMenuOption(
                                 mode: .acceptEdits,
                                 title: OrbitL10n.tr("Accept Edits"),
                                 subtitle: OrbitL10n.tr("Auto-approve file edits, ask before commands"),
@@ -1479,14 +2063,15 @@ struct OmniComposerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(palette.borderDefault, lineWidth: palette.isDark ? 0.75 : 0.5)
+                .strokeBorder(
+                    palette.borderDefault,
+                    lineWidth: OrbitDockMetrics.cardBorderWidth(isDark: palette.isDark)
+                )
         )
         .shadow(
-            color: palette.isDark
-                ? Color.black.opacity(0.20)
-                : Color(hex: "#14161D").opacity(0.043),
-            radius: 10,
-            y: 2
+            color: OrbitDockMetrics.cardShadowColor(palette: palette),
+            radius: OrbitDockMetrics.cardShadowRadius,
+            y: OrbitDockMetrics.cardShadowY
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("orbit.composer.card")
@@ -1504,7 +2089,7 @@ struct OmniComposerView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .fill(palette.danger)
+                        .fill(palette.isDark ? Color(hex: "#DC2626") : palette.danger)
                         .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
                     RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                         .fill(Color.white)
@@ -1540,7 +2125,7 @@ struct OmniComposerView: View {
             let behavior = effectiveBusyDeliveryBehavior
             let isSteer = behavior == .steer
             let awaitingDecision = store.isActiveAgentAwaitingDecision
-            let label = isSteer ? OrbitL10n.tr("Steer Active Turn") : OrbitL10n.tr("Send Prompt")
+            let label = isSteer ? OrbitL10n.tr("Steer Active Turn") : OrbitL10n.tr("Queue Prompt")
             let deliverySectionHeader: String = {
                 if let warning = attachmentSubmissionWarning {
                     return warning
@@ -2085,7 +2670,7 @@ struct OmniComposerView: View {
                     .strokeBorder(palette.hairline, lineWidth: 0.5)
             )
         }
-        .frame(width: 66, height: 66, alignment: .bottomLeading)
+        .frame(width: 68, height: 68, alignment: .bottomLeading)
         .overlay(alignment: .topTrailing) {
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
@@ -2093,10 +2678,13 @@ struct OmniComposerView: View {
                     .symbolRenderingMode(.palette)
                     .foregroundStyle(.white, Color.black.opacity(0.72))
                     .frame(width: 20, height: 20)
-                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget, alignment: .topTrailing)
+                    // Keep remove hit target centered over the outer top-right corner so it never covers
+                    // the thumbnail's center `(28, 40)` retry icon on failed uploads.
+                    .frame(width: 30, height: 30, alignment: .center)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .offset(x: 4, y: -4)
             .accessibilityLabel(OrbitL10n.fmt("Remove %@", filename))
         }
         .contextMenu {
@@ -2191,14 +2779,14 @@ private struct ComposerModelTriggerLabel: View, Equatable {
             if let effortDisplayLabel {
                 Text(effortDisplayLabel)
                     .font(.system(size: fontSize, weight: .regular))
-                    .foregroundStyle(palette.fgPrimary.opacity(0.48))
+                    .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
 
             Image(systemName: "chevron.down")
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(palette.fgPrimary.opacity(0.45))
+                .foregroundStyle(palette.fgMuted)
                 .accessibilityHidden(true)
         }
         .padding(.leading, 2)
@@ -2217,6 +2805,7 @@ private struct ComposerModelTriggerButton<PopoverContent: View>: View {
     @ViewBuilder let popoverContent: () -> PopoverContent
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private var accessibilitySelectionValue: String {
         var parts = [OrbitFormatters.providerLabel(provider), modelDisplayName]
@@ -2226,7 +2815,24 @@ private struct ComposerModelTriggerButton<PopoverContent: View>: View {
         return parts.joined(separator: ", ")
     }
 
+    private var isCompactSheetPresentation: Bool {
+        horizontalSizeClass == .compact
+    }
+
     var body: some View {
+        let popoverPresented = Binding<Bool>(
+            get: { isPresented && !isCompactSheetPresentation },
+            set: { next in
+                if !isCompactSheetPresentation { isPresented = next }
+            }
+        )
+        let sheetPresented = Binding<Bool>(
+            get: { isPresented && isCompactSheetPresentation },
+            set: { next in
+                if isCompactSheetPresentation { isPresented = next }
+            }
+        )
+
         Button(action: onTap) {
             ComposerModelTriggerLabel(
                 provider: provider,
@@ -2241,12 +2847,18 @@ private struct ComposerModelTriggerButton<PopoverContent: View>: View {
         .accessibilityLabel(OrbitL10n.tr("Select Provider, Model, and Reasoning Effort"))
         .accessibilityValue(accessibilitySelectionValue)
         .popover(
-            isPresented: $isPresented,
+            isPresented: popoverPresented,
             attachmentAnchor: .rect(.bounds),
             arrowEdge: .bottom
         ) {
             popoverContent()
-                .presentationCompactAdaptation(.popover)
+        }
+        .sheet(isPresented: sheetPresented) {
+            popoverContent()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(palette.canvas)
+                .environment(\.orbitPalette, palette)
         }
     }
 }

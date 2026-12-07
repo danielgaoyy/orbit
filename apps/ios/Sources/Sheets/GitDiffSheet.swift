@@ -793,16 +793,26 @@ private struct GitDiffWorkspacePanel: View {
                 Button(action: onClose) {
                     Text(OrbitL10n.tr("Done"))
                         .font(OrbitTypography.subhead(.semibold))
-                        .foregroundStyle(palette.primary)
-                        .padding(.horizontal, OrbitSpacing.xs)
-                        .orbitHitTarget()
+                        .foregroundStyle(palette.fgPrimary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 36)
+                        .orbitGlassSurface(
+                            in: Capsule(),
+                            interactive: true,
+                            fallbackFill: palette.elevated,
+                            fallbackBorder: palette.hairline,
+                            fallbackShadowOpacity: palette.isDark ? 0.16 : 0.05
+                        )
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(OrbitL10n.tr("Close Git Review"))
             }
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, OrbitSpacing.xs)
+        .padding(.top, isModalSheet ? OrbitSpacing.md : OrbitSpacing.xs)
+        .padding(.bottom, OrbitSpacing.xs)
         .frame(minHeight: 50)
     }
 
@@ -887,7 +897,7 @@ private struct GitDiffWorkspacePanel: View {
             // Segmented Unstaged / Staged / All Changes Toggle
             HStack(spacing: OrbitSpacing.xs) {
                 ForEach(OrbitGitReviewScope.allCases) { scope in
-                    stagedSegmentButton(title: scope.label, isSelected: store.gitReviewScope == scope) {
+                    stagedSegmentButton(title: OrbitL10n.tr(scope.label), isSelected: store.gitReviewScope == scope) {
                         OrbitHaptics.trigger(.selection)
                         store.setGitReviewScope(scope)
                     }

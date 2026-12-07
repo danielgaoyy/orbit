@@ -94,14 +94,10 @@ struct OrbitMobileApp: App {
     @MainActor
     private func persistComposerDraftForInactive() {
         store.composerState.flushSqliteDraftNow(store: store)
-        let hasActiveDraftContent = !store.composerText.isEmpty
-            || store.slashDirective != nil
-            || !store.attachedContexts.isEmpty
-            || !store.quotedDiffSnippets.isEmpty
-            || !store.registeredInlineMentions.isEmpty
-        if hasActiveDraftContent {
-            store.composerState.onDraftMutated?()
-        }
+        // Persist strictly to local disk — NEVER invoke `onDraftMutated`, which would
+        // re-publish a remote-synced draft back to the daemon as if edited locally on iOS
+        // and resurrect text just submitted from Desktop.
+        store.persistComposerDraftLocallyNow()
     }
 
     private func clearAppIconBadge() {

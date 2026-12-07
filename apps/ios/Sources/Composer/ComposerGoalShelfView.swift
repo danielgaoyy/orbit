@@ -50,22 +50,25 @@ public enum OrbitGoalShelfModel {
     }
 
     public static func formatDuration(_ totalSecs: UInt64) -> String {
-        if totalSecs < 60 {
-            return "\(totalSecs)s"
+        if OrbitL10n.isEnglish {
+            if totalSecs < 60 {
+                return "\(totalSecs)s"
+            }
+            let mins = totalSecs / 60
+            let remSecs = totalSecs % 60
+            if mins < 60 {
+                return remSecs > 0 ? "\(mins)m \(remSecs)s" : "\(mins)m"
+            }
+            let hours = mins / 60
+            let remMins = mins % 60
+            if hours < 24 {
+                return remMins > 0 ? "\(hours)h \(remMins)m" : "\(hours)h"
+            }
+            let days = hours / 24
+            let remHours = hours % 24
+            return remHours > 0 ? "\(days)d \(remHours)h" : "\(days)d"
         }
-        let mins = totalSecs / 60
-        let remSecs = totalSecs % 60
-        if mins < 60 {
-            return remSecs > 0 ? "\(mins)m \(remSecs)s" : "\(mins)m"
-        }
-        let hours = mins / 60
-        let remMins = mins % 60
-        if hours < 24 {
-            return remMins > 0 ? "\(hours)h \(remMins)m" : "\(hours)h"
-        }
-        let days = hours / 24
-        let remHours = hours % 24
-        return remHours > 0 ? "\(days)d \(remHours)h" : "\(days)d"
+        return OrbitFormatters.formatStageDuration(Int64(clamping: totalSecs) * 1000)
     }
 
     /// Computes active elapsed seconds matching Desktop & HarmonyOS verbatim:
@@ -370,6 +373,10 @@ struct ComposerGoalShelfView: View {
                     )
             }
         }
+        .animation(
+            OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+            value: shelfState.visibleGoal?.goalId
+        )
         .sheet(isPresented: $isEditing, onDismiss: cancelEditing) {
             goalEditorSheet
         }
@@ -471,12 +478,14 @@ struct ComposerGoalShelfView: View {
             )
         }
         .onReceive(store.stageState.$agentStage) { nextStage in
+            guard shelfState.visibleGoal != nil || cachedInput.goal != nil else { return }
             handleStageUpdate(
                 stage: nextStage,
                 totalTurnCount: store.stageState.totalTurnCount
             )
         }
         .onReceive(store.stageState.$totalTurnCount.removeDuplicates()) { nextTotalCount in
+            guard shelfState.visibleGoal != nil || cachedInput.goal != nil else { return }
             handleStageUpdate(
                 stage: store.stageState.agentStage,
                 totalTurnCount: nextTotalCount
@@ -520,7 +529,6 @@ struct ComposerGoalShelfView: View {
 
     private func shelfCard(for goal: FfiGoalRunRecord) -> some View {
         let criteriaCounts = OrbitGoalShelfModel.countCriteria(goal)
-        let hairlineWidth = 1.0 / max(displayScale, 1.0)
 
         return VStack(alignment: .leading, spacing: 0) {
             // Compact single-line header row (both disclosure & dismiss >= 44pt touch target)
@@ -594,25 +602,29 @@ struct ComposerGoalShelfView: View {
                 .buttonStyle(GoalShelfPressStyle(pressedScale: 0.92, pressedOpacity: 0.65))
                 .accessibilityLabel(OrbitL10n.tr("Dismiss goal shelf"))
             }
+            .zIndex(1)
 
             if shelfState.expanded {
-                OrbitHairline()
-                expandedGoalBody(for: goal)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                VStack(alignment: .leading, spacing: 0) {
+                    OrbitHairline()
+                    expandedGoalBody(for: goal)
+                }
+                .transition(.orbitDisclosure(reduceMotion: reduceMotion, fadeWhenReduced: true))
             }
         }
         .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.compactCardOuterRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: hairlineWidth)
+            RoundedRectangle(cornerRadius: OrbitDockMetrics.compactCardOuterRadius, style: .continuous)
+                .strokeBorder(
+                    palette.borderDefault,
+                    lineWidth: OrbitDockMetrics.cardBorderWidth(isDark: palette.isDark)
+                )
         )
         .shadow(
-            color: palette.isDark
-                ? Color.black.opacity(0.18)
-                : palette.fgPrimary.opacity(0.043),
-            radius: 8,
-            y: 2
+            color: OrbitDockMetrics.cardShadowColor(palette: palette),
+            radius: OrbitDockMetrics.cardShadowRadius,
+            y: OrbitDockMetrics.cardShadowY
         )
     }
 

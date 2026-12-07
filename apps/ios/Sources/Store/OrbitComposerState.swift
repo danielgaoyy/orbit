@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SwiftUI
 
@@ -121,18 +122,21 @@ public struct OrbitPersistedSqliteDraftEnvelope: Codable, Equatable, Sendable {
     public let text: String
     public let slashDirectiveRaw: String?
     public let updatedAtMs: Int64
+    public let isFromRemote: Bool?
 
     public init(
         version: Int = Self.currentVersion,
         text: String,
         slashDirectiveRaw: String? = nil,
-        updatedAtMs: Int64 = Self.currentTimestampMs()
+        updatedAtMs: Int64 = Self.currentTimestampMs(),
+        isFromRemote: Bool? = nil
     ) {
         self.version = version
         self.text = Self.truncateUtf8(text, maxBytes: Self.maxTextBytes)
         let trimmedDir = slashDirectiveRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.slashDirectiveRaw = (trimmedDir?.isEmpty == false) ? trimmedDir : nil
         self.updatedAtMs = updatedAtMs
+        self.isFromRemote = isFromRemote
     }
 
     public var isEmpty: Bool {
@@ -191,16 +195,20 @@ public final class OrbitComposerState: ObservableObject {
         didSet {
             if oldValue != text {
                 if text.isEmpty && isAutocompleteActive { isAutocompleteActive = false }
-                onDraftMutated?()
-                handleLocalSqliteDraftMutation()
+                if !isHydratingSqliteDraft {
+                    onDraftMutated?()
+                    handleLocalSqliteDraftMutation()
+                }
             }
         }
     }
     @Published public var slashDirective: OrbitSlashDirective? = nil {
         didSet {
             if oldValue != slashDirective {
-                onDraftMutated?()
-                handleLocalSqliteDraftMutation()
+                if !isHydratingSqliteDraft {
+                    onDraftMutated?()
+                    handleLocalSqliteDraftMutation()
+                }
             }
         }
     }
@@ -242,14 +250,26 @@ public final class OrbitComposerState: ObservableObject {
     public static let defaultSendBehaviorDefaultsKey = "orbit.ios.defaultSendBehavior"
 
     private struct DraftSignature: Equatable {
-        let text: String
+        let textByteCount: Int
+        let textDigest: Data
         let directiveRaw: String?
+        let isFromRemote: Bool
+
+        init(text: String, directiveRaw: String?, isFromRemote: Bool) {
+            let utf8 = Data(text.utf8)
+            self.textByteCount = utf8.count
+            self.textDigest = Data(SHA256.hash(data: utf8))
+            self.directiveRaw = directiveRaw
+            self.isFromRemote = isFromRemote
+        }
     }
 
     private static let draftEncoder = JSONEncoder()
     private static let draftDecoder = JSONDecoder()
 
     var onDraftMutated: (() -> Void)?
+    var onSqliteDraftHydrated: ((_ hostId: String?, _ agentId: String?, _ isFromRemote: Bool) -> Void)?
+    public var isActiveDraftFromRemote: Bool = false
 
     private var lastObservedDefaultSendBehaviorRaw: String? = nil
     private var defaultsObserver: NSObjectProtocol? = nil
@@ -295,7 +315,7 @@ public final class OrbitComposerState: ObservableObject {
     private var sqliteHydrationEpoch: UInt64 = 0
     private var sqliteHydrationTask: Task<Void, Never>? = nil
     private var sqliteDebounceTask: Task<Void, Never>? = nil
-    private var pendingSqliteSnapshot: (scopeKey: String, text: String, directiveRaw: String?)? = nil
+    private var pendingSqliteSnapshot: (scopeKey: String, text: String, directiveRaw: String?, isFromRemote: Bool)? = nil
     private var lastPersistedSignatureByScope: [String: DraftSignature] = [:]
 
     public init() {
@@ -406,7 +426,8 @@ public final class OrbitComposerState: ObservableObject {
                     store: store,
                     scopeKey: pending.scopeKey,
                     textSnapshot: pending.text,
-                    directiveRaw: pending.directiveRaw
+                    directiveRaw: pending.directiveRaw,
+                    isFromRemote: pending.isFromRemote
                 )
             }
             activeSqliteScopeKey = nextKey
@@ -471,19 +492,23 @@ public final class OrbitComposerState: ObservableObject {
             guard self.text.isEmpty && self.slashDirective == nil else { return }
 
             let hydratedDirective = envelope.slashDirectiveRaw.flatMap { OrbitSlashDirective(rawValue: $0) }
+            let hydratedFromRemote = envelope.isFromRemote ?? false
             self.lastPersistedSignatureByScope[targetKey] = DraftSignature(
                 text: envelope.text,
-                directiveRaw: hydratedDirective?.rawValue
+                directiveRaw: hydratedDirective?.rawValue,
+                isFromRemote: hydratedFromRemote
             )
 
             self.isHydratingSqliteDraft = true
             defer { self.isHydratingSqliteDraft = false }
+            self.isActiveDraftFromRemote = hydratedFromRemote && !envelope.text.isEmpty
             if !envelope.text.isEmpty {
                 self.text = envelope.text
             }
             if let hydratedDirective {
                 self.slashDirective = hydratedDirective
             }
+            self.onSqliteDraftHydrated?(capturedHostId, capturedAgentId, hydratedFromRemote)
         }
     }
 
@@ -499,7 +524,8 @@ public final class OrbitComposerState: ObservableObject {
                 store: resolvedStore,
                 scopeKey: pending.scopeKey,
                 textSnapshot: pending.text,
-                directiveRaw: pending.directiveRaw
+                directiveRaw: pending.directiveRaw,
+                isFromRemote: pending.isFromRemote
             )
             return
         }
@@ -514,7 +540,8 @@ public final class OrbitComposerState: ObservableObject {
             store: resolvedStore,
             scopeKey: key,
             textSnapshot: text,
-            directiveRaw: slashDirective?.rawValue
+            directiveRaw: slashDirective?.rawValue,
+            isFromRemote: isActiveDraftFromRemote
         )
     }
 
@@ -577,13 +604,23 @@ public final class OrbitComposerState: ObservableObject {
             return
         }
 
-        let signature = DraftSignature(text: textSnapshot, directiveRaw: directiveRaw)
+        let fromRemoteSnapshot = isActiveDraftFromRemote
+        let signature = DraftSignature(
+            text: textSnapshot,
+            directiveRaw: directiveRaw,
+            isFromRemote: fromRemoteSnapshot
+        )
         if lastPersistedSignatureByScope[currentKey] == signature {
             pendingSqliteSnapshot = nil
             return
         }
 
-        pendingSqliteSnapshot = (scopeKey: currentKey, text: textSnapshot, directiveRaw: directiveRaw)
+        pendingSqliteSnapshot = (
+            scopeKey: currentKey,
+            text: textSnapshot,
+            directiveRaw: directiveRaw,
+            isFromRemote: fromRemoteSnapshot
+        )
 
         sqliteDebounceTask = Task { @MainActor [weak self, weak store] in
             do {
@@ -598,7 +635,8 @@ public final class OrbitComposerState: ObservableObject {
                 store: store,
                 scopeKey: pending.scopeKey,
                 textSnapshot: pending.text,
-                directiveRaw: pending.directiveRaw
+                directiveRaw: pending.directiveRaw,
+                isFromRemote: pending.isFromRemote
             )
         }
     }
@@ -607,20 +645,26 @@ public final class OrbitComposerState: ObservableObject {
         store: OrbitIosStore,
         scopeKey: String,
         textSnapshot: String,
-        directiveRaw: String?
+        directiveRaw: String?,
+        isFromRemote: Bool
     ) {
         if textSnapshot.isEmpty && directiveRaw == nil {
             lastPersistedSignatureByScope.removeValue(forKey: scopeKey)
             enqueueSqliteMutation(store: store, key: scopeKey, json: nil)
             return
         }
-        let signature = DraftSignature(text: textSnapshot, directiveRaw: directiveRaw)
+        let signature = DraftSignature(
+            text: textSnapshot,
+            directiveRaw: directiveRaw,
+            isFromRemote: isFromRemote
+        )
         if lastPersistedSignatureByScope[scopeKey] == signature {
             return
         }
         let envelope = OrbitPersistedSqliteDraftEnvelope(
             text: textSnapshot,
-            slashDirectiveRaw: directiveRaw
+            slashDirectiveRaw: directiveRaw,
+            isFromRemote: isFromRemote ? true : nil
         )
         guard let data = try? Self.draftEncoder.encode(envelope),
               let json = String(data: data, encoding: .utf8) else {

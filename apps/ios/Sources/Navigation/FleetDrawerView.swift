@@ -2,6 +2,62 @@ import Combine
 import SwiftUI
 import UIKit
 
+private enum DrawerLayout {
+    static let chromeHorizontalPadding: CGFloat = OrbitSpacing.lg
+    static let rowOuterInset: CGFloat = 10
+    static let rowInnerLeading: CGFloat = 10
+    static let rowInnerTrailing: CGFloat = 18
+    static let iconColumnWidth: CGFloat = 20
+    static let iconTitleSpacing: CGFloat = 10
+    static let rowCornerRadius: CGFloat = 11
+    static let singleLineMinHeight: CGFloat = 40
+    static let projectHeaderMinHeight: CGFloat = 36
+    static let sectionHeaderMinHeight: CGFloat = 32
+    static let trailingActionButtonWidth: CGFloat = OrbitSpacing.hitTarget
+    static let trailingActionOuterOffset: CGFloat = 4
+    static let headerTrailingActionPadding: CGFloat = 14
+    static let workspaceIndent: CGFloat = 14
+    static let workspaceChildIndent: CGFloat = 14
+
+    static func selectedRowFill(for palette: OrbitPalette) -> Color {
+        palette.isDark
+            ? Color.white.opacity(0.105)
+            : Color(hex: "#14161D").opacity(0.068)
+    }
+
+    static func softSurfaceFill(for palette: OrbitPalette) -> Color {
+        palette.isDark
+            ? Color.white.opacity(0.08)
+            : Color.black.opacity(0.055)
+    }
+}
+
+private enum DrawerTypography {
+    static func navTitle(_ weight: Font.Weight = .regular) -> Font {
+        .system(.subheadline, design: .default, weight: weight)
+    }
+
+    static func sectionHeader() -> Font {
+        .system(.footnote, design: .default, weight: .semibold)
+    }
+
+    static func projectTitle(_ weight: Font.Weight = .medium) -> Font {
+        .system(.subheadline, design: .default, weight: weight)
+    }
+
+    static func rowTitle(_ weight: Font.Weight = .regular) -> Font {
+        .system(.subheadline, design: .default, weight: weight)
+    }
+
+    static func meta(_ weight: Font.Weight = .regular) -> Font {
+        .system(.caption, design: .default, weight: weight).monospacedDigit()
+    }
+
+    static func badge(_ weight: Font.Weight = .medium) -> Font {
+        .system(.caption2, design: .default, weight: weight)
+    }
+}
+
 @MainActor
 struct FleetDrawerView: View, Equatable {
     let store: OrbitIosStore
@@ -61,29 +117,16 @@ struct FleetDrawerView: View, Equatable {
     }
 
     private var softSurfaceFill: Color {
-        palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055)
+        DrawerLayout.softSurfaceFill(for: palette)
     }
 
     private var selectedRowFill: Color {
-        palette.activeRowFill.opacity(palette.isDark ? 0.92 : 0.95)
+        DrawerLayout.selectedRowFill(for: palette)
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if chrome.state.hostCount != 0 {
-                drawerTopBar
-                if !isShowingSearchResults {
-                    pinnedTopGlobalNavSection
-                    OrbitHairline()
-                        .padding(.horizontal, OrbitSpacing.lg)
-                }
-            } else {
-                unpairedTopHeader
-            }
-
-            drawerContentList
-        }
-        .background(drawerSurfaceBackground)
+        drawerContentList
+            .background(drawerSurfaceBackground)
         .onReceive(store.$isDrawerOpen.removeDuplicates()) { isOpen in
             if isCompactOverlay && !isOpen && isSearchFocused { isSearchFocused = false }
         }
@@ -200,133 +243,121 @@ struct FleetDrawerView: View, Equatable {
         }
     }
 
-    // MARK: - Pinned Top Global Nav (Automations -> Personal Agent) & Pinned Projects Header (H-02)
+    // MARK: - Top Global Nav Rows (Scroll inline with canvas for seamless Liquid Glass edge fade)
 
-    private var pinnedTopGlobalNavSection: some View {
+    @ViewBuilder
+    private var globalNavRows: some View {
         let isPersonalAgentSelected = !chrome.state.isShowingGlobalOverview && chrome.state.isPersonalAgentSelected
         let isAutomationsSelected = chrome.state.isAutomationsSelected
         let pendingCount = chrome.state.personalAgentNeedsYouCount
         let activeScheduleCount = chrome.state.activeScheduleCount
 
-        return VStack(spacing: 2) {
-            // 1. Automations (matches Desktop & Harmony top global nav order)
-            Button {
-                OrbitHaptics.trigger(.selection)
-                if isCompactOverlay {
-                    OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-                        store.isDrawerOpen = false
-                    }
+        // 1. Automations
+        Button {
+            OrbitHaptics.trigger(.selection)
+            if isCompactOverlay {
+                OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                    store.isDrawerOpen = false
                 }
-                store.presentSheetSafely(.automations)
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(isAutomationsSelected ? palette.fgPrimary : palette.fgSecondary)
-                        .frame(width: 22, height: 22, alignment: .center)
-                        .accessibilityHidden(true)
-
-                    Text(OrbitL10n.tr("Automations"))
-                        .font(OrbitTypography.rowTitle(isAutomationsSelected ? .semibold : .medium))
-                        .foregroundStyle(isAutomationsSelected ? palette.fgPrimary : palette.fgPrimary.opacity(0.90))
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    if activeScheduleCount > 0 {
-                        Text("\(activeScheduleCount)")
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .monospacedDigit()
-                            .padding(.trailing, 2)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .padding(.horizontal, OrbitSpacing.sm)
-                .padding(.vertical, OrbitSpacing.sm)
-                .frame(minHeight: OrbitSpacing.hitTarget)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: isAutomationsSelected, selectedFill: selectedRowFill))
-            .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .hoverEffect(.highlight)
-            .accessibilityLabel(OrbitL10n.tr("Automations"))
-            .accessibilityValue(
-                activeScheduleCount > 0
-                    ? OrbitL10n.fmt("%d active schedules", activeScheduleCount)
-                    : ""
-            )
-            .accessibilityAddTraits(isAutomationsSelected ? .isSelected : [])
+            store.presentSheetSafely(.automations)
+        } label: {
+            HStack(spacing: DrawerLayout.iconTitleSpacing) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(isAutomationsSelected ? palette.fgPrimary : palette.fgSecondary)
+                    .frame(width: DrawerLayout.iconColumnWidth, height: DrawerLayout.iconColumnWidth, alignment: .center)
+                    .accessibilityHidden(true)
 
-            // 2. Personal Agent (matches Desktop & HarmonyOS: opens PA chat directly, or PA Setup Card if unconfigured)
-            Button {
-                OrbitHaptics.trigger(.selection)
-                store.openPersonalAgentOrOverview()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(isPersonalAgentSelected ? palette.fgPrimary : palette.fgSecondary)
-                        .frame(width: 22, height: 22, alignment: .center)
+                Text(OrbitL10n.tr("Automations"))
+                    .font(DrawerTypography.navTitle(isAutomationsSelected ? .semibold : .regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+
+                Spacer(minLength: OrbitSpacing.xs)
+
+                if activeScheduleCount > 0 {
+                    Text("\(activeScheduleCount)")
+                        .font(DrawerTypography.meta(.medium))
+                        .foregroundStyle(palette.fgMuted)
                         .accessibilityHidden(true)
-
-                    Text(OrbitL10n.tr("Personal Agent"))
-                        .font(OrbitTypography.rowTitle(isPersonalAgentSelected ? .semibold : .medium))
-                        .foregroundStyle(isPersonalAgentSelected ? palette.fgPrimary : palette.fgPrimary.opacity(0.90))
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    if pendingCount > 0 {
-                        Text("\(pendingCount)")
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.warning)
-                            .monospacedDigit()
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(palette.warning.opacity(0.15), in: Capsule())
-                            .accessibilityHidden(true)
-                    }
                 }
-                .padding(.horizontal, OrbitSpacing.sm)
-                .padding(.vertical, OrbitSpacing.sm)
-                .frame(minHeight: OrbitSpacing.hitTarget)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: isPersonalAgentSelected, selectedFill: selectedRowFill))
-            .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .hoverEffect(.highlight)
-            .accessibilityLabel(OrbitL10n.tr("Personal Agent"))
-            .accessibilityValue(
-                pendingCount > 0
-                    ? OrbitL10n.fmt("%d pending approvals", pendingCount)
-                    : ""
-            )
-            .accessibilityAddTraits(isPersonalAgentSelected ? .isSelected : [])
+            .padding(.leading, DrawerLayout.rowInnerLeading)
+            .padding(.trailing, DrawerLayout.rowInnerTrailing)
+            .padding(.vertical, 7)
+            .frame(minHeight: DrawerLayout.singleLineMinHeight)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, OrbitSpacing.sm)
-        .padding(.bottom, OrbitSpacing.xs)
+        .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: isAutomationsSelected, selectedFill: selectedRowFill))
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
+        .hoverEffect(.highlight)
+        .accessibilityLabel(OrbitL10n.tr("Automations"))
+        .accessibilityValue(
+            activeScheduleCount > 0
+                ? OrbitL10n.fmt("%d active schedules", activeScheduleCount)
+                : ""
+        )
+        .accessibilityAddTraits(isAutomationsSelected ? .isSelected : [])
+        .listRowInsets(EdgeInsets(top: 6, leading: DrawerLayout.rowOuterInset, bottom: 1, trailing: DrawerLayout.rowOuterInset))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+
+        // 2. Personal Agent
+        Button {
+            OrbitHaptics.trigger(.selection)
+            store.openPersonalAgentOrOverview()
+        } label: {
+            HStack(spacing: DrawerLayout.iconTitleSpacing) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(isPersonalAgentSelected ? palette.fgPrimary : palette.fgSecondary)
+                    .frame(width: DrawerLayout.iconColumnWidth, height: DrawerLayout.iconColumnWidth, alignment: .center)
+                    .accessibilityHidden(true)
+
+                Text(OrbitL10n.tr("Personal Agent"))
+                    .font(DrawerTypography.navTitle(isPersonalAgentSelected ? .semibold : .regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+
+                Spacer(minLength: OrbitSpacing.xs)
+
+                if pendingCount > 0 {
+                    Text("\(pendingCount)")
+                        .font(DrawerTypography.meta(.semibold))
+                        .foregroundStyle(palette.warning)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(palette.warning.opacity(0.14), in: Capsule())
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.leading, DrawerLayout.rowInnerLeading)
+            .padding(.trailing, DrawerLayout.rowInnerTrailing)
+            .padding(.vertical, 7)
+            .frame(minHeight: DrawerLayout.singleLineMinHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: isPersonalAgentSelected, selectedFill: selectedRowFill))
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
+        .hoverEffect(.highlight)
+        .accessibilityLabel(OrbitL10n.tr("Personal Agent"))
+        .accessibilityValue(
+            pendingCount > 0
+                ? OrbitL10n.fmt("%d pending approvals", pendingCount)
+                : ""
+        )
+        .accessibilityAddTraits(isPersonalAgentSelected ? .isSelected : [])
+        .listRowInsets(EdgeInsets(top: 1, leading: DrawerLayout.rowOuterInset, bottom: 2, trailing: DrawerLayout.rowOuterInset))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 
-    private func projectsSectionHeaderView(showTopDivider: Bool) -> some View {
-        VStack(spacing: 0) {
-            if showTopDivider {
-                OrbitHairline()
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.top, OrbitSpacing.sm)
-            }
-            pinnedProjectsSectionHeader
-        }
-        .textCase(nil)
-        .background(palette.drawer)
-        .listRowInsets(EdgeInsets())
-    }
-
-    private var pinnedProjectsSectionHeader: some View {
+    private func projectsSectionHeaderRow(hasPreProjectRows: Bool) -> some View {
         let hasCustomSortOrFilter = chrome.state.filter != .all || chrome.state.sort != .recent
-        return HStack(spacing: 0) {
+        return HStack(spacing: -4) {
             Text(OrbitL10n.tr("Projects"))
-                .font(OrbitTypography.meta(.semibold))
+                .font(DrawerTypography.sectionHeader())
                 .foregroundStyle(palette.fgMuted)
                 .accessibilityAddTraits(.isHeader)
 
@@ -375,26 +406,26 @@ struct FleetDrawerView: View, Equatable {
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(hasCustomSortOrFilter ? palette.fgPrimary : palette.fgMuted)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 30, height: 30)
                         .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .hoverEffect(.highlight)
 
                     if hasCustomSortOrFilter {
                         Circle()
                             .fill(palette.accentSky)
-                            .frame(width: 6, height: 6)
+                            .frame(width: 5.5, height: 5.5)
                             .overlay(Circle().stroke(palette.drawer, lineWidth: 1.5))
                             .offset(x: -4, y: 4)
                             .accessibilityHidden(true)
                     }
                 }
-                .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                .frame(width: DrawerLayout.trailingActionButtonWidth, height: DrawerLayout.sectionHeaderMinHeight + 6)
                 .contentShape(Rectangle())
             }
             .tint(palette.fgPrimary)
-            .accessibilityLabel(OrbitL10n.tr("Sort and Filter Projects"))
+            .accessibilityLabel(OrbitL10n.tr("Sort and filter projects"))
             .accessibilityValue("\(OrbitL10n.tr(chrome.state.sort.label)), \(OrbitL10n.tr(chrome.state.filter.label))")
             .accessibilityAddTraits(hasCustomSortOrFilter ? .isSelected : [])
 
@@ -411,10 +442,10 @@ struct FleetDrawerView: View, Equatable {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 30, height: 30)
                         .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .hoverEffect(.highlight)
-                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .frame(width: DrawerLayout.trailingActionButtonWidth, height: DrawerLayout.sectionHeaderMinHeight + 6)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
@@ -444,19 +475,22 @@ struct FleetDrawerView: View, Equatable {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 30, height: 30)
                         .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .hoverEffect(.highlight)
-                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .frame(width: DrawerLayout.trailingActionButtonWidth, height: DrawerLayout.sectionHeaderMinHeight + 6)
                         .contentShape(Rectangle())
                 }
                 .tint(palette.fgPrimary)
                 .accessibilityLabel(OrbitL10n.tr("Add Project"))
             }
         }
-        .padding(.leading, OrbitSpacing.lg)
-        .padding(.trailing, OrbitSpacing.sm)
-        .frame(minHeight: OrbitSpacing.hitTarget)
+        .padding(.leading, DrawerLayout.rowOuterInset + DrawerLayout.rowInnerLeading)
+        .padding(.trailing, DrawerLayout.headerTrailingActionPadding)
+        .frame(minHeight: DrawerLayout.sectionHeaderMinHeight)
+        .listRowInsets(EdgeInsets(top: hasPreProjectRows ? 18 : 16, leading: 0, bottom: 0, trailing: 0))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 
     private func sortOptionIcon(_ option: OrbitSidebarProjectSort) -> String {
@@ -478,7 +512,22 @@ struct FleetDrawerView: View, Equatable {
         palette.drawer.ignoresSafeArea()
     }
 
-    // MARK: - Top Bar: Single Row `[ 🔍 Search ]  [ ✎ ]` (Parity-3 exact 0pt alignment with main header)
+    // MARK: - Top Bar: Floating Liquid Glass `[ 🔍 Search ]  [ ✎ ]` (0pt vertical alignment with Stage header)
+
+    private var topHeaderVeil: some View {
+        LinearGradient(
+            stops: [
+                .init(color: palette.drawer.opacity(0.96), location: 0.0),
+                .init(color: palette.drawer.opacity(0.82), location: 0.48),
+                .init(color: palette.drawer.opacity(0.36), location: 0.80),
+                .init(color: palette.drawer.opacity(0.0), location: 1.0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
 
     private var drawerTopBar: some View {
         let hasQuery = !sidebarState.drawerSearchQuery.isEmpty
@@ -489,6 +538,7 @@ struct FleetDrawerView: View, Equatable {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(isSearchFocused ? palette.fgPrimary : palette.fgMuted)
+                        .frame(width: 14, alignment: .center)
                         .accessibilityHidden(true)
 
                     TextField(
@@ -497,10 +547,10 @@ struct FleetDrawerView: View, Equatable {
                             get: { sidebarState.drawerSearchQuery },
                             set: { store.drawerSearchQuery = $0 }
                         ),
-                        prompt: Text(OrbitL10n.tr("Search")).foregroundColor(palette.fgMuted.opacity(0.65))
+                        prompt: Text(OrbitL10n.tr("Search")).foregroundColor(palette.fgMuted.opacity(0.68))
                     )
                     .focused($isSearchFocused)
-                    .font(OrbitTypography.body(.regular))
+                    .font(DrawerTypography.rowTitle(.regular))
                     .foregroundStyle(palette.fgPrimary)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -552,7 +602,7 @@ struct FleetDrawerView: View, Equatable {
                         isSearchFocused = false
                     } label: {
                         Text(OrbitL10n.tr("Cancel"))
-                            .font(OrbitTypography.subhead(.medium))
+                            .font(DrawerTypography.rowTitle(.medium))
                             .foregroundStyle(palette.fgPrimary)
                             .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, OrbitSpacing.xs)
@@ -590,8 +640,12 @@ struct FleetDrawerView: View, Equatable {
         }
         .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: searchActive)
         .frame(height: OrbitSpacing.topBarHeight)
-        .padding(.horizontal, OrbitSpacing.lg)
+        .padding(.horizontal, DrawerLayout.chromeHorizontalPadding)
         .padding(.vertical, OrbitSpacing.topBarVerticalPadding)
+        .background {
+            topHeaderVeil
+                .ignoresSafeArea(edges: .top)
+        }
     }
 
     private var unpairedTopHeader: some View {
@@ -603,8 +657,12 @@ struct FleetDrawerView: View, Equatable {
             Spacer()
         }
         .frame(height: OrbitSpacing.topBarHeight)
-        .padding(.horizontal, OrbitSpacing.lg)
+        .padding(.horizontal, DrawerLayout.chromeHorizontalPadding)
         .padding(.vertical, OrbitSpacing.topBarVerticalPadding)
+        .background {
+            topHeaderVeil
+                .ignoresSafeArea(edges: .top)
+        }
     }
 
     private func triggerGlobalSearchFromDrawer() {
@@ -651,7 +709,7 @@ struct FleetDrawerView: View, Equatable {
         store.refreshSidebar()
     }
 
-    // MARK: - Main Scrollable List (Zero Hairlines, Transparent Backing)
+    // MARK: - Main Scrollable List (Zero Hairlines, Unified Canvas)
 
     private var drawerContentList: some View {
         let rows = sidebarState.rows
@@ -668,23 +726,23 @@ struct FleetDrawerView: View, Equatable {
                 let projectRows = rows.filter { $0.section == .projects }
                 let hasAttention = preProjectRows.contains { $0.section == .attention }
 
+                globalNavRows
+
                 if !preProjectRows.isEmpty {
                     ForEach(preProjectRows) { row in
                         displayRow(row, hasAttention: hasAttention)
                     }
                 }
 
-                Section {
-                    ForEach(projectRows) { row in
-                        displayRow(row, hasAttention: hasAttention)
-                    }
-                } header: {
-                    projectsSectionHeaderView(showTopDivider: !preProjectRows.isEmpty)
+                projectsSectionHeaderRow(hasPreProjectRows: !preProjectRows.isEmpty)
+
+                ForEach(projectRows) { row in
+                    displayRow(row, hasAttention: hasAttention)
                 }
-                .listSectionSeparator(.hidden)
             }
         }
         .listStyle(.plain)
+        .orbitZeroListSectionSpacing()
         .scrollContentBackground(.hidden)
         .background(Color.clear)
         .orbitSoftScrollEdgeEffect()
@@ -692,10 +750,17 @@ struct FleetDrawerView: View, Equatable {
         .refreshable {
             await refreshFleetFromDrawer()
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if chrome.state.hostCount != 0 {
+                drawerTopBar
+            } else {
+                unpairedTopHeader
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             drawerFooterBar
         }
-        .environment(\.defaultMinListRowHeight, 22)
+        .environment(\.defaultMinListRowHeight, 16)
         .environment(\.defaultMinListHeaderHeight, 0)
     }
 
@@ -735,9 +800,9 @@ struct FleetDrawerView: View, Equatable {
                 .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
             }
         }
-        .padding(.horizontal, OrbitSpacing.sm)
+        .padding(.horizontal, DrawerLayout.rowInnerLeading)
         .padding(.vertical, OrbitSpacing.lg)
-        .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 6, leading: DrawerLayout.rowOuterInset, bottom: 4, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -769,22 +834,37 @@ struct FleetDrawerView: View, Equatable {
                 }
             )
             .equatable()
+            // Keep List cell traits outside `.equatable()` so `EquatableView` never blocks trait propagation.
+            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                conversationLeadingSwipeActions(row: conversation)
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                conversationTrailingSwipeActions(row: conversation)
+            }
+            .listRowInsets(EdgeInsets(
+                top: 1,
+                leading: DrawerLayout.rowOuterInset,
+                bottom: 1,
+                trailing: DrawerLayout.rowOuterInset
+            ))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         case let .sectionHeader(count):
             switch row.section {
             case .attention:
-                sectionHeaderRow(OrbitL10n.tr("Needs Attention"), count: count, accentColor: palette.warning, topPadding: 6)
+                sectionHeaderRow(OrbitL10n.tr("Needs Attention"), count: count, accentColor: palette.warning, topPadding: 14)
             case .pinned:
-                sectionHeaderRow(OrbitL10n.tr("Pinned"), topPadding: hasAttention ? 12 : 6)
+                sectionHeaderRow(OrbitL10n.tr("Pinned"), topPadding: hasAttention ? 16 : 14)
             case .searchConversations:
-                sectionHeaderRow(OrbitL10n.tr("Conversations"))
+                sectionHeaderRow(OrbitL10n.tr("Conversations"), topPadding: 10)
             case .searchProjects:
-                sectionHeaderRow(OrbitL10n.tr("Projects"), topPadding: 14)
+                sectionHeaderRow(OrbitL10n.tr("Projects"), topPadding: 16)
             case .projects, .search:
                 EmptyView()
             }
         case let .emptyProjectBanner(isFiltered):
             emptyProjectBanner(isFiltered: isFiltered)
-        case let .projectHeader(projectId, _, _, isCollapsed):
+        case let .projectHeader(projectId, index, _, isCollapsed):
             if let project = sidebarState.projectsById[projectId] {
                 let meta = sidebarState.projectHeaderMetaById[project.id]
                 let isActiveDraft = chrome.state.normalizedDraftPathKey.map { key in
@@ -825,6 +905,14 @@ struct FleetDrawerView: View, Equatable {
                     }
                 )
                 .equatable()
+                .listRowInsets(EdgeInsets(
+                    top: index > 0 ? 12 : 2,
+                    leading: DrawerLayout.rowOuterInset,
+                    bottom: 1,
+                    trailing: DrawerLayout.rowOuterInset
+                ))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
         case let .organizingProgress(status):
             organizingProgressRow(status: status)
@@ -862,32 +950,88 @@ struct FleetDrawerView: View, Equatable {
         }
     }
 
+    @ViewBuilder
+    private func conversationLeadingSwipeActions(row: OrbitSidebarConversationRow) -> some View {
+        let hostId = row.conversation.hostId
+        let agent = row.conversation.agent
+        let isPinned = row.isPinned
+        let isUnread = row.isUnread
+        let isSelected = row.isSelected
+        // UIKit swipe action labels render white over tint; avoid near-white palette.primary in dark mode.
+        let pinTint = palette.isDark ? Color(hex: "#4A5060") : palette.primary
+        let unreadTint = palette.isDark ? Color(hex: "#2563EB") : palette.accentSky
+
+        if !hostId.isEmpty {
+            Button {
+                store.togglePinThread(hostId: hostId, agentId: agent.agentId)
+            } label: {
+                Label(
+                    OrbitL10n.tr(isPinned ? "Unpin" : "Pin"),
+                    systemImage: isPinned ? "pin.slash" : "pin"
+                )
+            }
+            .tint(pinTint)
+
+            if isUnread {
+                Button {
+                    store.markAgentRead(hostId: hostId, agentId: agent.agentId)
+                } label: {
+                    Label(OrbitL10n.tr("Mark Read"), systemImage: "checkmark.bubble")
+                }
+                .tint(unreadTint)
+            } else if !isSelected {
+                Button {
+                    store.markAgentUnread(hostId: hostId, agentId: agent.agentId)
+                } label: {
+                    Label(OrbitL10n.tr("Mark Unread"), systemImage: "circle.inset.filled")
+                }
+                .tint(unreadTint)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func conversationTrailingSwipeActions(row: OrbitSidebarConversationRow) -> some View {
+        let hostId = row.conversation.hostId
+        let agent = row.conversation.agent
+        if !agent.isPersonalRouter {
+            Button {
+                OrbitHaptics.trigger(.selection)
+                store.archiveSession(agent.agentId, hostId: hostId)
+            } label: {
+                Label(OrbitL10n.tr("Archive"), systemImage: "archivebox")
+            }
+            .tint(Color(hex: palette.isDark ? "#3A3E4D" : "#5F6477"))
+        }
+    }
+
     private var searchGlobalButton: some View {
         Button {
             triggerGlobalSearchFromDrawer()
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: DrawerLayout.iconTitleSpacing) {
                 Image(systemName: "text.magnifyingglass")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(palette.primary)
-                    .frame(width: 22, height: 22, alignment: .center)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(palette.fgPrimary)
+                    .frame(width: DrawerLayout.iconColumnWidth, height: DrawerLayout.iconColumnWidth, alignment: .center)
                     .accessibilityHidden(true)
 
                 Text(OrbitL10n.tr("Search across all hosts"))
-                    .font(OrbitTypography.subhead(.semibold))
+                    .font(DrawerTypography.rowTitle(.medium))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
 
-                Spacer(minLength: 4)
+                Spacer(minLength: OrbitSpacing.xs)
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(palette.fgMuted)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, OrbitSpacing.sm)
-            .padding(.vertical, OrbitSpacing.sm)
-            .frame(minHeight: OrbitSpacing.hitTarget)
+            .padding(.leading, DrawerLayout.rowInnerLeading)
+            .padding(.trailing, DrawerLayout.rowInnerTrailing)
+            .padding(.vertical, 8)
+            .frame(minHeight: DrawerLayout.singleLineMinHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(
@@ -897,9 +1041,9 @@ struct FleetDrawerView: View, Equatable {
                 strokeColor: palette.hairline
             )
         )
-        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .hoverEffect(.highlight)
-        .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 6, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 6, leading: DrawerLayout.rowOuterInset, bottom: 6, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -907,7 +1051,7 @@ struct FleetDrawerView: View, Equatable {
     private func searchEmptyState(query: String) -> some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
             Text(OrbitL10n.fmt("No matches for \"%@\"", query))
-                .font(OrbitTypography.subhead(.regular))
+                .font(DrawerTypography.rowTitle(.regular))
                 .foregroundStyle(palette.fgMuted)
 
             Button {
@@ -915,16 +1059,16 @@ struct FleetDrawerView: View, Equatable {
                 store.drawerSearchQuery = ""
             } label: {
                 Text(OrbitL10n.tr("Clear search"))
-                    .font(OrbitTypography.meta(.medium))
+                    .font(DrawerTypography.meta(.medium))
                     .foregroundStyle(palette.primary)
                     .frame(minHeight: OrbitSpacing.hitTarget, alignment: .leading)
                     .contentShape(Rectangle())
             }
             .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
         }
-        .padding(.horizontal, OrbitSpacing.sm)
+        .padding(.horizontal, DrawerLayout.rowInnerLeading)
         .padding(.vertical, OrbitSpacing.md)
-        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 2, leading: DrawerLayout.rowOuterInset, bottom: 2, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -945,17 +1089,17 @@ struct FleetDrawerView: View, Equatable {
             OrbitHaptics.trigger(.selection)
             store.startNewSessionDraft(cwd: cwd, hostId: hostId)
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: DrawerLayout.iconTitleSpacing) {
                 Image(systemName: "folder")
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(palette.fgSecondary)
-                    .frame(width: 22, height: 22, alignment: .center)
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(width: DrawerLayout.iconColumnWidth, height: DrawerLayout.iconColumnWidth, alignment: .center)
                     .accessibilityHidden(true)
 
                 OrbitProjectTitleHostLayout(spacing: 6) {
                     Text(name)
-                        .font(OrbitTypography.body(.medium))
-                        .foregroundStyle(palette.fgPrimary.opacity(0.90))
+                        .font(DrawerTypography.rowTitle(.regular))
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -968,7 +1112,7 @@ struct FleetDrawerView: View, Equatable {
                                     .accessibilityHidden(true)
                             }
                             Text(compactHost)
-                                .font(.system(size: 11, weight: .medium))
+                                .font(DrawerTypography.badge())
                                 .foregroundStyle(palette.fgMuted)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -980,26 +1124,27 @@ struct FleetDrawerView: View, Equatable {
                 }
                 .layoutPriority(1)
 
-                Spacer(minLength: 4)
+                Spacer(minLength: OrbitSpacing.xs)
 
                 if let br = branch, !br.isEmpty {
                     Text(br)
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgMuted)
+                        .font(DrawerTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted.opacity(0.75))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(maxWidth: 84, alignment: .trailing)
                 }
             }
-            .padding(.horizontal, OrbitSpacing.sm)
-            .padding(.vertical, OrbitSpacing.sm)
-            .frame(minHeight: OrbitSpacing.hitTarget)
+            .padding(.leading, DrawerLayout.rowInnerLeading)
+            .padding(.trailing, DrawerLayout.rowInnerTrailing)
+            .padding(.vertical, 7)
+            .frame(minHeight: DrawerLayout.singleLineMinHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: false, selectedFill: selectedRowFill))
-        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .hoverEffect(.highlight)
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 1, leading: DrawerLayout.rowOuterInset, bottom: 1, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -1011,7 +1156,7 @@ struct FleetDrawerView: View, Equatable {
                     ? OrbitL10n.tr("No active or unread conversations")
                     : OrbitL10n.tr("No projects yet")
             )
-            .font(OrbitTypography.subhead(.regular))
+            .font(DrawerTypography.rowTitle(.regular))
             .foregroundStyle(palette.fgMuted)
 
             if isFiltered {
@@ -1020,7 +1165,7 @@ struct FleetDrawerView: View, Equatable {
                     store.sidebarThreadFilter = .all
                 } label: {
                     Text(OrbitL10n.tr("Show all conversations"))
-                        .font(OrbitTypography.meta(.medium))
+                        .font(DrawerTypography.meta(.medium))
                         .foregroundStyle(palette.primary)
                         .frame(minHeight: OrbitSpacing.hitTarget, alignment: .leading)
                         .contentShape(Rectangle())
@@ -1028,27 +1173,27 @@ struct FleetDrawerView: View, Equatable {
                 .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
             }
         }
-        .padding(.horizontal, OrbitSpacing.sm)
+        .padding(.horizontal, DrawerLayout.rowInnerLeading)
         .padding(.vertical, OrbitSpacing.sm)
-        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 2, leading: DrawerLayout.rowOuterInset, bottom: 2, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
 
     private func organizingProgressRow(status: FfiWorkspaceOrganizeStatus) -> some View {
-        HStack(spacing: 8) {
-            OrbitSpinnerRingView(color: palette.accentViolet, size: 11.5)
+        HStack(spacing: OrbitSpacing.sm) {
+            OrbitSpinnerRingView(color: palette.fgSecondary, size: 11, lineWidth: 1.35)
             Text(status.message.isEmpty ? OrbitL10n.tr("AI organizing workspaces…") : status.message)
-                .font(OrbitTypography.meta(.medium))
-                .foregroundStyle(palette.accentViolet)
+                .font(DrawerTypography.meta(.medium))
+                .foregroundStyle(palette.fgSecondary)
                 .lineLimit(1)
             Spacer(minLength: 0)
         }
-        .padding(.leading, 22)
-        .padding(.trailing, 8)
+        .padding(.leading, DrawerLayout.rowInnerLeading + DrawerLayout.workspaceIndent)
+        .padding(.trailing, DrawerLayout.rowInnerTrailing)
         .padding(.vertical, 6)
-        .background(palette.accentViolet.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 2, trailing: 10))
+        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .listRowInsets(EdgeInsets(top: 1, leading: DrawerLayout.rowOuterInset, bottom: 2, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -1081,37 +1226,39 @@ struct FleetDrawerView: View, Equatable {
                     store.toggleWorkspaceCollapsed(workspace.workspaceId)
                 }
             } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                        .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: isCollapsed)
-                        .frame(width: 10)
-                        .accessibilityHidden(true)
-
+                HStack(spacing: 8) {
                     Image(systemName: "square.stack.3d.up")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.accentViolet)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 18, height: 18, alignment: .center)
                         .accessibilityHidden(true)
 
-                    Text(workspace.title)
-                        .font(OrbitTypography.subhead(.semibold))
-                        .foregroundStyle(palette.fgPrimary.opacity(0.92))
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(workspace.title)
+                            .font(.system(.footnote, design: .default, weight: .medium))
+                            .foregroundStyle(palette.fgSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
 
-                    if workspace.peerCount > 0 {
-                        Text("\(workspace.peerCount)")
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .monospacedDigit()
+                        if workspace.peerCount > 0 {
+                            Text("\(workspace.peerCount)")
+                                .font(DrawerTypography.meta(.regular))
+                                .foregroundStyle(palette.fgFaint)
+                        }
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(palette.fgFaint)
+                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                            .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: isCollapsed)
+                            .accessibilityHidden(true)
                     }
 
                     Spacer(minLength: 2)
                 }
-                .padding(.leading, 14)
-                .padding(.vertical, OrbitSpacing.sm)
-                .frame(minHeight: OrbitSpacing.hitTarget)
+                .padding(.leading, DrawerLayout.rowInnerLeading + DrawerLayout.workspaceIndent)
+                .padding(.vertical, 6)
+                .frame(minHeight: DrawerLayout.projectHeaderMinHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: false, selectedFill: selectedRowFill))
@@ -1125,36 +1272,19 @@ struct FleetDrawerView: View, Equatable {
             if status?.hasAwaitingPermission == true || workspace.hasConflict {
                 Circle()
                     .fill(palette.warning)
-                    .frame(width: 6, height: 6)
+                    .frame(width: 5.5, height: 5.5)
                     .padding(.trailing, 2)
                     .accessibilityHidden(true)
             } else if status?.hasForegroundRunning == true {
-                OrbitSpinnerRingView(color: palette.fgSecondary, size: 11)
+                OrbitSpinnerRingView(color: palette.fgSecondary, size: 10.5, lineWidth: 1.3)
                     .padding(.trailing, 2)
             } else if status?.hasUnreadSettled == true {
                 Circle()
                     .fill(palette.accentSky)
-                    .frame(width: 6, height: 6)
+                    .frame(width: 5.5, height: 5.5)
                     .padding(.trailing, 2)
                     .accessibilityHidden(true)
             }
-
-            Button {
-                OrbitHaptics.trigger(.selection)
-                if isCompactOverlay { store.isDrawerOpen = false }
-                store.openWorkspaceBoard(workspaceId: workspace.workspaceId, hostId: project.hostId)
-            } label: {
-                Image(systemName: "doc.richtext")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 32, height: 32)
-                    .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .hoverEffect(.highlight)
-                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
-            .accessibilityLabel(OrbitL10n.fmt("Open Board for %@", workspace.title))
 
             Button {
                 OrbitHaptics.trigger(.selection)
@@ -1168,20 +1298,17 @@ struct FleetDrawerView: View, Equatable {
                 Image(systemName: "plus")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 28, height: 28)
                     .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .hoverEffect(.highlight)
-                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                    .frame(width: DrawerLayout.trailingActionButtonWidth, height: DrawerLayout.projectHeaderMinHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
             .accessibilityLabel(OrbitL10n.fmt("New Session in %@", workspace.title))
         }
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(palette.accentViolet.opacity(palette.isDark ? 0.08 : 0.05))
-        )
-        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.trailing, DrawerLayout.trailingActionOuterOffset)
+        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .contextMenu {
             Section {
                 Button {
@@ -1264,7 +1391,7 @@ struct FleetDrawerView: View, Equatable {
                 }
             }
         }
-        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 1, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 4, leading: DrawerLayout.rowOuterInset, bottom: 1, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -1287,18 +1414,18 @@ struct FleetDrawerView: View, Equatable {
                     .font(.system(size: 12))
                     .accessibilityHidden(true)
                 Text(OrbitL10n.tr("Start first conversation"))
-                    .font(OrbitTypography.meta(.regular))
+                    .font(DrawerTypography.meta(.regular))
                 Spacer()
             }
             .foregroundStyle(palette.fgMuted)
-            .padding(.leading, 32)
-            .padding(.trailing, OrbitSpacing.sm)
-            .padding(.vertical, OrbitSpacing.sm)
-            .frame(minHeight: OrbitSpacing.hitTarget)
+            .padding(.leading, DrawerLayout.rowInnerLeading + DrawerLayout.workspaceChildIndent + DrawerLayout.iconColumnWidth + DrawerLayout.iconTitleSpacing)
+            .padding(.trailing, DrawerLayout.rowInnerTrailing)
+            .padding(.vertical, 6)
+            .frame(minHeight: DrawerLayout.projectHeaderMinHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: false, selectedFill: selectedRowFill))
-        .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 2, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 0, leading: DrawerLayout.rowOuterInset, bottom: 2, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -1315,31 +1442,32 @@ struct FleetDrawerView: View, Equatable {
                     store.toggleInboxCollapsed(projectId: project.id, currentlyCollapsed: isCollapsed)
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                        .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: isCollapsed)
-                        .frame(width: 10)
-                        .accessibilityHidden(true)
-
+                HStack(spacing: 8) {
                     Image(systemName: "tray")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
+                        .frame(width: 18, height: 18, alignment: .center)
                         .accessibilityHidden(true)
 
-                    Text(OrbitL10n.fmt("Unassigned (%d)", count))
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .monospacedDigit()
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(OrbitL10n.fmt("Unassigned (%d)", count))
+                            .font(DrawerTypography.meta(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(palette.fgFaint)
+                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                            .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: isCollapsed)
+                            .accessibilityHidden(true)
+                    }
 
                     Spacer(minLength: 2)
                 }
-                .padding(.leading, 14)
+                .padding(.leading, DrawerLayout.rowInnerLeading + DrawerLayout.workspaceIndent)
                 .padding(.vertical, 6)
-                .frame(minHeight: OrbitSpacing.hitTarget)
+                .frame(minHeight: DrawerLayout.projectHeaderMinHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: false, selectedFill: selectedRowFill))
@@ -1357,25 +1485,21 @@ struct FleetDrawerView: View, Equatable {
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .medium))
                         .accessibilityHidden(true)
                     Text(OrbitL10n.tr("AI Organize"))
-                        .font(.system(size: 11, weight: .medium))
+                        .font(DrawerTypography.meta(.medium))
                         .lineLimit(1)
                 }
-                .foregroundStyle(palette.accentViolet)
-                .padding(.horizontal, 8)
-                .frame(height: 26)
-                .background(palette.accentViolet.opacity(0.12), in: Capsule())
-                .contentShape(.hoverEffect, Capsule())
-                .hoverEffect(.highlight)
-                .frame(minHeight: OrbitSpacing.hitTarget)
+                .foregroundStyle(palette.fgMuted)
+                .padding(.horizontal, 6)
+                .frame(minHeight: DrawerLayout.projectHeaderMinHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
-            .padding(.trailing, OrbitSpacing.xs)
+            .padding(.trailing, DrawerLayout.rowInnerTrailing - 6)
         }
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 4, leading: DrawerLayout.rowOuterInset, bottom: 1, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -1386,28 +1510,28 @@ struct FleetDrawerView: View, Equatable {
         _ title: String,
         count: Int? = nil,
         accentColor: Color? = nil,
-        topPadding: CGFloat = 6
+        topPadding: CGFloat = 14
     ) -> some View {
         HStack(spacing: OrbitSpacing.xs) {
             Text(title)
-                .font(OrbitTypography.meta(.semibold))
+                .font(DrawerTypography.sectionHeader())
                 .foregroundStyle(accentColor ?? palette.fgMuted)
 
             if let count = count, count > 0 {
                 Text("\(count)")
-                    .font(OrbitTypography.meta(.semibold))
+                    .font(DrawerTypography.meta(.semibold))
                     .foregroundStyle((accentColor ?? palette.fgMuted).opacity(0.85))
-                    .monospacedDigit()
             }
 
             Spacer()
         }
-        .padding(.horizontal, OrbitSpacing.sm)
+        .padding(.leading, DrawerLayout.rowInnerLeading)
+        .padding(.trailing, DrawerLayout.rowInnerTrailing)
         .padding(.top, topPadding)
-        .padding(.bottom, 2)
+        .padding(.bottom, 4)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
-        .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 0, leading: DrawerLayout.rowOuterInset, bottom: 0, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -1423,27 +1547,27 @@ struct FleetDrawerView: View, Equatable {
                 }
             }
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: DrawerLayout.iconTitleSpacing) {
                 Color.clear
-                    .frame(width: 22, height: 22)
+                    .frame(width: DrawerLayout.iconColumnWidth, height: DrawerLayout.iconColumnWidth)
                     .accessibilityHidden(true)
 
                 Text(isExpandedAll ? OrbitL10n.tr("Show less") : OrbitL10n.fmt("Show %d more…", hiddenCount))
-                    .font(OrbitTypography.meta(.medium))
+                    .font(DrawerTypography.meta(.medium))
                     .foregroundStyle(palette.fgMuted.opacity(0.85))
-                    .monospacedDigit()
 
                 Spacer()
             }
-            .padding(.horizontal, OrbitSpacing.sm)
-            .padding(.vertical, OrbitSpacing.sm)
-            .frame(minHeight: OrbitSpacing.hitTarget)
+            .padding(.leading, DrawerLayout.rowInnerLeading)
+            .padding(.trailing, DrawerLayout.rowInnerTrailing)
+            .padding(.vertical, 6)
+            .frame(minHeight: DrawerLayout.projectHeaderMinHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: false, selectedFill: selectedRowFill))
-        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .hoverEffect(.highlight)
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 2, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 1, leading: DrawerLayout.rowOuterInset, bottom: 2, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -1544,40 +1668,19 @@ struct FleetDrawerView: View, Equatable {
                     Button {
                         openDrawerSettings(initialSection: nil)
                     } label: {
-                        HStack(spacing: 6) {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "gearshape")
-                                    .font(.system(size: 14.5, weight: .medium))
-                                    .foregroundStyle(palette.fgPrimary)
-
-                                if chrome.state.hasOutdatedHosts {
-                                    Circle()
-                                        .frame(width: 9, height: 9)
-                                        .offset(x: 3.5, y: -2.5)
-                                        .blendMode(.destinationOut)
-                                }
-                            }
-                            .compositingGroup()
-                            .overlay(alignment: .topTrailing) {
-                                if chrome.state.hasOutdatedHosts {
-                                    Circle()
-                                        .fill(palette.accentSky)
-                                        .frame(width: 6, height: 6)
-                                        .offset(x: 2, y: -1)
-                                        .accessibilityHidden(true)
-                                }
-                            }
-                            .accessibilityHidden(true)
+                        HStack(spacing: 7) {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(palette.fgPrimary)
+                                .accessibilityHidden(true)
 
                             Text(OrbitL10n.tr("Settings"))
-                                .font(OrbitTypography.subhead(.medium))
+                                .font(DrawerTypography.navTitle(.medium))
                                 .foregroundStyle(palette.fgPrimary)
                                 .lineLimit(1)
-
-                            Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, OrbitSpacing.md)
-                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.chromeCircleSize, maxHeight: OrbitSpacing.chromeCircleSize)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: OrbitSpacing.chromeCircleSize, maxHeight: OrbitSpacing.chromeCircleSize)
                         .orbitGlassSurface(
                             in: Capsule(),
                             interactive: true,
@@ -1595,6 +1698,8 @@ struct FleetDrawerView: View, Equatable {
                     .accessibilityLabel(OrbitL10n.tr("Settings"))
                     .accessibilityValue(chrome.state.hasOutdatedHosts ? OrbitL10n.tr("Update available") : "")
 
+                    Spacer(minLength: OrbitSpacing.xs)
+
                     if health.shouldShowPill {
                         let dotColor: Color = {
                             if health.offline == health.total { return palette.danger }
@@ -1606,7 +1711,7 @@ struct FleetDrawerView: View, Equatable {
                             if health.offline > 0 { return OrbitL10n.tr("Offline") }
                             return OrbitL10n.tr("Connecting")
                         }()
-                        let healthButton = Button {
+                        Button {
                             openDrawerSettings(initialSection: "hosts")
                         } label: {
                             HStack(spacing: 6) {
@@ -1615,11 +1720,10 @@ struct FleetDrawerView: View, Equatable {
                                     .frame(width: 6, height: 6)
                                     .accessibilityHidden(true)
                                 Text(pillLabel)
-                                    .font(OrbitTypography.meta(.semibold))
+                                    .font(DrawerTypography.meta(.semibold))
                                     .foregroundStyle(palette.fgSecondary)
-                                    .monospacedDigit()
                                     .lineLimit(1)
-                                    .minimumScaleFactor(health.total > 1 ? 1.0 : 0.88)
+                                    .minimumScaleFactor(health.total > 1 ? 1.0 : 0.85)
                             }
                             .padding(.horizontal, OrbitSpacing.md)
                             .frame(minHeight: OrbitSpacing.chromeCircleSize, maxHeight: OrbitSpacing.chromeCircleSize)
@@ -1635,20 +1739,13 @@ struct FleetDrawerView: View, Equatable {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: true))
+                        .fixedSize(horizontal: health.total > 1, vertical: false)
                         .accessibilityIdentifier("orbit.drawer.fleetHealthPill")
                         .accessibilityLabel(OrbitL10n.tr("Manage Hosts"))
                         .accessibilityValue(healthA11yValue)
-
-                        if health.total > 1 {
-                            healthButton
-                                .fixedSize(horizontal: true, vertical: false)
-                                .layoutPriority(1)
-                        } else {
-                            healthButton
-                        }
                     }
 
-                    // Archived Threads Circle Button (restrained dot inside 40pt chrome, full count in VoiceOver)
+                    // Archived Threads Circle Button (full count exposed via VoiceOver without ambient dot noise)
                     Button {
                         pendingFooterTask?.cancel()
                         pendingFooterTask = nil
@@ -1660,31 +1757,20 @@ struct FleetDrawerView: View, Equatable {
                         }
                         store.presentSheetSafely(.archivedThreads)
                     } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "archivebox")
-                                .font(.system(size: 14.5, weight: .medium))
-                                .foregroundStyle(palette.fgPrimary)
-                                .frame(width: OrbitSpacing.chromeCircleSize, height: OrbitSpacing.chromeCircleSize)
-                                .orbitGlassSurface(
-                                    in: Circle(),
-                                    interactive: true,
-                                    fallbackFill: softSurfaceFill,
-                                    fallbackBorder: palette.hairline
-                                )
-
-                            if archivedCount > 0 {
-                                Circle()
-                                    .fill(palette.fgMuted)
-                                    .frame(width: 6, height: 6)
-                                    .overlay(Circle().stroke(palette.drawer, lineWidth: 1.5))
-                                    .offset(x: -5, y: 5)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .contentShape(.hoverEffect, Circle())
-                        .hoverEffect(.highlight)
-                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
+                        Image(systemName: "archivebox")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .frame(width: OrbitSpacing.chromeCircleSize, height: OrbitSpacing.chromeCircleSize)
+                            .orbitGlassSurface(
+                                in: Circle(),
+                                interactive: true,
+                                fallbackFill: softSurfaceFill,
+                                fallbackBorder: palette.hairline
+                            )
+                            .contentShape(.hoverEffect, Circle())
+                            .hoverEffect(.highlight)
+                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: true))
                     .padding(.leading, -2)
@@ -1863,7 +1949,7 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
     }
 
     private var selectedRowFill: Color {
-        palette.activeRowFill.opacity(palette.isDark ? 0.92 : 0.95)
+        DrawerLayout.selectedRowFill(for: palette)
     }
 
     private var collapsedStatusA11y: String {
@@ -1886,28 +1972,30 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
                     store.toggleProjectCollapsed(project.id)
                 }
             } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                        .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: isCollapsed)
-                        .frame(width: 10)
+                HStack(spacing: DrawerLayout.iconTitleSpacing) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(isActiveDraft ? palette.fgSecondary : palette.fgMuted)
+                        .frame(width: DrawerLayout.iconColumnWidth, height: DrawerLayout.iconColumnWidth, alignment: .center)
                         .accessibilityHidden(true)
 
-                    Image(systemName: isCollapsed ? "folder" : "folder.fill")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(palette.fgSecondary)
-                        .frame(width: 16, height: 16)
-                        .accessibilityHidden(true)
-
-                    // Parity-4 & Parity-5: flush-left project name + tight 6pt gap + tiny status dot + compact middle-truncated host label.
                     OrbitProjectTitleHostLayout(spacing: 6) {
-                        Text(project.name)
-                            .font(OrbitTypography.rowTitle(.medium))
-                            .foregroundStyle(palette.fgPrimary.opacity(0.92))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        HStack(spacing: 5) {
+                            Text(project.name)
+                                .font(DrawerTypography.projectTitle(.medium))
+                                .foregroundStyle(isActiveDraft ? palette.fgPrimary : palette.fgSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(palette.fgFaint)
+                                .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                                .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: isCollapsed)
+                                .fixedSize()
+                                .layoutPriority(1)
+                                .accessibilityHidden(true)
+                        }
 
                         if hasMultipleHosts,
                            let host,
@@ -1918,7 +2006,7 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
                                     .frame(width: 5.5, height: 5.5)
                                     .accessibilityHidden(true)
                                 Text(host.compactLabel)
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(DrawerTypography.badge())
                                     .foregroundStyle(palette.fgMuted)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
@@ -1929,15 +2017,15 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
                         }
                     }
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: OrbitSpacing.xs)
                 }
-                .padding(.leading, OrbitSpacing.sm)
-                .padding(.vertical, OrbitSpacing.sm)
-                .frame(minHeight: OrbitSpacing.hitTarget)
+                .padding(.leading, DrawerLayout.rowInnerLeading)
+                .padding(.vertical, 6)
+                .frame(minHeight: DrawerLayout.projectHeaderMinHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: false, selectedFill: selectedRowFill))
-            .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
             .hoverEffect(.highlight)
             .accessibilityElement(children: .combine)
             .accessibilityValue(a11yValue)
@@ -1949,12 +2037,12 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
                     .padding(.trailing, 2)
                     .accessibilityHidden(true)
             } else if meta?.hasCollapsedRunning == true {
-                OrbitSpinnerRingView(color: palette.fgSecondary, size: 12)
+                OrbitSpinnerRingView(color: palette.fgSecondary, size: 11, lineWidth: 1.35)
                     .padding(.trailing, 2)
             } else if meta?.hasCollapsedUnread == true {
                 Circle()
                     .fill(palette.accentSky)
-                    .frame(width: 6.5, height: 6.5)
+                    .frame(width: 6, height: 6)
                     .padding(.trailing, 2)
                     .accessibilityHidden(true)
             }
@@ -1964,23 +2052,19 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
                 store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: Array(extraDirs), hostId: hostId)
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .hoverEffect(.highlight)
-                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                    .frame(width: DrawerLayout.trailingActionButtonWidth, height: DrawerLayout.projectHeaderMinHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
             .accessibilityLabel(OrbitL10n.fmt("New Conversation in %@", project.name))
         }
-        .padding(.trailing, 0)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isActiveDraft ? selectedRowFill.opacity(0.6) : Color.clear)
-        )
-        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.trailing, DrawerLayout.trailingActionOuterOffset)
+        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .contextMenu {
             if let host, host.connectionState == .disconnected {
                 Section {
@@ -2210,9 +2294,6 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
                 }
             }
         }
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
     }
 }
 
@@ -2359,11 +2440,11 @@ private struct FleetDrawerConversationRow: View, Equatable {
     }
 
     private var softSurfaceFill: Color {
-        palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055)
+        DrawerLayout.softSurfaceFill(for: palette)
     }
 
     private var selectedRowFill: Color {
-        palette.activeRowFill.opacity(palette.isDark ? 0.92 : 0.95)
+        DrawerLayout.selectedRowFill(for: palette)
     }
 
     private var resolvedHostLabel: String? {
@@ -2384,6 +2465,26 @@ private struct FleetDrawerConversationRow: View, Equatable {
         return row.rightLabel == "now" ? OrbitL10n.tr("now") : row.rightLabel
     }
 
+    private func sessionAccessibilityValue(agent: FfiAgentCard, isRunning: Bool, rightText: String) -> String {
+        var parts: [String] = []
+        if let label = row.statusBadge?.label, !label.isEmpty {
+            parts.append(label)
+        } else if isRunning {
+            parts.append(OrbitL10n.tr("Working"))
+        }
+        let trimmedModel = row.modelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedModel.isEmpty && trimmedModel.lowercased() != "default" {
+            parts.append(trimmedModel)
+        }
+        if !isRunning && !rightText.isEmpty {
+            parts.append(rightText)
+        }
+        if row.isUnread {
+            parts.append(OrbitL10n.tr("Unread"))
+        }
+        return parts.joined(separator: ", ")
+    }
+
     var body: some View {
         if section == .attention {
             attentionRow
@@ -2397,18 +2498,19 @@ private struct FleetDrawerConversationRow: View, Equatable {
         let agent = row.conversation.agent
         let isSelected = row.isSelected
         let rightText = displayRightLabel(agent: agent)
+        let statusLabel = row.statusBadge?.label ?? OrbitL10n.tr("Approval required")
+        let projectLabel = row.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return Button {
             OrbitHaptics.trigger(.selection)
             store.selectAgent(hostId: hostId, agentId: agent.agentId)
-            store.markAgentReadOnCore(hostId: hostId, agentId: agent.agentId)
         } label: {
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: DrawerLayout.iconTitleSpacing) {
                 Group {
                     if agent.parentAgentId != nil {
                         CachedSubagentAvatarView(
                             seed: agent.agentId,
-                            size: 22,
+                            size: 20,
                             statusDotColor: palette.warning
                         )
                     } else {
@@ -2418,20 +2520,20 @@ private struct FleetDrawerConversationRow: View, Equatable {
                             .accessibilityHidden(true)
                     }
                 }
-                .frame(width: 22, height: 22, alignment: .center)
+                .frame(width: DrawerLayout.iconColumnWidth, height: DrawerLayout.iconColumnWidth, alignment: .center)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         OrbitProjectTitleHostLayout(spacing: 6) {
                             Text(agent.title.isEmpty ? OrbitL10n.tr("New Conversation") : agent.title)
-                                .font(OrbitTypography.rowTitle(isSelected ? .semibold : .medium))
+                                .font(DrawerTypography.rowTitle(isSelected ? .semibold : .medium))
                                 .foregroundStyle(palette.fgPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
 
                             if hasMultipleHosts, let hostName = resolvedHostLabel {
                                 Text(hostName)
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(DrawerTypography.badge())
                                     .foregroundStyle(palette.fgMuted)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
@@ -2445,38 +2547,47 @@ private struct FleetDrawerConversationRow: View, Equatable {
 
                         if let goalStatus = activeGoalStatus {
                             Image(systemName: "target")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(
-                                    goalStatus == .paused ? palette.warning : palette.fgSecondary
+                                    goalStatus == .paused ? palette.warning : palette.fgMuted
                                 )
                                 .accessibilityLabel(OrbitL10n.tr("Active Goal"))
                         }
 
                         if !rightText.isEmpty {
                             Text(rightText)
-                                .font(OrbitTypography.meta(.regular))
+                                .font(DrawerTypography.meta(.regular))
                                 .foregroundStyle(palette.fgMuted.opacity(0.75))
-                                .monospacedDigit()
                                 .lineLimit(1)
                                 .fixedSize()
                                 .layoutPriority(2)
                         }
                     }
 
-                    OrbitAgentMetaLineView(
-                        provider: agent.provider,
-                        modelLabel: row.modelLabel,
-                        effortLabel: row.effortLabel,
-                        fallbackLabel: OrbitFormatters.agentFallbackProviderLabel(for: agent),
-                        statusText: row.statusBadge?.label ?? OrbitL10n.tr("Approval required"),
-                        statusColor: palette.warning,
-                        statusEmphasis: true,
-                        secondaryMeta: row.projectName
-                    )
+                    HStack(spacing: 4) {
+                        Text(statusLabel)
+                            .font(DrawerTypography.meta(.medium))
+                            .foregroundStyle(palette.warning)
+                            .lineLimit(1)
+
+                        if !projectLabel.isEmpty {
+                            Text("·")
+                                .font(DrawerTypography.meta(.regular))
+                                .foregroundStyle(palette.fgFaint)
+                                .accessibilityHidden(true)
+
+                            Text(projectLabel)
+                                .font(DrawerTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
                 }
             }
-            .padding(.horizontal, OrbitSpacing.sm)
-            .padding(.vertical, 6)
+            .padding(.leading, DrawerLayout.rowInnerLeading)
+            .padding(.trailing, DrawerLayout.rowInnerTrailing)
+            .padding(.vertical, 8)
             .frame(minHeight: OrbitSpacing.hitTarget)
             .contentShape(Rectangle())
         }
@@ -2484,27 +2595,18 @@ private struct FleetDrawerConversationRow: View, Equatable {
             OrbitSidebarRowButtonStyle(
                 isSelected: isSelected,
                 selectedFill: selectedRowFill,
-                restingFill: palette.warning.opacity(palette.isDark ? 0.09 : 0.06),
-                strokeColor: isSelected ? palette.warning.opacity(palette.isDark ? 0.42 : 0.34) : nil
+                restingFill: palette.warning.opacity(palette.isDark ? 0.08 : 0.055),
+                strokeColor: isSelected ? palette.warning.opacity(palette.isDark ? 0.36 : 0.28) : nil
             )
         )
-        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .hoverEffect(.highlight)
         .accessibilityIdentifier("orbit.drawer.agent.\(agent.agentId)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .contextMenu {
             conversationContextMenu(hostId: hostId, agent: agent)
         }
-        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            leadingSwipeActions(hostId: hostId, agent: agent)
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            trailingSwipeActions(hostId: hostId, agent: agent)
-        }
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
     }
 
     private var sessionRow: some View {
@@ -2512,128 +2614,112 @@ private struct FleetDrawerConversationRow: View, Equatable {
         let agent = row.conversation.agent
         let isSelected = row.isSelected
         let isUnread = row.isUnread
-        let isHighlighted = isSelected || isUnread
-        let titleWeight: Font.Weight = isHighlighted ? .semibold : .medium
-        let titleColor = isHighlighted ? palette.fgPrimary : palette.fgPrimary.opacity(0.84)
-        let statusBadge = row.statusBadge
+        let isRunning = agent.isForegroundRunning || agent.isAsyncWorkRunning
+        let isEmphasized = isSelected || isUnread
+        let isActiveSignal = isEmphasized || isRunning || agent.isAwaitingPermission || agent.statusLabel == "Error"
+        let titleWeight: Font.Weight = isEmphasized ? .semibold : .regular
+        let titleColor = isActiveSignal ? palette.fgPrimary : palette.fgPrimary.opacity(0.86)
         let isCrewOrSubagent = isIndented || agent.parentAgentId != nil
         let rightText = displayRightLabel(agent: agent)
+        let showContextProject = (section == .pinned || section == .searchConversations) && !row.projectName.isEmpty
 
         return Button {
             OrbitHaptics.trigger(.selection)
             store.selectAgent(hostId: hostId, agentId: agent.agentId)
-            store.markAgentReadOnCore(hostId: hostId, agentId: agent.agentId)
         } label: {
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: DrawerLayout.iconTitleSpacing) {
                 Group {
                     if isCrewOrSubagent {
                         CachedSubagentAvatarView(
                             seed: agent.agentId,
-                            size: 22,
+                            size: 20,
                             statusDotColor: avatarStatusDotColor
                         )
                     } else {
                         sessionStatusGutter(agent: agent, isUnread: isUnread, isWorktree: row.conversation.isWorktree)
                     }
                 }
-                .frame(width: 22, height: 22, alignment: .center)
+                .frame(width: DrawerLayout.iconColumnWidth, height: DrawerLayout.iconColumnWidth, alignment: .center)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    // Line 1: 14pt title + optional compact handle/host + trailing elapsed timestamp
-                    HStack(spacing: 6) {
-                        OrbitProjectTitleHostLayout(spacing: 6) {
-                            Text(agent.title.isEmpty ? OrbitL10n.tr("New Conversation") : agent.title)
-                                .font(OrbitTypography.rowTitle(titleWeight))
-                                .foregroundStyle(titleColor)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                OrbitProjectTitleHostLayout(spacing: 6) {
+                    Text(agent.title.isEmpty ? OrbitL10n.tr("New Conversation") : agent.title)
+                        .font(DrawerTypography.rowTitle(titleWeight))
+                        .foregroundStyle(titleColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                            if let handleTag = row.semanticHandle {
-                                Text(handleTag)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(palette.accentViolet)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(palette.accentViolet.opacity(0.12), in: Capsule())
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                            }
-
-                            if hasMultipleHosts,
-                               section == .pinned || section == .searchConversations,
-                               let hostName = resolvedHostLabel {
-                                Text(hostName)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(softSurfaceFill, in: Capsule())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                        }
-
-                        Spacer(minLength: OrbitSpacing.xs)
-
-                        if let goalStatus = activeGoalStatus {
-                            Image(systemName: "target")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(
-                                    goalStatus == .paused ? palette.warning : palette.fgSecondary
-                                )
-                                .accessibilityLabel(OrbitL10n.tr("Active Goal"))
-                        }
-
-                        if !rightText.isEmpty {
-                            Text(rightText)
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted.opacity(0.75))
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .fixedSize()
-                                .layoutPriority(2)
-                        }
+                    if let handleTag = row.semanticHandle {
+                        Text(handleTag)
+                            .font(DrawerTypography.badge())
+                            .foregroundStyle(palette.fgMuted)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(softSurfaceFill, in: Capsule())
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
 
-                    // Line 2: 12pt [OrbitProviderIcon 11pt][Model][Effort] + optional · [Status] · [Project]
-                    OrbitAgentMetaLineView(
-                        provider: agent.provider,
-                        modelLabel: row.modelLabel,
-                        effortLabel: row.effortLabel,
-                        fallbackLabel: OrbitFormatters.agentFallbackProviderLabel(for: agent),
-                        statusText: statusBadge?.label,
-                        statusColor: statusBadge.map {
-                            $0.isDanger ? palette.danger : ($0.isWarning ? palette.warning : palette.fgMuted)
-                        },
-                        statusEmphasis: statusBadge?.isWarning == true || statusBadge?.isDanger == true,
-                        secondaryMeta: (section == .pinned || section == .searchConversations) ? row.projectName : nil
-                    )
+                    if hasMultipleHosts,
+                       section == .pinned || section == .searchConversations,
+                       let hostName = resolvedHostLabel {
+                        Text(hostName)
+                            .font(DrawerTypography.badge())
+                            .foregroundStyle(palette.fgMuted)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(softSurfaceFill, in: Capsule())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .layoutPriority(1)
+
+                Spacer(minLength: OrbitSpacing.xs)
+
+                if let goalStatus = activeGoalStatus {
+                    Image(systemName: "target")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(
+                            goalStatus == .paused ? palette.warning : palette.fgMuted
+                        )
+                        .accessibilityLabel(OrbitL10n.tr("Active Goal"))
+                }
+
+                if showContextProject {
+                    Text(row.projectName)
+                        .font(DrawerTypography.meta(.regular))
+                        .foregroundStyle(palette.fgFaint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 68, alignment: .trailing)
+                }
+
+                // Omit trailing "now" while the leading spinner already indicates live execution.
+                if !isRunning, !rightText.isEmpty {
+                    Text(rightText)
+                        .font(DrawerTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted.opacity(0.75))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .layoutPriority(2)
                 }
             }
-            .padding(.leading, isIndented ? 18 : OrbitSpacing.sm)
-            .padding(.trailing, OrbitSpacing.sm)
-            .padding(.vertical, 6)
-            .frame(minHeight: OrbitSpacing.hitTarget)
+            .padding(.leading, DrawerLayout.rowInnerLeading + (isIndented ? DrawerLayout.workspaceChildIndent : 0))
+            .padding(.trailing, DrawerLayout.rowInnerTrailing)
+            .padding(.vertical, 7)
+            .frame(minHeight: DrawerLayout.singleLineMinHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: isSelected, selectedFill: selectedRowFill))
-        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .hoverEffect(.highlight)
         .accessibilityIdentifier("orbit.drawer.agent.\(agent.agentId)")
+        .accessibilityValue(sessionAccessibilityValue(agent: agent, isRunning: isRunning, rightText: rightText))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .contextMenu {
             conversationContextMenu(hostId: hostId, agent: agent)
         }
-        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            leadingSwipeActions(hostId: hostId, agent: agent)
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            trailingSwipeActions(hostId: hostId, agent: agent)
-        }
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
     }
 
     @ViewBuilder
@@ -2780,57 +2866,6 @@ private struct FleetDrawerConversationRow: View, Equatable {
         }
     }
 
-    @ViewBuilder
-    private func leadingSwipeActions(hostId: String, agent: FfiAgentCard) -> some View {
-        let isPinned = row.isPinned
-        let isUnread = row.isUnread
-        let isSelected = row.isSelected
-        // UIKit swipe action labels render white over tint; avoid near-white palette.primary in dark mode.
-        let pinTint = palette.isDark ? Color(hex: "#4A5060") : palette.primary
-        let unreadTint = palette.isDark ? Color(hex: "#2563EB") : palette.accentSky
-
-        if !hostId.isEmpty {
-            Button {
-                store.togglePinThread(hostId: hostId, agentId: agent.agentId)
-            } label: {
-                Label(
-                    OrbitL10n.tr(isPinned ? "Unpin" : "Pin"),
-                    systemImage: isPinned ? "pin.slash" : "pin"
-                )
-            }
-            .tint(pinTint)
-
-            if isUnread {
-                Button {
-                    store.markAgentRead(hostId: hostId, agentId: agent.agentId)
-                } label: {
-                    Label(OrbitL10n.tr("Mark Read"), systemImage: "checkmark.bubble")
-                }
-                .tint(unreadTint)
-            } else if !isSelected {
-                Button {
-                    store.markAgentUnread(hostId: hostId, agentId: agent.agentId)
-                } label: {
-                    Label(OrbitL10n.tr("Mark Unread"), systemImage: "circle.inset.filled")
-                }
-                .tint(unreadTint)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func trailingSwipeActions(hostId: String, agent: FfiAgentCard) -> some View {
-        if !agent.isPersonalRouter {
-            Button {
-                OrbitHaptics.trigger(.selection)
-                store.archiveSession(agent.agentId, hostId: hostId)
-            } label: {
-                Label(OrbitL10n.tr("Archive"), systemImage: "archivebox")
-            }
-            .tint(Color(hex: palette.isDark ? "#3A3E4D" : "#5F6477"))
-        }
-    }
-
     private var avatarStatusDotColor: Color? {
         switch row.avatarStatusDot {
         case .warning: return palette.warning
@@ -2852,14 +2887,14 @@ private struct FleetDrawerConversationRow: View, Equatable {
         } else if agent.statusLabel == "Error" {
             Circle()
                 .fill(palette.danger)
-                .frame(width: 7, height: 7)
+                .frame(width: 6.5, height: 6.5)
                 .accessibilityHidden(true)
         } else if agent.isForegroundRunning || agent.isAsyncWorkRunning {
-            OrbitSpinnerRingView(color: palette.fgSecondary, size: 12.5)
+            OrbitSpinnerRingView(color: palette.fgSecondary, size: 11.5, lineWidth: 1.35)
         } else if isUnread && agent.attentionLabel == "manual_unread" {
             Circle()
                 .fill(palette.accentSky)
-                .frame(width: 7, height: 7)
+                .frame(width: 6.5, height: 6.5)
                 .accessibilityHidden(true)
         } else if agent.isTimerWaiting {
             Image(systemName: "alarm")
@@ -2869,12 +2904,12 @@ private struct FleetDrawerConversationRow: View, Equatable {
         } else if isUnread {
             Circle()
                 .fill(palette.accentSky)
-                .frame(width: 7, height: 7)
+                .frame(width: 6.5, height: 6.5)
                 .accessibilityHidden(true)
         } else if isWorktree {
             Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.fgMuted.opacity(0.65))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.fgMuted.opacity(0.6))
                 .accessibilityHidden(true)
         } else {
             Color.clear
@@ -3072,12 +3107,23 @@ private final class FleetDrawerChrome: ObservableObject {
     }
 }
 
+private extension View {
+    @ViewBuilder
+    func orbitZeroListSectionSpacing() -> some View {
+        if #available(iOS 17.0, *) {
+            self.listSectionSpacing(0)
+        } else {
+            self
+        }
+    }
+}
+
 private struct OrbitSidebarRowButtonStyle: ButtonStyle {
     let isSelected: Bool
     var selectedFill: Color? = nil
     var restingFill: Color = .clear
     var strokeColor: Color? = nil
-    var cornerRadius: CGFloat = 10
+    var cornerRadius: CGFloat = DrawerLayout.rowCornerRadius
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

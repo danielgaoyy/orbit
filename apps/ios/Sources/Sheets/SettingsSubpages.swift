@@ -2671,12 +2671,12 @@ struct OrbitSettingsPermissionsGuardianPage: View {
                             .foregroundStyle(palette.fgPrimary)
                         Spacer(minLength: OrbitSpacing.xs)
                         HStack(spacing: OrbitSpacing.sm) {
-                            riskChip(label: OrbitL10n.tr("Low"), level: .low, current: cfg.autoApproveMaxRisk) {
+                            riskChip(label: OrbitL10n.tr("guardian.riskLow", defaultValue: "Low"), level: .low, current: cfg.autoApproveMaxRisk) {
                                 var next = cfg
                                 next.autoApproveMaxRisk = .low
                                 saveGuardian(next)
                             }
-                            riskChip(label: OrbitL10n.tr("Medium"), level: .medium, current: cfg.autoApproveMaxRisk) {
+                            riskChip(label: OrbitL10n.tr("guardian.riskMedium", defaultValue: "Medium"), level: .medium, current: cfg.autoApproveMaxRisk) {
                                 var next = cfg
                                 next.autoApproveMaxRisk = .medium
                                 saveGuardian(next)

@@ -166,6 +166,26 @@ struct SessionOverviewPanel: View {
         store.activeProviderSubagents.filter { !store.isSubagentArchived(kind: "native", id: $0.subagentId) }
     }
 
+    private func scrollToOverviewSection(
+        _ section: OrbitStageActivityPrimarySection,
+        using proxy: ScrollViewProxy,
+        hasSubagents: Bool,
+        hasTasks: Bool
+    ) {
+        store.overviewFocusSection = nil
+        let canScroll: Bool = switch section {
+        case .subagents: hasSubagents
+        case .tasks: hasTasks
+        case .goals: false
+        }
+        guard canScroll else { return }
+        DispatchQueue.main.async {
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+                proxy.scrollTo(section, anchor: .top)
+            }
+        }
+    }
+
     var body: some View {
         let outlineKey = currentOutlineCacheKey
         let outline = (cachedOutlineKey == outlineKey) ? cachedOutlineItems : computeTurnOutlineItems()
@@ -174,38 +194,52 @@ struct SessionOverviewPanel: View {
         let tasks = insights?.backgroundTasks ?? []
         let files = insights?.touchedFiles ?? []
 
-        ScrollView(.vertical, showsIndicators: true) {
-            LazyVStack(alignment: .leading, spacing: OrbitSpacing.lg) {
-                if let agent = store.activeAgent {
-                    sessionSummaryCard(agent)
+        ScrollViewReader { scrollProxy in
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(alignment: .leading, spacing: OrbitSpacing.lg) {
+                    if let agent = store.activeAgent {
+                        sessionSummaryCard(agent)
+                    }
+
+                    if let usage = store.activeSessionUsage, usage.turns > 0 {
+                        sessionUsageCard(usage)
+                    }
+
+                    if !managed.isEmpty || !native.isEmpty {
+                        subagentsSection(managed: managed, native: native)
+                            .id(OrbitStageActivityPrimarySection.subagents)
+                    }
+
+                    quickActionsSection
+
+                    if !outline.isEmpty {
+                        turnOutlineSection(outline)
+                    }
+
+                    if !tasks.isEmpty {
+                        backgroundTasksSection(tasks)
+                            .id(OrbitStageActivityPrimarySection.tasks)
+                    }
+
+                    if !files.isEmpty {
+                        touchedFilesSection(files)
+                    }
                 }
-
-                if let usage = store.activeSessionUsage, usage.turns > 0 {
-                    sessionUsageCard(usage)
-                }
-
-                if !managed.isEmpty || !native.isEmpty {
-                    subagentsSection(managed: managed, native: native)
-                }
-
-                quickActionsSection
-
-                if !outline.isEmpty {
-                    turnOutlineSection(outline)
-                }
-
-                if !tasks.isEmpty {
-                    backgroundTasksSection(tasks)
-                }
-
-                if !files.isEmpty {
-                    touchedFilesSection(files)
+                .padding(.horizontal, OrbitSpacing.lg)
+                .padding(.vertical, OrbitSpacing.md)
+            }
+            .orbitSoftScrollEdgeEffect()
+            .onAppear {
+                if let focus = store.overviewFocusSection {
+                    scrollToOverviewSection(focus, using: scrollProxy, hasSubagents: !managed.isEmpty || !native.isEmpty, hasTasks: !tasks.isEmpty)
                 }
             }
-            .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.vertical, OrbitSpacing.md)
+            .onChange(of: store.overviewFocusSection) { focus in
+                if let focus {
+                    scrollToOverviewSection(focus, using: scrollProxy, hasSubagents: !managed.isEmpty || !native.isEmpty, hasTasks: !tasks.isEmpty)
+                }
+            }
         }
-        .orbitSoftScrollEdgeEffect()
         .background((palette.isDark ? palette.canvas : palette.drawer).ignoresSafeArea())
         .onAppear {
             syncOutlineCache(for: outlineKey)
@@ -369,7 +403,7 @@ struct SessionOverviewPanel: View {
                         ? palette.warning
                         : (!isArchived && child.isRunning ? palette.direct : nil)
                     let displayTitle = child.title.isEmpty ? child.providerLabel : child.title
-                    let statusText = isArchived ? OrbitL10n.tr("Completed") : child.statusLabel
+                    let statusText = isArchived ? OrbitL10n.tr("Completed") : OrbitFormatters.localizedStatusLabel(child.statusLabel)
                     Button {
                         store.hapticLight()
                         store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
@@ -590,7 +624,7 @@ struct SessionOverviewPanel: View {
                             .accessibilityHidden(true)
                     }
                 }
-                metaPill(agent.statusLabel)
+                metaPill(OrbitFormatters.localizedStatusLabel(agent.statusLabel))
                 if let branch = agent.worktreeBranch ?? store.activeGitBranch, !branch.isEmpty {
                     metaPill(branch, icon: "arrow.triangle.branch")
                 }
@@ -950,21 +984,24 @@ struct SessionOverviewPanel: View {
             }
 
             if isExpanded {
-                if let cmd = task.command, !cmd.isEmpty {
-                    Text("$ \(cmd)")
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgPrimary)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(palette.code)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                    if let cmd = task.command, !cmd.isEmpty {
+                        Text("$ \(cmd)")
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(palette.code)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    if let preview = task.outputPreview, !preview.isEmpty {
+                        Text(preview)
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgSecondary)
+                            .lineLimit(8)
+                    }
                 }
-                if let preview = task.outputPreview, !preview.isEmpty {
-                    Text(preview)
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgSecondary)
-                        .lineLimit(8)
-                }
+                .transition(.orbitDisclosure(reduceMotion: reduceMotion))
             }
 
             if hasLogPath || isRunning {

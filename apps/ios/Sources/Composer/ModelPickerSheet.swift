@@ -7,19 +7,19 @@ private enum OrbitLocalEffortCatalog {
     static func label(for effort: FfiReasoningEffort) -> String {
         switch effort {
         case .off:
-            return OrbitL10n.tr("Off")
+            return OrbitL10n.tr("composer.effortOff", defaultValue: "Off")
         case .low:
-            return OrbitL10n.tr("Low")
+            return OrbitL10n.tr("composer.effortLow", defaultValue: "Low")
         case .medium:
-            return OrbitL10n.tr("Medium")
+            return OrbitL10n.tr("composer.effortMedium", defaultValue: "Medium")
         case .high:
-            return OrbitL10n.tr("High")
+            return OrbitL10n.tr("composer.effortHigh", defaultValue: "High")
         case .xhigh:
-            return OrbitL10n.tr("Extra High")
+            return OrbitL10n.tr("composer.effortXhigh", defaultValue: "Extra High")
         case .max:
-            return OrbitL10n.tr("Max")
+            return OrbitL10n.tr("composer.effortMax", defaultValue: "Max")
         case .ultra:
-            return OrbitL10n.tr("Ultra")
+            return OrbitL10n.tr("composer.effortUltra", defaultValue: "Ultra")
         }
     }
 
@@ -34,7 +34,7 @@ private enum OrbitLocalEffortCatalog {
         case .high:
             return OrbitL10n.tr("Greater reasoning depth")
         case .xhigh:
-            return OrbitL10n.tr("Extra high reasoning depth")
+            return OrbitL10n.tr("Extra deep reasoning")
         case .max:
             return OrbitL10n.tr("Maximum reasoning budget")
         case .ultra:
@@ -458,6 +458,7 @@ private struct ModelPickerContentView: View, Equatable {
     let onToggleFastMode: (Bool) -> Void
     let onSelectEffort: (String, FfiReasoningEffort) -> Void
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.displayScale) private var displayScale
@@ -486,8 +487,9 @@ private struct ModelPickerContentView: View, Equatable {
     }
 
     var body: some View {
+        let isCompactWidth = horizontalSizeClass == .compact
         let isCompactHeight = verticalSizeClass == .compact
-        let maxListHeight: CGFloat = isCompactHeight ? 148 : 244
+        let maxListHeight: CGFloat = isCompactHeight ? 148 : (isCompactWidth ? 280 : 244)
         let rowCount = max(1, snapshot.rows.count)
         let contentHeight = CGFloat(rowCount) * rowHeight + CGFloat(max(0, rowCount - 1)) * Self.rowSpacing
         let listHeight = min(contentHeight, maxListHeight)
@@ -538,10 +540,20 @@ private struct ModelPickerContentView: View, Equatable {
                 thinkingSection(for: row)
                     .padding(.horizontal, Self.outerHorizontalPadding)
             }
+
+            if isCompactWidth {
+                Spacer(minLength: 0)
+            }
         }
-        .padding(.vertical, 12)
-        .frame(width: 304)
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(.top, isCompactWidth ? 18 : 12)
+        .padding(.bottom, 12)
+        .padding(.horizontal, isCompactWidth ? 4 : 0)
+        .frame(
+            minWidth: isCompactWidth ? nil : 304,
+            maxWidth: isCompactWidth ? .infinity : 304,
+            alignment: .topLeading
+        )
+        .fixedSize(horizontal: false, vertical: !isCompactWidth)
     }
 
     // MARK: - Provider Switcher
@@ -661,14 +673,14 @@ private struct ModelPickerContentView: View, Equatable {
                                 .foregroundStyle(row.isModelActive ? palette.fgPrimary : palette.fgPrimary.opacity(0.86))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                                .layoutPriority(1)
 
                             if let effortText {
                                 Text(effortText)
                                     .font(.system(size: min(effortLabelSize, 18), weight: .regular))
                                     .foregroundStyle(palette.fgMuted)
                                     .lineLimit(1)
-                                    .truncationMode(.tail)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(1)
                             }
                         }
 
@@ -718,7 +730,7 @@ private struct ModelPickerContentView: View, Equatable {
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text(OrbitL10n.tr("Thinking"))
+                Text(OrbitL10n.tr("composer.thinkingHeader", defaultValue: "Thinking"))
                     .font(.system(size: min(sectionCaptionSize, 16), weight: .medium))
                     .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
@@ -736,7 +748,7 @@ private struct ModelPickerContentView: View, Equatable {
             .padding(.horizontal, Self.innerHorizontalPadding)
 
             if !useNativeMenu {
-                Picker(OrbitL10n.tr("Thinking"), selection: effortBinding) {
+                Picker(OrbitL10n.tr("composer.thinkingHeader", defaultValue: "Thinking"), selection: effortBinding) {
                     ForEach(options, id: \.effort) { opt in
                         Text(thinkingSegmentTitle(for: opt, compact: useCompactSegmentLabel))
                             .accessibilityLabel(OrbitLocalEffortCatalog.label(for: opt.effort))
@@ -744,11 +756,11 @@ private struct ModelPickerContentView: View, Equatable {
                     }
                 }
                 .pickerStyle(.segmented)
-                .accessibilityLabel(OrbitL10n.tr("Thinking"))
+                .accessibilityLabel(OrbitL10n.tr("composer.thinkingHeader", defaultValue: "Thinking"))
             } else {
                 Menu {
-                    Section(OrbitL10n.tr("Thinking")) {
-                        Picker(OrbitL10n.tr("Thinking"), selection: effortBinding) {
+                    Section(OrbitL10n.tr("composer.thinkingHeader", defaultValue: "Thinking")) {
+                        Picker(OrbitL10n.tr("composer.thinkingHeader", defaultValue: "Thinking"), selection: effortBinding) {
                             ForEach(options, id: \.effort) { opt in
                                 Text(OrbitLocalEffortCatalog.label(for: opt.effort))
                                     .tag(opt.effort)
@@ -777,7 +789,7 @@ private struct ModelPickerContentView: View, Equatable {
                     .contentShape(Rectangle())
                 }
                 .menuOrder(.fixed)
-                .accessibilityLabel(OrbitL10n.tr("Thinking"))
+                .accessibilityLabel(OrbitL10n.tr("composer.thinkingHeader", defaultValue: "Thinking"))
                 .accessibilityValue(OrbitLocalEffortCatalog.label(for: activeEffort))
             }
         }

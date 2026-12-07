@@ -781,33 +781,53 @@ private struct PlanReviewEditorSheetView: View {
     }
 }
 
-private struct OrbitDockContentHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 /// Shrinks to short content while disabling scrolling until content exceeds `maxHeight`,
 /// avoiding unnecessary nested vertical `ScrollView` contention.
 struct OrbitBoundedDockScroll<Content: View>: View {
     let maxHeight: CGFloat
+    var estimatedHeight: CGFloat? = nil
     var onContentHeightChange: ((CGFloat) -> Void)? = nil
     private let content: () -> Content
     @State private var contentHeight: CGFloat?
 
     init(
         maxHeight: CGFloat,
+        estimatedHeight: CGFloat? = nil,
         onContentHeightChange: ((CGFloat) -> Void)? = nil,
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.maxHeight = maxHeight
+        self.estimatedHeight = estimatedHeight
         self.onContentHeightChange = onContentHeightChange
         self.content = content
     }
 
+    private var resolvedHeight: CGFloat {
+        let target = contentHeight ?? estimatedHeight ?? maxHeight
+        return max(0, min(maxHeight, target))
+    }
+
     private var isScrollable: Bool {
-        (contentHeight ?? 0) > maxHeight + 0.5
+        let measured = contentHeight ?? estimatedHeight ?? 0
+        return measured > maxHeight + 0.5
+    }
+
+    private func recordMeasuredHeight(_ rawHeight: CGFloat) {
+        let normalized = max(0, rawHeight)
+        if let current = contentHeight, abs(current - normalized) <= 0.5 {
+            return
+        }
+        let isInitial = contentHeight == nil
+        if isInitial {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                contentHeight = normalized
+            }
+        } else {
+            contentHeight = normalized
+        }
+        onContentHeightChange?(normalized)
     }
 
     var body: some View {
@@ -815,23 +835,18 @@ struct OrbitBoundedDockScroll<Content: View>: View {
             content()
                 .background {
                     GeometryReader { geo in
-                        Color.clear.preference(key: OrbitDockContentHeightKey.self, value: geo.size.height)
+                        Color.clear
+                            .onAppear { recordMeasuredHeight(geo.size.height) }
+                            .onChange(of: geo.size.height) { next in
+                                recordMeasuredHeight(next)
+                            }
                     }
                 }
         }
         .scrollBounceBehavior(.basedOnSize, axes: .vertical)
         .scrollDisabled(!isScrollable)
-        .onPreferenceChange(OrbitDockContentHeightKey.self) { next in
-            let normalized = max(0, next)
-            if let current = contentHeight, abs(current - normalized) <= 0.5 {
-                return
-            }
-            contentHeight = normalized
-            onContentHeightChange?(normalized)
-        }
-        .transformPreference(OrbitDockContentHeightKey.self) { $0 = 0 }
         .scrollDismissesKeyboard(.interactively)
-        .frame(height: max(0, min(maxHeight, contentHeight ?? maxHeight)))
+        .frame(height: resolvedHeight, alignment: .top)
     }
 }
 
@@ -868,9 +883,12 @@ struct SessionPlanShelfView: View {
             let completed = steps.filter { $0.status == .completed }.count
             let active = steps.first(where: { $0.status == .inProgress })
             let headerTitle = active?.activeForm ?? active?.title ?? OrbitL10n.tr("Session Plan")
+            let stepsBudget = min(172, viewportCap - shelfHeaderHeight - OrbitSpacing.xs - 1)
+            let canExpandSteps = stepsBudget > 0
 
             VStack(alignment: .leading, spacing: 0) {
                 Button {
+                    guard canExpandSteps else { return }
                     OrbitHaptics.trigger(.light)
                     withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
                         isExpanded.toggle()
@@ -901,10 +919,17 @@ struct SessionPlanShelfView: View {
                             .monospacedDigit()
                             .foregroundStyle(palette.fgMuted)
 
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.up")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(palette.fgMuted)
-                            .accessibilityHidden(true)
+                        if canExpandSteps {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                                .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                                .animation(
+                                    OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                                    value: isExpanded
+                                )
+                                .accessibilityHidden(true)
+                        }
                     }
                     .padding(.horizontal, OrbitSpacing.md)
                     .padding(.vertical, OrbitSpacing.sm)
@@ -912,10 +937,16 @@ struct SessionPlanShelfView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(OrbitDockPressableButtonStyle(pressedScale: 0.99, pressedOpacity: 0.84))
+                .disabled(!canExpandSteps)
+                .zIndex(1)
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(headerTitle)
                 .accessibilityValue(OrbitL10n.fmt("%d of %d completed", completed, steps.count))
-                .accessibilityHint(isExpanded ? OrbitL10n.tr("Collapse Plan") : OrbitL10n.tr("Expand Plan"))
+                .accessibilityHint(
+                    canExpandSteps
+                        ? (isExpanded ? OrbitL10n.tr("Collapse Plan") : OrbitL10n.tr("Expand Plan"))
+                        : ""
+                )
                 .background {
                     GeometryReader { geo in
                         Color.clear.preference(key: PlanShelfHeaderHeightKey.self, value: geo.size.height)
@@ -927,34 +958,47 @@ struct SessionPlanShelfView: View {
                     }
                 }
 
-                let stepsBudget = min(172, viewportCap - shelfHeaderHeight - OrbitSpacing.xs - 1)
-                if isExpanded && stepsBudget > 0 {
-                    OrbitHairline()
-                    OrbitBoundedDockScroll(maxHeight: stepsBudget) {
-                        VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-                            ForEach(steps, id: \.id) { step in
-                                HStack(alignment: .top, spacing: OrbitSpacing.sm) {
-                                    stepStatusIcon(step.status)
-                                        .frame(width: 16, height: 16)
-                                        .accessibilityHidden(true)
+                if isExpanded && canExpandSteps {
+                    let estimatedStepsHeight =
+                        CGFloat(steps.count) * 24
+                        + CGFloat(max(0, steps.count - 1)) * (OrbitSpacing.xs + 2)
+                        + OrbitSpacing.sm * 2
+                    VStack(alignment: .leading, spacing: 0) {
+                        OrbitHairline()
+                        OrbitBoundedDockScroll(
+                            maxHeight: stepsBudget,
+                            estimatedHeight: estimatedStepsHeight
+                        ) {
+                            VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+                                ForEach(steps, id: \.id) { step in
+                                    HStack(alignment: .top, spacing: OrbitSpacing.sm) {
+                                        stepStatusIcon(step.status)
+                                            .frame(width: 16, height: 16)
+                                            .accessibilityHidden(true)
 
-                                    Text(step.title)
-                                        .font(OrbitTypography.meta(step.status == .inProgress ? .semibold : .regular))
-                                        .foregroundStyle(step.status == .completed ? palette.fgMuted : palette.fgPrimary)
-                                        .strikethrough(step.status == .completed || step.status == .skipped)
-                                        .multilineTextAlignment(.leading)
-                                        .lineLimit(2)
+                                        Text(step.title)
+                                            .font(OrbitTypography.meta(step.status == .inProgress ? .semibold : .regular))
+                                            .foregroundStyle(
+                                                (step.status == .completed || step.status == .skipped)
+                                                    ? palette.fgMuted
+                                                    : palette.fgPrimary
+                                            )
+                                            .strikethrough(step.status == .completed || step.status == .skipped)
+                                            .multilineTextAlignment(.leading)
+                                            .lineLimit(2)
 
-                                    Spacer(minLength: 0)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.vertical, 2)
+                                    .accessibilityElement(children: .combine)
+                                    .accessibilityLabel("\(step.title), \(stepStatusLabel(step.status))")
                                 }
-                                .padding(.vertical, 2)
-                                .accessibilityElement(children: .combine)
-                                .accessibilityLabel("\(step.title), \(stepStatusLabel(step.status))")
                             }
+                            .padding(.horizontal, OrbitSpacing.md)
+                            .padding(.vertical, OrbitSpacing.sm)
                         }
-                        .padding(.horizontal, OrbitSpacing.md)
-                        .padding(.vertical, OrbitSpacing.sm)
                     }
+                    .transition(.orbitDisclosure(reduceMotion: reduceMotion, fadeWhenReduced: true))
                 }
             }
             .background(palette.elevated)
@@ -987,7 +1031,7 @@ struct SessionPlanShelfView: View {
         case .skipped:
             return OrbitL10n.tr("Skipped")
         case .pending:
-            return OrbitL10n.tr("Pending")
+            return OrbitL10n.tr("plan.stepPending", defaultValue: "Pending")
         }
     }
 

@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Outcome of applying an incremental `FfiAgentStagePrependDelta` to `OrbitStageStreamState`.
 public enum OrbitStagePrependApplyResult: Equatable, Sendable {
@@ -60,7 +61,11 @@ public enum OrbitOlderStageLoadResult: Equatable, Sendable {
 @MainActor
 public final class OrbitStageStreamState: ObservableObject {
     @Published public internal(set) var agentStage: FfiAgentStage? = nil {
-        didSet { rebuildCachedFlattenedRows() }
+        didSet {
+            if !isRestoringCachedSnapshot {
+                rebuildCachedFlattenedRows()
+            }
+        }
     }
     @Published public internal(set) var agentStageHostId: String? = nil
     @Published public internal(set) var stageHasOlderTurns: Bool = false
@@ -80,12 +85,147 @@ public final class OrbitStageStreamState: ObservableObject {
     @Published public internal(set) var lastPrependAddedTurnCount: Int = 0
 
     private var olderTurnsLoadGeneration: UInt64 = 0
+    private var isRestoringCachedSnapshot = false
+    private var memoryWarningObserver: NSObjectProtocol?
 
-    public init() {}
+    private struct CachedSessionSnapshot {
+        let scopeKey: String
+        let hostId: String
+        let stage: FfiAgentStage
+        let flattenedRows: [StageDisplayRow]
+        let rowIndexById: [String: Int]
+        let flattenedOptions: ProjectionOptions?
+        let auxRevision: UInt64
+        let windowStartTurnIndex: UInt32
+        let oldestLoadedSeq: UInt64
+        let totalTurnCount: UInt32
+        let activeTurnKey: String?
+        let pendingPlanApproval: FfiPendingPlanApproval?
+        let stageHasOlderTurns: Bool
+        let hasOlderHistory: Bool
+        let stageTurnLimit: UInt32
+    }
+
+    private static let maxCachedSessionSnapshots = 6
+    private var cachedSessionOrder: [String] = []
+    private var cachedSessionsByScope: [String: CachedSessionSnapshot] = [:]
+
+    public init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.clearSessionCache()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// Saves the current populated session stage and pre-flattened rows into an in-memory LRU cache
+    /// so switching back between recent conversations renders immediately without full re-flattening.
+    func cacheCurrentSession(scopeKey: String, stageTurnLimit: UInt32) {
+        guard !scopeKey.isEmpty,
+              let stage = agentStage,
+              let hostId = agentStageHostId,
+              !stage.turns.isEmpty else {
+            return
+        }
+        let snapshot = CachedSessionSnapshot(
+            scopeKey: scopeKey,
+            hostId: hostId,
+            stage: stage,
+            flattenedRows: cachedFlattenedRows,
+            rowIndexById: cachedRowIndexById,
+            flattenedOptions: lastFlattenedOptions,
+            auxRevision: auxRevision,
+            windowStartTurnIndex: windowStartTurnIndex,
+            oldestLoadedSeq: oldestLoadedSeq,
+            totalTurnCount: totalTurnCount,
+            activeTurnKey: activeTurnKey,
+            pendingPlanApproval: pendingPlanApproval,
+            stageHasOlderTurns: stageHasOlderTurns,
+            hasOlderHistory: hasOlderHistory,
+            stageTurnLimit: stageTurnLimit
+        )
+        cachedSessionsByScope[scopeKey] = snapshot
+        cachedSessionOrder.removeAll { $0 == scopeKey }
+        cachedSessionOrder.append(scopeKey)
+        while cachedSessionOrder.count > Self.maxCachedSessionSnapshots {
+            let evicted = cachedSessionOrder.removeFirst()
+            cachedSessionsByScope.removeValue(forKey: evicted)
+        }
+    }
+
+    /// Restores a cached session snapshot atomically without running `OrbitStageRowBuilder.flatten`.
+    /// Returns the cached `stageTurnLimit` on hit so incremental delta refresh preserves window size.
+    func restoreCachedSession(scopeKey: String) -> UInt32? {
+        guard let snap = cachedSessionsByScope[scopeKey] else { return nil }
+        cachedSessionOrder.removeAll { $0 == scopeKey }
+        cachedSessionOrder.append(scopeKey)
+
+        lastFlattenedTurns = snap.stage.turns
+        lastFlattenedOptions = snap.flattenedOptions
+        if let opts = snap.flattenedOptions {
+            projectionOptions = opts
+        }
+        cachedTurnSlices = []
+        cachedFirstStepBearingTurnKey = nil
+        pendingIncrementalReplaceFromTurnIndex = nil
+        cachedFlattenedRows = snap.flattenedRows
+        cachedRowIndexById = snap.rowIndexById
+        rowsVersion &+= 1
+
+        isRestoringCachedSnapshot = true
+        agentStage = snap.stage
+        isRestoringCachedSnapshot = false
+
+        if agentStageHostId != snap.hostId { agentStageHostId = snap.hostId }
+        if auxRevision != snap.auxRevision { auxRevision = snap.auxRevision }
+        if windowStartTurnIndex != snap.windowStartTurnIndex { windowStartTurnIndex = snap.windowStartTurnIndex }
+        if oldestLoadedSeq != snap.oldestLoadedSeq { oldestLoadedSeq = snap.oldestLoadedSeq }
+        if totalTurnCount != snap.totalTurnCount { totalTurnCount = snap.totalTurnCount }
+        if activeTurnKey != snap.activeTurnKey { activeTurnKey = snap.activeTurnKey }
+        if pendingPlanApproval != snap.pendingPlanApproval { pendingPlanApproval = snap.pendingPlanApproval }
+        setStageHasOlderTurns(snap.stageHasOlderTurns)
+        setHasOlderHistory(snap.hasOlderHistory)
+        return snap.stageTurnLimit
+    }
+
+    func evictCachedSession(scopeKey: String) {
+        cachedSessionsByScope.removeValue(forKey: scopeKey)
+        cachedSessionOrder.removeAll { $0 == scopeKey }
+    }
+
+    func evictCachedSessions(hostId: String) {
+        cachedSessionsByScope = cachedSessionsByScope.filter { $0.value.hostId != hostId }
+        cachedSessionOrder.removeAll { cachedSessionsByScope[$0] == nil }
+    }
+
+    func clearSessionCache() {
+        cachedSessionsByScope.removeAll()
+        cachedSessionOrder.removeAll()
+    }
 
     // StageDisplayRow is module-internal; the Stage view consumes this cache directly.
     private(set) var cachedFlattenedRows: [StageDisplayRow] = []
     public private(set) var cachedRowIndexById: [String: Int] = [:]
+    /// Monotonic revision incremented strictly when `cachedFlattenedRows` changes,
+    /// enabling O(1) `StageFlattenedRowsList.==` during 20–40 Hz streaming updates.
+    public private(set) var rowsVersion: UInt64 = 0
+    private var cachedTurnSlices: [[StageDisplayRow]] = []
+    private var cachedFirstStepBearingTurnKey: String? = nil
+    private var pendingIncrementalReplaceFromTurnIndex: Int? = nil
+
+    internal func setIncrementalReplaceHint(fromTurnIndex: Int?) {
+        pendingIncrementalReplaceFromTurnIndex = fromTurnIndex
+    }
 
     private struct ProjectionOptions: Equatable {
         var isLatestTurnActive = false
@@ -93,10 +233,41 @@ public final class OrbitStageStreamState: ObservableObject {
         var hasLiveBackgroundTasks = false
         var stepDisplayMode: OrbitStepDisplayMode = .defaultMode
         var isPersonalAgentSession = false
+        var languageCode: String = OrbitL10n.resolvedLanguageCode
+
+        func matchesGlobalFields(of other: ProjectionOptions) -> Bool {
+            stepDisplayMode == other.stepDisplayMode
+                && isPersonalAgentSession == other.isPersonalAgentSession
+                && languageCode == other.languageCode
+        }
     }
     private var projectionOptions = ProjectionOptions()
     private var lastFlattenedTurns: [FfiStageTurn] = []
     private var lastFlattenedOptions: ProjectionOptions? = nil
+
+    internal func refreshFlattenedRowsForLocaleChange() {
+        clearSessionCache()
+        let nextLang = OrbitL10n.resolvedLanguageCode
+        guard projectionOptions.languageCode != nextLang || lastFlattenedOptions?.languageCode != nextLang else {
+            return
+        }
+        projectionOptions.languageCode = nextLang
+        let turns = agentStage?.turns ?? []
+        guard !turns.isEmpty else {
+            lastFlattenedOptions = projectionOptions
+            return
+        }
+        let (nextSlices, nextRows, firstStepKey) = Self.flattenAllSlices(turns: turns, options: projectionOptions)
+        lastFlattenedTurns = turns
+        lastFlattenedOptions = projectionOptions
+        cachedTurnSlices = nextSlices
+        cachedFirstStepBearingTurnKey = firstStepKey
+        pendingIncrementalReplaceFromTurnIndex = nil
+        objectWillChange.send()
+        cachedFlattenedRows = nextRows
+        cachedRowIndexById = Self.buildRowIndexById(nextRows)
+        rowsVersion &+= 1
+    }
 
     internal func prepareProjectionOptions(
         isLatestTurnActive: Bool,
@@ -134,29 +305,35 @@ public final class OrbitStageStreamState: ObservableObject {
         if turns.isEmpty {
             lastFlattenedTurns = []
             lastFlattenedOptions = options
+            cachedTurnSlices = []
+            cachedFirstStepBearingTurnKey = nil
+            pendingIncrementalReplaceFromTurnIndex = nil
             if !cachedFlattenedRows.isEmpty {
                 objectWillChange.send()
                 cachedFlattenedRows = []
                 cachedRowIndexById = [:]
+                rowsVersion &+= 1
             }
             return
         }
-        let nextRows = Self.flattenRows(turns: turns, options: options)
-        lastFlattenedTurns = turns
-        lastFlattenedOptions = options
-        guard nextRows != cachedFlattenedRows else { return }
-        objectWillChange.send()
-        cachedFlattenedRows = nextRows
-        cachedRowIndexById = Self.buildRowIndexById(nextRows)
+        let didChange = applyIncrementalOrFullFlatten(turns: turns, options: options, replaceHint: nil, emitWillChange: true)
+        _ = didChange
     }
 
     private func rebuildCachedFlattenedRows() {
         let options = projectionOptions
         let turns = agentStage?.turns ?? []
+        let hint = pendingIncrementalReplaceFromTurnIndex
+        pendingIncrementalReplaceFromTurnIndex = nil
         if turns.isEmpty {
             lastFlattenedTurns = []
             lastFlattenedOptions = options
-            if !cachedFlattenedRows.isEmpty { cachedFlattenedRows = [] }
+            cachedTurnSlices = []
+            cachedFirstStepBearingTurnKey = nil
+            if !cachedFlattenedRows.isEmpty {
+                cachedFlattenedRows = []
+                rowsVersion &+= 1
+            }
             if !cachedRowIndexById.isEmpty { cachedRowIndexById = [:] }
             return
         }
@@ -169,26 +346,153 @@ public final class OrbitStageStreamState: ObservableObject {
            lastFlattenedTurns.dropFirst().dropLast().elementsEqual(turns.dropFirst().dropLast()) {
             return
         }
-        let nextRows = Self.flattenRows(turns: turns, options: options)
-        lastFlattenedTurns = turns
-        lastFlattenedOptions = options
-        guard nextRows != cachedFlattenedRows else { return }
-        cachedFlattenedRows = nextRows
-        cachedRowIndexById = Self.buildRowIndexById(nextRows)
+        _ = applyIncrementalOrFullFlatten(turns: turns, options: options, replaceHint: hint, emitWillChange: false)
     }
 
-    private static func flattenRows(
+    /// Re-flattens only mutated tail turns when the leading turn prefix & global projection options
+    /// are unchanged, falling back to full slice rebuild on prepends / session switches / mode changes.
+    private func applyIncrementalOrFullFlatten(
+        turns: [FfiStageTurn],
+        options: ProjectionOptions,
+        replaceHint: Int?,
+        emitWillChange: Bool
+    ) -> Bool {
+        if let prevOpts = lastFlattenedOptions,
+           prevOpts.matchesGlobalFields(of: options),
+           !lastFlattenedTurns.isEmpty,
+           cachedTurnSlices.count == lastFlattenedTurns.count,
+           lastFlattenedTurns.first?.key == turns.first?.key {
+            let oldCount = lastFlattenedTurns.count
+            let tailStart: Int? = {
+                if let hint = replaceHint, hint > 0, hint <= oldCount, hint <= turns.count,
+                   lastFlattenedTurns[hint - 1].key == turns[hint - 1].key {
+                    // If turn count changed or last-turn-only options changed, also re-flatten old last turn.
+                    return min(hint, oldCount - 1)
+                }
+                if prevOpts != options && oldCount == turns.count && lastFlattenedTurns.last?.key == turns.last?.key {
+                    // Only `isLatestTurnActive` / `agentStatusLabel` / `hasLiveBackgroundTasks` changed -> last turn only!
+                    let prefixEnd = oldCount - 1
+                    if prefixEnd > 0 && lastFlattenedTurns.prefix(prefixEnd).elementsEqual(turns.prefix(prefixEnd)) {
+                        return prefixEnd
+                    }
+                }
+                // Check common single-tail-turn streaming delta when no explicit hint was supplied.
+                let minCount = min(oldCount, turns.count)
+                if minCount >= 2 {
+                    var prefix = 0
+                    let maxPrefix = minCount - 1
+                    while prefix < maxPrefix && lastFlattenedTurns[prefix].key == turns[prefix].key && lastFlattenedTurns[prefix] == turns[prefix] {
+                        prefix += 1
+                    }
+                    if prefix > 0 {
+                        return prefix
+                    }
+                }
+                return nil
+            }()
+
+            if let rebuildFrom = tailStart, rebuildFrom > 0, rebuildFrom <= oldCount, rebuildFrom <= turns.count {
+                let prefixContainsCachedStepKey = cachedFirstStepBearingTurnKey.map { cachedKey in
+                    lastFlattenedTurns.prefix(rebuildFrom).contains(where: { $0.key == cachedKey })
+                } ?? false
+                let nextFirstStepKey: String? = prefixContainsCachedStepKey
+                    ? cachedFirstStepBearingTurnKey
+                    : OrbitStageRowBuilder.firstStepBearingTurnKey(
+                        in: turns,
+                        isPersonalAgentSession: options.isPersonalAgentSession
+                    )
+                // Valid if `firstStepBearingTurnKey` lives in the unchanged prefix or resolves to the same key.
+                let stepKeyStable = prefixContainsCachedStepKey || cachedFirstStepBearingTurnKey == nextFirstStepKey
+
+                if stepKeyStable {
+                    let droppedRowCount = cachedTurnSlices[rebuildFrom...].reduce(0) { $0 + $1.count }
+                    let keptRowCount = max(0, cachedFlattenedRows.count - droppedRowCount)
+                    var nextIndexById = cachedRowIndexById
+                    for row in cachedFlattenedRows[keptRowCount...] {
+                        nextIndexById.removeValue(forKey: row.id)
+                    }
+                    let newTailSlices = OrbitStageRowBuilder.flattenTurnRange(
+                        turns: turns,
+                        fromTurnIndex: rebuildFrom,
+                        isLatestTurnActive: options.isLatestTurnActive,
+                        agentStatusLabel: options.agentStatusLabel,
+                        hasLiveBackgroundTasks: options.hasLiveBackgroundTasks,
+                        stepDisplayMode: options.stepDisplayMode,
+                        isPersonalAgentSession: options.isPersonalAgentSession,
+                        firstStepBearingTurnKeyOverride: nextFirstStepKey,
+                        hasFirstStepBearingOverride: true,
+                        hasPriorRows: keptRowCount > 0,
+                        existingIdLookup: { nextIndexById[$0] != nil }
+                    )
+                    var newTailRows: [StageDisplayRow] = []
+                    newTailRows.reserveCapacity(newTailSlices.reduce(0) { $0 + $1.count })
+                    for slice in newTailSlices {
+                        newTailRows.append(contentsOf: slice)
+                    }
+                    lastFlattenedTurns = turns
+                    lastFlattenedOptions = options
+                    cachedFirstStepBearingTurnKey = nextFirstStepKey
+
+                    let oldTailSlice = cachedFlattenedRows[keptRowCount...]
+                    if oldTailSlice.count == newTailRows.count && oldTailSlice.elementsEqual(newTailRows) {
+                        cachedTurnSlices.replaceSubrange(rebuildFrom..., with: newTailSlices)
+                        return false
+                    }
+                    if emitWillChange {
+                        objectWillChange.send()
+                    }
+                    cachedTurnSlices.replaceSubrange(rebuildFrom..., with: newTailSlices)
+                    cachedFlattenedRows.replaceSubrange(keptRowCount..., with: newTailRows)
+                    for (delta, row) in newTailRows.enumerated() where nextIndexById[row.id] == nil {
+                        nextIndexById[row.id] = keptRowCount + delta
+                    }
+                    cachedRowIndexById = nextIndexById
+                    rowsVersion &+= 1
+                    return true
+                }
+            }
+        }
+
+        let (nextSlices, nextRows, firstStepKey) = Self.flattenAllSlices(turns: turns, options: options)
+        lastFlattenedTurns = turns
+        lastFlattenedOptions = options
+        cachedTurnSlices = nextSlices
+        cachedFirstStepBearingTurnKey = firstStepKey
+        guard nextRows != cachedFlattenedRows else { return false }
+        if emitWillChange {
+            objectWillChange.send()
+        }
+        cachedFlattenedRows = nextRows
+        cachedRowIndexById = Self.buildRowIndexById(nextRows)
+        rowsVersion &+= 1
+        return true
+    }
+
+    private static func flattenAllSlices(
         turns: [FfiStageTurn],
         options: ProjectionOptions
-    ) -> [StageDisplayRow] {
-        OrbitStageRowBuilder.flatten(
+    ) -> (slices: [[StageDisplayRow]], rows: [StageDisplayRow], firstStepBearingTurnKey: String?) {
+        let firstStepKey = OrbitStageRowBuilder.firstStepBearingTurnKey(
+            in: turns,
+            isPersonalAgentSession: options.isPersonalAgentSession
+        )
+        let slices = OrbitStageRowBuilder.flattenTurnRange(
             turns: turns,
+            fromTurnIndex: 0,
             isLatestTurnActive: options.isLatestTurnActive,
             agentStatusLabel: options.agentStatusLabel,
             hasLiveBackgroundTasks: options.hasLiveBackgroundTasks,
             stepDisplayMode: options.stepDisplayMode,
-            isPersonalAgentSession: options.isPersonalAgentSession
+            isPersonalAgentSession: options.isPersonalAgentSession,
+            firstStepBearingTurnKeyOverride: firstStepKey,
+            hasFirstStepBearingOverride: true
         )
+        var rows: [StageDisplayRow] = []
+        rows.reserveCapacity(slices.reduce(0) { $0 + $1.count })
+        for slice in slices {
+            rows.append(contentsOf: slice)
+        }
+        return (slices, rows, firstStepKey)
     }
 
     private static func buildRowIndexById(_ rows: [StageDisplayRow]) -> [String: Int] {
@@ -314,22 +618,47 @@ public final class OrbitStageStreamState: ObservableObject {
         }
     }
 
+    private var fallbackOlderLoadGeneration: UInt64?
+
     func cancelOlderTurnsLoading() {
         olderTurnsLoadGeneration &+= 1
+        fallbackOlderLoadGeneration = nil
         finishOlderHistoryWait()
         if isLoadingOlderTurns { isLoadingOlderTurns = false }
     }
 
     func beginLoadingOlderTurns() -> UInt64 {
         olderTurnsLoadGeneration &+= 1
+        fallbackOlderLoadGeneration = nil
         if !isLoadingOlderTurns {
             isLoadingOlderTurns = true
         }
         return olderTurnsLoadGeneration
     }
 
+    func handOffOlderTurnsLoadingToFallback(generation: UInt64) {
+        guard olderTurnsLoadGeneration == generation else { return }
+        fallbackOlderLoadGeneration = generation
+        if !isLoadingOlderTurns {
+            isLoadingOlderTurns = true
+        }
+    }
+
+    func completeFallbackOlderTurnsLoading() {
+        guard let gen = fallbackOlderLoadGeneration else { return }
+        fallbackOlderLoadGeneration = nil
+        endLoadingOlderTurns(generation: gen)
+    }
+
+    func isOlderTurnsLoadingHandedOffToFallback(generation: UInt64) -> Bool {
+        fallbackOlderLoadGeneration == generation
+    }
+
     func endLoadingOlderTurns(generation: UInt64) {
         guard olderTurnsLoadGeneration == generation else { return }
+        if fallbackOlderLoadGeneration == generation {
+            fallbackOlderLoadGeneration = nil
+        }
         finishOlderHistoryWait()
         if isLoadingOlderTurns {
             isLoadingOlderTurns = false
@@ -638,9 +967,10 @@ extension OrbitIosStore {
     ///    `FfiAgentStagePrependDelta` cleanly, falling back to `loadOlderStageTurns()` if `fallbackFull` is returned.
     public func loadOlderStagePrependParity(
         localPageSize: UInt32 = 8,
-        remoteEventStep: UInt32 = 48
+        remoteEventStep: UInt32 = 48,
+        managedLoadingGeneration: UInt64? = nil
     ) async -> OrbitOlderStageLoadResult {
-        guard !stageState.isLoadingOlderTurns,
+        guard (managedLoadingGeneration != nil || !stageState.isLoadingOlderTurns),
               stageState.effectiveHasOlderHistory,
               let hostId = selectedHostId,
               let agentId = selectedAgentId,
@@ -656,10 +986,14 @@ extension OrbitIosStore {
             !Task.isCancelled && isScopeCurrent(scope) && selectedAgentId == agentId
                 && stageSelectionGeneration == selectionGeneration
         }
-        let loadGeneration = stageState.beginLoadingOlderTurns()
+        let ownsLoadingIndicator = managedLoadingGeneration == nil
+        let loadGeneration = managedLoadingGeneration ?? stageState.beginLoadingOlderTurns()
+        var handedOffToFallback = false
         defer {
-            stageState.endLoadingOlderTurns(generation: loadGeneration)
-            if isScopeCurrent(scope), selectedAgentId == agentId, stageSelectionGeneration == selectionGeneration {
+            if ownsLoadingIndicator && !handedOffToFallback {
+                stageState.endLoadingOlderTurns(generation: loadGeneration)
+            }
+            if !handedOffToFallback, isScopeCurrent(scope), selectedAgentId == agentId, stageSelectionGeneration == selectionGeneration {
                 scheduleStageReloadAfterPrepend(hostId: hostId, agentId: agentId)
             }
         }
@@ -743,6 +1077,8 @@ extension OrbitIosStore {
             let reachedEnd = !delta.hasOlderHistory && !delta.hasOlderTurns && !stageState.outlineProvesOlder
             if delta.fallbackFull {
                 guard allowFallback else { return nil }
+                handedOffToFallback = true
+                stageState.handOffOlderTurnsLoadingToFallback(generation: loadGeneration)
                 reloadExpandedStageWindow(hostId: hostId, agentId: agentId, additionalTurns: localPageSize)
                 return .fallbackDispatched
             }
@@ -770,6 +1106,8 @@ extension OrbitIosStore {
                 }
                 return hasOlder ? .noProgress(hasOlderHistory: true) : .noMoreHistory
             case .fallbackRequired:
+                handedOffToFallback = true
+                stageState.handOffOlderTurnsLoadingToFallback(generation: loadGeneration)
                 reloadExpandedStageWindow(hostId: hostId, agentId: agentId, additionalTurns: localPageSize)
                 return .fallbackDispatched
             case .ignored:

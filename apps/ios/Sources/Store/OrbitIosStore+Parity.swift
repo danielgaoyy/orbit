@@ -654,7 +654,7 @@ extension OrbitIosStore {
                 backgroundDecisionCache[key] = previous.withUpdatedLabels(target)
             }
         }
-        updateActivePendingDecisions(publishEvenIfUnchanged: true)
+        updateActivePendingDecisions(publishEvenIfUnchanged: false)
         guard let core else { return }
         if backgroundDecisionRefreshInFlight {
             backgroundDecisionRefreshPending = true
@@ -763,11 +763,11 @@ extension OrbitIosStore {
                 self.hapticSuccess()
                 switch action {
                 case .approveAndBuild:
-                    self.showToast(OrbitL10n.tr("Approve & Build"))
+                    self.showToast(OrbitL10n.tr("Plan approved"))
                 case .requestChanges:
-                    self.showToast(OrbitL10n.tr("Send Revisions"))
+                    self.showToast(OrbitL10n.tr("Revisions sent"))
                 case .dismiss:
-                    self.showToast(OrbitL10n.tr("Dismiss"))
+                    self.showToast(OrbitL10n.tr("Plan dismissed"))
                 }
                 self.reloadAgentStage(hostId: hid, agentId: aid)
                 self.timelineChangedSubject.send((hostId: hid, agentId: aid))
@@ -776,7 +776,7 @@ extension OrbitIosStore {
             } catch {
                 let errMsg = OrbitErrorFormatter.humanize(error)
                 if isExplicitScoped {
-                    self?.showToast(errMsg)
+                    self?.showToast(errMsg, isWarning: true)
                 } else {
                     self?.lastError = errMsg
                 }

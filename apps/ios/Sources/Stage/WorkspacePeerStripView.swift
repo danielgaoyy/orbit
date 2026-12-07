@@ -97,24 +97,25 @@ struct WorkspacePeerStripView: View {
             let activeWorkspace = store.activeWorkspace
             let isCurated = activeWorkspace?.isCurated == true
             let peers = store.activeWorkspacePeers
+            let detail = selectedHostId.flatMap { store.detail(forHostId: $0) }
+            // Pure read-only conflict count from live host detail snapshot (refresh stays in `.task`).
+            let conflictCount: Int = {
+                guard let wsId = activeWorkspace?.workspaceId,
+                      let events = detail?.workspaceEvents[wsId] else {
+                    return 0
+                }
+                return events.reduce(0) { $0 + ($1.kind == .conflictWarning ? 1 : 0) }
+            }()
             let shouldShowStripRow = OrbitSidebarLogic.shouldShowWorkspacePeerStrip(
                 isExplicitCluster: isCurated,
                 peerCount: peers.count,
+                hasConflictWarning: conflictCount > 0,
                 groupTitle: activeWorkspace?.title
             )
             let suggestion = agent.clusterSuggestion
 
             if shouldShowStripRow || suggestion != nil {
                 let scope = WorkspaceScope(hostId: selectedHostId, workspaceId: activeWorkspace?.workspaceId)
-                let detail = selectedHostId.flatMap { store.detail(forHostId: $0) }
-                // Pure read-only conflict count from live host detail snapshot (refresh stays in `.task`).
-                let conflictCount: Int = {
-                    guard let wsId = activeWorkspace?.workspaceId,
-                          let events = detail?.workspaceEvents[wsId] else {
-                        return 0
-                    }
-                    return events.reduce(0) { $0 + ($1.kind == .conflictWarning ? 1 : 0) }
-                }()
                 let curatedWorkspaces = shouldShowStripRow ? store.activeProjectCuratedWorkspaces : []
                 let projectRoot = shouldShowStripRow ? store.activeProjectRoot : ""
                 let projectName = shouldShowStripRow
@@ -146,7 +147,7 @@ struct WorkspacePeerStripView: View {
                             if isRunning { return OrbitL10n.tr("Running") }
                             if isManualUnread || isUnreadIdle { return OrbitL10n.tr("Unread") }
                             if peer.isTimerWaiting { return OrbitL10n.tr("Timer waiting") }
-                            return peer.statusLabel.isEmpty ? OrbitL10n.tr("Idle") : peer.statusLabel
+                            return OrbitFormatters.localizedStatusLabel(peer.statusLabel)
                         }()
                         let statusValue = cleanBranch.map { "\(statusPart), \($0)" } ?? statusPart
                         return PeerTabSnapshot(
@@ -308,6 +309,10 @@ private struct WorkspacePeerStripContent: View, Equatable {
                         .padding(.horizontal, 9)
                         .frame(minHeight: 28)
                         .background(palette.subtleFill, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(palette.hairline, lineWidth: 0.5)
+                        )
                         .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                     }

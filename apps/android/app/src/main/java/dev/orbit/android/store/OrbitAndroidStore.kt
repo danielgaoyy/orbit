@@ -990,8 +990,12 @@ fun FfiAgentCard.isForegroundRunning(): Boolean {
 fun FfiAgentCard.isTimerWaiting(): Boolean = !isForegroundRunning() && hasArmedTimers
 
 fun FfiAgentCard.isAsyncWorkRunning(): Boolean {
-    if (hasRunningSubagents) return true
-    if (hasBackgroundTasks && !hasArmedTimers) return true
+    val w = waitingOn
+    if (w != null) {
+        if (w.subagents > 0u || w.backgroundTasks > 0u || w.goals > 0u) return true
+        if (w.timers > 0u) return false
+    }
+    if (hasRunningSubagents || hasBackgroundTasks) return true
     return hasPendingAsyncWork && !hasArmedTimers
 }
 

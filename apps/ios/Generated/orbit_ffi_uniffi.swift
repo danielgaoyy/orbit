@@ -5068,10 +5068,12 @@ public struct AgentSummary: Equatable, Hashable {
     public var forkedAtSeq: UInt64?
     public var acpAgentId: String?
     public var hasPendingAsyncWork: Bool
+    public var waitingOn: AgentWaitingSummary?
+    public var foregroundStartedAtMs: Int64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, lastHumanPromptAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, hasPendingAsyncWork: Bool) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, lastHumanPromptAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, hasPendingAsyncWork: Bool, waitingOn: AgentWaitingSummary?, foregroundStartedAtMs: Int64?) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -5107,6 +5109,8 @@ public struct AgentSummary: Equatable, Hashable {
         self.forkedAtSeq = forkedAtSeq
         self.acpAgentId = acpAgentId
         self.hasPendingAsyncWork = hasPendingAsyncWork
+        self.waitingOn = waitingOn
+        self.foregroundStartedAtMs = foregroundStartedAtMs
     }
 
     
@@ -5159,7 +5163,9 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
                 forkedFromAgentId: FfiConverterOptionString.read(from: &buf), 
                 forkedAtSeq: FfiConverterOptionUInt64.read(from: &buf), 
                 acpAgentId: FfiConverterOptionString.read(from: &buf), 
-                hasPendingAsyncWork: FfiConverterBool.read(from: &buf)
+                hasPendingAsyncWork: FfiConverterBool.read(from: &buf), 
+                waitingOn: FfiConverterOptionTypeAgentWaitingSummary.read(from: &buf), 
+                foregroundStartedAtMs: FfiConverterOptionInt64.read(from: &buf)
         )
     }
 
@@ -5199,6 +5205,8 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
         FfiConverterOptionUInt64.write(value.forkedAtSeq, into: &buf)
         FfiConverterOptionString.write(value.acpAgentId, into: &buf)
         FfiConverterBool.write(value.hasPendingAsyncWork, into: &buf)
+        FfiConverterOptionTypeAgentWaitingSummary.write(value.waitingOn, into: &buf)
+        FfiConverterOptionInt64.write(value.foregroundStartedAtMs, into: &buf)
     }
 }
 
@@ -5215,6 +5223,68 @@ public func FfiConverterTypeAgentSummary_lift(_ buf: RustBuffer) throws -> Agent
 #endif
 public func FfiConverterTypeAgentSummary_lower(_ value: AgentSummary) -> RustBuffer {
     return FfiConverterTypeAgentSummary.lower(value)
+}
+
+
+public struct AgentWaitingSummary: Equatable, Hashable {
+    public var timers: UInt32
+    public var subagents: UInt32
+    public var backgroundTasks: UInt32
+    public var goals: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(timers: UInt32, subagents: UInt32, backgroundTasks: UInt32, goals: UInt32) {
+        self.timers = timers
+        self.subagents = subagents
+        self.backgroundTasks = backgroundTasks
+        self.goals = goals
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AgentWaitingSummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAgentWaitingSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AgentWaitingSummary {
+        return
+            try AgentWaitingSummary(
+                timers: FfiConverterUInt32.read(from: &buf), 
+                subagents: FfiConverterUInt32.read(from: &buf), 
+                backgroundTasks: FfiConverterUInt32.read(from: &buf), 
+                goals: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AgentWaitingSummary, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.timers, into: &buf)
+        FfiConverterUInt32.write(value.subagents, into: &buf)
+        FfiConverterUInt32.write(value.backgroundTasks, into: &buf)
+        FfiConverterUInt32.write(value.goals, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAgentWaitingSummary_lift(_ buf: RustBuffer) throws -> AgentWaitingSummary {
+    return try FfiConverterTypeAgentWaitingSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAgentWaitingSummary_lower(_ value: AgentWaitingSummary) -> RustBuffer {
+    return FfiConverterTypeAgentWaitingSummary.lower(value)
 }
 
 
@@ -5876,10 +5946,12 @@ public struct FfiAgentCard: Equatable, Hashable {
     public var isForegroundRunning: Bool
     public var isBackgroundWaiting: Bool
     public var supportsFastMode: Bool
+    public var waitingOn: FfiAgentWaitingSummary?
+    public var foregroundStartedAtMs: Int64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, hasRunningSubagents: Bool, hasPendingAsyncWork: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, lastHumanPromptAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt], labels: [String: String], isPersonalRouter: Bool, isForegroundRunning: Bool = false, isBackgroundWaiting: Bool = false, supportsFastMode: Bool = false) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, hasRunningSubagents: Bool, hasPendingAsyncWork: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, lastHumanPromptAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt], labels: [String: String], isPersonalRouter: Bool, isForegroundRunning: Bool = false, isBackgroundWaiting: Bool = false, supportsFastMode: Bool = false, waitingOn: FfiAgentWaitingSummary? = nil, foregroundStartedAtMs: Int64? = nil) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -5921,6 +5993,8 @@ public struct FfiAgentCard: Equatable, Hashable {
         self.isForegroundRunning = isForegroundRunning
         self.isBackgroundWaiting = isBackgroundWaiting
         self.supportsFastMode = supportsFastMode
+        self.waitingOn = waitingOn
+        self.foregroundStartedAtMs = foregroundStartedAtMs
     }
 
     
@@ -5979,7 +6053,9 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
                 isPersonalRouter: FfiConverterBool.read(from: &buf), 
                 isForegroundRunning: FfiConverterBool.read(from: &buf), 
                 isBackgroundWaiting: FfiConverterBool.read(from: &buf), 
-                supportsFastMode: FfiConverterBool.read(from: &buf)
+                supportsFastMode: FfiConverterBool.read(from: &buf), 
+                waitingOn: FfiConverterOptionTypeFfiAgentWaitingSummary.read(from: &buf), 
+                foregroundStartedAtMs: FfiConverterOptionInt64.read(from: &buf)
         )
     }
 
@@ -6025,6 +6101,8 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isForegroundRunning, into: &buf)
         FfiConverterBool.write(value.isBackgroundWaiting, into: &buf)
         FfiConverterBool.write(value.supportsFastMode, into: &buf)
+        FfiConverterOptionTypeFfiAgentWaitingSummary.write(value.waitingOn, into: &buf)
+        FfiConverterOptionInt64.write(value.foregroundStartedAtMs, into: &buf)
     }
 }
 
@@ -6679,6 +6757,68 @@ public func FfiConverterTypeFfiAgentTimelineDelta_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeFfiAgentTimelineDelta_lower(_ value: FfiAgentTimelineDelta) -> RustBuffer {
     return FfiConverterTypeFfiAgentTimelineDelta.lower(value)
+}
+
+
+public struct FfiAgentWaitingSummary: Equatable, Hashable {
+    public var timers: UInt32
+    public var subagents: UInt32
+    public var backgroundTasks: UInt32
+    public var goals: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(timers: UInt32, subagents: UInt32, backgroundTasks: UInt32, goals: UInt32) {
+        self.timers = timers
+        self.subagents = subagents
+        self.backgroundTasks = backgroundTasks
+        self.goals = goals
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiAgentWaitingSummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentWaitingSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentWaitingSummary {
+        return
+            try FfiAgentWaitingSummary(
+                timers: FfiConverterUInt32.read(from: &buf), 
+                subagents: FfiConverterUInt32.read(from: &buf), 
+                backgroundTasks: FfiConverterUInt32.read(from: &buf), 
+                goals: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAgentWaitingSummary, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.timers, into: &buf)
+        FfiConverterUInt32.write(value.subagents, into: &buf)
+        FfiConverterUInt32.write(value.backgroundTasks, into: &buf)
+        FfiConverterUInt32.write(value.goals, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentWaitingSummary_lift(_ buf: RustBuffer) throws -> FfiAgentWaitingSummary {
+    return try FfiConverterTypeFfiAgentWaitingSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentWaitingSummary_lower(_ value: FfiAgentWaitingSummary) -> RustBuffer {
+    return FfiConverterTypeFfiAgentWaitingSummary.lower(value)
 }
 
 
@@ -16949,10 +17089,11 @@ public struct FfiStageTurn: Equatable, Hashable {
     public var forkUpToSeq: UInt64?
     public var footerReplyText: String?
     public var effectiveWorkDurationMs: Int64?
+    public var trailingActivityStartedAtMs: Int64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(key: String, turnIndex: UInt32, anchorSeq: UInt64, userPrompt: FfiTimelineItem?, agentMessage: FfiTimelineItem?, isCompactionCommand: Bool, foldedSteps: [FfiTimelineItem], workCounts: FfiTurnWorkCounts, workSummaryLabel: String, workSummaryLiveLabel: String, workSummaryLiveDetail: String?, workSummaryIncludesFailure: Bool, thoughtDurationMs: Int64?, workDurationMs: Int64?, turnDurationMs: Int64?, terminalReply: FfiTimelineItem?, lastAssistantReply: FfiTimelineItem?, notices: [FfiTimelineItem], compactions: [FfiTurnCompactionItem], liveSegments: [FfiTurnLiveSegment], turnDiffs: [FfiTurnFileDiffSummary], hasError: Bool, hasUnrecoveredError: Bool, hasActiveItem: Bool, startedAtMs: Int64?, completedAtMs: Int64?, latestActivityMs: Int64?, latestVisibleProgressMs: Int64?, foldHint: FfiTurnFoldHint? = nil, displaySegments: [FfiTurnLiveSegment]? = nil, hasVisibleBody: Bool = false, forkUpToSeq: UInt64? = nil, footerReplyText: String? = nil, effectiveWorkDurationMs: Int64? = nil) {
+    public init(key: String, turnIndex: UInt32, anchorSeq: UInt64, userPrompt: FfiTimelineItem?, agentMessage: FfiTimelineItem?, isCompactionCommand: Bool, foldedSteps: [FfiTimelineItem], workCounts: FfiTurnWorkCounts, workSummaryLabel: String, workSummaryLiveLabel: String, workSummaryLiveDetail: String?, workSummaryIncludesFailure: Bool, thoughtDurationMs: Int64?, workDurationMs: Int64?, turnDurationMs: Int64?, terminalReply: FfiTimelineItem?, lastAssistantReply: FfiTimelineItem?, notices: [FfiTimelineItem], compactions: [FfiTurnCompactionItem], liveSegments: [FfiTurnLiveSegment], turnDiffs: [FfiTurnFileDiffSummary], hasError: Bool, hasUnrecoveredError: Bool, hasActiveItem: Bool, startedAtMs: Int64?, completedAtMs: Int64?, latestActivityMs: Int64?, latestVisibleProgressMs: Int64?, foldHint: FfiTurnFoldHint? = nil, displaySegments: [FfiTurnLiveSegment]? = nil, hasVisibleBody: Bool = false, forkUpToSeq: UInt64? = nil, footerReplyText: String? = nil, effectiveWorkDurationMs: Int64? = nil, trailingActivityStartedAtMs: Int64? = nil) {
         self.key = key
         self.turnIndex = turnIndex
         self.anchorSeq = anchorSeq
@@ -16987,6 +17128,7 @@ public struct FfiStageTurn: Equatable, Hashable {
         self.forkUpToSeq = forkUpToSeq
         self.footerReplyText = footerReplyText
         self.effectiveWorkDurationMs = effectiveWorkDurationMs
+        self.trailingActivityStartedAtMs = trailingActivityStartedAtMs
     }
 
     
@@ -17038,7 +17180,8 @@ public struct FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer {
                 hasVisibleBody: FfiConverterBool.read(from: &buf), 
                 forkUpToSeq: FfiConverterOptionUInt64.read(from: &buf), 
                 footerReplyText: FfiConverterOptionString.read(from: &buf), 
-                effectiveWorkDurationMs: FfiConverterOptionInt64.read(from: &buf)
+                effectiveWorkDurationMs: FfiConverterOptionInt64.read(from: &buf), 
+                trailingActivityStartedAtMs: FfiConverterOptionInt64.read(from: &buf)
         )
     }
 
@@ -17077,6 +17220,7 @@ public struct FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer {
         FfiConverterOptionUInt64.write(value.forkUpToSeq, into: &buf)
         FfiConverterOptionString.write(value.footerReplyText, into: &buf)
         FfiConverterOptionInt64.write(value.effectiveWorkDurationMs, into: &buf)
+        FfiConverterOptionInt64.write(value.trailingActivityStartedAtMs, into: &buf)
     }
 }
 
@@ -32161,6 +32305,30 @@ fileprivate struct FfiConverterOptionTypeAgentSummary: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeAgentWaitingSummary: FfiConverterRustBuffer {
+    typealias SwiftType = AgentWaitingSummary?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAgentWaitingSummary.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAgentWaitingSummary.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiAgentCard: FfiConverterRustBuffer {
     typealias SwiftType = FfiAgentCard?
 
@@ -32177,6 +32345,30 @@ fileprivate struct FfiConverterOptionTypeFfiAgentCard: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiAgentCard.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiAgentWaitingSummary: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentWaitingSummary?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiAgentWaitingSummary.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiAgentWaitingSummary.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

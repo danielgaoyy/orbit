@@ -483,6 +483,82 @@ pub struct ProviderModelCatalog {
     pub configured_default_effort: Option<ReasoningEffort>,
 }
 
+fn wire_is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Authoritative structured breakdown of asynchronous dependencies keeping a session waiting
+/// (strictly separated from foreground model execution and notification debounce windows).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWaitingSummary {
+    /// Armed conditional timers or provider-internal schedule timers.
+    #[serde(default, skip_serializing_if = "wire_is_zero_u32")]
+    pub timers: u32,
+    /// Active owned subagents (managed descendants, running provider subagents, or owned
+    /// non-cyclic finish subscriptions, deduplicated by target).
+    #[serde(default, skip_serializing_if = "wire_is_zero_u32")]
+    pub subagents: u32,
+    /// Active non-timer blocking background commands / tasks (e.g. background shell builds).
+    #[serde(default, skip_serializing_if = "wire_is_zero_u32")]
+    pub background_tasks: u32,
+    /// Active autonomous Goal runs (`Running` or `Verifying`).
+    #[serde(default, skip_serializing_if = "wire_is_zero_u32")]
+    pub goals: u32,
+}
+
+impl AgentWaitingSummary {
+    pub const fn is_empty(&self) -> bool {
+        self.timers == 0 && self.subagents == 0 && self.background_tasks == 0 && self.goals == 0
+    }
+
+    pub const fn is_timer_only(&self) -> bool {
+        self.timers > 0 && self.subagents == 0 && self.background_tasks == 0 && self.goals == 0
+    }
+
+    pub const fn has_non_timer_work(&self) -> bool {
+        self.subagents > 0 || self.background_tasks > 0 || self.goals > 0
+    }
+
+    /// Concise English waiting summary (e.g. `"Waiting for 1 timer"`, `"Waiting for 2 subagents"`,
+    /// `"Waiting for 1 timer, 2 subagents"`). Returns `None` when empty.
+    pub fn waiting_label(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if self.subagents > 0 {
+            parts.push(if self.subagents == 1 {
+                "1 subagent".to_string()
+            } else {
+                format!("{} subagents", self.subagents)
+            });
+        }
+        if self.background_tasks > 0 {
+            parts.push(if self.background_tasks == 1 {
+                "1 background task".to_string()
+            } else {
+                format!("{} background tasks", self.background_tasks)
+            });
+        }
+        if self.timers > 0 {
+            parts.push(if self.timers == 1 {
+                "1 timer".to_string()
+            } else {
+                format!("{} timers", self.timers)
+            });
+        }
+        if self.goals > 0 {
+            parts.push(if self.goals == 1 {
+                "1 goal".to_string()
+            } else {
+                format!("{} goals", self.goals)
+            });
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("Waiting for {}", parts.join(", ")))
+        }
+    }
+}
+
 /// Strict algebraic lifecycle state machine for a managed agent session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -553,6 +629,48 @@ impl AgentStatus {
             | AgentStatus::Error { .. }
             | AgentStatus::Closed => false,
         }
+    }
+
+    /// Extracts provider-reported waiting counts from legacy `"waiting:..."` status strings
+    /// (`AutonomousWakeup { source: "waiting:..." }`) so callers have a single parser.
+    pub fn provider_waiting_counts(&self) -> (u32, u32) {
+        let AgentStatus::AutonomousWakeup { source, .. } = self else {
+            return (0, 0);
+        };
+        let Some(rest) = source.trim().strip_prefix("waiting:") else {
+            return (0, 0);
+        };
+        let mut timers: u32 = 0;
+        let mut bg_tasks: u32 = 0;
+        for part in rest.split([',', '+']) {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let count = trimmed
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.parse::<u32>().ok())
+                .unwrap_or(1)
+                .max(1);
+            if trimmed == "timer"
+                || trimmed == "timers"
+                || trimmed.ends_with(" timer")
+                || trimmed.ends_with(" timers")
+            {
+                timers = timers.saturating_add(count);
+            } else {
+                bg_tasks = bg_tasks.saturating_add(count);
+            }
+        }
+        if timers == 0 && bg_tasks == 0 {
+            if self.is_timer_only_waiting() {
+                timers = 1;
+            } else {
+                bg_tasks = 1;
+            }
+        }
+        (timers, bg_tasks)
     }
 }
 
@@ -901,6 +1019,15 @@ pub struct AgentSummary {
     /// or an active handoff grace window) and should not yet be treated as finally settled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_pending_async_work: bool,
+    /// Daemon-authoritative structured breakdown of why the session is currently waiting
+    /// (timers, subagents, blocking background tasks, active goals), strictly excluding
+    /// notification debounce grace windows. `None` when no real async dependency is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<AgentWaitingSummary>,
+    /// Daemon-authoritative Unix timestamp (ms) when the current foreground execution began
+    /// (populated only while foreground is actively busy; `None` when idle/waiting/closed/error).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_started_at_ms: Option<i64>,
 }
 
 impl AgentSummary {
@@ -6065,6 +6192,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             },
             to_before_seq: 42,
             events: Vec::new(),
@@ -6248,6 +6377,8 @@ mod tests {
                 forked_at_seq: Some(15),
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             },
             workspace: Some(WorkspaceSummary {
                 workspace_id: "ws_wt".into(),

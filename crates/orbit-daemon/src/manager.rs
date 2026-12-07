@@ -219,6 +219,9 @@ pub(crate) struct PendingAsyncWork {
     pub armed_conditional_timers: bool,
     pub active_goal_run: bool,
     pub provider_background_waiting: bool,
+    /// Structured counts of REAL waiting dependencies (strictly excluding notification grace
+    /// windows so UI waiting badges clear immediately when the last timer/subagent/task/goal ends).
+    pub waiting: orbit_protocol::AgentWaitingSummary,
 }
 
 impl PendingAsyncWork {
@@ -229,6 +232,49 @@ impl PendingAsyncWork {
             || self.armed_conditional_timers
             || self.active_goal_run
             || self.provider_background_waiting
+    }
+
+    pub(crate) const fn waiting_on(&self) -> Option<orbit_protocol::AgentWaitingSummary> {
+        if self.waiting.is_empty() {
+            None
+        } else {
+            Some(self.waiting)
+        }
+    }
+}
+
+/// Atomic single-lock cache pairing `has_pending_async_work` and structured `waiting_on` per agent
+/// so concurrent writers and WebSocket broadcast readers never observe a torn `(false, Some(...))`
+/// state while preserving valid notification-grace `(true, None)` snapshots.
+#[derive(Debug, Default)]
+struct AsyncWorkCache {
+    pending: std::collections::HashSet<String>,
+    waiting: HashMap<String, orbit_protocol::AgentWaitingSummary>,
+}
+
+impl AsyncWorkCache {
+    fn sync(
+        &mut self,
+        agent_id: &str,
+        pending: bool,
+        waiting: Option<orbit_protocol::AgentWaitingSummary>,
+    ) -> bool {
+        let normalized_waiting = waiting.filter(|w| !w.is_empty());
+        let effective_pending = pending || normalized_waiting.is_some();
+        let pending_changed = if effective_pending {
+            self.pending.insert(agent_id.to_string())
+        } else {
+            self.pending.remove(agent_id)
+        };
+        let waiting_changed = match normalized_waiting {
+            Some(w) => self.waiting.insert(agent_id.to_string(), w) != Some(w),
+            None => self.waiting.remove(agent_id).is_some(),
+        };
+        pending_changed || waiting_changed
+    }
+
+    fn clear(&mut self, agent_id: &str) -> bool {
+        self.sync(agent_id, false, None)
     }
 }
 
@@ -2746,10 +2792,11 @@ pub struct AgentOrchestrator {
     deferred_finish_agents: Arc<std::sync::Mutex<HashMap<String, DeferredFinishState>>>,
     /// Monotonic generation counter for `deferred_finish_agents` grace timers.
     deferred_finish_gen_counter: AtomicU64,
-    /// Fast in-memory mirror of agents that currently have pending async work (or are inside the
-    /// deferred-settlement grace window), preventing unrelated `AgentUpdated` broadcasts (e.g.
-    /// auto-naming, pin, seq bumps) from flickering `has_pending_async_work` back to `false`.
-    pending_async_agents: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Atomic in-memory mirror of `(has_pending_async_work, waiting_on)` per agent.
+    /// Published and read under ONE mutex so concurrent status transitions and WebSocket
+    /// broadcasts never observe a torn `(false, Some(...))` pair, while preserving valid
+    /// notification-grace-window `(true, None)` snapshots.
+    async_work_cache: Arc<std::sync::Mutex<AsyncWorkCache>>,
     #[cfg(test)]
     deferred_settlement_grace_override: std::sync::Mutex<Option<Duration>>,
     /// Agents created with an initial prompt that has not yet been dispatched to a driver,
@@ -2937,7 +2984,7 @@ impl AgentOrchestrator {
             suppress_auto_drain: RwLock::new(std::collections::HashSet::new()),
             deferred_finish_agents: Arc::new(std::sync::Mutex::new(HashMap::new())),
             deferred_finish_gen_counter: AtomicU64::new(1),
-            pending_async_agents: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            async_work_cache: Arc::new(std::sync::Mutex::new(AsyncWorkCache::default())),
             #[cfg(test)]
             deferred_settlement_grace_override: std::sync::Mutex::new(None),
             pending_initial_prompt_agents: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -3357,39 +3404,80 @@ impl AgentOrchestrator {
             .collect()
     }
 
-    fn sync_pending_async_cache(&self, agent_id: &str, pending: bool) -> bool {
-        let mut guard = self
-            .pending_async_agents
+    fn sync_async_work_cache(
+        &self,
+        agent_id: &str,
+        pending: bool,
+        waiting: Option<orbit_protocol::AgentWaitingSummary>,
+    ) -> bool {
+        self.async_work_cache
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if pending {
-            guard.insert(agent_id.to_string())
-        } else {
-            guard.remove(agent_id)
-        }
+            .unwrap_or_else(|p| p.into_inner())
+            .sync(agent_id, pending, waiting)
     }
 
-    /// Fast O(1) lookup for WebSocket / non-status `AgentUpdated` broadcasts so unrelated updates
-    /// (auto-naming, pin, seq bumps) never flicker `has_pending_async_work` back to `false`.
-    pub fn cached_has_pending_async_work(&self, agent: &AgentSummary) -> bool {
+    /// Atomic O(1) snapshot of `(has_pending_async_work, waiting_on)` under a single lock so
+    /// unrelated `AgentUpdated` broadcasts (auto-naming, pin, seq bumps) never observe a torn
+    /// `(false, Some(...))` pair while still preserving valid grace-window `(true, None)` states.
+    pub fn cached_async_work_snapshot(
+        &self,
+        agent: &AgentSummary,
+    ) -> (bool, Option<orbit_protocol::AgentWaitingSummary>) {
         if agent.archived_at.is_some()
             || matches!(
                 agent.status,
                 AgentStatus::Closed | AgentStatus::Error { .. }
             )
         {
-            return false;
+            return (false, None);
         }
-        if agent.status.is_background_waiting() {
-            return true;
-        }
-        if self.is_in_deferred_grace(&agent.agent_id) {
-            return true;
-        }
-        self.pending_async_agents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&agent.agent_id)
+        let in_grace = self.is_in_deferred_grace(&agent.agent_id);
+        let (cached_pending, cached_waiting) = {
+            let guard = self
+                .async_work_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.pending.contains(&agent.agent_id),
+                guard
+                    .waiting
+                    .get(&agent.agent_id)
+                    .copied()
+                    .filter(|w| !w.is_empty()),
+            )
+        };
+        let waiting_on = cached_waiting.or_else(|| {
+            if agent.status.is_background_waiting() {
+                let (timers, background_tasks) = agent.status.provider_waiting_counts();
+                let w = orbit_protocol::AgentWaitingSummary {
+                    timers,
+                    subagents: 0,
+                    background_tasks,
+                    goals: 0,
+                };
+                (!w.is_empty()).then_some(w)
+            } else {
+                None
+            }
+        });
+        let has_pending = agent.status.is_background_waiting()
+            || in_grace
+            || cached_pending
+            || waiting_on.is_some();
+        (has_pending, waiting_on)
+    }
+
+    /// Fast O(1) lookup for structured `waiting_on` via the atomic async-work snapshot.
+    pub fn cached_waiting_on(
+        &self,
+        agent: &AgentSummary,
+    ) -> Option<orbit_protocol::AgentWaitingSummary> {
+        self.cached_async_work_snapshot(agent).1
+    }
+
+    /// Fast O(1) lookup for `has_pending_async_work` via the atomic async-work snapshot.
+    pub fn cached_has_pending_async_work(&self, agent: &AgentSummary) -> bool {
+        self.cached_async_work_snapshot(agent).0
     }
 
     const MAX_ASYNC_WORK_DEPTH: usize = 8;
@@ -3418,7 +3506,17 @@ impl AgentOrchestrator {
         agent_id: &str,
         status: &AgentStatus,
     ) -> bool {
+        if matches!(status, AgentStatus::Closed | AgentStatus::Error { .. }) {
+            return false;
+        }
         if status.is_background_waiting() {
+            return true;
+        }
+        if store
+            .list_open_provider_bg_tasks(agent_id)
+            .map(|tasks| !tasks.is_empty())
+            .unwrap_or(false)
+        {
             return true;
         }
         if store
@@ -3717,6 +3815,148 @@ impl AgentOrchestrator {
         Self::compute_pending_async_work_in_store_for_host(store, agent_id, status, None, None)
     }
 
+    fn count_active_subagents_without_grace(
+        store: &OrbitStore,
+        agent_id: &str,
+        self_host_id: Option<&str>,
+    ) -> u32 {
+        let mut active_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(children) = store.list_agents_filtered(None, false, true, Some(agent_id)) {
+            for child in children {
+                if child.archived_at.is_some()
+                    || matches!(
+                        child.status,
+                        AgentStatus::Closed | AgentStatus::Error { .. }
+                    )
+                {
+                    continue;
+                }
+                let mut path = std::collections::HashSet::new();
+                path.insert(agent_id.to_string());
+                path.insert(child.agent_id.clone());
+                let mut steps = 0usize;
+                let active = child.status.is_foreground_busy()
+                    || matches!(child.status, AgentStatus::AwaitingPermission { .. })
+                    || child.status.is_background_waiting()
+                    || Self::node_has_intrinsic_async_work(store, &child.agent_id, &child.status)
+                    || Self::has_owned_non_cyclic_finish_subs_inner(
+                        store,
+                        &child.agent_id,
+                        None,
+                        self_host_id,
+                        &mut path,
+                        &mut steps,
+                        1,
+                    )
+                    || Self::has_active_managed_descendants_inner(
+                        store,
+                        &child.agent_id,
+                        None,
+                        self_host_id,
+                        &mut path,
+                        &mut steps,
+                        1,
+                    );
+                if active {
+                    active_ids.insert(child.agent_id);
+                }
+            }
+        }
+        if let Ok(subs) = store.list_finish_subscriptions_for_caller(agent_id) {
+            for sub in subs {
+                if Self::is_remote_target_host(sub.target_host_id.as_deref(), self_host_id) {
+                    active_ids.insert(format!(
+                        "remote:{}:{}",
+                        sub.target_host_id.as_deref().unwrap_or(""),
+                        sub.child_agent_id
+                    ));
+                    continue;
+                }
+                if sub.child_agent_id == agent_id || active_ids.contains(&sub.child_agent_id) {
+                    continue;
+                }
+                let Ok(Some(child)) = store.get_agent(&sub.child_agent_id) else {
+                    continue;
+                };
+                if child.archived_at.is_some()
+                    || matches!(
+                        child.status,
+                        AgentStatus::Closed | AgentStatus::Error { .. }
+                    )
+                    || !Self::is_owned_local_finish_sub(agent_id, &sub, &child)
+                {
+                    continue;
+                }
+                if child.status.is_foreground_busy()
+                    || matches!(child.status, AgentStatus::AwaitingPermission { .. })
+                    || child.status.is_background_waiting()
+                {
+                    active_ids.insert(child.agent_id);
+                    continue;
+                }
+                let mut path = std::collections::HashSet::new();
+                path.insert(agent_id.to_string());
+                path.insert(child.agent_id.clone());
+                let mut steps = 0usize;
+                let child_own_work =
+                    Self::node_has_intrinsic_async_work(store, &child.agent_id, &child.status)
+                        || Self::has_active_managed_descendants_inner(
+                            store,
+                            &child.agent_id,
+                            None,
+                            self_host_id,
+                            &mut path,
+                            &mut steps,
+                            1,
+                        );
+                let child_pending = if child_own_work {
+                    true
+                } else {
+                    let child_subs = store
+                        .list_finish_subscriptions_for_caller(&child.agent_id)
+                        .unwrap_or_default();
+                    let child_has_any_owned_sub = child_subs.iter().any(|cs| {
+                        if Self::is_remote_target_host(cs.target_host_id.as_deref(), self_host_id) {
+                            return true;
+                        }
+                        if cs.child_agent_id == child.agent_id {
+                            return false;
+                        }
+                        store
+                            .get_agent(&cs.child_agent_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|gc| {
+                                gc.archived_at.is_none()
+                                    && !matches!(
+                                        gc.status,
+                                        AgentStatus::Closed | AgentStatus::Error { .. }
+                                    )
+                                    && Self::is_owned_local_finish_sub(&child.agent_id, cs, &gc)
+                            })
+                    });
+                    if !child_has_any_owned_sub {
+                        true
+                    } else {
+                        Self::has_owned_non_cyclic_finish_subs_inner(
+                            store,
+                            &child.agent_id,
+                            None,
+                            self_host_id,
+                            &mut path,
+                            &mut steps,
+                            1,
+                        )
+                    }
+                };
+                if child_pending {
+                    active_ids.insert(child.agent_id);
+                }
+            }
+        }
+        active_ids.len() as u32
+    }
+
     pub(crate) fn compute_pending_async_work_in_store_for_host(
         store: &OrbitStore,
         agent_id: &str,
@@ -3724,20 +3964,30 @@ impl AgentOrchestrator {
         grace_agents: Option<&std::collections::HashSet<String>>,
         self_host_id: Option<&str>,
     ) -> PendingAsyncWork {
-        let provider_background_waiting = status.is_background_waiting();
+        let open_bg_tasks = if matches!(status, AgentStatus::Closed | AgentStatus::Error { .. }) {
+            Vec::new()
+        } else {
+            store
+                .list_open_provider_bg_tasks(agent_id)
+                .unwrap_or_default()
+        };
+        let status_bg_waiting = status.is_background_waiting();
+        let provider_background_waiting = status_bg_waiting || !open_bg_tasks.is_empty();
         let active_managed_subagents = Self::has_active_managed_descendants_in_store_with_grace(
             store,
             agent_id,
             grace_agents,
             self_host_id,
         );
-        let active_provider_subagents = store
+        let running_provider_subagents_count = store
             .list_provider_subagents(agent_id)
             .map(|subs| {
                 subs.into_iter()
-                    .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running)
+                    .filter(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running)
+                    .count() as u32
             })
-            .unwrap_or(false);
+            .unwrap_or(0);
+        let active_provider_subagents = running_provider_subagents_count > 0;
         let mut sub_path = std::collections::HashSet::new();
         sub_path.insert(agent_id.to_string());
         let mut sub_steps = 0usize;
@@ -3750,10 +4000,11 @@ impl AgentOrchestrator {
             &mut sub_steps,
             0,
         );
-        let armed_conditional_timers = store
+        let armed_timers_count = store
             .list_armed_conditional_timers(Some(agent_id))
-            .map(|timers| !timers.is_empty())
-            .unwrap_or(false);
+            .map(|timers| timers.len() as u32)
+            .unwrap_or(0);
+        let armed_conditional_timers = armed_timers_count > 0;
         let active_goal_run = store
             .get_active_goal_for_agent(agent_id)
             .ok()
@@ -3764,6 +4015,45 @@ impl AgentOrchestrator {
                     orbit_protocol::GoalStatus::Running | orbit_protocol::GoalStatus::Verifying
                 )
             });
+
+        // Structured waiting counts (pure real dependencies; strictly excludes grace windows).
+        let open_bg_timers = open_bg_tasks
+            .iter()
+            .filter(|(_, kind)| kind == "timer")
+            .count() as u32;
+        let open_bg_non_timer = open_bg_tasks
+            .iter()
+            .filter(|(_, kind)| kind != "timer")
+            .count() as u32;
+        let (prov_timers, prov_bg) = if status_bg_waiting {
+            status.provider_waiting_counts()
+        } else {
+            (0, 0)
+        };
+        let prov_total = prov_timers.saturating_add(prov_bg);
+        let open_bg_total = open_bg_timers.saturating_add(open_bg_non_timer);
+        let (provider_timers, provider_bg_tasks) = if prov_total > open_bg_total {
+            let extra = prov_total - open_bg_total;
+            if prov_bg == 0 && prov_timers > 0 {
+                (open_bg_timers.saturating_add(extra), open_bg_non_timer)
+            } else {
+                (open_bg_timers, open_bg_non_timer.saturating_add(extra))
+            }
+        } else {
+            (open_bg_timers, open_bg_non_timer)
+        };
+        let managed_and_sub_count = if active_managed_subagents || pending_finish_subscriptions {
+            Self::count_active_subagents_without_grace(store, agent_id, self_host_id)
+        } else {
+            0
+        };
+        let waiting = orbit_protocol::AgentWaitingSummary {
+            timers: armed_timers_count.saturating_add(provider_timers),
+            subagents: managed_and_sub_count.saturating_add(running_provider_subagents_count),
+            background_tasks: provider_bg_tasks,
+            goals: u32::from(active_goal_run),
+        };
+
         PendingAsyncWork {
             active_managed_subagents,
             active_provider_subagents,
@@ -3771,6 +4061,7 @@ impl AgentOrchestrator {
             armed_conditional_timers,
             active_goal_run,
             provider_background_waiting,
+            waiting,
         }
     }
 
@@ -3866,8 +4157,9 @@ impl AgentOrchestrator {
         }
     }
 
-    /// Authoritatively populate `has_pending_async_work` on a batch of `AgentSummary` records
-    /// (used by `ListAgents` / snapshot queries) and sync the fast in-memory cache.
+    /// Authoritatively populate `has_pending_async_work` and structured `waiting_on` on a batch of
+    /// `AgentSummary` records (used by `ListAgents` / snapshot queries) and sync the fast
+    /// in-memory caches.
     pub async fn enrich_agent_summaries_async_work(
         &self,
         mut agents: Vec<AgentSummary>,
@@ -3877,36 +4169,36 @@ impl AgentOrchestrator {
         }
         let deferred_grace_ids = self.active_deferred_grace_ids();
         let store = Arc::clone(&self.store);
-        let pending_cache = Arc::clone(&self.pending_async_agents);
+        let async_cache = Arc::clone(&self.async_work_cache);
         let self_host_id = self.host_id.clone();
         tokio::task::spawn_blocking(move || {
-            let mut updates: Vec<(String, bool)> = Vec::with_capacity(agents.len());
+            let mut updates: Vec<(String, bool, Option<orbit_protocol::AgentWaitingSummary>)> =
+                Vec::with_capacity(agents.len());
             for ag in &mut agents {
-                let pending = if ag.archived_at.is_some()
+                let (pending, waiting_on) = if ag.archived_at.is_some()
                     || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
                 {
-                    false
+                    (false, None)
                 } else {
-                    deferred_grace_ids.contains(&ag.agent_id)
-                        || Self::compute_pending_async_work_in_store_for_host(
-                            &store,
-                            &ag.agent_id,
-                            &ag.status,
-                            Some(&deferred_grace_ids),
-                            Some(&self_host_id),
-                        )
-                        .any()
+                    let work = Self::compute_pending_async_work_in_store_for_host(
+                        &store,
+                        &ag.agent_id,
+                        &ag.status,
+                        Some(&deferred_grace_ids),
+                        Some(&self_host_id),
+                    );
+                    (
+                        deferred_grace_ids.contains(&ag.agent_id) || work.any(),
+                        work.waiting_on(),
+                    )
                 };
                 ag.has_pending_async_work = pending;
-                updates.push((ag.agent_id.clone(), pending));
+                ag.waiting_on = waiting_on;
+                updates.push((ag.agent_id.clone(), pending, waiting_on));
             }
-            let mut guard = pending_cache.lock().unwrap_or_else(|p| p.into_inner());
-            for (aid, pending) in updates {
-                if pending {
-                    guard.insert(aid);
-                } else {
-                    guard.remove(&aid);
-                }
+            let mut guard = async_cache.lock().unwrap_or_else(|p| p.into_inner());
+            for (aid, pending, waiting_on) in updates {
+                guard.sync(&aid, pending, waiting_on);
             }
             agents
         })
@@ -3914,8 +4206,8 @@ impl AgentOrchestrator {
         .unwrap_or_default()
     }
 
-    /// Recompute `has_pending_async_work` for `agent_id`, sync cache, and broadcast an
-    /// `AgentUpdated` snapshot so clients immediately see pending async work start or clear.
+    /// Recompute `has_pending_async_work` and `waiting_on` for `agent_id`, sync caches, and
+    /// broadcast an `AgentUpdated` snapshot when either field changed.
     pub(crate) async fn refresh_agent_async_work_flag(&self, agent_id: &str) {
         let aid = agent_id.to_string();
         let grace_ids = self.active_deferred_grace_ids();
@@ -3924,37 +4216,38 @@ impl AgentOrchestrator {
         if let Ok(Some(ag)) = self
             .with_store(move |s| {
                 let mut ag = s.get_agent(&aid).ok().flatten()?;
-                let pending = if ag.archived_at.is_some()
+                let (pending, waiting_on) = if ag.archived_at.is_some()
                     || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
                 {
-                    false
+                    (false, None)
                 } else {
-                    in_grace
-                        || Self::compute_pending_async_work_in_store_for_host(
-                            s,
-                            &aid,
-                            &ag.status,
-                            Some(&grace_ids),
-                            Some(&self_host_id),
-                        )
-                        .any()
+                    let work = Self::compute_pending_async_work_in_store_for_host(
+                        s,
+                        &aid,
+                        &ag.status,
+                        Some(&grace_ids),
+                        Some(&self_host_id),
+                    );
+                    (in_grace || work.any(), work.waiting_on())
                 };
                 ag.has_pending_async_work = pending;
+                ag.waiting_on = waiting_on;
                 Some(ag)
             })
             .await
         {
             let pending = ag.has_pending_async_work;
-            if self.sync_pending_async_cache(agent_id, pending) {
+            let waiting = ag.waiting_on;
+            if self.sync_async_work_cache(agent_id, pending, waiting) {
                 let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
             }
         }
     }
 
-    /// Rebuilds in-memory `pending_async_agents` and `deferred_finish_agents` after a daemon
-    /// restart / hot upgrade so surviving subagents, finish subscriptions, armed timers, active
-    /// goals, or provider `waiting:*` tasks still settle cleanly with `AttentionState::Finished`
-    /// and `DaemonBroadcast::SessionSettled` once they complete.
+    /// Rebuilds in-memory `pending_async_agents`, `cached_waiting_on`, and `deferred_finish_agents`
+    /// after a daemon restart / hot upgrade so surviving subagents, finish subscriptions, armed
+    /// timers, active goals, or provider `waiting:*` tasks still settle cleanly with
+    /// `AttentionState::Finished` and `DaemonBroadcast::SessionSettled` once they complete.
     pub async fn recover_deferred_settlement_state(&self) {
         let self_host_id = self.host_id.clone();
         let recovered = self
@@ -3969,30 +4262,29 @@ impl AgentOrchestrator {
                     {
                         continue;
                     }
-                    let has_pending = Self::compute_pending_async_work_in_store_for_host(
+                    let work = Self::compute_pending_async_work_in_store_for_host(
                         s,
                         &ag.agent_id,
                         &ag.status,
                         None,
                         Some(&self_host_id),
-                    )
-                    .any();
-                    if !has_pending {
+                    );
+                    if !work.any() {
                         continue;
                     }
                     let should_defer = !ag.background
                         && ag.attention == AttentionState::None
                         && ((matches!(ag.status, AgentStatus::Idle) && ag.latest_seq > 0)
                             || ag.status.is_background_waiting());
-                    out.push((ag.agent_id, should_defer));
+                    out.push((ag.agent_id, should_defer, work.waiting_on()));
                 }
                 out
             })
             .await
             .unwrap_or_default();
 
-        for (agent_id, should_defer) in recovered {
-            self.sync_pending_async_cache(&agent_id, true);
+        for (agent_id, should_defer, waiting_on) in recovered {
+            self.sync_async_work_cache(&agent_id, true, waiting_on);
             if should_defer {
                 self.mark_deferred_finish(&agent_id);
             }
@@ -4052,15 +4344,15 @@ impl AgentOrchestrator {
                     Some(&self_host_id),
                 );
                 let has_queued = s.peek_next_queued_prompt(&aid).ok().flatten().is_some();
-                Some((ag, pending.any(), has_queued))
+                Some((ag, pending.any(), pending.waiting_on(), has_queued))
             })
             .await
             .ok()
             .flatten();
 
-        let Some((mut ag, still_pending, has_queued)) = snapshot else {
+        let Some((mut ag, still_pending, waiting_on, has_queued)) = snapshot else {
             self.cancel_deferred_finish(agent_id);
-            self.sync_pending_async_cache(agent_id, false);
+            self.sync_async_work_cache(agent_id, false, None);
             return;
         };
 
@@ -4068,7 +4360,7 @@ impl AgentOrchestrator {
             || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. });
         if is_terminal_or_archived {
             self.cancel_deferred_finish(agent_id);
-            self.sync_pending_async_cache(agent_id, false);
+            self.sync_async_work_cache(agent_id, false, None);
             return;
         }
 
@@ -4085,11 +4377,17 @@ impl AgentOrchestrator {
                 abort.abort();
             }
             ag.has_pending_async_work = true;
-            if self.sync_pending_async_cache(agent_id, true) {
+            ag.waiting_on = waiting_on;
+            if self.sync_async_work_cache(agent_id, true, waiting_on) {
                 let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
             }
             return;
         }
+
+        // All REAL waiting dependencies have settled — record whether `waiting_on` was previously
+        // non-empty and immediately clear it from the atomic cache when staying in grace (or clear
+        // both atomically when not entering grace).
+        ag.waiting_on = None;
 
         let can_arm_grace = !ag.background
             && matches!(ag.status, AgentStatus::Idle)
@@ -4125,7 +4423,7 @@ impl AgentOrchestrator {
                 let hooks = Arc::clone(&self.hooks);
                 let broadcast_tx = self.broadcast_tx.clone();
                 let deferred_map = Arc::clone(&self.deferred_finish_agents);
-                let pending_cache = Arc::clone(&self.pending_async_agents);
+                let async_cache = Arc::clone(&self.async_work_cache);
                 let aid_task = agent_id.to_string();
                 let grace = self.deferred_settlement_grace();
                 let host_id_task = self.host_id.clone();
@@ -4144,7 +4442,7 @@ impl AgentOrchestrator {
 
                     let store_commit = Arc::clone(&store);
                     let deferred_commit = Arc::clone(&deferred_map);
-                    let pending_commit = Arc::clone(&pending_cache);
+                    let async_commit = Arc::clone(&async_cache);
                     let aid_commit = aid_task.clone();
                     let host_id_commit = host_id_task.clone();
                     let commit_outcome = tokio::task::spawn_blocking(move || {
@@ -4154,10 +4452,10 @@ impl AgentOrchestrator {
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .remove(&aid_commit);
-                            pending_commit
+                            async_commit
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
-                                .remove(&aid_commit);
+                                .clear(&aid_commit);
                             return None;
                         };
                         let grace_snapshot: std::collections::HashSet<String> = deferred_commit
@@ -4167,14 +4465,14 @@ impl AgentOrchestrator {
                             .filter(|(k, st)| k.as_str() != aid_commit && st.grace_abort.is_some())
                             .map(|(k, _)| k.clone())
                             .collect();
-                        let still_pending_now = Self::compute_pending_async_work_in_store_for_host(
+                        let work_now = Self::compute_pending_async_work_in_store_for_host(
                             &store_commit,
                             &aid_commit,
                             &ag.status,
                             Some(&grace_snapshot),
                             Some(&host_id_commit),
-                        )
-                        .any();
+                        );
+                        let still_pending_now = work_now.any();
                         let queued_now = store_commit
                             .peek_next_queued_prompt(&aid_commit)
                             .ok()
@@ -4192,15 +4490,20 @@ impl AgentOrchestrator {
                             if let Some(st) = guard.get_mut(&aid_commit) {
                                 st.grace_abort = None;
                             }
+                            async_commit.lock().unwrap_or_else(|p| p.into_inner()).sync(
+                                &aid_commit,
+                                true,
+                                work_now.waiting_on(),
+                            );
                             return None;
                         }
                         guard.remove(&aid_commit);
                         drop(guard);
 
-                        pending_commit
+                        async_commit
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .remove(&aid_commit);
+                            .clear(&aid_commit);
 
                         let is_top_level = !ag.background && ag.parent_agent_id.is_none();
                         let eligible = ag.archived_at.is_none()
@@ -4209,6 +4512,7 @@ impl AgentOrchestrator {
                             && !queued_now
                             && ag.attention == AttentionState::None;
                         ag.has_pending_async_work = false;
+                        ag.waiting_on = None;
                         if !eligible {
                             return Some((ag, false, None));
                         }
@@ -4280,7 +4584,10 @@ impl AgentOrchestrator {
                 {
                     state.grace_abort = Some(abort_handle);
                     drop(guard);
-                    self.sync_pending_async_cache(agent_id, true);
+                    if self.sync_async_work_cache(agent_id, true, None) {
+                        ag.has_pending_async_work = true;
+                        let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+                    }
                     return;
                 }
                 drop(guard);
@@ -4289,9 +4596,12 @@ impl AgentOrchestrator {
             }
 
             // If we are already inside an active grace window, leave `has_pending_async_work = true`
-            // until either reactive wakeup cancels it or the grace timer fires.
+            // and `waiting_on = None` until either reactive wakeup cancels it or the grace timer fires.
             if self.is_in_deferred_grace(agent_id) {
-                self.sync_pending_async_cache(agent_id, true);
+                if self.sync_async_work_cache(agent_id, true, None) {
+                    ag.has_pending_async_work = true;
+                    let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+                }
                 return;
             }
         } else if !matches!(ag.status, AgentStatus::Idle) {
@@ -4299,12 +4609,13 @@ impl AgentOrchestrator {
             self.cancel_deferred_finish(agent_id);
         }
 
-        // No deferred finish pending (or not eligible); clear `has_pending_async_work` and notify
-        // clients (and any parent session) only when the cached flag actually transitioned true -> false.
+        // No deferred finish pending (or not eligible); atomically clear both `has_pending_async_work`
+        // and `waiting_on`, and notify clients (and any parent session) only when changed.
         let parent_to_notify = ag.parent_agent_id.clone();
         let is_now_idle = matches!(ag.status, AgentStatus::Idle);
         ag.has_pending_async_work = false;
-        if self.sync_pending_async_cache(agent_id, false) {
+        ag.waiting_on = None;
+        if self.sync_async_work_cache(agent_id, false, None) {
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
             if is_now_idle && let Some(ref parent_id) = parent_to_notify {
                 if let Some(timers) = self.conditional_timers().await {
@@ -7817,6 +8128,8 @@ impl AgentOrchestrator {
             forked_at_seq: None,
             acp_agent_id,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         let summary_insert = summary.clone();
         let extra_dirs_insert = extra_strs;
@@ -8076,7 +8389,7 @@ impl AgentOrchestrator {
                     }
                     mgr.keep_awake.mark_agent_idle(&ag_id_bg);
                     mgr.cancel_deferred_finish(&ag_id_bg);
-                    mgr.sync_pending_async_cache(&ag_id_bg, false);
+                    mgr.sync_async_work_cache(&ag_id_bg, false, None);
                     let aid_err = ag_id_bg.clone();
                     let err_msg = e.to_string();
                     if let Ok((ev_opt, ag_opt)) = mgr
@@ -8487,6 +8800,8 @@ impl AgentOrchestrator {
             forked_at_seq: None,
             acp_agent_id: source.acp_agent_id.clone(),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         struct ForkInitialPromptEvent {
@@ -8750,7 +9065,7 @@ impl AgentOrchestrator {
                         }
                         mgr.keep_awake.mark_agent_idle(&ag_id_bg);
                         mgr.cancel_deferred_finish(&ag_id_bg);
-                        mgr.sync_pending_async_cache(&ag_id_bg, false);
+                        mgr.sync_async_work_cache(&ag_id_bg, false, None);
                         let aid_err = ag_id_bg.clone();
                         let err_msg = e.to_string();
                         if let Ok((ev_opt, ag_opt)) = mgr
@@ -13532,7 +13847,9 @@ impl AgentOrchestrator {
             let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
             if let Some(mut updated) = updated_opt {
                 let parent_id = updated.parent_agent_id.clone();
-                updated.has_pending_async_work = self.cached_has_pending_async_work(&updated);
+                let (pending, waiting_on) = self.cached_async_work_snapshot(&updated);
+                updated.has_pending_async_work = pending;
+                updated.waiting_on = waiting_on;
                 let _ = self
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(updated));
@@ -17216,7 +17533,7 @@ impl AgentOrchestrator {
                     .send(DaemonBroadcast::ScheduleDeleted(hb_id));
             }
             self.cancel_deferred_finish(agent_id);
-            self.sync_pending_async_cache(agent_id, false);
+            self.sync_async_work_cache(agent_id, false, None);
             self.broadcast_settled_provider_subagents(agent_id, settled_subs)
                 .await;
             if let Some(ref parent_id) = existing.as_ref().and_then(|a| a.parent_agent_id.clone()) {
@@ -17364,7 +17681,7 @@ impl AgentOrchestrator {
 
     pub async fn kill_agent(&self, agent_id: &str) -> anyhow::Result<()> {
         self.cancel_deferred_finish(agent_id);
-        self.sync_pending_async_cache(agent_id, false);
+        self.sync_async_work_cache(agent_id, false, None);
         let _ = self
             .stop_and_wait_driver_with_cleanup(agent_id, PendingGateCleanup::ResolveInTimeline)
             .await;
@@ -17441,7 +17758,7 @@ impl AgentOrchestrator {
                 .send(DaemonBroadcast::ScheduleDeleted(hb_id));
         }
         self.cancel_deferred_finish(agent_id);
-        self.sync_pending_async_cache(agent_id, false);
+        self.sync_async_work_cache(agent_id, false, None);
         if let Some(ref parent_id) = prev_parent_id {
             if let Some(timers) = self.conditional_timers().await {
                 let all_settled = self.are_all_subagents_settled_async(parent_id).await;
@@ -17484,30 +17801,30 @@ impl AgentOrchestrator {
     ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
         let self_host_id = self.host_id.clone();
-        if let Some((mut updated, changed, has_pending_in_store)) = self
+        if let Some((mut updated, changed, has_pending_in_store, waiting_in_store)) = self
             .try_store(move |s| -> anyhow::Result<_> {
                 let Some((updated, changed)) =
                     s.mark_agent_read_seq_with_changed(&aid, seen_seq)?
                 else {
                     return Ok(None);
                 };
-                let pending = if updated.archived_at.is_some()
+                let (pending, waiting_on) = if updated.archived_at.is_some()
                     || matches!(
                         updated.status,
                         AgentStatus::Closed | AgentStatus::Error { .. }
                     ) {
-                    false
+                    (false, None)
                 } else {
-                    Self::compute_pending_async_work_in_store_for_host(
+                    let work = Self::compute_pending_async_work_in_store_for_host(
                         s,
                         &aid,
                         &updated.status,
                         None,
                         Some(&self_host_id),
-                    )
-                    .any()
+                    );
+                    (work.any(), work.waiting_on())
                 };
-                Ok(Some((updated, changed, pending)))
+                Ok(Some((updated, changed, pending, waiting_on)))
             })
             .await?
         {
@@ -17518,9 +17835,10 @@ impl AgentOrchestrator {
                 self.cancel_deferred_finish(agent_id);
             }
             let effective_pending = has_pending_in_store || self.is_in_deferred_grace(agent_id);
-            self.sync_pending_async_cache(agent_id, effective_pending);
+            self.sync_async_work_cache(agent_id, effective_pending, waiting_in_store);
             if changed {
                 updated.has_pending_async_work = effective_pending;
+                updated.waiting_on = waiting_in_store;
                 let _ = self
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(updated));
@@ -19881,7 +20199,7 @@ impl AgentOrchestrator {
         let aid_boot = summary.agent_id.clone();
         let profile_id_boot = summary.profile_id.clone();
         let latest_seq_boot = summary.latest_seq;
-        let status_boot = summary.status.clone();
+        let mut status_boot = summary.status.clone();
         let generated_shim_gen_id = format!("sgen_{}", Uuid::new_v4().simple());
         let generated_shim_gen_boot = generated_shim_gen_id.clone();
         let need_fallback_handoff = explicit_handoff_context.is_none()
@@ -19944,6 +20262,10 @@ impl AgentOrchestrator {
             active_replay_checkpoints: Vec<orbit_store::StoredTurnReplayCheckpoint>,
             extra_checkpoint_tails: HashMap<String, Vec<orbit_store::StoredTurnReplayTailRecord>>,
             store_fallback_handoff: Option<String>,
+            effective_boot_status: AgentStatus,
+            max_settled_shim_seq: u64,
+            active_pending_dispatch_turn_ids: std::collections::HashSet<String>,
+            healed_phantom_broadcast: Option<(TimelineEvent, AgentSummary)>,
         }
         // R16-01 / R16-03 / R17-01 / R18-02 / R18-05 / R19-04: Probe the surviving shim's
         // authoritative `AttachAck` state whenever cold reattach has `driver_deferred_prompts`,
@@ -20126,7 +20448,7 @@ impl AgentOrchestrator {
                         s.ensure_agent_shim_generation(&aid_pre, &gen_fallback_pre)?;
                     let persisted_inst = s.get_agent_shim_instance_id(&aid_pre);
                     let existing_gaps = s.list_unrecovered_turn_frame_gaps(&aid_pre)?;
-                    let settled_ids = s.list_settled_turn_ids(&aid_pre);
+                    let settled_ids = s.try_list_settled_turn_ids(&aid_pre)?;
                     let open_by_turn =
                         s.list_open_streaming_assistant_segments_by_turn(&aid_pre, &eff_gen);
                     let delivered = s
@@ -21044,7 +21366,7 @@ impl AgentOrchestrator {
         let reattach_write_statuses_boot = reattach_write_statuses;
         let reattach_write_statuses_inst = shim_reattach_state.shim_instance_id.clone();
         let boot = self
-            .try_store(move |s| -> anyhow::Result<DriverBootStoreSnapshot> {
+            .try_store(move |s| -> anyhow::Result<Box<DriverBootStoreSnapshot>> {
                 let extra_dir_strs = s.get_agent_extra_dirs(&aid_boot).unwrap_or_default();
                 let profile = profile_id_boot
                     .as_deref()
@@ -21094,9 +21416,43 @@ impl AgentOrchestrator {
                     acked_reconciled_message_ids,
                     active_replay_checkpoints,
                     extra_checkpoint_tails,
+                    max_settled_shim_seq,
+                    active_pending_dispatch_turn_ids,
+                    healed_phantom_broadcast,
                 ) = if reattach_existing_shim {
                     let confirmed_cur = shim_after_seq.filter(|&c| c < u64::MAX).unwrap_or(0);
-                    let settled_turn_ids = s.list_settled_turn_ids(&aid_boot);
+                    // Conditional self-healing for pre-contaminated phantom `Running` sessions left
+                    // behind by an older daemon bug: when the shim has zero unconsumed frames
+                    // (`latest_seq <= confirmed_cur`) AND all 5 mathematical proof conditions hold
+                    // (last two status_changed rows are `Idle@N -> Running(old_turn)@N` on the
+                    // same shim generation, `old_turn` existed before `Idle@N`, zero real activity
+                    // followed `Idle@N`, and no pending prompt dispatch exists), heal back to `Idle`
+                    // BEFORE inferring active turns or spawning the driver. Genuine silent
+                    // long-thinking turns never satisfy these 5 conditions and remain untouched.
+                    let healed_phantom_broadcast = if matches!(status_boot, AgentStatus::Running { .. })
+                        && shim_reattach_boot
+                            .latest_seq
+                            .is_some_and(|latest| latest <= confirmed_cur)
+                        && let Some((phantom_tid, phantom_sseq, healed_ev, healed_ag)) = s
+                            .detect_and_heal_phantom_resurrected_running_turn(
+                                &aid_boot,
+                                &shim_generation_id,
+                            )?
+                    {
+                        tracing::warn!(
+                            agent_id = %aid_boot,
+                            turn_id = %phantom_tid,
+                            shim_seq = phantom_sseq,
+                            "Cold reattach detected phantom resurrected Running turn with zero new frames; atomically healed to Idle"
+                        );
+                        status_boot = AgentStatus::Idle;
+                        Some((healed_ev, healed_ag))
+                    } else {
+                        None
+                    };
+                    let settled_turn_ids = s.try_list_settled_turn_ids(&aid_boot)?;
+                    let max_settled_shim_seq =
+                        s.max_settled_status_shim_seq(&aid_boot, &shim_generation_id)?;
                     let settled_within_cursor = s.list_turns_settled_within_confirmed_cursor(
                         &aid_boot,
                         &shim_generation_id,
@@ -21433,6 +21789,18 @@ impl AgentOrchestrator {
                         });
                     }
 
+                    let mut active_pending_dispatch_turn_ids: std::collections::HashSet<String> =
+                        delivered_with_tails
+                            .iter()
+                            .map(|(d, _)| d.turn_id.clone())
+                            .filter(|t| !t.trim().is_empty())
+                            .collect();
+                    for inf in &in_flight_prompts {
+                        if !inf.turn_id.trim().is_empty() {
+                            active_pending_dispatch_turn_ids.insert(inf.turn_id.clone());
+                        }
+                    }
+
                     // R19-01: NEVER fast-forward `shim_after_seq` past `confirmed_shim_cursor`
                     // using `MAX(source_shim_seq)`! Reattach ALWAYS replays from the true
                     // continuous confirmed cursor (`shim_after_seq`), deduplicating already-
@@ -21455,6 +21823,9 @@ impl AgentOrchestrator {
                         acked_mids,
                         active_checkpoints,
                         extra_tails,
+                        max_settled_shim_seq,
+                        active_pending_dispatch_turn_ids,
+                        healed_phantom_broadcast,
                     )
                 } else {
                     let _ = s.clear_pending_permission_requests_for_agent(&aid_boot);
@@ -21475,6 +21846,9 @@ impl AgentOrchestrator {
                         Vec::new(),
                         Vec::new(),
                         HashMap::new(),
+                        0,
+                        std::collections::HashSet::new(),
+                        None,
                     )
                 };
                 let store_fallback_handoff = if need_fallback_handoff {
@@ -21482,7 +21856,7 @@ impl AgentOrchestrator {
                 } else {
                     None
                 };
-                Ok(DriverBootStoreSnapshot {
+                Ok(Box::new(DriverBootStoreSnapshot {
                     extra_dir_strs,
                     profile,
                     persisted_running_bg_tasks,
@@ -21506,7 +21880,11 @@ impl AgentOrchestrator {
                     active_replay_checkpoints,
                     extra_checkpoint_tails,
                     store_fallback_handoff,
-                })
+                    effective_boot_status: status_boot,
+                    max_settled_shim_seq,
+                    active_pending_dispatch_turn_ids,
+                    healed_phantom_broadcast,
+                }))
             })
             .await?;
         let DriverBootStoreSnapshot {
@@ -21533,7 +21911,22 @@ impl AgentOrchestrator {
             active_replay_checkpoints,
             extra_checkpoint_tails,
             store_fallback_handoff,
-        } = boot;
+            effective_boot_status,
+            max_settled_shim_seq,
+            active_pending_dispatch_turn_ids,
+            healed_phantom_broadcast,
+        } = *boot;
+        if let Some((healed_ev, mut healed_ag)) = healed_phantom_broadcast {
+            let (pending, waiting_on) = self.cached_async_work_snapshot(&healed_ag);
+            healed_ag.has_pending_async_work = pending;
+            healed_ag.waiting_on = waiting_on;
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(healed_ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::AgentUpdated(healed_ag));
+        }
         let confirmed_turn_step_seqs_boot = persisted_turn_step_seqs.clone();
         let confirmed_cur_boot = confirmed_shim_after_seq
             .filter(|&c| c < u64::MAX)
@@ -22139,6 +22532,10 @@ impl AgentOrchestrator {
                 agent_id: summary.agent_id.clone(),
             }),
         ));
+        let persisted_status_settled_at_boot = matches!(
+            effective_boot_status,
+            AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
+        ) || effective_boot_status.is_background_waiting();
         let persisted_reattach_state = orbit_providers::driver::ReattachPersistenceContext {
             settled_within_confirmed_cursor,
             extra_dispatched_prompts: extra_queried_dispatched,
@@ -22162,6 +22559,9 @@ impl AgentOrchestrator {
             persisted_pending_control_ops,
             persisted_rpc_id_watermark,
             rpc_binding_store,
+            persisted_status_settled_at_boot,
+            max_settled_shim_seq,
+            active_pending_dispatch_turn_ids,
         };
 
         let mut extra_dirs: Vec<PathBuf> = extra_dir_strs
@@ -22263,11 +22663,11 @@ impl AgentOrchestrator {
         }
 
         let persisted_bg_wait = matches!(
-            &summary.status,
+            &effective_boot_status,
             AgentStatus::AutonomousWakeup { source, .. }
                 if source.trim().starts_with("waiting:")
         );
-        let persisted_initializing = matches!(&summary.status, AgentStatus::Initializing);
+        let persisted_initializing = matches!(&effective_boot_status, AgentStatus::Initializing);
 
         let initial_confirmed_shim_seq = confirmed_shim_after_seq
             .filter(|&seq| seq < u64::MAX)
@@ -22999,7 +23399,7 @@ impl AgentOrchestrator {
                     mgr.clear_pending_requests(&ag_id).await;
                     mgr.keep_awake.mark_agent_idle(&ag_id);
                     mgr.cancel_deferred_finish(&ag_id);
-                    mgr.sync_pending_async_cache(&ag_id, false);
+                    mgr.sync_async_work_cache(&ag_id, false, None);
                     let aid_orphan = ag_id.clone();
                     if let Ok((updated_opt, settled_subs, parent_fallback)) = mgr
                         .with_store(move |s| {
@@ -25039,6 +25439,7 @@ impl AgentOrchestrator {
                 {
                     Ok(Some(ag)) => {
                         let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+                        self.on_async_dependency_settled(agent_id).await;
                     }
                     Ok(None) => {}
                     Err(err) if strict_persist => return Err(err),
@@ -27248,6 +27649,13 @@ impl AgentOrchestrator {
                 ag.has_pending_async_work = ag.archived_at.is_none()
                     && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
                     && has_pending_async;
+                ag.waiting_on = if ag.archived_at.is_none()
+                    && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+                {
+                    pending_async.waiting_on()
+                } else {
+                    None
+                };
                 Ok((
                     saved_ev_opt,
                     seq_bump_ag,
@@ -27287,7 +27695,9 @@ impl AgentOrchestrator {
                 .send(DaemonBroadcast::TimelineLive(saved_ev));
         }
         if let Some(mut ag) = seq_bump_ag {
-            ag.has_pending_async_work = self.cached_has_pending_async_work(&ag);
+            let (pending, waiting_on) = self.cached_async_work_snapshot(&ag);
+            ag.has_pending_async_work = pending;
+            ag.waiting_on = waiting_on;
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
         }
         let drained_prompt = status_meta_opt
@@ -27324,7 +27734,10 @@ impl AgentOrchestrator {
                 || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. });
             ag.has_pending_async_work = !is_terminal_or_archived
                 && (ag.has_pending_async_work || self.is_in_deferred_grace(agent_id));
-            self.sync_pending_async_cache(agent_id, ag.has_pending_async_work);
+            if is_terminal_or_archived {
+                ag.waiting_on = None;
+            }
+            self.sync_async_work_cache(agent_id, ag.has_pending_async_work, ag.waiting_on);
 
             let auto_arch = ag.auto_archive && ag.archived_at.is_none() && drained_prompt.is_none();
             let ws_id = ag.workspace_id.clone();
@@ -29696,6 +30109,8 @@ mod streaming_buffer_tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 persistence_ref,
             )
@@ -30501,6 +30916,8 @@ mod fast_mode_orchestrator_tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&ag, None).expect("seed agent");
 
@@ -31052,6 +31469,8 @@ mod fast_mode_orchestrator_tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -31252,6 +31671,8 @@ mod fast_mode_orchestrator_tests {
                 forked_at_seq: None,
                 acp_agent_id: acp_id.map(ToOwned::to_owned),
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             };
 
         // 1. Live shim whose reattach fails transiently (nonexistent ACP agent executable).
@@ -31431,6 +31852,8 @@ mod fast_mode_orchestrator_tests {
                         forked_at_seq: None,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                     },
                     None,
                 )
@@ -31593,6 +32016,8 @@ mod fast_mode_orchestrator_tests {
                         forked_at_seq: None,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                     },
                     None,
                 )
@@ -31707,6 +32132,8 @@ mod fast_mode_orchestrator_tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -31990,6 +32417,8 @@ mod fast_mode_orchestrator_tests {
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -32277,6 +32706,8 @@ mod fast_mode_orchestrator_tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -32558,6 +32989,8 @@ mod fast_mode_orchestrator_tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -32823,6 +33256,8 @@ mod fast_mode_orchestrator_tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         // --- Subtest A (R5-03): Deferred FK fault fails Phase C `tx.commit()` -> retry delivers
@@ -33402,6 +33837,8 @@ mod fast_mode_orchestrator_tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         // Install shared deferred-FK infrastructure for Phase C commit fault injection.
@@ -34110,6 +34547,8 @@ mod fast_mode_orchestrator_tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         {
@@ -34914,6 +35353,8 @@ mod fast_mode_orchestrator_tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         {
@@ -35748,6 +36189,8 @@ mod fast_mode_orchestrator_tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         {
@@ -36843,6 +37286,8 @@ mod fast_mode_orchestrator_tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         {
@@ -38012,6 +38457,8 @@ mod fast_mode_orchestrator_tests {
             provider: ProviderKind::Acp,
             acp_agent_id: Some(acp_id.into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -38501,6 +38948,8 @@ mod fast_mode_orchestrator_tests {
             provider: ProviderKind::Codex,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -39219,6 +39668,8 @@ finally:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r13-mock-acp".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -39866,6 +40317,8 @@ finally:
                     provider: ProviderKind::Acp,
                     acp_agent_id: Some("r13-03-never-spawn".into()),
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -40087,6 +40540,8 @@ finally:
                     provider: ProviderKind::Acp,
                     acp_agent_id: Some("r13-03-never-spawn".into()),
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -40400,6 +40855,8 @@ finally:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r14-01-acp".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -40821,6 +41278,8 @@ finally:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r14-reattach-acp".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -42025,6 +42484,8 @@ finally:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r15-reattach-acp".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -43382,6 +43843,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r16-peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -44658,6 +45121,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r17-peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -45923,6 +46388,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r18-peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -47317,6 +47784,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r19-peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -48426,6 +48895,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -48834,6 +49305,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -49374,6 +49847,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -49665,6 +50140,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -49948,6 +50425,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -50135,6 +50614,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
                         forked_at_seq: None,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                     },
                     None,
                 )
@@ -50535,6 +51016,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -50853,6 +51336,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -51196,6 +51681,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -51312,6 +51799,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         store
@@ -51469,6 +51958,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         store
@@ -51697,6 +52188,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -51943,6 +52436,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -52121,6 +52616,8 @@ diff --git a/config/prod.env b/config/prod.env\n\
             provider: ProviderKind::ClaudeCode,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -52829,6 +53326,8 @@ for raw in sys.stdin:
             provider,
             acp_agent_id: acp_id.map(ToOwned::to_owned),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -54155,6 +54654,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r21-peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -55364,6 +55865,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r22-peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -56716,6 +57219,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r23-peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -57701,6 +58206,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r24-peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -58778,6 +59285,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r25_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -60456,6 +60965,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r26_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -61741,6 +62252,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r27_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -63210,6 +63723,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r28_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -64526,6 +65041,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r29_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -66161,6 +66678,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r30_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -67657,6 +68176,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r31_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -69322,6 +69843,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r32_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -70270,6 +70793,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r33_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -71381,6 +71906,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r34_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -72606,6 +73133,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r35_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model,
             effort: None,
             fast_mode: false,
@@ -73475,6 +74004,8 @@ c.close()
             provider: ProviderKind::Acp,
             acp_agent_id: Some(spec_id.into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -73512,6 +74043,8 @@ c.close()
             provider: ProviderKind::Codex,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: Some("gpt-6.2-sol".into()),
             effort: None,
             fast_mode: false,
@@ -74826,6 +75359,8 @@ for raw in sys.stdin:
             provider: ProviderKind::Acp,
             acp_agent_id: Some(name.to_string()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -76217,6 +76752,8 @@ except Exception:
             provider,
             acp_agent_id: acp_id.map(ToOwned::to_owned),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -77728,6 +78265,8 @@ for raw in sys.stdin:
             provider,
             acp_agent_id: acp_id.map(ToOwned::to_owned),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -79126,6 +79665,8 @@ for raw in sys.stdin:
             provider,
             acp_agent_id: acp_id.map(ToOwned::to_owned),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -80694,6 +81235,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r41_acp_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -82150,6 +82693,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r42_acp_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -83046,6 +83591,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r43_acp_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -83836,6 +84383,8 @@ while True:
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r44_acp_peer".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -84818,6 +85367,8 @@ while True:
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             };
 
         store.upsert_workspace(&make_ws("ws_1")).expect("ws_1");
@@ -85122,6 +85673,8 @@ while True:
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&ag, Some("pers_hp")).expect("upsert ag");
 
@@ -85553,6 +86106,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -85798,6 +86353,8 @@ while True:
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             };
 
             // Verify `spawn_and_wire_driver` does NOT inline `spawn_and_wire_driver_locked` +
@@ -85910,6 +86467,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -86120,6 +86679,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -86224,6 +86785,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -86339,6 +86902,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -86456,6 +87021,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -86634,6 +87201,8 @@ while True:
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         }
     }
 
@@ -87437,6 +88006,8 @@ while True:
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         store
@@ -87757,6 +88328,8 @@ while True:
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -88039,6 +88612,8 @@ while True:
             forked_at_seq: None,
             acp_agent_id: Some("nonexistent_test_acp_binary".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&agent, None).expect("upsert agent");
 
@@ -88923,6 +89498,229 @@ while True:
                 None,
             ),
             "acyclic owned leaf waiting on finish delivery must stay pending until subscription deletes"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn structured_waiting_on_counts_timers_subagents_and_excludes_handoff_grace() {
+        let (tmp, store, orch) = test_orchestrator("waiting_ssot").await;
+        orch.set_deferred_settlement_grace_for_tests(Some(Duration::from_millis(120)));
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_wait", &cwd);
+
+        let parent = make_settlement_test_agent(
+            "ag_wait_parent",
+            "ws_wait",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t_p1".into(),
+            },
+            None,
+        );
+        let child = make_settlement_test_agent(
+            "ag_wait_child",
+            "ws_wait",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t_c1".into(),
+            },
+            Some("ag_wait_parent"),
+        );
+        store.upsert_agent(&parent, None).expect("parent");
+        store.upsert_agent(&child, None).expect("child");
+
+        // Arm a conditional timer on parent as well -> 1 subagent + 1 timer simultaneously.
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        store
+            .insert_conditional_timer(&orbit_protocol::ConditionalTimerRecord {
+                timer_id: "tmr_wait_1".into(),
+                agent_id: "ag_wait_parent".into(),
+                workspace_id: "ws_wait".into(),
+                prompt: "check".into(),
+                condition: orbit_protocol::TimerCondition::Never,
+                fire_at_ms: now_ms + 600_000,
+                duration_seconds: 600,
+                state: orbit_protocol::ConditionalTimerState::Armed,
+                created_at_ms: now_ms,
+                resolved_at_ms: None,
+                resolved_reason: None,
+            })
+            .expect("timer");
+
+        let p_gen = orch.bump_generation("ag_wait_parent").await;
+        let c_gen = orch.bump_generation("ag_wait_child").await;
+
+        // Parent finishes foreground turn while both child & timer are active.
+        orch.ingest_driver_event(
+            "ag_wait_parent",
+            p_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        let p1 = store
+            .get_agent("ag_wait_parent")
+            .expect("get")
+            .expect("some");
+        let enriched1 = orch.enrich_agent_summaries_async_work(vec![p1]).await;
+        assert!(enriched1[0].has_pending_async_work);
+        assert_eq!(
+            enriched1[0].waiting_on,
+            Some(orbit_protocol::AgentWaitingSummary {
+                timers: 1,
+                subagents: 1,
+                background_tasks: 0,
+                goals: 0,
+            }),
+            "waiting_on must accurately report both 1 timer and 1 running subagent"
+        );
+
+        // Cancel the timer -> only 1 subagent remains.
+        store
+            .transition_conditional_timer(
+                "tmr_wait_1",
+                orbit_protocol::ConditionalTimerState::Armed,
+                orbit_protocol::ConditionalTimerState::CanceledManual,
+                now_ms + 1,
+                Some("canceled"),
+            )
+            .expect("cancel timer");
+        orch.on_async_dependency_settled("ag_wait_parent").await;
+        let p2 = store
+            .get_agent("ag_wait_parent")
+            .expect("get")
+            .expect("some");
+        let enriched2 = orch.enrich_agent_summaries_async_work(vec![p2]).await;
+        assert_eq!(
+            enriched2[0].waiting_on,
+            Some(orbit_protocol::AgentWaitingSummary {
+                timers: 0,
+                subagents: 1,
+                background_tasks: 0,
+                goals: 0,
+            })
+        );
+
+        // Child finishes -> parent enters 120ms notification grace window:
+        // `has_pending_async_work` stays true for handoff continuity, while `waiting_on` MUST
+        // IMMEDIATELY clear to `None` (never polluted by grace window!).
+        orch.ingest_driver_event(
+            "ag_wait_child",
+            c_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        let p3 = store
+            .get_agent("ag_wait_parent")
+            .expect("get")
+            .expect("some");
+        assert!(orch.cached_has_pending_async_work(&p3));
+        assert_eq!(
+            orch.cached_waiting_on(&p3),
+            None,
+            "waiting_on MUST clear immediately during notification grace window"
+        );
+        let enriched3 = orch.enrich_agent_summaries_async_work(vec![p3]).await;
+        assert!(enriched3[0].has_pending_async_work);
+        assert_eq!(enriched3[0].waiting_on, None);
+
+        // After grace expires -> fully settled Idle with both flags cleared.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let p4 = store
+            .get_agent("ag_wait_parent")
+            .expect("get")
+            .expect("some");
+        assert_eq!(p4.attention, AttentionState::Finished);
+        assert!(!orch.cached_has_pending_async_work(&p4));
+        assert_eq!(orch.cached_waiting_on(&p4), None);
+
+        // Mixed provider background tasks (2 timers + 1 regular bg task):
+        // (1) While still `Running`, `has_pending_async_work` and `waiting_on` MUST agree across
+        //     both `enrich_agent_summaries_async_work` and `refresh_agent_async_work_flag` (P1-4).
+        // (2) When transitioning to `AutonomousWakeup { source: "waiting:3 background tasks" }`,
+        //     total must NOT double-count timers into background_tasks (timers=2, bg=1, NOT 5) (P1-5).
+        orch.ingest_driver_event(
+            "ag_wait_parent",
+            p_gen,
+            DriverEvent::StatusChanged(AgentStatus::Running {
+                turn_id: "t_mix".into(),
+            }),
+        )
+        .await;
+        for (cid, tool, bg_label) in [
+            ("call_tmr_1", "schedule", "timer: 10m"),
+            ("call_tmr_2", "schedule", "timer: 20m"),
+            ("call_bg_1", "run_command", "background command"),
+        ] {
+            store
+                .append_timeline_event_deduped_with_shim_source(
+                    "ag_wait_parent",
+                    1,
+                    Some("t_mix"),
+                    TimelinePayload::ToolCall {
+                        call_id: cid.into(),
+                        status: orbit_protocol::ToolCallStatus::Running,
+                        detail: orbit_protocol::ToolCallDetail::Generic {
+                            tool_name: tool.into(),
+                            arguments_json: "{}".into(),
+                        },
+                        background_task: Some(orbit_protocol::BackgroundTaskInfo {
+                            task_id: None,
+                            label: Some(bg_label.into()),
+                            log_path: None,
+                        }),
+                    },
+                    0,
+                    "",
+                )
+                .expect("append bg tool");
+        }
+        orch.refresh_agent_async_work_flag("ag_wait_parent").await;
+        let p5 = store
+            .get_agent("ag_wait_parent")
+            .expect("get")
+            .expect("some");
+        assert!(
+            orch.cached_has_pending_async_work(&p5),
+            "open provider_bg_tasks while Running must set has_pending_async_work=true"
+        );
+        let enriched5 = orch.enrich_agent_summaries_async_work(vec![p5]).await;
+        assert!(enriched5[0].has_pending_async_work);
+        assert_eq!(
+            enriched5[0].waiting_on,
+            Some(orbit_protocol::AgentWaitingSummary {
+                timers: 2,
+                subagents: 0,
+                background_tasks: 1,
+                goals: 0,
+            })
+        );
+
+        orch.ingest_driver_event(
+            "ag_wait_parent",
+            p_gen,
+            DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
+                turn_id: "bg_mix".into(),
+                source: "waiting:3 background tasks".into(),
+            }),
+        )
+        .await;
+        let p6 = store
+            .get_agent("ag_wait_parent")
+            .expect("get")
+            .expect("some");
+        let enriched6 = orch.enrich_agent_summaries_async_work(vec![p6]).await;
+        assert!(enriched6[0].has_pending_async_work);
+        assert_eq!(
+            enriched6[0].waiting_on,
+            Some(orbit_protocol::AgentWaitingSummary {
+                timers: 2,
+                subagents: 0,
+                background_tasks: 1,
+                goals: 0,
+            }),
+            "mixed waiting:3 background tasks with 2 timers + 1 bg task must NOT double-count"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

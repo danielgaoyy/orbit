@@ -4371,20 +4371,56 @@ impl OrbitAppCore {
         }
     }
 
+    fn apply_foreground_trailing_anchor(
+        turns: &mut [crate::stage::StageTurnView],
+        active_turn_key: Option<&str>,
+        agent: Option<&AgentCardView>,
+    ) {
+        let Some(fg_ms) = agent.and_then(|a| {
+            a.is_foreground_running
+                .then_some(a.foreground_started_at_ms)
+                .flatten()
+        }) else {
+            return;
+        };
+        if let Some(key) = active_turn_key {
+            if let Some(target) = turns.iter_mut().find(|t| t.key == key) {
+                target.trailing_activity_started_at_ms = Some(fg_ms);
+            }
+        } else if let Some(last) = turns.last_mut() {
+            last.trailing_activity_started_at_ms = Some(fg_ms);
+        }
+    }
+
     pub fn agent_stage(&self, host_id: &str, agent_id: &str) -> crate::stage::AgentStageView {
         self.ensure_stage_fresh_and_read(host_id, agent_id, |agent, cached| match cached {
-            Some(c) => crate::stage::AgentStageView {
-                revision: c.stage_revision,
-                host_id: host_id.to_string(),
-                agent: agent.cloned(),
-                turns: c.turns.iter().map(|t| (**t).clone()).collect(),
-                pending_permissions: (*c.pending_permissions).clone(),
-                pending_questions: (*c.pending_questions).clone(),
-                pending_plan_approval: (*c.pending_plan_approval).clone(),
-                session_turn_diffs: (*c.session_turn_diffs).clone(),
-                insights: (*c.insights).clone(),
-                latest_seq: c.latest_seq,
-            },
+            Some(c) => {
+                let active_turn_key = crate::stage::resolve_active_turn_key_borrowed(
+                    &c.turns,
+                    agent,
+                    &c.pending_permissions,
+                    &c.pending_questions,
+                );
+                let mut turns: Vec<crate::stage::StageTurnView> =
+                    c.turns.iter().map(|t| (**t).clone()).collect();
+                Self::apply_foreground_trailing_anchor(
+                    &mut turns,
+                    active_turn_key.as_deref(),
+                    agent,
+                );
+                crate::stage::AgentStageView {
+                    revision: c.stage_revision,
+                    host_id: host_id.to_string(),
+                    agent: agent.cloned(),
+                    turns,
+                    pending_permissions: (*c.pending_permissions).clone(),
+                    pending_questions: (*c.pending_questions).clone(),
+                    pending_plan_approval: (*c.pending_plan_approval).clone(),
+                    session_turn_diffs: (*c.session_turn_diffs).clone(),
+                    insights: (*c.insights).clone(),
+                    latest_seq: c.latest_seq,
+                }
+            }
             None => crate::stage::AgentStageView {
                 revision: 0,
                 host_id: host_id.to_string(),
@@ -4539,16 +4575,23 @@ impl OrbitAppCore {
             let aux_unchanged = !needs_reset
                 && matches!(since_aux_revision, Some(prev_aux) if prev_aux == c.aux_revision);
 
+            let mut changed_turns: Vec<crate::stage::StageTurnView> = c.turns[replace_from..]
+                .iter()
+                .map(|t| (**t).clone())
+                .collect();
+            Self::apply_foreground_trailing_anchor(
+                &mut changed_turns,
+                active_turn_key.as_deref(),
+                agent,
+            );
+
             crate::stage::AgentStageDeltaView {
                 revision: c.stage_revision,
                 host_id: host_id.to_string(),
                 agent: agent.cloned(),
                 replace_from_turn_index: replace_from as u32,
                 window_start_turn_index: window_start as u32,
-                changed_turns: c.turns[replace_from..]
-                    .iter()
-                    .map(|t| (**t).clone())
-                    .collect(),
+                changed_turns,
                 total_turn_count: total_turns as u32,
                 pending_permissions: if aux_unchanged {
                     Vec::new()
@@ -4745,16 +4788,23 @@ impl OrbitAppCore {
             let aux_unchanged = !reset_out
                 && matches!(since_aux_revision, Some(prev_aux) if prev_aux == c.aux_revision);
 
+            let mut changed_turns: Vec<crate::stage::StageTurnView> = c.turns[slice_start..]
+                .iter()
+                .map(|t| (**t).clone())
+                .collect();
+            Self::apply_foreground_trailing_anchor(
+                &mut changed_turns,
+                active_turn_key.as_deref(),
+                agent,
+            );
+
             (
                 crate::stage::AgentStageDeltaView {
                     revision: c.stage_revision,
                     host_id: host_id.to_string(),
                     agent: agent.cloned(),
                     replace_from_turn_index: replace_from_window as u32,
-                    changed_turns: c.turns[slice_start..]
-                        .iter()
-                        .map(|t| (**t).clone())
-                        .collect(),
+                    changed_turns,
                     total_turn_count: total_turns as u32,
                     pending_permissions: if aux_unchanged {
                         Vec::new()
@@ -4972,12 +5022,13 @@ impl OrbitAppCore {
                 );
             }
 
-            let prepended_turns: Vec<StageTurnView> = c.turns[..head_slice_end]
+            let mut prepended_turns: Vec<StageTurnView> = c.turns[..head_slice_end]
                 .iter()
                 .map(|t| (**t).clone())
                 .collect();
 
-            let (tail_replace_from, tail_changed_turns) = if replace_head_count == 0 && !full_reset
+            let (tail_replace_from, mut tail_changed_turns) = if replace_head_count == 0
+                && !full_reset
             {
                 let raw_from = if req.since_revision == c.stage_revision {
                     total
@@ -5021,6 +5072,18 @@ impl OrbitAppCore {
                     (total, Vec::new())
                 }
             };
+            if head_slice_end == total {
+                Self::apply_foreground_trailing_anchor(
+                    &mut prepended_turns,
+                    active_turn_key.as_deref(),
+                    agent,
+                );
+            }
+            Self::apply_foreground_trailing_anchor(
+                &mut tail_changed_turns,
+                active_turn_key.as_deref(),
+                agent,
+            );
 
             crate::stage::AgentStagePrependDeltaView {
                 revision: c.stage_revision,
@@ -15092,6 +15155,8 @@ impl OrbitAppCore {
                 forked_at_seq: None,
                 acp_agent_id: clean_acp_agent_id.clone(),
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
                 timeline_epoch: 0,
                 created_at: now,
                 updated_at: now,
@@ -38736,6 +38801,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 0,
                     created_at: now,
                     updated_at: now,
@@ -38863,6 +38930,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 0,
                     created_at: now,
                     updated_at: now,
@@ -39176,6 +39245,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             timeline_epoch,
             created_at: now,
             updated_at: now,
@@ -39522,6 +39593,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -39707,6 +39780,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 2,
                     created_at: now,
                     updated_at: now,
@@ -39789,6 +39864,8 @@ mod tests {
                     provider: ProviderKind::ClaudeCode,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -39956,6 +40033,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -40007,6 +40086,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 0,
                     created_at: now,
                     updated_at: now,
@@ -40051,6 +40132,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -41793,6 +41876,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -41976,6 +42061,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     archived_at: None,
                     parent_agent_id: None,
@@ -42033,6 +42120,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     archived_at: None,
                     parent_agent_id: Some("ag_parent".into()),
@@ -42135,6 +42224,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         let pref = ClientThreadPref {
@@ -42761,6 +42852,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
             );
             hosts.insert("h_seen".into(), mem);
@@ -42848,6 +42941,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         {
             let mut hosts = core.hosts.write().expect("hosts");
@@ -42966,6 +43061,8 @@ mod tests {
                         forked_at_seq: None,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                     },
                 );
             }
@@ -43732,6 +43829,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
                 queued_prompts: Vec::new(),
             },
         );
@@ -43948,6 +44047,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
                 queued_prompts: Vec::new(),
             },
         );
@@ -44005,6 +44106,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
                 queued_prompts: Vec::new(),
             },
         );
@@ -44313,6 +44416,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         // 1. Register an offline host (session: None) with a locally replicated tail event at seq 20
@@ -44579,6 +44684,8 @@ mod tests {
             forked_at_seq: Some(8),
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         core.handle_inbound_wire(
@@ -44940,6 +45047,8 @@ mod tests {
                     provider: ProviderKind::Antigravity,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -45639,6 +45748,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             timeline_epoch: 1,
             archived_at: archived.then_some(now),
             parent_agent_id: parent_agent_id.map(ToOwned::to_owned),
@@ -46369,6 +46480,8 @@ mod tests {
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -46510,6 +46623,8 @@ mod tests {
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -46642,6 +46757,8 @@ mod tests {
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -46881,6 +46998,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -47150,6 +47269,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -47291,6 +47412,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -47557,6 +47680,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         let card = agent_to_card_view_with_timers(&ag, None, false, false);
         assert!(!card.is_running);
@@ -47683,6 +47808,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         core.handle_inbound_wire(
             "h_deliv",
@@ -49336,6 +49463,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         core.handle_inbound_wire(
             "host_opt_cancel",
@@ -51119,6 +51248,8 @@ mod tests {
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -51426,6 +51557,8 @@ mod tests {
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -51914,6 +52047,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
             },
         );
@@ -52394,6 +52529,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         core.handle_inbound_wire_for_gen(
             &hid,
@@ -52570,6 +52707,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         core.handle_inbound_wire_for_gen(
             &hid,
@@ -52905,6 +53044,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 }],
             },
         );
@@ -53070,6 +53211,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 }],
             },
         );
@@ -59762,6 +59905,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
             );
             mem.timelines.insert(agent_id.into(), stale_evs.into());
@@ -59884,6 +60029,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             }
         };
 
@@ -60066,6 +60213,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             };
 
         {
@@ -60367,6 +60516,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         {
             let mut guard = core.hosts.write().expect("hosts lock");
@@ -60741,6 +60892,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         {
             let mut guard = core.hosts.write().expect("hosts lock");
@@ -60991,6 +61144,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -61183,6 +61338,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -61430,6 +61587,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             timeline_epoch: 1,
             created_at: now,
             updated_at: now,
@@ -61629,6 +61788,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             timeline_epoch: 1,
             created_at: now,
             updated_at: now,
@@ -61764,5 +61925,263 @@ mod tests {
                 "up-to-date prewarm sent wire frame: {extra:?}"
             );
         });
+    }
+
+    #[test]
+    fn foreground_trailing_activity_anchor_consistent_across_all_stage_endpoints() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let now = Utc::now();
+        let old_ts = now - chrono::Duration::hours(19);
+        let fg_ms = now.timestamp_millis() - 5_000;
+
+        let make_fg_agent = |status: AgentStatus, fg: Option<i64>| AgentSummary {
+            agent_id: "ag_fg_anchor".into(),
+            workspace_id: "ws_fg".into(),
+            cwd: "/tmp/fg".into(),
+            title: "FG Anchor".into(),
+            provider: ProviderKind::Antigravity,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status,
+            parent_agent_id: None,
+            parent_host_id: None,
+            profile_id: None,
+            background: false,
+            auto_archive: false,
+            attention: AttentionState::None,
+            archived_at: None,
+            last_activity_at: None,
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            labels: HashMap::new(),
+            latest_seq: 14,
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: fg,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+        };
+
+        {
+            let mut guard = core.hosts.write().expect("lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_fg".into(),
+                hostname: "fg-host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_fg".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::Disconnected,
+            });
+            mem.agents.insert(
+                "ag_fg_anchor".into(),
+                make_fg_agent(
+                    AgentStatus::Running {
+                        turn_id: "t3".into(),
+                    },
+                    Some(fg_ms),
+                ),
+            );
+            guard.insert("h_fg".into(), mem);
+        }
+
+        core.handle_inbound_wire(
+            "h_fg",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_fg_anchor".into(),
+                has_more: false,
+                has_older_history: true,
+                outline_prompts: Vec::new(),
+                events: vec![
+                    TimelineEvent {
+                        seq: 11,
+                        epoch: 1,
+                        agent_id: "ag_fg_anchor".into(),
+                        turn_id: Some("t2".into()),
+                        timestamp: old_ts,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u2".into(),
+                            text: "Earlier turn".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 12,
+                        epoch: 1,
+                        agent_id: "ag_fg_anchor".into(),
+                        turn_id: Some("t2".into()),
+                        timestamp: old_ts,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a2".into(),
+                            text: "Earlier reply".into(),
+                            streaming: false,
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 13,
+                        epoch: 1,
+                        agent_id: "ag_fg_anchor".into(),
+                        turn_id: Some("t3".into()),
+                        timestamp: old_ts,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u3".into(),
+                            text: "Continue".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 14,
+                        epoch: 1,
+                        agent_id: "ag_fg_anchor".into(),
+                        turn_id: Some("t3".into()),
+                        timestamp: old_ts,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a3".into(),
+                            text: "Thinking...".into(),
+                            streaming: true,
+                        },
+                    },
+                ],
+            },
+        );
+
+        // 1. Full stage (`agent_stage`)
+        let full = core.agent_stage("h_fg", "ag_fg_anchor");
+        assert_eq!(full.turns.len(), 2);
+        assert_eq!(
+            full.turns[0].trailing_activity_started_at_ms,
+            Some(old_ts.timestamp_millis()),
+            "earlier settled turn must NOT be overwritten by active foreground_started_at_ms"
+        );
+        assert_eq!(
+            full.turns[1].trailing_activity_started_at_ms,
+            Some(fg_ms),
+            "agent_stage must anchor active trailing timer to foreground_started_at_ms"
+        );
+
+        // 2. Unwindowed delta (`agent_stage_delta_with_options`)
+        let delta = core.agent_stage_delta_with_options("h_fg", "ag_fg_anchor", 0, None, None);
+        assert_eq!(delta.changed_turns.len(), 2);
+        assert_eq!(
+            delta.changed_turns[1].trailing_activity_started_at_ms,
+            Some(fg_ms),
+            "agent_stage_delta_with_options must anchor active trailing timer to foreground_started_at_ms"
+        );
+
+        // 3. Windowed delta (`agent_stage_delta_windowed` — primary Desktop/mobile read path)
+        let windowed =
+            core.agent_stage_delta_windowed("h_fg", "ag_fg_anchor", 0, None, Some(24), None);
+        assert_eq!(windowed.changed_turns.len(), 2);
+        assert_eq!(
+            windowed.changed_turns[1].trailing_activity_started_at_ms,
+            Some(fg_ms),
+            "agent_stage_delta_windowed must anchor active trailing timer to foreground_started_at_ms"
+        );
+
+        // 4. Prepend delta with concurrent live tail update (`agent_stage_prepend_delta`)
+        core.handle_inbound_wire(
+            "h_fg",
+            WireMessage::TimelineHistoryPage {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_fg_anchor".into(),
+                has_more_older: false,
+                events: vec![
+                    TimelineEvent {
+                        seq: 9,
+                        epoch: 1,
+                        agent_id: "ag_fg_anchor".into(),
+                        turn_id: Some("t1".into()),
+                        timestamp: old_ts,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u1".into(),
+                            text: "Oldest".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 10,
+                        epoch: 1,
+                        agent_id: "ag_fg_anchor".into(),
+                        turn_id: Some("t1".into()),
+                        timestamp: old_ts,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a1".into(),
+                            text: "Done".into(),
+                            streaming: false,
+                        },
+                    },
+                ],
+            },
+        );
+        core.handle_inbound_wire(
+            "h_fg",
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    seq: 14,
+                    epoch: 1,
+                    agent_id: "ag_fg_anchor".into(),
+                    turn_id: Some("t3".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: "a3".into(),
+                        text: "Still thinking...".into(),
+                        streaming: true,
+                    },
+                },
+            },
+        );
+        let prepend = core.agent_stage_prepend_delta(&crate::contract::AgentStagePrependRequest {
+            host_id: "h_fg".into(),
+            agent_id: "ag_fg_anchor".into(),
+            since_revision: windowed.revision,
+            since_aux_revision: Some(windowed.aux_revision),
+            known_first_turn_key: windowed.changed_turns[0].key.clone(),
+            known_second_turn_key: windowed.changed_turns[1].key.clone(),
+            known_tail_turn_key: windowed.changed_turns[1].key.clone(),
+            known_turn_count: 2,
+            known_latest_seq: Some(14),
+            omit_session_diffs: true,
+        });
+        assert!(!prepend.fallback_full);
+        assert_eq!(prepend.tail_changed_turns.len(), 1);
+        assert_eq!(
+            prepend.tail_changed_turns[0].trailing_activity_started_at_ms,
+            Some(fg_ms),
+            "agent_stage_prepend_delta tail must anchor trailing timer to foreground_started_at_ms"
+        );
+
+        // Once settled to Idle, active foreground override stops applying (`active_turn_key == None`).
+        let idle_ag = make_fg_agent(AgentStatus::Idle, None);
+        core.handle_inbound_wire("h_fg", WireMessage::AgentUpdated { agent: idle_ag });
+        let idle_win =
+            core.agent_stage_delta_windowed("h_fg", "ag_fg_anchor", 0, None, Some(24), None);
+        assert_ne!(
+            idle_win
+                .changed_turns
+                .last()
+                .and_then(|t| t.trailing_activity_started_at_ms),
+            Some(fg_ms),
+            "Idle agent must stop applying foreground_started_at_ms override"
+        );
     }
 }

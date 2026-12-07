@@ -628,7 +628,12 @@ export function projectTurnToStageRows(
               : (failCount > 0 && turn.workSummaryIncludesFailure);
           stepRow.stepWorkDurationMs = seg.workDurationMs > 0 ? seg.workDurationMs : effectiveWorkMs;
           stepRow.stepThoughtDurationMs = seg.thoughtDurationMs;
-          stepRow.stepStartedAtMs = seg.startedAtMs > 0 ? seg.startedAtMs : turn.startedAtMs;
+          stepRow.stepStartedAtMs =
+            seg.startedAtMs > 0
+              ? seg.startedAtMs
+              : (active && turn.trailingActivityStartedAtMs > 0
+                  ? turn.trailingActivityStartedAtMs
+                  : turn.startedAtMs);
           pushRow(stepRow, false);
         } else if (seg.kind === 'assistant_message' && seg.item !== null) {
           const gap = nextTopGap();

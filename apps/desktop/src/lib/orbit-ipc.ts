@@ -1473,6 +1473,13 @@ export interface QueuedPromptView {
   created_at: string;
 }
 
+export interface AgentWaitingSummary {
+  timers: number;
+  subagents: number;
+  background_tasks: number;
+  goals: number;
+}
+
 export interface AgentCardView {
   agent_id: string;
   workspace_id: string;
@@ -1487,10 +1494,14 @@ export interface AgentCardView {
   mode: SessionMode;
   status_label: string;
   is_running: boolean;
+  is_foreground_running?: boolean;
+  is_background_waiting?: boolean;
   has_background_tasks?: boolean;
   has_armed_timers?: boolean;
   has_running_subagents?: boolean;
   has_pending_async_work?: boolean;
+  waiting_on?: AgentWaitingSummary | null;
+  foreground_started_at_ms?: number | null;
   is_awaiting_permission: boolean;
   parent_agent_id: string | null;
   parent_host_id?: string | null;
@@ -3295,6 +3306,7 @@ export interface StageTurnView {
   completed_at_ms: number | null;
   latest_activity_ms?: number | null;
   latest_visible_progress_ms?: number | null;
+  trailing_activity_started_at_ms?: number | null;
   fold_hint?: TurnFoldHintView | null;
   display_segments?: TurnLiveSegmentView[] | null;
   has_visible_body?: boolean;

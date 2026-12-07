@@ -381,13 +381,22 @@ export function StreamStage() {
   });
 
   // Record live turn & per-thinking-block start/completion durations for the active session
+  const currentAgentForegroundStartedAtMs = currentAgent?.foreground_started_at_ms ?? null;
   useEffect(() => {
     if (!selectedHostId || !selectedAgentId || !latestTurn) return;
     const now = Date.now();
     setTimingHistory((history) =>
-      updateStageTimingHistory(history, selectedHostId, selectedAgentId, latestTurn, isLatestTurnActive, now),
+      updateStageTimingHistory(
+        history,
+        selectedHostId,
+        selectedAgentId,
+        latestTurn,
+        isLatestTurnActive,
+        now,
+        currentAgentForegroundStartedAtMs,
+      ),
     );
-  }, [selectedHostId, selectedAgentId, latestTurn, isLatestTurnActive]);
+  }, [selectedHostId, selectedAgentId, latestTurn, isLatestTurnActive, currentAgentForegroundStartedAtMs]);
 
   const stagePushStyle = useMemo<CSSProperties>(
     () => ({

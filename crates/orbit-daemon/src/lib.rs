@@ -3850,9 +3850,17 @@ async fn run_client_session_loop(
                 let maybe_msg = match bcast {
                     DaemonBroadcast::AgentUpdated(mut agent) => {
                         if is_agent_visible_to_session(&auth, session_scope.as_ref(), &agent) {
-                            if !agent.has_pending_async_work {
-                                agent.has_pending_async_work =
-                                    runtime.orchestrator.cached_has_pending_async_work(&agent);
+                            if !agent.has_pending_async_work && agent.waiting_on.is_none() {
+                                let (pending, waiting_on) =
+                                    runtime.orchestrator.cached_async_work_snapshot(&agent);
+                                agent.has_pending_async_work = pending;
+                                agent.waiting_on = waiting_on;
+                            } else if agent.has_pending_async_work && agent.waiting_on.is_none() {
+                                let (_, waiting_on) =
+                                    runtime.orchestrator.cached_async_work_snapshot(&agent);
+                                agent.waiting_on = waiting_on;
+                            } else if agent.waiting_on.as_ref().is_some_and(|w| !w.is_empty()) {
+                                agent.has_pending_async_work = true;
                             }
                             Some(WireMessage::AgentUpdated { agent })
                         } else {
@@ -5131,7 +5139,7 @@ fn enforce_wire_security_policy(
     None
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn handle_wire_rpc(
     runtime: &Arc<DaemonRuntime>,
     session_id: Uuid,
@@ -5153,7 +5161,88 @@ async fn handle_wire_rpc(
     {
         return Some(rejected);
     }
-    match req {
+    let req = match Box::pin(handle_wire_rpc_workspace_and_git(
+        runtime,
+        auth,
+        session_scope,
+        req,
+        use_zstd,
+        out_tx,
+    ))
+    .await
+    {
+        Ok(reply) => return reply,
+        Err(req) => *req,
+    };
+    let req = match Box::pin(handle_wire_rpc_agents_and_prompts(
+        runtime,
+        session_id,
+        auth,
+        session_scope,
+        req,
+        use_zstd,
+        subscribed_agents,
+        out_tx,
+    ))
+    .await
+    {
+        Ok(reply) => return reply,
+        Err(req) => *req,
+    };
+    let req = match Box::pin(handle_wire_rpc_workspace_collab_and_lsp(
+        runtime,
+        session_id,
+        auth,
+        session_scope,
+        req,
+        use_zstd,
+        subscribed_agents,
+        slot_to_terminal,
+        out_tx,
+    ))
+    .await
+    {
+        Ok(reply) => return reply,
+        Err(req) => *req,
+    };
+    let req = match Box::pin(handle_wire_rpc_tools_and_automation(
+        runtime,
+        auth,
+        session_scope,
+        req,
+        use_zstd,
+        active_session_tasks,
+        out_tx,
+    ))
+    .await
+    {
+        Ok(reply) => return reply,
+        Err(req) => *req,
+    };
+    Box::pin(handle_wire_rpc_fleet_and_extensions(
+        runtime,
+        session_id,
+        auth,
+        session_scope,
+        req,
+        use_zstd,
+        subscribed_provider_subagents,
+        active_session_tasks,
+        out_tx,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_wire_rpc_workspace_and_git(
+    runtime: &Arc<DaemonRuntime>,
+    auth: &SessionAuth,
+    session_scope: &mut Option<MeshScope>,
+    req: WireMessage,
+    use_zstd: &mut bool,
+    out_tx: &mpsc::Sender<SessionFrame>,
+) -> Result<Option<WireMessage>, Box<WireMessage>> {
+    let reply = match req {
         WireMessage::Hello {
             supports_zstd,
             mesh_id,
@@ -5176,11 +5265,11 @@ async fn handle_wire_rpc(
                             *session_scope = Some(att);
                         }
                         Err(e) => {
-                            return Some(WireMessage::RpcError {
+                            return Ok(Some(WireMessage::RpcError {
                                 request_id: None,
                                 code: "mesh_scope_forbidden".to_string(),
                                 message: e,
-                            });
+                            }));
                         }
                     }
                 }
@@ -5204,9 +5293,9 @@ async fn handle_wire_rpc(
                     .await
                     .is_ok()
                 {
-                    return Some(WireMessage::ComposerDraftsSnapshot { drafts });
+                    return Ok(Some(WireMessage::ComposerDraftsSnapshot { drafts }));
                 }
-                return None;
+                return Ok(None);
             }
             Some(WireMessage::Welcome { host: host_info })
         }
@@ -5337,30 +5426,30 @@ async fn handle_wire_rpc(
                 {
                     Ok(ReceiptOutcome::Committed(json)) => {
                         if let Ok(ws) = serde_json::from_str(&json) {
-                            return Some(WireMessage::WorkspaceCreated {
+                            return Ok(Some(WireMessage::WorkspaceCreated {
                                 request_id,
                                 workspace: ws,
-                            });
+                            }));
                         }
                     }
                     Ok(ReceiptOutcome::Conflict) => {
-                        return Some(rpc_err(
+                        return Ok(Some(rpc_err(
                             request_id,
                             "idempotency_conflict",
                             "idempotency_key was reused with different parameters",
-                        ));
+                        )));
                     }
                     Ok(ReceiptOutcome::PendingInFlight) => {
-                        return Some(rpc_err(
+                        return Ok(Some(rpc_err(
                             request_id,
                             "idempotency_pending",
                             "a request with this idempotency_key is already in flight",
-                        ));
+                        )));
                     }
                     Ok(ReceiptOutcome::Reserved) => {
                         reserved_key = Some(idem.clone());
                     }
-                    Err(e) => return Some(rpc_err(request_id, "store_error", e)),
+                    Err(e) => return Ok(Some(rpc_err(request_id, "store_error", e))),
                 }
             }
 
@@ -6590,10 +6679,10 @@ async fn handle_wire_rpc(
                 }
             };
             if trimmed_query.is_empty() || effective_limit == 0 {
-                return Some(WireMessage::SearchMessagesResult {
+                return Ok(Some(WireMessage::SearchMessagesResult {
                     request_id,
                     hits: Vec::new(),
-                });
+                }));
             }
 
             let tx = out_tx.clone();
@@ -6856,7 +6945,23 @@ async fn handle_wire_rpc(
             });
             None
         }
+        other => return Err(Box::new(other)),
+    };
+    Ok(reply)
+}
 
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_wire_rpc_agents_and_prompts(
+    runtime: &Arc<DaemonRuntime>,
+    session_id: Uuid,
+    auth: &SessionAuth,
+    session_scope: &Option<MeshScope>,
+    req: WireMessage,
+    use_zstd: &bool,
+    subscribed_agents: &Arc<std::sync::Mutex<HashSet<String>>>,
+    out_tx: &mpsc::Sender<SessionFrame>,
+) -> Result<Option<WireMessage>, Box<WireMessage>> {
+    let reply = match req {
         // Agents
         WireMessage::ListAgents {
             request_id,
@@ -6922,11 +7027,11 @@ async fn handle_wire_rpc(
                 && let Ok(Some(parent_ag)) = runtime.store.get_agent(pid)
                 && !is_agent_visible_to_session(auth, session_scope.as_ref(), &parent_ag)
             {
-                return Some(rpc_err(
+                return Ok(Some(rpc_err(
                     request_id,
                     "mesh_scope_forbidden",
                     format!("parent agent `{pid}` is outside this session's mesh scope"),
-                ));
+                )));
             }
             let labels_scope = MeshScope::from_labels(&labels);
             let scope_step = match crate::manager::attenuate_mesh_scope(
@@ -6934,14 +7039,14 @@ async fn handle_wire_rpc(
                 mesh_scope.as_ref(),
             ) {
                 Ok(s) => s,
-                Err(e) => return Some(rpc_err(request_id, "mesh_scope_forbidden", e)),
+                Err(e) => return Ok(Some(rpc_err(request_id, "mesh_scope_forbidden", e))),
             };
             let effective_mesh_scope = match crate::manager::attenuate_mesh_scope(
                 scope_step.as_ref(),
                 labels_scope.as_ref(),
             ) {
                 Ok(s) => s,
-                Err(e) => return Some(rpc_err(request_id, "mesh_scope_forbidden", e)),
+                Err(e) => return Ok(Some(rpc_err(request_id, "mesh_scope_forbidden", e))),
             };
 
             let mut reserved_key: Option<String> = None;
@@ -6971,37 +7076,37 @@ async fn handle_wire_rpc(
                             serde_json::from_str::<orbit_protocol::AgentSummary>(&json)
                         {
                             if !is_agent_visible_to_session(auth, session_scope.as_ref(), &agent) {
-                                return Some(rpc_err(
+                                return Ok(Some(rpc_err(
                                     request_id,
                                     "mesh_scope_forbidden",
                                     "cached idempotent agent is outside this session's mesh scope",
-                                ));
+                                )));
                             }
                             subscribed_agents
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .insert(agent.agent_id.clone());
-                            return Some(WireMessage::AgentCreated { request_id, agent });
+                            return Ok(Some(WireMessage::AgentCreated { request_id, agent }));
                         }
                     }
                     Ok(ReceiptOutcome::Conflict) => {
-                        return Some(rpc_err(
+                        return Ok(Some(rpc_err(
                             request_id,
                             "idempotency_conflict",
                             "idempotency_key was reused with different parameters",
-                        ));
+                        )));
                     }
                     Ok(ReceiptOutcome::PendingInFlight) => {
-                        return Some(rpc_err(
+                        return Ok(Some(rpc_err(
                             request_id,
                             "idempotency_pending",
                             "a request with this idempotency_key is already in flight",
-                        ));
+                        )));
                     }
                     Ok(ReceiptOutcome::Reserved) => {
                         reserved_key = Some(idem.clone());
                     }
-                    Err(e) => return Some(rpc_err(request_id, "store_error", e)),
+                    Err(e) => return Ok(Some(rpc_err(request_id, "store_error", e))),
                 }
             }
 
@@ -7183,11 +7288,11 @@ async fn handle_wire_rpc(
                 && let Ok(Some(parent_ag)) = runtime.store.get_agent(pid)
                 && !is_agent_visible_to_session(auth, session_scope.as_ref(), &parent_ag)
             {
-                return Some(rpc_err(
+                return Ok(Some(rpc_err(
                     request_id,
                     "mesh_scope_forbidden",
                     format!("parent agent `{pid}` is outside this session's mesh scope"),
-                ));
+                )));
             }
             match runtime
                 .orchestrator
@@ -7658,6 +7763,24 @@ async fn handle_wire_rpc(
             Ok(()) => Some(WireMessage::Ack { request_id }),
             Err(e) => Some(rpc_err(request_id, "set_pinned_failed", e)),
         },
+        other => return Err(Box::new(other)),
+    };
+    Ok(reply)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_wire_rpc_workspace_collab_and_lsp(
+    runtime: &Arc<DaemonRuntime>,
+    session_id: Uuid,
+    auth: &SessionAuth,
+    session_scope: &Option<MeshScope>,
+    req: WireMessage,
+    use_zstd: &bool,
+    subscribed_agents: &Arc<std::sync::Mutex<HashSet<String>>>,
+    slot_to_terminal: &mut HashMap<u8, (String, tokio::task::AbortHandle)>,
+    out_tx: &mpsc::Sender<SessionFrame>,
+) -> Result<Option<WireMessage>, Box<WireMessage>> {
+    let reply = match req {
         WireMessage::UpdateAgent {
             request_id,
             agent_id,
@@ -7932,11 +8055,11 @@ async fn handle_wire_rpc(
                 && let Ok(Some(ag)) = runtime.store.get_agent(target_aid)
                 && !is_agent_visible_to_session(auth, session_scope.as_ref(), &ag)
             {
-                return Some(rpc_err(
+                return Ok(Some(rpc_err(
                     request_id,
                     "mesh_scope_forbidden",
                     format!("agent `{target_aid}` is outside this session's mesh scope"),
-                ));
+                )));
             }
             let mut permissions = runtime
                 .orchestrator
@@ -8871,6 +8994,22 @@ async fn handle_wire_rpc(
             });
             None
         }
+        other => return Err(Box::new(other)),
+    };
+    Ok(reply)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_wire_rpc_tools_and_automation(
+    runtime: &Arc<DaemonRuntime>,
+    auth: &SessionAuth,
+    session_scope: &Option<MeshScope>,
+    req: WireMessage,
+    use_zstd: &bool,
+    active_session_tasks: &mut Vec<tokio::task::AbortHandle>,
+    out_tx: &mpsc::Sender<SessionFrame>,
+) -> Result<Option<WireMessage>, Box<WireMessage>> {
+    let reply = match req {
         WireMessage::LspGetDiagnostics {
             request_id,
             cwd,
@@ -9281,7 +9420,11 @@ async fn handle_wire_rpc(
         | WireMessage::ApproveVoicePermission { request_id, .. }
         | WireMessage::SynthesizeVoiceSpeech { request_id, .. } => {
             let Ok(permit) = runtime.voice.slots.clone().try_acquire_owned() else {
-                return Some(rpc_err(request_id, "voice_busy", "voice workers are busy"));
+                return Ok(Some(rpc_err(
+                    request_id,
+                    "voice_busy",
+                    "voice workers are busy",
+                )));
             };
             let runtime = Arc::clone(runtime);
             let tx = out_tx.clone();
@@ -9316,11 +9459,11 @@ async fn handle_wire_rpc(
         } => {
             static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
             let Ok(slot) = SLOTS.try_acquire() else {
-                return Some(rpc_err(
+                return Ok(Some(rpc_err(
                     request_id,
                     "fim_busy",
                     "Too many pending predictions",
-                ));
+                )));
             };
             let home = runtime.home_dir.clone();
             let tx = out_tx.clone();
@@ -10733,18 +10876,18 @@ async fn handle_wire_rpc(
                 && let Ok(Some(creator)) = runtime.store.get_agent(cid)
                 && !is_agent_visible_to_session(auth, session_scope.as_ref(), &creator)
             {
-                return Some(rpc_err(
+                return Ok(Some(rpc_err(
                     request_id,
                     "mesh_scope_forbidden",
                     format!("creator agent `{cid}` is outside this session's mesh scope"),
-                ));
+                )));
             }
             let effective_mesh_scope = match crate::manager::attenuate_mesh_scope(
                 session_scope.as_ref(),
                 mesh_scope.as_ref(),
             ) {
                 Ok(s) => s,
-                Err(e) => return Some(rpc_err(request_id, "mesh_scope_forbidden", e)),
+                Err(e) => return Ok(Some(rpc_err(request_id, "mesh_scope_forbidden", e))),
             };
             match runtime.scheduler.create_schedule_scoped(
                 name,
@@ -10855,14 +10998,14 @@ async fn handle_wire_rpc(
                 && !req_mid.trim().is_empty()
                 && req_mid.trim() != sc.mesh_id
             {
-                return Some(rpc_err(
+                return Ok(Some(rpc_err(
                     request_id,
                     "mesh_scope_forbidden",
                     format!(
                         "cannot list connected hosts for mesh `{req_mid}` from session in `{}`",
                         sc.mesh_id
                     ),
-                ));
+                )));
             }
             let effective_req = mesh_id
                 .as_deref()
@@ -10883,6 +11026,24 @@ async fn handle_wire_rpc(
                 Err(e) => Some(rpc_err(request_id, "mesh_id_required", e)),
             }
         }
+        other => return Err(Box::new(other)),
+    };
+    Ok(reply)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_wire_rpc_fleet_and_extensions(
+    runtime: &Arc<DaemonRuntime>,
+    session_id: Uuid,
+    auth: &SessionAuth,
+    session_scope: &Option<MeshScope>,
+    req: WireMessage,
+    use_zstd: &bool,
+    subscribed_provider_subagents: &mut HashSet<(String, String)>,
+    active_session_tasks: &mut Vec<tokio::task::AbortHandle>,
+    out_tx: &mpsc::Sender<SessionFrame>,
+) -> Option<WireMessage> {
+    match req {
         WireMessage::AddConnectedHost {
             request_id,
             label,
@@ -15701,6 +15862,8 @@ mod self_upgrade_tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         runtime
@@ -16137,6 +16300,8 @@ mod self_upgrade_tests {
             provider: orbit_protocol::ProviderKind::Acp,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,

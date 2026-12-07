@@ -191,4 +191,48 @@ describe("agent-status & session settlement parity", () => {
     assert.equal(isAgentSessionInFlight(partialMock), false);
     assert.equal(isAgentAsyncWorkRunning(partialMock), false);
   });
+
+  it("handles structured waiting_on accurately including simultaneous timer + background task", () => {
+    const timerAndBg = makeCard({
+      status_label: "Waiting for 1 background task, 1 timer",
+      is_running: false,
+      has_armed_timers: true,
+      has_background_tasks: true,
+      has_pending_async_work: true,
+      waiting_on: { timers: 1, subagents: 0, background_tasks: 1, goals: 0 },
+    });
+    assert.equal(isAgentTimerWaiting(timerAndBg), true);
+    assert.equal(isAgentBackgroundWaiting(timerAndBg), true);
+    assert.equal(
+      isAgentAsyncWorkRunning(timerAndBg),
+      true,
+      "simultaneous timer + background task must keep async work running",
+    );
+
+    const timerOnlyStructured = makeCard({
+      status_label: "Waiting for 2 timers",
+      is_running: false,
+      has_armed_timers: true,
+      has_background_tasks: false,
+      has_pending_async_work: true,
+      waiting_on: { timers: 2, subagents: 0, background_tasks: 0, goals: 0 },
+    });
+    assert.equal(isAgentTimerWaiting(timerOnlyStructured), true);
+    assert.equal(isAgentAsyncWorkRunning(timerOnlyStructured), false);
+
+    // Running foreground turn + concurrent open background task MUST stay foreground-running
+    // and route prompt dispatch to enqueue/steer (NEVER `send_idle`).
+    const runningWithConcurrentBg = makeCard({
+      status_label: "Running",
+      is_running: true,
+      is_foreground_running: true,
+      has_background_tasks: false,
+      has_pending_async_work: true,
+      waiting_on: { timers: 0, subagents: 0, background_tasks: 1, goals: 0 },
+    });
+    assert.equal(isAgentForegroundRunning(runningWithConcurrentBg), true);
+    assert.equal(isAgentBackgroundWaiting(runningWithConcurrentBg), false);
+    assert.equal(resolvePromptDispatchMode(runningWithConcurrentBg, true, false), "enqueue_server");
+    assert.equal(resolvePromptDispatchMode(runningWithConcurrentBg, true, true), "steer");
+  });
 });

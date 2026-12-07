@@ -78,16 +78,22 @@ function isTimerOnlyWaitingNonRunning(agent: AgentCardDto): boolean {
 }
 
 function isAsyncWorkRunningNonRunning(agent: AgentCardDto, timerWaiting: boolean): boolean {
-  if (agent.has_running_subagents === true) {
+  const w = agent.waiting_on;
+  if (w !== undefined && w !== null) {
+    if (w.subagents > 0 || w.background_tasks > 0 || w.goals > 0) {
+      return true;
+    }
+    if (w.timers > 0) {
+      return false;
+    }
+  }
+  if (agent.has_running_subagents === true || isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label)) {
     return true;
   }
   if (timerWaiting) {
     return false;
   }
-  return (
-    agent.has_pending_async_work === true ||
-    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label)
-  );
+  return agent.has_pending_async_work === true;
 }
 
 function isSessionInFlightNonRunning(agent: AgentCardDto): boolean {
@@ -182,16 +188,12 @@ export function resolveSidebarRowDisplayState(
     };
   }
   const timerOnlyWaiting = isTimerOnlyWaitingNonRunning(agent);
-  const bgWaiting =
-    !timerOnlyWaiting &&
-    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label);
+  const asyncRunning = isAsyncWorkRunningNonRunning(agent, timerOnlyWaiting);
+  const bgWaiting = isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label);
   const rowStatus =
     base === 'awaiting_permission' || base === 'failed'
       ? base
-      : (agent.has_running_subagents === true ||
-          (!timerOnlyWaiting && (agent.has_pending_async_work === true || bgWaiting))
-        ? 'running'
-        : base);
+      : (asyncRunning ? 'running' : base);
   let isUnread = false;
   if (!isSelected && !agent.is_awaiting_permission) {
     if (agent.attention === 'manual_unread' || agent.attention === 'error') {

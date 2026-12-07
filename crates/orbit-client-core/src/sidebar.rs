@@ -1928,6 +1928,8 @@ mod tests {
             has_armed_timers: false,
             has_running_subagents: false,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             is_awaiting_permission,
             parent_agent_id: None,
             parent_host_id: None,

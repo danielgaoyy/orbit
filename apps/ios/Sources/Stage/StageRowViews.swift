@@ -1939,7 +1939,10 @@ enum OrbitStageRowBuilder {
                         baseId: "trailing::\(turnStableAnchor)",
                         turn: turn,
                         spacing: nextTurnSpacing(.compactGap),
-                        kind: .trailingActivity(label: trailingLabel, startedAtMs: turn.startedAtMs)
+                        kind: .trailingActivity(
+                            label: trailingLabel,
+                            startedAtMs: turn.trailingActivityStartedAtMs ?? turn.startedAtMs
+                        )
                     )
                 }
             } else {

@@ -1115,7 +1115,10 @@ private fun appendSingleTurnRows(
                             workSummaryIncludesFailure = seg.summary.labelIncludesFailure || turn.workSummaryIncludesFailure,
                             workDurationMs = seg.workDurationMs?.takeIf { it > 0L } ?: effectiveWorkMs,
                             thoughtDurationMs = seg.thoughtDurationMs ?: turn.thoughtDurationMs ?: 0L,
-                            startedAtMs = seg.startedAtMs ?: turn.startedAtMs ?: 0L,
+                            startedAtMs = seg.startedAtMs
+                                ?: (if (active) turn.trailingActivityStartedAtMs else null)
+                                ?: turn.startedAtMs
+                                ?: 0L,
                             topGap = nextTopGap(),
                             isTurnActive = isTurnActive,
                         )

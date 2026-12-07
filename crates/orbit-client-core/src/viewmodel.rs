@@ -261,6 +261,14 @@ pub struct AgentCardView {
     pub has_running_subagents: bool,
     #[serde(default)]
     pub has_pending_async_work: bool,
+    /// Structured daemon-computed counts of active waiting dependencies (timers, subagents,
+    /// background tasks, goals). Strictly excludes notification grace windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<orbit_protocol::AgentWaitingSummary>,
+    /// Epoch milliseconds when the current foreground execution (`Running` / active wakeup) began,
+    /// sourced from `turn_lifecycle.foreground_since_ms`. `None` when idle/waiting/closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_started_at_ms: Option<i64>,
     pub is_awaiting_permission: bool,
     pub parent_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,10 +345,15 @@ impl AgentCardView {
     /// daemon's post-subagent handoff grace window).
     #[must_use]
     pub fn is_async_work_running(&self) -> bool {
-        if self.has_running_subagents {
-            return true;
+        if let Some(w) = self.waiting_on {
+            if w.has_non_timer_work() {
+                return true;
+            }
+            if w.is_timer_only() {
+                return false;
+            }
         }
-        if self.has_background_tasks && !self.has_armed_timers {
+        if self.has_running_subagents || self.has_background_tasks {
             return true;
         }
         self.has_pending_async_work && !self.has_armed_timers
@@ -2031,9 +2044,9 @@ pub fn project_agent_card(
     has_active_goal: bool,
 ) -> AgentCardView {
     let (
-        status_label,
+        mut status_label,
         is_running,
-        has_background_tasks,
+        raw_has_background_tasks,
         has_provider_timer_wait,
         is_awaiting_permission,
     ) = match &a.status {
@@ -2067,10 +2080,31 @@ pub fn project_agent_card(
     };
     let is_terminal_or_archived = a.archived_at.is_some()
         || matches!(a.status, AgentStatus::Closed | AgentStatus::Error { .. });
-    let has_armed_timers =
-        !is_terminal_or_archived && (has_provider_timer_wait || has_armed_conditional_timer);
+    let waiting_on = if is_terminal_or_archived {
+        None
+    } else {
+        a.waiting_on.filter(|w| !w.is_empty())
+    };
+    let has_background_tasks = !is_terminal_or_archived
+        && !is_running
+        && (raw_has_background_tasks || waiting_on.is_some_and(|w| w.background_tasks > 0));
+    let has_armed_timers = !is_terminal_or_archived
+        && (has_provider_timer_wait
+            || has_armed_conditional_timer
+            || waiting_on.is_some_and(|w| w.timers > 0));
+    let has_running_subagents = !is_terminal_or_archived
+        && (has_running_subagents || waiting_on.is_some_and(|w| w.subagents > 0));
+    let has_active_goal =
+        !is_terminal_or_archived && (has_active_goal || waiting_on.is_some_and(|w| w.goals > 0));
+    if matches!(a.status, AgentStatus::Idle)
+        && let Some(w) = waiting_on
+        && let Some(wl) = w.waiting_label()
+    {
+        status_label = wl;
+    }
     let has_pending_async_work = !is_terminal_or_archived
         && (a.has_pending_async_work
+            || waiting_on.is_some()
             || has_running_subagents
             || has_background_tasks
             || has_armed_timers
@@ -2094,13 +2128,19 @@ pub fn project_agent_card(
     } else {
         a.provider.display_name().to_string()
     };
-    let is_background_waiting = has_background_tasks
-        || has_provider_timer_wait
-        || status_label
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("waiting");
-    let is_foreground_running = is_running && !is_background_waiting;
+    let is_background_waiting = !is_running
+        && (has_background_tasks
+            || has_provider_timer_wait
+            || status_label
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("waiting"));
+    let is_foreground_running = is_running;
+    let foreground_started_at_ms = if is_foreground_running {
+        a.foreground_started_at_ms
+    } else {
+        None
+    };
     let supports_fast_mode =
         crate::catalog::resolve_model_selection(&[], a.provider, a.model.as_deref(), a.effort)
             .supports_fast_mode;
@@ -2125,6 +2165,8 @@ pub fn project_agent_card(
         has_armed_timers,
         has_running_subagents,
         has_pending_async_work,
+        waiting_on,
+        foreground_started_at_ms,
         is_awaiting_permission,
         parent_agent_id: a.parent_agent_id.clone(),
         parent_host_id: a.parent_host_id.clone(),
@@ -2617,6 +2659,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         }
     }
 
@@ -2678,5 +2722,185 @@ mod tests {
         );
         assert!(!settled_card.has_pending_async_work);
         assert!(settled_card.is_unread);
+    }
+
+    #[test]
+    fn structured_waiting_on_drives_clear_labels_and_fixes_simultaneous_timer_plus_bg_task() {
+        let now = Utc::now();
+        let make_agent = |status: AgentStatus,
+                          waiting_on: Option<orbit_protocol::AgentWaitingSummary>,
+                          fg_ms: Option<i64>| AgentSummary {
+            agent_id: "ag_w".into(),
+            workspace_id: "ws_w".into(),
+            cwd: "/repo".into(),
+            title: "Waiting Test".into(),
+            provider: ProviderKind::Antigravity,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 10,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: Some(now),
+            queued_prompts: Vec::new(),
+            read_seq: 10,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: waiting_on.is_some(),
+            waiting_on,
+            foreground_started_at_ms: fg_ms,
+        };
+
+        // 1. Idle + timer-only waiting -> restrained timer state, NOT busy spinner.
+        let timer_only = project_agent_card(
+            &make_agent(
+                AgentStatus::Idle,
+                Some(orbit_protocol::AgentWaitingSummary {
+                    timers: 2,
+                    subagents: 0,
+                    background_tasks: 0,
+                    goals: 0,
+                }),
+                None,
+            ),
+            10,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(timer_only.status_label, "Waiting for 2 timers");
+        assert!(!timer_only.is_running);
+        assert!(!timer_only.is_foreground_running);
+        assert!(timer_only.is_timer_waiting());
+        assert!(!timer_only.is_async_work_running());
+
+        // 2. Simultaneous timer + background task -> MUST remain `is_async_work_running() == true`!
+        let timer_and_bg = project_agent_card(
+            &make_agent(
+                AgentStatus::Idle,
+                Some(orbit_protocol::AgentWaitingSummary {
+                    timers: 1,
+                    subagents: 0,
+                    background_tasks: 1,
+                    goals: 0,
+                }),
+                None,
+            ),
+            10,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            timer_and_bg.status_label,
+            "Waiting for 1 background task, 1 timer"
+        );
+        assert!(timer_and_bg.has_armed_timers);
+        assert!(timer_and_bg.has_background_tasks);
+        assert!(
+            timer_and_bg.is_async_work_running(),
+            "simultaneous timer + background task MUST stay async-work-running"
+        );
+
+        // 3. Running turn preserves foreground_started_at_ms; Idle clears it.
+        let running = project_agent_card(
+            &make_agent(
+                AgentStatus::Running {
+                    turn_id: "t1".into(),
+                },
+                None,
+                Some(1_700_000_050_000),
+            ),
+            10,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(running.is_foreground_running);
+        assert_eq!(running.foreground_started_at_ms, Some(1_700_000_050_000));
+
+        let idle_clean = project_agent_card(
+            &make_agent(AgentStatus::Idle, None, Some(1_700_000_050_000)),
+            10,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!idle_clean.is_foreground_running);
+        assert_eq!(idle_clean.status_label, "Idle");
+        assert_eq!(idle_clean.foreground_started_at_ms, None);
+
+        // 4. Running turn WITH concurrent open background task MUST remain foreground-running,
+        //    keep `foreground_started_at_ms`, NOT flip into passive `has_background_tasks` /
+        //    `is_background_waiting`, and preserve structured `waiting_on` + `has_pending_async_work`!
+        let running_with_bg = project_agent_card(
+            &make_agent(
+                AgentStatus::Running {
+                    turn_id: "t_fg_bg".into(),
+                },
+                Some(orbit_protocol::AgentWaitingSummary {
+                    timers: 0,
+                    subagents: 0,
+                    background_tasks: 1,
+                    goals: 0,
+                }),
+                Some(1_700_000_099_000),
+            ),
+            10,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(running_with_bg.is_running);
+        assert!(
+            running_with_bg.is_foreground_running,
+            "Running turn with concurrent bg task must stay foreground-running"
+        );
+        assert!(
+            !running_with_bg.is_background_waiting,
+            "Running turn must not be classified as passive background-waiting"
+        );
+        assert!(
+            !running_with_bg.has_background_tasks,
+            "has_background_tasks represents passive background waiting and must stay false while Running"
+        );
+        assert_eq!(
+            running_with_bg.foreground_started_at_ms,
+            Some(1_700_000_099_000),
+            "foreground_started_at_ms must be preserved when Running concurrently with bg task"
+        );
+        assert!(running_with_bg.has_pending_async_work);
+        assert_eq!(
+            running_with_bg.waiting_on,
+            Some(orbit_protocol::AgentWaitingSummary {
+                timers: 0,
+                subagents: 0,
+                background_tasks: 1,
+                goals: 0,
+            })
+        );
     }
 }

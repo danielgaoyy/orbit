@@ -565,6 +565,14 @@ uniffi::custom_type!(MobileCount, u64, { remote, lower: |v| v as u64, try_lift: 
 type Rfc3339Timestamp = chrono::DateTime<chrono::Utc>;
 uniffi::custom_type!(Rfc3339Timestamp, String, { remote, lower: |v| v.to_rfc3339(), try_lift: |v| Ok(v.parse()?) });
 
+use orbit_protocol::AgentWaitingSummary;
+#[uniffi::remote(Record)]
+pub struct AgentWaitingSummary {
+    pub timers: u32,
+    pub subagents: u32,
+    pub background_tasks: u32,
+    pub goals: u32,
+}
 use orbit_protocol::AgentSummary;
 #[uniffi::remote(Record)]
 pub struct AgentSummary {
@@ -603,6 +611,8 @@ pub struct AgentSummary {
     pub forked_at_seq: Option<u64>,
     pub acp_agent_id: Option<String>,
     pub has_pending_async_work: bool,
+    pub waiting_on: Option<AgentWaitingSummary>,
+    pub foreground_started_at_ms: Option<i64>,
 }
 use orbit_protocol::AttentionState;
 #[uniffi::remote(Enum)]

@@ -2721,6 +2721,8 @@ mod fork_rpc_tests {
                 forked_at_seq: Some(1),
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             },
             workspace: None,
         };

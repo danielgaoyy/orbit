@@ -19,9 +19,14 @@ function isLegacyAnyWaitingLabel(lbl: string): boolean {
  * Includes a legacy fallback for older remote daemons that don't yet emit `has_background_tasks`.
  */
 export function isAgentBackgroundWaiting(
-  agent: Pick<AgentCardView, "has_background_tasks" | "status_label"> | null | undefined,
+  agent:
+    | (Pick<AgentCardView, "has_background_tasks" | "status_label"> &
+        Partial<Pick<AgentCardView, "is_foreground_running">>)
+    | null
+    | undefined,
 ): boolean {
   if (!agent) return false;
+  if (agent.is_foreground_running === true) return false;
   if (typeof agent.has_background_tasks === "boolean") {
     return agent.has_background_tasks;
   }
@@ -35,11 +40,15 @@ export function isAgentBackgroundWaiting(
  */
 export function isAgentForegroundRunning(
   agent:
-    | Pick<AgentCardView, "is_running" | "has_background_tasks" | "status_label">
+    | (Pick<AgentCardView, "is_running" | "has_background_tasks" | "status_label"> &
+        Partial<Pick<AgentCardView, "is_foreground_running">>)
     | null
     | undefined,
 ): boolean {
   if (!agent) return false;
+  if (typeof agent.is_foreground_running === "boolean") {
+    return agent.is_foreground_running;
+  }
   if (!agent.is_running) return false;
   if (isAgentBackgroundWaiting(agent)) return false;
   return !isLegacyAnyWaitingLabel((agent.status_label ?? "").trim());
@@ -59,10 +68,11 @@ export type PromptDispatchMode =
  */
 export function isAgentTurnBusy(
   agent:
-    | Pick<
+    | (Pick<
         AgentCardView,
         "is_running" | "has_background_tasks" | "status_label" | "is_awaiting_permission"
-      >
+      > &
+        Partial<Pick<AgentCardView, "is_foreground_running">>)
     | null
     | undefined,
 ): boolean {
@@ -78,10 +88,11 @@ export function isAgentTurnBusy(
  */
 export function resolvePromptDispatchMode(
   agent:
-    | Pick<
+    | (Pick<
         AgentCardView,
         "is_running" | "has_background_tasks" | "status_label" | "is_awaiting_permission"
-      >
+      > &
+        Partial<Pick<AgentCardView, "is_foreground_running">>)
     | null
     | undefined,
   supportsServerQueue: boolean,
@@ -134,7 +145,11 @@ export function isAgentAsyncWorkRunning(
         Partial<
           Pick<
             AgentCardView,
-            "is_running" | "has_armed_timers" | "has_running_subagents" | "has_pending_async_work"
+            | "is_running"
+            | "has_armed_timers"
+            | "has_running_subagents"
+            | "has_pending_async_work"
+            | "waiting_on"
           >
         >)
     | null
@@ -142,13 +157,22 @@ export function isAgentAsyncWorkRunning(
   extraHasRunningSubagents = false,
 ): boolean {
   if (!agent) return false;
-  const timerWaiting = isAgentTimerWaiting(agent);
-  const bgWaiting = isAgentBackgroundWaiting(agent);
-  const runningSubagents = extraHasRunningSubagents || Boolean(agent.has_running_subagents);
-  if (runningSubagents) {
+  if (extraHasRunningSubagents) {
     return true;
   }
-  if (bgWaiting && !timerWaiting) {
+  const w = agent.waiting_on;
+  if (w) {
+    if (w.subagents > 0 || w.background_tasks > 0 || w.goals > 0) {
+      return true;
+    }
+    if (w.timers > 0) {
+      return false;
+    }
+  }
+  const timerWaiting = isAgentTimerWaiting(agent);
+  const bgWaiting = isAgentBackgroundWaiting(agent);
+  const runningSubagents = Boolean(agent.has_running_subagents);
+  if (runningSubagents || bgWaiting) {
     return true;
   }
   return Boolean(agent.has_pending_async_work) && !timerWaiting;

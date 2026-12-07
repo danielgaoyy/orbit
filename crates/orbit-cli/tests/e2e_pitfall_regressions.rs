@@ -6961,3 +6961,503 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
     drop_core(core).await;
     drop(rt);
 }
+
+// ============================================================================
+// PITFALL 20: FinishSubscription Orphan Leak, Mutual Peer Cycle Deadlock &
+//             False "Working" State on Idle Sibling Peers
+// ============================================================================
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_working() {
+    init_orbit_exe_override();
+    install_mock_script(
+        &MOCK_CLAUDE_PATH,
+        ProviderKind::ClaudeCode,
+        "mock_claude_p20.py",
+        MOCK_CLAUDE_SCRIPT,
+    );
+    let home = new_temp_dir("p20_h");
+    let work = new_temp_dir("p20_w");
+
+    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon");
+    let uri = rt
+        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
+        .expect("offer")
+        .to_qr_uri()
+        .expect("uri");
+    let (core, host_id) = open_and_connect_core(home.join("c20.db"), uri).await;
+
+    // 1. Create two independent top-level sibling conversations (@alpha and @beta) in the same workspace.
+    core.create_agent_with_profile(
+        orbit_client_core::app_core::CreateAgentRequest {
+            host_id: &host_id,
+            cwd: &work.to_string_lossy(),
+            extra_dirs: Vec::new(),
+            provider: ProviderKind::ClaudeCode,
+            acp_agent_id: None,
+            model: None,
+            effort: None,
+            fast_mode: None,
+            mode: SessionMode::AcceptEdits,
+            initial_prompt: "ECHO=ALPHA_P20_READY",
+            initial_display_prompt: None,
+            initial_badges: Vec::new(),
+            worktree_branch: None,
+            workspace_id: None,
+            handle: Some("alpha".into()),
+            auto_cluster: Some(false),
+        },
+        None,
+    );
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            async move {
+                c.host_detail(&hid).is_some_and(|d| {
+                    d.agents.iter().any(|a| {
+                        !a.agent_id.starts_with("opt_")
+                            && a.handle.as_deref() == Some("alpha")
+                            && !a.is_running
+                            && a.latest_seq > 0
+                    })
+                })
+            }
+        })
+        .await,
+        "@alpha must finish initial turn"
+    );
+    let alpha_card = core
+        .host_detail(&host_id)
+        .expect("detail")
+        .agents
+        .into_iter()
+        .find(|a| !a.agent_id.starts_with("opt_") && a.handle.as_deref() == Some("alpha"))
+        .expect("alpha card");
+    let alpha_id = alpha_card.agent_id.clone();
+    let ws_id = alpha_card.workspace_id.clone();
+
+    core.create_agent_with_profile(
+        orbit_client_core::app_core::CreateAgentRequest {
+            host_id: &host_id,
+            cwd: &work.to_string_lossy(),
+            extra_dirs: Vec::new(),
+            provider: ProviderKind::ClaudeCode,
+            acp_agent_id: None,
+            model: None,
+            effort: None,
+            fast_mode: None,
+            mode: SessionMode::AcceptEdits,
+            initial_prompt: "ECHO=BETA_P20_READY",
+            initial_display_prompt: None,
+            initial_badges: Vec::new(),
+            worktree_branch: None,
+            workspace_id: Some(&ws_id),
+            handle: Some("beta".into()),
+            auto_cluster: Some(false),
+        },
+        None,
+    );
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            async move {
+                c.host_detail(&hid).is_some_and(|d| {
+                    d.agents.iter().any(|a| {
+                        !a.agent_id.starts_with("opt_")
+                            && a.handle.as_deref() == Some("beta")
+                            && !a.is_running
+                            && a.latest_seq > 0
+                    })
+                })
+            }
+        })
+        .await,
+        "@beta must finish initial turn in same workspace"
+    );
+    let beta_card = core
+        .host_detail(&host_id)
+        .expect("detail")
+        .agents
+        .into_iter()
+        .find(|a| !a.agent_id.starts_with("opt_") && a.handle.as_deref() == Some("beta"))
+        .expect("beta card");
+    let beta_id = beta_card.agent_id.clone();
+    assert_eq!(beta_card.workspace_id, ws_id);
+    core.open_agent_timeline(&host_id, &alpha_id);
+    core.open_agent_timeline(&host_id, &beta_id);
+
+    // Phase A: `message_peer` without explicit `notify_on_finish` defaults to `false` -> 0 subs,
+    // no working spinner on idle @alpha while @beta runs.
+    let msg_default = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&alpha_id),
+        "message_peer",
+        serde_json::json!({
+            "workspace_id": ws_id,
+            "handle": "beta",
+            "message": "SLEEP_MS=600 ECHO=BETA_DEFAULT_PING"
+        }),
+    )
+    .await;
+    assert!(
+        !msg_default.is_error,
+        "default message_peer failed: {}",
+        msg_default.text
+    );
+    assert_eq!(
+        msg_default.structured["notify_on_finish"],
+        serde_json::json!(false),
+        "message_peer must default notify_on_finish to false"
+    );
+    assert!(
+        rt.store
+            .list_finish_subscriptions()
+            .expect("list subs")
+            .is_empty(),
+        "default message_peer must not register a finish subscription"
+    );
+    let beta_default_settled = wait_until(Duration::from_secs(15), || {
+        let c = Arc::clone(&core);
+        let hid = host_id.clone();
+        let bid = beta_id.clone();
+        async move { stage_settled_with_text(&c, &hid, &bid, "BETA_DEFAULT_PING") }
+    })
+    .await;
+    if !beta_default_settled {
+        let evs = rt.store.fetch_timeline_since(&beta_id, 0, 200).ok();
+        let detail = core.host_detail(&host_id);
+        panic!("@beta must settle default message_peer turn; detail={detail:?}, beta_evs={evs:?}");
+    }
+    let alpha_after_default = core
+        .host_detail(&host_id)
+        .expect("detail")
+        .agents
+        .into_iter()
+        .find(|a| a.agent_id == alpha_id)
+        .expect("alpha");
+    assert!(
+        !alpha_after_default.is_running && !alpha_after_default.has_pending_async_work,
+        "idle @alpha must not show working state after default message_peer"
+    );
+
+    // Phase B: Exact devbox repro — 4 repeated `message_peer(notify_on_finish=true)` calls to
+    // a busy sibling peer must leave strictly 1 SQLite row (0 orphans), MUST NOT mark idle
+    // @alpha as `has_pending_async_work=true` while @beta is running, and MUST still deliver
+    // the async wakeup and drain to 0 rows when @beta finishes!
+    let msg_slow = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&alpha_id),
+        "message_peer",
+        serde_json::json!({
+            "workspace_id": ws_id,
+            "handle": "beta",
+            "message": "SLEEP_MS=1000 ECHO=BETA_SLOW_1",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(
+        !msg_slow.is_error,
+        "slow peer msg 1 failed: {}",
+        msg_slow.text
+    );
+    for idx in 2..=4u32 {
+        let rep = orbit_daemon::tools::execute_tool(
+            &rt,
+            Some(&alpha_id),
+            "message_peer",
+            serde_json::json!({
+                "workspace_id": ws_id,
+                "handle": "beta",
+                "message": format!("ECHO=BETA_SLOW_{idx}"),
+                "notify_on_finish": true
+            }),
+        )
+        .await;
+        assert!(!rep.is_error, "slow peer msg {idx} failed: {}", rep.text);
+    }
+
+    // Confirm strictly 1 active subscription row for `(alpha, beta)` — zero orphan leak!
+    let alpha_subs = rt
+        .store
+        .list_finish_subscriptions_for_caller(&alpha_id)
+        .expect("list alpha subs");
+    assert_eq!(
+        alpha_subs.len(),
+        1,
+        "4 repeated message_peer(notify_on_finish=true) calls must replace in place with 1 row, got: {alpha_subs:?}"
+    );
+
+    // Wait until @beta is observed running, and assert idle @alpha stays non-working!
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let bid = beta_id.clone();
+            async move {
+                c.host_detail(&hid)
+                    .is_some_and(|d| d.agents.iter().any(|a| a.agent_id == bid && a.is_running))
+            }
+        })
+        .await,
+        "@beta should enter Running while processing slow peer turn"
+    );
+    let alpha_summary_raw = rt.store.get_agent(&alpha_id).expect("get").expect("alpha");
+    let enriched_alpha = rt
+        .orchestrator
+        .enrich_agent_summaries_async_work(vec![alpha_summary_raw])
+        .await;
+    assert!(
+        !enriched_alpha[0].has_pending_async_work,
+        "idle sibling @alpha waiting on visible peer @beta must report has_pending_async_work=false"
+    );
+    let alpha_card_mid = core
+        .host_detail(&host_id)
+        .expect("detail")
+        .agents
+        .into_iter()
+        .find(|a| a.agent_id == alpha_id)
+        .expect("alpha card mid");
+    assert!(
+        !alpha_card_mid.is_running && !alpha_card_mid.has_pending_async_work,
+        "OrbitAppCore sidebar card for idle sibling @alpha must not spin while @beta runs"
+    );
+
+    // Wait for @beta to finish and @alpha's finish subscription to deliver & clear to 0 rows.
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let rt_c = Arc::clone(&rt);
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let aid = alpha_id.clone();
+            let bid = beta_id.clone();
+            async move {
+                let subs_empty = rt_c
+                    .store
+                    .list_finish_subscriptions()
+                    .map(|v| v.is_empty())
+                    .unwrap_or(false);
+                let both_idle = c.host_detail(&hid).is_some_and(|d| {
+                    let a_ok = d
+                        .agents
+                        .iter()
+                        .find(|a| a.agent_id == aid)
+                        .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
+                    let b_ok = d
+                        .agents
+                        .iter()
+                        .find(|a| a.agent_id == bid)
+                        .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
+                    a_ok && b_ok
+                });
+                let saw_finish_notif = rt_c
+                    .store
+                    .fetch_timeline_since(&aid, 0, 500)
+                    .map(|(evs, _)| {
+                        evs.iter().any(|ev| {
+                            matches!(
+                                &ev.payload,
+                                TimelinePayload::AgentMessage {
+                                    kind: orbit_protocol::AgentMessageKind::FinishNotification,
+                                    source_agent_id: Some(src),
+                                    event: Some(evt),
+                                    ..
+                                } if src == &bid && evt == "finished"
+                            )
+                        })
+                    })
+                    .unwrap_or(false);
+                subs_empty && both_idle && saw_finish_notif
+            }
+        })
+        .await,
+        "Phase B must deliver @beta finish notification to @alpha and clear all finish_subscriptions to 0"
+    );
+
+    // Phase C: Mutual `message_peer(notify_on_finish=true)` cycle (@alpha <-> @beta) must settle
+    // cleanly with 0 rows left and without deadlocking `orbit_agent(action="wait")`.
+    let (m_ab, m_ba) = tokio::join!(
+        orbit_daemon::tools::execute_tool(
+            &rt,
+            Some(&alpha_id),
+            "message_peer",
+            serde_json::json!({
+                "workspace_id": ws_id,
+                "handle": "beta",
+                "message": "SLEEP_MS=400 ECHO=MUTUAL_BETA",
+                "notify_on_finish": true
+            }),
+        ),
+        orbit_daemon::tools::execute_tool(
+            &rt,
+            Some(&beta_id),
+            "message_peer",
+            serde_json::json!({
+                "workspace_id": ws_id,
+                "handle": "alpha",
+                "message": "SLEEP_MS=400 ECHO=MUTUAL_ALPHA",
+                "notify_on_finish": true
+            }),
+        )
+    );
+    assert!(!m_ab.is_error, "mutual alpha->beta failed: {}", m_ab.text);
+    assert!(!m_ba.is_error, "mutual beta->alpha failed: {}", m_ba.text);
+
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            let rt_c = Arc::clone(&rt);
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let aid = alpha_id.clone();
+            let bid = beta_id.clone();
+            async move {
+                let subs_empty = rt_c
+                    .store
+                    .list_finish_subscriptions()
+                    .map(|v| v.is_empty())
+                    .unwrap_or(false);
+                let both_settled = c.host_detail(&hid).is_some_and(|d| {
+                    let a_ok = d
+                        .agents
+                        .iter()
+                        .find(|a| a.agent_id == aid)
+                        .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
+                    let b_ok = d
+                        .agents
+                        .iter()
+                        .find(|a| a.agent_id == bid)
+                        .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
+                    a_ok && b_ok
+                });
+                subs_empty && both_settled
+            }
+        })
+        .await,
+        "mutual @alpha <-> @beta finish subscriptions must settle cleanly with zero deadlock"
+    );
+
+    // Also verify `orbit_agent(action="wait")` from @alpha on @beta does not deadlock when
+    // @beta holds a reverse FinishSubscription pointing back at @alpha.
+    rt.store
+        .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+            id: "fs_wait_cycle_ba".into(),
+            caller_agent_id: beta_id.clone(),
+            child_agent_id: alpha_id.clone(),
+            target_host_id: None,
+            require_parent_owner: false,
+            delivered_perm_ids: Vec::new(),
+            created_at: chrono::Utc::now(),
+        })
+        .expect("seed reverse sub");
+    let wait_res = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&alpha_id),
+        "orbit_agent",
+        serde_json::json!({
+            "action": "wait",
+            "agent_id": beta_id,
+            "timeout_seconds": 5
+        }),
+    )
+    .await;
+    assert!(!wait_res.is_error, "wait failed: {}", wait_res.text);
+    assert_eq!(
+        wait_res.structured["timed_out"],
+        serde_json::json!(false),
+        "orbit_agent(wait) must not deadlock on a reverse peer subscription: {}",
+        wait_res.structured
+    );
+    let _ = rt.store.delete_finish_subscription("fs_wait_cycle_ba");
+
+    // Phase D: Owned hidden subagent parity + repeated `send_agent_prompt` zero orphans!
+    let spawn_sub = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&alpha_id),
+        "create_agent",
+        serde_json::json!({
+            "provider": "claude_code",
+            "cwd": work.to_string_lossy(),
+            "title": "Hidden Sub P20",
+            "initial_prompt": "SLEEP_MS=900 ECHO=SUB_P20_1",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(!spawn_sub.is_error, "spawn sub failed: {}", spawn_sub.text);
+    let sub_id = spawn_sub.structured["agent_id"]
+        .as_str()
+        .expect("sub agent_id")
+        .to_string();
+
+    // Send a second follow-up prompt with notify_on_finish=true while subagent is still running.
+    let send_sub2 = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&alpha_id),
+        "send_agent_prompt",
+        serde_json::json!({
+            "agent_id": sub_id,
+            "prompt": "ECHO=SUB_P20_2",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(!send_sub2.is_error, "send sub2 failed: {}", send_sub2.text);
+    assert_eq!(
+        rt.store
+            .list_finish_subscriptions_for_caller(&alpha_id)
+            .expect("list alpha sub")
+            .len(),
+        1,
+        "create_agent + send_agent_prompt on same child must keep strictly 1 subscription row"
+    );
+
+    // While owned hidden subagent runs, parent @alpha MUST report `has_pending_async_work=true`!
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let aid = alpha_id.clone();
+            async move {
+                c.host_detail(&hid).is_some_and(|d| {
+                    d.agents
+                        .iter()
+                        .any(|a| a.agent_id == aid && a.has_pending_async_work)
+                })
+            }
+        })
+        .await,
+        "parent @alpha MUST retain has_pending_async_work=true while owned hidden subagent runs"
+    );
+
+    // Once owned subagent completes and @alpha processes the wakeup, everything clears cleanly.
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            let rt_c = Arc::clone(&rt);
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let aid = alpha_id.clone();
+            async move {
+                let subs_empty = rt_c
+                    .store
+                    .list_finish_subscriptions()
+                    .map(|v| v.is_empty())
+                    .unwrap_or(false);
+                let alpha_clean = c.host_detail(&hid).is_some_and(|d| {
+                    d.agents
+                        .iter()
+                        .any(|a| a.agent_id == aid && !a.is_running && !a.has_pending_async_work)
+                });
+                subs_empty && alpha_clean
+            }
+        })
+        .await,
+        "parent @alpha must settle with 0 subscriptions and has_pending_async_work=false after owned subagent finishes"
+    );
+
+    drop_core(core).await;
+    drop(rt);
+}

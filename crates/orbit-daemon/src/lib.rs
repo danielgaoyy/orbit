@@ -7267,6 +7267,7 @@ async fn handle_wire_rpc(
                 });
                 if notify_on_finish == Some(true)
                     && is_local_caller
+                    && caller_id != agent_id
                     && runtime.store.get_agent(&caller_id).ok().flatten().is_some()
                 {
                     let _ = runtime

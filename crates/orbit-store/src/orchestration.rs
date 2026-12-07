@@ -902,26 +902,59 @@ impl OrbitStore {
         &self,
         sub: &StoredFinishSubscription,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let normalized_host = sub
+            .target_host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty());
+        // Atomically replace any existing subscription(s) for the same
+        // `(caller_agent_id, child_agent_id, target_host_id)` so repeated `register()` calls
+        // (which mint a fresh `id`) can never orphan stale rows in SQLite.
+        match normalized_host {
+            Some(host_id) => {
+                tx.execute(
+                    "DELETE FROM finish_subscriptions
+                     WHERE caller_agent_id = ?1 AND child_agent_id = ?2 AND target_host_id = ?3
+                       AND id <> ?4",
+                    params![sub.caller_agent_id, sub.child_agent_id, host_id, sub.id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM finish_subscriptions
+                     WHERE caller_agent_id = ?1 AND child_agent_id = ?2
+                       AND (target_host_id IS NULL OR TRIM(target_host_id) = '')
+                       AND id <> ?3",
+                    params![sub.caller_agent_id, sub.child_agent_id, sub.id],
+                )?;
+            }
+        }
         let perms_json = serde_json::to_string(&sub.delivered_perm_ids)?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO finish_subscriptions (
                 id, caller_agent_id, child_agent_id, target_host_id,
                 require_parent_owner, delivered_perm_ids_json, created_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
+                caller_agent_id = excluded.caller_agent_id,
+                child_agent_id = excluded.child_agent_id,
+                target_host_id = excluded.target_host_id,
                 require_parent_owner = excluded.require_parent_owner,
-                delivered_perm_ids_json = excluded.delivered_perm_ids_json",
+                delivered_perm_ids_json = excluded.delivered_perm_ids_json,
+                created_at = excluded.created_at",
             params![
                 sub.id,
                 sub.caller_agent_id,
                 sub.child_agent_id,
-                sub.target_host_id,
+                normalized_host,
                 i32::from(sub.require_parent_owner),
                 perms_json,
                 sub.created_at.to_rfc3339(),
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -933,6 +966,34 @@ impl OrbitStore {
              FROM finish_subscriptions ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let perms_str: String = row.get(5)?;
+            let ts: String = row.get(6)?;
+            Ok(StoredFinishSubscription {
+                id: row.get(0)?,
+                caller_agent_id: row.get(1)?,
+                child_agent_id: row.get(2)?,
+                target_host_id: row.get(3)?,
+                require_parent_owner: row.get::<_, i32>(4)? != 0,
+                delivered_perm_ids: serde_json::from_str(&perms_str).unwrap_or_default(),
+                created_at: parse_ts(&ts),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_finish_subscriptions_for_caller(
+        &self,
+        caller_agent_id: &str,
+    ) -> Result<Vec<StoredFinishSubscription>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, caller_agent_id, child_agent_id, target_host_id,
+                    require_parent_owner, delivered_perm_ids_json, created_at
+             FROM finish_subscriptions
+             WHERE caller_agent_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![caller_agent_id], |row| {
             let perms_str: String = row.get(5)?;
             let ts: String = row.get(6)?;
             Ok(StoredFinishSubscription {
@@ -3601,5 +3662,94 @@ mod tests {
             .fetch_provider_subagent_events_since("ag_parent", "sub_1", 0, 100)
             .expect("fetch all");
         assert_eq!(all.len(), 3, "expected [burst1, thinking, burst2]");
+    }
+
+    #[test]
+    fn upsert_finish_subscription_replaces_existing_pair_atomically_without_orphans() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now = Utc::now();
+
+        // Repeated local registrations for the same `(caller, child, None)` with fresh UUIDs
+        // (matching `FinishSubscriptionManager::register`) must atomically replace older rows.
+        for idx in 1..=4u32 {
+            store
+                .upsert_finish_subscription(&StoredFinishSubscription {
+                    id: format!("fs_local_{idx}"),
+                    caller_agent_id: "ag_caller".into(),
+                    child_agent_id: "ag_peer".into(),
+                    target_host_id: if idx == 3 { Some("   ".into()) } else { None },
+                    require_parent_owner: false,
+                    delivered_perm_ids: Vec::new(),
+                    created_at: now + chrono::Duration::seconds(idx as i64),
+                })
+                .expect("upsert local sub");
+        }
+
+        // Distinct pair on same caller (different child) and remote host must coexist cleanly.
+        store
+            .upsert_finish_subscription(&StoredFinishSubscription {
+                id: "fs_other_child".into(),
+                caller_agent_id: "ag_caller".into(),
+                child_agent_id: "ag_other".into(),
+                target_host_id: None,
+                require_parent_owner: true,
+                delivered_perm_ids: Vec::new(),
+                created_at: now + chrono::Duration::seconds(10),
+            })
+            .expect("upsert other child");
+        store
+            .upsert_finish_subscription(&StoredFinishSubscription {
+                id: "fs_remote_1".into(),
+                caller_agent_id: "ag_caller".into(),
+                child_agent_id: "ag_peer".into(),
+                target_host_id: Some("host_remote".into()),
+                require_parent_owner: true,
+                delivered_perm_ids: Vec::new(),
+                created_at: now + chrono::Duration::seconds(11),
+            })
+            .expect("upsert remote 1");
+        store
+            .upsert_finish_subscription(&StoredFinishSubscription {
+                id: "fs_remote_2".into(),
+                caller_agent_id: "ag_caller".into(),
+                child_agent_id: "ag_peer".into(),
+                target_host_id: Some("host_remote".into()),
+                require_parent_owner: true,
+                delivered_perm_ids: Vec::new(),
+                created_at: now + chrono::Duration::seconds(12),
+            })
+            .expect("upsert remote 2");
+
+        let caller_subs = store
+            .list_finish_subscriptions_for_caller("ag_caller")
+            .expect("list caller subs");
+        let ids: Vec<&str> = caller_subs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["fs_local_4", "fs_other_child", "fs_remote_2"],
+            "upsert_finish_subscription must leave strictly 1 row per (caller, child, host) pair"
+        );
+        assert_eq!(caller_subs[0].target_host_id, None);
+        assert_eq!(
+            store.list_finish_subscriptions().expect("list all").len(),
+            3
+        );
+
+        // Deleting the latest active IDs must clear `has_finish_subscriptions_for_caller` completely.
+        store
+            .delete_finish_subscription("fs_local_4")
+            .expect("delete local 4");
+        store
+            .delete_finish_subscription("fs_other_child")
+            .expect("delete other");
+        store
+            .delete_finish_subscription("fs_remote_2")
+            .expect("delete remote 2");
+        assert!(
+            !store
+                .has_finish_subscriptions_for_caller("ag_caller")
+                .expect("has subs"),
+            "deleting active subscriptions must leave zero orphaned rows"
+        );
     }
 }

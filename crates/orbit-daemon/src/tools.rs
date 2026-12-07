@@ -1834,12 +1834,18 @@ async fn execute_tool_inner(
             } else {
                 None
             };
-            if notify_on_finish && let Some(cid) = caller_agent_id {
+            let registered_local_sub = if notify_on_finish
+                && let Some(cid) = caller_agent_id
+                && cid != agent_id
+            {
                 rt.finish_subs
                     .register(cid.to_string(), agent_id.clone(), None, false)
                     .await?;
-            }
-            let (queued_id, _ack) = rt
+                true
+            } else {
+                false
+            };
+            let (queued_id, _ack) = match rt
                 .delivery
                 .enqueue(QueuedAgentMessage {
                     recipient_id: agent_id.clone(),
@@ -1857,7 +1863,16 @@ async fn execute_tool_inner(
                     session_mode,
                     unarchive: true,
                 })
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if registered_local_sub && let Some(cid) = caller_agent_id {
+                        rt.finish_subs.cancel_for_pair(cid, &agent_id, None).await;
+                    }
+                    return Err(e);
+                }
+            };
             let wait_payload = if wait {
                 let (barrier, reg_fallback) = Box::pin(run_inline_wait_with_fallback(
                     rt,
@@ -3981,7 +3996,7 @@ async fn execute_tool_inner_collab(
             let notify_on_finish = args
                 .get("notify_on_finish")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(caller_agent_id.is_some());
+                .unwrap_or(false);
             let clean_target = handle_raw.trim().trim_start_matches('@');
 
             let targets: Vec<orbit_protocol::AgentSummary> = if clean_target
@@ -4027,12 +4042,17 @@ async fn execute_tool_inner_collab(
                 .unwrap_or_else(|| format!("@{sender_handle}"));
             let mut delivered = Vec::new();
             for peer in targets {
-                if notify_on_finish && let Some(cid) = caller_agent_id {
-                    let _ = rt
-                        .finish_subs
+                let registered_sub = if notify_on_finish
+                    && let Some(cid) = caller_agent_id
+                    && cid != peer.agent_id
+                {
+                    rt.finish_subs
                         .register(cid.to_string(), peer.agent_id.clone(), None, false)
-                        .await;
-                }
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
                 let msg_id = format!("pm_{}", Uuid::new_v4().simple());
                 let qmsg = QueuedAgentMessage {
                     recipient_id: peer.agent_id.clone(),
@@ -4050,7 +4070,17 @@ async fn execute_tool_inner_collab(
                     session_mode: None,
                     unarchive: true,
                 };
-                let (mid, _) = rt.delivery.enqueue(qmsg).await?;
+                let (mid, _) = match rt.delivery.enqueue(qmsg).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if registered_sub && let Some(cid) = caller_agent_id {
+                            rt.finish_subs
+                                .cancel_for_pair(cid, &peer.agent_id, None)
+                                .await;
+                        }
+                        return Err(e);
+                    }
+                };
                 let peer_h = peer.handle.clone().unwrap_or_else(|| "peer".into());
                 if let Ok(ws_ev) = rt.store.append_workspace_event(
                     &ws_id,
@@ -4084,6 +4114,7 @@ async fn execute_tool_inner_collab(
                 "ok": true,
                 "workspace_id": ws_id,
                 "delivered": delivered,
+                "notify_on_finish": notify_on_finish,
             }))
         }
 
@@ -7507,27 +7538,31 @@ async fn fetch_remote_agent_summary(
     }
 }
 
-async fn local_child_has_pending_async_work(rt: &Arc<DaemonRuntime>, ag: &AgentSummary) -> bool {
+async fn local_child_has_pending_async_work(
+    rt: &Arc<DaemonRuntime>,
+    caller_agent_id: Option<&str>,
+    ag: &AgentSummary,
+) -> bool {
     if ag.archived_at.is_some()
         || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
     {
         return false;
     }
-    if ag.has_pending_async_work || rt.orchestrator.cached_has_pending_async_work(ag) {
-        return true;
-    }
     let aid = ag.agent_id.clone();
     let status = ag.status.clone();
+    let excluded_caller = caller_agent_id.map(ToOwned::to_owned);
+    let self_host_id = rt.host_info.host_id.clone();
     let grace_ids = rt.orchestrator.active_deferred_grace_ids();
     rt.orchestrator
         .with_store(move |s| {
-            AgentOrchestrator::compute_pending_async_work_in_store_with_grace(
+            AgentOrchestrator::agent_has_non_cyclic_pending_async_work_excluding(
                 s,
                 &aid,
                 &status,
                 Some(&grace_ids),
+                excluded_caller.as_deref(),
+                Some(&self_host_id),
             )
-            .any()
         })
         .await
         .unwrap_or(false)
@@ -7628,6 +7663,7 @@ async fn fetch_remote_timeline_tail(
 
 async fn evaluate_local_wait_target(
     rt: &Arc<DaemonRuntime>,
+    caller_agent_id: Option<&str>,
     state: &mut WaitTargetState,
     opts: &WaitBarrierOptions,
     deadline: Instant,
@@ -7747,7 +7783,7 @@ async fn evaluate_local_wait_target(
         }
         AgentStatus::Idle => {
             let has_delivery = rt.delivery.has_pending(&aid).await;
-            let has_async = local_child_has_pending_async_work(rt, &ag).await;
+            let has_async = local_child_has_pending_async_work(rt, caller_agent_id, &ag).await;
             if has_delivery || has_async {
                 state.saw_active = true;
             } else {
@@ -8194,7 +8230,17 @@ async fn await_agents_barrier(
                 if st.settled.is_some() {
                     continue;
                 }
-                if evaluate_local_wait_target(rt, st, opts, deadline, first_eval, false).await {
+                if evaluate_local_wait_target(
+                    rt,
+                    caller_agent_id,
+                    st,
+                    opts,
+                    deadline,
+                    first_eval,
+                    false,
+                )
+                .await
+                {
                     broken_on_permission = true;
                 }
             }
@@ -8242,7 +8288,16 @@ async fn await_agents_barrier(
         if states.iter().any(|s| s.settled.is_none()) {
             for st in &mut states {
                 if st.settled.is_none() {
-                    evaluate_local_wait_target(rt, st, opts, deadline, false, true).await;
+                    evaluate_local_wait_target(
+                        rt,
+                        caller_agent_id,
+                        st,
+                        opts,
+                        deadline,
+                        false,
+                        true,
+                    )
+                    .await;
                     if timed_out
                         && let Some(ref mut res) = st.settled
                         && res.outcome == "pending"
@@ -8600,7 +8655,11 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "handle": { "type": "string", "description": "Peer @handle or `all`." },
                         "message": { "type": "string" },
                         "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue" },
-                        "notify_on_finish": { "type": "boolean", "default": true },
+                        "notify_on_finish": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Set true only when you explicitly need an async wakeup after this peer finishes its turn (defaults to false to prevent peer echo loops)."
+                        },
                         "workspace_id": { "type": "string" }
                     },
                     "required": ["handle", "message"]
@@ -9509,6 +9568,34 @@ mod tests {
             .chain(std::iter::once(plugin_tool_definition()))
         {
             assert_strict_schema(entry.def.name, "parameters", &entry.def.input_schema);
+        }
+    }
+
+    #[test]
+    fn message_peer_schema_defaults_notify_on_finish_false_while_delegation_tools_default_true() {
+        let defs = pack_tool_definitions();
+        let notify_default = |name: &str| {
+            defs.iter()
+                .find(|d| d.def.name == name)
+                .unwrap_or_else(|| panic!("tool `{name}` missing"))
+                .def
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get("notify_on_finish"))
+                .and_then(|n| n.get("default"))
+                .and_then(Value::as_bool)
+        };
+        assert_eq!(
+            notify_default("message_peer"),
+            Some(false),
+            "message_peer must default notify_on_finish to false"
+        );
+        for tool_name in ["create_agent", "send_agent_prompt", "spawn_workspace_peer"] {
+            assert_eq!(
+                notify_default(tool_name),
+                Some(true),
+                "{tool_name} must preserve notify_on_finish default=true"
+            );
         }
     }
 

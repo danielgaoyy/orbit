@@ -688,19 +688,27 @@ struct WorkspaceFilesPanel: View {
                         OrbitHaptics.trigger(.selection)
                         onClose()
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.fgSecondary)
-                            .frame(width: 32, height: 32)
-                            .background(palette.subtleFill, in: Circle())
-                            .orbitHitTarget()
+                        Text(OrbitL10n.tr("Done"))
+                            .font(OrbitTypography.subhead(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 36)
+                            .orbitGlassSurface(
+                                in: Capsule(),
+                                interactive: true,
+                                fallbackFill: palette.elevated,
+                                fallbackBorder: palette.hairline,
+                                fallbackShadowOpacity: palette.isDark ? 0.16 : 0.05
+                            )
+                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Close"))
                 }
             }
             .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.top, OrbitSpacing.sm)
+            .padding(.top, onClose != nil ? OrbitSpacing.md : OrbitSpacing.sm)
             .padding(.bottom, OrbitSpacing.xs)
 
             // Search bar + optional Show Hidden toggle (36pt visual capsule inside unclipped 44pt hit height)

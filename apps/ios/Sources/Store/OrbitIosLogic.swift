@@ -1053,6 +1053,142 @@ public enum OrbitComposerLogic {
         return copy
     }
 
+    /// Reorders `ids` by moving `fromIndex` directly to final 0-based `toIndex`
+    /// (matching HarmonyOS `List.onMove` and Desktop `useInlineSortable` semantics).
+    public static func moveQueueIds(_ ids: [String], fromIndex: Int, toIndex: Int) -> [String] {
+        guard ids.indices.contains(fromIndex), ids.indices.contains(toIndex), fromIndex != toIndex else {
+            return ids
+        }
+        var copy = ids
+        let item = copy.remove(at: fromIndex)
+        copy.insert(item, at: toIndex)
+        return copy
+    }
+}
+
+/// Pure vertical inline-sortable geometry helpers for the queued prompts tray.
+public enum OrbitQueueReorderLogic {
+    /// Computes the destination 0-based index while dragging the row at `fromIndex`
+    /// vertically by `translationY` points using midpoint-crossing across neighbor rows.
+    public static func targetIndex(
+        fromIndex: Int,
+        translationY: Double,
+        rowHeights: [Double],
+        rowSpacing: Double = 2,
+        fallbackRowHeight: Double = 36
+    ) -> Int {
+        let count = rowHeights.count
+        guard count > 1, fromIndex >= 0, fromIndex < count else {
+            return max(0, min(max(0, count - 1), fromIndex))
+        }
+        let safeSpacing = max(0, rowSpacing)
+        let safeFallback = max(1, fallbackRowHeight)
+        let heights = rowHeights.map { $0 > 1 ? $0 : safeFallback }
+
+        var cursor = fromIndex
+        var remaining = translationY
+        if remaining > 0 {
+            while cursor < count - 1 {
+                let nextHeight = heights[cursor + 1]
+                let step = nextHeight + safeSpacing
+                let threshold = step * 0.5
+                if remaining >= threshold {
+                    remaining -= step
+                    cursor += 1
+                } else {
+                    break
+                }
+            }
+        } else if remaining < 0 {
+            while cursor > 0 {
+                let prevHeight = heights[cursor - 1]
+                let step = prevHeight + safeSpacing
+                let threshold = step * 0.5
+                if -remaining >= threshold {
+                    remaining += step
+                    cursor -= 1
+                } else {
+                    break
+                }
+            }
+        }
+        return cursor
+    }
+
+    /// Computes vertical displacement applied to a non-dragged row at `index`
+    /// while the dragged row moves from `fromIndex` toward `targetIndex`.
+    public static func neighborOffsetY(
+        forIndex index: Int,
+        fromIndex: Int,
+        targetIndex: Int,
+        draggedRowHeight: Double,
+        rowSpacing: Double = 2
+    ) -> Double {
+        guard fromIndex != targetIndex, index != fromIndex, draggedRowHeight > 0 else { return 0 }
+        let shift = draggedRowHeight + max(0, rowSpacing)
+        if fromIndex < targetIndex, index > fromIndex, index <= targetIndex {
+            return -shift
+        }
+        if fromIndex > targetIndex, index >= targetIndex, index < fromIndex {
+            return shift
+        }
+        return 0
+    }
+
+    /// Computes the signed vertical distance between `fromIndex` and `targetIndex` slots
+    /// so the dropped row settles smoothly into its final slot without snapping backward.
+    public static func slotDeltaY(
+        fromIndex: Int,
+        targetIndex: Int,
+        rowHeights: [Double],
+        rowSpacing: Double = 2,
+        fallbackRowHeight: Double = 36
+    ) -> Double {
+        let count = rowHeights.count
+        guard count > 1,
+              fromIndex >= 0, fromIndex < count,
+              targetIndex >= 0, targetIndex < count,
+              fromIndex != targetIndex else {
+            return 0
+        }
+        let safeSpacing = max(0, rowSpacing)
+        let safeFallback = max(1, fallbackRowHeight)
+        let heights = rowHeights.map { $0 > 1 ? $0 : safeFallback }
+        if targetIndex > fromIndex {
+            return (fromIndex + 1 ... targetIndex).reduce(0) { $0 + heights[$1] + safeSpacing }
+        }
+        return -(targetIndex ..< fromIndex).reduce(0) { $0 + heights[$1] + safeSpacing }
+    }
+
+    /// Clamps the dragged row's visual vertical translation inside the queue list bounds
+    /// plus a small soft overscroll margin.
+    public static func clampedTranslationY(
+        fromIndex: Int,
+        rawTranslationY: Double,
+        rowHeights: [Double],
+        rowSpacing: Double = 2,
+        fallbackRowHeight: Double = 36,
+        overscrollAllowance: Double = 4
+    ) -> Double {
+        let count = rowHeights.count
+        guard count > 1, fromIndex >= 0, fromIndex < count else { return 0 }
+        let safeSpacing = max(0, rowSpacing)
+        let safeFallback = max(1, fallbackRowHeight)
+        let heights = rowHeights.map { $0 > 1 ? $0 : safeFallback }
+        let allowance = max(0, overscrollAllowance)
+
+        let maxUp = fromIndex > 0
+            ? (0 ..< fromIndex).reduce(0) { $0 + heights[$1] + safeSpacing }
+            : 0
+        let maxDown = fromIndex + 1 < count
+            ? (fromIndex + 1 ..< count).reduce(0) { $0 + heights[$1] + safeSpacing }
+            : 0
+        return min(maxDown + allowance, max(-(maxUp + allowance), rawTranslationY))
+    }
+}
+
+extension OrbitComposerLogic {
+
     /// True if `token` appears in `text` delimited on both sides by start/end, whitespace, or punctuation
     /// (prevents `@app` from matching inside `@apple` or `foo@app.com`).
     public static func containsWholeToken(_ text: String, token: String) -> Bool {
@@ -1116,17 +1252,72 @@ public enum OrbitSidebarLogic {
         itemCount > 0
     }
 
+    /// Matches Desktop `WorkspacePeerStrip` (`workspace-peer-strip.tsx`):
+    /// hidden (0px) on standalone ungrouped single-agent threads; shown only for
+    /// explicitly curated Mission Workspaces, multi-peer workspaces (`peerCount > 1`),
+    /// or workspaces carrying an active conflict warning.
     public static func shouldShowWorkspacePeerStrip(
         isExplicitCluster: Bool,
         peerCount: Int,
-        groupTitle: String?
+        hasConflictWarning: Bool = false,
+        groupTitle: String? = nil
     ) -> Bool {
-        if isExplicitCluster || peerCount > 1 { return true }
-        let title = (groupTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if title == "待归类" || title.lowercased() == "unassigned" || title.lowercased() == "ungrouped" {
-            return peerCount > 1
+        _ = groupTitle
+        return isExplicitCluster || peerCount > 1 || hasConflictWarning
+    }
+}
+
+/// Pure scroll-follow suppression logic for manual disclosure toggles in the conversation stage.
+public enum OrbitStageDisclosureScrollLogic {
+    /// True while a manual expand/collapse settle window is active and content-size changes
+    /// should not force-scroll the viewport back to the bottom anchor.
+    public static func shouldSuppressBottomFollow(
+        nowUptime: Double,
+        suppressUntilUptime: Double
+    ) -> Bool {
+        suppressUntilUptime > 0 && nowUptime < suppressUntilUptime
+    }
+
+    /// True when a manual disclosure expansion pushed content past the near-bottom zone,
+    /// meaning auto-follow should unpin so the reader stays anchored on the top of what they opened.
+    public static func shouldReleaseBottomPin(
+        isSuppressedForExpansion: Bool,
+        isNearBottom: Bool
+    ) -> Bool {
+        isSuppressedForExpansion && !isNearBottom
+    }
+
+    /// True when `offsetY` rests flush at the bottom extent (`max(minY, rawMaxY)`), clamping short
+    /// conversations (`contentHeight < boundsHeight`) so they are not treated as perpetually un-flushed,
+    /// and rejecting unmaterialized blank viewports (`!hasVisibleMountedRow`).
+    public static func isFlushAtBottom(
+        contentHeight: Double,
+        boundsHeight: Double,
+        topInset: Double,
+        bottomInset: Double,
+        offsetY: Double,
+        hasVisibleMountedRow: Bool,
+        tolerance: Double = 2.0
+    ) -> Bool {
+        guard boundsHeight > 0, contentHeight > 1, hasVisibleMountedRow else { return false }
+        let minY = -topInset
+        let rawMaxY = contentHeight + bottomInset - boundsHeight
+        let targetMaxY = max(minY, rawMaxY)
+        return abs(offsetY - targetMaxY) <= max(0, tolerance)
+    }
+
+    /// True when a captured rewind request still matches the active `(hostId, agentId)` scope.
+    public static func rewindScopeMatches(
+        requestHostId: String?,
+        requestAgentId: String?,
+        activeHostId: String?,
+        activeAgentId: String?
+    ) -> Bool {
+        guard let reqHost = requestHostId, !reqHost.isEmpty,
+              let reqAgent = requestAgentId, !reqAgent.isEmpty else {
+            return false
         }
-        return !title.isEmpty && peerCount > 0
+        return reqHost == activeHostId && reqAgent == activeAgentId
     }
 }
 
@@ -4422,5 +4613,1280 @@ public enum OrbitPersonalAgentResolutionLogic {
             }
             return lhs.agentId < rhs.agentId
         }
+    }
+}
+
+// MARK: - Stage Copy, Activity & Semantic Icon Parity Logic (Desktop Mirror)
+
+public enum OrbitStageParityLogic {
+    public static let thinkingSymbol = "brain"
+    public static let failureSymbol = "exclamationmark.triangle"
+    public static let earlierStepsSymbol = "chevron.up.chevron.down"
+    public static let compactionSymbol = "arrow.down.and.line.horizontal.and.arrow.up"
+    public static let wakeupSymbol = "arrow.clockwise"
+
+    public enum LastLiveSegmentKind: Equatable, Sendable {
+        case none
+        case assistantMessage(isStreaming: Bool)
+        case agentMessage
+        case notice
+        case wakeup(label: String)
+        case compaction
+        case stepGroup
+    }
+
+    public enum TrailingActivityResolution: Equatable, Sendable {
+        case working
+        case thinking
+        case customStatus(String)
+    }
+
+    public enum SearchSubkind: Equatable, Sendable {
+        case web
+        case glob
+        case grep
+    }
+
+    public enum GenericSubagentToolKind: Equatable, Sendable {
+        case dispatch
+        case message
+    }
+
+    public struct ParsedGenericToolName: Equatable, Sendable {
+        public let serverName: String?
+        public let actionLabel: String
+        public let displayLabel: String
+
+        public init(serverName: String?, actionLabel: String, displayLabel: String) {
+            self.serverName = serverName
+            self.actionLabel = actionLabel
+            self.displayLabel = displayLabel
+        }
+    }
+
+    public struct ParsedTimerToolCall: Equatable, Sendable {
+        public enum Action: Equatable, Sendable {
+            case create
+            case cancel
+            case list
+        }
+
+        public let action: Action
+        public let durationSeconds: Double?
+        public let cronExpression: String?
+
+        public init(action: Action, durationSeconds: Double?, cronExpression: String?) {
+            self.action = action
+            self.durationSeconds = durationSeconds
+            self.cronExpression = cronExpression
+        }
+    }
+
+    public enum StageToolIconSemantic: String, Equatable, Sendable {
+        case shell
+        case fileRead
+        case fileCreate
+        case fileEdit
+        case searchText
+        case searchFiles
+        case web
+        case subagent
+        case timer
+        case message
+        case plan
+        case mcp
+        case generic
+    }
+
+    private static let wakingBackgroundTaskRegex = try? NSRegularExpression(
+        pattern: #"background[_\s]task"#,
+        options: [.caseInsensitive]
+    )
+    private static let webSearchTitleRegex = try? NSRegularExpression(
+        pattern: #"\b(?:web|internet|google|bing|url)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let globSearchTitleRegex = try? NSRegularExpression(
+        pattern: #"\b(?:glob|find files|file pattern|list files)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let fileCreateTitleRegex = try? NSRegularExpression(
+        pattern: #"^(?:create|created|write|wrote)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let diffDevNullRegex = try? NSRegularExpression(
+        pattern: #"---\s+/dev/null"#
+    )
+    private static let camelBoundaryRegex = try? NSRegularExpression(
+        pattern: #"([a-z0-9])([A-Z])"#
+    )
+    private static let serverPluginPrefixRegex = try? NSRegularExpression(
+        pattern: #"^plugin_[^_]+_"#,
+        options: [.caseInsensitive]
+    )
+    private static let managedDispatchRegex = try? NSRegularExpression(
+        pattern: #"^(?:(?:mcp )?orbit )?(?:create agent|spawn workspace peer)$"#,
+        options: [.caseInsensitive]
+    )
+    private static let invokeSubagentPhraseRegex = try? NSRegularExpression(
+        pattern: #"^(?:invoke|spawn)\s+subagent$"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func matches(_ regex: NSRegularExpression?, in text: String) -> Bool {
+        guard let regex, !text.isEmpty else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+
+    private static func ensureTrailingEllipsis(_ text: String) -> String {
+        text.hasSuffix("…") ? text : "\(text)…"
+    }
+
+    /// Single source of truth mirroring Desktop `stage-turn-card.tsx`:
+    /// - Empty `lastSegment` (brand new turn before first event) -> `.working` (`Working…` / `处理中…`)
+    /// - Non-hidden trailing `wakeup` label -> `.customStatus("<label>…")`
+    /// - `agentStatusLabel` matching `/waking/i` (excluding `background_task` / `background task`) -> `.customStatus("<status>…")`
+    /// - Any other non-streaming post-segment gap (after assistant prose, agent message, notice, compaction) -> `.thinking` (`Thinking…` / `思考中…`)
+    public static func resolveTrailingActivity(
+        isTurnActive: Bool,
+        hasLiveBackgroundTasks: Bool,
+        agentStatusLabel: String?,
+        lastSegment: LastLiveSegmentKind
+    ) -> TrailingActivityResolution? {
+        guard isTurnActive else { return nil }
+        if hasLiveBackgroundTasks || OrbitAgentLogic.isBackgroundWaitingStatusLabel(agentStatusLabel) {
+            return nil
+        }
+        if case let .wakeup(label) = lastSegment,
+           OrbitAgentLogic.isWaitingWakeupLabel(label) {
+            return nil
+        }
+        switch lastSegment {
+        case .stepGroup:
+            return nil
+        case let .assistantMessage(isStreaming):
+            if isStreaming { return nil }
+        case .none, .agentMessage, .notice, .wakeup, .compaction:
+            break
+        }
+
+        if case .none = lastSegment {
+            return .working
+        }
+        if case let .wakeup(label) = lastSegment {
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !OrbitAgentLogic.isHiddenWakeupLabel(trimmed) {
+                return .customStatus(ensureTrailingEllipsis(trimmed))
+            }
+        }
+        if let status = agentStatusLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !status.isEmpty,
+           status.range(of: "waking", options: .caseInsensitive) != nil,
+           !matches(wakingBackgroundTaskRegex, in: status) {
+            return .customStatus(ensureTrailingEllipsis(status))
+        }
+        return .thinking
+    }
+
+    /// Maps semantic tool kinds to restrained iOS 16+ SF Symbols aligned with Desktop Lucide icons.
+    public static func sfSymbolName(for semantic: StageToolIconSemantic) -> String {
+        switch semantic {
+        case .shell:
+            return "terminal"
+        case .fileRead:
+            return "doc.text"
+        case .fileCreate:
+            return "doc.badge.plus"
+        case .fileEdit:
+            return "pencil.line"
+        case .searchText:
+            return "magnifyingglass"
+        case .searchFiles:
+            return "doc.text.magnifyingglass"
+        case .web:
+            return "globe"
+        case .subagent:
+            return "arrow.triangle.branch"
+        case .timer:
+            return "timer"
+        case .message:
+            return "text.bubble"
+        case .plan:
+            return "list.bullet.clipboard"
+        case .mcp, .generic:
+            return "wrench"
+        }
+    }
+
+    public static func classifySearchTool(query: String, summaryTitle: String) -> SearchSubkind {
+        let titleTrimmed = summaryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryTrimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerQuery = queryTrimmed.lowercased()
+        if matches(webSearchTitleRegex, in: titleTrimmed)
+            || lowerQuery.hasPrefix("http://")
+            || lowerQuery.hasPrefix("https://") {
+            return .web
+        }
+        let hasWhitespace = queryTrimmed.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) })
+        if matches(globSearchTitleRegex, in: titleTrimmed)
+            || (!hasWhitespace && (queryTrimmed.hasPrefix("*/") || queryTrimmed.hasPrefix("**/"))) {
+            return .glob
+        }
+        return .grep
+    }
+
+    public static func isFileCreate(summaryTitle: String, unifiedDiff: String?) -> Bool {
+        let trimmed = summaryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if matches(fileCreateTitleRegex, in: trimmed) {
+            return true
+        }
+        if let unifiedDiff, matches(diffDevNullRegex, in: unifiedDiff) {
+            return true
+        }
+        return false
+    }
+
+    public static func basenameOfPath(_ filePath: String) -> String {
+        var trimmed = filePath
+        while trimmed.hasSuffix("/") || trimmed.hasSuffix("\\") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty else { return "" }
+        let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        return parts.last.map(String.init) ?? trimmed
+    }
+
+    private static func stripRunPrefix(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("run") else { return trimmed }
+        let afterRun = trimmed.dropFirst(3)
+        guard let first = afterRun.unicodeScalars.first,
+              CharacterSet.whitespacesAndNewlines.contains(first) else {
+            return trimmed
+        }
+        return afterRun.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func normalizedToolLeaf(_ toolName: String) -> String {
+        let stripped = stripRunPrefix(toolName).lowercased()
+        guard !stripped.isEmpty else { return "" }
+        let replacedDunder = stripped.replacingOccurrences(of: "__", with: "/")
+        let last = replacedDunder.split(whereSeparator: { $0 == ":" || $0 == "/" || $0 == "." }).last.map(String.init) ?? stripped
+        return last
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: "_")
+    }
+
+    public static func isTimerToolName(_ toolName: String) -> Bool {
+        let leaf = normalizedToolLeaf(toolName)
+        return leaf == "schedule"
+            || leaf == "orbit_timer"
+            || leaf == "mcp_orbit_orbit_timer"
+            || leaf == "schedule_wakeup"
+    }
+
+    public static func classifyGenericSubagentTool(_ toolName: String) -> GenericSubagentToolKind? {
+        let stripped = stripRunPrefix(toolName)
+        guard !stripped.isEmpty else { return nil }
+        let cleanForManaged = stripped
+            .lowercased()
+            .map { ch -> Character in
+                if ch == "_" || ch == "/" || ch == ":" || ch == "." || ch.isWhitespace {
+                    return " "
+                }
+                return ch
+            }
+        let collapsedManaged = String(cleanForManaged)
+            .split(separator: " ")
+            .joined(separator: " ")
+        if matches(managedDispatchRegex, in: collapsedManaged)
+            || matches(invokeSubagentPhraseRegex, in: stripped) {
+            return .dispatch
+        }
+        guard let firstToken = stripped.split(whereSeparator: { $0.isWhitespace }).first else {
+            return nil
+        }
+        let lowerFirst = String(firstToken).lowercased()
+        let replacedDunder = lowerFirst.replacingOccurrences(of: "__", with: "/")
+        let leaf = replacedDunder.split(whereSeparator: { $0 == ":" || $0 == "/" || $0 == "." }).last.map(String.init) ?? lowerFirst
+        if leaf == "invoke_subagent" || leaf == "spawn_subagent" {
+            return .dispatch
+        }
+        let cleanLeaf = leaf.replacingOccurrences(of: "_", with: " ")
+        if matches(managedDispatchRegex, in: cleanLeaf) {
+            return .dispatch
+        }
+        switch leaf {
+        case "send_message", "sendmessage", "send_agent_prompt", "message_peer",
+             "mcp_orbit_send_agent_prompt", "mcp_orbit_message_peer":
+            return .message
+        default:
+            return nil
+        }
+    }
+
+    private static func parseJsonObject(_ raw: String) -> [String: Any]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"),
+              let data = trimmed.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return parsed
+    }
+
+    public static func parseTimerToolCall(toolName: String, argumentsJson: String = "") -> ParsedTimerToolCall? {
+        guard isTimerToolName(toolName) else { return nil }
+        let args = parseJsonObject(argumentsJson)
+        let rawAction = (args?["action"] ?? args?["Action"]) as? String
+        let normAction = rawAction?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let action: ParsedTimerToolCall.Action
+        if normAction == "cancel" || normAction == "delete" {
+            action = .cancel
+        } else if normAction == "list" {
+            action = .list
+        } else {
+            action = .create
+        }
+
+        let rawSeconds = args?["duration_seconds"] ?? args?["DurationSeconds"]
+        let durationSeconds: Double? = {
+            if let num = rawSeconds as? NSNumber, !(rawSeconds is Bool) {
+                let val = num.doubleValue
+                return val.isFinite && val > 0 ? val : nil
+            }
+            return nil
+        }()
+
+        let rawCron = (args?["cron_expression"] ?? args?["CronExpression"]) as? String
+        let cronExpression = rawCron?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCron = (cronExpression?.isEmpty == false) ? cronExpression : nil
+
+        return ParsedTimerToolCall(
+            action: action,
+            durationSeconds: durationSeconds,
+            cronExpression: cleanCron
+        )
+    }
+
+    public static func parseWaitAgentsToolCall(toolName: String, argumentsJson: String = "") -> Int? {
+        let lower = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isWaitTool = lower == "wait_agents"
+            || lower == "wait_subagents"
+            || lower.hasSuffix("__wait_agents")
+            || lower.hasSuffix("__wait_subagents")
+            || lower.hasSuffix("_wait_agents")
+            || lower.hasSuffix("_wait_subagents")
+            || lower.hasSuffix("/wait_agents")
+            || lower.hasSuffix("/wait_subagents")
+        let isOrbitAgent = lower == "orbit_agent"
+            || lower.hasSuffix("__orbit_agent")
+            || lower.hasSuffix("_orbit_agent")
+            || lower.hasSuffix("/orbit_agent")
+
+        let args = parseJsonObject(argumentsJson)
+        if !isWaitTool {
+            guard isOrbitAgent else { return nil }
+            let action = (args?["action"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            guard action == "wait" || action == "await" else { return nil }
+        }
+        let ids = (args?["agent_ids"] as? [Any])?.compactMap { element -> String? in
+            guard let str = element as? String else { return nil }
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? []
+        return max(1, ids.count)
+    }
+
+    private static func humanizeIdentifier(_ raw: String) -> String {
+        let spaced = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .map { ch -> Character in
+                (ch == "." || ch == "_" || ch == "-") ? " " : ch
+            }
+        var text = String(spaced)
+        if let regex = camelBoundaryRegex {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1 $2")
+        }
+        let collapsed = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard let first = collapsed.first else { return raw }
+        return String(first).uppercased() + collapsed.dropFirst().lowercased()
+    }
+
+    private static let shortUpperAcronyms: Set<String> = ["gh", "pr", "ci", "db", "ui", "ai", "os", "ip"]
+
+    private static func formatServerTitle(_ rawServer: String) -> String {
+        var text = rawServer
+        if let regex = serverPluginPrefixRegex {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+        }
+        let parts = text
+            .map { ($0 == "." || $0 == "_" || $0 == "-") ? Character(" ") : $0 }
+        let tokens = String(parts).split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty else { return rawServer }
+        return tokens.map { part in
+            if part.count <= 3 && shortUpperAcronyms.contains(part.lowercased()) {
+                return part.uppercased()
+            }
+            guard let first = part.first else { return part }
+            return String(first).uppercased() + part.dropFirst()
+        }.joined(separator: " ")
+    }
+
+    public static func parseGenericToolName(_ rawName: String) -> ParsedGenericToolName {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ParsedGenericToolName(serverName: nil, actionLabel: "tool", displayLabel: "Tool")
+        }
+        if trimmed.hasPrefix("mcp__") {
+            let rest = String(trimmed.dropFirst(5))
+            let parts = rest.components(separatedBy: "__").filter { !$0.isEmpty }
+            if parts.count >= 2 {
+                let serverName = formatServerTitle(parts[0])
+                let actionRaw = parts.dropFirst().joined(separator: " ")
+                let actionLabel = humanizeIdentifier(actionRaw).lowercased()
+                return ParsedGenericToolName(
+                    serverName: serverName,
+                    actionLabel: actionLabel,
+                    displayLabel: "\(serverName): \(actionLabel)"
+                )
+            }
+        }
+        if let colonIdx = trimmed.firstIndex(of: ":"),
+           colonIdx > trimmed.startIndex,
+           trimmed.index(after: colonIdx) < trimmed.endIndex {
+            let serverName = formatServerTitle(String(trimmed[..<colonIdx]))
+            let actionLabel = humanizeIdentifier(String(trimmed[trimmed.index(after: colonIdx)...])).lowercased()
+            return ParsedGenericToolName(
+                serverName: serverName,
+                actionLabel: actionLabel,
+                displayLabel: "\(serverName): \(actionLabel)"
+            )
+        }
+        let humanized = humanizeIdentifier(trimmed)
+        return ParsedGenericToolName(
+            serverName: nil,
+            actionLabel: humanized.lowercased(),
+            displayLabel: humanized
+        )
+    }
+
+    public static func resolvedStageDurationParts(_ milliseconds: Int64) -> (hours: Int, minutes: Int, seconds: Int) {
+        let totalSeconds = max(1, Int((Double(max(0, milliseconds)) / 1000.0).rounded()))
+        if totalSeconds < 60 {
+            return (0, 0, totalSeconds)
+        }
+        let minutes = totalSeconds / 60
+        let seconds = totalSeconds % 60
+        if minutes >= 60 {
+            return (minutes / 60, minutes % 60, 0)
+        }
+        return (0, minutes, seconds)
+    }
+}
+
+// MARK: - Composer Draft Sync & Clear Convergence Logic
+
+public enum OrbitComposerDraftSyncLogic {
+    /// Normalizes line endings and trims outer whitespace/newlines for comparing
+    /// a composer draft against a confirmed remote `UserPrompt` or queued prompt.
+    public static func normalizedComparableText(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns `true` when `draftText` matches a submitted or server-queued prompt and
+    /// should be cleared without ever dropping newly typed local user input.
+    public static func shouldClearDraftMatchingSubmittedPrompt(
+        draftText: String,
+        submittedCandidates: [String],
+        isNewlyObservedPrompt: Bool,
+        isFromRemote: Bool,
+        wasLocallyEditedInSession: Bool,
+        isRemoteDraftAbsentOnOnlineHost: Bool
+    ) -> Bool {
+        let normDraft = normalizedComparableText(draftText)
+        guard !normDraft.isEmpty else { return false }
+        let matches = submittedCandidates.contains { candidate in
+            let norm = normalizedComparableText(candidate)
+            return !norm.isEmpty && norm == normDraft
+        }
+        guard matches else { return false }
+        if isNewlyObservedPrompt {
+            return isFromRemote || !wasLocallyEditedInSession || isRemoteDraftAbsentOnOnlineHost
+        }
+        // On cold start / revisiting a session with an already-seen prompt, never wipe text
+        // actively edited by the user in this app run.
+        guard !wasLocallyEditedInSession else { return false }
+        return isFromRemote || isRemoteDraftAbsentOnOnlineHost
+    }
+
+    /// Returns `true` when a draft absent from an online sync-capable daemon snapshot
+    /// should be cleared locally (clears remote-origin or previously-synced drafts while
+    /// preserving genuinely local offline drafts).
+    public static func shouldClearMissingRemoteDraft(
+        isHostOnlineWithDraftSync: Bool,
+        isDraftFromRemote: Bool,
+        wasPreviouslyInRemoteSnapshot: Bool,
+        wasLocallyEditedInSession: Bool
+    ) -> Bool {
+        guard isHostOnlineWithDraftSync else { return false }
+        if wasLocallyEditedInSession && !isDraftFromRemote {
+            return false
+        }
+        return isDraftFromRemote || wasPreviouslyInRemoteSnapshot
+    }
+}
+
+// MARK: - Inline Code / Math Pill Display & Copy Normalization
+
+public enum OrbitInlineCodeTextLogic {
+    public static let attributeKey = NSAttributedString.Key("dev.orbit.inlinePill")
+    public static let maxUnbrokenSpanUTF16Length: Int = 24
+    private static let nbsp = "\u{00A0}"
+
+    /// Converts ASCII spaces inside short single-line inline code / math spans into non-breaking
+    /// spaces so compact tokens like `` `< -2pt` `` or `` `<30 s` `` stay together on one line
+    /// instead of stranding an operator at the end of a wrapped line.
+    public static func displayText(forInlinePill raw: String) -> String {
+        guard raw.contains(" "),
+              raw.utf16.count <= maxUnbrokenSpanUTF16Length,
+              !raw.contains("\n"),
+              !raw.contains("\r"),
+              !raw.contains("\t"),
+              !raw.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return raw
+        }
+        return raw.replacingOccurrences(of: " ", with: nbsp)
+    }
+
+    /// Restores non-breaking spaces injected into `.orbitInlinePill` runs back to standard ASCII
+    /// spaces (`0x20`) when copying or quoting selected text, leaving regular prose untouched.
+    public static func plainTextNormalizingInlinePills(in attributed: NSAttributedString, range: NSRange) -> String {
+        let clamped = NSIntersectionRange(range, NSRange(location: 0, length: attributed.length))
+        guard clamped.length > 0 else { return "" }
+        let nsString = attributed.string as NSString
+        var hasPillNBSP = false
+        attributed.enumerateAttribute(attributeKey, in: clamped, options: []) { value, subRange, stop in
+            if value != nil, nsString.substring(with: subRange).contains(nbsp) {
+                hasPillNBSP = true
+                stop.pointee = true
+            }
+        }
+        guard hasPillNBSP else {
+            return nsString.substring(with: clamped)
+        }
+        var out = ""
+        out.reserveCapacity(clamped.length)
+        attributed.enumerateAttribute(attributeKey, in: clamped, options: []) { value, subRange, _ in
+            let chunk = nsString.substring(with: subRange)
+            if value != nil {
+                out.append(chunk.replacingOccurrences(of: nbsp, with: " "))
+            } else {
+                out.append(chunk)
+            }
+        }
+        return out
+    }
+}
+
+// MARK: - Fast Scroll & Scrollbar Indicator Scrubbing Policy
+
+public enum OrbitScrollScrubLogic {
+    /// Defer automatic top history prefetch while vertical speed exceeds this threshold (pt/s).
+    public static let highVelocityDeferThresholdPtsPerSec: Double = 1800
+    /// Resume/flush a deferred top prefetch once vertical speed slows to or below this threshold (pt/s).
+    public static let settleResumeThresholdPtsPerSec: Double = 1000
+    /// Trailing settle wait after indicator release or rapid scroll deceleration before prefetching.
+    public static let prefetchSettleDelaySeconds: TimeInterval = 0.12
+    /// Dwell debounce on RAM-cache-missed row `.task` work (diagrams, thumbnails, async markdown)
+    /// so rows skipped during rapid scrollbar scrubbing trigger zero disk/RPC/WebView work.
+    public static let rowAsyncMissDebounceNanoseconds: UInt64 = 90_000_000
+
+    /// Returns `true` when the user is dragging UIKit's native scroll indicator thumb rather than
+    /// panning scroll content directly (`panGestureRecognizer` stays inactive during indicator scrubs).
+    public static func isIndicatorScrubbing(
+        isDragging: Bool,
+        isTracking: Bool,
+        isPhaseInteracting: Bool,
+        isPanGestureActive: Bool
+    ) -> Bool {
+        (isDragging || isTracking || isPhaseInteracting) && !isPanGestureActive
+    }
+
+    /// Computes exponentially smoothed vertical scroll speed in `pt/s`, rejecting degenerate frame intervals.
+    public static func smoothedSpeedPtsPerSec(
+        deltaY: Double,
+        deltaTime: TimeInterval,
+        previousSpeed: Double
+    ) -> Double {
+        guard deltaY.isFinite, deltaTime.isFinite, deltaTime > 0 else {
+            return max(0, previousSpeed.isFinite ? previousSpeed : 0)
+        }
+        // Reset momentum after a brief pause (> 180ms between offset samples).
+        if deltaTime > 0.18 {
+            return min(40_000, abs(deltaY) / deltaTime)
+        }
+        let clampedDt = max(0.004, deltaTime)
+        let instant = min(40_000, abs(deltaY) / clampedDt)
+        let prev = max(0, previousSpeed.isFinite ? previousSpeed : 0)
+        return prev * 0.4 + instant * 0.6
+    }
+
+    /// Defers automatic top history pagination while holding the scrollbar thumb or scrolling fast
+    /// so prepends do not fight UIKit's proportional thumb drag mapping.
+    public static func shouldDeferTopPrefetch(
+        speedPtsPerSec: Double,
+        isIndicatorScrubbing: Bool
+    ) -> Bool {
+        if isIndicatorScrubbing { return true }
+        return speedPtsPerSec.isFinite && speedPtsPerSec > highVelocityDeferThresholdPtsPerSec
+    }
+
+    /// Returns `true` when a previously deferred top prefetch is safe to execute.
+    public static func shouldFlushDeferredTopPrefetch(
+        offsetFromTop: Double,
+        viewportHeight: Double,
+        isPullToRefreshActive: Bool,
+        isIndicatorScrubbing: Bool,
+        speedPtsPerSec: Double
+    ) -> Bool {
+        guard !isPullToRefreshActive,
+              !isIndicatorScrubbing,
+              viewportHeight > 0,
+              offsetFromTop.isFinite,
+              offsetFromTop >= -2,
+              offsetFromTop <= viewportHeight else {
+            return false
+        }
+        return !speedPtsPerSec.isFinite || speedPtsPerSec <= settleResumeThresholdPtsPerSec
+    }
+
+    /// Prevents an in-flight prepend anchor restore from writing `contentOffset` against an active
+    /// scrollbar indicator thumb drag.
+    public static func shouldSkipPrependOffsetWrite(isIndicatorScrubbing: Bool) -> Bool {
+        isIndicatorScrubbing
+    }
+}
+
+// MARK: - Stage Live Activity Wave (Desktop `stage-activity-wave-model.ts` Parity)
+
+public enum OrbitStageActivityBackgroundTaskKind: String, Equatable, Hashable, Sendable {
+    case shell
+    case wakeup
+    case queued
+    case timer
+}
+
+public struct OrbitStageActivityBackgroundTask: Equatable, Hashable, Sendable {
+    public let id: String
+    public let kind: OrbitStageActivityBackgroundTaskKind
+    public let title: String?
+    public let command: String?
+
+    public init(
+        id: String,
+        kind: OrbitStageActivityBackgroundTaskKind = .shell,
+        title: String? = nil,
+        command: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.command = command
+    }
+}
+
+public enum OrbitStageActivityPartKind: String, Equatable, Hashable, Sendable {
+    case awaitingSubagents
+    case runningSubagents
+    case backgroundTasks
+    case timers
+    case goal
+}
+
+public enum OrbitStageActivityTone: String, Equatable, Hashable, Sendable {
+    case warning
+    case normal
+}
+
+public enum OrbitStageActivityPrimarySection: String, Equatable, Hashable, Sendable {
+    case subagents
+    case tasks
+    case goals
+}
+
+public struct OrbitStageActivityPart: Equatable, Hashable, Sendable {
+    public let kind: OrbitStageActivityPartKind
+    public let count: Int
+    public let tone: OrbitStageActivityTone
+
+    public init(kind: OrbitStageActivityPartKind, count: Int, tone: OrbitStageActivityTone) {
+        self.kind = kind
+        self.count = count
+        self.tone = tone
+    }
+}
+
+public struct OrbitStageActivityInput: Equatable, Hashable, Sendable {
+    public let runningSubagentsCount: Int
+    public let awaitingSubagentsCount: Int
+    public let runningBackgroundTasks: [OrbitStageActivityBackgroundTask]
+    public let armedTimersCount: Int
+    public let hasActiveGoal: Bool
+    public let isForegroundRunning: Bool
+
+    public init(
+        runningSubagentsCount: Int,
+        awaitingSubagentsCount: Int,
+        runningBackgroundTasks: [OrbitStageActivityBackgroundTask],
+        armedTimersCount: Int,
+        hasActiveGoal: Bool,
+        isForegroundRunning: Bool = false
+    ) {
+        self.runningSubagentsCount = runningSubagentsCount
+        self.awaitingSubagentsCount = awaitingSubagentsCount
+        self.runningBackgroundTasks = runningBackgroundTasks
+        self.armedTimersCount = armedTimersCount
+        self.hasActiveGoal = hasActiveGoal
+        self.isForegroundRunning = isForegroundRunning
+    }
+}
+
+public struct OrbitStageActivitySummary: Equatable, Hashable, Sendable {
+    public let parts: [OrbitStageActivityPart]
+    public let secondaryHint: String?
+    public let tone: OrbitStageActivityTone
+    public let primarySection: OrbitStageActivityPrimarySection
+
+    public init(
+        parts: [OrbitStageActivityPart],
+        secondaryHint: String?,
+        tone: OrbitStageActivityTone,
+        primarySection: OrbitStageActivityPrimarySection
+    ) {
+        self.parts = parts
+        self.secondaryHint = secondaryHint
+        self.tone = tone
+        self.primarySection = primarySection
+    }
+}
+
+public struct OrbitStageManagedSubagentRecord: Equatable, Hashable, Sendable {
+    public let hostId: String
+    public let agentId: String
+    public let title: String
+    public let depth: Int
+    public let isArchived: Bool
+    public let isAwaitingPermission: Bool
+    public let isRunning: Bool
+    public let fallbackPrompt: String?
+
+    public init(
+        hostId: String,
+        agentId: String,
+        title: String,
+        depth: Int = 1,
+        isArchived: Bool = false,
+        isAwaitingPermission: Bool = false,
+        isRunning: Bool = false,
+        fallbackPrompt: String? = nil
+    ) {
+        self.hostId = hostId
+        self.agentId = agentId
+        self.title = title
+        self.depth = depth
+        self.isArchived = isArchived
+        self.isAwaitingPermission = isAwaitingPermission
+        self.isRunning = isRunning
+        self.fallbackPrompt = fallbackPrompt
+    }
+}
+
+public struct OrbitStageProviderSubagentRecord: Equatable, Hashable, Sendable {
+    public let subagentId: String
+    public let title: String
+    public let subtitle: String?
+    public let isArchived: Bool
+    public let isRunning: Bool
+
+    public init(
+        subagentId: String,
+        title: String,
+        subtitle: String? = nil,
+        isArchived: Bool = false,
+        isRunning: Bool = false
+    ) {
+        self.subagentId = subagentId
+        self.title = title
+        self.subtitle = subtitle
+        self.isArchived = isArchived
+        self.isRunning = isRunning
+    }
+}
+
+public struct OrbitStageInsightSubagentRecord: Equatable, Hashable, Sendable {
+    public let id: String
+    public let role: String
+    public let childAgentId: String?
+    public let providerSubagentId: String?
+    public let isRunning: Bool
+    public let isCompleted: Bool
+    public let isFailed: Bool
+
+    public init(
+        id: String,
+        role: String,
+        childAgentId: String? = nil,
+        providerSubagentId: String? = nil,
+        isRunning: Bool = false,
+        isCompleted: Bool = false,
+        isFailed: Bool = false
+    ) {
+        self.id = id
+        self.role = role
+        self.childAgentId = childAgentId
+        self.providerSubagentId = providerSubagentId
+        self.isRunning = isRunning
+        self.isCompleted = isCompleted
+        self.isFailed = isFailed
+    }
+}
+
+public enum OrbitStageActiveSubagentTarget: Equatable, Hashable, Sendable {
+    case managed(hostId: String, agentId: String, title: String, fallbackPrompt: String?)
+    case provider(subagentId: String, title: String, fallbackPrompt: String?)
+}
+
+public struct OrbitStageActiveSubagentSummary: Equatable, Hashable, Sendable {
+    public let runningCount: Int
+    public let awaitingCount: Int
+    public let firstActive: OrbitStageActiveSubagentTarget?
+
+    public init(
+        runningCount: Int,
+        awaitingCount: Int,
+        firstActive: OrbitStageActiveSubagentTarget?
+    ) {
+        self.runningCount = runningCount
+        self.awaitingCount = awaitingCount
+        self.firstActive = firstActive
+    }
+}
+
+public struct OrbitStageTimerRecord: Equatable, Hashable, Sendable {
+    public let id: String
+    public let agentId: String
+    public let isArmed: Bool
+
+    public init(id: String, agentId: String, isArmed: Bool) {
+        self.id = id
+        self.agentId = agentId
+        self.isArmed = isArmed
+    }
+}
+
+public enum OrbitStageActivityWaveLogic {
+    public static let maxSecondaryHintChars = 60
+    public static let maxSubagentLineageDepth = 8
+
+    private static let genericSubagentTitles: Set<String> = [
+        "subagent", "agent", "self", "research", "worker", "peer", "assistant", "helper", "task",
+    ]
+
+    private static let englishTimerWordRegex = try? NSRegularExpression(
+        pattern: #"\btimers?\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let englishTimerCountRegex = try? NSRegularExpression(
+        pattern: #"\b(\d+)\s+timers?\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let chineseTimerCountRegex = try? NSRegularExpression(
+        pattern: #"(\d+)\s*个?定时器"#,
+        options: []
+    )
+    private static let japaneseTimerCountRegex = try? NSRegularExpression(
+        pattern: #"タイマー\s*(\d+)"#,
+        options: []
+    )
+
+    /// UniFFI maps both `SessionBackgroundTaskKind::Wakeup` (always prefixed `wakeup:`)
+    /// and concrete `SessionBackgroundTaskKind::Timer` entries to `FfiSessionBackgroundTaskKind.wakeup`.
+    public static func mapFfiWakeupTaskKind(id: String) -> OrbitStageActivityBackgroundTaskKind {
+        id.hasPrefix("wakeup:") ? .wakeup : .timer
+    }
+
+    public static func formatConciseTaskHint(_ task: OrbitStageActivityBackgroundTask?) -> String? {
+        guard let task else { return nil }
+        let titleTrimmed = task.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cmdTrimmed = task.command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let source = titleTrimmed.isEmpty ? cmdTrimmed : titleTrimmed
+        guard !source.isEmpty else { return nil }
+        let collapsed = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        if collapsed.count <= maxSecondaryHintChars {
+            return collapsed
+        }
+        var prefix = String(collapsed.prefix(maxSecondaryHintChars - 1))
+        while let last = prefix.last, last.isWhitespace {
+            prefix.removeLast()
+        }
+        return "\(prefix)…"
+    }
+
+    public static func isSyntheticTimerWakeupTask(_ task: OrbitStageActivityBackgroundTask) -> Bool {
+        guard task.kind == .wakeup else { return false }
+        let title = task.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !title.isEmpty else { return false }
+        if title.contains("定时器") || title.contains("タイマー") {
+            return true
+        }
+        guard let regex = englishTimerWordRegex else { return false }
+        let range = NSRange(title.startIndex..<title.endIndex, in: title)
+        return regex.firstMatch(in: title, options: [], range: range) != nil
+    }
+
+    public static func parseSyntheticTimerWakeupCount(_ task: OrbitStageActivityBackgroundTask) -> Int {
+        let title = task.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !title.isEmpty else { return 1 }
+        let nsRange = NSRange(title.startIndex..<title.endIndex, in: title)
+        for regex in [englishTimerCountRegex, chineseTimerCountRegex, japaneseTimerCountRegex] {
+            guard let regex,
+                  let match = regex.firstMatch(in: title, options: [], range: nsRange),
+                  match.numberOfRanges > 1,
+                  let captureRange = Range(match.range(at: 1), in: title),
+                  let parsed = Int(title[captureRange]),
+                  parsed > 0 else {
+                continue
+            }
+            return parsed
+        }
+        return 1
+    }
+
+    /// Exact mirror of Desktop `summarizeStageLiveActivity` (`stage-activity-wave-model.ts`).
+    public static func summarize(_ input: OrbitStageActivityInput) -> OrbitStageActivitySummary? {
+        let isForegroundRunning = input.isForegroundRunning
+        let awaitingSubagents = max(0, input.awaitingSubagentsCount)
+        let runningSubagents = isForegroundRunning ? 0 : max(0, input.runningSubagentsCount)
+        let bgTasks = isForegroundRunning ? [] : input.runningBackgroundTasks
+
+        var seenConcreteTimerIds = Set<String>()
+        var concreteTimerTasks: [OrbitStageActivityBackgroundTask] = []
+        var wakeupTimerTasks: [OrbitStageActivityBackgroundTask] = []
+        var nonTimerBgTasks: [OrbitStageActivityBackgroundTask] = []
+
+        for task in bgTasks {
+            if task.kind == .timer {
+                if seenConcreteTimerIds.insert(task.id).inserted {
+                    concreteTimerTasks.append(task)
+                }
+            } else if isSyntheticTimerWakeupTask(task) {
+                wakeupTimerTasks.append(task)
+            } else {
+                nonTimerBgTasks.append(task)
+            }
+        }
+
+        let bgCount = nonTimerBgTasks.count
+        let conditionalTimers = isForegroundRunning ? 0 : max(0, input.armedTimersCount)
+        let providerTimerCount = !concreteTimerTasks.isEmpty
+            ? concreteTimerTasks.count
+            : wakeupTimerTasks.reduce(0) { $0 + parseSyntheticTimerWakeupCount($1) }
+        let armedTimers = conditionalTimers + providerTimerCount
+        let showGoal = !isForegroundRunning
+            && input.hasActiveGoal
+            && runningSubagents == 0
+            && awaitingSubagents == 0
+            && bgCount == 0
+            && armedTimers == 0
+
+        var parts: [OrbitStageActivityPart] = []
+        if awaitingSubagents > 0 {
+            parts.append(OrbitStageActivityPart(kind: .awaitingSubagents, count: awaitingSubagents, tone: .warning))
+        }
+        if runningSubagents > 0 {
+            parts.append(OrbitStageActivityPart(kind: .runningSubagents, count: runningSubagents, tone: .normal))
+        }
+        if bgCount > 0 {
+            parts.append(OrbitStageActivityPart(kind: .backgroundTasks, count: bgCount, tone: .normal))
+        }
+        if armedTimers > 0 {
+            parts.append(OrbitStageActivityPart(kind: .timers, count: armedTimers, tone: .normal))
+        }
+        if showGoal {
+            parts.append(OrbitStageActivityPart(kind: .goal, count: 1, tone: .normal))
+        }
+
+        guard !parts.isEmpty else { return nil }
+
+        let soleConcreteTimer: OrbitStageActivityBackgroundTask? =
+            (bgCount == 0
+                && runningSubagents == 0
+                && awaitingSubagents == 0
+                && armedTimers == 1
+                && concreteTimerTasks.count == 1)
+            ? concreteTimerTasks[0]
+            : nil
+        let secondaryHint: String? =
+            (bgCount == 1 && runningSubagents == 0 && awaitingSubagents == 0 && armedTimers == 0)
+            ? formatConciseTaskHint(nonTimerBgTasks[0])
+            : (soleConcreteTimer != nil ? formatConciseTaskHint(soleConcreteTimer) : nil)
+
+        let primarySection: OrbitStageActivityPrimarySection = {
+            if awaitingSubagents > 0 || runningSubagents > 0 {
+                return .subagents
+            }
+            if bgCount > 0 {
+                return .tasks
+            }
+            if conditionalTimers > 0 {
+                return .goals
+            }
+            if !concreteTimerTasks.isEmpty || !wakeupTimerTasks.isEmpty {
+                return .tasks
+            }
+            return .goals
+        }()
+
+        return OrbitStageActivitySummary(
+            parts: parts,
+            secondaryHint: secondaryHint,
+            tone: awaitingSubagents > 0 ? .warning : .normal,
+            primarySection: primarySection
+        )
+    }
+
+    private static func normalizeSubagentName(_ value: String) -> String {
+        var trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("@") {
+            trimmed.removeFirst()
+        }
+        let replaced = trimmed.map { ch -> Character in
+            if ch == "-" || ch == "_" || ch.isWhitespace { return " " }
+            return ch
+        }
+        return String(replaced).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Deduplicates managed descendants, provider-native subagents, and stage insight entries
+    /// following Desktop `resolveSessionSubagents` + `summarizeActiveSubagents`.
+    public static func summarizeActiveSubagents(
+        managed: [OrbitStageManagedSubagentRecord],
+        archivedManagedIds extraArchivedManagedIds: Set<String> = [],
+        provider: [OrbitStageProviderSubagentRecord],
+        insights: [OrbitStageInsightSubagentRecord],
+        parentSettled: Bool
+    ) -> OrbitStageActiveSubagentSummary {
+        var managedById: [String: OrbitStageManagedSubagentRecord] = [:]
+        var managedOrder: [String] = []
+        var archivedManagedIds = extraArchivedManagedIds
+        for entry in managed {
+            if entry.isArchived {
+                archivedManagedIds.insert(entry.agentId)
+                continue
+            }
+            if managedById[entry.agentId] == nil {
+                managedById[entry.agentId] = entry
+                managedOrder.append(entry.agentId)
+            }
+        }
+
+        var providerById: [String: OrbitStageProviderSubagentRecord] = [:]
+        var providerOrder: [String] = []
+        for entry in provider {
+            if providerById[entry.subagentId] == nil {
+                providerById[entry.subagentId] = entry
+                providerOrder.append(entry.subagentId)
+            }
+        }
+
+        // Reserve real ID-bearing calls first and reconcile single unambiguous title-matched launches.
+        var managedInsightIdByChildId: [String: String] = [:]
+        var claimedCallIds = Set<String>()
+        var launchesByTitle: [String: Int?] = [:]
+        for (idx, sa) in insights.enumerated() {
+            if let childId = sa.childAgentId, !childId.isEmpty {
+                if !sa.id.isEmpty { claimedCallIds.insert(sa.id) }
+                if managedInsightIdByChildId[childId] == nil || sa.id != childId {
+                    managedInsightIdByChildId[childId] = sa.id
+                }
+            } else if sa.providerSubagentId == nil && (sa.isRunning || sa.isCompleted) {
+                let title = normalizeSubagentName(sa.role)
+                if !title.isEmpty && !genericSubagentTitles.contains(title) {
+                    launchesByTitle[title] = launchesByTitle[title] == nil ? idx : .some(nil)
+                }
+            }
+        }
+
+        var cardsByTitle: [String: String?] = [:]
+        for childId in managedOrder {
+            guard let entry = managedById[childId], entry.depth <= 1 else { continue }
+            if let existingCallId = managedInsightIdByChildId[childId], existingCallId != childId {
+                continue
+            }
+            let title = normalizeSubagentName(entry.title)
+            if let maybeIdx = launchesByTitle[title], maybeIdx != nil {
+                cardsByTitle[title] = cardsByTitle[title] == nil ? childId : .some(nil)
+            }
+        }
+
+        var reconciledInsightIndices = Set<Int>()
+        for (title, maybeChildId) in cardsByTitle {
+            guard let childId = maybeChildId,
+                  let maybeIdx = launchesByTitle[title],
+                  let launchIdx = maybeIdx else {
+                continue
+            }
+            reconciledInsightIndices.insert(launchIdx)
+            let launchId = insights[launchIdx].id
+            managedInsightIdByChildId[childId] = launchId
+            if !launchId.isEmpty {
+                claimedCallIds.insert(launchId)
+            }
+        }
+
+        var runningCount = 0
+        var awaitingCount = 0
+        var firstAwaiting: OrbitStageActiveSubagentTarget? = nil
+        var firstRunning: OrbitStageActiveSubagentTarget? = nil
+        var consumedProviderIds = Set<String>()
+
+        // 1. Managed descendants (priority for direct navigation)
+        for childId in managedOrder {
+            guard let entry = managedById[childId] else { continue }
+            if entry.isAwaitingPermission {
+                awaitingCount += 1
+                if firstAwaiting == nil {
+                    firstAwaiting = .managed(
+                        hostId: entry.hostId,
+                        agentId: entry.agentId,
+                        title: entry.title,
+                        fallbackPrompt: entry.fallbackPrompt
+                    )
+                }
+            } else if entry.isRunning {
+                runningCount += 1
+                if firstRunning == nil {
+                    firstRunning = .managed(
+                        hostId: entry.hostId,
+                        agentId: entry.agentId,
+                        title: entry.title,
+                        fallbackPrompt: entry.fallbackPrompt
+                    )
+                }
+            }
+        }
+
+        // 2. Insights linked to provider subagents or unconsumed standalone insight entries
+        for (idx, sa) in insights.enumerated() {
+            if reconciledInsightIndices.contains(idx) { continue }
+            if let childId = sa.childAgentId, !childId.isEmpty,
+               archivedManagedIds.contains(childId) || managedById[childId] != nil {
+                continue
+            }
+            if (sa.childAgentId ?? "").isEmpty,
+               (sa.providerSubagentId ?? "").isEmpty,
+               !sa.id.isEmpty,
+               claimedCallIds.contains(sa.id) {
+                continue
+            }
+
+            if let providerId = sa.providerSubagentId, !providerId.isEmpty,
+               let providerSub = providerById[providerId] {
+                consumedProviderIds.insert(providerId)
+                guard !providerSub.isArchived else { continue }
+                // Failed spawn tool call must not resurrect a stale `running` provider descriptor.
+                if sa.isFailed && providerSub.isRunning {
+                    continue
+                }
+                if providerSub.isRunning {
+                    runningCount += 1
+                    if firstRunning == nil {
+                        let resolvedTitle = providerSub.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        firstRunning = .provider(
+                            subagentId: providerSub.subagentId,
+                            title: resolvedTitle.isEmpty ? sa.role : resolvedTitle,
+                            fallbackPrompt: providerSub.subtitle
+                        )
+                    }
+                }
+                continue
+            }
+
+            let isActiveInsight: Bool = {
+                if parentSettled && (sa.providerSubagentId ?? "").isEmpty && sa.isRunning {
+                    return false
+                }
+                if !parentSettled,
+                   let childId = sa.childAgentId,
+                   childId.hasPrefix("ag_"),
+                   sa.isCompleted {
+                    return true
+                }
+                return sa.isRunning
+            }()
+            if isActiveInsight {
+                runningCount += 1
+            }
+        }
+
+        // 3. Unconsumed live provider-native subagents (freshly arrived before stage delta)
+        for providerId in providerOrder where !consumedProviderIds.contains(providerId) {
+            guard let providerSub = providerById[providerId],
+                  !providerSub.isArchived,
+                  providerSub.isRunning else {
+                continue
+            }
+            runningCount += 1
+            if firstRunning == nil {
+                firstRunning = .provider(
+                    subagentId: providerSub.subagentId,
+                    title: providerSub.title,
+                    fallbackPrompt: providerSub.subtitle
+                )
+            }
+        }
+
+        return OrbitStageActiveSubagentSummary(
+            runningCount: runningCount,
+            awaitingCount: awaitingCount,
+            firstActive: firstAwaiting ?? firstRunning
+        )
+    }
+
+    /// Reconciles authoritative live `hostDetail.conditionalTimers` with optimistic local
+    /// cancellations stored on `OrbitIosStore.conditionalTimers` (same-host only).
+    public static func reconcileArmedConditionalTimerCount(
+        hostDetailTimers: [OrbitStageTimerRecord],
+        localStoreTimers: [OrbitStageTimerRecord],
+        hasHostDetail: Bool,
+        agentId: String
+    ) -> Int {
+        guard !agentId.isEmpty else { return 0 }
+        var seen = Set<String>()
+        if hasHostDetail {
+            let locallyResolved = Set(localStoreTimers.filter { !$0.isArmed }.map(\.id))
+            for timer in hostDetailTimers where timer.agentId == agentId && timer.isArmed {
+                if !locallyResolved.contains(timer.id) {
+                    seen.insert(timer.id)
+                }
+            }
+            return seen.count
+        }
+        for timer in localStoreTimers where timer.agentId == agentId && timer.isArmed {
+            seen.insert(timer.id)
+        }
+        return seen.count
     }
 }

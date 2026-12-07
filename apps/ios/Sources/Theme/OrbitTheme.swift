@@ -12,6 +12,7 @@ struct StageComposerHeightKey: PreferenceKey {
 public final class OrbitStageDockMetrics: ObservableObject {
     public static let shared = OrbitStageDockMetrics()
     @Published public var bottomDockHeight: CGFloat = 0
+    @Published public var topChromeHeight: CGFloat = 0
 }
 
 /// Stage avatar rendering uses the generated roster and parser without reparsing paths on scroll.
@@ -654,7 +655,9 @@ public struct OrbitGlassContainer<Content: View>: View {
     }
 }
 
-/// Translucent top-edge canvas gradient fade scrim behind floating header chrome.
+/// Top-edge canvas gradient fade scrim behind floating header chrome.
+/// Stays solid across the title + subtitle band so scrolled conversation text never bleeds through,
+/// then softly feathers beneath the bar edge.
 public struct OrbitHeaderVeil: View {
     public var height: CGFloat
     @Environment(\.orbitPalette) private var palette
@@ -666,9 +669,10 @@ public struct OrbitHeaderVeil: View {
     public var body: some View {
         LinearGradient(
             stops: [
-                .init(color: palette.canvas.opacity(0.94), location: 0.0),
-                .init(color: palette.canvas.opacity(0.76), location: 0.45),
-                .init(color: palette.canvas.opacity(0.32), location: 0.78),
+                .init(color: palette.canvas, location: 0.0),
+                .init(color: palette.canvas.opacity(0.99), location: 0.66),
+                .init(color: palette.canvas.opacity(0.76), location: 0.81),
+                .init(color: palette.canvas.opacity(0.28), location: 0.92),
                 .init(color: palette.canvas.opacity(0.0), location: 1.0)
             ],
             startPoint: .top,
@@ -755,7 +759,7 @@ public struct OrbitFloatingChromeButton: View {
                         .fill(badgeColor)
                         .frame(width: 7, height: 7)
                         .overlay(Circle().stroke(palette.canvas, lineWidth: 1.5))
-                        .offset(x: -2, y: 2)
+                        .offset(x: -4.5, y: 4.5)
                         .accessibilityHidden(true)
                 }
             }
@@ -855,6 +859,262 @@ public enum OrbitMotion {
     }
 }
 
+/// Layout-participating top-anchored vertical reveal (`progress` 0 -> 1).
+/// Pins the child's top edge at `bounds.minY` while clipping strictly below, so expanding
+/// a collapsible region always exposes the first row/line first and grows downward —
+/// even inside bottom-docked cards like Todo List or Goal Shelf.
+public struct OrbitTopAnchoredDisclosureLayout: Layout {
+    public var progress: CGFloat
+
+    public struct Cache {
+        var lastWidthKey: CGFloat?
+        var naturalSize: CGSize = .zero
+        var hasMeasured: Bool = false
+    }
+
+    public init(progress: CGFloat) {
+        self.progress = progress
+    }
+
+    public func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    public func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.hasMeasured = false
+    }
+
+    private func resolvedNaturalSize(
+        width: CGFloat?,
+        child: LayoutSubview,
+        cache: inout Cache
+    ) -> CGSize {
+        let normalizedWidth: CGFloat? = width.flatMap { $0.isFinite ? ($0 * 2).rounded() / 2 : nil }
+        if cache.hasMeasured, cache.lastWidthKey == normalizedWidth {
+            return cache.naturalSize
+        }
+        let measured = child.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        cache.lastWidthKey = normalizedWidth
+        cache.naturalSize = measured
+        cache.hasMeasured = true
+        return measured
+    }
+
+    public func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let clamped = max(0, min(1, progress))
+        if clamped >= 1 {
+            return resolvedNaturalSize(width: proposal.width, child: child, cache: &cache)
+        }
+        let natural = resolvedNaturalSize(width: proposal.width, child: child, cache: &cache)
+        return CGSize(width: natural.width, height: natural.height * clamped)
+    }
+
+    public func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) {
+        guard let child = subviews.first else { return }
+        let widthProposal = bounds.width > 0 ? bounds.width : proposal.width
+        let natural = resolvedNaturalSize(width: widthProposal, child: child, cache: &cache)
+        child.place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: widthProposal, height: natural.height)
+        )
+    }
+}
+
+private struct OrbitDisclosureClipShape: Shape {
+    var clipTight: Bool
+
+    func path(in rect: CGRect) -> Path {
+        Path(clipTight ? rect : rect.insetBy(dx: -64, dy: -64))
+    }
+}
+
+/// Animatable modifier backing `AnyTransition.orbitDisclosure(reduceMotion:)`.
+public struct OrbitTopAnchoredDisclosureModifier: ViewModifier, Animatable {
+    public var progress: CGFloat
+
+    public var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    public init(progress: CGFloat) {
+        self.progress = progress
+    }
+
+    public func body(content: Content) -> some View {
+        let clamped = max(0, min(1, progress))
+        OrbitTopAnchoredDisclosureLayout(progress: clamped) {
+            content
+        }
+        .clipShape(OrbitDisclosureClipShape(clipTight: clamped < 0.999))
+        .opacity(clamped >= 1 ? 1.0 : Double(min(1, clamped * 1.45)))
+        .allowsHitTesting(clamped > 0.99)
+    }
+}
+
+/// Identity-stable handler injected into Stage subtrees so inline disclosure toggles
+/// (e.g. long prompt Show more/less, retry notice detail, code/math/diagram toggles)
+/// suppress bottom-follow auto-scroll without invalidating `.equatable()` rows.
+public struct OrbitManualDisclosureHandler: Equatable {
+    private let identity: ObjectIdentifier?
+    private let callback: @MainActor (Bool) -> Void
+
+    public static let noop = OrbitManualDisclosureHandler()
+
+    private init() {
+        self.identity = nil
+        self.callback = { _ in }
+    }
+
+    public init(owner: AnyObject, callback: @escaping @MainActor (Bool) -> Void) {
+        self.identity = ObjectIdentifier(owner)
+        self.callback = callback
+    }
+
+    public static func == (lhs: OrbitManualDisclosureHandler, rhs: OrbitManualDisclosureHandler) -> Bool {
+        lhs.identity == rhs.identity
+    }
+
+    @MainActor
+    public func notify(expanding: Bool) {
+        callback(expanding)
+    }
+}
+
+private struct OrbitManualDisclosureHandlerKey: EnvironmentKey {
+    static let defaultValue: OrbitManualDisclosureHandler = .noop
+}
+
+public extension EnvironmentValues {
+    var orbitManualDisclosureHandler: OrbitManualDisclosureHandler {
+        get { self[OrbitManualDisclosureHandlerKey.self] }
+        set { self[OrbitManualDisclosureHandlerKey.self] = newValue }
+    }
+}
+
+/// Tracks active regions (such as inline queue drag-to-reorder handles) where window-level
+/// drawer edge-pan gestures must yield immediately, even across flattened SwiftUI views.
+@MainActor
+public final class OrbitDrawerGestureExclusionRegistry {
+    public static let shared = OrbitDrawerGestureExclusionRegistry()
+
+    private final class WeakBox {
+        weak var view: UIView?
+        init(_ view: UIView) { self.view = view }
+    }
+
+    private var entries: [ObjectIdentifier: WeakBox] = [:]
+
+    private init() {}
+
+    public func register(_ view: UIView) {
+        entries[ObjectIdentifier(view)] = WeakBox(view)
+    }
+
+    public func unregister(_ view: UIView) {
+        entries.removeValue(forKey: ObjectIdentifier(view))
+    }
+
+    public func contains(windowPoint: CGPoint, in window: UIWindow) -> Bool {
+        var staleKeys: [ObjectIdentifier] = []
+        var matched = false
+        for (key, box) in entries {
+            guard let view = box.view else {
+                staleKeys.append(key)
+                continue
+            }
+            guard view.window === window,
+                  !view.isHidden,
+                  view.alpha > 0.01,
+                  view.bounds.width > 0,
+                  view.bounds.height > 0 else {
+                continue
+            }
+            let local = view.convert(windowPoint, from: window)
+            if view.bounds.contains(local) {
+                matched = true
+                break
+            }
+        }
+        for key in staleKeys {
+            entries.removeValue(forKey: key)
+        }
+        return matched
+    }
+}
+
+private struct OrbitDrawerExclusionProbe: UIViewRepresentable {
+    let active: Bool
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.isActiveExclusion = active
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.isActiveExclusion = active
+        uiView.syncRegistration()
+    }
+
+    static func dismantleUIView(_ uiView: ProbeView, coordinator: ()) {
+        uiView.isActiveExclusion = false
+        uiView.syncRegistration()
+    }
+
+    final class ProbeView: UIView {
+        var isActiveExclusion = false
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            syncRegistration()
+        }
+
+        @MainActor
+        func syncRegistration() {
+            if isActiveExclusion, window != nil {
+                OrbitDrawerGestureExclusionRegistry.shared.register(self)
+            } else {
+                OrbitDrawerGestureExclusionRegistry.shared.unregister(self)
+            }
+        }
+    }
+}
+
+public extension View {
+    /// Marks this view's screen bounds as excluded from window-level compact drawer pan capture.
+    func orbitExcludeFromDrawerSwipe(_ active: Bool = true) -> some View {
+        background(OrbitDrawerExclusionProbe(active: active))
+    }
+}
+
+public extension AnyTransition {
+    /// Shared top-anchored vertical reveal transition for all iOS collapsible regions.
+    /// Avoids `.move(edge: .top)` reverse-curtain bugs where bottom content slides in before top content.
+    static func orbitDisclosure(reduceMotion: Bool, fadeWhenReduced: Bool = false) -> AnyTransition {
+        if reduceMotion {
+            return fadeWhenReduced ? .opacity : .identity
+        }
+        return .modifier(
+            active: OrbitTopAnchoredDisclosureModifier(progress: 0),
+            identity: OrbitTopAnchoredDisclosureModifier(progress: 1)
+        )
+    }
+}
+
 public enum OrbitL10n {
     private static let languageDefaultsKey = "orbit.ios.preferredLanguage"
 
@@ -863,6 +1123,7 @@ public enum OrbitL10n {
         private var needsRefresh = true
         private var generation: UInt64 = 0
         private var cachedLanguageCode: String?
+        private var cachedResolvedLanguageCode: String = Bundle.main.preferredLocalizations.first ?? "en"
         private var cachedBundle: Bundle = .main
         private var cachedLocale: Locale = .autoupdatingCurrent
         private var defaultsObserver: NSObjectProtocol?
@@ -890,10 +1151,10 @@ public enum OrbitL10n {
             lock.unlock()
         }
 
-        func resolved() -> (bundle: Bundle, locale: Locale) {
+        func resolved() -> (bundle: Bundle, locale: Locale, languageCode: String) {
             lock.lock()
             if !needsRefresh {
-                let snapshot = (cachedBundle, cachedLocale)
+                let snapshot = (cachedBundle, cachedLocale, cachedResolvedLanguageCode)
                 lock.unlock()
                 return snapshot
             }
@@ -908,24 +1169,28 @@ public enum OrbitL10n {
                 if generation == seenGeneration {
                     needsRefresh = false
                 }
-                return (cachedBundle, cachedLocale)
+                return (cachedBundle, cachedLocale, cachedResolvedLanguageCode)
             }
             let resolvedBundle: Bundle
+            let resolvedLang: String
             if !code.isEmpty,
                let path = Bundle.main.path(forResource: code, ofType: "lproj"),
                let localized = Bundle(path: path) {
                 resolvedBundle = localized
+                resolvedLang = code
             } else {
                 resolvedBundle = .main
+                resolvedLang = Bundle.main.preferredLocalizations.first ?? "en"
             }
             let resolvedLocale = code.isEmpty ? Locale.autoupdatingCurrent : Locale(identifier: code)
             cachedLanguageCode = code
+            cachedResolvedLanguageCode = resolvedLang
             cachedBundle = resolvedBundle
             cachedLocale = resolvedLocale
             if generation == seenGeneration {
                 needsRefresh = false
             }
-            return (resolvedBundle, resolvedLocale)
+            return (resolvedBundle, resolvedLocale, resolvedLang)
         }
     }
 
@@ -937,6 +1202,15 @@ public enum OrbitL10n {
 
     public static var effectiveLocale: Locale {
         cacheState.resolved().locale
+    }
+
+    /// Resolved bundle localization identifier (`en`, `zh-Hans`, `ja`, etc.).
+    public static var resolvedLanguageCode: String {
+        cacheState.resolved().languageCode
+    }
+
+    public static var isEnglish: Bool {
+        resolvedLanguageCode.lowercased().hasPrefix("en")
     }
 
     /// Looks up a localized string from `Localizable.xcstrings` (`en`, `zh-Hans`, `ja`) with optional in-app language override.
@@ -954,6 +1228,13 @@ public enum OrbitL10n {
     public static func fmt(_ key: String, _ args: CVarArg...) -> String {
         let resolved = cacheState.resolved()
         let format = NSLocalizedString(key, tableName: nil, bundle: resolved.bundle, value: key, comment: "")
+        return String(format: format, locale: resolved.locale, arguments: args)
+    }
+
+    /// Formats a disambiguated localization key with a human-readable fallback format string.
+    public static func fmtKey(_ key: String, defaultValue: String, _ args: CVarArg...) -> String {
+        let resolved = cacheState.resolved()
+        let format = NSLocalizedString(key, tableName: nil, bundle: resolved.bundle, value: defaultValue, comment: "")
         return String(format: format, locale: resolved.locale, arguments: args)
     }
 }
@@ -1014,7 +1295,6 @@ public struct PulsingDotView: View {
     public var size: CGFloat = 6
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var isVisible = false
     @State private var isPulsing = false
 
     public init(color: Color, size: CGFloat = 6) {
@@ -1023,25 +1303,7 @@ public struct PulsingDotView: View {
     }
 
     private var shouldAnimate: Bool {
-        isVisible && scenePhase == .active && !reduceMotion
-    }
-
-    private func syncAnimation() {
-        let target = shouldAnimate
-        if target {
-            guard !isPulsing else { return }
-            DispatchQueue.main.async {
-                if shouldAnimate {
-                    isPulsing = true
-                }
-            }
-        } else if isPulsing {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                isPulsing = false
-            }
-        }
+        scenePhase == .active && !reduceMotion
     }
 
     public var body: some View {
@@ -1053,84 +1315,166 @@ public struct PulsingDotView: View {
                 value: isPulsing
             )
             .frame(width: size, height: size)
-            .onAppear {
-                isVisible = true
-                syncAnimation()
+            .task(id: shouldAnimate) {
+                if shouldAnimate {
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    if !isPulsing { isPulsing = true }
+                } else if isPulsing {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { isPulsing = false }
+                }
             }
             .onDisappear {
-                isVisible = false
-                isPulsing = false
-            }
-            .onChange(of: scenePhase) { _ in
-                syncAnimation()
-            }
-            .onChange(of: reduceMotion) { _ in
-                syncAnimation()
+                if isPulsing {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { isPulsing = false }
+                }
             }
             .accessibilityHidden(true)
     }
 }
 
-public struct OrbitSpinnerRingView: View {
+/// Restrained monochrome pulsing SF Symbol used for live Stage activity rows
+/// (e.g., pulsing `brain` for thinking, semantic tool icon while running),
+/// mirroring Desktop `ThinkingGlyph` / `TraceIcon` and pausing cleanly when hidden or backgrounded.
+public struct OrbitPulsingSymbolView: View {
+    public let systemName: String
+    public var isActive: Bool = true
     public let color: Color
-    public var size: CGFloat = 12.5
+    public var font: Font = OrbitTypography.iconSmall
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var isVisible = false
-    @State private var isSpinning = false
+    @State private var isPulsing = false
 
-    public init(color: Color, size: CGFloat = 12.5) {
+    public init(
+        systemName: String,
+        isActive: Bool = true,
+        color: Color,
+        font: Font = OrbitTypography.iconSmall
+    ) {
+        self.systemName = systemName
+        self.isActive = isActive
         self.color = color
-        self.size = size
+        self.font = font
     }
 
     private var shouldAnimate: Bool {
-        isVisible && scenePhase == .active && !reduceMotion
-    }
-
-    private func syncAnimation() {
-        let target = shouldAnimate
-        if target {
-            guard !isSpinning else { return }
-            DispatchQueue.main.async {
-                if shouldAnimate {
-                    isSpinning = true
-                }
-            }
-        } else if isSpinning {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                isSpinning = false
-            }
-        }
+        isActive && scenePhase == .active && !reduceMotion
     }
 
     public var body: some View {
-        Circle()
-            .trim(from: 0, to: reduceMotion ? 0.78 : 0.72)
-            .stroke(color, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-            .rotationEffect(.degrees(shouldAnimate && isSpinning ? 360 : 0))
+        Image(systemName: systemName)
+            .font(font)
+            .foregroundStyle(color)
+            .opacity(shouldAnimate && isPulsing ? 0.36 : 1.0)
             .animation(
-                shouldAnimate ? .linear(duration: 0.9).repeatForever(autoreverses: false) : nil,
-                value: isSpinning
+                shouldAnimate ? .easeInOut(duration: 1.0).repeatForever(autoreverses: true) : nil,
+                value: isPulsing
             )
-            .frame(width: size, height: size)
-            .onAppear {
-                isVisible = true
-                syncAnimation()
+            .task(id: shouldAnimate) {
+                if shouldAnimate {
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    if !isPulsing { isPulsing = true }
+                } else if isPulsing {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { isPulsing = false }
+                }
             }
             .onDisappear {
-                isVisible = false
-                isSpinning = false
-            }
-            .onChange(of: scenePhase) { _ in
-                syncAnimation()
-            }
-            .onChange(of: reduceMotion) { _ in
-                syncAnimation()
+                if isPulsing {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { isPulsing = false }
+                }
             }
             .accessibilityHidden(true)
+    }
+}
+
+/// GPU-composited monochrome text shimmer (`orbit-status-pulse`: `0.92 ↔ 0.48`, `1.8s` full cycle),
+/// matching Desktop `@utility shimmer` and pausing automatically when hidden, backgrounded, or
+/// under Reduce Motion.
+public struct OrbitStatusPulseModifier: ViewModifier {
+    public let isActive: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isPulsing = false
+
+    private var shouldAnimate: Bool {
+        isActive && scenePhase == .active && !reduceMotion
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .opacity(isActive ? (shouldAnimate && isPulsing ? 0.48 : 0.92) : 1.0)
+            .animation(
+                shouldAnimate ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : nil,
+                value: isPulsing
+            )
+            .task(id: shouldAnimate) {
+                if shouldAnimate {
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    if !isPulsing { isPulsing = true }
+                } else if isPulsing {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { isPulsing = false }
+                }
+            }
+            .onDisappear {
+                if isPulsing {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { isPulsing = false }
+                }
+            }
+    }
+}
+
+public extension View {
+    func orbitStatusPulse(isActive: Bool = true) -> some View {
+        modifier(OrbitStatusPulseModifier(isActive: isActive))
+    }
+}
+
+/// Shared iOS-native circular activity indicator (`UIActivityIndicatorView` via SwiftUI `ProgressView`),
+/// scaled cleanly to compact inline diameters (`10–26pt`) and paused when inactive or under Reduce Motion.
+public struct OrbitSpinnerRingView: View {
+    public let color: Color
+    public var size: CGFloat = 12.5
+    public var lineWidth: CGFloat = 1.5
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    public init(color: Color, size: CGFloat = 12.5, lineWidth: CGFloat = 1.5) {
+        self.color = color
+        self.size = size
+        self.lineWidth = lineWidth
+    }
+
+    public var body: some View {
+        let shouldAnimate = scenePhase == .active && !reduceMotion
+        Group {
+            if shouldAnimate {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .controlSize(.regular)
+                    .tint(color)
+                    .scaleEffect(max(0.52, size / 20.0))
+            } else {
+                Image(systemName: "circle.dotted")
+                    .font(.system(size: max(9, size * 0.92), weight: .medium))
+                    .foregroundStyle(color.opacity(0.75))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
@@ -1294,19 +1638,19 @@ public enum OrbitFormatters {
     public static func compactEffortLabel(_ effort: FfiReasoningEffort) -> String {
         switch effort {
         case .off:
-            return OrbitL10n.tr("Off")
+            return OrbitL10n.tr("composer.effortOff", defaultValue: "Off")
         case .low:
-            return OrbitL10n.tr("Low")
+            return OrbitL10n.tr("composer.effortLow", defaultValue: "Low")
         case .medium:
-            return OrbitL10n.tr("Med")
+            return OrbitL10n.tr("composer.effortMediumCompact", defaultValue: "Med")
         case .high:
-            return OrbitL10n.tr("High")
+            return OrbitL10n.tr("composer.effortHigh", defaultValue: "High")
         case .xhigh:
-            return OrbitL10n.tr("XHigh")
+            return OrbitL10n.tr("composer.effortXhighCompact", defaultValue: "XHigh")
         case .max:
-            return OrbitL10n.tr("Max")
+            return OrbitL10n.tr("composer.effortMax", defaultValue: "Max")
         case .ultra:
-            return OrbitL10n.tr("Ultra")
+            return OrbitL10n.tr("composer.effortUltra", defaultValue: "Ultra")
         }
     }
 
@@ -1571,7 +1915,46 @@ public enum OrbitFormatters {
     }
 
     public static func decisionLabel(_ raw: String) -> String {
-        OrbitDecisionLogic.decisionLabel(raw)
+        OrbitL10n.tr(OrbitDecisionLogic.decisionLabel(raw))
+    }
+
+    /// Localizes raw daemon/provider agent status strings (`Working`, `Idle`, `Thinking`, `Running`, etc.)
+    /// uniformly across Overview, Peer Strip, and Subagent Track views.
+    public static func localizedStatusLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return OrbitL10n.tr("Idle") }
+        switch trimmed.lowercased() {
+        case "working", "working…", "working...":
+            return OrbitL10n.tr("Working")
+        case "thinking", "thinking…", "thinking...":
+            return OrbitL10n.tr("Thinking")
+        case "running", "running…", "running...", "in progress":
+            return OrbitL10n.tr("Running")
+        case "idle", "ready":
+            return OrbitL10n.tr("Idle")
+        case "completed", "done", "finished", "succeeded":
+            return OrbitL10n.tr("Completed")
+        case "waiting", "awaiting approval", "awaiting permission", "needs permission", "needs approval":
+            return OrbitL10n.tr("Waiting")
+        case "waiting for background task", "waiting for background tasks", "waiting for background task…", "waiting for background tasks…":
+            return OrbitL10n.tr("Waiting for background task")
+        case "waiting for subagent", "waiting for subagents":
+            return OrbitL10n.tr("Waiting for subagent")
+        case "paused":
+            return OrbitL10n.tr("Paused")
+        case "queued":
+            return OrbitL10n.tr("Queued")
+        case "failed", "error":
+            return OrbitL10n.tr("Failed")
+        case "canceled", "cancelled", "stopped", "interrupted":
+            return OrbitL10n.tr("Canceled")
+        case "offline", "disconnected":
+            return OrbitL10n.tr("Offline")
+        case "starting", "hydrating", "connecting":
+            return OrbitL10n.tr("Connecting")
+        default:
+            return OrbitL10n.tr(trimmed)
+        }
     }
 
     private static let lockfileNames: Set<String> = [
@@ -1710,6 +2093,43 @@ public enum OrbitFormatters {
 
     public static func formatDurationCompact(_ milliseconds: UInt64) -> String {
         OrbitTimeLogic.formatDurationCompact(milliseconds)
+    }
+
+    /// Locale-aware Stage elapsed duration mirroring Desktop `formatDurationCompact(ms, locale)`
+    /// (`12s` / `12秒`, `1m 12s` / `1分12秒`, `1h 5m` / `1小时5分`).
+    public static func formatStageDuration(_ milliseconds: Int64) -> String {
+        let parts = OrbitStageParityLogic.resolvedStageDurationParts(milliseconds)
+        if parts.hours > 0 {
+            return parts.minutes > 0
+                ? OrbitL10n.fmtKey("stage.elapsedHoursMinutes", defaultValue: "%dh %dm", parts.hours, parts.minutes)
+                : OrbitL10n.fmtKey("stage.elapsedHours", defaultValue: "%dh", parts.hours)
+        }
+        if parts.minutes > 0 {
+            return parts.seconds > 0
+                ? OrbitL10n.fmtKey("stage.elapsedMinutesSeconds", defaultValue: "%dm %ds", parts.minutes, parts.seconds)
+                : OrbitL10n.fmtKey("stage.elapsedMinutes", defaultValue: "%dm", parts.minutes)
+        }
+        return OrbitL10n.fmtKey("stage.elapsedSeconds", defaultValue: "%ds", parts.seconds)
+    }
+
+    /// Mirrors Desktop `formatThoughtSummaryLabel`:
+    /// - `Thought for {duration}` (`思考用时 6秒`) when rounded duration >= 1s
+    /// - `Thought process` (`思考过程`) when multiple blocks and duration unavailable
+    /// - `Thought about it` (`已思考`) for single block without duration
+    public static func formatThoughtSummaryLabel(
+        durationMs: Int64?,
+        thoughtCount: Int = 1
+    ) -> (label: String, includesDuration: Bool) {
+        if let durationMs, durationMs > 0 {
+            let roundedSec = Int((Double(durationMs) / 1000.0).rounded())
+            if roundedSec >= 1 {
+                return (OrbitL10n.fmt("Thought for %@", formatStageDuration(durationMs)), true)
+            }
+        }
+        let fallback = thoughtCount > 1
+            ? OrbitL10n.tr("Thought process")
+            : OrbitL10n.tr("Thought about it")
+        return (fallback, false)
     }
 
     public static func isAgentForegroundRunning(statusRaw: String?, hasActiveTurn: Bool) -> Bool {
@@ -2259,20 +2679,34 @@ public struct OrbitFlowLayout: Layout {
     public var rowSpacing: CGFloat
     public var alignment: HorizontalAlignment
 
+    public struct Cache {
+        var lastMaxWidth: CGFloat?
+        var sizes: [CGSize] = []
+    }
+
     public init(spacing: CGFloat = 8, rowSpacing: CGFloat = 8, alignment: HorizontalAlignment = .center) {
         self.spacing = spacing
         self.rowSpacing = rowSpacing
         self.alignment = alignment
     }
 
-    public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    public func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    public func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.lastMaxWidth = nil
+        cache.sizes.removeAll(keepingCapacity: true)
+    }
+
+    public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let maxWidth: CGFloat = {
             if let w = proposal.width, w.isFinite, w > 1 {
                 return w
             }
             return .infinity
         }()
-        let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
+        let rows = computeRows(maxWidth: maxWidth, subviews: subviews, cache: &cache)
         let height = rows.enumerated().reduce(CGFloat(0)) { total, item in
             let rowHeight = item.element.map(\.size.height).max() ?? 0
             return total + rowHeight + (item.offset > 0 ? rowSpacing : 0)
@@ -2286,8 +2720,8 @@ public struct OrbitFlowLayout: Layout {
         return CGSize(width: resolvedWidth, height: height)
     }
 
-    public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let rows = computeRows(maxWidth: max(1, bounds.width), subviews: subviews)
+    public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let rows = computeRows(maxWidth: max(1, bounds.width), subviews: subviews, cache: &cache)
         var y = bounds.minY
         for row in rows {
             let rowWidth = row.enumerated().reduce(CGFloat(0)) { w, elem in
@@ -2312,17 +2746,37 @@ public struct OrbitFlowLayout: Layout {
         }
     }
 
-    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [[(subview: LayoutSubview, size: CGSize)]] {
+    private func computeRows(
+        maxWidth: CGFloat,
+        subviews: Subviews,
+        cache: inout Cache
+    ) -> [[(subview: LayoutSubview, size: CGSize)]] {
+        let widthKey = maxWidth.isFinite ? (maxWidth * 2).rounded() / 2 : CGFloat.infinity
+        let sizes: [CGSize]
+        if cache.lastMaxWidth == widthKey && cache.sizes.count == subviews.count {
+            sizes = cache.sizes
+        } else {
+            let itemProposal = maxWidth.isFinite ? ProposedViewSize(width: maxWidth, height: nil) : .unspecified
+            var measured: [CGSize] = []
+            measured.reserveCapacity(subviews.count)
+            for subview in subviews {
+                var size = subview.sizeThatFits(itemProposal)
+                if maxWidth.isFinite, size.width > maxWidth {
+                    size.width = maxWidth
+                }
+                measured.append(size)
+            }
+            cache.lastMaxWidth = widthKey
+            cache.sizes = measured
+            sizes = measured
+        }
+
         var rows: [[(subview: LayoutSubview, size: CGSize)]] = []
         var currentRow: [(subview: LayoutSubview, size: CGSize)] = []
         var currentWidth: CGFloat = 0
-        let itemProposal = maxWidth.isFinite ? ProposedViewSize(width: maxWidth, height: nil) : .unspecified
 
-        for subview in subviews {
-            var size = subview.sizeThatFits(itemProposal)
-            if maxWidth.isFinite, size.width > maxWidth {
-                size.width = maxWidth
-            }
+        for (index, subview) in subviews.enumerated() {
+            let size = sizes[index]
             let needed = currentRow.isEmpty ? size.width : currentWidth + spacing + size.width
             if !currentRow.isEmpty && needed > maxWidth {
                 rows.append(currentRow)

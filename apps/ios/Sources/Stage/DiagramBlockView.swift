@@ -235,7 +235,9 @@ final class OrbitDiagramDiskCache {
         let (diskSvg, diskImage): (String?, UIImage?) = await withCheckedContinuation { continuation in
             ioQueue.async {
                 let svgStr = (try? Data(contentsOf: svgPath)).flatMap { String(data: $0, encoding: .utf8) }
-                let img = (try? Data(contentsOf: pngPath)).flatMap { UIImage(data: $0, scale: screenScale) }
+                let img = (try? Data(contentsOf: pngPath))
+                    .flatMap { UIImage(data: $0, scale: screenScale) }
+                    .map { $0.preparingForDisplay() ?? $0 }
                 continuation.resume(returning: (svgStr, img))
             }
         }
@@ -1079,6 +1081,7 @@ struct OrbitMediaLightboxView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var copied: Bool = false
+    @State private var copyResetTask: Task<Void, Never>? = nil
 
     private var renderedHtml: String {
         switch content {
@@ -1148,11 +1151,14 @@ struct OrbitMediaLightboxView: View {
         OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
             copied = true
         }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
             OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                 copied = false
             }
+            copyResetTask = nil
         }
     }
 }
@@ -1173,6 +1179,7 @@ struct DiagramBlockView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.orbitManualDisclosureHandler) private var manualDisclosureHandler
 
     @State private var rendered: FfiRenderDiagramView?
     @State private var rasterizedImage: UIImage?
@@ -1182,6 +1189,7 @@ struct DiagramBlockView: View {
     @State private var showCode: Bool = false
     @State private var lightboxContent: OrbitLightboxContent? = nil
     @State private var copied: Bool = false
+    @State private var copyResetTask: Task<Void, Never>? = nil
 
     private var kindTitle: String {
         switch kind {
@@ -1334,8 +1342,10 @@ struct DiagramBlockView: View {
                         if dynamicTypeSize.isAccessibilitySize {
                             Button {
                                 OrbitHaptics.trigger(.selection)
+                                let nextShowCode = !showCode
+                                manualDisclosureHandler.notify(expanding: nextShowCode)
                                 OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                                    showCode.toggle()
+                                    showCode = nextShowCode
                                 }
                             } label: {
                                 Text(showCode ? OrbitL10n.tr("Diagram") : OrbitL10n.tr("Code"))
@@ -1355,12 +1365,14 @@ struct DiagramBlockView: View {
                             HStack(spacing: 2) {
                                 modeChip(title: OrbitL10n.tr("Diagram"), active: !showCode) {
                                     OrbitHaptics.trigger(.selection)
+                                    manualDisclosureHandler.notify(expanding: false)
                                     OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                                         showCode = false
                                     }
                                 }
                                 modeChip(title: OrbitL10n.tr("Code"), active: showCode) {
                                     OrbitHaptics.trigger(.selection)
+                                    manualDisclosureHandler.notify(expanding: true)
                                     OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                                         showCode = true
                                     }
@@ -1571,6 +1583,15 @@ struct DiagramBlockView: View {
                 return
             }
 
+            // Dwell briefly on RAM-cache miss so diagrams swept past during fast scrollbar scrubbing
+            // cancel cleanly before touching disk I/O or the shared offscreen WKWebView rasterizer.
+            do {
+                try await Task.sleep(nanoseconds: OrbitScrollScrubLogic.rowAsyncMissDebounceNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+
             // 2. Bounded disk cache hit (<= 48 items LRU, async off-main-thread init)
             let (diskRender, diskImage) = await OrbitDiagramDiskCache.shared.loadCachedRender(
                 hashKey: hashKey,
@@ -1701,11 +1722,14 @@ struct DiagramBlockView: View {
         OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
             copied = true
         }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
             OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                 copied = false
             }
+            copyResetTask = nil
         }
     }
 }

@@ -2,16 +2,6 @@ import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
-private struct WorkspaceHeaderHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = OrbitSpacing.topBarHeight + OrbitSpacing.topBarVerticalPadding * 2
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > 0 {
-            value = next
-        }
-    }
-}
-
 private enum ShellPresentedModal: Identifiable, Equatable {
     case destination(OrbitSheetDestination, presentationId: UInt64)
     case workspaceScripts(hostId: String, workspaceId: String, title: String, presentationId: UInt64)
@@ -74,7 +64,7 @@ private enum ShellPresentedModal: Identifiable, Equatable {
 
     var presentationDetents: Set<PresentationDetent> {
         switch self {
-        case .contextOccupancy:
+        case .contextOccupancy, .destination(.sessionOverview, _):
             return [.medium, .large]
         default:
             return [.large]
@@ -166,22 +156,22 @@ struct AdaptiveWorkspaceShell: View {
                     headerHeight: headerHeight
                 )
             }
-            .onPreferenceChange(WorkspaceHeaderHeightKey.self) { nextHeight in
-                let clamped = max(Self.defaultHeaderHeight, nextHeight)
-                if abs(clamped - measuredHeaderHeight) > 0.5 {
-                    measuredHeaderHeight = clamped
-                }
-            }
             .overlay {
-                if let undo = store.pendingArchiveUndo {
-                    ArchiveUndoPlacement(
-                        viewportHeight: geo.size.height,
-                        headerHeight: headerHeight
-                    ) {
-                        bottomArchiveUndoOverlay(undo)
+                ZStack {
+                    if let undo = store.pendingArchiveUndo {
+                        ArchiveUndoPlacement(
+                            viewportHeight: geo.size.height,
+                            headerHeight: headerHeight
+                        ) {
+                            bottomArchiveUndoOverlay(undo)
+                        }
+                        .transition(.opacity)
                     }
-                    .transition(.opacity)
                 }
+                .animation(
+                    OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                    value: store.pendingArchiveUndo != nil
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
@@ -654,7 +644,15 @@ struct AdaptiveWorkspaceShell: View {
                     onOpenWorktreeHandoff: presentWorktreeHandoff,
                     onOpenContextOccupancy: presentContextOccupancy,
                     onForkConversation: forkActiveConversation,
-                    onCompactContext: compactActiveAgentContext
+                    onCompactContext: compactActiveAgentContext,
+                    onHeaderHeightChange: { nextHeight in
+                        let clamped = max(Self.defaultHeaderHeight, nextHeight)
+                        if abs(clamped - measuredHeaderHeight) > 0.5 {
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) { measuredHeaderHeight = clamped }
+                        }
+                    }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(palette.canvas.ignoresSafeArea())
@@ -681,18 +679,15 @@ struct AdaptiveWorkspaceShell: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } drawer: {
-            HStack(spacing: 0) {
-                FleetDrawerView(store: store, isCompactOverlay: true)
-                    .equatable()
-                    .frame(width: drawerWidth)
-                    .frame(maxHeight: .infinity)
-                    .background(palette.drawer.ignoresSafeArea())
-
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(width: 0.5)
-                    .ignoresSafeArea()
-            }
+            FleetDrawerView(store: store, isCompactOverlay: true)
+                .equatable()
+                .frame(width: drawerWidth)
+                .frame(maxHeight: .infinity)
+                .background(palette.drawer.ignoresSafeArea())
+                .overlay(alignment: .trailing) {
+                    OrbitHairline(axis: .vertical)
+                        .ignoresSafeArea()
+                }
         }
     }
 
@@ -829,112 +824,93 @@ struct AdaptiveWorkspaceShell: View {
 
 private struct ShellToastAndErrorOverlay: View {
     @ObservedObject var store: OrbitIosStore
+    @ObservedObject private var dockMetrics = OrbitStageDockMetrics.shared
     let isVisible: Bool
     let headerHeight: CGFloat
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if isVisible, store.toastMessage != nil || store.lastError != nil {
-            let activeHost = store.activeHost
-            let activeUpgrade = activeHost.flatMap { store.hostUpgradeStates[$0.hostId] }
-            let hasConnectionBanner: Bool = {
-                guard !store.hosts.isEmpty else { return false }
-                if activeUpgrade?.isUpgrading == true { return true }
-                if let err = activeUpgrade?.error, !err.isEmpty { return true }
-                if let host = activeHost,
-                   !store.isVersionMismatchDismissed(for: host),
-                   store.isHostProtocolBehind(host) || store.isHostDaemonOutdated(host) {
-                    return true
+        let topInset: CGFloat = headerHeight + dockMetrics.topChromeHeight + OrbitSpacing.sm
+        let showContent = isVisible && (store.toastMessage != nil || store.lastError != nil)
+
+        VStack(spacing: OrbitSpacing.sm) {
+            if isVisible, let message = store.toastMessage {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Image(systemName: store.toastIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(OrbitTypography.iconSmall)
+                        .foregroundStyle(store.toastIsWarning ? palette.warning : palette.direct)
+                        .accessibilityHidden(true)
+                    Text(message)
+                        .font(OrbitTypography.subhead(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(2)
                 }
-                return false
-            }()
-            let hasPeerStrip: Bool = {
-                guard !store.hosts.isEmpty,
-                      !store.isShowingGlobalOverview,
-                      !store.isDraftNewSession,
-                      let agent = store.activeAgent else {
-                    return false
-                }
-                if let pid = agent.parentAgentId, !pid.isEmpty {
-                    return false
-                }
-                if agent.clusterSuggestion != nil { return true }
-                return OrbitSidebarLogic.shouldShowWorkspacePeerStrip(
-                    isExplicitCluster: store.activeWorkspace?.isCurated == true,
-                    peerCount: store.activeWorkspacePeers.count,
-                    groupTitle: store.activeWorkspace?.title
+                .padding(.horizontal, OrbitSpacing.md)
+                .padding(.vertical, OrbitSpacing.sm)
+                .orbitGlassSurface(
+                    in: Capsule(),
+                    fallbackFill: palette.elevated,
+                    fallbackBorder: palette.hairline,
+                    fallbackShadowOpacity: 0.12
                 )
-            }()
-            let topInset: CGFloat = headerHeight
-                + (hasConnectionBanner ? 44 : 0)
-                + (hasPeerStrip ? 42 : 0)
-                + (store.isStageFindBarVisible ? 48 : 0)
-
-            VStack(spacing: OrbitSpacing.sm) {
-                if let message = store.toastMessage {
-                    HStack(spacing: OrbitSpacing.sm) {
-                        Image(systemName: store.toastIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .font(OrbitTypography.iconSmall)
-                            .foregroundStyle(store.toastIsWarning ? palette.warning : palette.direct)
-                        Text(message)
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                    }
-                    .padding(.horizontal, OrbitSpacing.md)
-                    .padding(.vertical, OrbitSpacing.sm)
-                    .orbitGlassSurface(
-                        in: Capsule(),
-                        fallbackFill: palette.elevated,
-                        fallbackBorder: palette.hairline,
-                        fallbackShadowOpacity: 0.12
-                    )
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                if let err = store.lastError {
-                    HStack(spacing: OrbitSpacing.sm) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(OrbitTypography.iconSmall)
-                            .foregroundStyle(palette.danger)
-                        Text(err)
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(2)
-                        if store.core == nil {
-                            Button(OrbitL10n.tr("Reset")) {
-                                store.resetLocalVaultAndReinitialize()
-                            }
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.primary)
-                        }
-                        Button {
-                            store.clearError()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(OrbitTypography.iconMicro)
-                                .foregroundStyle(palette.fgMuted)
-                                .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(OrbitL10n.tr("Dismiss Error"))
-                    }
-                    .padding(.horizontal, OrbitSpacing.md)
-                    .padding(.vertical, OrbitSpacing.sm)
-                    .orbitGlassSurface(
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous),
-                        tint: palette.danger.opacity(0.12),
-                        fallbackFill: palette.elevated,
-                        fallbackBorder: palette.danger.opacity(0.35),
-                        fallbackShadowOpacity: 0.10
-                    )
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                }
+                .padding(.horizontal, OrbitSpacing.lg)
+                .allowsHitTesting(false)
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
-            .padding(.top, topInset)
+
+            if isVisible, let err = store.lastError {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(OrbitTypography.iconSmall)
+                        .foregroundStyle(palette.danger)
+                    Text(err)
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(2)
+                    if store.core == nil {
+                        Button(OrbitL10n.tr("Reset")) {
+                            store.resetLocalVaultAndReinitialize()
+                        }
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.primary)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                    }
+                    Button {
+                        store.clearError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(OrbitTypography.iconMicro)
+                            .foregroundStyle(palette.fgMuted)
+                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Dismiss Error"))
+                }
+                .padding(.horizontal, OrbitSpacing.md)
+                .padding(.vertical, OrbitSpacing.sm)
+                .orbitGlassSurface(
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                    tint: palette.danger.opacity(0.12),
+                    fallbackFill: palette.elevated,
+                    fallbackBorder: palette.danger.opacity(0.35),
+                    fallbackShadowOpacity: 0.10
+                )
+                .padding(.horizontal, OrbitSpacing.lg)
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+            }
         }
+        .padding(.top, showContent ? topInset : 0)
+        .animation(
+            OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+            value: store.toastMessage
+        )
+        .animation(
+            OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+            value: store.lastError
+        )
     }
 }
 
@@ -1853,7 +1829,7 @@ private func workspaceHeaderMoreMenuItems(
                         } label: {
                             Label(
                                 isForkingConversation ? OrbitL10n.tr("Forking…") : OrbitL10n.tr("Fork"),
-                                systemImage: "tuningfork"
+                                systemImage: "arrow.triangle.branch"
                             )
                         }
                         .disabled(isForkingConversation)
@@ -1862,7 +1838,7 @@ private func workspaceHeaderMoreMenuItems(
                             Button {
                                 onForkConversation(hid, agent.agentId, true)
                             } label: {
-                                Label(OrbitL10n.tr("Fork in Worktree"), systemImage: "arrow.triangle.branch")
+                                Label(OrbitL10n.tr("Fork in Worktree"), systemImage: "folder.badge.plus")
                             }
                             .disabled(isForkingConversation)
                         }
@@ -1935,7 +1911,7 @@ private func workspaceHeaderMoreMenuItems(
                         } icon: {
                             Image(systemName: "archivebox")
                                 .symbolRenderingMode(.palette)
-                                .foregroundStyle(Color(uiColor: .systemRed), Color(uiColor: .systemRed))
+                                .foregroundStyle(palette.danger, palette.danger)
                         }
                     }
                     .tint(nil)
@@ -1973,15 +1949,43 @@ private struct ArchiveUndoPlacement<Banner: View>: View {
 
     var body: some View {
         let clearance = max(76, dockMetrics.bottomDockHeight + 12)
+        let topClearance = headerHeight + dockMetrics.topChromeHeight + OrbitSpacing.sm
         let placeAtTop = viewportHeight < clearance + 120
         banner
-            .padding(placeAtTop ? .top : .bottom, placeAtTop ? (headerHeight + OrbitSpacing.sm) : clearance)
+            .padding(.horizontal, OrbitSpacing.lg)
+            .padding(placeAtTop ? .top : .bottom, placeAtTop ? topClearance : clearance)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: placeAtTop ? .top : .bottom)
     }
 }
 
 // The two panes are built once by the shell. Interactive translation only invalidates this wrapper.
 @MainActor
+private extension View {
+    @ViewBuilder
+    func orbitScopedDrawerOffset<V: Equatable>(x: CGFloat, animation: Animation?, value: V) -> some View {
+        if #available(iOS 17.0, *) {
+            self.animation(animation) { content in
+                content.offset(x: x)
+            }
+        } else {
+            self.offset(x: x)
+                .animation(animation, value: value)
+        }
+    }
+
+    @ViewBuilder
+    func orbitScopedDrawerOpacity<V: Equatable>(_ opacity: Double, animation: Animation?, value: V) -> some View {
+        if #available(iOS 17.0, *) {
+            self.animation(animation) { content in
+                content.opacity(opacity)
+            }
+        } else {
+            self.opacity(opacity)
+                .animation(animation, value: value)
+        }
+    }
+}
+
 private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
     let isEnabled: Bool
     let isModalPresented: Bool
@@ -2030,6 +2034,14 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
     var body: some View {
         let currentProgress = progress
         let showCompactDrawer = isEnabled && (isDrawerMounted || isOpen || currentProgress > 0 || isDrawerSettling)
+        let drawerSlideAnimation: Animation? = (isEnabled && !isActivelyDragging)
+            ? OrbitMotion.resolve(activeSpring, reduceMotion: reduceMotion)
+            : nil
+        let stageOffsetX: CGFloat = isEnabled ? drawerWidth * currentProgress : 0
+        let scrimOpacity: Double = (isEnabled && (currentProgress > 0 || isDrawerSettling))
+            ? (palette.isDark ? 0.38 : 0.14) * Double(currentProgress)
+            : 0
+        let edgeShadowOpacity: Double = (palette.isDark ? 0.24 : 0.065) * Double(currentProgress)
 
         return ZStack(alignment: .leading) {
             stage
@@ -2037,7 +2049,7 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
                     if isEnabled && (currentProgress > 0 || isDrawerSettling) {
                         Rectangle()
                             .fill(Color.black)
-                            .opacity((palette.isDark ? 0.44 : 0.22) * Double(currentProgress))
+                            .orbitScopedDrawerOpacity(scrimOpacity, animation: drawerSlideAnimation, value: isOpen)
                             .ignoresSafeArea()
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
@@ -2060,23 +2072,39 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
                             }
                     }
                 }
-                .offset(x: isEnabled ? drawerWidth * currentProgress : 0)
+                .orbitScopedDrawerOffset(x: stageOffsetX, animation: drawerSlideAnimation, value: isOpen)
                 .accessibilityHidden(isEnabled && isOpen)
                 .ignoresSafeArea(.keyboard, edges: (isEnabled && isOpen) ? .bottom : [])
 
             if showCompactDrawer {
-                drawer
-                    .offset(x: drawerWidth * (currentProgress - 1))
-                    .opacity(currentProgress > 0 || isOpen || isDrawerSettling ? 1 : 0)
-                    .allowsHitTesting(isOpen)
-                    .accessibilityHidden(!isOpen)
-                    .accessibilityAction(.escape) {
-                        if isOpen { closeDrawer() }
-                    }
-                    .ignoresSafeArea(.keyboard, edges: isOpen ? [] : .bottom)
+                HStack(spacing: 0) {
+                    drawer
+                    // Zero-cost edge depth feather (avoids offscreen alpha shadow blur over List + Liquid Glass).
+                    LinearGradient(
+                        colors: [Color.black, .clear],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .orbitScopedDrawerOpacity(edgeShadowOpacity, animation: drawerSlideAnimation, value: isOpen)
+                    .frame(width: 14)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+                .orbitScopedDrawerOffset(
+                    x: drawerWidth * (currentProgress - 1),
+                    animation: drawerSlideAnimation,
+                    value: isOpen
+                )
+                .opacity(currentProgress > 0 || isOpen || isDrawerSettling ? 1 : 0)
+                .allowsHitTesting(isOpen)
+                .accessibilityHidden(!isOpen)
+                .accessibilityAction(.escape) {
+                    if isOpen { closeDrawer() }
+                }
+                .ignoresSafeArea(.keyboard, edges: isOpen ? [] : .bottom)
             }
         }
-        .animation(OrbitMotion.resolve(activeSpring, reduceMotion: reduceMotion), value: isOpen)
         .background {
             DrawerEdgePanBridge(
                 isEnabled: isEnabled && !isModalPresented,
@@ -2123,6 +2151,12 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
                 isDrawerSettling = false
                 isActivelyDragging = false
                 dragTranslation = 0
+                activeSpring = OrbitMotion.drawerSpring
+            }
+        }
+        .onChange(of: drawerWidth) { _ in
+            if !isActivelyDragging {
+                activeSpring = OrbitMotion.drawerSpring
             }
         }
         .onChange(of: isOpen) { open in
@@ -2130,7 +2164,11 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
                 cancelSettling()
                 isDrawerSettling = false
                 dragTranslation = 0
+                activeSpring = OrbitMotion.drawerSpring
                 return
+            }
+            if !isActivelyDragging && !isDrawerSettling {
+                activeSpring = OrbitMotion.drawerSpring
             }
             if open {
                 isDrawerMounted = true
@@ -2140,6 +2178,7 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
             } else if reduceMotion {
                 cancelSettling()
                 isDrawerSettling = false
+                activeSpring = OrbitMotion.drawerSpring
             } else if !isDrawerSettling {
                 isDrawerSettling = true
                 armSettlingFallback()
@@ -2237,7 +2276,20 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
             withAnimation(spring, mutations)
             armSettlingFallback()
         } else {
-            withAnimation(spring, mutations)
+            let generation = settlingGeneration
+            if #available(iOS 17.0, *) {
+                withAnimation(spring, completionCriteria: .removed) {
+                    mutations()
+                } completion: {
+                    Task { @MainActor in
+                        if !isActivelyDragging && generation == settlingGeneration {
+                            activeSpring = OrbitMotion.drawerSpring
+                        }
+                    }
+                }
+            } else {
+                withAnimation(spring, mutations)
+            }
         }
     }
 
@@ -2259,6 +2311,7 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
         settlingTask?.cancel()
         settlingTask = nil
         isDrawerSettling = false
+        activeSpring = OrbitMotion.drawerSpring
     }
 
     private func cancelSettling() {
@@ -2356,7 +2409,7 @@ private struct DrawerEdgePanBridge: UIViewRepresentable {
 
         private static let safeEdgeWidth: Double = 32.0
         private static let earlyMoveDeadzone: Double = 4.0
-        private static let verticalCancelRatio: Double = 1.35
+        private static let verticalCancelRatio: Double = 1.0
 
         weak var probe: WindowProbe?
         weak var activeHostRootView: UIView?
@@ -2406,6 +2459,13 @@ private struct DrawerEdgePanBridge: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // Never reset active single-finger tracking when a stray second finger/palm touches the window;
+            // otherwise `didEmitBegan` is cleared mid-drag and the drawer remains frozen halfway open.
+            if gestureRecognizer.state == .began
+                || gestureRecognizer.state == .changed
+                || (isTouchTracked && didEmitBegan) {
+                return false
+            }
             resetTracking()
             guard let probe,
                   let window = probe.window,
@@ -2442,6 +2502,10 @@ private struct DrawerEdgePanBridge: UIViewRepresentable {
                 guard probe.bounds.contains(probePoint) else {
                     return false
                 }
+            }
+
+            if OrbitDrawerGestureExclusionRegistry.shared.contains(windowPoint: windowPoint, in: window) {
+                return false
             }
 
             if Self.isInsideExcludedControl(touchView, upTo: hostRoot, isInSafeEdge: inSafeEdge && !closing) {
@@ -2696,6 +2760,7 @@ private struct DrawerEdgePanBridge: UIViewRepresentable {
                 if className.contains("SelectionGrabber")
                     || className.contains("SelectionRange")
                     || className.contains("TextLoupe")
+                    || className.contains("ScrollIndicator")
                     || className.contains("UIContextMenu")
                     || className.contains("UIPopover")
                     || className.contains("UIAlertController")
@@ -2779,6 +2844,7 @@ private struct WorkspaceStagePane: View {
     var onOpenContextOccupancy: () -> Void = {}
     var onForkConversation: (String, String, Bool) -> Void = { _, _, _ in }
     var onCompactContext: (String, String) -> Void = { _, _ in }
+    var onHeaderHeightChange: (CGFloat) -> Void = { _ in }
 
     @Environment(\.orbitPalette) private var palette
     @State private var measuredBarHeight: CGFloat = OrbitSpacing.topBarHeight + OrbitSpacing.topBarVerticalPadding * 2
@@ -2811,20 +2877,22 @@ private struct WorkspaceStagePane: View {
             StreamStageView(
                 store: store,
                 topHeaderInset: effectiveHeaderHeight,
+                isBriefingRailDockedVisible: isWideBriefingLayout && isBriefingRailVisible,
+                onOpenBriefingRail: isWideBriefingLayout ? {
+                    if !isBriefingRailVisible {
+                        onToggleBriefingRail()
+                    }
+                } : nil,
                 onScrolledFromTopChanged: nil
             )
 
-            // Seamless status-bar cap + translucent feather veil so scrolled messages dissolve softly behind chrome.
-            VStack(spacing: 0) {
-                if topSafeAreaInset > 0 {
-                    palette.canvas.opacity(0.94)
-                        .frame(height: topSafeAreaInset)
-                }
-                OrbitHeaderVeil(height: effectiveHeaderHeight + 16)
-            }
-            .ignoresSafeArea(edges: .top)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+            // Solid status-bar cap + header backdrop; when pinned top chrome (peer strip / find bar / away banner)
+            // is visible inside `StreamStageView`, clamp flush at `effectiveHeaderHeight` so pinned chrome is never
+            // fogged, and let `StreamStageView` render the feather veil directly beneath the pinned chrome.
+            WorkspaceHeaderBackdropVeil(
+                topSafeAreaInset: topSafeAreaInset,
+                headerHeight: effectiveHeaderHeight
+            )
 
             WorkspaceTopBar(
                 store: store,
@@ -2848,13 +2916,25 @@ private struct WorkspaceStagePane: View {
             )
             .background {
                 GeometryReader { proxy in
-                    Color.clear.preference(key: WorkspaceHeaderHeightKey.self, value: proxy.size.height)
-                }
-            }
-            .onPreferenceChange(WorkspaceHeaderHeightKey.self) { height in
-                let clamped = max(Self.defaultBarHeight, height)
-                if abs(clamped - measuredBarHeight) > 0.5 {
-                    measuredBarHeight = clamped
+                    Color.clear
+                        .onAppear {
+                            let clamped = max(Self.defaultBarHeight, proxy.size.height)
+                            if abs(clamped - measuredBarHeight) > 0.5 {
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) { measuredBarHeight = clamped }
+                            }
+                            onHeaderHeightChange(clamped)
+                        }
+                        .onChange(of: proxy.size.height) { height in
+                            let clamped = max(Self.defaultBarHeight, height)
+                            if abs(clamped - measuredBarHeight) > 0.5 {
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) { measuredBarHeight = clamped }
+                            }
+                            onHeaderHeightChange(clamped)
+                        }
                 }
             }
             .animation(nil, value: store.selectedAgentId)
@@ -2863,6 +2943,34 @@ private struct WorkspaceStagePane: View {
 }
 
 // MARK: - Unified Floating Workspace Top Bar (44pt + 6pt×2 = 56pt, Circular Liquid Glass / UltraThinMaterial)
+
+private struct WorkspaceHeaderBackdropVeil: View {
+    let topSafeAreaInset: CGFloat
+    let headerHeight: CGFloat
+    @ObservedObject private var dockMetrics = OrbitStageDockMetrics.shared
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        let hasPinnedChrome = dockMetrics.topChromeHeight > 0.5
+        VStack(spacing: 0) {
+            if topSafeAreaInset > 0 {
+                palette.canvas
+                    .frame(height: topSafeAreaInset)
+            }
+            if hasPinnedChrome {
+                // Keep flush behind `WorkspaceTopBar` so `WorkspacePeerStripView` / `findInChatBar` /
+                // `personalAgentAwayBanner` are never fogged; `StreamStageView` renders the feather beneath them.
+                palette.canvas
+                    .frame(height: headerHeight)
+            } else {
+                OrbitHeaderVeil(height: headerHeight + 24)
+            }
+        }
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
 
 struct WorkspaceTopBar: View {
     @ObservedObject var store: OrbitIosStore
@@ -3043,8 +3151,8 @@ struct WorkspaceTopBar: View {
                         .accessibilityValue(ctx.overviewBadgeAccessibilityValue)
                     }
 
-                    // Suppress `•••` on Global Overview (no single-host workspace tools); strictly NO badge dot on `•••`!
-                    if ctx.model.mode != .overview {
+                    // Suppress `•••` on Global Overview & Personal Agent Setup (no menu actions); NO badge dot on `•••`!
+                    if ctx.model.mode != .overview && ctx.model.mode != .paSetup {
                         Menu {
                             workspaceHeaderMoreMenuItems(
                                 store: store,
@@ -4089,6 +4197,7 @@ private struct PersonalAgentBriefingRailView: View {
                                         .font(OrbitTypography.meta(.regular))
                                         .foregroundStyle(palette.fgMuted)
                                         .padding(.leading, 16)
+                                        .transition(.orbitDisclosure(reduceMotion: reduceMotion))
                                 }
                             }
                             .padding(.horizontal, 8)

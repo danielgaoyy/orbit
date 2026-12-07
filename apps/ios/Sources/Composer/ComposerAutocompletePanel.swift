@@ -141,12 +141,20 @@ private struct ComposerAutocompleteContainer<Content: View>: View {
     @Environment(\.orbitPalette) private var palette
 
     var body: some View {
+        let padding = Self.outerInset * 2
         let layout = OrbitDockLayoutLogic.computeAutocompleteListHeight(
             rowCount: rowCount,
             rowHeight: rowHeight,
-            padding: Self.outerInset * 2,
+            padding: padding,
             maxHeight: maxHeight
         )
+        let snappedHeight: CGFloat = {
+            guard layout.scrollEnabled, rowHeight > 1, maxHeight >= rowHeight + padding else {
+                return layout.height
+            }
+            let wholeRows = max(1, floor((maxHeight - padding) / rowHeight))
+            return min(layout.height, wholeRows * rowHeight + padding)
+        }()
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -157,7 +165,7 @@ private struct ComposerAutocompleteContainer<Content: View>: View {
             .scrollDismissesKeyboard(.never)
             .scrollDisabled(!layout.scrollEnabled)
             .orbitSoftScrollEdgeEffect()
-            .frame(height: layout.height)
+            .frame(height: snappedHeight)
             .orbitGlassSurface(
                 in: RoundedRectangle(cornerRadius: Self.outerCornerRadius, style: .continuous),
                 interactive: false,
@@ -214,7 +222,10 @@ private struct SlashCommandRowView: View, Equatable {
                 .layoutPriority(1)
 
             if !command.description.isEmpty {
-                Text(command.description)
+                let cleanDesc = OrbitL10n.tr(
+                    command.description.replacingOccurrences(of: "`", with: "")
+                )
+                Text(cleanDesc)
                     .font(.system(size: min(descriptionPointSize, 20), weight: .regular))
                     .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
@@ -302,7 +313,9 @@ struct ComposerSlashCommandPanel: View, Equatable {
                 .id(cmd.id)
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(
-                    cmd.description.isEmpty ? cmd.command : "\(cmd.command), \(cmd.description)"
+                    cmd.description.isEmpty
+                        ? cmd.command
+                        : "\(cmd.command), \(OrbitL10n.tr(cmd.description.replacingOccurrences(of: "`", with: "")))"
                 )
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
@@ -354,7 +367,15 @@ private struct MentionCandidateRowView: View, Equatable {
                 .frame(width: 22, alignment: .center)
                 .accessibilityHidden(true)
 
-            Text(item.title)
+            let displayTitle: String = {
+                switch kind {
+                case "staged", "git_diff", "terminal", "folder_hint", "web_hint":
+                    return OrbitL10n.tr(item.title)
+                default:
+                    return item.title
+                }
+            }()
+            Text(displayTitle)
                 .font(
                     .system(
                         size: min(titlePointSize, 22),
@@ -368,7 +389,10 @@ private struct MentionCandidateRowView: View, Equatable {
                 .layoutPriority(1)
 
             if !item.subtitle.isEmpty {
-                Text(item.subtitle)
+                let displaySubtitle = isFile
+                    ? item.subtitle
+                    : OrbitL10n.tr(item.subtitle.replacingOccurrences(of: "`", with: ""))
+                Text(displaySubtitle)
                     .font(
                         .system(
                             size: isFile ? min(fileSubtitlePointSize, 19) : min(subtitlePointSize, 20),

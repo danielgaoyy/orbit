@@ -168,6 +168,7 @@ enum OrbitStageFoldLogic {
     }
 
     static func settledSummary(
+        items: [FfiTimelineItem] = [],
         rawSummaryLabel: String,
         itemCount: Int,
         isThoughtOnly: Bool,
@@ -176,28 +177,45 @@ enum OrbitStageFoldLogic {
         isWorkedOnlyFoldable: Bool
     ) -> (label: String, includesDuration: Bool) {
         if isThoughtOnly {
-            if let dur = OrbitFormatters.formatDurationMs(thoughtDurationMs) {
-                return (OrbitL10n.fmt("Thought for %@", dur), true)
+            let thoughtCount = items.isEmpty
+                ? max(1, itemCount)
+                : max(1, items.reduce(0) { acc, item in
+                    if case .assistantThinking = item { return acc + 1 }
+                    return acc
+                })
+            return OrbitFormatters.formatThoughtSummaryLabel(
+                durationMs: thoughtDurationMs,
+                thoughtCount: thoughtCount
+            )
+        }
+        if isWorkedOnlyFoldable, let ms = effectiveWorkDurationMs, ms >= 1000 {
+            return (OrbitL10n.fmt("Worked for %@", OrbitFormatters.formatStageDuration(ms)), true)
+        }
+        if !items.isEmpty, !OrbitL10n.isEnglish {
+            let localized = OrbitStageLocalization.summarizeWorkChunk(
+                items: items,
+                thoughtDurationMs: thoughtDurationMs
+            )
+            if !localized.label.isEmpty {
+                return (localized.label, localized.includesDuration)
             }
-            return (OrbitL10n.tr("Thought"), false)
         }
         let trimmed = rawSummaryLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isWorkedOnlyFoldable, let dur = OrbitFormatters.formatDurationMs(effectiveWorkDurationMs) {
-            return (OrbitL10n.fmt("Worked for %@", dur), true)
-        }
         if !trimmed.isEmpty {
-            return (trimmed, false)
+            return (OrbitStageLocalization.localizeKnownSummaryFallback(trimmed), false)
         }
-        if let dur = OrbitFormatters.formatDurationMs(effectiveWorkDurationMs) {
-            return (OrbitL10n.fmt("Worked for %@", dur), true)
+        if let ms = effectiveWorkDurationMs, ms >= 1000 {
+            return (OrbitL10n.fmt("Worked for %@", OrbitFormatters.formatStageDuration(ms)), true)
         }
-        let fallback = itemCount == 1
-            ? OrbitL10n.tr("Completed 1 step")
-            : OrbitL10n.fmt("Completed %d steps", itemCount)
+        if isWorkedOnlyFoldable {
+            return (OrbitL10n.tr("Worked"), false)
+        }
+        let fallback = OrbitL10n.tr("Completed steps")
         return (fallback, false)
     }
 
     static func settledSummaryLabel(
+        items: [FfiTimelineItem] = [],
         rawSummaryLabel: String,
         itemCount: Int,
         isThoughtOnly: Bool,
@@ -206,6 +224,7 @@ enum OrbitStageFoldLogic {
         isWorkedOnlyFoldable: Bool
     ) -> String {
         settledSummary(
+            items: items,
             rawSummaryLabel: rawSummaryLabel,
             itemCount: itemCount,
             isThoughtOnly: isThoughtOnly,
@@ -274,6 +293,946 @@ enum OrbitStageFoldLogic {
             }
         }
         return nil
+    }
+}
+
+// MARK: - Stage Localization & Semantic Icon Parity (Desktop Mirror)
+
+enum OrbitStageLocalization {
+    static func trailingActivityLabel(
+        rawSegments: [FfiTurnLiveSegment],
+        isTurnActive: Bool,
+        agentStatusLabel: String?,
+        hasLiveBackgroundTasks: Bool
+    ) -> String? {
+        let lastKind: OrbitStageParityLogic.LastLiveSegmentKind = {
+            switch rawSegments.last {
+            case .none:
+                return .none
+            case let .assistantMessage(_, item):
+                if case let .assistantMessage(_, _, _, isMsgStreaming, _, _) = item {
+                    return .assistantMessage(isStreaming: isMsgStreaming)
+                }
+                return .assistantMessage(isStreaming: false)
+            case .agentMessage:
+                return .agentMessage
+            case .notice:
+                return .notice
+            case let .wakeup(_, label):
+                return .wakeup(label: label)
+            case .compaction:
+                return .compaction
+            case .stepGroup:
+                return .stepGroup
+            }
+        }()
+
+        guard let resolution = OrbitStageParityLogic.resolveTrailingActivity(
+            isTurnActive: isTurnActive,
+            hasLiveBackgroundTasks: hasLiveBackgroundTasks,
+            agentStatusLabel: agentStatusLabel,
+            lastSegment: lastKind
+        ) else {
+            return nil
+        }
+
+        switch resolution {
+        case .working:
+            return OrbitL10n.tr("Working…")
+        case .thinking:
+            return OrbitL10n.tr("Thinking…")
+        case let .customStatus(raw):
+            return localizeKnownStatusWithEllipsis(raw)
+        }
+    }
+
+    static func toolIconSemantic(
+        descriptor: FfiToolStepDescriptor?,
+        detail: FfiToolCallDetail,
+        summaryTitle: String
+    ) -> OrbitStageParityLogic.StageToolIconSemantic {
+        if let iconKind = descriptor?.iconKind {
+            switch iconKind {
+            case .shell:
+                return .shell
+            case .fileRead:
+                return .fileRead
+            case .fileCreate:
+                return .fileCreate
+            case .fileEdit:
+                return .fileEdit
+            case .searchText:
+                return .searchText
+            case .searchFiles:
+                return .searchFiles
+            case .web:
+                return .web
+            case .subagent:
+                return .subagent
+            case .timer:
+                return .timer
+            case .message:
+                return .message
+            case .plan:
+                return .plan
+            case .mcp:
+                return .mcp
+            case .generic:
+                if case let .generic(toolName, argumentsJson) = detail {
+                    if OrbitStageParityLogic.parseTimerToolCall(toolName: toolName, argumentsJson: argumentsJson) != nil {
+                        return .timer
+                    }
+                    if let sub = OrbitStageParityLogic.classifyGenericSubagentTool(toolName) {
+                        return sub == .dispatch ? .subagent : .message
+                    }
+                    if OrbitStageParityLogic.parseWaitAgentsToolCall(toolName: toolName, argumentsJson: argumentsJson) != nil {
+                        return .subagent
+                    }
+                }
+                return .generic
+            }
+        }
+
+        switch detail {
+        case .shell:
+            return .shell
+        case .fileRead:
+            return .fileRead
+        case let .fileEdit(_, unifiedDiff):
+            return OrbitStageParityLogic.isFileCreate(summaryTitle: summaryTitle, unifiedDiff: unifiedDiff)
+                ? .fileCreate
+                : .fileEdit
+        case let .search(query, _):
+            switch OrbitStageParityLogic.classifySearchTool(query: query, summaryTitle: summaryTitle) {
+            case .web: return .web
+            case .glob: return .searchFiles
+            case .grep: return .searchText
+            }
+        case .subagent:
+            return .subagent
+        case let .generic(toolName, argumentsJson):
+            if OrbitStageParityLogic.parseTimerToolCall(toolName: toolName, argumentsJson: argumentsJson) != nil {
+                return .timer
+            }
+            if let sub = OrbitStageParityLogic.classifyGenericSubagentTool(toolName) {
+                return sub == .dispatch ? .subagent : .message
+            }
+            if OrbitStageParityLogic.parseWaitAgentsToolCall(toolName: toolName, argumentsJson: argumentsJson) != nil {
+                return .subagent
+            }
+            return .generic
+        }
+    }
+
+    static func toolIconSymbol(
+        descriptor: FfiToolStepDescriptor?,
+        detail: FfiToolCallDetail,
+        summaryTitle: String
+    ) -> String {
+        OrbitStageParityLogic.sfSymbolName(
+            for: toolIconSemantic(descriptor: descriptor, detail: detail, summaryTitle: summaryTitle)
+        )
+    }
+
+    /// Mirrors Desktop `TurnActivityDisclosure`: picks the last running `toolCall`, else the tail `toolCall`,
+    /// returning `nil` when thinking/empty so the caller shows pulsing `brain`.
+    static func activeLiveToolIconSymbol(in items: [FfiTimelineItem]) -> String? {
+        guard !items.isEmpty else { return nil }
+        for item in items.reversed() {
+            if case let .toolCall(_, _, status, summaryTitle, _, detail, descriptor, _, _) = item,
+               (descriptor?.isRunning ?? (status == .running)) {
+                return toolIconSymbol(descriptor: descriptor, detail: detail, summaryTitle: summaryTitle)
+            }
+        }
+        if case let .toolCall(_, _, _, summaryTitle, _, detail, descriptor, _, _)? = items.last {
+            return toolIconSymbol(descriptor: descriptor, detail: detail, summaryTitle: summaryTitle)
+        }
+        return nil
+    }
+
+    static func formatTimerToolLabel(_ parsed: OrbitStageParityLogic.ParsedTimerToolCall) -> String {
+        switch parsed.action {
+        case .cancel:
+            return OrbitL10n.tr("Canceled timer")
+        case .list:
+            return OrbitL10n.tr("Listed timers")
+        case .create:
+            if let cron = parsed.cronExpression {
+                return OrbitL10n.fmt("Scheduled (%@)", cron)
+            }
+            if let seconds = parsed.durationSeconds {
+                let ms = Int64((seconds * 1000.0).rounded())
+                return OrbitL10n.fmt("Timer (%@)", OrbitFormatters.formatStageDuration(ms))
+            }
+            return OrbitL10n.tr("Armed timer")
+        }
+    }
+
+    static func localizedLiveStepLabel(
+        items: [FfiTimelineItem],
+        rawLiveLabel: String,
+        fallbackLiveLabel: String
+    ) -> String {
+        if !items.isEmpty {
+            let activeTail: FfiTimelineItem? = items.last(where: { item in
+                if case let .toolCall(_, _, status, _, _, _, descriptor, _, _) = item {
+                    return descriptor?.isRunning ?? (status == .running)
+                }
+                return false
+            }) ?? items.last
+
+            let isTimerTail: Bool = {
+                guard case let .toolCall(_, _, _, _, _, .generic(toolName, args), _, _, _)? = activeTail else {
+                    return false
+                }
+                return OrbitStageParityLogic.parseTimerToolCall(toolName: toolName, argumentsJson: args) != nil
+            }()
+
+            if !OrbitL10n.isEnglish || isTimerTail {
+                return buildLiveStepStatus(activeTail)
+            }
+        }
+
+        let trimmedRaw = rawLiveLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRaw.isEmpty {
+            return localizeKnownLiveFallback(trimmedRaw)
+        }
+        let trimmedFallback = fallbackLiveLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedFallback.isEmpty {
+            return localizeKnownLiveFallback(trimmedFallback)
+        }
+        return OrbitL10n.tr("Working…")
+    }
+
+    private static func buildLiveStepStatus(_ item: FfiTimelineItem?) -> String {
+        guard let item else { return OrbitL10n.tr("Working…") }
+        switch item {
+        case .assistantThinking:
+            return OrbitL10n.tr("Thinking…")
+        case let .toolCall(_, _, _, summaryTitle, _, detail, _, _, _):
+            switch detail {
+            case let .fileRead(path, _, _):
+                let name = OrbitStageParityLogic.basenameOfPath(path)
+                return name.isEmpty
+                    ? OrbitL10n.tr("Reading a file…")
+                    : OrbitL10n.fmt("Reading %@…", name)
+            case let .fileEdit(path, unifiedDiff):
+                let isCreate = OrbitStageParityLogic.isFileCreate(summaryTitle: summaryTitle, unifiedDiff: unifiedDiff)
+                let name = OrbitStageParityLogic.basenameOfPath(path)
+                if name.isEmpty {
+                    return isCreate ? OrbitL10n.tr("Creating a file…") : OrbitL10n.tr("Editing a file…")
+                }
+                return isCreate
+                    ? OrbitL10n.fmt("Creating %@…", name)
+                    : OrbitL10n.fmt("Editing %@…", name)
+            case let .search(query, _):
+                switch OrbitStageParityLogic.classifySearchTool(query: query, summaryTitle: summaryTitle) {
+                case .web:
+                    return "\(OrbitL10n.tr("Searching the web"))…"
+                case .glob:
+                    return "\(OrbitL10n.tr("Looking for files"))…"
+                case .grep:
+                    let cleanQ = query
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .split(whereSeparator: { $0.isWhitespace })
+                        .joined(separator: " ")
+                    if !cleanQ.isEmpty && cleanQ.count <= 28 {
+                        return OrbitL10n.fmt("Searching \"%@\"…", cleanQ)
+                    }
+                    return OrbitL10n.tr("Searching files…")
+                }
+            case let .shell(command, _, _, _):
+                let firstLine = command
+                    .components(separatedBy: .newlines)
+                    .map { line in
+                        line
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .split(whereSeparator: { $0.isWhitespace })
+                            .joined(separator: " ")
+                    }
+                    .first(where: { !$0.isEmpty }) ?? ""
+                guard !firstLine.isEmpty else {
+                    return OrbitL10n.tr("Running a command…")
+                }
+                var shortCmd = String(firstLine.prefix(36)).trimmingCharacters(in: .whitespaces)
+                if shortCmd.hasSuffix("…") {
+                    shortCmd.removeLast()
+                }
+                return OrbitL10n.fmt("Running %@…", shortCmd)
+            case let .subagent(_, role, _):
+                let cleanRole = role
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(whereSeparator: { $0.isWhitespace })
+                    .joined(separator: " ")
+                if !cleanRole.isEmpty && cleanRole.count <= 28 {
+                    return OrbitL10n.fmt("Running %@…", cleanRole)
+                }
+                return "\(OrbitL10n.tr("Running subagent"))…"
+            case let .generic(toolName, argumentsJson):
+                if let parsedTimer = OrbitStageParityLogic.parseTimerToolCall(toolName: toolName, argumentsJson: argumentsJson) {
+                    return formatTimerToolLabel(parsedTimer)
+                }
+                if let waitCount = OrbitStageParityLogic.parseWaitAgentsToolCall(toolName: toolName, argumentsJson: argumentsJson) {
+                    let base = waitCount <= 1
+                        ? OrbitL10n.tr("Waiting for subagent")
+                        : OrbitL10n.fmt("Waiting for %d subagents", waitCount)
+                    return "\(base)…"
+                }
+                let parsed = OrbitStageParityLogic.parseGenericToolName(toolName)
+                let trimmedTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let server = parsed.serverName, !server.isEmpty {
+                    return OrbitL10n.fmt("Using %@…", server)
+                }
+                if !trimmedTool.isEmpty && !parsed.displayLabel.isEmpty {
+                    return OrbitL10n.fmt("Using %@…", parsed.displayLabel)
+                }
+                return OrbitL10n.tr("Using a tool…")
+            }
+        default:
+            return OrbitL10n.tr("Working…")
+        }
+    }
+
+    private struct WorkToolCallInfo {
+        let status: FfiToolStatus
+        let summaryTitle: String
+        let detail: FfiToolCallDetail
+    }
+
+    static func summarizeWorkChunk(
+        items: [FfiTimelineItem],
+        thoughtDurationMs: Int64?
+    ) -> (label: String, labelIncludesFailure: Bool, includesDuration: Bool) {
+        var toolCalls: [WorkToolCallInfo] = []
+        var thoughtCount = 0
+        var narrationCount = 0
+        var permissionCount = 0
+        var questionCount = 0
+
+        for item in items {
+            switch item {
+            case .assistantThinking:
+                thoughtCount += 1
+            case let .assistantMessage(_, _, text, _, _, _):
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    narrationCount += 1
+                }
+            case .permissionRequest:
+                permissionCount += 1
+            case .questionRequest:
+                questionCount += 1
+            case let .toolCall(_, _, status, summaryTitle, _, detail, _, _, _):
+                toolCalls.append(WorkToolCallInfo(status: status, summaryTitle: summaryTitle, detail: detail))
+            default:
+                break
+            }
+        }
+
+        if toolCalls.isEmpty {
+            if thoughtCount > 0 {
+                let thought = OrbitFormatters.formatThoughtSummaryLabel(
+                    durationMs: thoughtDurationMs,
+                    thoughtCount: thoughtCount
+                )
+                return (thought.label, false, thought.includesDuration)
+            }
+            if questionCount > 0 {
+                let lbl = questionCount == 1
+                    ? OrbitL10n.tr("Asked a question")
+                    : OrbitL10n.fmt("Asked %d questions", questionCount)
+                return (lbl, false, false)
+            }
+            if permissionCount > 0 {
+                return (OrbitL10n.tr("Checked permissions"), false, false)
+            }
+            if narrationCount > 0 {
+                let lbl = narrationCount == 1
+                    ? OrbitL10n.fmt("%d note", narrationCount)
+                    : OrbitL10n.fmt("%d notes", narrationCount)
+                return (lbl, false, false)
+            }
+            return (OrbitL10n.tr("Completed steps"), false, false)
+        }
+
+        if toolCalls.count == 1 {
+            let single = summarizeSingleToolCall(toolCalls[0])
+            return (single.0, single.1, false)
+        }
+
+        var deniedCount = 0
+        var firstSeen: [String: Int] = [:]
+        var seenOrder = 0
+        func markSeen(_ key: String) {
+            if firstSeen[key] == nil {
+                firstSeen[key] = seenOrder
+                seenOrder += 1
+            }
+        }
+        func pushUnique(_ list: inout [String], _ value: String) {
+            if !list.contains(value) { list.append(value) }
+        }
+
+        var editedPaths: [String] = []
+        var editPathless = 0
+        var editCalls = 0
+        var createdPaths: [String] = []
+        var createPathless = 0
+        var createCalls = 0
+        var readPaths: [String] = []
+        var readPathless = 0
+        var readCalls = 0
+        var grepCount = 0
+        var globCount = 0
+        var webSearchCount = 0
+        var commandCount = 0
+        var subagentCount = 0
+        var mcpServers: [String] = []
+        var mcpCallCount = 0
+        var otherToolCount = 0
+
+        for tc in toolCalls {
+            if tc.status == .denied { deniedCount += 1 }
+            switch tc.detail {
+            case let .fileEdit(path, unifiedDiff):
+                let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+                if OrbitStageParityLogic.isFileCreate(summaryTitle: tc.summaryTitle, unifiedDiff: unifiedDiff) {
+                    markSeen("create")
+                    createCalls += 1
+                    if cleanPath.isEmpty { createPathless += 1 } else { pushUnique(&createdPaths, cleanPath) }
+                } else {
+                    markSeen("edit")
+                    editCalls += 1
+                    if cleanPath.isEmpty { editPathless += 1 } else { pushUnique(&editedPaths, cleanPath) }
+                }
+            case let .fileRead(path, _, _):
+                markSeen("explore")
+                readCalls += 1
+                let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleanPath.isEmpty { readPathless += 1 } else { pushUnique(&readPaths, cleanPath) }
+            case let .search(query, _):
+                switch OrbitStageParityLogic.classifySearchTool(query: query, summaryTitle: tc.summaryTitle) {
+                case .web:
+                    markSeen("search_web")
+                    webSearchCount += 1
+                case .glob:
+                    markSeen("explore")
+                    globCount += 1
+                case .grep:
+                    markSeen("explore")
+                    grepCount += 1
+                }
+            case .shell:
+                markSeen("shell")
+                commandCount += 1
+            case .subagent:
+                markSeen("subagent")
+                subagentCount += 1
+            case let .generic(toolName, _):
+                let parsed = OrbitStageParityLogic.parseGenericToolName(toolName)
+                if let server = parsed.serverName, !server.isEmpty {
+                    markSeen("mcp")
+                    mcpCallCount += 1
+                    pushUnique(&mcpServers, server)
+                } else {
+                    markSeen("other")
+                    otherToolCount += 1
+                }
+            }
+        }
+
+        if deniedCount == toolCalls.count {
+            return (OrbitL10n.tr("You declined"), true, false)
+        }
+
+        struct Bucket {
+            let label: String
+            let tier: Int
+            let rawCallCount: Int
+            let firstOrder: Int
+        }
+
+        let isSoleCategory = firstSeen.count == 1
+        var buckets: [Bucket] = []
+
+        let editedFileCount = editedPaths.count + editPathless
+        if editedFileCount > 0 {
+            let soleName = isSoleCategory && editedPaths.count == 1
+                ? OrbitStageParityLogic.basenameOfPath(editedPaths[0])
+                : ""
+            let lbl = !soleName.isEmpty
+                ? OrbitL10n.fmt("Edited %@", soleName)
+                : (editedFileCount == 1 ? OrbitL10n.tr("Edited a file") : OrbitL10n.tr("Edited files"))
+            buckets.append(Bucket(label: lbl, tier: 1, rawCallCount: editCalls, firstOrder: firstSeen["edit"] ?? 0))
+        }
+
+        let createdFileCount = createdPaths.count + createPathless
+        if createdFileCount > 0 {
+            let soleName = isSoleCategory && createdPaths.count == 1
+                ? OrbitStageParityLogic.basenameOfPath(createdPaths[0])
+                : ""
+            let lbl = !soleName.isEmpty
+                ? OrbitL10n.fmt("Created %@", soleName)
+                : (createdFileCount == 1 ? OrbitL10n.tr("Created a file") : OrbitL10n.tr("Created files"))
+            buckets.append(Bucket(label: lbl, tier: 1, rawCallCount: createCalls, firstOrder: firstSeen["create"] ?? 0))
+        }
+
+        if subagentCount > 0 {
+            let lbl = subagentCount == 1 ? OrbitL10n.tr("Ran an agent") : OrbitL10n.tr("Ran agents")
+            buckets.append(Bucket(label: lbl, tier: 2, rawCallCount: subagentCount, firstOrder: firstSeen["subagent"] ?? 0))
+        }
+
+        if !mcpServers.isEmpty {
+            let lbl = mcpServers.count == 1
+                ? OrbitL10n.fmt("Used %@ integration", mcpServers[0])
+                : OrbitL10n.tr("Used integrations")
+            buckets.append(Bucket(label: lbl, tier: 2, rawCallCount: mcpCallCount, firstOrder: firstSeen["mcp"] ?? 0))
+        }
+
+        let readFileCount = readPaths.count + readPathless
+        if readFileCount > 0 || grepCount > 0 || globCount > 0 {
+            let exploreCalls = readCalls + grepCount + globCount
+            let exploreLabel: String
+            if readFileCount > 0 {
+                let soleName = isSoleCategory && readPaths.count == 1 && grepCount == 0 && globCount == 0
+                    ? OrbitStageParityLogic.basenameOfPath(readPaths[0])
+                    : ""
+                if !soleName.isEmpty {
+                    exploreLabel = OrbitL10n.fmt("Read %@", soleName)
+                } else if readFileCount == 1 && grepCount == 0 && globCount == 0 {
+                    exploreLabel = OrbitL10n.tr("Read a file")
+                } else {
+                    exploreLabel = OrbitL10n.tr("Read files")
+                }
+            } else if grepCount > 0 {
+                exploreLabel = OrbitL10n.tr("Searched files")
+            } else {
+                exploreLabel = OrbitL10n.tr("Looked for files")
+            }
+            buckets.append(Bucket(label: exploreLabel, tier: 3, rawCallCount: exploreCalls, firstOrder: firstSeen["explore"] ?? 0))
+        }
+
+        if webSearchCount > 0 {
+            buckets.append(Bucket(label: OrbitL10n.tr("Searched the web"), tier: 3, rawCallCount: webSearchCount, firstOrder: firstSeen["search_web"] ?? 0))
+        }
+
+        if commandCount > 0 {
+            let lbl = commandCount == 1 ? OrbitL10n.tr("Ran a command") : OrbitL10n.tr("Ran commands")
+            buckets.append(Bucket(label: lbl, tier: 4, rawCallCount: commandCount, firstOrder: firstSeen["shell"] ?? 0))
+        }
+
+        if otherToolCount > 0 {
+            let lbl = otherToolCount == 1 ? OrbitL10n.tr("Used a tool") : OrbitL10n.tr("Used tools")
+            buckets.append(Bucket(label: lbl, tier: 4, rawCallCount: otherToolCount, firstOrder: firstSeen["other"] ?? 0))
+        }
+
+        buckets.sort { a, b in
+            if a.tier != b.tier { return a.tier < b.tier }
+            if a.rawCallCount != b.rawCallCount { return a.rawCallCount > b.rawCallCount }
+            return a.firstOrder < b.firstOrder
+        }
+
+        let isEnglish = OrbitL10n.isEnglish
+        let joined = buckets.enumerated().map { idx, bucket -> String in
+            if idx == 0 || !isEnglish || bucket.label.isEmpty {
+                return bucket.label
+            }
+            return bucket.label.prefix(1).lowercased() + bucket.label.dropFirst()
+        }.joined(separator: isEnglish ? ", " : "、")
+
+        return (joined.isEmpty ? OrbitL10n.tr("Used tools") : joined, false, false)
+    }
+
+    private static func summarizeSingleToolCall(_ tc: WorkToolCallInfo) -> (String, Bool) {
+        if tc.status == .denied {
+            if case .shell = tc.detail {
+                return (OrbitL10n.tr("Stopped running the command"), true)
+            }
+            return (OrbitL10n.tr("You declined"), true)
+        }
+        let failed = tc.status == .failed
+        func withFailed(_ base: String) -> (String, Bool) {
+            failed ? (OrbitL10n.fmt("%@ (failed)", base), true) : (base, false)
+        }
+
+        switch tc.detail {
+        case let .fileRead(path, _, _):
+            let name = OrbitStageParityLogic.basenameOfPath(path)
+            return withFailed(name.isEmpty ? OrbitL10n.tr("Read a file") : OrbitL10n.fmt("Read %@", name))
+        case let .fileEdit(path, unifiedDiff):
+            let isCreate = OrbitStageParityLogic.isFileCreate(summaryTitle: tc.summaryTitle, unifiedDiff: unifiedDiff)
+            let name = OrbitStageParityLogic.basenameOfPath(path)
+            if name.isEmpty {
+                return withFailed(isCreate ? OrbitL10n.tr("Created a file") : OrbitL10n.tr("Edited a file"))
+            }
+            return withFailed(isCreate ? OrbitL10n.fmt("Created %@", name) : OrbitL10n.fmt("Edited %@", name))
+        case let .search(query, _):
+            switch OrbitStageParityLogic.classifySearchTool(query: query, summaryTitle: tc.summaryTitle) {
+            case .web:
+                return failed ? (OrbitL10n.tr("Failed to search the web"), true) : (OrbitL10n.tr("Searched the web"), false)
+            case .glob:
+                return withFailed(OrbitL10n.tr("Looked for files"))
+            case .grep:
+                return withFailed(OrbitL10n.tr("Searched files"))
+            }
+        case .shell:
+            return failed ? (OrbitL10n.tr("Command failed"), true) : (OrbitL10n.tr("Ran a command"), false)
+        case .subagent:
+            return withFailed(OrbitL10n.tr("Ran an agent"))
+        case let .generic(toolName, argumentsJson):
+            if let parsedTimer = OrbitStageParityLogic.parseTimerToolCall(toolName: toolName, argumentsJson: argumentsJson) {
+                return withFailed(formatTimerToolLabel(parsedTimer))
+            }
+            if let waitCount = OrbitStageParityLogic.parseWaitAgentsToolCall(toolName: toolName, argumentsJson: argumentsJson) {
+                let lbl = failed
+                    ? OrbitL10n.tr("Subagent wait failed")
+                    : (waitCount <= 1
+                        ? OrbitL10n.tr("Waited for subagent")
+                        : OrbitL10n.fmt("Waited for %d subagents", waitCount))
+                return (lbl, failed)
+            }
+            let parsed = OrbitStageParityLogic.parseGenericToolName(toolName)
+            if let server = parsed.serverName, !server.isEmpty {
+                return withFailed(OrbitL10n.fmt("Used %@ integration", server))
+            }
+            if !parsed.displayLabel.isEmpty && parsed.displayLabel != "Tool" {
+                return withFailed(OrbitL10n.fmt("Used %@", parsed.displayLabel))
+            }
+            return failed ? (OrbitL10n.tr("Failed"), true) : (OrbitL10n.tr("Used a tool"), false)
+        }
+    }
+
+    /// Mirrors Desktop `describeToolStep`: consumes Rust core's precomputed descriptor verbatim in English
+    /// (except structured timer tools), and formats localized verbs/meta in non-English locales.
+    static func localizedToolStep(
+        status: FfiToolStatus,
+        isRunning: Bool,
+        isFailed: Bool,
+        isDenied: Bool,
+        summaryTitle: String,
+        detail: FfiToolCallDetail,
+        descriptor: FfiToolStepDescriptor?,
+        cwd: String
+    ) -> (verb: String, target: String, secondaryMeta: String?) {
+        if OrbitL10n.isEnglish, let descriptor, descriptor.iconKind != .timer {
+            return (descriptor.verb, descriptor.target, descriptor.secondaryMeta)
+        }
+
+        switch detail {
+        case let .fileRead(path, startLine, endLine):
+            let rel: String = {
+                if let dTarget = descriptor?.target, !dTarget.isEmpty, dTarget != "file" {
+                    return dTarget
+                }
+                let stripped = OrbitFormatters.stripWorkspacePrefix(path, cwd: cwd)
+                return stripped.isEmpty ? OrbitL10n.tr("stage.file", defaultValue: "file") : stripped
+            }()
+            let range: String? = {
+                if let s = startLine, let e = endLine, s > 0, e > 0 {
+                    return "L\(s)–\(e)"
+                }
+                if let s = startLine, s > 0 {
+                    return OrbitL10n.fmt("from L%d", Int(s))
+                }
+                return nil
+            }()
+            let verb: String
+            if isDenied {
+                verb = OrbitL10n.tr("Declined read")
+            } else if isFailed {
+                verb = OrbitL10n.tr("Couldn't read")
+            } else if isRunning {
+                verb = OrbitL10n.tr("Reading")
+            } else {
+                verb = OrbitL10n.tr("overview.fileActionRead", defaultValue: "Read")
+            }
+            return (verb, rel, range)
+
+        case let .fileEdit(path, unifiedDiff):
+            let isCreate = descriptor?.kind == .fileCreate
+                || OrbitStageParityLogic.isFileCreate(summaryTitle: summaryTitle, unifiedDiff: unifiedDiff)
+            let rel: String = {
+                if let dTarget = descriptor?.target, !dTarget.isEmpty, dTarget != "file" {
+                    return dTarget
+                }
+                let stripped = OrbitFormatters.stripWorkspacePrefix(path, cwd: cwd)
+                return stripped.isEmpty ? OrbitL10n.tr("stage.file", defaultValue: "file") : stripped
+            }()
+            let verb: String
+            if isDenied {
+                verb = OrbitL10n.tr("Declined edit")
+            } else if isFailed {
+                verb = isCreate ? OrbitL10n.tr("Failed to create") : OrbitL10n.tr("Failed to edit")
+            } else if isRunning {
+                verb = isCreate ? OrbitL10n.tr("Creating") : OrbitL10n.tr("Editing")
+            } else {
+                verb = isCreate
+                    ? OrbitL10n.tr("overview.fileActionCreated", defaultValue: "Created")
+                    : OrbitL10n.tr("overview.fileActionEdited", defaultValue: "Edited")
+            }
+            return (verb, rel, nil)
+
+        case let .search(query, scope):
+            let sub = OrbitStageParityLogic.classifySearchTool(query: query, summaryTitle: summaryTitle)
+            let verb: String
+            switch sub {
+            case .web:
+                verb = isFailed
+                    ? OrbitL10n.tr("Failed to search the web")
+                    : (isRunning ? OrbitL10n.tr("Searching the web") : OrbitL10n.tr("Searched the web"))
+            case .glob:
+                verb = isFailed
+                    ? OrbitL10n.tr("Failed to find files")
+                    : (isRunning ? OrbitL10n.tr("Looking for files") : OrbitL10n.tr("Looked for files"))
+            case .grep:
+                verb = isFailed
+                    ? OrbitL10n.tr("Search failed")
+                    : (isRunning ? OrbitL10n.tr("Searching") : OrbitL10n.tr("Searched"))
+            }
+            let scopeMeta: String? = {
+                guard let scope = scope?.trimmingCharacters(in: .whitespacesAndNewlines), !scope.isEmpty else {
+                    return nil
+                }
+                let rel = OrbitFormatters.stripWorkspacePrefix(scope, cwd: cwd)
+                return rel.isEmpty ? nil : OrbitL10n.fmt("in %@", rel)
+            }()
+            return (verb, query, scopeMeta)
+
+        case let .shell(command, _, _, _):
+            let verb: String
+            if isDenied {
+                verb = OrbitL10n.tr("Stopped running the command")
+            } else if isFailed {
+                verb = OrbitL10n.tr("Command failed")
+            } else if isRunning {
+                verb = OrbitL10n.tr("Running")
+            } else {
+                verb = OrbitL10n.tr("Ran")
+            }
+            let target = command.isEmpty ? OrbitL10n.tr("command") : command
+            return (verb, target, nil)
+
+        case let .subagent(_, role, promptPreview):
+            let verb: String
+            if isDenied {
+                verb = OrbitL10n.tr("Stopped subagent")
+            } else if isFailed {
+                verb = OrbitL10n.tr("Subagent failed")
+            } else if isRunning {
+                verb = OrbitL10n.tr("Running subagent")
+            } else {
+                verb = OrbitL10n.tr("Ran subagent")
+            }
+            let target = !role.isEmpty ? role : promptPreview
+            return (verb, target, nil)
+
+        case let .generic(toolName, argumentsJson):
+            if let waitCount = OrbitStageParityLogic.parseWaitAgentsToolCall(toolName: toolName, argumentsJson: argumentsJson) {
+                let verb: String
+                if isDenied {
+                    verb = OrbitL10n.tr("Canceled subagent wait")
+                } else if isFailed {
+                    verb = OrbitL10n.tr("Subagent wait failed")
+                } else if isRunning {
+                    verb = waitCount <= 1
+                        ? OrbitL10n.tr("Waiting for subagent")
+                        : OrbitL10n.fmt("Waiting for %d subagents", waitCount)
+                } else {
+                    verb = waitCount <= 1
+                        ? OrbitL10n.tr("Waited for subagent")
+                        : OrbitL10n.fmt("Waited for %d subagents", waitCount)
+                }
+                return (verb, "", nil)
+            }
+
+            if let parsedTimer = OrbitStageParityLogic.parseTimerToolCall(toolName: toolName, argumentsJson: argumentsJson) {
+                let base = formatTimerToolLabel(parsedTimer)
+                let verb: String
+                if isDenied {
+                    verb = OrbitL10n.fmt("Declined %@", base)
+                } else if isFailed {
+                    verb = OrbitL10n.fmt("%@ failed", base)
+                } else {
+                    verb = base
+                }
+                return (verb, "", nil)
+            }
+
+            let trimmedTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedToolKey = trimmedTool
+                .lowercased()
+                .replacingOccurrences(of: "default_api:", with: "")
+                .replacingOccurrences(of: "-", with: "_")
+            if normalizedToolKey == "update_steps"
+                || normalizedToolKey == "todowrite"
+                || normalizedToolKey == "todo_write"
+                || normalizedToolKey == "update_plan"
+                || summaryTitle.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("Run update steps") == .orderedSame {
+                let verb: String
+                if isDenied {
+                    verb = OrbitL10n.tr("Declined plan update")
+                } else if isFailed {
+                    verb = OrbitL10n.tr("Plan update failed")
+                } else if isRunning {
+                    verb = OrbitL10n.tr("Updating steps")
+                } else {
+                    verb = OrbitL10n.tr("Updated steps")
+                }
+                return (verb, "", nil)
+            }
+
+            let parsed = OrbitStageParityLogic.parseGenericToolName(toolName)
+            let rawTitle = summaryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let target: String = {
+                if !rawTitle.isEmpty,
+                   rawTitle.caseInsensitiveCompare(trimmedTool) != .orderedSame,
+                   rawTitle.caseInsensitiveCompare(parsed.displayLabel) != .orderedSame {
+                    return rawTitle
+                }
+                return ""
+            }()
+            let tool = trimmedTool.isEmpty ? OrbitL10n.tr("Tool") : parsed.displayLabel
+            let verb: String
+            if isDenied {
+                verb = OrbitL10n.fmt("Declined %@", tool)
+            } else if isFailed {
+                verb = OrbitL10n.fmt("%@ failed", tool)
+            } else {
+                verb = tool
+            }
+            return (verb, target, nil)
+        }
+    }
+
+    static func localizeCompactionLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return OrbitL10n.tr("Context compacted")
+        }
+        if trimmed == "Compacting context…" || trimmed == "Compacting context..." {
+            return OrbitL10n.tr("Compacting context…")
+        }
+        let prefixes: [(String, String)] = [
+            ("Context compacted for summary handoff on the next turn", OrbitL10n.tr("Context compacted for next turn")),
+            ("Context compacted automatically", OrbitL10n.tr("Context compacted automatically")),
+            ("Context compacted for next turn", OrbitL10n.tr("Context compacted for next turn")),
+            ("Context compacted", OrbitL10n.tr("Context compacted")),
+        ]
+        for (enPrefix, localized) in prefixes {
+            if trimmed == enPrefix {
+                return localized
+            }
+            if trimmed.hasPrefix(enPrefix) {
+                let rest = String(trimmed.dropFirst(enPrefix.count))
+                return "\(localized)\(rest)"
+            }
+        }
+        return trimmed
+    }
+
+    static func localizeWakeupLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return OrbitL10n.tr("Resumed")
+        }
+        switch trimmed {
+        case "Heartbeat wakeup":
+            return OrbitL10n.tr("Heartbeat wakeup")
+        case "Resumed from background task":
+            return OrbitL10n.tr("Resumed from background task")
+        default:
+            if trimmed.hasPrefix("Resumed from ") {
+                let source = String(trimmed.dropFirst("Resumed from ".count))
+                return OrbitL10n.fmt("Resumed from %@", OrbitL10n.tr(source))
+            }
+            return OrbitL10n.tr(trimmed)
+        }
+    }
+
+    private static func localizeKnownStatusWithEllipsis(_ raw: String) -> String {
+        let hasEllipsis = raw.hasSuffix("…")
+        let base = hasEllipsis ? String(raw.dropLast()) : raw
+        let localized = localizeWakeupLabel(base)
+        return localized.hasSuffix("…") ? localized : "\(localized)…"
+    }
+
+    private static func localizeKnownLiveFallback(_ raw: String) -> String {
+        switch raw {
+        case "Working…", "Working...":
+            return OrbitL10n.tr("Working…")
+        case "Thinking…", "Thinking...":
+            return OrbitL10n.tr("Thinking…")
+        case "Running a command…":
+            return OrbitL10n.tr("Running a command…")
+        case "Reading a file…":
+            return OrbitL10n.tr("Reading a file…")
+        case "Editing a file…":
+            return OrbitL10n.tr("Editing a file…")
+        case "Creating a file…":
+            return OrbitL10n.tr("Creating a file…")
+        case "Searching files…":
+            return OrbitL10n.tr("Searching files…")
+        case "Using a tool…":
+            return OrbitL10n.tr("Using a tool…")
+        default:
+            return raw
+        }
+    }
+
+    static func localizeKnownSummaryFallback(_ raw: String) -> String {
+        switch raw {
+        case "Worked":
+            return OrbitL10n.tr("Worked")
+        case "Completed steps":
+            return OrbitL10n.tr("Completed steps")
+        case "Thought about it":
+            return OrbitL10n.tr("Thought about it")
+        case "Thought process":
+            return OrbitL10n.tr("Thought process")
+        case "Ran a command":
+            return OrbitL10n.tr("Ran a command")
+        case "Ran commands":
+            return OrbitL10n.tr("Ran commands")
+        case "Read a file":
+            return OrbitL10n.tr("Read a file")
+        case "Read files":
+            return OrbitL10n.tr("Read files")
+        case "Edited a file":
+            return OrbitL10n.tr("Edited a file")
+        case "Edited files":
+            return OrbitL10n.tr("Edited files")
+        case "Created a file":
+            return OrbitL10n.tr("Created a file")
+        case "Created files":
+            return OrbitL10n.tr("Created files")
+        case "Searched files":
+            return OrbitL10n.tr("Searched files")
+        case "Searched the web":
+            return OrbitL10n.tr("Searched the web")
+        case "Looked for files":
+            return OrbitL10n.tr("Looked for files")
+        case "Ran an agent":
+            return OrbitL10n.tr("Ran an agent")
+        case "Ran agents":
+            return OrbitL10n.tr("Ran agents")
+        case "Used a tool":
+            return OrbitL10n.tr("Used a tool")
+        case "Used tools":
+            return OrbitL10n.tr("Used tools")
+        case "Used integrations":
+            return OrbitL10n.tr("Used integrations")
+        case "Checked permissions":
+            return OrbitL10n.tr("Checked permissions")
+        case "Asked a question":
+            return OrbitL10n.tr("Asked a question")
+        case "You declined":
+            return OrbitL10n.tr("You declined")
+        case "Command failed":
+            return OrbitL10n.tr("Command failed")
+        case "Stopped running the command":
+            return OrbitL10n.tr("Stopped running the command")
+        default:
+            return raw
+        }
     }
 }
 
@@ -531,40 +1490,95 @@ enum OrbitStageRowBuilder {
         stepDisplayMode: OrbitStepDisplayMode,
         isPersonalAgentSession: Bool
     ) -> [StageDisplayRow] {
+        let slices = flattenTurnRange(
+            turns: turns,
+            fromTurnIndex: 0,
+            isLatestTurnActive: isLatestTurnActive,
+            agentStatusLabel: agentStatusLabel,
+            hasLiveBackgroundTasks: hasLiveBackgroundTasks,
+            stepDisplayMode: stepDisplayMode,
+            isPersonalAgentSession: isPersonalAgentSession
+        )
+        let total = slices.reduce(0) { $0 + $1.count }
         var rows: [StageDisplayRow] = []
-        rows.reserveCapacity(turns.count * 4)
+        rows.reserveCapacity(total)
+        for slice in slices {
+            rows.append(contentsOf: slice)
+        }
+        return rows
+    }
+
+    static func firstStepBearingTurnKey(
+        in turns: [FfiStageTurn],
+        isPersonalAgentSession: Bool
+    ) -> String? {
+        turns.first(where: { turnHasSteps($0, isPersonalAgentSession: isPersonalAgentSession) })?.key
+    }
+
+    /// Flattens `turns[fromTurnIndex...]` into per-turn row slices so streaming tail updates
+    /// only re-flatten the mutated tail turn(s) while preserving identical row IDs & spacing.
+    static func flattenTurnRange(
+        turns: [FfiStageTurn],
+        fromTurnIndex: Int,
+        isLatestTurnActive: Bool,
+        agentStatusLabel: String?,
+        hasLiveBackgroundTasks: Bool,
+        stepDisplayMode: OrbitStepDisplayMode,
+        isPersonalAgentSession: Bool,
+        firstStepBearingTurnKeyOverride: String? = nil,
+        hasFirstStepBearingOverride: Bool = false,
+        hasPriorRows: Bool = false,
+        existingIdLookup: ((String) -> Bool)? = nil
+    ) -> [[StageDisplayRow]] {
+        let start = max(0, min(fromTurnIndex, turns.count))
+        guard start < turns.count else { return [] }
+
+        var slices: [[StageDisplayRow]] = []
+        slices.reserveCapacity(turns.count - start)
 
         let firstTurnKey = turns.first?.key
         let lastTurnKey = turns.last?.key
-        let firstStepBearingTurnKey = turns.first(where: { turnHasSteps($0, isPersonalAgentSession: isPersonalAgentSession) })?.key
+        let firstStepBearingTurnKey = hasFirstStepBearingOverride
+            ? firstStepBearingTurnKeyOverride
+            : Self.firstStepBearingTurnKey(in: turns, isPersonalAgentSession: isPersonalAgentSession)
 
         var seenIds: Set<String> = []
+        var anyEmittedYet = hasPriorRows
 
-        func appendRow(
-            baseId: String,
-            turn: FfiStageTurn,
-            spacing: StageDisplayRowSpacing,
-            kind: StageDisplayRowKind
-        ) {
-            var uniqueId = baseId
-            if seenIds.contains(uniqueId) {
-                var suffix = 2
-                while seenIds.contains("\(baseId)#\(suffix)") {
-                    suffix += 1
+        for turnOffset in start..<turns.count {
+            let turn = turns[turnOffset]
+            var turnRows: [StageDisplayRow] = []
+            turnRows.reserveCapacity(4)
+
+            func appendRow(
+                baseId: String,
+                turn: FfiStageTurn,
+                spacing: StageDisplayRowSpacing,
+                kind: StageDisplayRowKind
+            ) {
+                var uniqueId = baseId
+                let isTaken: (String) -> Bool = { candidate in
+                    seenIds.contains(candidate) || (existingIdLookup?(candidate) == true)
                 }
-                uniqueId = "\(baseId)#\(suffix)"
+                if isTaken(uniqueId) {
+                    var suffix = 2
+                    while isTaken("\(baseId)#\(suffix)") {
+                        suffix += 1
+                    }
+                    uniqueId = "\(baseId)#\(suffix)"
+                }
+                seenIds.insert(uniqueId)
+                let resolvedSpacing: StageDisplayRowSpacing = anyEmittedYet ? spacing : .compactGap
+                anyEmittedYet = true
+                turnRows.append(StageDisplayRow(
+                    id: uniqueId,
+                    turnKey: turn.key,
+                    turnAnchorSeq: turn.anchorSeq,
+                    spacing: resolvedSpacing,
+                    kind: kind
+                ))
             }
-            seenIds.insert(uniqueId)
-            rows.append(StageDisplayRow(
-                id: uniqueId,
-                turnKey: turn.key,
-                turnAnchorSeq: turn.anchorSeq,
-                spacing: rows.isEmpty ? .compactGap : spacing,
-                kind: kind
-            ))
-        }
 
-        for (turnOffset, turn) in turns.enumerated() {
             let isLastTurn = (turn.key == lastTurnKey)
             let isTurnActive = isLastTurn && isLatestTurnActive
             let isFirstTurn = (turn.key == firstTurnKey)
@@ -606,6 +1620,7 @@ enum OrbitStageRowBuilder {
                     spacing: nextTurnSpacing(.sectionGap),
                     kind: .compaction(label: OrbitL10n.tr("Context compacted"))
                 )
+                slices.append(turnRows)
                 continue
             }
 
@@ -701,13 +1716,15 @@ enum OrbitStageRowBuilder {
                     foldHint: turn.foldHint,
                     summaryUnrecoveredCount: turn.workCounts.unrecoveredFailureCount
                 )
+                let isWorkedFoldable = (turn.foldHint?.isWorkedOnlyFoldable ?? false) || workedFoldableFromSegments
                 let settled = OrbitStageFoldLogic.settledSummary(
+                    items: combinedWorkedSteps,
                     rawSummaryLabel: turn.workSummaryLabel,
                     itemCount: combinedWorkedSteps.count,
                     isThoughtOnly: isThoughtOnly,
                     thoughtDurationMs: turn.thoughtDurationMs,
                     effectiveWorkDurationMs: effectiveWorkMs,
-                    isWorkedOnlyFoldable: (turn.foldHint?.isWorkedOnlyFoldable ?? false) || workedFoldableFromSegments
+                    isWorkedOnlyFoldable: isWorkedFoldable
                 )
                 let summary = FfiWorkSummaryResult(
                     counts: turn.workCounts,
@@ -726,7 +1743,7 @@ enum OrbitStageRowBuilder {
                         items: combinedWorkedSteps,
                         summary: summary,
                         settledLabel: settled.label,
-                        settledDurationMs: (isThoughtOnly || settled.includesDuration) ? nil : effectiveWorkMs,
+                        settledDurationMs: nil,
                         labelIncludesDuration: settled.includesDuration,
                         unrecoveredFailureCount: unrecovered,
                         fallbackLiveLabel: turn.workSummaryLiveLabel,
@@ -807,6 +1824,7 @@ enum OrbitStageRowBuilder {
                             return effectiveWorkMs
                         }()
                         let settled = OrbitStageFoldLogic.settledSummary(
+                            items: items,
                             rawSummaryLabel: summary.label,
                             itemCount: items.count,
                             isThoughtOnly: isThoughtOnly,
@@ -823,7 +1841,7 @@ enum OrbitStageRowBuilder {
                                 items: items,
                                 summary: summary,
                                 settledLabel: settled.label,
-                                settledDurationMs: settled.includesDuration ? nil : combinedDurationMs,
+                                settledDurationMs: nil,
                                 labelIncludesDuration: settled.includesDuration,
                                 unrecoveredFailureCount: unrecovered,
                                 fallbackLiveLabel: turn.workSummaryLiveLabel,
@@ -902,7 +1920,7 @@ enum OrbitStageRowBuilder {
                             baseId: "compaction::\(cleanKey)",
                             turn: turn,
                             spacing: nextTurnSpacing(.sectionGap),
-                            kind: .compaction(label: label.isEmpty ? OrbitL10n.tr("Context compacted") : label)
+                            kind: .compaction(label: OrbitStageLocalization.localizeCompactionLabel(label))
                         )
 
                     case let .wakeup(segKey, label):
@@ -911,7 +1929,7 @@ enum OrbitStageRowBuilder {
                             baseId: "wakeup::\(cleanKey)",
                             turn: turn,
                             spacing: nextTurnSpacing(.sectionGap),
-                            kind: .wakeup(label: label.isEmpty ? OrbitL10n.tr("Resumed") : label)
+                            kind: .wakeup(label: OrbitStageLocalization.localizeWakeupLabel(label))
                         )
                     }
                 }
@@ -993,9 +2011,11 @@ enum OrbitStageRowBuilder {
                     )
                 )
             }
+
+            slices.append(turnRows)
         }
 
-        return rows
+        return slices
     }
 
     static func firstRowId(forTurnKey turnKey: String, in rows: [StageDisplayRow]) -> String? {
@@ -1232,35 +2252,12 @@ enum OrbitStageRowBuilder {
         agentStatusLabel: String?,
         hasLiveBackgroundTasks: Bool
     ) -> String? {
-        guard isTurnActive else { return nil }
-        if hasLiveBackgroundTasks || OrbitAgentLogic.isBackgroundWaitingStatusLabel(agentStatusLabel) {
-            return nil
-        }
-        if case let .wakeup(_, label)? = rawSegments.last,
-           OrbitAgentLogic.isWaitingWakeupLabel(label) {
-            return nil
-        }
-        let needsTrailing: Bool
-        switch rawSegments.last {
-        case .none:
-            needsTrailing = true
-        case let .assistantMessage(_, item):
-            if case let .assistantMessage(_, _, _, isMsgStreaming, _, _) = item {
-                needsTrailing = !isMsgStreaming
-            } else {
-                needsTrailing = true
-            }
-        case .agentMessage, .notice, .wakeup, .compaction:
-            needsTrailing = true
-        case .stepGroup:
-            needsTrailing = false
-        }
-        guard needsTrailing else { return nil }
-        let lowerStatus = (agentStatusLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lowerStatus.contains("think") {
-            return OrbitL10n.tr("Thinking…")
-        }
-        return OrbitL10n.tr("Working…")
+        OrbitStageLocalization.trailingActivityLabel(
+            rawSegments: rawSegments,
+            isTurnActive: isTurnActive,
+            agentStatusLabel: agentStatusLabel,
+            hasLiveBackgroundTasks: hasLiveBackgroundTasks
+        )
     }
 
     private static func resolveFooterReplyText(turn: FfiStageTurn) -> String? {
@@ -1619,6 +2616,7 @@ struct StageDisplayRowView: View, Equatable {
                     )
                 }
             )
+            .equatable()
 
         case let .diagram(kind, language, rawCode, lines, isStreaming):
             DiagramBlockView(
@@ -1658,7 +2656,8 @@ struct StageDisplayRowView: View, Equatable {
                         rawText: text,
                         blocks: blocks,
                         timestampMs: timestampMs,
-                        deliveryStatus: deliveryStatus
+                        deliveryStatus: deliveryStatus,
+                        onOpenImageGallery: onOpenImageGallery
                     )
                 } else if visibility != .hidden {
                     AgentMessageCardView(
@@ -1731,12 +2730,18 @@ struct StageDisplayRowView: View, Equatable {
             )
 
         case let .wakeup(label):
-            CompactionDividerView(label: label, icon: "arrow.triangle.2.circlepath")
-                .equatable()
+            CompactionDividerView(
+                label: OrbitStageLocalization.localizeWakeupLabel(label),
+                icon: OrbitStageParityLogic.wakeupSymbol
+            )
+            .equatable()
 
         case let .compaction(label):
-            CompactionDividerView(label: label, icon: "scissors")
-                .equatable()
+            CompactionDividerView(
+                label: OrbitStageLocalization.localizeCompactionLabel(label),
+                icon: OrbitStageParityLogic.compactionSymbol
+            )
+            .equatable()
 
         case let .trailingActivity(label, startedAtMs):
             InlineTrailingActivityView(
@@ -2159,9 +3164,201 @@ private struct ScopedStageFilePreviewSheet: View {
     }
 }
 
+// MARK: - Stage Live Activity Wave (Desktop `StageActivityWave` Parity)
+
+private struct OrbitActivityWaveButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.58 : 1.0)
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                value: configuration.isPressed
+            )
+    }
+}
+
+/// Quiet bottom-of-stream status line summarizing live background dependencies once the foreground
+/// turn is idle (or immediately when a subagent is awaiting approval), mirroring Desktop
+/// `StageActivityWave` with text-only GPU opacity shimmer and zero pill/border/dot chrome.
+struct StageActivityWaveView: View, Equatable {
+    let summary: OrbitStageActivitySummary
+    let isInteractive: Bool
+    var onTap: (() -> Void)? = nil
+
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    static func == (lhs: StageActivityWaveView, rhs: StageActivityWaveView) -> Bool {
+        lhs.summary == rhs.summary && lhs.isInteractive == rhs.isInteractive
+    }
+
+    static func localizedText(for part: OrbitStageActivityPart) -> String {
+        switch part.kind {
+        case .awaitingSubagents:
+            return part.count == 1
+                ? OrbitL10n.tr("1 subagent awaiting approval")
+                : OrbitL10n.fmt("%d subagents awaiting approval", part.count)
+        case .runningSubagents:
+            return part.count == 1
+                ? OrbitL10n.tr("1 subagent running")
+                : OrbitL10n.fmt("%d subagents running", part.count)
+        case .backgroundTasks:
+            return part.count == 1
+                ? OrbitL10n.tr("1 background task running")
+                : OrbitL10n.fmt("%d background tasks running", part.count)
+        case .timers:
+            return part.count == 1
+                ? OrbitL10n.tr("1 timer waiting")
+                : OrbitL10n.fmt("%d timers waiting", part.count)
+        case .goal:
+            return OrbitL10n.tr("Goal active")
+        }
+    }
+
+    private var accessibleLabelText: String {
+        let primary = summary.parts.map(Self.localizedText(for:)).joined(separator: " · ")
+        if let hint = summary.secondaryHint, !hint.isEmpty {
+            return "\(primary) · \(hint)"
+        }
+        return primary
+    }
+
+    private func concatenatedNormalPartsText(_ parts: [OrbitStageActivityPart], leadingSeparator: Bool) -> Text {
+        var result = leadingSeparator
+            ? Text(" · ").font(OrbitTypography.subhead(.regular)).foregroundColor(palette.fgMuted)
+            : Text("")
+        for (idx, part) in parts.enumerated() {
+            if idx > 0 {
+                result = result + Text(" · ")
+                    .font(OrbitTypography.subhead(.regular))
+                    .foregroundColor(palette.fgMuted)
+            }
+            result = result + Text(Self.localizedText(for: part))
+                .font(OrbitTypography.subhead(.regular).monospacedDigit())
+                .foregroundColor(palette.fgPrimary)
+        }
+        return result
+    }
+
+    private var wrappedAccessibilityText: Text {
+        var result = Text("")
+        for (idx, part) in summary.parts.enumerated() {
+            if idx > 0 {
+                result = result + Text(" · ")
+                    .font(OrbitTypography.subhead(.regular))
+                    .foregroundColor(palette.fgMuted)
+            }
+            if part.tone == .warning {
+                result = result + Text(Self.localizedText(for: part))
+                    .font(OrbitTypography.subhead(.medium).monospacedDigit())
+                    .foregroundColor(palette.warning)
+            } else {
+                result = result + Text(Self.localizedText(for: part))
+                    .font(OrbitTypography.subhead(.regular).monospacedDigit())
+                    .foregroundColor(palette.fgPrimary)
+            }
+        }
+        if let hint = summary.secondaryHint, !hint.isEmpty {
+            result = result + Text(" · ")
+                .font(OrbitTypography.subhead(.regular))
+                .foregroundColor(palette.fgMuted)
+                + Text(hint)
+                .font(OrbitTypography.subhead(.regular))
+                .foregroundColor(palette.fgMuted)
+        }
+        return result
+    }
+
+    @ViewBuilder
+    private var rowLabel: some View {
+        let warningParts = summary.parts.filter { $0.tone == .warning }
+        let normalParts = summary.parts.filter { $0.tone == .normal }
+
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                wrappedAccessibilityText
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .orbitStatusPulse(isActive: warningParts.isEmpty && !normalParts.isEmpty)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    if !warningParts.isEmpty {
+                        let warningText = warningParts.map(Self.localizedText(for:)).joined(separator: " · ")
+                        Text(warningText)
+                            .font(OrbitTypography.subhead(.medium).monospacedDigit())
+                            .foregroundStyle(palette.warning)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(2)
+                    }
+
+                    if !normalParts.isEmpty {
+                        concatenatedNormalPartsText(normalParts, leadingSeparator: !warningParts.isEmpty)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .orbitStatusPulse(isActive: true)
+                            .layoutPriority(1)
+                    }
+
+                    if let hint = summary.secondaryHint, !hint.isEmpty {
+                        (Text(" · ").foregroundColor(palette.fgMuted)
+                            + Text(hint).foregroundColor(palette.fgMuted))
+                            .font(OrbitTypography.subhead(.regular))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(0)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    var body: some View {
+        Group {
+            if isInteractive, let onTap {
+                Button(action: onTap) {
+                    rowLabel
+                }
+                .buttonStyle(OrbitActivityWaveButtonStyle())
+            } else {
+                rowLabel
+            }
+        }
+        .padding(.top, 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibleLabelText)
+        .accessibilityAddTraits(isInteractive && onTap != nil ? .isButton : .updatesFrequently)
+        .accessibilityIdentifier("orbit.stage.activityWave")
+    }
+}
+
 /// Reusable conversation stream viewport shared by secondary viewports (`SubagentInspectorSheet`)
 /// so subagents render with the exact same `OrbitStageRowBuilder.flatten` + `StageDisplayRowView`
 /// pipeline as the main `StreamStageView` (matching Desktop `SidePanelTurnList` / `SubagentTab`).
+private struct ScopedScrollPhaseObserverModifier: ViewModifier {
+    @Binding var isInteracting: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollPhaseChange { _, phase in
+                let interacting = phase == .interacting || phase == .decelerating
+                if isInteracting != interacting {
+                    isInteracting = interacting
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
 struct StageScopedConversationView: View {
     @ObservedObject var store: OrbitIosStore
     let scopeKey: String
@@ -2177,6 +3374,8 @@ struct StageScopedConversationView: View {
     let allowInterrupt: Bool
     let bottomInset: CGFloat
     var delegatedPromptContext: StageDelegatedPromptContext = .none
+    var activityWave: OrbitStageActivitySummary? = nil
+    var onTapActivityWave: (() -> Void)? = nil
     var onQuoteIntoSteer: ((String) -> Void)? = nil
     var onNavigateAgent: ((String, String) -> Void)? = nil
 
@@ -2184,8 +3383,11 @@ struct StageScopedConversationView: View {
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var isUserDragging: Bool = false
+    @State private var isScrollPhaseInteracting: Bool = false
     @State private var isBottomAnchorVisible: Bool = true
     @State private var wasPinnedToBottom: Bool = true
+    @State private var suppressAutoFollowUntilUptime: TimeInterval = 0
+    @State private var suppressAutoFollowIsExpansion: Bool = false
     @State private var imageGalleryPresentation: PromptImageGalleryPresentation? = nil
     @State private var filePreviewRequest: ScopedStageFilePreviewRequest? = nil
     @State private var cachedRows: [StageDisplayRow] = []
@@ -2256,16 +3458,57 @@ struct StageScopedConversationView: View {
                 } else {
                     store.selectAgent(hostId: hId, agentId: aId)
                 }
+            },
+            onManualDisclosureToggle: { expanding in
+                let window: TimeInterval = expanding ? 0.65 : 0.35
+                suppressAutoFollowUntilUptime = max(
+                    suppressAutoFollowUntilUptime,
+                    ProcessInfo.processInfo.systemUptime + window
+                )
+                if expanding {
+                    suppressAutoFollowIsExpansion = true
+                }
             }
         )
     }
 
+    private struct ScopedProjectionToken: Equatable {
+        let key: String
+        let turns: [FfiStageTurn]
+        let isLatestTurnActive: Bool
+        let agentStatusLabel: String?
+        let hasLiveBackgroundTasks: Bool
+        let stepDisplayMode: OrbitStepDisplayMode
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.key == rhs.key
+        }
+    }
+
+    private var currentProjectionToken: ScopedProjectionToken {
+        ScopedProjectionToken(
+            key: projectionKey,
+            turns: turns,
+            isLatestTurnActive: isLatestTurnActive,
+            agentStatusLabel: agentStatusLabel,
+            hasLiveBackgroundTasks: hasLiveBackgroundTasks,
+            stepDisplayMode: store.stepDisplayMode
+        )
+    }
+
     @MainActor
-    private func syncProjectionIfNeeded(force: Bool = false) {
-        let nextKey = projectionKey
-        if force || cachedProjectionKey != nextKey {
-            cachedRows = computeFlattenedRows()
-            cachedProjectionKey = nextKey
+    private func syncProjectionIfNeeded(using token: ScopedProjectionToken? = nil, force: Bool = false) {
+        let resolved = token ?? currentProjectionToken
+        if force || cachedProjectionKey != resolved.key {
+            cachedRows = OrbitStageRowBuilder.flatten(
+                turns: resolved.turns,
+                isLatestTurnActive: resolved.isLatestTurnActive,
+                agentStatusLabel: resolved.agentStatusLabel,
+                hasLiveBackgroundTasks: resolved.hasLiveBackgroundTasks,
+                stepDisplayMode: resolved.stepDisplayMode,
+                isPersonalAgentSession: false
+            )
+            cachedProjectionKey = resolved.key
         }
     }
 
@@ -2337,14 +3580,19 @@ struct StageScopedConversationView: View {
     }
 
     var body: some View {
-        let currentProjectionKey = projectionKey
+        let currentProjection = currentProjectionToken
         let currentPermissionsKey = permissionsKey
         let currentHostsKey = hostsKey
         let currentActionsKey = actionsScopeKey
-        let rows = cachedProjectionKey == currentProjectionKey ? cachedRows : computeFlattenedRows()
+        let rows = turns.isEmpty
+            ? []
+            : (cachedProjectionKey != currentProjection.key ? computeFlattenedRows() : cachedRows)
         let actions = (cachedActions != nil && cachedActionsScopeKey == currentActionsKey)
             ? (cachedActions ?? buildActions())
             : buildActions()
+        let disclosureHandler = OrbitManualDisclosureHandler(owner: actions) { [weak actions] expanding in
+            actions?.notifyManualDisclosureToggle(expanding: expanding)
+        }
         let pendingPermIds = cachedPermissionsKey == currentPermissionsKey
             ? cachedPendingPermissionIds
             : Set(currentPermissionsKey)
@@ -2387,18 +3635,41 @@ struct StageScopedConversationView: View {
                             .id(row.id)
                         }
 
+                        if let wave = activityWave {
+                            StageActivityWaveView(
+                                summary: wave,
+                                isInteractive: onTapActivityWave != nil,
+                                onTap: onTapActivityWave
+                            )
+                            .equatable()
+                            .id("scoped_stage_activity_wave")
+                            .transition(.opacity)
+                        }
+
                         Color.clear
                             .frame(height: max(OrbitSpacing.lg, bottomInset))
                             .id(bottomAnchorId)
                             .onAppear {
                                 isBottomAnchorVisible = true
-                                if !isUserDragging {
+                                if !isUserDragging && !isScrollPhaseInteracting {
                                     wasPinnedToBottom = true
                                 }
                             }
                             .onDisappear {
                                 isBottomAnchorVisible = false
-                                if isUserDragging {
+                                let isSuppressed = OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
+                                    nowUptime: ProcessInfo.processInfo.systemUptime,
+                                    suppressUntilUptime: suppressAutoFollowUntilUptime
+                                )
+                                if !isSuppressed {
+                                    suppressAutoFollowIsExpansion = false
+                                }
+                                if isUserDragging
+                                    || isScrollPhaseInteracting
+                                    || OrbitStageDisclosureScrollLogic.shouldReleaseBottomPin(
+                                        isSuppressedForExpansion: isSuppressed && suppressAutoFollowIsExpansion,
+                                        isNearBottom: false
+                                    ) {
                                     wasPinnedToBottom = false
                                 }
                             }
@@ -2406,6 +3677,8 @@ struct StageScopedConversationView: View {
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.top, OrbitSpacing.sm)
                 }
+                .environment(\.orbitManualDisclosureHandler, disclosureHandler)
+                .modifier(ScopedScrollPhaseObserverModifier(isInteracting: $isScrollPhaseInteracting))
                 .id(scopeKey)
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 6)
@@ -2438,11 +3711,14 @@ struct StageScopedConversationView: View {
                     initialScrollTask?.cancel()
                     initialScrollTask = nil
                 }
-                .onChange(of: currentProjectionKey) { _ in
-                    syncProjectionIfNeeded()
+                .onChange(of: currentProjection) { nextProjection in
+                    syncProjectionIfNeeded(using: nextProjection)
                 }
-                .onChange(of: currentPermissionsKey) { _ in
-                    syncPermissionsIfNeeded()
+                .onChange(of: currentPermissionsKey) { nextPermissions in
+                    if cachedPermissionsKey != nextPermissions {
+                        cachedPendingPermissionIds = Set(nextPermissions)
+                        cachedPermissionsKey = nextPermissions
+                    }
                 }
                 .onChange(of: currentHostsKey) { _ in
                     syncHostDisplayNamesIfNeeded()
@@ -2452,48 +3728,60 @@ struct StageScopedConversationView: View {
                 }
                 .onChange(of: scopeKey) { _ in
                     expansionStore.reset()
-                    syncProjectionIfNeeded(force: true)
-                    syncActionsIfNeeded(force: true)
+                    cachedProjectionKey = ""
+                    cachedActionsScopeKey = ""
+                    isScrollPhaseInteracting = false
+                    suppressAutoFollowUntilUptime = 0
+                    suppressAutoFollowIsExpansion = false
                     wasPinnedToBottom = true
                     isBottomAnchorVisible = true
                     scheduleInitialScroll(proxy: proxy)
                 }
                 .onChange(of: contentRevisionToken) { _ in
-                    guard wasPinnedToBottom, !isUserDragging else { return }
+                    let isSuppressed = OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
+                        nowUptime: ProcessInfo.processInfo.systemUptime,
+                        suppressUntilUptime: suppressAutoFollowUntilUptime
+                    )
+                    guard wasPinnedToBottom, !isUserDragging, !isScrollPhaseInteracting, !isSuppressed else { return }
+                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                }
+                .onChange(of: activityWave) { _ in
+                    let isSuppressed = OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
+                        nowUptime: ProcessInfo.processInfo.systemUptime,
+                        suppressUntilUptime: suppressAutoFollowUntilUptime
+                    )
+                    guard wasPinnedToBottom, !isUserDragging, !isScrollPhaseInteracting, !isSuppressed else { return }
                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                 }
                 .overlay(alignment: .bottom) {
-                    if !isBottomAnchorVisible && !rows.isEmpty {
-                        Button {
-                            OrbitHaptics.trigger(.light)
-                            wasPinnedToBottom = true
-                            OrbitMotion.withResolvedAnimation(OrbitMotion.overlay, reduceMotion: reduceMotion) {
-                                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                            }
-                        } label: {
-                            ZStack {
-                                if isLatestTurnActive {
-                                    OrbitSpinnerRingView(color: palette.fgMuted, size: 26)
+                    let showJumpButton = !isBottomAnchorVisible && !rows.isEmpty
+                    ZStack {
+                        if showJumpButton {
+                            StageJumpToBottomButton(
+                                isStreaming: isLatestTurnActive,
+                                reduceMotion: reduceMotion
+                            ) {
+                                OrbitHaptics.trigger(.light)
+                                suppressAutoFollowUntilUptime = 0
+                                suppressAutoFollowIsExpansion = false
+                                wasPinnedToBottom = true
+                                OrbitMotion.withResolvedAnimation(OrbitMotion.overlay, reduceMotion: reduceMotion) {
+                                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                                 }
-                                Image(systemName: "arrow.down")
-                                    .font(OrbitTypography.iconSmall)
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .accessibilityHidden(true)
                             }
-                            .frame(width: 36, height: 36)
-                            .orbitGlassSurface(
-                                in: Circle(),
-                                interactive: true,
-                                fallbackFill: palette.elevated,
-                                fallbackBorder: palette.borderDefault,
-                                fallbackShadowOpacity: palette.isDark ? 0.24 : 0.10
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .opacity.combined(with: .scale(scale: 0.88))
                             )
-                            .orbitHitTarget()
+                            .accessibilityLabel(OrbitL10n.tr("Scroll to latest"))
                         }
-                        .buttonStyle(.plain)
-                        .padding(.bottom, OrbitSpacing.xs)
-                        .accessibilityLabel(OrbitL10n.tr("Scroll to latest"))
                     }
+                    .padding(.bottom, OrbitSpacing.xs)
+                    .animation(
+                        OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                        value: showJumpButton
+                    )
                 }
             }
         }

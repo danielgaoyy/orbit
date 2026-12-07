@@ -563,6 +563,50 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
 
         try checkEqual(OrbitComposerLogic.mergeQueuedPrompts("First", "Second"), "First\n\nSecond")
         try checkEqual(OrbitComposerLogic.reorderQueueIds(["q1", "q2", "q3"], fromIndex: 2, toOffset: 0), ["q3", "q1", "q2"])
+        try checkEqual(OrbitComposerLogic.reorderQueueIds(["q1", "q2"], fromIndex: 0, toOffset: 2), ["q2", "q1"])
+        try checkEqual(OrbitComposerLogic.moveQueueIds(["q1", "q2"], fromIndex: 0, toIndex: 1), ["q2", "q1"])
+        try checkEqual(OrbitComposerLogic.moveQueueIds(["q1", "q2"], fromIndex: 1, toIndex: 0), ["q2", "q1"])
+        try checkEqual(OrbitComposerLogic.moveQueueIds(["q1", "q2", "q3"], fromIndex: 0, toIndex: 2), ["q2", "q3", "q1"])
+        try checkEqual(OrbitComposerLogic.moveQueueIds(["q1", "q2", "q3"], fromIndex: 2, toIndex: 0), ["q3", "q1", "q2"])
+        try checkEqual(OrbitComposerLogic.moveQueueIds(["q1", "q2"], fromIndex: 0, toIndex: 5), ["q1", "q2"])
+    }
+
+    func testQueueReorderLogicMidpointClampingAndNeighborOffsets() throws {
+        // Two equal rows (36pt + 2pt spacing => step 38, midpoint threshold 19)
+        let two = [36.0, 36.0]
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 0, translationY: 18.9, rowHeights: two), 0)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 0, translationY: 19.0, rowHeights: two), 1)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 1, translationY: -18.9, rowHeights: two), 1)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 1, translationY: -19.0, rowHeights: two), 0)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 0, translationY: -40.0, rowHeights: two), 0)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 1, translationY: 40.0, rowHeights: two), 1)
+
+        // Three variable-height rows (middle row expanded to 72pt => step 74, midpoint 37)
+        let three = [36.0, 72.0, 36.0]
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 0, translationY: 36.5, rowHeights: three), 0)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 0, translationY: 37.0, rowHeights: three), 1)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 0, translationY: 92.5, rowHeights: three), 1)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 0, translationY: 93.0, rowHeights: three), 2)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 2, translationY: -36.5, rowHeights: three), 2)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 2, translationY: -37.0, rowHeights: three), 1)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 2, translationY: -93.0, rowHeights: three), 0)
+
+        // Neighbor offsets when dragging row 0 (36pt) down to slot 2
+        try checkEqual(OrbitQueueReorderLogic.neighborOffsetY(forIndex: 0, fromIndex: 0, targetIndex: 2, draggedRowHeight: 36), 0)
+        try checkEqual(OrbitQueueReorderLogic.neighborOffsetY(forIndex: 1, fromIndex: 0, targetIndex: 2, draggedRowHeight: 36), -38)
+        try checkEqual(OrbitQueueReorderLogic.neighborOffsetY(forIndex: 2, fromIndex: 0, targetIndex: 2, draggedRowHeight: 36), -38)
+        // Neighbor offsets when dragging row 2 (36pt) up to slot 0
+        try checkEqual(OrbitQueueReorderLogic.neighborOffsetY(forIndex: 0, fromIndex: 2, targetIndex: 0, draggedRowHeight: 36), 38)
+        try checkEqual(OrbitQueueReorderLogic.neighborOffsetY(forIndex: 1, fromIndex: 2, targetIndex: 0, draggedRowHeight: 36), 38)
+        try checkEqual(OrbitQueueReorderLogic.neighborOffsetY(forIndex: 2, fromIndex: 2, targetIndex: 0, draggedRowHeight: 36), 0)
+
+        // Slot delta & overscroll clamping
+        try checkEqual(OrbitQueueReorderLogic.slotDeltaY(fromIndex: 0, targetIndex: 2, rowHeights: three), 112)
+        try checkEqual(OrbitQueueReorderLogic.slotDeltaY(fromIndex: 2, targetIndex: 0, rowHeights: three), -112)
+        try checkEqual(OrbitQueueReorderLogic.clampedTranslationY(fromIndex: 0, rawTranslationY: -100, rowHeights: two), -4)
+        try checkEqual(OrbitQueueReorderLogic.clampedTranslationY(fromIndex: 0, rawTranslationY: 200, rowHeights: two), 42)
+        try checkEqual(OrbitQueueReorderLogic.clampedTranslationY(fromIndex: 0, rawTranslationY: -100, rowHeights: two, overscrollAllowance: 6), -6)
+        try checkEqual(OrbitQueueReorderLogic.targetIndex(fromIndex: 0, translationY: 50, rowHeights: [36.0]), 0)
     }
 
     // MARK: 29-31 Sidebar & Navigation
@@ -585,10 +629,36 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
     }
 
     func testSidebarWorkspacePeerStripVisibility() throws {
+        // Standalone ungrouped single-agent threads must stay hidden (0px, Desktop parity),
+        // regardless of whether their default workspace title is localized or equals a project name.
         try checkFalse(OrbitSidebarLogic.shouldShowWorkspacePeerStrip(isExplicitCluster: false, peerCount: 1, groupTitle: "待归类"))
+        try checkFalse(OrbitSidebarLogic.shouldShowWorkspacePeerStrip(isExplicitCluster: false, peerCount: 1, groupTitle: "未分组"))
         try checkFalse(OrbitSidebarLogic.shouldShowWorkspacePeerStrip(isExplicitCluster: false, peerCount: 1, groupTitle: "Unassigned"))
+        try checkFalse(OrbitSidebarLogic.shouldShowWorkspacePeerStrip(isExplicitCluster: false, peerCount: 1, groupTitle: "orbit"))
         try checkTrue(OrbitSidebarLogic.shouldShowWorkspacePeerStrip(isExplicitCluster: false, peerCount: 2, groupTitle: "Unassigned"))
         try checkTrue(OrbitSidebarLogic.shouldShowWorkspacePeerStrip(isExplicitCluster: true, peerCount: 1, groupTitle: "UI Parity"))
+        try checkTrue(OrbitSidebarLogic.shouldShowWorkspacePeerStrip(isExplicitCluster: false, peerCount: 1, hasConflictWarning: true, groupTitle: "orbit"))
+
+        // Manual disclosure toggle suppresses content-size auto-scroll-to-bottom cleanly
+        try checkFalse(OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(nowUptime: 10.0, suppressUntilUptime: 0))
+        try checkTrue(OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(nowUptime: 10.2, suppressUntilUptime: 10.65))
+        try checkFalse(OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(nowUptime: 10.65, suppressUntilUptime: 10.65))
+        try checkTrue(OrbitStageDisclosureScrollLogic.shouldReleaseBottomPin(isSuppressedForExpansion: true, isNearBottom: false))
+        try checkFalse(OrbitStageDisclosureScrollLogic.shouldReleaseBottomPin(isSuppressedForExpansion: true, isNearBottom: true))
+        try checkFalse(OrbitStageDisclosureScrollLogic.shouldReleaseBottomPin(isSuppressedForExpansion: false, isNearBottom: false))
+
+        // Bottom flush check: normal, scrolled up, short conversation clamping, and unmaterialized blank guard
+        try checkTrue(OrbitStageDisclosureScrollLogic.isFlushAtBottom(contentHeight: 2000, boundsHeight: 600, topInset: 60, bottomInset: 100, offsetY: 1500, hasVisibleMountedRow: true))
+        try checkFalse(OrbitStageDisclosureScrollLogic.isFlushAtBottom(contentHeight: 2000, boundsHeight: 600, topInset: 60, bottomInset: 100, offsetY: 1500, hasVisibleMountedRow: false))
+        try checkFalse(OrbitStageDisclosureScrollLogic.isFlushAtBottom(contentHeight: 2000, boundsHeight: 600, topInset: 60, bottomInset: 100, offsetY: 1200, hasVisibleMountedRow: true))
+        try checkTrue(OrbitStageDisclosureScrollLogic.isFlushAtBottom(contentHeight: 220, boundsHeight: 600, topInset: 60, bottomInset: 100, offsetY: -60, hasVisibleMountedRow: true))
+        try checkFalse(OrbitStageDisclosureScrollLogic.isFlushAtBottom(contentHeight: 0, boundsHeight: 600, topInset: 60, bottomInset: 100, offsetY: -60, hasVisibleMountedRow: true))
+
+        // Scoped rewind request guard rejects mismatched or empty session scopes
+        try checkTrue(OrbitStageDisclosureScrollLogic.rewindScopeMatches(requestHostId: "h1", requestAgentId: "a1", activeHostId: "h1", activeAgentId: "a1"))
+        try checkFalse(OrbitStageDisclosureScrollLogic.rewindScopeMatches(requestHostId: "h1", requestAgentId: "a1", activeHostId: "h1", activeAgentId: "a2"))
+        try checkFalse(OrbitStageDisclosureScrollLogic.rewindScopeMatches(requestHostId: "h1", requestAgentId: "a1", activeHostId: "h2", activeAgentId: "a1"))
+        try checkFalse(OrbitStageDisclosureScrollLogic.rewindScopeMatches(requestHostId: nil, requestAgentId: "a1", activeHostId: nil, activeAgentId: "a1"))
     }
 
     // MARK: 32-34 Board, Time, Colors & Store Value Types
@@ -2388,6 +2458,657 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         )
         try checkEqual(OrbitPersonalAgentResolutionLogic.selectPrimary(from: []), nil)
     }
+
+    func testStageTrailingActivityResolutionMatchesDesktop() throws {
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: false,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Running",
+                lastSegment: .none
+            ),
+            nil
+        )
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: true,
+                agentStatusLabel: "Running",
+                lastSegment: .none
+            ),
+            nil
+        )
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Waiting for background task",
+                lastSegment: .assistantMessage(isStreaming: false)
+            ),
+            nil
+        )
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Running",
+                lastSegment: .stepGroup
+            ),
+            nil
+        )
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Running",
+                lastSegment: .assistantMessage(isStreaming: true)
+            ),
+            nil
+        )
+        // Brand-new turn before any segment arrives -> Working…
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Running",
+                lastSegment: .none
+            ),
+            .working
+        )
+        // Post-segment gap even when daemon statusLabel is "Working"/"Running" -> Thinking… (Desktop parity)
+        for seg: OrbitStageParityLogic.LastLiveSegmentKind in [
+            .assistantMessage(isStreaming: false),
+            .agentMessage,
+            .notice,
+            .compaction,
+            .wakeup(label: "Resumed from background task"),
+        ] {
+            try checkEqual(
+                OrbitStageParityLogic.resolveTrailingActivity(
+                    isTurnActive: true,
+                    hasLiveBackgroundTasks: false,
+                    agentStatusLabel: "Running",
+                    lastSegment: seg
+                ),
+                .thinking
+            )
+        }
+        // Waiting wakeup hides trailing indicator
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Running",
+                lastSegment: .wakeup(label: "Waiting for timer")
+            ),
+            nil
+        )
+        // Visible wakeup appends ellipsis once
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Running",
+                lastSegment: .wakeup(label: "Heartbeat wakeup")
+            ),
+            .customStatus("Heartbeat wakeup…")
+        )
+        // Waking agentStatusLabel surfaced unless it mentions background task
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Waking session",
+                lastSegment: .notice
+            ),
+            .customStatus("Waking session…")
+        )
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Waking background_task",
+                lastSegment: .notice
+            ),
+            .thinking
+        )
+    }
+
+    func testStageSemanticIconMappingMatchesDesktop() throws {
+        try checkEqual(OrbitStageParityLogic.thinkingSymbol, "brain")
+        try checkEqual(OrbitStageParityLogic.earlierStepsSymbol, "chevron.up.chevron.down")
+        try checkEqual(OrbitStageParityLogic.compactionSymbol, "arrow.down.and.line.horizontal.and.arrow.up")
+        try checkEqual(OrbitStageParityLogic.wakeupSymbol, "arrow.clockwise")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .fileRead), "doc.text")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .fileCreate), "doc.badge.plus")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .fileEdit), "pencil.line")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .searchFiles), "doc.text.magnifyingglass")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .searchText), "magnifyingglass")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .web), "globe")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .shell), "terminal")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .subagent), "arrow.triangle.branch")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .message), "text.bubble")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .timer), "timer")
+        try checkEqual(OrbitStageParityLogic.sfSymbolName(for: .generic), "wrench")
+    }
+
+    func testStageToolClassificationAndParsing() throws {
+        try checkEqual(
+            OrbitStageParityLogic.classifySearchTool(query: "https://apple.com", summaryTitle: "Search"),
+            .web
+        )
+        try checkEqual(
+            OrbitStageParityLogic.classifySearchTool(query: "**/*.swift", summaryTitle: "Search"),
+            .glob
+        )
+        try checkEqual(
+            OrbitStageParityLogic.classifySearchTool(query: "OrbitL10n", summaryTitle: "Grep"),
+            .grep
+        )
+        try checkTrue(OrbitStageParityLogic.isFileCreate(summaryTitle: "Create Foo.swift", unifiedDiff: nil))
+        try checkTrue(OrbitStageParityLogic.isFileCreate(summaryTitle: "Edit Foo.swift", unifiedDiff: "--- /dev/null\n+++ b/Foo.swift"))
+        try checkFalse(OrbitStageParityLogic.isFileCreate(summaryTitle: "Edit Foo.swift", unifiedDiff: "--- a/Foo.swift\n+++ b/Foo.swift"))
+
+        try checkEqual(OrbitStageParityLogic.classifyGenericSubagentTool("invoke_subagent"), .dispatch)
+        try checkEqual(OrbitStageParityLogic.classifyGenericSubagentTool("mcp_orbit_spawn_workspace_peer"), .dispatch)
+        try checkEqual(OrbitStageParityLogic.classifyGenericSubagentTool("mcp_orbit_message_peer"), .message)
+        try checkEqual(OrbitStageParityLogic.classifyGenericSubagentTool("send_message"), .message)
+        try checkEqual(OrbitStageParityLogic.classifyGenericSubagentTool("read_file"), nil)
+
+        let timer = OrbitStageParityLogic.parseTimerToolCall(
+            toolName: "mcp_orbit_orbit_timer",
+            argumentsJson: #"{"action":"create","duration_seconds":90}"#
+        )
+        try checkEqual(timer?.action, .create)
+        try checkEqual(timer?.durationSeconds, 90)
+        let cronTimer = OrbitStageParityLogic.parseTimerToolCall(
+            toolName: "schedule",
+            argumentsJson: #"{"CronExpression":"*/5 * * * *"}"#
+        )
+        try checkEqual(cronTimer?.cronExpression, "*/5 * * * *")
+
+        try checkEqual(
+            OrbitStageParityLogic.parseWaitAgentsToolCall(
+                toolName: "mcp_orbit_orbit_agent",
+                argumentsJson: #"{"action":"wait","agent_ids":["a1","a2","a3"]}"#
+            ),
+            3
+        )
+        try checkEqual(
+            OrbitStageParityLogic.parseWaitAgentsToolCall(
+                toolName: "mcp_orbit_orbit_agent",
+                argumentsJson: #"{"action":"status"}"#
+            ),
+            nil
+        )
+
+        let mcp = OrbitStageParityLogic.parseGenericToolName("mcp__github__list_pull_requests")
+        try checkEqual(mcp.serverName, "Github")
+        try checkEqual(mcp.displayLabel, "Github: list pull requests")
+
+        let dur1 = OrbitStageParityLogic.resolvedStageDurationParts(400)
+        try checkEqual(dur1.seconds, 1)
+        let dur2 = OrbitStageParityLogic.resolvedStageDurationParts(72_000)
+        try checkEqual(dur2.minutes, 1)
+        try checkEqual(dur2.seconds, 12)
+        let dur3 = OrbitStageParityLogic.resolvedStageDurationParts(3_900_000)
+        try checkEqual(dur3.hours, 1)
+        try checkEqual(dur3.minutes, 5)
+    }
+
+    func testComposerDraftSyncClearConvergenceAndOfflineProtection() throws {
+        // Normalization handles CRLF/CR and outer whitespace
+        try checkEqual(
+            OrbitComposerDraftSyncLogic.normalizedComparableText("  你好\r\n世界  \n"),
+            "你好\n世界"
+        )
+
+        // 1. Live remote prompt matching remote-synced draft clears immediately
+        try checkTrue(
+            OrbitComposerDraftSyncLogic.shouldClearDraftMatchingSubmittedPrompt(
+                draftText: "请帮我检查同步逻辑",
+                submittedCandidates: ["请帮我检查同步逻辑"],
+                isNewlyObservedPrompt: true,
+                isFromRemote: true,
+                wasLocallyEditedInSession: false,
+                isRemoteDraftAbsentOnOnlineHost: false
+            )
+        )
+
+        // 2. Typed locally on iOS, mirrored to Desktop, then submitted on Desktop (remote draft now absent) -> clears
+        try checkTrue(
+            OrbitComposerDraftSyncLogic.shouldClearDraftMatchingSubmittedPrompt(
+                draftText: "继续\n",
+                submittedCandidates: ["继续"],
+                isNewlyObservedPrompt: true,
+                isFromRemote: false,
+                wasLocallyEditedInSession: true,
+                isRemoteDraftAbsentOnOnlineHost: true
+            )
+        )
+
+        // 3. Re-typing the exact same text ("继续") AFTER the previous prompt was already seen -> NEVER cleared
+        try checkFalse(
+            OrbitComposerDraftSyncLogic.shouldClearDraftMatchingSubmittedPrompt(
+                draftText: "继续",
+                submittedCandidates: ["继续"],
+                isNewlyObservedPrompt: false,
+                isFromRemote: false,
+                wasLocallyEditedInSession: true,
+                isRemoteDraftAbsentOnOnlineHost: true
+            )
+        )
+
+        // 4. Cold-start legacy persisted draft matching last sent prompt while daemon has no draft -> clears
+        try checkTrue(
+            OrbitComposerDraftSyncLogic.shouldClearDraftMatchingSubmittedPrompt(
+                draftText: "iOS 文案对齐",
+                submittedCandidates: ["iOS 文案对齐"],
+                isNewlyObservedPrompt: false,
+                isFromRemote: false,
+                wasLocallyEditedInSession: false,
+                isRemoteDraftAbsentOnOnlineHost: true
+            )
+        )
+
+        // 5. Non-matching draft text is never cleared by a submitted prompt
+        try checkFalse(
+            OrbitComposerDraftSyncLogic.shouldClearDraftMatchingSubmittedPrompt(
+                draftText: "下一条未发送草稿",
+                submittedCandidates: ["上一条已发送消息"],
+                isNewlyObservedPrompt: true,
+                isFromRemote: true,
+                wasLocallyEditedInSession: false,
+                isRemoteDraftAbsentOnOnlineHost: true
+            )
+        )
+
+        // 6. Missing remote draft reconciliation clears remote-origin / previously-synced drafts on online host
+        try checkTrue(
+            OrbitComposerDraftSyncLogic.shouldClearMissingRemoteDraft(
+                isHostOnlineWithDraftSync: true,
+                isDraftFromRemote: true,
+                wasPreviouslyInRemoteSnapshot: false,
+                wasLocallyEditedInSession: false
+            )
+        )
+        try checkTrue(
+            OrbitComposerDraftSyncLogic.shouldClearMissingRemoteDraft(
+                isHostOnlineWithDraftSync: true,
+                isDraftFromRemote: false,
+                wasPreviouslyInRemoteSnapshot: true,
+                wasLocallyEditedInSession: false
+            )
+        )
+
+        // 7. Genuinely local offline draft is NEVER wiped on reconnect or while offline
+        try checkFalse(
+            OrbitComposerDraftSyncLogic.shouldClearMissingRemoteDraft(
+                isHostOnlineWithDraftSync: true,
+                isDraftFromRemote: false,
+                wasPreviouslyInRemoteSnapshot: false,
+                wasLocallyEditedInSession: true
+            )
+        )
+        try checkFalse(
+            OrbitComposerDraftSyncLogic.shouldClearMissingRemoteDraft(
+                isHostOnlineWithDraftSync: false,
+                isDraftFromRemote: true,
+                wasPreviouslyInRemoteSnapshot: true,
+                wasLocallyEditedInSession: false
+            )
+        )
+    }
+
+    func testInlineCodePillWrappingAndCopyNormalization() throws {
+        // Short single-line code/math tokens with spaces stay intact via NBSP.
+        try checkEqual(OrbitInlineCodeTextLogic.displayText(forInlinePill: "< -2pt"), "<\u{00A0}-2pt")
+        try checkEqual(OrbitInlineCodeTextLogic.displayText(forInlinePill: "<30 s"), "<30\u{00A0}s")
+        try checkEqual(OrbitInlineCodeTextLogic.displayText(forInlinePill: "git status"), "git\u{00A0}status")
+        try checkEqual(OrbitInlineCodeTextLogic.displayText(forInlinePill: "150ms"), "150ms")
+
+        // Long commands (>24 UTF-16 chars), multi-line spans, tabs, and whitespace-only spans stay breakable.
+        let longCmd = "cargo clippy --workspace --all-targets"
+        try checkEqual(OrbitInlineCodeTextLogic.displayText(forInlinePill: longCmd), longCmd)
+        try checkEqual(OrbitInlineCodeTextLogic.displayText(forInlinePill: "a b\nc d"), "a b\nc d")
+        try checkEqual(OrbitInlineCodeTextLogic.displayText(forInlinePill: "a\tb"), "a\tb")
+        try checkEqual(OrbitInlineCodeTextLogic.displayText(forInlinePill: "   "), "   ")
+
+        // Copying/quoting restores ASCII spaces only inside `.orbitInlinePill` runs, preserving prose NBSP.
+        let attributed = NSMutableAttributedString(string: "prose\u{00A0}keep (")
+        attributed.append(NSAttributedString(
+            string: OrbitInlineCodeTextLogic.displayText(forInlinePill: "< -2pt"),
+            attributes: [OrbitInlineCodeTextLogic.attributeKey: true]
+        ))
+        attributed.append(NSAttributedString(string: ") end"))
+
+        let full = OrbitInlineCodeTextLogic.plainTextNormalizingInlinePills(
+            in: attributed,
+            range: NSRange(location: 0, length: attributed.length)
+        )
+        try checkEqual(full, "prose\u{00A0}keep (< -2pt) end")
+
+        let pillOnly = OrbitInlineCodeTextLogic.plainTextNormalizingInlinePills(
+            in: attributed,
+            range: NSRange(location: 12, length: 6)
+        )
+        try checkEqual(pillOnly, "< -2pt")
+
+        let clampedEmpty = OrbitInlineCodeTextLogic.plainTextNormalizingInlinePills(
+            in: attributed,
+            range: NSRange(location: 999, length: 5)
+        )
+        try checkEqual(clampedEmpty, "")
+    }
+
+    func testScrollScrubDetectionVelocityAndPrefetchDeferral() throws {
+        // Native scrollbar thumb scrub: interacting/dragging without panGestureRecognizer active.
+        try checkTrue(OrbitScrollScrubLogic.isIndicatorScrubbing(
+            isDragging: true, isTracking: true, isPhaseInteracting: true, isPanGestureActive: false
+        ))
+        try checkTrue(OrbitScrollScrubLogic.isIndicatorScrubbing(
+            isDragging: false, isTracking: false, isPhaseInteracting: true, isPanGestureActive: false
+        ))
+        // Normal content pan: panGestureRecognizer IS active -> not an indicator scrub.
+        try checkFalse(OrbitScrollScrubLogic.isIndicatorScrubbing(
+            isDragging: true, isTracking: true, isPhaseInteracting: true, isPanGestureActive: true
+        ))
+        // Normal flick deceleration or idle: none of dragging/tracking/phaseInteracting are active.
+        try checkFalse(OrbitScrollScrubLogic.isIndicatorScrubbing(
+            isDragging: false, isTracking: false, isPhaseInteracting: false, isPanGestureActive: false
+        ))
+
+        // Exponentially smoothed speed resets after >180ms pause and clamps spikes.
+        let s1 = OrbitScrollScrubLogic.smoothedSpeedPtsPerSec(deltaY: -40, deltaTime: 0.016, previousSpeed: 0)
+        try checkEqual(Int(s1.rounded()), 1500) // 0.6 * (40 / 0.016)
+        let s2 = OrbitScrollScrubLogic.smoothedSpeedPtsPerSec(deltaY: -40, deltaTime: 0.016, previousSpeed: s1)
+        try checkEqual(Int(s2.rounded()), 2100) // 0.4 * 1500 + 0.6 * 2500
+        let sAfterPause = OrbitScrollScrubLogic.smoothedSpeedPtsPerSec(deltaY: -20, deltaTime: 0.5, previousSpeed: 4000)
+        try checkEqual(Int(sAfterPause.rounded()), 40)
+
+        // Defer top prefetch on indicator scrub OR speed > 1800 pt/s.
+        try checkTrue(OrbitScrollScrubLogic.shouldDeferTopPrefetch(speedPtsPerSec: 120, isIndicatorScrubbing: true))
+        try checkTrue(OrbitScrollScrubLogic.shouldDeferTopPrefetch(speedPtsPerSec: 2200, isIndicatorScrubbing: false))
+        try checkFalse(OrbitScrollScrubLogic.shouldDeferTopPrefetch(speedPtsPerSec: 900, isIndicatorScrubbing: false))
+
+        // Flush deferred prefetch only once near top (>= -2 && <= viewport), settled, not PTR, not scrubbing.
+        try checkTrue(OrbitScrollScrubLogic.shouldFlushDeferredTopPrefetch(
+            offsetFromTop: 120, viewportHeight: 700, isPullToRefreshActive: false, isIndicatorScrubbing: false, speedPtsPerSec: 400
+        ))
+        try checkFalse(OrbitScrollScrubLogic.shouldFlushDeferredTopPrefetch(
+            offsetFromTop: 120, viewportHeight: 700, isPullToRefreshActive: false, isIndicatorScrubbing: true, speedPtsPerSec: 0
+        ))
+        try checkFalse(OrbitScrollScrubLogic.shouldFlushDeferredTopPrefetch(
+            offsetFromTop: 120, viewportHeight: 700, isPullToRefreshActive: false, isIndicatorScrubbing: false, speedPtsPerSec: 1500
+        ))
+        try checkFalse(OrbitScrollScrubLogic.shouldFlushDeferredTopPrefetch(
+            offsetFromTop: -12, viewportHeight: 700, isPullToRefreshActive: false, isIndicatorScrubbing: false, speedPtsPerSec: 0
+        ))
+        try checkFalse(OrbitScrollScrubLogic.shouldFlushDeferredTopPrefetch(
+            offsetFromTop: 820, viewportHeight: 700, isPullToRefreshActive: false, isIndicatorScrubbing: false, speedPtsPerSec: 0
+        ))
+        try checkFalse(OrbitScrollScrubLogic.shouldFlushDeferredTopPrefetch(
+            offsetFromTop: 40, viewportHeight: 700, isPullToRefreshActive: true, isIndicatorScrubbing: false, speedPtsPerSec: 0
+        ))
+
+        try checkTrue(OrbitScrollScrubLogic.shouldSkipPrependOffsetWrite(isIndicatorScrubbing: true))
+        try checkFalse(OrbitScrollScrubLogic.shouldSkipPrependOffsetWrite(isIndicatorScrubbing: false))
+    }
+
+    func testStageActivityWaveSummarizationMatchesDesktop() throws {
+        // 1. Idle returns nil (zero chrome).
+        try checkEqual(
+            OrbitStageActivityWaveLogic.summarize(
+                OrbitStageActivityInput(
+                    runningSubagentsCount: 0,
+                    awaitingSubagentsCount: 0,
+                    runningBackgroundTasks: [],
+                    armedTimersCount: 0,
+                    hasActiveGoal: false
+                )
+            ),
+            nil
+        )
+
+        // 2. Priority order & warning tone: awaiting -> running -> background tasks -> timers.
+        let combined = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 2,
+                awaitingSubagentsCount: 1,
+                runningBackgroundTasks: [
+                    OrbitStageActivityBackgroundTask(id: "bg-1", kind: .shell, title: "cargo test"),
+                ],
+                armedTimersCount: 0,
+                hasActiveGoal: true
+            )
+        )
+        try checkEqual(combined?.tone, .warning)
+        try checkEqual(combined?.primarySection, .subagents)
+        try checkEqual(combined?.secondaryHint, nil)
+        try checkEqual(
+            combined?.parts,
+            [
+                OrbitStageActivityPart(kind: .awaitingSubagents, count: 1, tone: .warning),
+                OrbitStageActivityPart(kind: .runningSubagents, count: 2, tone: .normal),
+                OrbitStageActivityPart(kind: .backgroundTasks, count: 1, tone: .normal),
+            ]
+        )
+
+        // 3. Single background task secondary hint: title preferred, command whitespace collapsed, 60-char ellipsis.
+        let singleTitle = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 0,
+                awaitingSubagentsCount: 0,
+                runningBackgroundTasks: [
+                    OrbitStageActivityBackgroundTask(id: "bg-1", kind: .shell, title: "Run test suite", command: "cargo test"),
+                ],
+                armedTimersCount: 0,
+                hasActiveGoal: false
+            )
+        )
+        try checkEqual(singleTitle?.secondaryHint, "Run test suite")
+        try checkEqual(singleTitle?.primarySection, .tasks)
+
+        let singleCmd = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 0,
+                awaitingSubagentsCount: 0,
+                runningBackgroundTasks: [
+                    OrbitStageActivityBackgroundTask(id: "bg-2", kind: .shell, title: "  ", command: "npm   run\n build"),
+                ],
+                armedTimersCount: 0,
+                hasActiveGoal: false
+            )
+        )
+        try checkEqual(singleCmd?.secondaryHint, "npm run build")
+
+        let longTitle = String(repeating: "a", count: 55) + " bbbbbbbbbb"
+        let truncated = OrbitStageActivityWaveLogic.formatConciseTaskHint(
+            OrbitStageActivityBackgroundTask(id: "bg-3", kind: .shell, title: longTitle)
+        )
+        try checkEqual(truncated?.count, 60)
+        try checkTrue(truncated?.hasSuffix("…") == true)
+
+        let pluralTasks = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 0,
+                awaitingSubagentsCount: 0,
+                runningBackgroundTasks: [
+                    OrbitStageActivityBackgroundTask(id: "bg-1", kind: .shell, title: "Build client"),
+                    OrbitStageActivityBackgroundTask(id: "bg-2", kind: .shell, title: "Watch logs"),
+                ],
+                armedTimersCount: 0,
+                hasActiveGoal: false
+            )
+        )
+        try checkEqual(pluralTasks?.parts, [OrbitStageActivityPart(kind: .backgroundTasks, count: 2, tone: .normal)])
+        try checkEqual(pluralTasks?.secondaryHint, nil)
+
+        // 4. Standalone goal only appears when idle and no other async dependencies exist.
+        let goalOnly = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 0,
+                awaitingSubagentsCount: 0,
+                runningBackgroundTasks: [],
+                armedTimersCount: 0,
+                hasActiveGoal: true,
+                isForegroundRunning: false
+            )
+        )
+        try checkEqual(goalOnly?.parts, [OrbitStageActivityPart(kind: .goal, count: 1, tone: .normal)])
+        try checkEqual(goalOnly?.primarySection, .goals)
+
+        let timerBeatsGoal = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 0,
+                awaitingSubagentsCount: 0,
+                runningBackgroundTasks: [],
+                armedTimersCount: 1,
+                hasActiveGoal: true,
+                isForegroundRunning: false
+            )
+        )
+        try checkEqual(timerBeatsGoal?.parts, [OrbitStageActivityPart(kind: .timers, count: 1, tone: .normal)])
+        try checkEqual(timerBeatsGoal?.primarySection, .goals)
+
+        // 5. Foreground suppression hides non-blocking items, but awaiting-permission subagents ALWAYS surface.
+        try checkEqual(
+            OrbitStageActivityWaveLogic.summarize(
+                OrbitStageActivityInput(
+                    runningSubagentsCount: 2,
+                    awaitingSubagentsCount: 0,
+                    runningBackgroundTasks: [OrbitStageActivityBackgroundTask(id: "bg-1", kind: .shell, title: "dev server")],
+                    armedTimersCount: 2,
+                    hasActiveGoal: true,
+                    isForegroundRunning: true
+                )
+            ),
+            nil
+        )
+        let awaitingDuringStreaming = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 2,
+                awaitingSubagentsCount: 1,
+                runningBackgroundTasks: [OrbitStageActivityBackgroundTask(id: "bg-1", kind: .shell, title: "dev server")],
+                armedTimersCount: 2,
+                hasActiveGoal: true,
+                isForegroundRunning: true
+            )
+        )
+        try checkEqual(
+            awaitingDuringStreaming?.parts,
+            [OrbitStageActivityPart(kind: .awaitingSubagents, count: 1, tone: .warning)]
+        )
+        try checkEqual(awaitingDuringStreaming?.tone, .warning)
+        try checkEqual(awaitingDuringStreaming?.secondaryHint, nil)
+    }
+
+    func testStageActivityWaveTimerMergingAndSubagentDeduplication() throws {
+        // UniFFI wakeup mapping separates synthetic `wakeup:*` summaries from concrete schedule timers.
+        try checkEqual(OrbitStageActivityWaveLogic.mapFfiWakeupTaskKind(id: "wakeup:ag_1"), .wakeup)
+        try checkEqual(OrbitStageActivityWaveLogic.mapFfiWakeupTaskKind(id: "bg:timer-1"), .timer)
+
+        // Concrete native timer alone routes to `tasks` with concise hint.
+        let nativeOnly = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 0,
+                awaitingSubagentsCount: 0,
+                runningBackgroundTasks: [
+                    OrbitStageActivityBackgroundTask(id: "bg:t1", kind: .timer, title: "Timer · 5m"),
+                    OrbitStageActivityBackgroundTask(id: "bg:t1", kind: .timer, title: "Timer · 5m"),
+                ],
+                armedTimersCount: 0,
+                hasActiveGoal: false
+            )
+        )
+        try checkEqual(nativeOnly?.parts, [OrbitStageActivityPart(kind: .timers, count: 1, tone: .normal)])
+        try checkEqual(nativeOnly?.secondaryHint, "Timer · 5m")
+        try checkEqual(nativeOnly?.primarySection, .tasks)
+
+        // Concrete timer overrides synthetic wakeup fallback and sums with independent conditional timer.
+        let combinedTimers = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 0,
+                awaitingSubagentsCount: 0,
+                runningBackgroundTasks: [
+                    OrbitStageActivityBackgroundTask(id: "bg:t1", kind: .timer, title: "Timer · 5m"),
+                    OrbitStageActivityBackgroundTask(id: "wakeup:ag_1", kind: .wakeup, title: "Waiting for 1 timer"),
+                ],
+                armedTimersCount: 1,
+                hasActiveGoal: false
+            )
+        )
+        try checkEqual(combinedTimers?.parts, [OrbitStageActivityPart(kind: .timers, count: 2, tone: .normal)])
+        try checkEqual(combinedTimers?.secondaryHint, nil)
+        try checkEqual(combinedTimers?.primarySection, .goals)
+
+        // Synthetic multi-timer wakeups across en / zh-Hans / ja.
+        let enWakeup = OrbitStageActivityBackgroundTask(id: "wakeup:1", kind: .wakeup, title: "Waiting for 3 timers")
+        let zhWakeup = OrbitStageActivityBackgroundTask(id: "wakeup:2", kind: .wakeup, title: "等待 2 个定时器")
+        let jaWakeup = OrbitStageActivityBackgroundTask(id: "wakeup:3", kind: .wakeup, title: "タイマー 4 件待機中")
+        try checkTrue(OrbitStageActivityWaveLogic.isSyntheticTimerWakeupTask(enWakeup))
+        try checkTrue(OrbitStageActivityWaveLogic.isSyntheticTimerWakeupTask(zhWakeup))
+        try checkTrue(OrbitStageActivityWaveLogic.isSyntheticTimerWakeupTask(jaWakeup))
+        try checkEqual(OrbitStageActivityWaveLogic.parseSyntheticTimerWakeupCount(enWakeup), 3)
+        try checkEqual(OrbitStageActivityWaveLogic.parseSyntheticTimerWakeupCount(zhWakeup), 2)
+        try checkEqual(OrbitStageActivityWaveLogic.parseSyntheticTimerWakeupCount(jaWakeup), 4)
+
+        let synthPlusConditional = OrbitStageActivityWaveLogic.summarize(
+            OrbitStageActivityInput(
+                runningSubagentsCount: 0,
+                awaitingSubagentsCount: 0,
+                runningBackgroundTasks: [enWakeup],
+                armedTimersCount: 1,
+                hasActiveGoal: false
+            )
+        )
+        try checkEqual(synthPlusConditional?.parts, [OrbitStageActivityPart(kind: .timers, count: 4, tone: .normal)])
+        try checkEqual(synthPlusConditional?.primarySection, .goals)
+
+        // Active subagent deduplication: failed spawn call does not resurrect stale running provider subagent;
+        // archived managed child is skipped; title-matched launch isn't double-counted; awaiting wins `firstActive`.
+        let subSummary = OrbitStageActivityWaveLogic.summarizeActiveSubagents(
+            managed: [
+                OrbitStageManagedSubagentRecord(hostId: "h1", agentId: "ag_run", title: "QA Reviewer", isRunning: true),
+                OrbitStageManagedSubagentRecord(hostId: "h1", agentId: "ag_wait", title: "Deploy Bot", isAwaitingPermission: true, isRunning: true),
+                OrbitStageManagedSubagentRecord(hostId: "h1", agentId: "ag_arch", title: "Old Child", isArchived: true, isRunning: true),
+            ],
+            provider: [
+                OrbitStageProviderSubagentRecord(subagentId: "p_stale", title: "Failed Spawn", isRunning: true),
+                OrbitStageProviderSubagentRecord(subagentId: "p_live", title: "Code Explorer", isRunning: true),
+                OrbitStageProviderSubagentRecord(subagentId: "p_arch", title: "Archived Native", isArchived: true, isRunning: true),
+            ],
+            insights: [
+                OrbitStageInsightSubagentRecord(id: "call_title", role: "QA Reviewer", isRunning: true),
+                OrbitStageInsightSubagentRecord(id: "call_arch", role: "Old Child", childAgentId: "ag_arch", isRunning: true),
+                OrbitStageInsightSubagentRecord(id: "call_fail", role: "Failed Spawn", providerSubagentId: "p_stale", isFailed: true),
+                OrbitStageInsightSubagentRecord(id: "call_orphan_settled", role: "Orphan", isRunning: true),
+            ],
+            parentSettled: true
+        )
+        try checkEqual(subSummary.awaitingCount, 1)
+        try checkEqual(subSummary.runningCount, 2) // ag_run + p_live
+        try checkEqual(
+            subSummary.firstActive,
+            .managed(hostId: "h1", agentId: "ag_wait", title: "Deploy Bot", fallbackPrompt: nil)
+        )
+
+        // Conditional timer reconciliation prefers live hostDetail and honors optimistic local cancel.
+        let timerCount = OrbitStageActivityWaveLogic.reconcileArmedConditionalTimerCount(
+            hostDetailTimers: [
+                OrbitStageTimerRecord(id: "t1", agentId: "ag_1", isArmed: true),
+                OrbitStageTimerRecord(id: "t2", agentId: "ag_1", isArmed: true),
+                OrbitStageTimerRecord(id: "t3", agentId: "ag_other", isArmed: true),
+            ],
+            localStoreTimers: [
+                OrbitStageTimerRecord(id: "t2", agentId: "ag_1", isArmed: false),
+                OrbitStageTimerRecord(id: "t_stale", agentId: "ag_1", isArmed: true),
+            ],
+            hasHostDetail: true,
+            agentId: "ag_1"
+        )
+        try checkEqual(timerCount, 1)
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -2479,6 +3200,15 @@ enum OrbitLogicCliMain {
             ("testWindowAppearanceTargetingExcludesPrivateOverlayWindows", suite.testWindowAppearanceTargetingExcludesPrivateOverlayWindows),
             ("testGoalSlashCommandClassificationMatchesDesktopSemantics", suite.testGoalSlashCommandClassificationMatchesDesktopSemantics),
             ("testPersonalAgentResolutionPrefersPrimaryThenOnlineThenNewest", suite.testPersonalAgentResolutionPrefersPrimaryThenOnlineThenNewest),
+            ("testStageTrailingActivityResolutionMatchesDesktop", suite.testStageTrailingActivityResolutionMatchesDesktop),
+            ("testStageSemanticIconMappingMatchesDesktop", suite.testStageSemanticIconMappingMatchesDesktop),
+            ("testStageToolClassificationAndParsing", suite.testStageToolClassificationAndParsing),
+            ("testComposerDraftSyncClearConvergenceAndOfflineProtection", suite.testComposerDraftSyncClearConvergenceAndOfflineProtection),
+            ("testQueueReorderLogicMidpointClampingAndNeighborOffsets", suite.testQueueReorderLogicMidpointClampingAndNeighborOffsets),
+            ("testInlineCodePillWrappingAndCopyNormalization", suite.testInlineCodePillWrappingAndCopyNormalization),
+            ("testScrollScrubDetectionVelocityAndPrefetchDeferral", suite.testScrollScrubDetectionVelocityAndPrefetchDeferral),
+            ("testStageActivityWaveSummarizationMatchesDesktop", suite.testStageActivityWaveSummarizationMatchesDesktop),
+            ("testStageActivityWaveTimerMergingAndSubagentDeduplication", suite.testStageActivityWaveTimerMergingAndSubagentDeduplication),
         ]
 
         var passed = 0

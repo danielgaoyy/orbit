@@ -522,7 +522,7 @@ struct SubagentInspectorSheet: View {
             }
             return child.statusLabel.isEmpty
                 ? (child.isAwaitingPermission ? OrbitL10n.tr("Needs permission") : (isForegroundRunning ? OrbitL10n.tr("Running") : OrbitL10n.tr("Idle")))
-                : child.statusLabel
+                : OrbitFormatters.localizedStatusLabel(child.statusLabel)
         }
         if let desc = providerDescriptor {
             switch desc.status {
@@ -1053,10 +1053,10 @@ struct SubagentInspectorSheet: View {
                     if #available(iOS 17.0, *) {
                         ContentUnavailableView(
                             OrbitL10n.tr("No messages yet"),
-                            systemImage: "square.stack.3d.up"
+                            systemImage: "arrow.triangle.branch"
                         )
                     } else {
-                        Image(systemName: "square.stack.3d.up")
+                        Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 24, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
                             .accessibilityHidden(true)
@@ -1069,6 +1069,43 @@ struct SubagentInspectorSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let nestedWave = (target.childAgentId != nil && !isManagedArchived)
+                ? store.stageActivityWaveState(
+                    forHostId: effectiveHostId,
+                    agentId: effectiveAgentId,
+                    parentAgent: managedChild,
+                    insights: scopedStage?.insights,
+                    isForegroundRunning: isForegroundRunning
+                )
+                : nil
+            let onTapNestedWave: (() -> Void)? = nestedWave?.firstActiveSubagent.map { nextActive in
+                {
+                    store.hapticLight()
+                    switch nextActive {
+                    case let .managed(childHostId, childAgentId, title, fallbackPrompt):
+                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
+                            hostId: childHostId,
+                            parentHostId: effectiveHostId,
+                            parentAgentId: effectiveAgentId,
+                            childAgentId: childAgentId,
+                            providerSubagentId: nil,
+                            title: title.isEmpty ? OrbitL10n.tr("Subagent") : title,
+                            fallbackPrompt: fallbackPrompt
+                        )
+                    case let .provider(subagentId, title, fallbackPrompt):
+                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
+                            hostId: effectiveHostId,
+                            parentHostId: effectiveHostId,
+                            parentAgentId: effectiveAgentId,
+                            childAgentId: nil,
+                            providerSubagentId: subagentId,
+                            title: title.isEmpty ? OrbitL10n.tr("Subagent") : title,
+                            fallbackPrompt: fallbackPrompt
+                        )
+                    }
+                }
+            }
+
             StageScopedConversationView(
                 store: store,
                 scopeKey: target.id,
@@ -1084,6 +1121,8 @@ struct SubagentInspectorSheet: View {
                 allowInterrupt: target.childAgentId != nil && !isManagedArchived,
                 bottomInset: OrbitSpacing.lg,
                 delegatedPromptContext: delegatedPromptContext,
+                activityWave: nestedWave?.summary,
+                onTapActivityWave: onTapNestedWave,
                 onQuoteIntoSteer: (target.childAgentId != nil && !isManagedArchived) ? { excerpt in
                     pendingQuoteToInsert = excerpt
                 } : nil,
@@ -1459,7 +1498,7 @@ struct SubagentsTrackPill: View {
                             OrbitSpinnerRingView(color: palette.primary, size: 11.5)
                                 .accessibilityHidden(true)
                         } else {
-                            Image(systemName: "square.stack.3d.up")
+                            Image(systemName: "arrow.triangle.branch")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(palette.fgSecondary)
                                 .accessibilityHidden(true)
@@ -1565,13 +1604,13 @@ struct SubagentsListSheet: View {
                         if #available(iOS 17.0, *) {
                             ContentUnavailableView(
                                 OrbitL10n.tr("No active subagents"),
-                                systemImage: "square.stack.3d.up"
+                                systemImage: "arrow.triangle.branch"
                             )
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 40)
                         } else {
                             VStack(spacing: OrbitSpacing.sm) {
-                                Image(systemName: "square.stack.3d.up")
+                                Image(systemName: "arrow.triangle.branch")
                                     .font(.system(size: 24, weight: .medium))
                                     .foregroundStyle(palette.fgMuted)
                                     .accessibilityHidden(true)
@@ -1674,7 +1713,7 @@ struct SubagentsListSheet: View {
             ? (child.isAwaitingPermission
                 ? OrbitL10n.tr("Needs permission")
                 : (child.isSessionInFlight ? OrbitL10n.tr("Running") : OrbitL10n.tr("Idle")))
-            : child.statusLabel
+            : OrbitFormatters.localizedStatusLabel(child.statusLabel)
 
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: OrbitSpacing.xs) {

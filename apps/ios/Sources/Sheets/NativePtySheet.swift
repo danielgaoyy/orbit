@@ -986,10 +986,32 @@ struct NativePtySheet: View {
                                 Label(OrbitL10n.tr("Quote Terminal Output"), systemImage: "text.quote")
                             }
                         }
+                        if let tid = activeTerminalId {
+                            let activeLabel: String = {
+                                if let idx = repoTerminals.firstIndex(where: { $0.terminalId == tid }) {
+                                    return formatPtyChipLabel(repoTerminals[idx], index: idx)
+                                }
+                                return "S\(activeSlot)"
+                            }()
+                            Divider()
+                            Button(role: .destructive) {
+                                OrbitHaptics.trigger(.warning)
+                                killConfirmTarget = (tid, activeLabel)
+                            } label: {
+                                Label(OrbitL10n.tr("Kill Active Terminal"), systemImage: "trash")
+                            }
+                        }
                     } label: {
-                        Image(systemName: copiedSnapshot ? "checkmark" : "ellipsis.circle")
+                        Image(systemName: copiedSnapshot ? "checkmark" : "ellipsis")
                             .font(OrbitTypography.iconSmall)
                             .foregroundStyle(copiedSnapshot ? palette.direct : palette.fgSecondary)
+                            .frame(width: 34, height: 34)
+                            .orbitGlassSurface(
+                                in: Circle(),
+                                interactive: true,
+                                fallbackFill: palette.subtleFill,
+                                fallbackBorder: palette.hairline
+                            )
                             .orbitSymbolReplaceTransition()
                             .orbitHitTarget()
                     }
@@ -1031,12 +1053,19 @@ struct NativePtySheet: View {
                     Image(systemName: "plus")
                         .font(OrbitTypography.iconSmall)
                         .foregroundStyle(palette.fgPrimary)
+                        .frame(width: 34, height: 34)
+                        .orbitGlassSurface(
+                            in: Circle(),
+                            interactive: true,
+                            fallbackFill: palette.subtleFill,
+                            fallbackBorder: palette.hairline
+                        )
                         .orbitHitTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(OrbitL10n.tr("New Terminal"))
 
-                if let tid = activeTerminalId {
+                if !collapseActions, let tid = activeTerminalId {
                     let activeLabel: String = {
                         if let idx = repoTerminals.firstIndex(where: { $0.terminalId == tid }) {
                             return formatPtyChipLabel(repoTerminals[idx], index: idx)
@@ -1061,10 +1090,18 @@ struct NativePtySheet: View {
                 } label: {
                     Text(OrbitL10n.tr("Done"))
                         .font(OrbitTypography.subhead(.semibold))
-                        .foregroundStyle(palette.primary)
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.leading, OrbitSpacing.xs)
+                        .padding(.horizontal, 14)
+                        .frame(height: 36)
+                        .orbitGlassSurface(
+                            in: Capsule(),
+                            interactive: true,
+                            fallbackFill: palette.elevated,
+                            fallbackBorder: palette.hairline,
+                            fallbackShadowOpacity: palette.isDark ? 0.16 : 0.05
+                        )
                         .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
@@ -1072,7 +1109,8 @@ struct NativePtySheet: View {
                 .accessibilityLabel(OrbitL10n.tr("Close Terminal"))
             }
         }
-        .padding(.horizontal, collapseActions ? OrbitSpacing.sm : OrbitSpacing.lg)
+        .padding(.top, isCompactHeight ? 2 : OrbitSpacing.sm)
+        .padding(.horizontal, collapseActions ? OrbitSpacing.md : OrbitSpacing.lg)
         .frame(height: isCompactHeight ? OrbitSpacing.hitTarget : 50)
     }
 

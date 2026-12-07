@@ -28,7 +28,9 @@ final class OrbitPromptImageCache {
         return cache
     }()
 
+    private static let maxFailedKeys = 256
     private var failedKeys: Set<String> = []
+    private var failedKeyOrder: [String] = []
     private var inflightTasks: [String: Task<UIImage?, Never>] = [:]
     private var memoryWarningObserver: NSObjectProtocol?
 
@@ -62,6 +64,19 @@ final class OrbitPromptImageCache {
     func evictAll() {
         memoryCache.removeAllObjects()
         failedKeys.removeAll()
+        failedKeyOrder.removeAll()
+    }
+
+    private func recordFailedKey(_ key: String) {
+        guard failedKeys.insert(key).inserted else { return }
+        failedKeyOrder.append(key)
+        if failedKeyOrder.count > Self.maxFailedKeys {
+            let overflow = failedKeyOrder.count - Self.maxFailedKeys
+            for evicted in failedKeyOrder.prefix(overflow) {
+                failedKeys.remove(evicted)
+            }
+            failedKeyOrder.removeFirst(overflow)
+        }
     }
 
     func loadImage(
@@ -127,7 +142,7 @@ final class OrbitPromptImageCache {
             memoryCache.setObject(image, forKey: nsKey, cost: Self.estimatedMemoryCost(for: image))
             return image
         } else {
-            failedKeys.insert(key)
+            recordFailedKey(key)
             return nil
         }
     }
@@ -338,6 +353,14 @@ struct OrbitPromptImageThumbnailView: View {
             }
             loadedImage = nil
             didFail = false
+            // Dwell briefly on cache miss so image thumbnails swept past during fast scrollbar scrubbing
+            // cancel before firing workspace file RPC reads.
+            do {
+                try await Task.sleep(nanoseconds: OrbitScrollScrubLogic.rowAsyncMissDebounceNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
             let fetched = await OrbitPromptImageCache.shared.loadImage(
                 hostId: hostId,
                 cwd: cwd,

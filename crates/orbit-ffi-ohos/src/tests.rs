@@ -501,6 +501,8 @@ fn ohos_facade_mark_agent_read_clears_only_target_conversation() {
                 profile_id: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
                 background: false,
                 auto_archive: false,
                 attention: orbit_protocol::AttentionState::Finished,

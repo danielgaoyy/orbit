@@ -211,12 +211,18 @@ export function updateStageTimingHistory(
   turn: StageTurnView,
   active: boolean,
   now: number,
+  foregroundStartedAtMs?: number | null,
 ): StageTimingHistory {
   const key = `${hostId}::${agentId}::${turn.key}`;
   const previous = history.get(key) ?? EMPTY_TURN_TIMINGS;
   let { timing } = previous;
   if (active && (!timing || timing.completedAtMs !== null)) {
-    const startedAtMs = Math.min(turn.started_at_ms ?? now, now);
+    const anchorStartMs =
+      foregroundStartedAtMs ??
+      turn.trailing_activity_started_at_ms ??
+      turn.started_at_ms ??
+      now;
+    const startedAtMs = Math.min(anchorStartMs, now);
     timing = { startedAtMs, completedAtMs: null, durationMs: null, workDurationMs: null };
   } else if (timing && timing.completedAtMs === null) {
     const elapsed = Math.max(0, now - timing.startedAtMs);

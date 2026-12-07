@@ -1374,7 +1374,45 @@ impl OrbitStore {
 
             CREATE INDEX IF NOT EXISTS idx_shim_control_ops_agent_status
                 ON shim_control_operations (agent_id, status);
+
+            CREATE TABLE IF NOT EXISTS turn_lifecycle (
+                agent_id            TEXT NOT NULL,
+                turn_id             TEXT NOT NULL,
+                shim_generation_id  TEXT NOT NULL DEFAULT '',
+                state               TEXT NOT NULL,
+                started_at_ms       INTEGER NOT NULL,
+                started_shim_seq    INTEGER NOT NULL DEFAULT 0,
+                foreground_since_ms INTEGER NOT NULL,
+                ended_at_ms         INTEGER,
+                ended_shim_seq      INTEGER,
+                end_reason          TEXT,
+                PRIMARY KEY (agent_id, turn_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_turn_lifecycle_agent_state
+                ON turn_lifecycle (agent_id, state);
+
+            CREATE TABLE IF NOT EXISTS provider_bg_tasks (
+                agent_id      TEXT NOT NULL,
+                call_id       TEXT NOT NULL,
+                task_id       TEXT NOT NULL DEFAULT '',
+                owner_turn_id TEXT NOT NULL DEFAULT '',
+                kind          TEXT NOT NULL DEFAULT 'background_task',
+                label         TEXT NOT NULL DEFAULT '',
+                started_at_ms INTEGER NOT NULL,
+                ended_at_ms   INTEGER,
+                PRIMARY KEY (agent_id, call_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_provider_bg_tasks_agent_open
+                ON provider_bg_tasks (agent_id, ended_at_ms);
             ",
+        )?;
+        ensure_table_column(
+            &conn,
+            "provider_bg_tasks",
+            "task_id",
+            "TEXT NOT NULL DEFAULT ''",
         )?;
         // Non-destructive forward-compatible column migrations for pre-existing databases
         let _ = conn.execute(
@@ -2133,6 +2171,8 @@ impl OrbitStore {
             .optional()?;
         if let Some(ref mut ag) = agent {
             ag.queued_prompts = load_queued_prompts_for_agent(&conn, &ag.agent_id)?;
+            ag.foreground_started_at_ms =
+                load_foreground_started_at_ms_conn(&conn, &ag.agent_id, &ag.status);
         }
         Ok(agent)
     }
@@ -3899,14 +3939,19 @@ impl OrbitStore {
         agent_id: &str,
         status: &AgentStatus,
     ) -> Result<Option<AgentSummary>, StoreError> {
-        let now_str = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let now_ms = now.timestamp_millis();
         let status_json = serde_json::to_string(status)?;
         {
-            let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-            conn.execute(
+            let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            let tx = conn.transaction()?;
+            tx.execute(
                 "UPDATE agents SET status_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
                 params![status_json, now_str, agent_id],
             )?;
+            sync_turn_lifecycle_for_status_in_tx(&tx, agent_id, status, now_ms, 0, "")?;
+            tx.commit()?;
         }
         self.get_agent(agent_id)
     }
@@ -6886,16 +6931,22 @@ impl OrbitStore {
         let mut saw_settled_status = false;
         for ev in recent.iter().rev() {
             match &ev.payload {
-                TimelinePayload::StatusChanged {
-                    status: AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. },
-                } => {
+                TimelinePayload::StatusChanged { status: st }
+                    if matches!(
+                        st,
+                        AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
+                    ) || st.is_background_waiting() =>
+                {
                     saw_settled_status = true;
                 }
                 TimelinePayload::AssistantMessage {
                     streaming: true, ..
                 } => {
-                    if let Some(ref tid) = ev.turn_id
+                    if !saw_settled_status
+                        && let Some(ref tid) = ev.turn_id
                         && !tid.is_empty()
+                        && !deferred_turn_ids.contains(tid)
+                        && !excluded_turn_ids.contains(tid)
                     {
                         return Some(tid.clone());
                     }
@@ -6987,17 +7038,32 @@ impl OrbitStore {
     /// lagged shim cursor or ring gap — while preserving multi-segment tool-call turns that are
     /// still in flight (R17-01).
     pub fn list_settled_turn_ids(&self, agent_id: &str) -> std::collections::HashSet<String> {
+        self.try_list_settled_turn_ids(agent_id).unwrap_or_default()
+    }
+
+    /// Fallible version of [`Self::list_settled_turn_ids`] so cold-reattach callers fail closed
+    /// on SQLite lock/query errors instead of treating an empty set as "every historical turn is
+    /// unsettled".
+    ///
+    /// Tracks tool calls globally by `call_id` (so background tools such as `Run schedule` that
+    /// open in `turn_A` and complete later in `bgwait_*` or `turn_B` cleanly clear `turn_A`),
+    /// consults the authoritative `turn_lifecycle` table, and honors explicit foreground ending
+    /// statuses (`ended_by_status`) over stale orphaned background tool records while still
+    /// preserving in-flight multi-segment turns, unfinalized `pending_prompt_dispatches`, and
+    /// `unrecovered_turn_frame_gaps`.
+    pub fn try_list_settled_turn_ids(
+        &self,
+        agent_id: &str,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
         let mut out = std::collections::HashSet::new();
-        let Ok(conn) = self.conn.lock() else {
-            return out;
-        };
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let live_busy_turn_id: Option<String> = conn
             .query_row(
                 "SELECT status_json FROM agents WHERE agent_id = ?1",
                 params![agent_id],
                 |r| r.get::<_, String>(0),
             )
-            .ok()
+            .optional()?
             .and_then(|s| serde_json::from_str::<AgentStatus>(&s).ok())
             .and_then(|st| match st {
                 AgentStatus::Running { turn_id }
@@ -7015,25 +7081,52 @@ impl OrbitStore {
             });
         let mut unfinalized_turns: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT turn_id FROM pending_prompt_dispatches WHERE agent_id = ?1")
-            && let Ok(rows) = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))
         {
-            for tid in rows.flatten() {
+            let mut stmt =
+                conn.prepare("SELECT turn_id FROM pending_prompt_dispatches WHERE agent_id = ?1")?;
+            let rows = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))?;
+            for tid in rows {
+                let tid = tid?;
                 if !tid.trim().is_empty() {
                     unfinalized_turns.insert(tid);
                 }
             }
         }
-        let Ok(mut stmt) = conn.prepare(
+        let mut gap_turns: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT turn_id FROM unrecovered_turn_frame_gaps WHERE agent_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))?;
+            for tid in rows {
+                let tid = tid?;
+                if !tid.trim().is_empty() {
+                    gap_turns.insert(tid);
+                }
+            }
+        }
+        let mut ended_lifecycle_turns: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT turn_id FROM turn_lifecycle
+                 WHERE agent_id = ?1 AND state = 'ended'",
+            )?;
+            let rows = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))?;
+            for tid in rows {
+                let tid = tid?;
+                if !tid.trim().is_empty() {
+                    ended_lifecycle_turns.insert(tid);
+                }
+            }
+        }
+        let mut stmt = conn.prepare(
             "SELECT turn_id, event_type, payload_json
              FROM timeline_events
              WHERE agent_id = ?1
                AND event_type IN ('assistant_message', 'status_changed', 'tool_call')
              ORDER BY seq ASC",
-        ) else {
-            return out;
-        };
+        )?;
         let mut has_finalized_assistant: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut ended_by_status: std::collections::HashSet<String> =
@@ -7044,16 +7137,25 @@ impl OrbitStore {
             HashMap::new();
         let mut open_tools_by_turn: HashMap<String, std::collections::HashSet<String>> =
             HashMap::new();
+        // Global `call_id -> opening turns` and `task_id -> call_ids` indexes so cross-turn AND
+        // cross-`call_id` completions (e.g. a `Run schedule` opened as `(call_id=A, task_id=T)` in
+        // `turn_A` and completed later as `(call_id=B, task_id=T)` in `bgwait_*`) cleanly clear `turn_A`.
+        let mut open_tools_by_call_id: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::new();
+        let mut open_call_ids_by_task_id: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::new();
         let mut current_turn: Option<String> = None;
 
-        if let Ok(rows) = stmt.query_map(params![agent_id], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) {
-            for (turn_id_opt, event_type_opt, payload_json) in rows.flatten() {
+        {
+            let rows = stmt.query_map(params![agent_id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (turn_id_opt, event_type_opt, payload_json) = row?;
                 let tid = turn_id_opt
                     .as_deref()
                     .map(str::trim)
@@ -7088,19 +7190,69 @@ impl OrbitStore {
                         }
                     }
                     Some("tool_call") => {
-                        if let Some(tid) = tid
-                            && let Ok(TimelinePayload::ToolCall {
-                                call_id, status, ..
-                            }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                        if let Ok(TimelinePayload::ToolCall {
+                            call_id,
+                            status,
+                            background_task,
+                            ..
+                        }) = serde_json::from_str::<TimelinePayload>(&payload_json)
                         {
-                            if seen_turn_set.insert(tid.clone()) {
-                                seen_turns.push(tid.clone());
-                            }
-                            current_turn = Some(tid.clone());
+                            let bg_task_id = background_task
+                                .as_ref()
+                                .and_then(|b| b.task_id.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
                             if status == ToolCallStatus::Running {
-                                open_tools_by_turn.entry(tid).or_default().insert(call_id);
-                            } else if let Some(set) = open_tools_by_turn.get_mut(&tid) {
-                                set.remove(&call_id);
+                                if let Some(tid) = tid {
+                                    if seen_turn_set.insert(tid.clone()) {
+                                        seen_turns.push(tid.clone());
+                                    }
+                                    current_turn = Some(tid.clone());
+                                    if !call_id.is_empty() {
+                                        open_tools_by_turn
+                                            .entry(tid.clone())
+                                            .or_default()
+                                            .insert(call_id.clone());
+                                        open_tools_by_call_id
+                                            .entry(call_id.clone())
+                                            .or_default()
+                                            .insert(tid);
+                                        if let Some(ref task_id) = bg_task_id {
+                                            open_call_ids_by_task_id
+                                                .entry(task_id.clone())
+                                                .or_default()
+                                                .insert(call_id);
+                                        }
+                                    }
+                                }
+                            } else {
+                                if let Some(ref tid) = tid {
+                                    if seen_turn_set.insert(tid.clone()) {
+                                        seen_turns.push(tid.clone());
+                                    }
+                                    current_turn = Some(tid.clone());
+                                    if let Some(set) = open_tools_by_turn.get_mut(tid) {
+                                        set.remove(&call_id);
+                                    }
+                                }
+                                let mut cids_to_clear = vec![call_id.clone()];
+                                if let Some(ref task_id) = bg_task_id
+                                    && let Some(linked) = open_call_ids_by_task_id.remove(task_id)
+                                {
+                                    cids_to_clear.extend(linked);
+                                }
+                                for cid in cids_to_clear {
+                                    if let Some(owners) = open_tools_by_call_id.remove(&cid) {
+                                        for owner_tid in owners {
+                                            if let Some(set) =
+                                                open_tools_by_turn.get_mut(&owner_tid)
+                                            {
+                                                set.remove(&cid);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -7128,6 +7280,7 @@ impl OrbitStore {
                                     {
                                         ended_by_status.insert(prev.clone());
                                     }
+                                    ended_by_status.remove(&next_tid);
                                     if seen_turn_set.insert(next_tid.clone()) {
                                         seen_turns.push(next_tid.clone());
                                     }
@@ -7142,6 +7295,7 @@ impl OrbitStore {
                                     {
                                         ended_by_status.insert(prev.clone());
                                     }
+                                    ended_by_status.remove(turn_id);
                                     if seen_turn_set.insert(turn_id.clone()) {
                                         seen_turns.push(turn_id.clone());
                                     }
@@ -7155,11 +7309,25 @@ impl OrbitStore {
                 }
             }
         }
+        for tid in &ended_lifecycle_turns {
+            if seen_turn_set.insert(tid.clone()) {
+                seen_turns.push(tid.clone());
+            }
+        }
         for tid in seen_turns {
             if live_busy_turn_id.as_deref() == Some(tid.as_str()) {
                 continue;
             }
             if unfinalized_turns.contains(&tid) {
+                continue;
+            }
+            if gap_turns.contains(&tid) {
+                continue;
+            }
+            let explicitly_ended =
+                ended_by_status.contains(&tid) || ended_lifecycle_turns.contains(&tid);
+            if explicitly_ended {
+                out.insert(tid);
                 continue;
             }
             if open_streaming_by_turn
@@ -7171,13 +7339,345 @@ impl OrbitStore {
             if open_tools_by_turn.get(&tid).is_some_and(|s| !s.is_empty()) {
                 continue;
             }
-            if ended_by_status.contains(&tid)
-                || (has_finalized_assistant.contains(&tid) && live_busy_turn_id.is_none())
-            {
+            if has_finalized_assistant.contains(&tid) && live_busy_turn_id.is_none() {
                 out.insert(tid);
             }
         }
-        out
+        Ok(out)
+    }
+
+    /// Returns the highest `source_shim_seq` at which an authoritative foreground-settling status
+    /// (`Idle`, `Closed`, or `Error`) was persisted for `(agent_id, shim_generation_id)`.
+    /// Any shim-only historical `DispatchedPromptRecord` with `dispatched_after_seq < max_settled`
+    /// is causally proven to predate that settlement and must never be resurrected as live
+    /// `Running` during cold reattach.
+    pub fn max_settled_status_shim_seq(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+    ) -> Result<u64, StoreError> {
+        let sgen = shim_generation_id.trim();
+        if sgen.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut max_seq: u64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(ended_shim_seq), 0)
+                 FROM turn_lifecycle
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND state = 'ended'
+                   AND end_reason IN ('idle', 'closed', 'error', 'background_waiting')
+                   AND ended_shim_seq > 0",
+                params![agent_id, sgen],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as u64;
+        let mut stmt = conn.prepare(
+            "SELECT source_shim_seq, payload_json
+             FROM timeline_events
+             WHERE agent_id = ?1
+               AND event_type = 'status_changed'
+               AND source_shim_gen = ?2
+               AND source_shim_seq > ?3
+             ORDER BY source_shim_seq DESC",
+        )?;
+        let rows = stmt.query_map(params![agent_id, sgen, max_seq as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (raw_seq, payload_json) = row?;
+            let seq = raw_seq.max(0) as u64;
+            if seq <= max_seq {
+                break;
+            }
+            if let Ok(TimelinePayload::StatusChanged { status }) =
+                serde_json::from_str::<TimelinePayload>(&payload_json)
+                && (matches!(
+                    status,
+                    AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
+                ) || status.is_background_waiting())
+            {
+                max_seq = seq;
+                break;
+            }
+        }
+        Ok(max_seq)
+    }
+
+    /// Detects a previously-contaminated phantom `Running { turn_id }` state left behind by an
+    /// older daemon bug where cold reattach synthesized `StatusChanged(Running { old_turn })` on
+    /// top of `StatusChanged(Idle)` at the exact same `(source_shim_gen, source_shim_seq)` with
+    /// zero new prompt/message/tool activity.
+    ///
+    /// Returns `Ok(Some((turn_id, shim_seq)))` ONLY when ALL five mathematical proof conditions
+    /// hold, ensuring genuine silent long-thinking turns are NEVER misclassified as phantom.
+    fn detect_phantom_resurrected_running_turn_conn(
+        conn: &rusqlite::Connection,
+        agent_id: &str,
+        status: &AgentStatus,
+        shim_generation_id: &str,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let AgentStatus::Running { turn_id } = status else {
+            return Ok(None);
+        };
+        let tid = turn_id.trim();
+        let sgen = shim_generation_id.trim();
+        if tid.is_empty() || sgen.is_empty() {
+            return Ok(None);
+        }
+        // Condition 5: Must have no pending prompt dispatch for this agent/turn.
+        let has_pending_dispatch: bool = conn
+            .query_row(
+                "SELECT 1 FROM pending_prompt_dispatches
+                 WHERE agent_id = ?1
+                 LIMIT 1",
+                params![agent_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_pending_dispatch {
+            return Ok(None);
+        }
+        // Condition 1 & 2: Inspect the last two `status_changed` rows.
+        let mut stmt = conn.prepare(
+            "SELECT seq, source_shim_seq, source_shim_gen, payload_json
+             FROM timeline_events
+             WHERE agent_id = ?1 AND event_type = 'status_changed'
+             ORDER BY seq DESC
+             LIMIT 2",
+        )?;
+        let status_rows: Vec<(i64, i64, String, String)> = stmt
+            .query_map(params![agent_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if status_rows.len() < 2 {
+            return Ok(None);
+        }
+        let (run_seq, run_sseq, ref run_sgen, ref run_json) = status_rows[0];
+        let (prev_seq, prev_sseq, ref prev_sgen, ref prev_json) = status_rows[1];
+        if run_sseq <= 0
+            || run_sseq != prev_sseq
+            || run_sgen.trim() != sgen
+            || prev_sgen.trim() != sgen
+        {
+            return Ok(None);
+        }
+        let latest_matches = matches!(
+            serde_json::from_str::<TimelinePayload>(run_json),
+            Ok(TimelinePayload::StatusChanged {
+                status: AgentStatus::Running { turn_id: ref rt }
+            }) if rt == tid
+        );
+        let prev_was_settled = matches!(
+            serde_json::from_str::<TimelinePayload>(prev_json),
+            Ok(TimelinePayload::StatusChanged {
+                status: AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
+            })
+        );
+        if !latest_matches || !prev_was_settled {
+            return Ok(None);
+        }
+        // Condition 3: `turn_id` MUST already have existed BEFORE `prev_seq` (proving it was an
+        // old historical turn that had already settled by `prev_seq`, not a brand-new turn).
+        let existed_before_idle: bool = conn
+            .query_row(
+                "SELECT 1 FROM timeline_events
+                 WHERE agent_id = ?1 AND turn_id = ?2 AND seq < ?3
+                 LIMIT 1",
+                params![agent_id, tid, prev_seq],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !existed_before_idle {
+            return Ok(None);
+        }
+        // Condition 4: No real prompt, assistant output, thinking, or tool call occurred after `prev_seq`.
+        let has_real_activity_after_idle: bool = conn
+            .query_row(
+                "SELECT 1 FROM timeline_events
+                 WHERE agent_id = ?1
+                   AND seq > ?2
+                   AND seq != ?3
+                   AND event_type IN (
+                       'user_prompt', 'agent_message', 'assistant_message',
+                       'assistant_thinking', 'tool_call', 'permission_request', 'question_request'
+                   )
+                 LIMIT 1",
+                params![agent_id, prev_seq, run_seq],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_real_activity_after_idle {
+            return Ok(None);
+        }
+        Ok(Some((tid.to_string(), run_sseq as u64)))
+    }
+
+    pub fn detect_phantom_resurrected_running_turn(
+        &self,
+        agent_id: &str,
+        status: &AgentStatus,
+        shim_generation_id: &str,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Self::detect_phantom_resurrected_running_turn_conn(
+            &conn,
+            agent_id,
+            status,
+            shim_generation_id,
+        )
+    }
+
+    /// Atomically verifies ALL 5 phantom-resurrection proof conditions against live SQLite state
+    /// and heals the session back to `Idle` inside ONE `IMMEDIATE` transaction, eliminating any
+    /// TOCTOU race with concurrent genuine prompt dispatches or status transitions.
+    pub fn detect_and_heal_phantom_resurrected_running_turn(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+    ) -> Result<Option<(String, u64, TimelineEvent, AgentSummary)>, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live_row: Option<(String, u32)> = tx
+            .query_row(
+                "SELECT status_json, timeline_epoch FROM agents WHERE agent_id = ?1",
+                params![agent_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1).unwrap_or(1))),
+            )
+            .optional()?;
+        let Some((raw_status, epoch)) = live_row else {
+            return Ok(None);
+        };
+        let Ok(live_status) = serde_json::from_str::<AgentStatus>(&raw_status) else {
+            return Ok(None);
+        };
+        let Some((phantom_tid, phantom_sseq)) = Self::detect_phantom_resurrected_running_turn_conn(
+            &tx,
+            agent_id,
+            &live_status,
+            shim_generation_id,
+        )?
+        else {
+            return Ok(None);
+        };
+        let (ev, _) = self.append_timeline_event_in_tx_with_shim_source(
+            &tx,
+            agent_id,
+            epoch.max(1),
+            Some(&phantom_tid),
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Idle,
+            },
+            (phantom_sseq > 0).then_some((phantom_sseq, shim_generation_id)),
+        )?;
+        let now_ms = Utc::now().timestamp_millis();
+        tx.execute(
+            "UPDATE turn_lifecycle
+             SET state = 'ended',
+                 ended_at_ms = COALESCE(ended_at_ms, ?1),
+                 ended_shim_seq = CASE WHEN ?2 > 0 THEN ?2 ELSE COALESCE(ended_shim_seq, 0) END,
+                 end_reason = 'reconciled'
+             WHERE agent_id = ?3 AND turn_id = ?4",
+            params![now_ms, phantom_sseq as i64, agent_id, phantom_tid],
+        )?;
+        let sql = format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE agent_id = ?1");
+        let mut ag_opt = tx
+            .query_row(&sql, params![agent_id], map_agent_row)
+            .optional()?;
+        if let Some(ref mut ag) = ag_opt {
+            ag.queued_prompts = load_queued_prompts_for_agent(&tx, &ag.agent_id)?;
+            ag.foreground_started_at_ms =
+                load_foreground_started_at_ms_conn(&tx, &ag.agent_id, &ag.status);
+        }
+        tx.commit()?;
+        Ok(ag_opt.map(|ag| (phantom_tid, phantom_sseq, ev, ag)))
+    }
+
+    /// Atomically heals a proven phantom-resurrected `Running { turn_id }` session back to `Idle`,
+    /// recording the transition in `timeline_events` and `turn_lifecycle` so clients converge
+    /// cleanly without touching genuine in-flight turns.
+    pub fn heal_phantom_running_turn_to_idle(
+        &self,
+        agent_id: &str,
+        phantom_turn_id: &str,
+        shim_generation_id: &str,
+        shim_seq: u64,
+    ) -> Result<Option<(TimelineEvent, AgentSummary)>, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let epoch: u32 = tx
+            .query_row(
+                "SELECT timeline_epoch FROM agents WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get::<_, u32>(0),
+            )
+            .optional()?
+            .unwrap_or(1)
+            .max(1);
+        let (ev, _) = self.append_timeline_event_in_tx_with_shim_source(
+            &tx,
+            agent_id,
+            epoch,
+            Some(phantom_turn_id),
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Idle,
+            },
+            (shim_seq > 0).then_some((shim_seq, shim_generation_id)),
+        )?;
+        let now_ms = Utc::now().timestamp_millis();
+        tx.execute(
+            "UPDATE turn_lifecycle
+             SET state = 'ended',
+                 ended_at_ms = COALESCE(ended_at_ms, ?1),
+                 ended_shim_seq = CASE WHEN ?2 > 0 THEN ?2 ELSE COALESCE(ended_shim_seq, 0) END,
+                 end_reason = 'reconciled'
+             WHERE agent_id = ?3 AND turn_id = ?4",
+            params![now_ms, shim_seq as i64, agent_id, phantom_turn_id],
+        )?;
+        let sql = format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE agent_id = ?1");
+        let mut ag_opt = tx
+            .query_row(&sql, params![agent_id], map_agent_row)
+            .optional()?;
+        if let Some(ref mut ag) = ag_opt {
+            ag.queued_prompts = load_queued_prompts_for_agent(&tx, &ag.agent_id)?;
+            ag.foreground_started_at_ms =
+                load_foreground_started_at_ms_conn(&tx, &ag.agent_id, &ag.status);
+        }
+        tx.commit()?;
+        Ok(ag_opt.map(|ag| (ev, ag)))
+    }
+
+    /// Lists open (`ended_at_ms IS NULL`) provider-internal background tasks recorded in
+    /// `provider_bg_tasks`, keyed globally by `call_id` (turn-independent).
+    pub fn list_open_provider_bg_tasks(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT call_id, kind
+             FROM provider_bg_tasks
+             WHERE agent_id = ?1 AND ended_at_ms IS NULL
+             ORDER BY started_at_ms ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![agent_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Lists already-finalized (`streaming == false`) assistant message `item_id`s for
@@ -7986,6 +8486,14 @@ impl OrbitStore {
             "DELETE FROM side_question_threads WHERE parent_agent_id = ?1",
             params![agent_id],
         )?;
+        tx.execute(
+            "DELETE FROM turn_lifecycle WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM provider_bg_tasks WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
         tx.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])?;
         tx.commit()?;
         Ok(())
@@ -8450,10 +8958,76 @@ impl OrbitStore {
         // R19-01: Exact same-frame idempotency for non-coalesced events (e.g. `StatusChanged`,
         // `Notice`, `PermissionRequest`, `QuestionRequest`) when cold reattach replays unconfirmed
         // shim frames > `confirmed_shim_cursor` to recover earlier failed sibling writes.
-        if ckey.is_none()
-            && effective_shim_seq > 0
-            && !effective_shim_gen.is_empty()
-            && let Some((ex_seq, ex_epoch, ex_tid, ex_ts)) = tx
+        //
+        // CRITICAL: For `StatusChanged`, ONLY deduplicate against the MOST RECENT `status_changed`
+        // row! Matching any historical row at the same `source_shim_seq` would silently swallow a
+        // legitimate state cycle such as `Idle@N -> Running@N -> Idle@N` (e.g. clicking Stop before
+        // the next stdout frame arrives) and leave `agents.status_json` permanently wedged in
+        // `Running`!
+        if ckey.is_none() && effective_shim_seq > 0 && !effective_shim_gen.is_empty() {
+            if let TimelinePayload::StatusChanged { ref status } = payload {
+                struct LatestStatusRow {
+                    seq: i64,
+                    epoch: u32,
+                    turn_id: Option<String>,
+                    timestamp: String,
+                    source_shim_gen: String,
+                    source_shim_seq: i64,
+                    payload_json: String,
+                }
+                let latest_status = tx
+                    .query_row(
+                        "SELECT seq, epoch, turn_id, timestamp, source_shim_gen, source_shim_seq, payload_json
+                         FROM timeline_events
+                         WHERE agent_id = ?1 AND event_type = 'status_changed'
+                         ORDER BY seq DESC
+                         LIMIT 1",
+                        params![agent_id],
+                        |r| {
+                            Ok(LatestStatusRow {
+                                seq: r.get::<_, i64>(0)?,
+                                epoch: r.get::<_, i64>(1)? as u32,
+                                turn_id: r.get::<_, Option<String>>(2)?,
+                                timestamp: r.get::<_, String>(3)?,
+                                source_shim_gen: r.get::<_, String>(4)?,
+                                source_shim_seq: r.get::<_, i64>(5)?,
+                                payload_json: r.get::<_, String>(6)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                if let Some(ex) = latest_status
+                    && ex.source_shim_gen == effective_shim_gen
+                    && ex.source_shim_seq == effective_shim_seq as i64
+                    && ex.payload_json == payload_json
+                {
+                    let status_json = serde_json::to_string(status)?;
+                    tx.execute(
+                        "UPDATE agents SET status_json = ?1, updated_at = ?2
+                         WHERE agent_id = ?3 AND status_json != ?1",
+                        params![status_json, now_str, agent_id],
+                    )?;
+                    sync_turn_lifecycle_for_status_in_tx(
+                        tx,
+                        agent_id,
+                        status,
+                        now.timestamp_millis(),
+                        effective_shim_seq,
+                        &effective_shim_gen,
+                    )?;
+                    return Ok((
+                        TimelineEvent {
+                            seq: ex.seq as u64,
+                            epoch: ex.epoch,
+                            agent_id: agent_id.to_string(),
+                            turn_id: ex.turn_id.or_else(|| turn_id.map(ToOwned::to_owned)),
+                            timestamp: parse_ts(&ex.timestamp),
+                            payload,
+                        },
+                        false,
+                    ));
+                }
+            } else if let Some((ex_seq, ex_epoch, ex_tid, ex_ts)) = tx
                 .query_row(
                     "SELECT seq, epoch, turn_id, timestamp
                      FROM timeline_events
@@ -8481,18 +9055,19 @@ impl OrbitStore {
                     },
                 )
                 .optional()?
-        {
-            return Ok((
-                TimelineEvent {
-                    seq: ex_seq as u64,
-                    epoch: ex_epoch,
-                    agent_id: agent_id.to_string(),
-                    turn_id: ex_tid.or_else(|| turn_id.map(ToOwned::to_owned)),
-                    timestamp: parse_ts(&ex_ts),
-                    payload,
-                },
-                false,
-            ));
+            {
+                return Ok((
+                    TimelineEvent {
+                        seq: ex_seq as u64,
+                        epoch: ex_epoch,
+                        agent_id: agent_id.to_string(),
+                        turn_id: ex_tid.or_else(|| turn_id.map(ToOwned::to_owned)),
+                        timestamp: parse_ts(&ex_ts),
+                        payload,
+                    },
+                    false,
+                ));
+            }
         }
 
         // R16-04 / R19-01 / R20-02 / R21-01: Never let a replayed streaming prefix, duplicate/shorter
@@ -8766,6 +9341,13 @@ impl OrbitStore {
                         )?;
                         search::delete_daemon_fts_by_seqs(tx, &[existing_seq])?;
                         search::sync_daemon_fts_upsert(tx, existing_seq, agent_id, &payload)?;
+                        sync_provider_bg_task_for_tool_call_in_tx(
+                            tx,
+                            agent_id,
+                            existing_turn_id.as_deref().or(turn_id),
+                            &payload,
+                            now.timestamp_millis(),
+                        )?;
                         tx.execute(
                             "UPDATE agents
                              SET timeline_epoch = timeline_epoch + 1, updated_at = ?1
@@ -8940,6 +9522,13 @@ impl OrbitStore {
         }
         let seq = tx.last_insert_rowid() as u64;
         search::sync_daemon_fts_upsert(tx, seq as i64, agent_id, &payload)?;
+        sync_provider_bg_task_for_tool_call_in_tx(
+            tx,
+            agent_id,
+            turn_id,
+            &payload,
+            now.timestamp_millis(),
+        )?;
 
         if let TimelinePayload::StatusChanged { ref status } = payload {
             let status_json = serde_json::to_string(status)?;
@@ -8947,6 +9536,14 @@ impl OrbitStore {
                 "UPDATE agents SET latest_seq = ?1, status_json = ?2, updated_at = ?3 WHERE agent_id = ?4",
             )?;
             upd_stmt.execute(params![seq as i64, status_json, now_str, agent_id])?;
+            sync_turn_lifecycle_for_status_in_tx(
+                tx,
+                agent_id,
+                status,
+                now.timestamp_millis(),
+                effective_shim_seq,
+                &effective_shim_gen,
+            )?;
         } else {
             let mut upd_stmt = tx.prepare_cached(
                 "UPDATE agents SET latest_seq = ?1, updated_at = ?2 WHERE agent_id = ?3",
@@ -10262,6 +10859,8 @@ impl OrbitStore {
                 .optional()?;
             if let Some(ref mut a) = ag {
                 a.queued_prompts = load_queued_prompts_for_agent(&tx, &a.agent_id)?;
+                a.foreground_started_at_ms =
+                    load_foreground_started_at_ms_conn(&tx, &a.agent_id, &a.status);
             }
             pre_updated = ag;
         }
@@ -10300,10 +10899,19 @@ impl OrbitStore {
                 params![state_str, agent_id],
             )?;
             if set_idle {
+                let now = Utc::now();
                 let status_json = serde_json::to_string(&AgentStatus::Idle)?;
                 tx.execute(
                     "UPDATE agents SET status_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
-                    params![status_json, Utc::now().to_rfc3339(), agent_id],
+                    params![status_json, now.to_rfc3339(), agent_id],
+                )?;
+                sync_turn_lifecycle_for_status_in_tx(
+                    &tx,
+                    agent_id,
+                    &AgentStatus::Idle,
+                    now.timestamp_millis(),
+                    0,
+                    "",
                 )?;
             }
             let sql = format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE agent_id = ?1");
@@ -10312,6 +10920,8 @@ impl OrbitStore {
                 .optional()?;
             if let Some(ref mut a) = ag {
                 a.queued_prompts = load_queued_prompts_for_agent(&tx, &a.agent_id)?;
+                a.foreground_started_at_ms =
+                    load_foreground_started_at_ms_conn(&tx, &a.agent_id, &a.status);
             }
             post_updated = ag;
         }
@@ -10643,6 +11253,8 @@ impl OrbitStore {
                     .optional()?
                 {
                     ag.queued_prompts = load_queued_prompts_for_agent(&tx, &ag.agent_id)?;
+                    ag.foreground_started_at_ms =
+                        load_foreground_started_at_ms_conn(&tx, &ag.agent_id, &ag.status);
                     updated_agent = Some(ag);
                 }
             }
@@ -11657,6 +12269,18 @@ impl OrbitStore {
                 "UPDATE timeline_events SET payload_json = ?1 WHERE seq = ?2",
                 params![updated_json, seq],
             )?;
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        for (cid, final_status) in settlements {
+            if *final_status != ToolCallStatus::Running && !cid.trim().is_empty() {
+                tx.execute(
+                    "UPDATE provider_bg_tasks
+                     SET ended_at_ms = ?1
+                     WHERE agent_id = ?2 AND call_id = ?3 AND ended_at_ms IS NULL",
+                    params![now_ms, agent_id, cid.trim()],
+                )?;
+            }
         }
 
         if updated_count > 0 {
@@ -12825,7 +13449,20 @@ impl OrbitStore {
             )
             .unwrap_or(0);
         let status_json = serde_json::to_string(&AgentStatus::Idle)?;
-        let now_str = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        sync_turn_lifecycle_for_status_in_tx(
+            &tx,
+            agent_id,
+            &AgentStatus::Idle,
+            now.timestamp_millis(),
+            0,
+            "",
+        )?;
+        tx.execute(
+            "DELETE FROM provider_bg_tasks WHERE agent_id = ?1 AND ended_at_ms IS NULL",
+            params![agent_id],
+        )?;
 
         let updated_rows = tx.execute(
             "UPDATE agents
@@ -13941,7 +14578,303 @@ pub(crate) fn map_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSu
         forked_at_seq,
         acp_agent_id,
         has_pending_async_work: false,
+        waiting_on: None,
+        foreground_started_at_ms: None,
     })
+}
+
+pub(crate) fn sync_turn_lifecycle_for_status_in_tx(
+    tx: &rusqlite::Connection,
+    agent_id: &str,
+    status: &AgentStatus,
+    now_ms: i64,
+    effective_shim_seq: u64,
+    effective_shim_gen: &str,
+) -> Result<(), StoreError> {
+    let sgen = effective_shim_gen.trim();
+    match status {
+        AgentStatus::Running { turn_id } => {
+            let tid = turn_id.trim();
+            if !tid.is_empty() {
+                tx.execute(
+                    "UPDATE turn_lifecycle
+                     SET state = 'ended',
+                         ended_at_ms = ?1,
+                         ended_shim_seq = CASE WHEN ?2 > 0 THEN ?2 ELSE COALESCE(ended_shim_seq, 0) END,
+                         end_reason = 'superseded'
+                     WHERE agent_id = ?3 AND turn_id != ?4 AND state != 'ended'",
+                    params![now_ms, effective_shim_seq as i64, agent_id, tid],
+                )?;
+                tx.execute(
+                    "INSERT INTO turn_lifecycle (
+                         agent_id, turn_id, shim_generation_id, state,
+                         started_at_ms, started_shim_seq, foreground_since_ms,
+                         ended_at_ms, ended_shim_seq, end_reason
+                     )
+                     VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?4, NULL, NULL, NULL)
+                     ON CONFLICT(agent_id, turn_id) DO UPDATE SET
+                         shim_generation_id = CASE WHEN excluded.shim_generation_id != '' THEN excluded.shim_generation_id ELSE turn_lifecycle.shim_generation_id END,
+                         foreground_since_ms = CASE WHEN turn_lifecycle.state = 'running' THEN turn_lifecycle.foreground_since_ms ELSE excluded.foreground_since_ms END,
+                         state = 'running',
+                         ended_at_ms = NULL,
+                         ended_shim_seq = NULL,
+                         end_reason = NULL",
+                    params![agent_id, tid, sgen, now_ms, effective_shim_seq as i64],
+                )?;
+            }
+        }
+        AgentStatus::AutonomousWakeup { turn_id, .. } if status.is_foreground_busy() => {
+            let tid = turn_id.trim();
+            if !tid.is_empty() {
+                tx.execute(
+                    "UPDATE turn_lifecycle
+                     SET state = 'ended',
+                         ended_at_ms = ?1,
+                         ended_shim_seq = CASE WHEN ?2 > 0 THEN ?2 ELSE COALESCE(ended_shim_seq, 0) END,
+                         end_reason = 'superseded'
+                     WHERE agent_id = ?3 AND turn_id != ?4 AND state != 'ended'",
+                    params![now_ms, effective_shim_seq as i64, agent_id, tid],
+                )?;
+                tx.execute(
+                    "INSERT INTO turn_lifecycle (
+                         agent_id, turn_id, shim_generation_id, state,
+                         started_at_ms, started_shim_seq, foreground_since_ms,
+                         ended_at_ms, ended_shim_seq, end_reason
+                     )
+                     VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?4, NULL, NULL, NULL)
+                     ON CONFLICT(agent_id, turn_id) DO UPDATE SET
+                         shim_generation_id = CASE WHEN excluded.shim_generation_id != '' THEN excluded.shim_generation_id ELSE turn_lifecycle.shim_generation_id END,
+                         foreground_since_ms = CASE WHEN turn_lifecycle.state = 'running' THEN turn_lifecycle.foreground_since_ms ELSE excluded.foreground_since_ms END,
+                         state = 'running',
+                         ended_at_ms = NULL,
+                         ended_shim_seq = NULL,
+                         end_reason = NULL",
+                    params![agent_id, tid, sgen, now_ms, effective_shim_seq as i64],
+                )?;
+            }
+        }
+        AgentStatus::AwaitingPermission { turn_id, .. } => {
+            let tid = turn_id.trim();
+            if !tid.is_empty() {
+                tx.execute(
+                    "INSERT INTO turn_lifecycle (
+                         agent_id, turn_id, shim_generation_id, state,
+                         started_at_ms, started_shim_seq, foreground_since_ms,
+                         ended_at_ms, ended_shim_seq, end_reason
+                     )
+                     VALUES (?1, ?2, ?3, 'awaiting_permission', ?4, ?5, ?4, NULL, NULL, NULL)
+                     ON CONFLICT(agent_id, turn_id) DO UPDATE SET
+                         shim_generation_id = CASE WHEN excluded.shim_generation_id != '' THEN excluded.shim_generation_id ELSE turn_lifecycle.shim_generation_id END,
+                         state = 'awaiting_permission',
+                         ended_at_ms = NULL,
+                         ended_shim_seq = NULL,
+                         end_reason = NULL",
+                    params![agent_id, tid, sgen, now_ms, effective_shim_seq as i64],
+                )?;
+            }
+        }
+        AgentStatus::Idle
+        | AgentStatus::Closed
+        | AgentStatus::Error { .. }
+        | AgentStatus::AutonomousWakeup { .. } => {
+            let reason = match status {
+                AgentStatus::Idle => "idle",
+                AgentStatus::Closed => "closed",
+                AgentStatus::Error { .. } => "error",
+                AgentStatus::AutonomousWakeup { .. } => "background_waiting",
+                _ => "idle",
+            };
+            tx.execute(
+                "UPDATE turn_lifecycle
+                 SET state = 'ended',
+                     ended_at_ms = ?1,
+                     ended_shim_seq = CASE WHEN ?2 > 0 THEN ?2 ELSE COALESCE(ended_shim_seq, 0) END,
+                     end_reason = ?3,
+                     shim_generation_id = CASE WHEN ?4 != '' THEN ?4 ELSE shim_generation_id END
+                 WHERE agent_id = ?5 AND state != 'ended'",
+                params![now_ms, effective_shim_seq as i64, reason, sgen, agent_id],
+            )?;
+            if matches!(
+                status,
+                AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
+            ) {
+                tx.execute(
+                    "UPDATE provider_bg_tasks
+                     SET ended_at_ms = ?1
+                     WHERE agent_id = ?2 AND ended_at_ms IS NULL",
+                    params![now_ms, agent_id],
+                )?;
+            }
+        }
+        AgentStatus::Initializing => {}
+    }
+    Ok(())
+}
+
+fn classify_provider_bg_task_kind(
+    detail: &orbit_protocol::ToolCallDetail,
+    bg: &orbit_protocol::BackgroundTaskInfo,
+) -> &'static str {
+    let label_lc = bg.label.as_deref().unwrap_or("").to_ascii_lowercase();
+    if label_lc.starts_with("timer:") || label_lc.starts_with("cron:") || label_lc.contains("timer")
+    {
+        return "timer";
+    }
+    if let orbit_protocol::ToolCallDetail::Generic { tool_name, .. } = detail {
+        let name_lc = tool_name.to_ascii_lowercase();
+        if name_lc.contains("schedule") || name_lc.contains("timer") {
+            return "timer";
+        }
+    }
+    "background_task"
+}
+
+pub(crate) fn sync_provider_bg_task_for_tool_call_in_tx(
+    tx: &rusqlite::Connection,
+    agent_id: &str,
+    turn_id: Option<&str>,
+    payload: &TimelinePayload,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let TimelinePayload::ToolCall {
+        call_id,
+        status,
+        detail,
+        background_task,
+    } = payload
+    else {
+        return Ok(());
+    };
+    let cid = call_id.trim();
+    if cid.is_empty() {
+        return Ok(());
+    }
+    let task_id = background_task
+        .as_ref()
+        .and_then(|bg| bg.task_id.as_deref())
+        .map(str::trim)
+        .unwrap_or("");
+    if *status == ToolCallStatus::Running {
+        if let Some(bg) = background_task {
+            let kind = classify_provider_bg_task_kind(detail, bg);
+            let owner_tid = turn_id.unwrap_or("").trim();
+            tx.execute(
+                "INSERT INTO provider_bg_tasks (
+                     agent_id, call_id, task_id, owner_turn_id, kind, label, started_at_ms, ended_at_ms
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)
+                 ON CONFLICT(agent_id, call_id) DO UPDATE SET
+                     task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE provider_bg_tasks.task_id END,
+                     kind = excluded.kind,
+                     label = CASE WHEN excluded.label != '' THEN excluded.label ELSE provider_bg_tasks.label END,
+                     ended_at_ms = NULL",
+                params![
+                    agent_id,
+                    cid,
+                    task_id,
+                    owner_tid,
+                    kind,
+                    bg.label.as_deref().unwrap_or(""),
+                    now_ms
+                ],
+            )?;
+        }
+    } else {
+        // Settle by `(agent_id, call_id)` OR matching provider `task_id` regardless of which turn
+        // or synthetic call_id emitted completion.
+        tx.execute(
+            "UPDATE provider_bg_tasks
+             SET ended_at_ms = ?1
+             WHERE agent_id = ?2
+               AND ended_at_ms IS NULL
+               AND (call_id = ?3 OR (?4 != '' AND task_id = ?4))",
+            params![now_ms, agent_id, cid, task_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_foreground_started_at_ms_conn(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    status: &AgentStatus,
+) -> Option<i64> {
+    if !status.is_foreground_busy() {
+        return None;
+    }
+    let active_tid = match status {
+        AgentStatus::Running { turn_id } | AgentStatus::AutonomousWakeup { turn_id, .. } => {
+            let t = turn_id.trim();
+            (!t.is_empty()).then_some(t)
+        }
+        _ => None,
+    };
+    if let Some(tid) = active_tid
+        && let Ok(Some(since_ms)) = conn
+            .query_row(
+                "SELECT foreground_since_ms
+                 FROM turn_lifecycle
+                 WHERE agent_id = ?1 AND turn_id = ?2 AND state = 'running'",
+                params![agent_id, tid],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+        && since_ms > 0
+    {
+        return Some(since_ms);
+    }
+    if let Ok(Some(since_ms)) = conn
+        .query_row(
+            "SELECT foreground_since_ms
+             FROM turn_lifecycle
+             WHERE agent_id = ?1 AND state = 'running'
+             ORDER BY foreground_since_ms DESC
+             LIMIT 1",
+            params![agent_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        && since_ms > 0
+    {
+        return Some(since_ms);
+    }
+    // Pre-migration legacy fallback: read the timestamp of the latest running `status_changed` row.
+    if let Ok(Some((ts_str, payload_json))) = conn
+        .query_row(
+            "SELECT timestamp, payload_json
+             FROM timeline_events
+             WHERE agent_id = ?1 AND event_type = 'status_changed'
+             ORDER BY seq DESC
+             LIMIT 1",
+            params![agent_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        && let Ok(TimelinePayload::StatusChanged { status: latest_st }) =
+            serde_json::from_str::<TimelinePayload>(&payload_json)
+        && latest_st.is_foreground_busy()
+    {
+        return parse_ts_opt(&ts_str).map(|dt| dt.timestamp_millis());
+    }
+    None
+}
+
+pub(crate) fn load_all_foreground_started_at_ms_grouped(
+    conn: &rusqlite::Connection,
+) -> Result<HashMap<String, i64>, StoreError> {
+    let mut out: HashMap<String, i64> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT agent_id, MAX(foreground_since_ms)
+         FROM turn_lifecycle
+         WHERE state = 'running' AND foreground_since_ms > 0
+         GROUP BY agent_id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows {
+        let (aid, since_ms) = row?;
+        out.insert(aid, since_ms);
+    }
+    Ok(out)
 }
 
 /// Idempotently add a nullable/defaulted column by inspecting `PRAGMA table_info(<table>)` first.
@@ -14347,6 +15280,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 Some("session_abc"),
             )
@@ -14461,6 +15396,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&parent, Some("ref_p")).expect("parent");
 
@@ -14678,6 +15615,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 Some("prov_sess_1"),
             )
@@ -14846,6 +15785,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -14946,6 +15887,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -15176,6 +16119,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -15354,6 +16299,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 Some("sess_bg"),
             )
@@ -15522,6 +16469,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     labels: Default::default(),
                     latest_seq: 0,
                     timeline_epoch: 0,
@@ -15737,6 +16686,8 @@ mod tests {
             forked_at_seq: at_seq,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         store
@@ -15935,6 +16886,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store
             .upsert_agent(&mk_ag("ag_live_src"), None)
@@ -16277,6 +17230,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&ag, None).expect("upsert agent");
         let loaded = store.get_agent("ag_fast").expect("get").expect("some");
@@ -16420,6 +17375,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store
             .upsert_agent(&ag, Some("native_sess_atomic"))
@@ -16530,6 +17487,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: Some("opencode".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         store
@@ -16651,6 +17610,8 @@ mod tests {
                     provider: ProviderKind::Antigravity,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -17064,6 +18025,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -17333,6 +18296,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -17595,6 +18560,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -17826,6 +18793,8 @@ mod tests {
                     fast_mode: false,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     mode: SessionMode::AcceptEdits,
                     status: AgentStatus::Idle,
                     parent_agent_id: None,
@@ -18019,6 +18988,8 @@ mod tests {
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -18346,6 +19317,8 @@ mod tests {
             provider: ProviderKind::Acp,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -18621,6 +19594,8 @@ mod tests {
             provider: ProviderKind::Acp,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -18748,6 +19723,8 @@ mod tests {
             provider: ProviderKind::Acp,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -19027,6 +20004,8 @@ mod tests {
             provider: ProviderKind::Acp,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -19367,6 +20346,8 @@ mod tests {
                     fast_mode: false,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -19707,6 +20688,8 @@ mod tests {
                     fast_mode: false,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -19952,6 +20935,8 @@ mod tests {
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                         model: None,
                         effort: None,
                         fast_mode: false,
@@ -20164,6 +21149,8 @@ mod tests {
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                         model: None,
                         effort: None,
                         fast_mode: false,
@@ -20366,6 +21353,8 @@ mod tests {
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                         model: model.map(ToOwned::to_owned),
                         effort: None,
                         fast_mode: false,
@@ -20812,6 +21801,8 @@ mod tests {
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                         model: model.map(ToOwned::to_owned),
                         effort: None,
                         fast_mode: false,
@@ -21234,6 +22225,8 @@ mod tests {
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                         model: model.map(ToOwned::to_owned),
                         effort: None,
                         fast_mode: false,
@@ -21708,6 +22701,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&ag, None).expect("ag");
 
@@ -21897,6 +22892,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         let mut ag_live = mk_agent("ag_live");
@@ -22161,6 +23158,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store
             .upsert_replica_agents("host_a", std::slice::from_ref(&ag))
@@ -22266,6 +23265,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&ag, None).expect("upsert");
         let ev = store
@@ -22373,6 +23374,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         store
@@ -22559,6 +23562,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&summary, None).expect("upsert agent");
 
@@ -23051,6 +24056,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -23140,6 +24147,690 @@ mod tests {
                 .peek_queued_prompt("ag_qdel", "q_deliv")
                 .expect("peek deliv")
                 .is_some()
+        );
+    }
+
+    fn make_ssot_test_agent(
+        agent_id: &str,
+        workspace_id: &str,
+        status: AgentStatus,
+    ) -> AgentSummary {
+        let now = Utc::now();
+        AgentSummary {
+            agent_id: agent_id.into(),
+            workspace_id: workspace_id.into(),
+            cwd: "/tmp".into(),
+            title: "SSOT Test".into(),
+            provider: ProviderKind::Antigravity,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: Some(now),
+            queued_prompts: vec![],
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
+        }
+    }
+
+    fn seed_ssot_workspace(store: &OrbitStore, ws_id: &str) {
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: ws_id.into(),
+                title: "WS SSOT".into(),
+                cwd: "/tmp".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+    }
+
+    #[test]
+    fn session_state_ssot_cross_turn_bg_tool_settles_all_historical_turns() {
+        let store = OrbitStore::open_in_memory().expect("store");
+        seed_ssot_workspace(&store, "ws_ssot_1");
+        store
+            .upsert_agent(
+                &make_ssot_test_agent("ag_ssot_1", "ws_ssot_1", AgentStatus::Idle),
+                None,
+            )
+            .expect("agent");
+
+        // Reproduce the exact production incident: 19 historical turns each start a `schedule`
+        // background tool in `turn_i` and complete it in a later `bgwait_i` turn.
+        let mut sseq = 100u64;
+        for i in 1..=19u64 {
+            let tid = format!("turn_hist_{i}");
+            let bg_tid = format!("bgwait_hist_{i}");
+            let cid = format!("call_sched_{i}");
+            store
+                .append_timeline_event_deduped_with_shim_source(
+                    "ag_ssot_1",
+                    1,
+                    Some(&tid),
+                    TimelinePayload::UserPrompt {
+                        message_id: format!("m_{i}"),
+                        text: format!("run patrol {i}"),
+                        badges: vec![],
+                    },
+                    sseq,
+                    "sgen_1",
+                )
+                .expect("prompt");
+            sseq += 1;
+            store
+                .append_timeline_event_deduped_with_shim_source(
+                    "ag_ssot_1",
+                    1,
+                    Some(&tid),
+                    TimelinePayload::StatusChanged {
+                        status: AgentStatus::Running {
+                            turn_id: tid.clone(),
+                        },
+                    },
+                    sseq,
+                    "sgen_1",
+                )
+                .expect("running");
+            sseq += 1;
+            store
+                .append_timeline_event_deduped_with_shim_source(
+                    "ag_ssot_1",
+                    1,
+                    Some(&tid),
+                    TimelinePayload::ToolCall {
+                        call_id: cid.clone(),
+                        status: ToolCallStatus::Running,
+                        detail: ToolCallDetail::Generic {
+                            tool_name: "schedule".into(),
+                            arguments_json: "{}".into(),
+                        },
+                        background_task: Some(orbit_protocol::BackgroundTaskInfo {
+                            task_id: Some(format!("sched_{i}")),
+                            label: Some("timer:90m".into()),
+                            log_path: None,
+                        }),
+                    },
+                    sseq,
+                    "sgen_1",
+                )
+                .expect("tool start");
+            sseq += 1;
+            // Tool completes in a DIFFERENT turn_id (`bgwait_hist_i`).
+            store
+                .append_timeline_event_deduped_with_shim_source(
+                    "ag_ssot_1",
+                    1,
+                    Some(&bg_tid),
+                    TimelinePayload::ToolCall {
+                        call_id: cid,
+                        status: ToolCallStatus::Completed,
+                        detail: ToolCallDetail::Generic {
+                            tool_name: "schedule".into(),
+                            arguments_json: "{}".into(),
+                        },
+                        background_task: Some(orbit_protocol::BackgroundTaskInfo {
+                            task_id: Some(format!("sched_{i}")),
+                            label: Some("timer:90m".into()),
+                            log_path: None,
+                        }),
+                    },
+                    sseq,
+                    "sgen_1",
+                )
+                .expect("tool complete cross-turn");
+            sseq += 1;
+        }
+
+        // Final foreground settlement to Idle at sseq = 4117.
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_1",
+                1,
+                None,
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle,
+                },
+                4117,
+                "sgen_1",
+            )
+            .expect("idle");
+
+        let settled = store
+            .try_list_settled_turn_ids("ag_ssot_1")
+            .expect("try_list_settled_turn_ids");
+        for i in 1..=19u64 {
+            assert!(
+                settled.contains(&format!("turn_hist_{i}")),
+                "historical turn_hist_{i} must be settled after cross-turn bg tool completion + Idle"
+            );
+        }
+        assert!(
+            store
+                .list_open_provider_bg_tasks("ag_ssot_1")
+                .expect("bg tasks")
+                .is_empty(),
+            "all cross-turn completed provider_bg_tasks must be closed"
+        );
+        assert_eq!(
+            store
+                .max_settled_status_shim_seq("ag_ssot_1", "sgen_1")
+                .expect("max settled"),
+            4117
+        );
+
+        // Cross-turn AND cross-call_id completion linked by provider `task_id` must also close
+        // `provider_bg_tasks` cleanly!
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_1",
+                1,
+                Some("turn_xcall_1"),
+                TimelinePayload::ToolCall {
+                    call_id: "call_start_A".into(),
+                    status: ToolCallStatus::Running,
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "run_command".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    background_task: Some(orbit_protocol::BackgroundTaskInfo {
+                        task_id: Some("task_shared_T".into()),
+                        label: Some("bg build".into()),
+                        log_path: None,
+                    }),
+                },
+                4118,
+                "sgen_1",
+            )
+            .expect("start A");
+        assert_eq!(
+            store
+                .list_open_provider_bg_tasks("ag_ssot_1")
+                .expect("open")
+                .len(),
+            1
+        );
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_1",
+                1,
+                Some("bgwait_xcall_2"),
+                TimelinePayload::ToolCall {
+                    call_id: "call_finish_B".into(),
+                    status: ToolCallStatus::Completed,
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "run_command".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    background_task: Some(orbit_protocol::BackgroundTaskInfo {
+                        task_id: Some("task_shared_T".into()),
+                        label: Some("bg build".into()),
+                        log_path: None,
+                    }),
+                },
+                4119,
+                "sgen_1",
+            )
+            .expect("finish B");
+        assert!(
+            store
+                .list_open_provider_bg_tasks("ag_ssot_1")
+                .expect("closed by task_id")
+                .is_empty(),
+            "completing under a different call_id with matching task_id must close provider_bg_tasks"
+        );
+    }
+
+    #[test]
+    fn session_state_ssot_r19_01_stop_at_same_shim_seq_never_swallowed() {
+        let store = OrbitStore::open_in_memory().expect("store");
+        seed_ssot_workspace(&store, "ws_ssot_2");
+        store
+            .upsert_agent(
+                &make_ssot_test_agent("ag_ssot_2", "ws_ssot_2", AgentStatus::Idle),
+                None,
+            )
+            .expect("agent");
+
+        // 1. Initial Idle at shim_seq=4117.
+        let (ev1, m1) = store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_2",
+                1,
+                Some("t_old"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle,
+                },
+                4117,
+                "sgen_1",
+            )
+            .expect("idle1");
+        assert!(m1);
+
+        // 2. Exact back-to-back duplicate Idle@4117 STILL deduplicates cleanly.
+        let (ev1_dup, m1_dup) = store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_2",
+                1,
+                Some("t_old"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle,
+                },
+                4117,
+                "sgen_1",
+            )
+            .expect("idle1 dup");
+        assert!(!m1_dup);
+        assert_eq!(ev1_dup.seq, ev1.seq);
+
+        // 3. Transition to Running at the same shim_seq=4117.
+        let (_, m2) = store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_2",
+                1,
+                Some("t_old"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Running {
+                        turn_id: "t_old".into(),
+                    },
+                },
+                4117,
+                "sgen_1",
+            )
+            .expect("running");
+        assert!(m2);
+        let ag_run = store.get_agent("ag_ssot_2").expect("get").expect("some");
+        assert!(matches!(ag_run.status, AgentStatus::Running { .. }));
+        assert!(
+            ag_run.foreground_started_at_ms.is_some(),
+            "Running status must populate foreground_started_at_ms from turn_lifecycle"
+        );
+
+        // 4. User clicks Stop -> emits Idle at the EXACT SAME shim_seq=4117!
+        //    R19-01 dedup MUST NOT match the earlier pre-Running Idle@4117 row.
+        let (ev3, m3) = store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_2",
+                1,
+                Some("t_old"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle,
+                },
+                4117,
+                "sgen_1",
+            )
+            .expect("stop idle");
+        assert!(
+            m3,
+            "Idle after Running on the same shim_seq MUST NOT be swallowed"
+        );
+        assert!(ev3.seq > ev1.seq);
+        let ag_stopped = store.get_agent("ag_ssot_2").expect("get").expect("some");
+        assert!(
+            matches!(ag_stopped.status, AgentStatus::Idle),
+            "agents.status_json MUST transition to Idle on same-shim_seq Stop"
+        );
+        assert!(
+            ag_stopped.foreground_started_at_ms.is_none(),
+            "foreground_started_at_ms MUST clear to None on Idle"
+        );
+    }
+
+    #[test]
+    fn session_state_ssot_infer_reattach_ignores_streaming_before_settled_status() {
+        let store = OrbitStore::open_in_memory().expect("store");
+        seed_ssot_workspace(&store, "ws_ssot_3");
+        store
+            .upsert_agent(
+                &make_ssot_test_agent("ag_ssot_3", "ws_ssot_3", AgentStatus::Idle),
+                None,
+            )
+            .expect("agent");
+
+        // Open streaming assistant message followed by settled Idle status.
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_3",
+                1,
+                Some("turn_stale_stream"),
+                TimelinePayload::AssistantMessage {
+                    item_id: "m_stream_1".into(),
+                    text: "partial".into(),
+                    streaming: true,
+                },
+                50,
+                "sgen_1",
+            )
+            .expect("stream");
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_3",
+                1,
+                Some("turn_stale_stream"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle,
+                },
+                51,
+                "sgen_1",
+            )
+            .expect("idle");
+
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            store.infer_reattach_active_turn_id_excluding("ag_ssot_3", &AgentStatus::Idle, &empty),
+            None,
+            "stale streaming:true before StatusChanged(Idle) MUST NOT infer an active turn"
+        );
+
+        // Also check background waiting (`waiting:1 timer`) counts as foreground-settled.
+        let waiting_status = AgentStatus::AutonomousWakeup {
+            turn_id: "bg_1".into(),
+            source: "waiting:1 timer".into(),
+        };
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_ssot_3",
+                1,
+                Some("bg_1"),
+                TimelinePayload::StatusChanged {
+                    status: waiting_status.clone(),
+                },
+                52,
+                "sgen_1",
+            )
+            .expect("waiting");
+        assert_eq!(
+            store.infer_reattach_active_turn_id_excluding("ag_ssot_3", &waiting_status, &empty),
+            None,
+            "background waiting status MUST NOT resurrect older streaming turn"
+        );
+    }
+
+    #[test]
+    fn session_state_ssot_phantom_detector_and_healer_protects_silent_thinking() {
+        let store = OrbitStore::open_in_memory().expect("store");
+        seed_ssot_workspace(&store, "ws_ssot_4");
+        store
+            .upsert_agent(
+                &make_ssot_test_agent("ag_phantom", "ws_ssot_4", AgentStatus::Idle),
+                None,
+            )
+            .expect("phantom agent");
+        store
+            .upsert_agent(
+                &make_ssot_test_agent("ag_silent", "ws_ssot_4", AgentStatus::Idle),
+                None,
+            )
+            .expect("silent agent");
+
+        // Case A: Exact pre-contaminated phantom resurrection pattern (`old_turn` existed before
+        // `Idle@4117`, then `Running(old_turn)@4117` appeared with zero new prompts/activity).
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_phantom",
+                1,
+                Some("turn_old"),
+                TimelinePayload::UserPrompt {
+                    message_id: "u_old".into(),
+                    text: "old work".into(),
+                    badges: vec![],
+                },
+                4000,
+                "sgen_p",
+            )
+            .expect("old prompt");
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_phantom",
+                1,
+                Some("turn_old"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle,
+                },
+                4117,
+                "sgen_p",
+            )
+            .expect("old idle");
+        let phantom_running = AgentStatus::Running {
+            turn_id: "turn_old".into(),
+        };
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_phantom",
+                1,
+                Some("turn_old"),
+                TimelinePayload::StatusChanged {
+                    status: phantom_running.clone(),
+                },
+                4117,
+                "sgen_p",
+            )
+            .expect("phantom running");
+
+        let detected = store
+            .detect_phantom_resurrected_running_turn("ag_phantom", &phantom_running, "sgen_p")
+            .expect("detect");
+        assert_eq!(detected, Some(("turn_old".to_string(), 4117)));
+
+        let healed = store
+            .heal_phantom_running_turn_to_idle("ag_phantom", "turn_old", "sgen_p", 4117)
+            .expect("heal")
+            .expect("healed agent");
+        assert!(matches!(healed.1.status, AgentStatus::Idle));
+        assert!(healed.1.foreground_started_at_ms.is_none());
+        assert_eq!(
+            store
+                .detect_phantom_resurrected_running_turn("ag_phantom", &healed.1.status, "sgen_p")
+                .expect("re-detect"),
+            None
+        );
+
+        // Case B: Genuine silent long-thinking turn (`Idle@4117`, then NEW UserPrompt + Running
+        // with brand-new turn_id at the same shim_seq=4117 and zero model output yet).
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_silent",
+                1,
+                Some("turn_prev"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle,
+                },
+                4117,
+                "sgen_s",
+            )
+            .expect("prev idle");
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_silent",
+                1,
+                Some("turn_new_thinking"),
+                TimelinePayload::UserPrompt {
+                    message_id: "u_new".into(),
+                    text: "deep analysis".into(),
+                    badges: vec![],
+                },
+                4117,
+                "sgen_s",
+            )
+            .expect("new prompt");
+        let genuine_running = AgentStatus::Running {
+            turn_id: "turn_new_thinking".into(),
+        };
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_silent",
+                1,
+                Some("turn_new_thinking"),
+                TimelinePayload::StatusChanged {
+                    status: genuine_running.clone(),
+                },
+                4117,
+                "sgen_s",
+            )
+            .expect("genuine running");
+
+        assert_eq!(
+            store
+                .detect_phantom_resurrected_running_turn("ag_silent", &genuine_running, "sgen_s")
+                .expect("detect silent"),
+            None,
+            "genuine silent long-thinking turn MUST NEVER be misclassified as phantom"
+        );
+    }
+
+    #[test]
+    fn session_state_ssot_atomic_phantom_heal_aborts_on_live_turn_and_preserves_epoch() {
+        let store = OrbitStore::open_in_memory().expect("store");
+        seed_ssot_workspace(&store, "ws_ssot_5");
+        let mut ag = make_ssot_test_agent("ag_atomic_heal", "ws_ssot_5", AgentStatus::Idle);
+        ag.timeline_epoch = 2;
+        store.upsert_agent(&ag, None).expect("agent");
+
+        // Pre-contaminated phantom sequence at epoch 2 (`old_turn` -> `Idle@77` -> `Running(old_turn)@77`).
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_atomic_heal",
+                2,
+                Some("turn_ep2_old"),
+                TimelinePayload::UserPrompt {
+                    message_id: "u_ep2".into(),
+                    text: "old".into(),
+                    badges: vec![],
+                },
+                70,
+                "sgen_e2",
+            )
+            .expect("old prompt");
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_atomic_heal",
+                2,
+                Some("turn_ep2_old"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle,
+                },
+                77,
+                "sgen_e2",
+            )
+            .expect("old idle");
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_atomic_heal",
+                2,
+                Some("turn_ep2_old"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Running {
+                        turn_id: "turn_ep2_old".into(),
+                    },
+                },
+                77,
+                "sgen_e2",
+            )
+            .expect("phantom running");
+
+        let (tid, sseq, healed_ev, healed_ag) = store
+            .detect_and_heal_phantom_resurrected_running_turn("ag_atomic_heal", "sgen_e2")
+            .expect("atomic heal")
+            .expect("should heal phantom");
+        assert_eq!(tid, "turn_ep2_old");
+        assert_eq!(sseq, 77);
+        assert_eq!(
+            healed_ev.epoch, 2,
+            "atomic phantom heal MUST preserve agent's current timeline_epoch"
+        );
+        assert!(matches!(healed_ag.status, AgentStatus::Idle));
+
+        // Second call sees live DB is already Idle -> clean no-op `Ok(None)`.
+        assert!(
+            store
+                .detect_and_heal_phantom_resurrected_running_turn("ag_atomic_heal", "sgen_e2")
+                .expect("second call")
+                .is_none()
+        );
+
+        // Concurrent genuine new turn arrives before atomic heal -> MUST NOT overwrite live Running(B)!
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_atomic_heal",
+                2,
+                Some("turn_live_b"),
+                TimelinePayload::UserPrompt {
+                    message_id: "u_live_b".into(),
+                    text: "fresh prompt".into(),
+                    badges: vec![],
+                },
+                78,
+                "sgen_e2",
+            )
+            .expect("new prompt B");
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_atomic_heal",
+                2,
+                Some("turn_live_b"),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Running {
+                        turn_id: "turn_live_b".into(),
+                    },
+                },
+                78,
+                "sgen_e2",
+            )
+            .expect("live running B");
+        assert!(
+            store
+                .detect_and_heal_phantom_resurrected_running_turn("ag_atomic_heal", "sgen_e2")
+                .expect("heal against live B")
+                .is_none(),
+            "atomic heal MUST abort cleanly when live DB moved to a genuine new turn"
+        );
+        let live_after = store
+            .get_agent("ag_atomic_heal")
+            .expect("get")
+            .expect("some");
+        assert_eq!(
+            live_after.status,
+            AgentStatus::Running {
+                turn_id: "turn_live_b".into()
+            }
         );
     }
 }

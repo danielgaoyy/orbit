@@ -25,7 +25,7 @@ use crate::driver::{
     DeferredPromptPriority, DriverCommand, DriverEvent, OrbitMcpLaunchSpec, PromptOrigin,
     ProviderSessionHandle, QueuedDriverPrompt, SessionLaunchConfig, emit_dropped_queued_prompts,
     emit_prompt_delivery, emit_shim_frame_boundary, emit_turn_activated,
-    hydrate_persisted_deferred_prompts,
+    hydrate_persisted_deferred_prompts_with_settlement,
 };
 
 const BOOT_GET_STATE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1353,7 +1353,7 @@ async fn run_pi_actor_with_readiness(
             .persisted_attribution_earliest_seq,
     );
     let mut reattach_router = if is_reattached {
-        hydrate_persisted_deferred_prompts(
+        hydrate_persisted_deferred_prompts_with_settlement(
             &cfg.persisted_deferred_prompts,
             shim.dispatched_prompts(),
             &cfg.persisted_reattach_state.extra_dispatched_prompts,
@@ -1363,6 +1363,11 @@ async fn run_pi_actor_with_readiness(
             boot_seq,
             effective_earliest_seq,
             ack_latest_seq,
+            cfg.persisted_reattach_state
+                .persisted_status_settled_at_boot,
+            cfg.persisted_reattach_state.max_settled_shim_seq,
+            &cfg.persisted_reattach_state
+                .active_pending_dispatch_turn_ids,
             &mut seen_prompt_ids,
             &mut pending_interrupt_replacement,
             &mut pending_human_steers,

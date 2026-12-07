@@ -374,6 +374,11 @@ function agentCardsEquivalent(a: AgentCardDto | null, b: AgentCardDto | null): b
     a.has_armed_timers === b.has_armed_timers &&
     a.has_running_subagents === b.has_running_subagents &&
     a.has_pending_async_work === b.has_pending_async_work &&
+    (a.waiting_on?.timers ?? 0) === (b.waiting_on?.timers ?? 0) &&
+    (a.waiting_on?.subagents ?? 0) === (b.waiting_on?.subagents ?? 0) &&
+    (a.waiting_on?.background_tasks ?? 0) === (b.waiting_on?.background_tasks ?? 0) &&
+    (a.waiting_on?.goals ?? 0) === (b.waiting_on?.goals ?? 0) &&
+    (a.foreground_started_at_ms ?? 0) === (b.foreground_started_at_ms ?? 0) &&
     a.attention === b.attention &&
     a.is_awaiting_permission === b.is_awaiting_permission &&
     a.archived_at_rfc3339 === b.archived_at_rfc3339 &&

@@ -666,7 +666,19 @@ export const TurnStageSection = memo(function TurnStageSection({
       turn.agent_message.kind !== "heartbeat");
   const hasBodyContent = segments.length > 0 || needsTrailingActivity ||
     turnToolArtifactRefs.length > 0 || turn.turn_diffs.length > 0;
+  const agentForegroundStartedAtMs = useOrbitSelector((s) =>
+    isTurnActive
+      ? (s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId)
+          ?.foreground_started_at_ms ?? null)
+      : null,
+  );
   const liveStartedAtMs = timing?.startedAtMs ?? turn.started_at_ms ?? null;
+  const liveTrailingStartedAtMs =
+    agentForegroundStartedAtMs ??
+    turn.trailing_activity_started_at_ms ??
+    timing?.startedAtMs ??
+    (turn.user_prompt || turn.agent_message ? turn.started_at_ms : turn.latest_activity_ms) ??
+    null;
   const promptItem =
     turn.user_prompt?.item_type === "user_prompt" ? turn.user_prompt : null;
   const needsHistoricalParentSource =
@@ -1197,7 +1209,7 @@ export const TurnStageSection = memo(function TurnStageSection({
                   labelIncludesFailure={false}
                   defaultCollapsed={autoFoldCompleted}
                   autoOpenForError={false}
-                  liveStartedAtMs={liveStartedAtMs}
+                  liveStartedAtMs={liveTrailingStartedAtMs}
                   settledDurationMs={null}
                   cwd={cwd}
                   agentId={agentId}
@@ -1210,9 +1222,9 @@ export const TurnStageSection = memo(function TurnStageSection({
 
             {!needsTrailingActivity && isStreamingTrailingAssistant && (
               <StreamingTrailingActivity
-                liveStartedAtMs={liveStartedAtMs}
+                liveStartedAtMs={liveTrailingStartedAtMs}
                 latestActivityMs={
-                  turn.latest_activity_ms ?? turn.completed_at_ms ?? liveStartedAtMs
+                  turn.latest_activity_ms ?? turn.completed_at_ms ?? liveTrailingStartedAtMs
                 }
                 autoFoldCompleted={autoFoldCompleted}
                 cwd={cwd}

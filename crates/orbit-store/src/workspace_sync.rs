@@ -58,6 +58,8 @@ fn query_agent_with_queue(
         .optional()?;
     if let Some(ref mut ag) = updated {
         ag.queued_prompts = load_queued_prompts_for_agent(tx, &ag.agent_id)?;
+        ag.foreground_started_at_ms =
+            crate::load_foreground_started_at_ms_conn(tx, &ag.agent_id, &ag.status);
     }
     Ok(updated)
 }
@@ -1893,6 +1895,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         }
     }
 
@@ -2225,6 +2229,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -2496,6 +2502,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
 
         let mut router_labels = HashMap::new();
@@ -2675,6 +2683,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store
             .upsert_agent(&mk_pinned("ag_1", 10), None)

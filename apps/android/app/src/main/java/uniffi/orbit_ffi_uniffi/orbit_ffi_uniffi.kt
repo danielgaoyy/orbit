@@ -9631,6 +9631,10 @@ data class AgentSummary (
     var `acpAgentId`: kotlin.String?
     , 
     var `hasPendingAsyncWork`: kotlin.Boolean
+    , 
+    var `waitingOn`: AgentWaitingSummary?
+    , 
+    var `foregroundStartedAtMs`: kotlin.Long?
     
 ){
     
@@ -9682,6 +9686,8 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterOptionalULong.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeAgentWaitingSummary.read(buf),
+            FfiConverterOptionalLong.read(buf),
         )
     }
 
@@ -9720,7 +9726,9 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterOptionalString.allocationSize(value.`forkedFromAgentId`) +
             FfiConverterOptionalULong.allocationSize(value.`forkedAtSeq`) +
             FfiConverterOptionalString.allocationSize(value.`acpAgentId`) +
-            FfiConverterBoolean.allocationSize(value.`hasPendingAsyncWork`)
+            FfiConverterBoolean.allocationSize(value.`hasPendingAsyncWork`) +
+            FfiConverterOptionalTypeAgentWaitingSummary.allocationSize(value.`waitingOn`) +
+            FfiConverterOptionalLong.allocationSize(value.`foregroundStartedAtMs`)
     )
 
     override fun write(value: AgentSummary, buf: ByteBuffer) {
@@ -9759,6 +9767,56 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterOptionalULong.write(value.`forkedAtSeq`, buf)
             FfiConverterOptionalString.write(value.`acpAgentId`, buf)
             FfiConverterBoolean.write(value.`hasPendingAsyncWork`, buf)
+            FfiConverterOptionalTypeAgentWaitingSummary.write(value.`waitingOn`, buf)
+            FfiConverterOptionalLong.write(value.`foregroundStartedAtMs`, buf)
+    }
+}
+
+
+
+data class AgentWaitingSummary (
+    var `timers`: kotlin.UInt
+    , 
+    var `subagents`: kotlin.UInt
+    , 
+    var `backgroundTasks`: kotlin.UInt
+    , 
+    var `goals`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAgentWaitingSummary: FfiConverterRustBuffer<AgentWaitingSummary> {
+    override fun read(buf: ByteBuffer): AgentWaitingSummary {
+        return AgentWaitingSummary(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AgentWaitingSummary) = (
+            FfiConverterUInt.allocationSize(value.`timers`) +
+            FfiConverterUInt.allocationSize(value.`subagents`) +
+            FfiConverterUInt.allocationSize(value.`backgroundTasks`) +
+            FfiConverterUInt.allocationSize(value.`goals`)
+    )
+
+    override fun write(value: AgentWaitingSummary, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`timers`, buf)
+            FfiConverterUInt.write(value.`subagents`, buf)
+            FfiConverterUInt.write(value.`backgroundTasks`, buf)
+            FfiConverterUInt.write(value.`goals`, buf)
     }
 }
 
@@ -10380,6 +10438,10 @@ data class FfiAgentCard (
     var `isBackgroundWaiting`: kotlin.Boolean = false 
     , 
     var `supportsFastMode`: kotlin.Boolean = false 
+    , 
+    var `waitingOn`: FfiAgentWaitingSummary? = null 
+    , 
+    var `foregroundStartedAtMs`: kotlin.Long? = null 
     
 ){
     
@@ -10437,6 +10499,8 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeFfiAgentWaitingSummary.read(buf),
+            FfiConverterOptionalLong.read(buf),
         )
     }
 
@@ -10481,7 +10545,9 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterBoolean.allocationSize(value.`isPersonalRouter`) +
             FfiConverterBoolean.allocationSize(value.`isForegroundRunning`) +
             FfiConverterBoolean.allocationSize(value.`isBackgroundWaiting`) +
-            FfiConverterBoolean.allocationSize(value.`supportsFastMode`)
+            FfiConverterBoolean.allocationSize(value.`supportsFastMode`) +
+            FfiConverterOptionalTypeFfiAgentWaitingSummary.allocationSize(value.`waitingOn`) +
+            FfiConverterOptionalLong.allocationSize(value.`foregroundStartedAtMs`)
     )
 
     override fun write(value: FfiAgentCard, buf: ByteBuffer) {
@@ -10526,6 +10592,8 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterBoolean.write(value.`isForegroundRunning`, buf)
             FfiConverterBoolean.write(value.`isBackgroundWaiting`, buf)
             FfiConverterBoolean.write(value.`supportsFastMode`, buf)
+            FfiConverterOptionalTypeFfiAgentWaitingSummary.write(value.`waitingOn`, buf)
+            FfiConverterOptionalLong.write(value.`foregroundStartedAtMs`, buf)
     }
 }
 
@@ -11117,6 +11185,54 @@ public object FfiConverterTypeFfiAgentTimelineDelta: FfiConverterRustBuffer<FfiA
             FfiConverterSequenceTypeFfiTimelineItem.write(value.`upsertedItems`, buf)
             FfiConverterMapStringString.write(value.`resolvedPermissions`, buf)
             FfiConverterMapStringSequenceSequenceString.write(value.`resolvedQuestions`, buf)
+    }
+}
+
+
+
+data class FfiAgentWaitingSummary (
+    var `timers`: kotlin.UInt
+    , 
+    var `subagents`: kotlin.UInt
+    , 
+    var `backgroundTasks`: kotlin.UInt
+    , 
+    var `goals`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAgentWaitingSummary: FfiConverterRustBuffer<FfiAgentWaitingSummary> {
+    override fun read(buf: ByteBuffer): FfiAgentWaitingSummary {
+        return FfiAgentWaitingSummary(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiAgentWaitingSummary) = (
+            FfiConverterUInt.allocationSize(value.`timers`) +
+            FfiConverterUInt.allocationSize(value.`subagents`) +
+            FfiConverterUInt.allocationSize(value.`backgroundTasks`) +
+            FfiConverterUInt.allocationSize(value.`goals`)
+    )
+
+    override fun write(value: FfiAgentWaitingSummary, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`timers`, buf)
+            FfiConverterUInt.write(value.`subagents`, buf)
+            FfiConverterUInt.write(value.`backgroundTasks`, buf)
+            FfiConverterUInt.write(value.`goals`, buf)
     }
 }
 
@@ -20027,6 +20143,8 @@ data class FfiStageTurn (
     var `footerReplyText`: kotlin.String? = null 
     , 
     var `effectiveWorkDurationMs`: kotlin.Long? = null 
+    , 
+    var `trailingActivityStartedAtMs`: kotlin.Long? = null 
     
 ){
     
@@ -20077,6 +20195,7 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalULong.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalLong.read(buf),
         )
     }
 
@@ -20114,7 +20233,8 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterBoolean.allocationSize(value.`hasVisibleBody`) +
             FfiConverterOptionalULong.allocationSize(value.`forkUpToSeq`) +
             FfiConverterOptionalString.allocationSize(value.`footerReplyText`) +
-            FfiConverterOptionalLong.allocationSize(value.`effectiveWorkDurationMs`)
+            FfiConverterOptionalLong.allocationSize(value.`effectiveWorkDurationMs`) +
+            FfiConverterOptionalLong.allocationSize(value.`trailingActivityStartedAtMs`)
     )
 
     override fun write(value: FfiStageTurn, buf: ByteBuffer) {
@@ -20152,6 +20272,7 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalULong.write(value.`forkUpToSeq`, buf)
             FfiConverterOptionalString.write(value.`footerReplyText`, buf)
             FfiConverterOptionalLong.write(value.`effectiveWorkDurationMs`, buf)
+            FfiConverterOptionalLong.write(value.`trailingActivityStartedAtMs`, buf)
     }
 }
 
@@ -32208,6 +32329,38 @@ public object FfiConverterOptionalTypeAgentSummary: FfiConverterRustBuffer<Agent
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeAgentWaitingSummary: FfiConverterRustBuffer<AgentWaitingSummary?> {
+    override fun read(buf: ByteBuffer): AgentWaitingSummary? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAgentWaitingSummary.read(buf)
+    }
+
+    override fun allocationSize(value: AgentWaitingSummary?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAgentWaitingSummary.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AgentWaitingSummary?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAgentWaitingSummary.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard?> {
     override fun read(buf: ByteBuffer): FfiAgentCard? {
         if (buf.get().toInt() == 0) {
@@ -32230,6 +32383,38 @@ public object FfiConverterOptionalTypeFfiAgentCard: FfiConverterRustBuffer<FfiAg
         } else {
             buf.put(1)
             FfiConverterTypeFfiAgentCard.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiAgentWaitingSummary: FfiConverterRustBuffer<FfiAgentWaitingSummary?> {
+    override fun read(buf: ByteBuffer): FfiAgentWaitingSummary? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiAgentWaitingSummary.read(buf)
+    }
+
+    override fun allocationSize(value: FfiAgentWaitingSummary?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiAgentWaitingSummary.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiAgentWaitingSummary?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiAgentWaitingSummary.write(value, buf)
         }
     }
 }

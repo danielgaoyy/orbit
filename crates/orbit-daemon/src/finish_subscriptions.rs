@@ -1484,6 +1484,8 @@ mod tests {
             acp_agent_id: None,
             profile_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&ag, None).expect("upsert agent");
         ag

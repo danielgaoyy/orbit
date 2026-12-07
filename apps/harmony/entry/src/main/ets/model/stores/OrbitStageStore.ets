@@ -318,6 +318,7 @@ function computeStageTurnSnapshotSig(dto: StageTurnDto): string {
   state.h2 = hashSnapNum(state.h2, dto.completed_at_ms ?? 0, SNAP_PRIME_2);
   state.h1 = hashSnapNum(state.h1, dto.latest_activity_ms ?? 0, SNAP_PRIME_1);
   state.h2 = hashSnapNum(state.h2, dto.latest_visible_progress_ms ?? 0, SNAP_PRIME_2);
+  state.h1 = hashSnapNum(state.h1, dto.trailing_activity_started_at_ms ?? 0, SNAP_PRIME_1);
   state.h1 = hashSnapNum(state.h1, dto.fork_up_to_seq ?? -1, SNAP_PRIME_1);
   state.h2 = hashSnapStr(state.h2, dto.footer_reply_text ?? '', SNAP_PRIME_2);
   if (dto.fold_hint !== undefined && dto.fold_hint !== null) {

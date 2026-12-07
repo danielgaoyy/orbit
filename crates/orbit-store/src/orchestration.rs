@@ -506,13 +506,28 @@ impl OrbitStore {
         let mut rows = stmt
             .query_map(params_refs.as_slice(), map_agent_row)?
             .collect::<Result<Vec<_>, _>>()?;
-        if !rows.is_empty()
-            && let Ok(mut grouped) = crate::load_all_queued_prompts_grouped(&conn)
-            && !grouped.is_empty()
-        {
-            for ag in &mut rows {
-                if let Some(items) = grouped.remove(&ag.agent_id) {
-                    ag.queued_prompts = items;
+        if !rows.is_empty() {
+            if let Ok(mut grouped) = crate::load_all_queued_prompts_grouped(&conn)
+                && !grouped.is_empty()
+            {
+                for ag in &mut rows {
+                    if let Some(items) = grouped.remove(&ag.agent_id) {
+                        ag.queued_prompts = items;
+                    }
+                }
+            }
+            if let Ok(fg_map) = crate::load_all_foreground_started_at_ms_grouped(&conn) {
+                for ag in &mut rows {
+                    if ag.status.is_foreground_busy() {
+                        ag.foreground_started_at_ms =
+                            fg_map.get(&ag.agent_id).copied().or_else(|| {
+                                crate::load_foreground_started_at_ms_conn(
+                                    &conn,
+                                    &ag.agent_id,
+                                    &ag.status,
+                                )
+                            });
+                    }
                 }
             }
         }
@@ -528,7 +543,8 @@ impl OrbitStore {
 
     pub fn archive_agent_soft(&self, agent_id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let now = Utc::now().to_rfc3339();
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
         let closed_json = serde_json::to_string(&AgentStatus::Closed)?;
         let row_meta: Option<(String, String, Option<String>)> = conn
             .query_row(
@@ -571,6 +587,14 @@ impl OrbitStore {
         let _ = conn.execute(
             "DELETE FROM agent_queued_prompts WHERE agent_id = ?1",
             params![agent_id],
+        );
+        let _ = crate::sync_turn_lifecycle_for_status_in_tx(
+            &conn,
+            agent_id,
+            &AgentStatus::Closed,
+            now_dt.timestamp_millis(),
+            0,
+            "",
         );
         Ok(())
     }
@@ -694,12 +718,23 @@ impl OrbitStore {
         agent_id: &str,
         status: &AgentStatus,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let now = Utc::now();
         let status_json = serde_json::to_string(status)?;
-        conn.execute(
+        tx.execute(
             "UPDATE agents SET status_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
-            params![status_json, Utc::now().to_rfc3339(), agent_id],
+            params![status_json, now.to_rfc3339(), agent_id],
         )?;
+        crate::sync_turn_lifecycle_for_status_in_tx(
+            &tx,
+            agent_id,
+            status,
+            now.timestamp_millis(),
+            0,
+            "",
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3052,6 +3087,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -3479,6 +3516,8 @@ mod tests {
                         forked_at_seq: None,
                         acp_agent_id: None,
                         has_pending_async_work: false,
+                        waiting_on: None,
+                        foreground_started_at_ms: None,
                     },
                     None,
                 )

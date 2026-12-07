@@ -194,6 +194,13 @@ pub struct AlreadyDispatchedTurn {
     /// frame-idempotent missing-event recovery (R19-01). Providers activate turn routing via
     /// `TurnActivated` WITHOUT emitting synthetic `StatusChanged(Running)` / `StatusChanged(Idle)`.
     pub historical_recovery: bool,
+    /// `true` ONLY when this entry has positive provenance justifying boot-time `Running`
+    /// activation at `boot_seq` (e.g., an unsettled `driver_deferred_prompts` row or an active
+    /// `pending_prompt_dispatches` row that has NOT been superseded by a newer settlement).
+    /// Historical shim-only records on a settled (`Idle`/`Closed`/`Error`/`waiting:*`) agent
+    /// MUST NEVER set this to `true`, so frame routing is strictly decoupled from live-turn
+    /// boot resurrection.
+    pub eligible_for_boot_activation: bool,
 }
 
 /// Result returned by [`ReattachReplayRouter::take_turn_for_frame`] when replayed frame `seq`
@@ -2002,6 +2009,20 @@ pub struct ReattachPersistenceContext {
     pub persisted_rpc_id_watermark: Option<i64>,
     /// Durable pre-write RPC binding & watermark persistence handle (`R34-01` / `R35-01` / `R35-02`).
     pub rpc_binding_store: Option<RpcBindingStoreHandle>,
+    /// `true` when the persisted `agents.status` at cold-reattach boot is foreground-settled
+    /// (`Idle`, `Closed`, `Error`, or `AutonomousWakeup { waiting:* }`).
+    /// Prevents shim-only historical `DispatchedPromptRecord` entries from resurrecting as live
+    /// `Running` at boot when no new frames exist (`reattach_latest_seq <= boot_seq`).
+    pub persisted_status_settled_at_boot: bool,
+    /// Highest `source_shim_seq` at which a foreground-settling status (`Idle`, `Closed`,
+    /// `Error`, or `background_waiting`) was durably persisted for `(agent_id, shim_generation_id)`.
+    /// Any shim-only record with `dispatched_after_seq < max_settled_shim_seq` causally predates
+    /// settlement and is never eligible for live boot activation.
+    pub max_settled_shim_seq: u64,
+    /// Turn IDs currently tracked as delivered-but-unfinalized in `pending_prompt_dispatches`
+    /// (`state = 'delivered'`) at cold-reattach boot, providing positive dispatch proof even if
+    /// the daemon crashed before persisting `StatusChanged(Running)`.
+    pub active_pending_dispatch_turn_ids: std::collections::HashSet<String>,
 }
 
 /// Digest constraint for a persisted conflict frame seq passed into [`ReattachJournalRingMerger`]
@@ -3676,15 +3697,17 @@ impl ReattachReplayRouter {
     }
 
     /// Pops an already-dispatched **unsettled** follow-up turn at idle reattach boot ONLY when its
-    /// `dispatched_after_seq <= boot_seq`, proving all earlier turn frames were already consumed
-    /// before cold reattach (R17-01 / R19-01). Historical recovery turns activate strictly on
-    /// demand in [`take_turn_for_frame`] when their frames actually arrive from the shim.
+    /// `dispatched_after_seq <= boot_seq` AND `eligible_for_boot_activation == true`, proving both
+    /// that earlier turn frames were consumed before cold reattach AND that positive provenance
+    /// justifies activating it as a live foreground turn (R17-01 / R19-01). Historical recovery
+    /// turns activate strictly on demand in [`take_turn_for_frame`] when their frames actually
+    /// arrive from the shim.
     pub fn pop_ready_at_boot(&mut self, boot_seq: u64) -> Option<QueuedDriverPrompt> {
-        if self
-            .pending_turns
-            .front()
-            .is_some_and(|t| !t.historical_recovery && t.dispatched_after_seq <= boot_seq)
-        {
+        if self.pending_turns.front().is_some_and(|t| {
+            !t.historical_recovery
+                && t.eligible_for_boot_activation
+                && t.dispatched_after_seq <= boot_seq
+        }) {
             self.pending_turns.pop_front().map(|t| t.prompt)
         } else {
             None
@@ -3768,6 +3791,57 @@ pub fn hydrate_persisted_deferred_prompts(
     pending_human_steers: &mut VecDeque<QueuedDriverPrompt>,
     pending_prompts: &mut VecDeque<QueuedDriverPrompt>,
 ) -> ReattachReplayRouter {
+    let empty_pending_dispatches = std::collections::HashSet::new();
+    hydrate_persisted_deferred_prompts_with_settlement(
+        persisted,
+        shim_dispatched,
+        extra_dispatched,
+        settled_turn_ids,
+        settled_within_confirmed_cursor,
+        current_active_turn_id,
+        boot_seq,
+        earliest_buffered_seq,
+        reattach_latest_seq,
+        false,
+        0,
+        &empty_pending_dispatches,
+        seen_prompt_ids,
+        pending_interrupt_replacement,
+        pending_human_steers,
+        pending_prompts,
+    )
+}
+
+/// Settlement-aware cold-reattach hydration used by all 6 provider drivers.
+///
+/// Strictly decouples historical frame attribution from live foreground turn activation:
+/// - Explicit `persisted` (`driver_deferred_prompts`) rows that are unsettled remain eligible for
+///   boot activation (`eligible_for_boot_activation = true`) when already written to stdin.
+/// - Shim-only `DispatchedPromptRecord`s (not in `driver_deferred_prompts`) that causally predate
+///   `max_settled_shim_seq` OR occur on a foreground-settled agent (`persisted_status_settled_at_boot`)
+///   without an active `pending_prompt_dispatches` entry NEVER boot-activate as live `Running` and
+///   are pruned completely when `reattach_latest_seq <= boot_seq` (so they cannot block
+///   `pending_turns.front()` or resurrect dead turns). When `reattach_latest_seq > boot_seq`,
+///   pre-settlement turns enter strictly as `historical_recovery = true` for idempotent frame replay.
+#[allow(clippy::too_many_arguments)]
+pub fn hydrate_persisted_deferred_prompts_with_settlement(
+    persisted: &[PersistedDeferredPrompt],
+    shim_dispatched: &[orbit_shim::DispatchedPromptRecord],
+    extra_dispatched: &[orbit_shim::DispatchedPromptRecord],
+    settled_turn_ids: &std::collections::HashSet<String>,
+    settled_within_confirmed_cursor: &std::collections::HashSet<String>,
+    current_active_turn_id: Option<&str>,
+    boot_seq: u64,
+    earliest_buffered_seq: u64,
+    reattach_latest_seq: u64,
+    persisted_status_settled_at_boot: bool,
+    max_settled_shim_seq: u64,
+    active_pending_dispatch_turn_ids: &std::collections::HashSet<String>,
+    seen_prompt_ids: &mut PromptMessageIdDeduper,
+    pending_interrupt_replacement: &mut Option<QueuedDriverPrompt>,
+    pending_human_steers: &mut VecDeque<QueuedDriverPrompt>,
+    pending_prompts: &mut VecDeque<QueuedDriverPrompt>,
+) -> ReattachReplayRouter {
     // R19-04: Merge `AttachAck` snapshot + exact per-key `QueryDispatched` hits (deduped by
     // `message_id`), preserving `dispatched_after_seq` chronological order.
     let mut merged_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3840,6 +3914,7 @@ pub fn hydrate_persisted_deferred_prompts(
                         },
                         dispatched_after_seq: rec.dispatched_after_seq,
                         historical_recovery: false,
+                        eligible_for_boot_activation: true,
                     },
                 ));
             }
@@ -3898,6 +3973,70 @@ pub fn hydrate_persisted_deferred_prompts(
                         },
                         dispatched_after_seq: rec.dispatched_after_seq,
                         historical_recovery: true,
+                        eligible_for_boot_activation: false,
+                    },
+                ));
+            }
+            continue;
+        }
+        let predates_settlement =
+            max_settled_shim_seq > 0 && rec.dispatched_after_seq < max_settled_shim_seq;
+        let has_live_dispatch_proof = active_pending_dispatch_turn_ids.contains(tid);
+        if predates_settlement && !has_live_dispatch_proof {
+            // Causally proven to predate a persisted foreground settlement (`Idle`/`Closed`/
+            // `Error`/`waiting:*`) with no active pending dispatch: never resurrect as live
+            // `Running` at boot. Keep strictly as `historical_recovery` ONLY if unconfirmed
+            // frames remain in the shim ring; otherwise prune completely so it cannot block
+            // `pending_turns.front()`.
+            if reattach_latest_seq > boot_seq
+                && current_active_turn_id != Some(tid.as_str())
+                && !superseded_before_or_at_boot(rec.dispatched_after_seq, tid)
+            {
+                already_dispatched.push((
+                    rec.dispatched_after_seq,
+                    persisted.len() + offset,
+                    AlreadyDispatchedTurn {
+                        prompt: QueuedDriverPrompt {
+                            turn_id: tid.clone(),
+                            prompt: String::new(),
+                            message_ids: Vec::new(),
+                            message_id: Some(rec.message_id.clone()),
+                        },
+                        dispatched_after_seq: rec.dispatched_after_seq,
+                        historical_recovery: true,
+                        eligible_for_boot_activation: false,
+                    },
+                ));
+            }
+            continue;
+        }
+        if persisted_status_settled_at_boot
+            && rec.dispatched_after_seq <= boot_seq
+            && !has_live_dispatch_proof
+        {
+            // Agent is already foreground-settled at boot (`Idle`/`Closed`/`Error`/`waiting:*`)
+            // and this shim-only record has no active `pending_prompt_dispatches` or
+            // `driver_deferred_prompts` provenance. Only route frames strictly as
+            // `historical_recovery = true` if unconfirmed frames remain (`reattach_latest_seq >
+            // boot_seq`) so benign notifications never synthesize a phantom `Running` turn;
+            // otherwise prune completely.
+            if reattach_latest_seq > boot_seq
+                && current_active_turn_id != Some(tid.as_str())
+                && !superseded_before_or_at_boot(rec.dispatched_after_seq, tid)
+            {
+                already_dispatched.push((
+                    rec.dispatched_after_seq,
+                    persisted.len() + offset,
+                    AlreadyDispatchedTurn {
+                        prompt: QueuedDriverPrompt {
+                            turn_id: tid.clone(),
+                            prompt: String::new(),
+                            message_ids: Vec::new(),
+                            message_id: Some(rec.message_id.clone()),
+                        },
+                        dispatched_after_seq: rec.dispatched_after_seq,
+                        historical_recovery: true,
+                        eligible_for_boot_activation: false,
                     },
                 ));
             }
@@ -3907,6 +4046,8 @@ pub fn hydrate_persisted_deferred_prompts(
             || (current_active_turn_id != Some(tid.as_str())
                 && !superseded_before_or_at_boot(rec.dispatched_after_seq, tid))
         {
+            let boot_eligible = !predates_settlement
+                && (!persisted_status_settled_at_boot || has_live_dispatch_proof);
             already_dispatched.push((
                 rec.dispatched_after_seq,
                 persisted.len() + offset,
@@ -3919,6 +4060,7 @@ pub fn hydrate_persisted_deferred_prompts(
                     },
                     dispatched_after_seq: rec.dispatched_after_seq,
                     historical_recovery: false,
+                    eligible_for_boot_activation: boot_eligible,
                 },
             ));
         }
@@ -9337,5 +9479,196 @@ mod tests {
             None,
         );
         assert_eq!(auth.kind, super::QuotaSignalKind::AuthRequired);
+    }
+
+    #[test]
+    fn reattach_hydration_never_resurrects_pre_settlement_or_idle_shim_only_turns() {
+        // Reproduce exact production bug: 19 historical shim-only DispatchedPromptRecords with
+        // `dispatched_after_seq < 4117`, Idle agent (`persisted_status_settled_at_boot = true`),
+        // `max_settled_shim_seq = 4117`, `boot_seq = 4117`, `reattach_latest_seq = 4117`.
+        // Even if `settled_turn_ids` missed ALL 19 turns, Defense-in-Depth barriers 2 & 3 MUST
+        // prune them and refuse boot activation!
+        let shim_dispatched: Vec<orbit_shim::DispatchedPromptRecord> = (1..=19u64)
+            .map(|i| orbit_shim::DispatchedPromptRecord {
+                message_id: format!("m_hist_{i}"),
+                turn_id: Some(format!("turn_hist_{i}")),
+                dispatched_after_seq: 3000 + i * 50,
+            })
+            .collect();
+        let empty_set = std::collections::HashSet::new();
+        let mut seen = super::PromptMessageIdDeduper::default();
+        let mut intr = None;
+        let mut steers = std::collections::VecDeque::new();
+        let mut queued = std::collections::VecDeque::new();
+
+        let mut router = super::hydrate_persisted_deferred_prompts_with_settlement(
+            &[],
+            &shim_dispatched,
+            &[],
+            &empty_set,
+            &empty_set,
+            None,
+            4117,
+            3900,
+            4117,
+            true,
+            4117,
+            &empty_set,
+            &mut seen,
+            &mut intr,
+            &mut steers,
+            &mut queued,
+        );
+        assert!(
+            router.pop_ready_at_boot(4117).is_none(),
+            "settled agent with zero new frames MUST NEVER resurrect historical shim-only turn"
+        );
+        assert!(
+            !router.has_pending_turns(),
+            "dead pre-settlement shim-only turns MUST be pruned so they cannot block pending_turns.front()"
+        );
+
+        // Legacy DB (`max_settled_shim_seq == 0`) with `persisted_status_settled_at_boot == true`
+        // and `reattach_latest_seq == boot_seq`: STILL MUST NOT resurrect!
+        let mut seen_legacy = super::PromptMessageIdDeduper::default();
+        let mut router_legacy = super::hydrate_persisted_deferred_prompts_with_settlement(
+            &[],
+            &shim_dispatched,
+            &[],
+            &empty_set,
+            &empty_set,
+            None,
+            4117,
+            3900,
+            4117,
+            true,
+            0,
+            &empty_set,
+            &mut seen_legacy,
+            &mut intr,
+            &mut steers,
+            &mut queued,
+        );
+        assert!(router_legacy.pop_ready_at_boot(4117).is_none());
+        assert!(!router_legacy.has_pending_turns());
+    }
+
+    #[test]
+    fn reattach_hydration_preserves_live_pending_dispatch_deferred_and_unconfirmed_replay() {
+        let empty_set = std::collections::HashSet::new();
+        let mut intr = None;
+        let mut steers = std::collections::VecDeque::new();
+        let mut queued = std::collections::VecDeque::new();
+
+        // 1. Crash right after Phase A + stdin write (`dispatched_after_seq == 4117 == max_settled`)
+        //    before `StatusChanged(Running)` was saved: `active_pending_dispatch_turn_ids` provides
+        //    positive dispatch proof so the brand-new turn DOES resume cleanly at boot!
+        let mut active_pending = std::collections::HashSet::new();
+        active_pending.insert("turn_brand_new".to_string());
+        let shim_dispatched = vec![
+            orbit_shim::DispatchedPromptRecord {
+                message_id: "m_old".into(),
+                turn_id: Some("turn_old".into()),
+                dispatched_after_seq: 3500,
+            },
+            orbit_shim::DispatchedPromptRecord {
+                message_id: "m_new".into(),
+                turn_id: Some("turn_brand_new".into()),
+                dispatched_after_seq: 4117,
+            },
+        ];
+        let mut seen = super::PromptMessageIdDeduper::default();
+        let mut router = super::hydrate_persisted_deferred_prompts_with_settlement(
+            &[],
+            &shim_dispatched,
+            &[],
+            &empty_set,
+            &empty_set,
+            None,
+            4117,
+            3400,
+            4117,
+            true,
+            4117,
+            &active_pending,
+            &mut seen,
+            &mut intr,
+            &mut steers,
+            &mut queued,
+        );
+        let popped = router
+            .pop_ready_at_boot(4117)
+            .expect("genuine pending dispatch at boot_seq MUST resume cleanly (not blocked by pruned turn_old!)");
+        assert_eq!(popped.turn_id, "turn_brand_new");
+
+        // 2. Unconfirmed frames still in shim ring (`reattach_latest_seq = 4125 > boot_seq = 4117`)
+        //    for a pre-settlement turn: MUST NOT pop at boot, MUST route on frame arrival with
+        //    `historical_recovery = true`!
+        let mut seen2 = super::PromptMessageIdDeduper::default();
+        let mut router2 = super::hydrate_persisted_deferred_prompts_with_settlement(
+            &[],
+            &[orbit_shim::DispatchedPromptRecord {
+                message_id: "m_pre".into(),
+                turn_id: Some("turn_pre".into()),
+                dispatched_after_seq: 4100,
+            }],
+            &[],
+            &empty_set,
+            &empty_set,
+            None,
+            4117,
+            4050,
+            4125,
+            true,
+            4117,
+            &empty_set,
+            &mut seen2,
+            &mut intr,
+            &mut steers,
+            &mut queued,
+        );
+        assert!(router2.pop_ready_at_boot(4117).is_none());
+        let sw = router2
+            .take_turn_for_frame(Some(4120), None)
+            .expect("unconfirmed replay frame must still route to turn_pre");
+        assert_eq!(sw.prompt.turn_id, "turn_pre");
+        assert!(sw.historical_recovery);
+
+        // 3. Settled (`Idle`) agent at `boot_seq = 100` with shim-only `dispatched_after_seq = 100`
+        //    (not in settled set, no pending dispatch) and an unrelated notification at seq 101
+        //    (`reattach_latest_seq = 101`): MUST route strictly as `historical_recovery = true`
+        //    so drivers NEVER synthesize `StatusChanged(Running { old_turn })`!
+        let mut seen3 = super::PromptMessageIdDeduper::default();
+        let mut router3 = super::hydrate_persisted_deferred_prompts_with_settlement(
+            &[],
+            &[orbit_shim::DispatchedPromptRecord {
+                message_id: "m_idle_100".into(),
+                turn_id: Some("turn_idle_100".into()),
+                dispatched_after_seq: 100,
+            }],
+            &[],
+            &empty_set,
+            &empty_set,
+            None,
+            100,
+            90,
+            101,
+            true,
+            0,
+            &empty_set,
+            &mut seen3,
+            &mut intr,
+            &mut steers,
+            &mut queued,
+        );
+        assert!(router3.pop_ready_at_boot(100).is_none());
+        let sw3 = router3
+            .take_turn_for_frame(Some(101), None)
+            .expect("frame 101 routes for attribution");
+        assert_eq!(sw3.prompt.turn_id, "turn_idle_100");
+        assert!(
+            sw3.historical_recovery,
+            "unrelated notification on Idle agent without pending dispatch MUST NOT trigger live Running"
+        );
     }
 }

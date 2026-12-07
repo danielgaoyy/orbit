@@ -1238,6 +1238,8 @@ mod tests {
             has_armed_timers: has_background_tasks,
             has_running_subagents: false,
             has_pending_async_work: has_background_tasks,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             is_awaiting_permission,
             parent_agent_id: None,
             parent_host_id: None,

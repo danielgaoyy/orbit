@@ -510,6 +510,7 @@
     "turn_id": "turn-rich"
   },
   "thought_duration_ms": null,
+  "trailing_activity_started_at_ms": 150,
   "turn_diffs": [],
   "turn_duration_ms": 125,
   "turn_index": 0,

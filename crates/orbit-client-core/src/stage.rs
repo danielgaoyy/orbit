@@ -309,6 +309,12 @@ pub struct StageTurnView {
     /// falling back to the turn opener timestamp (`started_at_ms`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_visible_progress_ms: Option<i64>,
+    /// Authoritative epoch-millisecond start anchor for trailing active `Thinking…` / `Working…`
+    /// indicators on this turn. Uses `started_at_ms` ONLY when the turn has an explicit opener
+    /// (`user_prompt`/`agent_message`) and no prior settled reply/wakeup boundary; otherwise
+    /// falls back to `latest_activity_ms` so 300-event tail slices never display `19h 25m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_activity_started_at_ms: Option<i64>,
     /// Deterministic folding and trailing-failure hints aligned with Desktop `stage-step-group.tsx`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_hint: Option<TurnFoldHintView>,
@@ -2963,6 +2969,24 @@ fn finalize_turn(
         })
     };
 
+    let has_prior_settled_boundary = live_segments.iter().any(|seg| match seg {
+        TurnLiveSegmentView::AssistantMessage { item, .. } => matches!(
+            item,
+            TimelineItemView::AssistantMessage {
+                streaming: false,
+                ..
+            }
+        ),
+        TurnLiveSegmentView::Wakeup { .. } | TurnLiveSegmentView::Compaction { .. } => true,
+        _ => false,
+    });
+    let trailing_activity_started_at_ms = if anchor_opener.is_some() && !has_prior_settled_boundary
+    {
+        started_at_ms
+    } else {
+        latest_activity_ms
+    };
+
     StageTurnView {
         key,
         turn_index,
@@ -2992,6 +3016,7 @@ fn finalize_turn(
         completed_at_ms,
         latest_activity_ms,
         latest_visible_progress_ms,
+        trailing_activity_started_at_ms,
         fold_hint,
         display_segments,
         has_visible_body,
@@ -8244,6 +8269,8 @@ mod tests {
             has_armed_timers: false,
             has_running_subagents: false,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             is_awaiting_permission: false,
             parent_agent_id: None,
             parent_host_id: None,
@@ -8429,6 +8456,8 @@ Log: file:///tmp/spoofed.log\n";
             has_armed_timers: false,
             has_running_subagents: false,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             is_awaiting_permission: false,
             parent_agent_id: parent.map(ToOwned::to_owned),
             parent_host_id: None,
@@ -8687,6 +8716,8 @@ Log: file:///tmp/spoofed.log\n";
             has_armed_timers: false,
             has_running_subagents: false,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             is_awaiting_permission: false,
             parent_agent_id: None,
             parent_host_id: None,
@@ -8946,6 +8977,8 @@ Log: file:///tmp/spoofed.log\n";
             has_armed_timers: false,
             has_running_subagents: false,
             has_pending_async_work: true,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             is_awaiting_permission: false,
             parent_agent_id: None,
             parent_host_id: None,
@@ -11141,6 +11174,8 @@ Log: file:///tmp/spoofed.log\n";
             has_armed_timers: is_bg_waiting,
             has_running_subagents: false,
             has_pending_async_work: is_bg_waiting,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             attention: orbit_protocol::AttentionState::None,
             latest_seq: 11,
             seen_seq: 11,
@@ -11277,6 +11312,8 @@ Log: file:///tmp/spoofed.log\n";
             has_armed_timers: false,
             has_running_subagents: false,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             attention: orbit_protocol::AttentionState::None,
             latest_seq: 2,
             seen_seq: 2,
@@ -11465,6 +11502,8 @@ Log: file:///tmp/spoofed.log\n";
             has_armed_timers: false,
             has_running_subagents: false,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             is_awaiting_permission: false,
             parent_agent_id: None,
             parent_host_id: None,
@@ -11812,6 +11851,8 @@ Log: file:///tmp/spoofed.log\n";
             has_armed_timers: false,
             has_running_subagents: false,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             is_awaiting_permission: false,
             parent_agent_id: parent_id.map(ToOwned::to_owned),
             parent_host_id: None,
@@ -11956,6 +11997,8 @@ Log: file:///tmp/spoofed.log\n";
             has_armed_timers: true,
             has_running_subagents: false,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
             is_awaiting_permission: false,
             parent_agent_id: None,
             parent_host_id: None,
@@ -12141,5 +12184,80 @@ Log: file:///tmp/spoofed.log\n";
                 .expect("fold hint")
                 .is_worked_only_foldable
         );
+    }
+
+    #[test]
+    fn trailing_activity_started_at_ms_never_anchors_to_19h_old_tail_slice_or_prior_wakeup() {
+        let t_19h_ago = 1_700_000_000_000i64;
+        let t_now = t_19h_ago + 19 * 3600 * 1000 + 25 * 60 * 1000;
+
+        // 1. Tail-window sliced turn (NO user_prompt / agent_message opener): first body item is
+        //    19h ago, latest reply is now -> trailing_activity_started_at_ms MUST anchor to `t_now`,
+        //    NOT `t_19h_ago`!
+        let sliced_items = vec![
+            TimelineItemView::AssistantMessage {
+                seq: 500,
+                turn_id: Some("t_old".into()),
+                item_id: "am_old".into(),
+                text: "19 hours ago".into(),
+                blocks: Vec::new(),
+                streaming: false,
+                timestamp_ms: Some(t_19h_ago),
+            },
+            TimelineItemView::AssistantMessage {
+                seq: 800,
+                turn_id: Some("t_now".into()),
+                item_id: "am_now".into(),
+                text: "Latest patrol report".into(),
+                blocks: Vec::new(),
+                streaming: false,
+                timestamp_ms: Some(t_now),
+            },
+        ];
+        let (sliced_turns, _, _, _) = process_timeline_for_stage(&sliced_items, Some("/repo"));
+        assert_eq!(sliced_turns.len(), 1);
+        assert_eq!(sliced_turns[0].started_at_ms, Some(t_19h_ago));
+        assert_eq!(
+            sliced_turns[0].trailing_activity_started_at_ms,
+            Some(t_now),
+            "tail-sliced turn without prompt opener MUST NOT anchor trailing Thinking… to 19h-old first item"
+        );
+
+        // 2. Prompted turn with prior settled reply -> trailing anchor advances to latest activity.
+        let mut p1 = make_simple_prompt(1, "Start patrol");
+        if let TimelineItemView::UserPrompt {
+            ref mut timestamp_ms,
+            ..
+        } = p1
+        {
+            *timestamp_ms = Some(t_19h_ago);
+        }
+        let multi_reply = vec![
+            p1,
+            TimelineItemView::AssistantMessage {
+                seq: 2,
+                turn_id: Some("t1".into()),
+                item_id: "am_1".into(),
+                text: "First update".into(),
+                blocks: Vec::new(),
+                streaming: false,
+                timestamp_ms: Some(t_now),
+            },
+        ];
+        let (multi_turns, _, _, _) = process_timeline_for_stage(&multi_reply, Some("/repo"));
+        assert_eq!(multi_turns[0].trailing_activity_started_at_ms, Some(t_now));
+
+        // 3. Clean fresh prompt turn (no prior settled reply/wakeup) -> preserves exact prompt start!
+        let mut p_fresh = make_simple_prompt(1, "Analyze now");
+        if let TimelineItemView::UserPrompt {
+            ref mut timestamp_ms,
+            ..
+        } = p_fresh
+        {
+            *timestamp_ms = Some(t_now);
+        }
+        let fresh_prompt = vec![p_fresh];
+        let (fresh_turns, _, _, _) = process_timeline_for_stage(&fresh_prompt, Some("/repo"));
+        assert_eq!(fresh_turns[0].trailing_activity_started_at_ms, Some(t_now));
     }
 }

@@ -25,8 +25,8 @@ use crate::attachments::{AcpPromptMediaCaps, build_acp_prompt_blocks_async, is_p
 use crate::driver::{
     DeferredPromptPriority, DriverCommand, DriverEvent, PromptOrigin, ProviderSessionHandle,
     QueuedDriverPrompt, RpcId, SessionLaunchConfig, emit_dropped_queued_prompts,
-    emit_prompt_delivery, emit_shim_frame_boundary, emit_turn_activated,
-    hydrate_persisted_deferred_prompts,
+    emit_prompt_delivery, emit_shim_frame_begin, emit_shim_frame_boundary, emit_turn_activated,
+    hydrate_persisted_deferred_prompts_with_settlement,
 };
 
 fn build_agy_launch_env(cfg: &SessionLaunchConfig) -> HashMap<String, String> {
@@ -733,6 +733,10 @@ struct OpenedAgySession {
     canonical_base_ids: HashSet<String>,
     current_base_model: Option<String>,
     effective_effort: Option<ReasoningEffort>,
+    /// `true` if any non-RPC-response frame (such as an unhandled `session/update` notification)
+    /// arrived on `shim.rx` while waiting for `open_agy_session` RPCs. Callers MUST NOT advance
+    /// the confirmed `ShimFrameBoundary` cursor across unhandled business frames.
+    saw_unhandled_frame: bool,
 }
 
 fn is_agy_missing_trajectory_error(msg: &str) -> bool {
@@ -894,333 +898,371 @@ fn agy_supports_session_fork(init_val: &Value) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn open_agy_session(
-    cfg: &SessionLaunchConfig,
-    shim: &mut orbit_shim::ShimClient,
-    next_rpc_id: &mut i64,
-    rpc_registry: &mut crate::driver::SessionRpcRegistry,
-    pending_rpcs: &mut HashMap<String, oneshot::Sender<Result<Value, Value>>>,
-    open_mode: AgySessionOpenMode<'_>,
-    requested_model: Option<&str>,
+fn open_agy_session<'a>(
+    cfg: &'a SessionLaunchConfig,
+    shim: &'a mut orbit_shim::ShimClient,
+    next_rpc_id: &'a mut i64,
+    rpc_registry: &'a mut crate::driver::SessionRpcRegistry,
+    pending_rpcs: &'a mut HashMap<String, oneshot::Sender<Result<Value, Value>>>,
+    open_mode: AgySessionOpenMode<'a>,
+    requested_model: Option<&'a str>,
     requested_effort: Option<ReasoningEffort>,
-    mode: &SessionMode,
-) -> Result<OpenedAgySession, String> {
-    let drains_replay = matches!(
-        open_mode,
-        AgySessionOpenMode::Load(_) | AgySessionOpenMode::Fork(_)
-    );
-    let open_session_with = |mcp_val: Value| {
-        let (method, mut params) = match open_mode {
-            AgySessionOpenMode::Fork(sid) => (
-                "session/fork",
-                json!({
-                    "sessionId": sid,
-                    "cwd": cfg.cwd.to_string_lossy(),
-                    "mcpServers": mcp_val
-                }),
-            ),
-            AgySessionOpenMode::Load(sid) => (
-                "session/load",
-                json!({
-                    "sessionId": sid,
-                    "cwd": cfg.cwd.to_string_lossy(),
-                    "mcpServers": mcp_val
-                }),
-            ),
-            AgySessionOpenMode::New => (
-                "session/new",
-                json!({
-                    "cwd": cfg.cwd.to_string_lossy(),
-                    "mcpServers": mcp_val
-                }),
-            ),
+    mode: &'a SessionMode,
+    mut deferred_frames: Option<&'a mut std::collections::VecDeque<ShimFrame>>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<OpenedAgySession, String>> + Send + 'a>,
+> {
+    Box::pin(async move {
+        let drains_replay = matches!(
+            open_mode,
+            AgySessionOpenMode::Load(_) | AgySessionOpenMode::Fork(_)
+        );
+        let open_session_with = |mcp_val: Value| {
+            let (method, mut params) = match open_mode {
+                AgySessionOpenMode::Fork(sid) => (
+                    "session/fork",
+                    json!({
+                        "sessionId": sid,
+                        "cwd": cfg.cwd.to_string_lossy(),
+                        "mcpServers": mcp_val
+                    }),
+                ),
+                AgySessionOpenMode::Load(sid) => (
+                    "session/load",
+                    json!({
+                        "sessionId": sid,
+                        "cwd": cfg.cwd.to_string_lossy(),
+                        "mcpServers": mcp_val
+                    }),
+                ),
+                AgySessionOpenMode::New => (
+                    "session/new",
+                    json!({
+                        "cwd": cfg.cwd.to_string_lossy(),
+                        "mcpServers": mcp_val
+                    }),
+                ),
+            };
+            if let Some(meta) = build_agy_session_meta(cfg) {
+                params["_meta"] = meta;
+            }
+            (method, params)
         };
-        if let Some(meta) = build_agy_session_meta(cfg) {
-            params["_meta"] = meta;
+
+        let (method, params) = open_session_with(build_agy_mcp_servers_http(cfg));
+        let sess_rx = send_acp_req(
+            shim,
+            next_rpc_id,
+            rpc_registry,
+            pending_rpcs,
+            method,
+            params,
+        )
+        .await?;
+
+        let mut saw_unhandled_frame = false;
+        let sess_val = match wait_rpc_during_boot_tracking(
+            shim,
+            rpc_registry,
+            pending_rpcs,
+            sess_rx,
+            &cfg.shim_seq_tracker,
+            Some(&mut saw_unhandled_frame),
+            deferred_frames.as_deref_mut(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(first_err) if cfg.mcp_spec.is_some() => {
+                // Fallback to stdio `orbit mcp` if ACP binary rejects HTTP MCP descriptor
+                let (fb_method, fb_params) = open_session_with(build_agy_mcp_servers_stdio(cfg));
+                let fb_rx = send_acp_req(
+                    shim,
+                    next_rpc_id,
+                    rpc_registry,
+                    pending_rpcs,
+                    fb_method,
+                    fb_params,
+                )
+                .await?;
+                wait_rpc_during_boot_tracking(
+                    shim,
+                    rpc_registry,
+                    pending_rpcs,
+                    fb_rx,
+                    &cfg.shim_seq_tracker,
+                    Some(&mut saw_unhandled_frame),
+                    deferred_frames.as_deref_mut(),
+                )
+                .await
+                .map_err(|e| format!("{first_err} (stdio fallback: {e})"))?
+            }
+            Err(e) => return Err(e),
+        };
+
+        // Real `agy` emits all historical replay `session/update` notifications *before* answering the
+        // `session/load` / `session/fork` JSON-RPC request. Drain anything already queued in `shim.rx`
+        // non-blockingly (`0ms` wait) only during cold boot replay-draining opens (`deferred_frames.is_none()`).
+        if drains_replay && deferred_frames.is_none() {
+            while let Ok(frame) = shim.rx.try_recv() {
+                if let ShimFrame::Exited { code } = frame {
+                    return Err(format!("agy exited early with code {code:?}"));
+                }
+                if let Some(seq) = frame.seq() {
+                    cfg.shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
+                }
+            }
         }
-        (method, params)
-    };
 
-    let (method, params) = open_session_with(build_agy_mcp_servers_http(cfg));
-    let sess_rx = send_acp_req(
-        shim,
-        next_rpc_id,
-        rpc_registry,
-        pending_rpcs,
-        method,
-        params,
-    )
-    .await?;
+        let fallback_sid = match open_mode {
+            AgySessionOpenMode::Load(sid) => Some(sid),
+            AgySessionOpenMode::Fork(_) | AgySessionOpenMode::New => None,
+        };
+        let session_id = sess_val
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .or(fallback_sid)
+            .unwrap_or("unknown")
+            .to_string();
 
-    let sess_val = match wait_rpc_during_boot(
-        shim,
-        rpc_registry,
-        pending_rpcs,
-        sess_rx,
-        &cfg.shim_seq_tracker,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(first_err) if cfg.mcp_spec.is_some() => {
-            // Fallback to stdio `orbit mcp` if ACP binary rejects HTTP MCP descriptor
-            let (fb_method, fb_params) = open_session_with(build_agy_mcp_servers_stdio(cfg));
-            let fb_rx = send_acp_req(
+        let available_model_ids: HashSet<String> = sess_val
+            .pointer("/models/availableModels")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("modelId").and_then(|s| s.as_str()))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut canonical_base_ids: HashSet<String> = sess_val
+            .get("configOptions")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|opt| opt.get("id").and_then(|x| x.as_str()) == Some("model"))
+            })
+            .and_then(|opt| opt.get("options"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("value").and_then(|s| s.as_str()))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let raw_initial_model = sess_val
+            .pointer("/models/currentModelId")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| requested_model.map(ToOwned::to_owned));
+
+        let initial_server_base = sess_val
+            .pointer("/models/currentModelId")
+            .and_then(|v| v.as_str())
+            .map(|m| normalize_agy_base_model_id(m, &canonical_base_ids))
+            .or_else(|| parse_agy_config_option_value(&sess_val, "model"));
+
+        let session_default_effort = parse_agy_config_option_value(&sess_val, "thought_level")
+            .and_then(|s| ReasoningEffort::from_slug(&s))
+            .or_else(|| {
+                raw_initial_model
+                    .as_deref()
+                    .and_then(|m| strip_trailing_effort_suffix(m).1)
+            });
+
+        let mut current_base_model = raw_initial_model
+            .as_deref()
+            .map(|m| normalize_agy_base_model_id(m, &canonical_base_ids))
+            .or_else(|| parse_agy_config_option_value(&sess_val, "model"))
+            .or_else(|| requested_model.map(ToOwned::to_owned));
+
+        let requested_suffix_effort = requested_model
+            .filter(|m| !canonical_base_ids.contains(*m))
+            .and_then(|m| strip_trailing_effort_suffix(m).1);
+        let effective_requested_effort = requested_effort.or(requested_suffix_effort);
+        let requested_base =
+            requested_model.map(|m| normalize_agy_base_model_id(m, &canonical_base_ids));
+
+        let mut effective_effort = if current_base_model
+            .as_deref()
+            .is_some_and(is_agy_effortless_model_id)
+        {
+            None
+        } else {
+            effective_requested_effort.or(session_default_effort)
+        };
+
+        // Only skip `session/set_model` when no explicit effort was requested and the server
+        // already initialized on the exact requested base model (preserving its default effort, e.g. High).
+        let skip_set_model = effective_requested_effort.is_none()
+            && requested_base.is_some()
+            && initial_server_base.as_deref() == requested_base.as_deref();
+
+        // Optional `session/set_model` when explicit model or effort was requested
+        if !skip_set_model
+            && (requested_model.is_some() || effective_requested_effort.is_some())
+            && let Some(base_m) = requested_model
+                .map(ToOwned::to_owned)
+                .or_else(|| current_base_model.clone())
+        {
+            let wire_model_id = resolve_agy_wire_model_id_with_default(
+                &base_m,
+                effective_requested_effort,
+                session_default_effort,
+                &available_model_ids,
+                &canonical_base_ids,
+            );
+            let rx = send_acp_control_req(
                 shim,
                 next_rpc_id,
                 rpc_registry,
                 pending_rpcs,
-                fb_method,
-                fb_params,
+                "session/set_model",
+                json!({
+                    "sessionId": session_id,
+                    "modelId": wire_model_id
+                }),
             )
             .await?;
-            wait_rpc_during_boot(
+            if let Ok(v) = wait_rpc_during_boot_tracking(
                 shim,
                 rpc_registry,
                 pending_rpcs,
-                fb_rx,
+                rx,
                 &cfg.shim_seq_tracker,
+                Some(&mut saw_unhandled_frame),
+                deferred_frames.as_deref_mut(),
             )
             .await
-            .map_err(|e| format!("{first_err} (stdio fallback: {e})"))?
-        }
-        Err(e) => return Err(e),
-    };
-
-    // Real `agy` emits all historical replay `session/update` notifications *before* answering the
-    // `session/load` / `session/fork` JSON-RPC request. Drain anything already queued in `shim.rx`
-    // non-blockingly (`0ms` wait) instead of sleeping blindly for 250ms–8s.
-    if drains_replay {
-        while let Ok(frame) = shim.rx.try_recv() {
-            if let Some(seq) = frame.seq() {
-                cfg.shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
-            }
-        }
-    }
-
-    let fallback_sid = match open_mode {
-        AgySessionOpenMode::Load(sid) => Some(sid),
-        AgySessionOpenMode::Fork(_) | AgySessionOpenMode::New => None,
-    };
-    let session_id = sess_val
-        .get("sessionId")
-        .and_then(|v| v.as_str())
-        .or(fallback_sid)
-        .unwrap_or("unknown")
-        .to_string();
-
-    let available_model_ids: HashSet<String> = sess_val
-        .pointer("/models/availableModels")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("modelId").and_then(|s| s.as_str()))
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut canonical_base_ids: HashSet<String> = sess_val
-        .get("configOptions")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|opt| opt.get("id").and_then(|x| x.as_str()) == Some("model"))
-        })
-        .and_then(|opt| opt.get("options"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("value").and_then(|s| s.as_str()))
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let raw_initial_model = sess_val
-        .pointer("/models/currentModelId")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
-        .or_else(|| requested_model.map(ToOwned::to_owned));
-
-    let initial_server_base = sess_val
-        .pointer("/models/currentModelId")
-        .and_then(|v| v.as_str())
-        .map(|m| normalize_agy_base_model_id(m, &canonical_base_ids))
-        .or_else(|| parse_agy_config_option_value(&sess_val, "model"));
-
-    let session_default_effort = parse_agy_config_option_value(&sess_val, "thought_level")
-        .and_then(|s| ReasoningEffort::from_slug(&s))
-        .or_else(|| {
-            raw_initial_model
-                .as_deref()
-                .and_then(|m| strip_trailing_effort_suffix(m).1)
-        });
-
-    let mut current_base_model = raw_initial_model
-        .as_deref()
-        .map(|m| normalize_agy_base_model_id(m, &canonical_base_ids))
-        .or_else(|| parse_agy_config_option_value(&sess_val, "model"))
-        .or_else(|| requested_model.map(ToOwned::to_owned));
-
-    let requested_suffix_effort = requested_model
-        .filter(|m| !canonical_base_ids.contains(*m))
-        .and_then(|m| strip_trailing_effort_suffix(m).1);
-    let effective_requested_effort = requested_effort.or(requested_suffix_effort);
-    let requested_base =
-        requested_model.map(|m| normalize_agy_base_model_id(m, &canonical_base_ids));
-
-    let mut effective_effort = if current_base_model
-        .as_deref()
-        .is_some_and(is_agy_effortless_model_id)
-    {
-        None
-    } else {
-        effective_requested_effort.or(session_default_effort)
-    };
-
-    // Only skip `session/set_model` when no explicit effort was requested and the server
-    // already initialized on the exact requested base model (preserving its default effort, e.g. High).
-    let skip_set_model = effective_requested_effort.is_none()
-        && requested_base.is_some()
-        && initial_server_base.as_deref() == requested_base.as_deref();
-
-    // Optional `session/set_model` when explicit model or effort was requested
-    if !skip_set_model
-        && (requested_model.is_some() || effective_requested_effort.is_some())
-        && let Some(base_m) = requested_model
-            .map(ToOwned::to_owned)
-            .or_else(|| current_base_model.clone())
-    {
-        let wire_model_id = resolve_agy_wire_model_id_with_default(
-            &base_m,
-            effective_requested_effort,
-            session_default_effort,
-            &available_model_ids,
-            &canonical_base_ids,
-        );
-        let rx = send_acp_control_req(
-            shim,
-            next_rpc_id,
-            rpc_registry,
-            pending_rpcs,
-            "session/set_model",
-            json!({
-                "sessionId": session_id,
-                "modelId": wire_model_id
-            }),
-        )
-        .await?;
-        if let Ok(v) =
-            wait_rpc_during_boot(shim, rpc_registry, pending_rpcs, rx, &cfg.shim_seq_tracker).await
-        {
-            if let Some(m) = v
-                .pointer("/models/currentModelId")
-                .or_else(|| v.get("modelId"))
-                .and_then(|x| x.as_str())
             {
-                let norm = normalize_agy_base_model_id(m, &canonical_base_ids);
-                let inferred_eff = if !canonical_base_ids.contains(m) {
-                    strip_trailing_effort_suffix(m).1
-                } else {
-                    None
-                };
-                effective_effort = if is_agy_effortless_model_id(&norm)
-                    || (!available_model_ids.is_empty()
-                        && !agy_model_has_effort_variants(&norm, &available_model_ids))
+                if let Some(m) = v
+                    .pointer("/models/currentModelId")
+                    .or_else(|| v.get("modelId"))
+                    .and_then(|x| x.as_str())
                 {
-                    None
+                    let norm = normalize_agy_base_model_id(m, &canonical_base_ids);
+                    let inferred_eff = if !canonical_base_ids.contains(m) {
+                        strip_trailing_effort_suffix(m).1
+                    } else {
+                        None
+                    };
+                    effective_effort = if is_agy_effortless_model_id(&norm)
+                        || (!available_model_ids.is_empty()
+                            && !agy_model_has_effort_variants(&norm, &available_model_ids))
+                    {
+                        None
+                    } else {
+                        inferred_eff.or(effective_requested_effort)
+                    };
+                    current_base_model = Some(norm);
+                } else if let Some(opts) = v.get("configOptions").and_then(|x| x.as_array()) {
+                    sync_agy_config_options(
+                        opts,
+                        &mut canonical_base_ids,
+                        &mut current_base_model,
+                        &mut effective_effort,
+                    );
                 } else {
-                    inferred_eff.or(effective_requested_effort)
-                };
-                current_base_model = Some(norm);
-            } else if let Some(opts) = v.get("configOptions").and_then(|x| x.as_array()) {
-                sync_agy_config_options(
-                    opts,
-                    &mut canonical_base_ids,
-                    &mut current_base_model,
-                    &mut effective_effort,
-                );
-            } else {
-                // Standard ACP `session/set_model` returns `{}` on success while streaming
-                // `config_option_update` asynchronously; retain the requested wire model.
-                let norm = normalize_agy_base_model_id(&wire_model_id, &canonical_base_ids);
-                let inferred_eff = if !canonical_base_ids.contains(&wire_model_id) {
-                    strip_trailing_effort_suffix(&wire_model_id).1
-                } else {
-                    None
-                };
-                effective_effort = if is_agy_effortless_model_id(&norm)
-                    || (!available_model_ids.is_empty()
-                        && !agy_model_has_effort_variants(&norm, &available_model_ids))
-                {
-                    None
-                } else {
-                    inferred_eff.or(effective_requested_effort)
-                };
-                current_base_model = Some(norm);
+                    // Standard ACP `session/set_model` returns `{}` on success while streaming
+                    // `config_option_update` asynchronously; retain the requested wire model.
+                    let norm = normalize_agy_base_model_id(&wire_model_id, &canonical_base_ids);
+                    let inferred_eff = if !canonical_base_ids.contains(&wire_model_id) {
+                        strip_trailing_effort_suffix(&wire_model_id).1
+                    } else {
+                        None
+                    };
+                    effective_effort = if is_agy_effortless_model_id(&norm)
+                        || (!available_model_ids.is_empty()
+                            && !agy_model_has_effort_variants(&norm, &available_model_ids))
+                    {
+                        None
+                    } else {
+                        inferred_eff.or(effective_requested_effort)
+                    };
+                    current_base_model = Some(norm);
+                }
             }
         }
-    }
 
-    // Send `session/set_mode` for `accept-edits` or `plan`.
-    // For `Plan`, fail closed if the peer rejects or times out so we never report Plan ready
-    // while native mode is unconfirmed; for `AcceptEdits`, tolerate `-32601` unsupported.
-    if matches!(mode, SessionMode::AcceptEdits | SessionMode::Plan) {
-        let boot_mode_id = match mode {
-            SessionMode::Plan => "plan",
-            _ => "accept-edits",
-        };
-        let rx = send_acp_control_req(
-            shim,
-            next_rpc_id,
-            rpc_registry,
-            pending_rpcs,
-            "session/set_mode",
-            json!({
-                "sessionId": session_id,
-                "modeId": boot_mode_id
-            }),
-        )
-        .await?;
-        let boot_mode_res =
-            wait_rpc_during_boot(shim, rpc_registry, pending_rpcs, rx, &cfg.shim_seq_tracker).await;
-        if matches!(mode, SessionMode::Plan)
-            && let Err(err) = boot_mode_res
-        {
-            return Err(format!(
-                "Antigravity rejected `session/set_mode(\"plan\")` during startup: {err}"
-            ));
+        // Send `session/set_mode` for `accept-edits` or `plan`.
+        // For `Plan`, fail closed if the peer rejects or times out so we never report Plan ready
+        // while native mode is unconfirmed; for `AcceptEdits`, tolerate `-32601` unsupported.
+        if matches!(mode, SessionMode::AcceptEdits | SessionMode::Plan) {
+            let boot_mode_id = match mode {
+                SessionMode::Plan => "plan",
+                _ => "accept-edits",
+            };
+            let rx = send_acp_control_req(
+                shim,
+                next_rpc_id,
+                rpc_registry,
+                pending_rpcs,
+                "session/set_mode",
+                json!({
+                    "sessionId": session_id,
+                    "modeId": boot_mode_id
+                }),
+            )
+            .await?;
+            let boot_mode_res = wait_rpc_during_boot_tracking(
+                shim,
+                rpc_registry,
+                pending_rpcs,
+                rx,
+                &cfg.shim_seq_tracker,
+                Some(&mut saw_unhandled_frame),
+                deferred_frames.as_deref_mut(),
+            )
+            .await;
+            if matches!(mode, SessionMode::Plan)
+                && let Err(err) = boot_mode_res
+            {
+                return Err(format!(
+                    "Antigravity rejected `session/set_mode(\"plan\")` during startup: {err}"
+                ));
+            }
         }
-    }
 
-    // Reconcile `fast_mode` when ACP advertises a differing `configOptions` value (e.g. cold `session/load`)
-    if let Some(advertised_fast) = parse_agy_fast_mode_config_value(&sess_val)
-        && advertised_fast != cfg.fast_mode
-    {
-        let rx = send_acp_control_req(
-            shim,
-            next_rpc_id,
-            rpc_registry,
-            pending_rpcs,
-            "session/set_config_option",
-            json!({
-                "sessionId": session_id,
-                "configId": "fast_mode",
-                "value": if cfg.fast_mode { "on" } else { "off" }
-            }),
-        )
-        .await?;
-        let _ =
-            wait_rpc_during_boot(shim, rpc_registry, pending_rpcs, rx, &cfg.shim_seq_tracker).await;
-    }
+        // Reconcile `fast_mode` when ACP advertises a differing `configOptions` value (e.g. cold `session/load`)
+        if let Some(advertised_fast) = parse_agy_fast_mode_config_value(&sess_val)
+            && advertised_fast != cfg.fast_mode
+        {
+            let rx = send_acp_control_req(
+                shim,
+                next_rpc_id,
+                rpc_registry,
+                pending_rpcs,
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": "fast_mode",
+                    "value": if cfg.fast_mode { "on" } else { "off" }
+                }),
+            )
+            .await?;
+            let _ = wait_rpc_during_boot_tracking(
+                shim,
+                rpc_registry,
+                pending_rpcs,
+                rx,
+                &cfg.shim_seq_tracker,
+                Some(&mut saw_unhandled_frame),
+                deferred_frames.as_deref_mut(),
+            )
+            .await;
+        }
 
-    Ok(OpenedAgySession {
-        session_id,
-        available_model_ids,
-        canonical_base_ids,
-        current_base_model,
-        effective_effort,
+        Ok(OpenedAgySession {
+            session_id,
+            available_model_ids,
+            canonical_base_ids,
+            current_base_model,
+            effective_effort,
+            saw_unhandled_frame,
+        })
     })
 }
 
@@ -1259,6 +1301,9 @@ async fn run_agy_actor_with_readiness(
     let mut prompt_media_caps = AcpPromptMediaCaps::antigravity();
     let mut recovered_missing_trajectory = false;
     let mut pending_handoff_context = cfg.fallback_handoff_context.clone();
+
+    let mut deferred_shim_frames: std::collections::VecDeque<ShimFrame> =
+        std::collections::VecDeque::new();
 
     let (
         mut session_id,
@@ -1349,6 +1394,7 @@ async fn run_agy_actor_with_readiness(
                     cfg.model.as_deref(),
                     cfg.effort,
                     &cfg.mode,
+                    None,
                 )
                 .await
             } else {
@@ -1391,6 +1437,7 @@ async fn run_agy_actor_with_readiness(
                         cfg.model.as_deref(),
                         cfg.effort,
                         &cfg.mode,
+                        Some(&mut deferred_shim_frames),
                     )
                     .await
                     {
@@ -1420,6 +1467,11 @@ async fn run_agy_actor_with_readiness(
                 Some(sid) => AgySessionOpenMode::Load(sid),
                 None => AgySessionOpenMode::New,
             };
+            let boot_deferred = if matches!(open_mode, AgySessionOpenMode::New) {
+                Some(&mut deferred_shim_frames)
+            } else {
+                None
+            };
             match open_agy_session(
                 &cfg,
                 &mut shim,
@@ -1430,6 +1482,7 @@ async fn run_agy_actor_with_readiness(
                 cfg.model.as_deref(),
                 cfg.effort,
                 &cfg.mode,
+                boot_deferred,
             )
             .await
             {
@@ -1466,6 +1519,7 @@ async fn run_agy_actor_with_readiness(
                         cfg.model.as_deref(),
                         cfg.effort,
                         &cfg.mode,
+                        Some(&mut deferred_shim_frames),
                     )
                     .await
                     {
@@ -2055,7 +2109,7 @@ async fn run_agy_actor_with_readiness(
             .persisted_attribution_earliest_seq,
     );
     let mut reattach_router = if is_reattached {
-        hydrate_persisted_deferred_prompts(
+        hydrate_persisted_deferred_prompts_with_settlement(
             &cfg.persisted_deferred_prompts,
             shim.dispatched_prompts(),
             &cfg.persisted_reattach_state.extra_dispatched_prompts,
@@ -2065,6 +2119,11 @@ async fn run_agy_actor_with_readiness(
             boot_seq,
             effective_earliest_seq,
             ack_latest_seq,
+            cfg.persisted_reattach_state
+                .persisted_status_settled_at_boot,
+            cfg.persisted_reattach_state.max_settled_shim_seq,
+            &cfg.persisted_reattach_state
+                .active_pending_dispatch_turn_ids,
             &mut seen_prompt_ids,
             &mut pending_interrupt_replacement,
             &mut pending_human_steers,
@@ -2221,6 +2280,11 @@ async fn run_agy_actor_with_readiness(
         if let Some(seq) = pending_frame_boundary.take()
             && pending_attribution_frames
                 .oldest_seq()
+                .is_none_or(|min_seq| seq < min_seq)
+            && deferred_shim_frames
+                .iter()
+                .filter_map(ShimFrame::seq)
+                .min()
                 .is_none_or(|min_seq| seq < min_seq)
             && crate::driver::can_flush_frame_boundary(seq, &failed_control_settlements)
         {
@@ -2655,7 +2719,7 @@ async fn run_agy_actor_with_readiness(
                     crate::driver::UncertainPreSendResolution::StillInFlightQueueBehind { .. } => {}
                 }
             }
-            maybe_cmd = cmd_rx.recv(), if !reattach_router.is_replaying(last_seen_frame_seq) && ready_replay_frames.is_empty() => {
+            maybe_cmd = cmd_rx.recv(), if !reattach_router.is_replaying(last_seen_frame_seq) && ready_replay_frames.is_empty() && deferred_shim_frames.is_empty() => {
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
                     DriverCommand::SendPrompt {
@@ -4350,7 +4414,10 @@ async fn run_agy_actor_with_readiness(
             }
 
             maybe_frame = async {
-                if !ready_replay_frames.is_empty() || reattach_ready_before_rx {
+                if !ready_replay_frames.is_empty()
+                    || reattach_ready_before_rx
+                    || !deferred_shim_frames.is_empty()
+                {
                     None
                 } else {
                     shim.rx.recv().await
@@ -4405,7 +4472,7 @@ async fn run_agy_actor_with_readiness(
                             break;
                         }
                     }
-                } else if let Some(raw_frame) = maybe_frame {
+                } else if let Some(raw_frame) = deferred_shim_frames.pop_front().or(maybe_frame) {
                     match reattach_merger.accept_ring_frame(raw_frame) {
                         Ok(crate::driver::RingFrameAction::Emit(f)) => Some(f),
                         Ok(crate::driver::RingFrameAction::SkipDuplicate) => continue,
@@ -5560,10 +5627,21 @@ async fn run_agy_actor_with_readiness(
                                                 current_base_model.as_deref(),
                                                 active_effort,
                                                 &mode,
+                                                Some(&mut deferred_shim_frames),
                                             )
                                             .await
                                             {
                                                 Ok(fresh) => {
+                                                    sync_post_open_agy_session_frame_seq(
+                                                        &cfg,
+                                                        &mut last_seen_frame_seq,
+                                                        &mut pending_frame_boundary,
+                                                        fresh.saw_unhandled_frame,
+                                                        pending_attribution_frames.is_empty()
+                                                            && deferred_shim_frames.is_empty(),
+                                                        &evt_tx,
+                                                    )
+                                                    .await;
                                                     session_id = fresh.session_id;
                                                     available_model_ids = fresh.available_model_ids;
                                                     canonical_base_ids = fresh.canonical_base_ids;
@@ -5738,9 +5816,20 @@ async fn run_agy_actor_with_readiness(
                                             current_base_model.as_deref(),
                                             active_effort,
                                             &mode,
+                                            Some(&mut deferred_shim_frames),
                                         )
                                         .await
                                         {
+                                            sync_post_open_agy_session_frame_seq(
+                                                &cfg,
+                                                &mut last_seen_frame_seq,
+                                                &mut pending_frame_boundary,
+                                                fresh.saw_unhandled_frame,
+                                                pending_attribution_frames.is_empty()
+                                                    && deferred_shim_frames.is_empty(),
+                                                &evt_tx,
+                                            )
+                                            .await;
                                             let prev_session_id = session_id.clone();
                                             session_id = fresh.session_id;
                                             available_model_ids = fresh.available_model_ids;
@@ -6633,9 +6722,20 @@ async fn run_agy_actor_with_readiness(
                         current_base_model.as_deref(),
                         active_effort,
                         &mode,
+                        Some(&mut deferred_shim_frames),
                     )
                     .await
                     {
+                        sync_post_open_agy_session_frame_seq(
+                            &cfg,
+                            &mut last_seen_frame_seq,
+                            &mut pending_frame_boundary,
+                            fresh.saw_unhandled_frame,
+                            pending_attribution_frames.is_empty()
+                                && deferred_shim_frames.is_empty(),
+                            &evt_tx,
+                        )
+                        .await;
                         let prev_session_id = session_id.clone();
                         session_id = fresh.session_id;
                         available_model_ids = fresh.available_model_ids;
@@ -9229,63 +9329,130 @@ async fn start_agy_runtime_settings(
     }
 }
 
+async fn sync_post_open_agy_session_frame_seq(
+    cfg: &SessionLaunchConfig,
+    last_seen_frame_seq: &mut u64,
+    pending_frame_boundary: &mut Option<u64>,
+    saw_unhandled_frame: bool,
+    pending_attribution_empty: bool,
+    evt_tx: &mpsc::Sender<DriverEvent>,
+) {
+    // Only advance the confirmed cursor boundary when `open_agy_session` observed strictly
+    // control RPC responses and no earlier frames remain pending attribution, so we NEVER
+    // silently confirm an unprocessed business `session/update` notification.
+    if saw_unhandled_frame || !pending_attribution_empty {
+        return;
+    }
+    let tracker_seq = cfg.shim_seq_tracker.load(Ordering::Relaxed);
+    if tracker_seq > *last_seen_frame_seq {
+        *last_seen_frame_seq = tracker_seq;
+        emit_shim_frame_begin(evt_tx, tracker_seq).await;
+        *pending_frame_boundary =
+            Some(pending_frame_boundary.map_or(tracker_seq, |prev| prev.max(tracker_seq)));
+    }
+}
+
 async fn wait_rpc_during_boot(
     shim: &mut orbit_shim::ShimClient,
     rpc_registry: &mut crate::driver::SessionRpcRegistry,
     pending_rpcs: &mut HashMap<String, oneshot::Sender<Result<Value, Value>>>,
-    mut target_rx: oneshot::Receiver<Result<Value, Value>>,
+    target_rx: oneshot::Receiver<Result<Value, Value>>,
     shim_seq_tracker: &std::sync::atomic::AtomicU64,
 ) -> Result<Value, String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("ACP initialization timed out".into());
-        }
-        tokio::select! {
-            res = &mut target_rx => {
-                return match res {
-                    Ok(Ok(v)) => Ok(v),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err("rpc channel dropped".into()),
-                };
+    wait_rpc_during_boot_tracking(
+        shim,
+        rpc_registry,
+        pending_rpcs,
+        target_rx,
+        shim_seq_tracker,
+        None,
+        None,
+    )
+    .await
+}
+
+fn wait_rpc_during_boot_tracking<'a>(
+    shim: &'a mut orbit_shim::ShimClient,
+    rpc_registry: &'a mut crate::driver::SessionRpcRegistry,
+    pending_rpcs: &'a mut HashMap<String, oneshot::Sender<Result<Value, Value>>>,
+    mut target_rx: oneshot::Receiver<Result<Value, Value>>,
+    shim_seq_tracker: &'a std::sync::atomic::AtomicU64,
+    mut saw_unhandled_frame: Option<&'a mut bool>,
+    mut deferred_frames: Option<&'a mut std::collections::VecDeque<ShimFrame>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("ACP initialization timed out".into());
             }
-            frame = tokio::time::timeout(remaining, shim.rx.recv()) => {
-                match frame {
-                    Ok(Some(f)) => {
-                        let frame_seq = f.seq();
-                        if let Some(seq) = frame_seq {
-                            shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
-                        }
-                        match f {
-                            ShimFrame::StdoutLine { line, .. } => {
-                                if let Ok(val) = serde_json::from_str::<Value>(&line)
-                                    && val.get("method").is_none()
-                                    && let Some(id_val) = val.get("id")
-                                    && let Ok(rid) = serde_json::from_value::<RpcId>(id_val.clone())
-                                {
-                                    let key = rid.as_key();
-                                    let _ = rpc_registry.consume_control_rpc(&key, frame_seq).await;
-                                    if let Some(tx) = pending_rpcs.remove(&key) {
-                                        if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
-                                            let _ = tx.send(Err(err.clone()));
-                                        } else {
-                                            let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+            tokio::select! {
+                biased;
+                res = &mut target_rx => {
+                    return match res {
+                        Ok(Ok(v)) => Ok(v),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("rpc channel dropped".into()),
+                    };
+                }
+                frame = tokio::time::timeout(remaining, shim.rx.recv()) => {
+                    match frame {
+                        Ok(Some(f)) => {
+                            let frame_seq = f.seq();
+                            let mut handled_rpc_response = false;
+                            match &f {
+                                ShimFrame::StdoutLine { line, .. } => {
+                                    if let Ok(val) = serde_json::from_str::<Value>(line)
+                                        && val.get("method").is_none()
+                                        && let Some(id_val) = val.get("id")
+                                        && let Ok(rid) = serde_json::from_value::<RpcId>(id_val.clone())
+                                    {
+                                        let key = rid.as_key();
+                                        let _ = rpc_registry.consume_control_rpc(&key, frame_seq).await;
+                                        if let Some(tx) = pending_rpcs.remove(&key) {
+                                            handled_rpc_response = true;
+                                            if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+                                                let _ = tx.send(Err(err.clone()));
+                                            } else {
+                                                let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+                                            }
                                         }
                                     }
                                 }
+                                ShimFrame::Exited { code } => {
+                                    return Err(format!("agy exited early with code {code:?}"));
+                                }
+                                _ => {}
                             }
-                            ShimFrame::Exited { code } => {
-                                return Err(format!("agy exited early with code {code:?}"));
+                            if !handled_rpc_response {
+                                if let Some(buf) = deferred_frames.as_deref_mut() {
+                                    buf.push_back(f);
+                                }
+                                if frame_seq.is_some()
+                                    && let Some(flag) = saw_unhandled_frame.as_deref_mut()
+                                {
+                                    *flag = true;
+                                }
                             }
-                            _ => {}
+                            let has_deferred = deferred_frames
+                                .as_deref()
+                                .is_some_and(|b| !b.is_empty());
+                            let saw_any_unhandled = has_deferred
+                                || saw_unhandled_frame.as_deref().copied().unwrap_or(false);
+                            if let Some(seq) = frame_seq
+                                && (saw_unhandled_frame.is_none()
+                                    || (handled_rpc_response && !saw_any_unhandled))
+                            {
+                                shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
+                            }
                         }
+                        _ => return Err("agy shim closed".into()),
                     }
-                    _ => return Err("agy shim closed".into()),
                 }
             }
         }
-    }
+    })
 }
 
 fn should_allow_acp_session_update(
@@ -19894,6 +20061,7 @@ Task logs are available at: file:///tmp/task-1295.log\n";
             None,
             None,
             &SessionMode::FullAccess,
+            None,
         )
         .await
         .expect("open session");
@@ -31687,5 +31855,315 @@ sys.exit(1)
         assert!(!snap.windows[1].unknown);
         assert!((snap.windows[1].used_percent - 60.0).abs() < 0.01);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_agy_session_never_advances_confirmed_boundary_past_unhandled_update() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        struct OpenBoundaryCaseOutcome {
+            saw_unhandled: bool,
+            tracker: u64,
+            last_seen: u64,
+            pending_boundary: Option<u64>,
+            deferred_seqs: Vec<Option<u64>>,
+            consumed_order: Vec<u64>,
+            flushed_boundaries: Vec<u64>,
+        }
+
+        async fn run_case(inject_unhandled_update: bool) -> OpenBoundaryCaseOutcome {
+            let root = std::env::temp_dir().join(format!(
+                "orbit_agy_open_boundary_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).expect("mkdir");
+            let sock_path = root.join("mock_shim.sock");
+            let listener = UnixListener::bind(&sock_path).expect("bind");
+
+            let server = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (rh, mut wh) = stream.into_split();
+                let mut lines = BufReader::new(rh).lines();
+                let mut seq = 9u64;
+
+                async fn send_stdout(
+                    wh: &mut tokio::net::unix::OwnedWriteHalf,
+                    seq: &mut u64,
+                    val: Value,
+                ) {
+                    *seq += 1;
+                    let mut enc = serde_json::to_string(&ShimFrame::StdoutLine {
+                        seq: Some(*seq),
+                        line: val.to_string(),
+                    })
+                    .expect("encode");
+                    enc.push('\n');
+                    let _ = wh.write_all(enc.as_bytes()).await;
+                    let _ = wh.flush().await;
+                }
+
+                let mut ack = serde_json::to_string(&ShimFrame::AttachAck {
+                    latest_seq: 9,
+                    earliest_buffered_seq: 1,
+                    dispatched_prompts: Vec::new(),
+                    prompt_tracking: false,
+                    tracking_truncated: false,
+                    evicted_through_seq: None,
+                    write_stdin_ack_supported: false,
+                    write_idempotency_supported: false,
+                    shim_instance_id: None,
+                    exit_ledger_path: None,
+                    dispatched_control_ids: Vec::new(),
+                    control_tracking: false,
+                })
+                .expect("ack");
+                ack.push('\n');
+                let _ = wh.write_all(ack.as_bytes()).await;
+                let _ = wh.flush().await;
+
+                while let Ok(Some(raw)) = lines.next_line().await {
+                    let Ok(ShimFrame::WriteStdin { line, .. }) =
+                        serde_json::from_str::<ShimFrame>(&raw)
+                    else {
+                        continue;
+                    };
+                    let Ok(rpc) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+                    let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    if method == "session/new" {
+                        if inject_unhandled_update {
+                            // Business notification at seq=10 arrives BEFORE the RPC response at seq=11!
+                            send_stdout(
+                                &mut wh,
+                                &mut seq,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "sess_prev",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "must not be skipped" }
+                                        }
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        send_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "sess_fresh_1"
+                                }
+                            }),
+                        )
+                        .await;
+                        if inject_unhandled_update {
+                            // Follow-up business notification at seq=12 arrives right after RPC response!
+                            send_stdout(
+                                &mut wh,
+                                &mut seq,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "sess_fresh_1",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "later frame N+2" }
+                                        }
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                }
+            });
+
+            let mut shim = orbit_shim::ShimClient::connect(&sock_path)
+                .await
+                .expect("connect");
+            let cfg = SessionLaunchConfig {
+                sandbox: None,
+                egress_proxy_url: None,
+                agent_id: "ag_open_boundary".into(),
+                provider: ProviderKind::Antigravity,
+                executable: PathBuf::from("/bin/true"),
+                orbit_exe: PathBuf::from("/bin/true"),
+                shim_socket: sock_path.clone(),
+                runtime_dir: root.clone(),
+                cwd: root.clone(),
+                extra_dirs: vec![],
+                attachments_dir: None,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::FullAccess,
+                resume_session_id: None,
+                fork_from_session_id: None,
+                native_fork_only: false,
+                mcp_spec: None,
+                system_prompt_append: None,
+                extra_env: HashMap::new(),
+                reattach_existing_shim: false,
+                shim_after_seq: None,
+                shim_seq_tracker: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(9)),
+                persisted_active_turn_id: None,
+                persisted_turn_step_seq: 0,
+                persisted_open_assistant_segments: vec![],
+                persisted_deferred_prompts: vec![],
+                persisted_settled_turn_ids: Default::default(),
+                persisted_reattach_state: Default::default(),
+                fallback_handoff_context: None,
+                persisted_running_bg_tasks: vec![],
+                persisted_bg_wait: false,
+                persisted_initializing: false,
+                acp_agent_id: None,
+                acp_spec: None,
+            };
+            let mut next_id = 1i64;
+            let mut rpc_registry = crate::driver::SessionRpcRegistry::default();
+            let mut pending = HashMap::new();
+            let mut deferred_frames = std::collections::VecDeque::new();
+            let opened = open_agy_session(
+                &cfg,
+                &mut shim,
+                &mut next_id,
+                &mut rpc_registry,
+                &mut pending,
+                AgySessionOpenMode::New,
+                None,
+                None,
+                &SessionMode::FullAccess,
+                Some(&mut deferred_frames),
+            )
+            .await
+            .expect("open session");
+
+            let (evt_tx, _evt_rx) = mpsc::channel(16);
+            let mut last_seen = 9u64;
+            let mut pending_boundary = None;
+            sync_post_open_agy_session_frame_seq(
+                &cfg,
+                &mut last_seen,
+                &mut pending_boundary,
+                opened.saw_unhandled_frame,
+                deferred_frames.is_empty(),
+                &evt_tx,
+            )
+            .await;
+
+            let tracker = cfg.shim_seq_tracker.load(Ordering::Relaxed);
+            let deferred_seqs: Vec<Option<u64>> =
+                deferred_frames.iter().map(ShimFrame::seq).collect();
+            let mut consumed_order: Vec<u64> = Vec::new();
+            let mut flushed_boundaries: Vec<u64> = Vec::new();
+            if inject_unhandled_update {
+                // Verify the main loop's boundary flush guard blocks confirming N+2 (12) while 10 is deferred.
+                assert!(
+                    !deferred_frames
+                        .iter()
+                        .filter_map(ShimFrame::seq)
+                        .min()
+                        .is_none_or(|min_seq| 12 < min_seq),
+                    "boundary flush guard MUST refuse confirming seq=12 while seq=10 is deferred"
+                );
+                // Drain in exact main-loop priority order (`deferred_frames` strictly before `shim.rx`)
+                // and verify seq=10 is always consumed and boundary-confirmed strictly BEFORE seq=12
+                // regardless of `select!` scheduling.
+                while consumed_order.len() < 2 {
+                    let next_frame = if let Some(deferred) = deferred_frames.pop_front() {
+                        Some(deferred)
+                    } else {
+                        tokio::time::timeout(Duration::from_secs(2), shim.rx.recv())
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                    let Some(frame) = next_frame else {
+                        break;
+                    };
+                    if let Some(seq) = frame.seq() {
+                        consumed_order.push(seq);
+                        if deferred_frames
+                            .iter()
+                            .filter_map(ShimFrame::seq)
+                            .min()
+                            .is_none_or(|min_seq| seq < min_seq)
+                        {
+                            flushed_boundaries.push(seq);
+                        }
+                    }
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+            let _ = std::fs::remove_dir_all(&root);
+            OpenBoundaryCaseOutcome {
+                saw_unhandled: opened.saw_unhandled_frame,
+                tracker,
+                last_seen,
+                pending_boundary,
+                deferred_seqs,
+                consumed_order,
+                flushed_boundaries,
+            }
+        }
+
+        // Case 1: Unhandled business session/update at seq=10 before RPC response at seq=11,
+        // followed by frame N+2 at seq=12:
+        // - seq=10 MUST sit at the head of `deferred_frames` (seq=12 may legally remain on
+        //   `shim.rx` OR also be buffered after 10 in `deferred_frames`),
+        // - `shim_seq_tracker`, `last_seen`, and `pending_frame_boundary` MUST NOT jump past 9,
+        // - Main-loop priority consumption processes and confirms seq=10 strictly BEFORE seq=12!
+        let dirty = run_case(true).await;
+        assert!(
+            dirty.saw_unhandled,
+            "unhandled session/update during open_agy_session MUST set saw_unhandled_frame=true"
+        );
+        assert!(
+            dirty.deferred_seqs == vec![Some(10)]
+                || dirty.deferred_seqs == vec![Some(10), Some(12)],
+            "seq=10 MUST sit at the head of deferred_frames (got {:?})",
+            dirty.deferred_seqs
+        );
+        assert_eq!(
+            dirty.consumed_order,
+            vec![10, 12],
+            "main-loop drain priority MUST process seq=10 strictly before seq=12"
+        );
+        assert_eq!(
+            dirty.flushed_boundaries,
+            vec![10, 12],
+            "confirmed boundary MUST advance to seq=10 strictly before seq=12"
+        );
+        assert_eq!(
+            dirty.tracker, 9,
+            "shim_seq_tracker MUST NOT jump past deferred business frame seq=10"
+        );
+        assert_eq!(dirty.last_seen, 9);
+        assert_eq!(
+            dirty.pending_boundary, None,
+            "pending_frame_boundary MUST NOT confirm past deferred business frame"
+        );
+
+        // Case 2: Clean control-only RPC response at seq=10 advances cursor & boundary cleanly.
+        let clean = run_case(false).await;
+        assert!(!clean.saw_unhandled);
+        assert!(clean.deferred_seqs.is_empty());
+        assert_eq!(clean.tracker, 10);
+        assert_eq!(clean.last_seen, 10);
+        assert_eq!(clean.pending_boundary, Some(10));
     }
 }

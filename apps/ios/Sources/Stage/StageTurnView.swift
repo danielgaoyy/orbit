@@ -935,7 +935,7 @@ struct StageTurnView: View, Equatable {
                                 if let trailingLabel = trailingActivityLabel {
                                     InlineTrailingActivityView(
                                         label: trailingLabel,
-                                        startedAtMs: turn.startedAtMs,
+                                        startedAtMs: turn.trailingActivityStartedAtMs ?? turn.startedAtMs,
                                         isHostOnline: isHostOnline
                                     )
                                 }

@@ -1963,6 +1963,7 @@ export class OrbitStageTurnModel {
   @Trace hasUnrecoveredError: boolean = false;
   @Trace hasActiveItem: boolean = false;
   @Trace startedAtMs: number = 0;
+  @Trace trailingActivityStartedAtMs: number = 0;
   @Trace completedAtMs: number = 0;
   @Trace latestActivityMs: number = 0;
   @Trace latestVisibleProgressMs: number = 0;
@@ -2061,6 +2062,11 @@ export class OrbitStageTurnModel {
     const nextStarted = dto.started_at_ms ?? 0;
     if (this.startedAtMs !== nextStarted) {
       this.startedAtMs = nextStarted;
+      structureChanged = true;
+    }
+    const nextTrailingStart = dto.trailing_activity_started_at_ms ?? 0;
+    if (this.trailingActivityStartedAtMs !== nextTrailingStart) {
+      this.trailingActivityStartedAtMs = nextTrailingStart;
       structureChanged = true;
     }
     const nextCompleted = dto.completed_at_ms ?? 0;

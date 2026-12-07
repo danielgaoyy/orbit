@@ -1468,6 +1468,25 @@ impl From<orbit_client_core::viewmodel::AgentQueuedPromptView> for FfiQueuedProm
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAgentWaitingSummary {
+    pub timers: u32,
+    pub subagents: u32,
+    pub background_tasks: u32,
+    pub goals: u32,
+}
+
+impl From<orbit_protocol::AgentWaitingSummary> for FfiAgentWaitingSummary {
+    fn from(v: orbit_protocol::AgentWaitingSummary) -> Self {
+        Self {
+            timers: v.timers,
+            subagents: v.subagents,
+            background_tasks: v.background_tasks,
+            goals: v.goals,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiAgentCard {
     pub agent_id: String,
@@ -1514,6 +1533,10 @@ pub struct FfiAgentCard {
     pub is_background_waiting: bool,
     #[uniffi(default = false)]
     pub supports_fast_mode: bool,
+    #[uniffi(default = None)]
+    pub waiting_on: Option<FfiAgentWaitingSummary>,
+    #[uniffi(default = None)]
+    pub foreground_started_at_ms: Option<i64>,
 }
 
 impl From<AgentCardView> for FfiAgentCard {
@@ -1568,6 +1591,8 @@ impl From<AgentCardView> for FfiAgentCard {
             is_foreground_running: v.is_foreground_running,
             is_background_waiting: v.is_background_waiting,
             supports_fast_mode: v.supports_fast_mode,
+            waiting_on: v.waiting_on.map(Into::into),
+            foreground_started_at_ms: v.foreground_started_at_ms,
         }
     }
 }
@@ -3849,6 +3874,8 @@ pub struct FfiStageTurn {
     pub footer_reply_text: Option<String>,
     #[uniffi(default = None)]
     pub effective_work_duration_ms: Option<i64>,
+    #[uniffi(default = None)]
+    pub trailing_activity_started_at_ms: Option<i64>,
 }
 
 impl From<StageTurnView> for FfiStageTurn {
@@ -3890,6 +3917,7 @@ impl From<StageTurnView> for FfiStageTurn {
             fork_up_to_seq: v.fork_up_to_seq,
             footer_reply_text: v.footer_reply_text,
             effective_work_duration_ms: v.effective_work_duration_ms,
+            trailing_activity_started_at_ms: v.trailing_activity_started_at_ms,
         }
     }
 }
@@ -9686,6 +9714,8 @@ mod tests {
                 has_armed_timers: false,
                 has_running_subagents: false,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
                 is_awaiting_permission: false,
                 parent_agent_id: None,
                 parent_host_id: None,

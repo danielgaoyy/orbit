@@ -1868,6 +1868,8 @@ fn make_seed_agent(agent_id: &str, ws_id: &str, cwd: &str, title: &str) -> Agent
         forked_at_seq: None,
         acp_agent_id: None,
         has_pending_async_work: false,
+        waiting_on: None,
+        foreground_started_at_ms: None,
     }
 }
 
@@ -7460,4 +7462,380 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
 
     drop_core(core).await;
     drop(rt);
+}
+
+/// Pitfall 21: Session State Consistency SSOT across daemon hot-restart:
+/// 1. Cross-turn background tool (`schedule` started in Turn 1, completed in `bgwait_*`) settled to
+///    `Idle` MUST NEVER resurrect as phantom `Running` on cold reattach;
+/// 2. Pre-contaminated phantom `Running { old_turn }` left by an older daemon at the exact same
+///    `(source_shim_gen, source_shim_seq)` as the preceding `Idle` MUST self-heal cleanly to `Idle`;
+/// 3. A genuine silent long-thinking turn (`WAIT_FILE` with zero model output frames) MUST survive
+///    daemon hot-restart as `Running` (never falsely dropped to `Idle`) and complete cleanly once
+///    unblocked;
+/// 4. Clicking Stop (`interrupt_agent`) on a silent turn settles cleanly to `Idle` with
+///    `foreground_started_at_ms == None`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_silent_thinking() {
+    install_mock_script(
+        &MOCK_ANTIGRAVITY_PATH,
+        ProviderKind::Antigravity,
+        "mock_agy_reg.py",
+        MOCK_ANTIGRAVITY_SCRIPT,
+    );
+    let agy_data_dir = base_tmp_dir()
+        .join(format!("orb_reg_mocks_{}", std::process::id()))
+        .join("agy_data");
+    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
+    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir.clone()));
+
+    let home = new_temp_dir("p21_h");
+    let work = new_temp_dir("p21_w");
+    init_git_repo(&work);
+    let work_str = work.to_string_lossy().to_string();
+
+    let wake_file = home.join("p21_bg_wake.flag");
+    let silent_gate = home.join("p21_silent_gate.flag");
+    let stop_gate = home.join("p21_stop_gate.flag");
+
+    // Daemon #1: spawn 3 Antigravity sessions backed by live detached `orbit shim` processes.
+    let home_rt1 = home.to_path_buf();
+    let work_rt1 = work_str.clone();
+    let wake_rt1 = wake_file.clone();
+    let silent_gate_rt1 = silent_gate.clone();
+    let (idle_bg_id, contaminated_id, silent_id) =
+        tokio::task::spawn_blocking(move || -> (String, String, String) {
+            let rt1_tokio = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("build rt1");
+            let out = rt1_tokio.block_on(async {
+                let (addr, rt1) = spawn_embedded_daemon(home_rt1.clone(), None)
+                    .await
+                    .expect("spawn daemon 1");
+                let uri = rt1
+                    .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
+                    .expect("offer 1")
+                    .to_qr_uri()
+                    .expect("uri 1");
+                let (core1, host_id1) = open_and_connect_core(home_rt1.join("c21_1.db"), uri).await;
+
+                // 1) Agent that runs a real cross-turn `schedule` timer (`OPEN_RPC_WAKE_FILE`)
+                //    and settles to `Idle` once the timer fires.
+                core1.create_agent(
+                    &host_id1,
+                    &work_rt1,
+                    ProviderKind::Antigravity,
+                    SessionMode::FullAccess,
+                    &format!("OPEN_RPC_WAKE_FILE={}", wake_rt1.display()),
+                    None,
+                );
+                assert!(
+                    wait_until(Duration::from_secs(12), || {
+                        let store = Arc::clone(&rt1.store);
+                        async move {
+                            store
+                                .list_agents_filtered(None, false, false, None)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|a| a.status.is_background_waiting())
+                        }
+                    })
+                    .await,
+                    "idle_bg agent must enter waiting:* after scheduling timer"
+                );
+                let idle_bg_id = rt1
+                    .store
+                    .list_agents_filtered(None, false, false, None)
+                    .expect("list")
+                    .into_iter()
+                    .find(|a| a.status.is_background_waiting())
+                    .expect("bg waiting agent")
+                    .agent_id;
+                std::fs::write(&wake_rt1, "go").expect("trigger timer wake");
+                assert!(
+                    wait_until(Duration::from_secs(15), || {
+                        let store = Arc::clone(&rt1.store);
+                        let id = idle_bg_id.clone();
+                        async move {
+                            store
+                                .get_agent(&id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|a| a.status == AgentStatus::Idle)
+                        }
+                    })
+                    .await,
+                    "idle_bg agent must settle to Idle after cross-turn schedule completion"
+                );
+
+                // 2) Agent that settles cleanly to Idle (will be pre-contaminated with a phantom
+                //    `Running { old_turn }` before Daemon #2 starts).
+                core1.create_agent(
+                    &host_id1,
+                    &work_rt1,
+                    ProviderKind::Antigravity,
+                    SessionMode::FullAccess,
+                    "ECHO=P21_CONTAMINATED",
+                    None,
+                );
+                assert!(
+                    wait_until(Duration::from_secs(12), || {
+                        let store = Arc::clone(&rt1.store);
+                        let skip = idle_bg_id.clone();
+                        async move {
+                            store
+                                .list_agents_filtered(None, false, false, None)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|a| {
+                                    a.agent_id != skip
+                                        && a.status == AgentStatus::Idle
+                                        && a.latest_seq >= 2
+                                })
+                        }
+                    })
+                    .await,
+                    "contaminated agent must settle to Idle"
+                );
+                let contaminated_id = rt1
+                    .store
+                    .list_agents_filtered(None, false, false, None)
+                    .expect("list")
+                    .into_iter()
+                    .find(|a| a.agent_id != idle_bg_id && a.status == AgentStatus::Idle)
+                    .expect("contaminated agent")
+                    .agent_id;
+
+                // 3) Agent running a genuine silent long-thinking turn (zero output frames yet).
+                core1.create_agent(
+                    &host_id1,
+                    &work_rt1,
+                    ProviderKind::Antigravity,
+                    SessionMode::FullAccess,
+                    &format!(
+                        "WAIT_FILE={} ECHO=P21_SILENT_DONE",
+                        silent_gate_rt1.display()
+                    ),
+                    None,
+                );
+                assert!(
+                    wait_until(Duration::from_secs(12), || {
+                        let store = Arc::clone(&rt1.store);
+                        let s1 = idle_bg_id.clone();
+                        let s2 = contaminated_id.clone();
+                        async move {
+                            store
+                                .list_agents_filtered(None, false, false, None)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|a| {
+                                    a.agent_id != s1
+                                        && a.agent_id != s2
+                                        && matches!(a.status, AgentStatus::Running { .. })
+                                })
+                        }
+                    })
+                    .await,
+                    "silent thinking agent must enter Running while waiting on WAIT_FILE"
+                );
+                let silent_id = rt1
+                    .store
+                    .list_agents_filtered(None, false, false, None)
+                    .expect("list")
+                    .into_iter()
+                    .find(|a| a.agent_id != idle_bg_id && a.agent_id != contaminated_id)
+                    .expect("silent agent")
+                    .agent_id;
+
+                // Give shim cursor boundaries a brief beat to flush before simulated hot-restart.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                drop_core(core1).await;
+                drop(rt1);
+                (idle_bg_id, contaminated_id, silent_id)
+            });
+            drop(rt1_tokio);
+            out
+        })
+        .await
+        .expect("rt1 join");
+
+    // Pre-contaminate `contaminated_id` with the exact old-daemon phantom Running pattern:
+    // `Running { old_turn }` appended at the EXACT SAME `(source_shim_gen, source_shim_seq)`
+    // as the preceding `Idle` row, with zero new prompt/activity!
+    {
+        let store = OrbitStore::open(home.join("orbit.db")).expect("open orbit.db");
+        let (events, _) = store
+            .fetch_timeline_since(&contaminated_id, 0, 200)
+            .expect("fetch contaminated events");
+        let old_turn_id = events
+            .iter()
+            .find_map(|e| e.turn_id.clone())
+            .expect("contaminated agent must have prior turn_id");
+        let (cursor_opt, sgen) = store
+            .ensure_agent_shim_generation(&contaminated_id, "fallback")
+            .expect("shim gen");
+        let sseq = store
+            .max_settled_status_shim_seq(&contaminated_id, &sgen)
+            .expect("max settled")
+            .max(cursor_opt.unwrap_or(0));
+        assert!(
+            sseq > 0,
+            "contaminated agent must have persisted shim seq > 0"
+        );
+        store
+            .append_timeline_event_deduped_with_shim_source(
+                &contaminated_id,
+                1,
+                Some(&old_turn_id),
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Running {
+                        turn_id: old_turn_id.clone(),
+                    },
+                },
+                sseq,
+                &sgen,
+            )
+            .expect("inject phantom Running");
+        assert!(matches!(
+            store
+                .get_agent(&contaminated_id)
+                .expect("get")
+                .expect("some")
+                .status,
+            AgentStatus::Running { .. }
+        ));
+    }
+
+    // Daemon #2 hot-restarts on the exact same `$ORBIT_HOME`, reattaching all 3 live shims.
+    let (addr2, rt2) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon 2");
+    let uri2 = rt2
+        .build_pairing_offer(vec![format!("ws://{addr2}/ws")], None)
+        .expect("offer 2")
+        .to_qr_uri()
+        .expect("uri 2");
+    let (core2, host_id2) = open_and_connect_core(home.join("c21_2.db"), uri2).await;
+    core2.open_agent_timeline(&host_id2, &silent_id);
+    core2.open_agent_timeline(&host_id2, &contaminated_id);
+    core2.open_agent_timeline(&host_id2, &idle_bg_id);
+
+    // 1. Pre-contaminated session MUST self-heal to Idle cleanly on automatic boot cold reattach!
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let store = Arc::clone(&rt2.store);
+            let c = Arc::clone(&core2);
+            let hid = host_id2.clone();
+            let cid = contaminated_id.clone();
+            async move {
+                let db_idle = store.get_agent(&cid).ok().flatten().is_some_and(|a| {
+                    a.status == AgentStatus::Idle && a.foreground_started_at_ms.is_none()
+                });
+                let card_idle = c.host_detail(&hid).is_some_and(|d| {
+                    d.agents
+                        .iter()
+                        .any(|a| a.agent_id == cid && !a.is_running && !a.is_foreground_running)
+                });
+                db_idle && card_idle
+            }
+        })
+        .await,
+        "pre-contaminated phantom Running session MUST self-heal to Idle on cold reattach"
+    );
+
+    // 2. Idle cross-turn background-tool session MUST remain Idle (ZERO phantom resurrection)!
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let idle_bg_after = rt2
+        .store
+        .get_agent(&idle_bg_id)
+        .expect("get idle_bg")
+        .expect("some");
+    assert_eq!(
+        idle_bg_after.status,
+        AgentStatus::Idle,
+        "cross-turn schedule Idle session MUST NEVER resurrect into Running across hot-restart"
+    );
+    assert!(idle_bg_after.foreground_started_at_ms.is_none());
+
+    // 3. Genuine silent long-thinking session MUST remain Running across hot-restart,
+    //    preserve `foreground_started_at_ms`, and settle cleanly once unblocked!
+    let silent_mid = rt2
+        .store
+        .get_agent(&silent_id)
+        .expect("get silent")
+        .expect("some");
+    assert!(
+        matches!(silent_mid.status, AgentStatus::Running { .. }),
+        "genuine silent long-thinking turn MUST NOT falsely drop to Idle on cold reattach, got {:?}",
+        silent_mid.status
+    );
+    assert!(
+        silent_mid.foreground_started_at_ms.is_some(),
+        "genuine silent Running turn must preserve foreground_started_at_ms"
+    );
+
+    std::fs::write(&silent_gate, "release").expect("unblock silent thinking turn");
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let c = Arc::clone(&core2);
+            let hid = host_id2.clone();
+            let sid = silent_id.clone();
+            async move { stage_settled_with_text(&c, &hid, &sid, "REPLY=P21_SILENT_DONE") }
+        })
+        .await,
+        "genuine silent long-thinking turn must finish and settle to Idle once unblocked"
+    );
+
+    // 4. Stop (`interrupt_agent`) on a silent Running turn MUST always settle to Idle!
+    core2.send_prompt(
+        &host_id2,
+        &idle_bg_id,
+        &format!("WAIT_FILE={} ECHO=P21_SHOULD_STOP", stop_gate.display()),
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let store = Arc::clone(&rt2.store);
+            let id = idle_bg_id.clone();
+            async move {
+                store
+                    .get_agent(&id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| matches!(a.status, AgentStatus::Running { .. }))
+            }
+        })
+        .await,
+        "idle_bg agent must enter Running for Stop test"
+    );
+    core2.interrupt_agent(&host_id2, &idle_bg_id);
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let store = Arc::clone(&rt2.store);
+            let c = Arc::clone(&core2);
+            let hid = host_id2.clone();
+            let id = idle_bg_id.clone();
+            async move {
+                let db_idle = store.get_agent(&id).ok().flatten().is_some_and(|a| {
+                    a.status == AgentStatus::Idle && a.foreground_started_at_ms.is_none()
+                });
+                let card_idle = c.host_detail(&hid).is_some_and(|d| {
+                    d.agents
+                        .iter()
+                        .any(|a| a.agent_id == id && !a.is_running && !a.is_foreground_running)
+                });
+                db_idle && card_idle
+            }
+        })
+        .await,
+        "clicking Stop on a silent Running turn MUST reliably settle back to Idle"
+    );
+
+    // Cleanly archive all 3 test agents so detached shims exit without leaking processes.
+    for aid in [&idle_bg_id, &contaminated_id, &silent_id] {
+        let _ = rt2.orchestrator.archive_agent(aid).await;
+    }
+    drop_core(core2).await;
+    drop(rt2);
 }

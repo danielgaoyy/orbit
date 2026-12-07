@@ -9893,6 +9893,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -10042,6 +10044,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -10223,6 +10227,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -10589,6 +10595,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             }
         };
 
@@ -10885,6 +10893,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: Some("hermes".into()),
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         rt.store.upsert_agent(&router, None).expect("upsert router");
 
@@ -11002,6 +11012,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             }
         };
 
@@ -11267,6 +11279,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 },
                 None,
             )
@@ -11531,6 +11545,8 @@ mod tests {
                     forked_at_seq: None,
                     acp_agent_id: None,
                     has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
                 }
             };
 
@@ -11905,6 +11921,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             }
         };
 
@@ -12012,6 +12030,8 @@ mod tests {
                 forked_at_seq: None,
                 acp_agent_id: None,
                 has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
             }
         };
 

@@ -253,6 +253,23 @@ test("timings stay isolated by turn and host and both history and single-turn bl
   assert.equal(history.has("remote::agent::turn-1"), false);
 });
 
+test("updateStageTimingHistory prefers authoritative foregroundStartedAtMs and trailing_activity_started_at_ms over stale started_at_ms", () => {
+  const stale19hAgo = 1_000;
+  const freshStart = 69_900_000;
+  const now = 69_905_000;
+  const slicedTurn: StageTurnView = {
+    ...turn(1),
+    started_at_ms: stale19hAgo,
+    trailing_activity_started_at_ms: freshStart,
+  };
+  const h1 = updateStageTimingHistory(new Map(), "local", "ag1", slicedTurn, true, now);
+  assert.equal(h1.get("local::ag1::turn-1")?.timing?.startedAtMs, freshStart);
+
+  const authFgStart = 69_904_000;
+  const h2 = updateStageTimingHistory(new Map(), "local", "ag1", slicedTurn, true, now, authFgStart);
+  assert.equal(h2.get("local::ag1::turn-1")?.timing?.startedAtMs, authFgStart);
+});
+
 test("unrelated heartbeats reuse the session snapshot while cross-host peer decisions and renames propagate", () => {
   const select = createStageSessionSelector("local", "parent");
   const remote = { host_id: "remote", display_name: "Build Mac" } as HostCardView;

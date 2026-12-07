@@ -3181,6 +3181,8 @@ mod tests {
             forked_at_seq: None,
             acp_agent_id: None,
             has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
         };
         store.upsert_agent(&summary, None).expect("insert agent");
 

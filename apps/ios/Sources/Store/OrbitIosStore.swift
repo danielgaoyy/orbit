@@ -10617,8 +10617,11 @@ public extension FfiAgentCard {
     /// True when the agent has active non-timer asynchronous work (running subagents, blocking
     /// background command tasks, cross-host finish subscriptions, active goals, or handoff grace).
     var isAsyncWorkRunning: Bool {
-        if hasRunningSubagents { return true }
-        if hasBackgroundTasks && !hasArmedTimers { return true }
+        if let w = waitingOn {
+            if w.subagents > 0 || w.backgroundTasks > 0 || w.goals > 0 { return true }
+            if w.timers > 0 { return false }
+        }
+        if hasRunningSubagents || hasBackgroundTasks { return true }
         return hasPendingAsyncWork && !hasArmedTimers
     }
 

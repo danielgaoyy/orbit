@@ -134,6 +134,13 @@ export interface QueuedPromptDto {
   is_optimistic?: boolean;
 }
 
+export interface AgentWaitingSummaryDto {
+  timers: number;
+  subagents: number;
+  background_tasks: number;
+  goals: number;
+}
+
 export interface AgentCardDto {
   agent_id: string;
   workspace_id: string;
@@ -155,6 +162,8 @@ export interface AgentCardDto {
   has_armed_timers?: boolean;
   has_running_subagents?: boolean;
   has_pending_async_work?: boolean;
+  waiting_on?: AgentWaitingSummaryDto | null;
+  foreground_started_at_ms?: number | null;
   is_awaiting_permission: boolean;
   parent_agent_id: string | null;
   parent_host_id?: string | null;
@@ -1221,6 +1230,7 @@ export interface StageTurnDto {
   completed_at_ms: number | null;
   latest_activity_ms?: number | null;
   latest_visible_progress_ms?: number | null;
+  trailing_activity_started_at_ms?: number | null;
   fold_hint?: TurnFoldHintDto | null;
   has_visible_body?: boolean;
   fork_up_to_seq?: number | null;

@@ -8009,7 +8009,7 @@ export const orbitIpc = {
   },
 
   getAppVersion: async (): Promise<string> => {
-    if (!transport()) return "0.14.4";
+    if (!transport()) return "0.14.5";
     return invoke<string>("get_app_version");
   },
 

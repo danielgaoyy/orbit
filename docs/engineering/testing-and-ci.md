@@ -43,7 +43,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 ## 2. `e2e_pitfall_regressions` 历史踩坑回归清单
 
-[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 15 条通过 `#[cfg(unix)]` 门控，跨平台 4 条在 Linux/macOS/Windows 均运行）：
+[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 16 条通过 `#[cfg(unix)]` 门控，跨平台 4 条在 Linux/macOS/Windows 均运行）：
 
 | 用例名 | 平台 | 覆盖的历史生产故障 |
 | --- | --- | --- |
@@ -66,6 +66,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 | `pitfall_17_shared_devbox_mesh_isolation_and_token_revocation` | Unix | 共享宿主多用户 Mesh 隔离与 Scoped Token 吊销实时断连 |
 | `pitfall_18_antigravity_bg_still_running_notification_preserves_bg_wait` | Unix | Antigravity 后台命令触发 `NotificationTimeoutSeconds`（`Background command is still running...`）时保留运行态，回复即时收敛 `streaming: false` 并二次回落 `Waiting for 1 background task`，直到真正结束后转 `Idle` |
 | `pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo` | Unix | 父会话归档/终止子代理静音撤销完成订阅（0 `"was closed"` 回声）、队列阻塞中的跨代理 `AgentMessage` 不打断 `ToolCall` 同源 `call_id` 合并，且仅在等定时器的父会话自动结算无绑定幽灵子代理 |
+| `pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_working` | Unix | `message_peer` 默认 `notify_on_finish=false`、重复注册同 `(caller, child, host)` 原子替换杜绝 SQLite 孤儿僵尸订阅行、双向 `A <-> B` 订阅及 `orbit_agent(wait)` 零环形死锁、独立兄弟会话订阅不令已 `Idle` 发信方虚假显示 working 转圈，同时保持归属隐藏子代理的 `has_pending_async_work` 联动 |
 
 `crates/orbit-cli/tests/e2e_orchestration.rs` 同时覆盖 Barrier-First 多代理量化基准与高压混沌场景：
 - **`scenario_14_multi_agent_barrier_vs_async_quantitative_benchmark`**：在同一 4 并行子代理 + 追问汇总负载下对比传统异步唤醒与 Barrier-First（`create_agent(notify_on_finish=false)` + `orbit_agent(action="wait")` + `send_agent_prompt(wait=true)`），量化校验主会话 LLM 唤醒轮次、`AgentMessage` 打断次数、端到端耗时、0 幽灵子代理与 0 悬挂订阅。

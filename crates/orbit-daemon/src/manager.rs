@@ -3233,11 +3233,13 @@ impl AgentOrchestrator {
         store: &OrbitStore,
         parent_agent_id: &str,
         grace_agents: Option<&std::collections::HashSet<String>>,
+        self_host_id: Option<&str>,
     ) -> bool {
         if Self::has_active_managed_descendants_in_store_with_grace(
             store,
             parent_agent_id,
             grace_agents,
+            self_host_id,
         ) {
             return false;
         }
@@ -3254,8 +3256,14 @@ impl AgentOrchestrator {
     async fn are_all_subagents_settled_async(&self, parent_agent_id: &str) -> bool {
         let pid = parent_agent_id.to_string();
         let grace_ids = self.active_deferred_grace_ids();
+        let self_host_id = self.host_id.clone();
         self.with_store(move |s| {
-            Self::are_all_subagents_settled_from_store(s, &pid, Some(&grace_ids))
+            Self::are_all_subagents_settled_from_store(
+                s,
+                &pid,
+                Some(&grace_ids),
+                Some(&self_host_id),
+            )
         })
         .await
         .unwrap_or(false)
@@ -3384,91 +3392,345 @@ impl AgentOrchestrator {
             .contains(&agent.agent_id)
     }
 
-    fn has_active_managed_descendants_in_store_with_grace(
+    const MAX_ASYNC_WORK_DEPTH: usize = 8;
+    const MAX_ASYNC_WORK_STEPS: usize = 512;
+
+    /// Returns whether a local `FinishSubscription` represents owned worker async work that should
+    /// hold `caller_agent_id` in `has_pending_async_work = true` (driving a working spinner and
+    /// deferring session settlement).
+    ///
+    /// Subscriptions targeting independent visible sibling conversations (e.g. `message_peer`
+    /// with `notify_on_finish: true`, or `send_agent_prompt` to an unrelated top-level peer)
+    /// still fire their background wakeup notification when the peer finishes, but do NOT mark
+    /// the idle caller as actively "working".
+    pub(crate) fn is_owned_local_finish_sub(
+        caller_agent_id: &str,
+        sub: &orbit_store::StoredFinishSubscription,
+        child: &AgentSummary,
+    ) -> bool {
+        sub.require_parent_owner
+            || child.parent_agent_id.as_deref() == Some(caller_agent_id)
+            || !child.is_primary_conversation()
+    }
+
+    fn node_has_intrinsic_async_work(
+        store: &OrbitStore,
+        agent_id: &str,
+        status: &AgentStatus,
+    ) -> bool {
+        if status.is_background_waiting() {
+            return true;
+        }
+        if store
+            .list_provider_subagents(agent_id)
+            .map(|subs| {
+                subs.into_iter()
+                    .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running)
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if store
+            .list_armed_conditional_timers(Some(agent_id))
+            .map(|timers| !timers.is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        store
+            .get_active_goal_for_agent(agent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|(g, _)| {
+                matches!(
+                    g.status,
+                    orbit_protocol::GoalStatus::Running | orbit_protocol::GoalStatus::Verifying
+                )
+            })
+    }
+
+    fn is_remote_target_host(target_host_id: Option<&str>, self_host_id: Option<&str>) -> bool {
+        target_host_id
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .is_some_and(|h| self_host_id.is_none_or(|self_h| h != self_h))
+    }
+
+    fn has_active_managed_descendants_inner(
         store: &OrbitStore,
         root_agent_id: &str,
         grace_agents: Option<&std::collections::HashSet<String>>,
+        self_host_id: Option<&str>,
+        path: &mut std::collections::HashSet<String>,
+        steps: &mut usize,
+        depth: usize,
     ) -> bool {
-        const MAX_DEPTH: usize = 8;
-        const MAX_VISITED: usize = 512;
-        let mut visited = std::collections::HashSet::new();
-        visited.insert(root_agent_id.to_string());
-        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-        queue.push_back((root_agent_id.to_string(), 0));
-        while let Some((current_id, depth)) = queue.pop_front() {
-            if depth >= MAX_DEPTH || visited.len() >= MAX_VISITED {
+        if depth >= Self::MAX_ASYNC_WORK_DEPTH || *steps >= Self::MAX_ASYNC_WORK_STEPS {
+            return false;
+        }
+        let Ok(children) = store.list_agents_filtered(None, false, true, Some(root_agent_id))
+        else {
+            return false;
+        };
+        for child in children {
+            if *steps >= Self::MAX_ASYNC_WORK_STEPS {
+                break;
+            }
+            if child.archived_at.is_some()
+                || matches!(
+                    child.status,
+                    AgentStatus::Closed | AgentStatus::Error { .. }
+                )
+            {
                 continue;
             }
-            let Ok(children) = store.list_agents_filtered(None, false, true, Some(&current_id))
-            else {
+            if !path.insert(child.agent_id.clone()) {
                 continue;
-            };
-            for child in children {
-                if !visited.insert(child.agent_id.clone()) {
-                    continue;
-                }
-                if child.status.is_foreground_busy()
-                    || matches!(child.status, AgentStatus::AwaitingPermission { .. })
-                    || child.status.is_background_waiting()
-                    || grace_agents.is_some_and(|ids| ids.contains(&child.agent_id))
-                {
-                    return true;
-                }
-                // A nested descendant may itself be `Idle` while waiting on a remote child
-                // (`FinishSubscription`), native provider subagent, armed timer, or active goal.
-                if store
-                    .list_provider_subagents(&child.agent_id)
-                    .map(|subs| {
-                        subs.into_iter()
-                            .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running)
-                    })
-                    .unwrap_or(false)
-                    || store
-                        .has_finish_subscriptions_for_caller(&child.agent_id)
-                        .unwrap_or(false)
-                    || store
-                        .list_armed_conditional_timers(Some(&child.agent_id))
-                        .map(|timers| !timers.is_empty())
-                        .unwrap_or(false)
-                    || store
-                        .get_active_goal_for_agent(&child.agent_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|(g, _)| {
-                            matches!(
-                                g.status,
-                                orbit_protocol::GoalStatus::Running
-                                    | orbit_protocol::GoalStatus::Verifying
-                            )
-                        })
-                {
-                    return true;
-                }
-                if visited.len() < MAX_VISITED {
-                    queue.push_back((child.agent_id, depth + 1));
-                }
+            }
+            *steps += 1;
+            let active = child.status.is_foreground_busy()
+                || matches!(child.status, AgentStatus::AwaitingPermission { .. })
+                || child.status.is_background_waiting()
+                || grace_agents.is_some_and(|ids| ids.contains(&child.agent_id))
+                || Self::node_has_intrinsic_async_work(store, &child.agent_id, &child.status)
+                || Self::has_owned_non_cyclic_finish_subs_inner(
+                    store,
+                    &child.agent_id,
+                    grace_agents,
+                    self_host_id,
+                    path,
+                    steps,
+                    depth + 1,
+                )
+                || Self::has_active_managed_descendants_inner(
+                    store,
+                    &child.agent_id,
+                    grace_agents,
+                    self_host_id,
+                    path,
+                    steps,
+                    depth + 1,
+                );
+            path.remove(&child.agent_id);
+            if active {
+                return true;
             }
         }
         false
     }
 
+    fn has_owned_non_cyclic_finish_subs_inner(
+        store: &OrbitStore,
+        caller_id: &str,
+        grace_agents: Option<&std::collections::HashSet<String>>,
+        self_host_id: Option<&str>,
+        path: &mut std::collections::HashSet<String>,
+        steps: &mut usize,
+        depth: usize,
+    ) -> bool {
+        if depth >= Self::MAX_ASYNC_WORK_DEPTH || *steps >= Self::MAX_ASYNC_WORK_STEPS {
+            return false;
+        }
+        let Ok(subs) = store.list_finish_subscriptions_for_caller(caller_id) else {
+            return false;
+        };
+        for sub in subs {
+            if *steps >= Self::MAX_ASYNC_WORK_STEPS {
+                break;
+            }
+            if Self::is_remote_target_host(sub.target_host_id.as_deref(), self_host_id) {
+                return true;
+            }
+            if sub.child_agent_id == caller_id || path.contains(&sub.child_agent_id) {
+                continue;
+            }
+            let Ok(Some(child)) = store.get_agent(&sub.child_agent_id) else {
+                continue;
+            };
+            if child.archived_at.is_some()
+                || matches!(
+                    child.status,
+                    AgentStatus::Closed | AgentStatus::Error { .. }
+                )
+            {
+                continue;
+            }
+            if !Self::is_owned_local_finish_sub(caller_id, &sub, &child) {
+                continue;
+            }
+            if child.status.is_foreground_busy()
+                || matches!(child.status, AgentStatus::AwaitingPermission { .. })
+                || child.status.is_background_waiting()
+                || grace_agents.is_some_and(|ids| ids.contains(&child.agent_id))
+            {
+                return true;
+            }
+            // Owned local target is currently `Idle`. Explore with cycle detection:
+            // - Intrinsic work / active managed descendants -> genuinely active.
+            // - Acyclic owned leaf (no owned downstream subscriptions) -> briefly pending until
+            //   `FinishSubscriptionManager` delivers the completion and removes the row.
+            // - Downstream owned subscriptions -> pending ONLY if at least one escapes `path`
+            //   with real/acyclic work (breaking pure all-Idle cycles like A <-> B or A->B->C->A).
+            if !path.insert(child.agent_id.clone()) {
+                continue;
+            }
+            *steps += 1;
+            let child_own_work =
+                Self::node_has_intrinsic_async_work(store, &child.agent_id, &child.status)
+                    || Self::has_active_managed_descendants_inner(
+                        store,
+                        &child.agent_id,
+                        grace_agents,
+                        self_host_id,
+                        path,
+                        steps,
+                        depth + 1,
+                    );
+            let child_pending = if child_own_work {
+                true
+            } else {
+                let child_subs = store
+                    .list_finish_subscriptions_for_caller(&child.agent_id)
+                    .unwrap_or_default();
+                let child_has_any_owned_sub = child_subs.iter().any(|cs| {
+                    if Self::is_remote_target_host(cs.target_host_id.as_deref(), self_host_id) {
+                        return true;
+                    }
+                    if cs.child_agent_id == child.agent_id {
+                        return false;
+                    }
+                    store
+                        .get_agent(&cs.child_agent_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|gc| {
+                            gc.archived_at.is_none()
+                                && !matches!(
+                                    gc.status,
+                                    AgentStatus::Closed | AgentStatus::Error { .. }
+                                )
+                                && Self::is_owned_local_finish_sub(&child.agent_id, cs, &gc)
+                        })
+                });
+                if !child_has_any_owned_sub {
+                    true
+                } else {
+                    Self::has_owned_non_cyclic_finish_subs_inner(
+                        store,
+                        &child.agent_id,
+                        grace_agents,
+                        self_host_id,
+                        path,
+                        steps,
+                        depth + 1,
+                    )
+                }
+            };
+            path.remove(&child.agent_id);
+            if child_pending {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Cycle-safe check used by `FinishSubscriptionManager` and `orbit_agent(action="wait")` to
+    /// decide whether an `Idle` target still has genuine pending async work independent of
+    /// `excluded_caller_id`.
+    ///
+    /// Seeding `path` with `{ excluded_caller_id, agent_id }` guarantees that mutual watches
+    /// (`A <-> B` or `A -> B -> C -> A`) never deadlock each other, while still holding off when
+    /// `agent_id` has active managed children, running provider subagents, armed timers, active
+    /// goals, grace-window coalescing, or an acyclic downstream child subscription.
+    pub(crate) fn agent_has_non_cyclic_pending_async_work_excluding(
+        store: &OrbitStore,
+        agent_id: &str,
+        status: &AgentStatus,
+        grace_agents: Option<&std::collections::HashSet<String>>,
+        excluded_caller_id: Option<&str>,
+        self_host_id: Option<&str>,
+    ) -> bool {
+        if matches!(status, AgentStatus::Closed | AgentStatus::Error { .. }) {
+            return false;
+        }
+        if grace_agents.is_some_and(|ids| ids.contains(agent_id)) {
+            return true;
+        }
+        if Self::node_has_intrinsic_async_work(store, agent_id, status) {
+            return true;
+        }
+        let mut path = std::collections::HashSet::new();
+        path.insert(agent_id.to_string());
+        if let Some(excluded) = excluded_caller_id {
+            path.insert(excluded.to_string());
+        }
+        let mut steps = 0usize;
+        if Self::has_active_managed_descendants_inner(
+            store,
+            agent_id,
+            grace_agents,
+            self_host_id,
+            &mut path,
+            &mut steps,
+            0,
+        ) {
+            return true;
+        }
+        Self::has_owned_non_cyclic_finish_subs_inner(
+            store,
+            agent_id,
+            grace_agents,
+            self_host_id,
+            &mut path,
+            &mut steps,
+            0,
+        )
+    }
+
+    fn has_active_managed_descendants_in_store_with_grace(
+        store: &OrbitStore,
+        root_agent_id: &str,
+        grace_agents: Option<&std::collections::HashSet<String>>,
+        self_host_id: Option<&str>,
+    ) -> bool {
+        let mut path = std::collections::HashSet::new();
+        path.insert(root_agent_id.to_string());
+        let mut steps = 0usize;
+        Self::has_active_managed_descendants_inner(
+            store,
+            root_agent_id,
+            grace_agents,
+            self_host_id,
+            &mut path,
+            &mut steps,
+            0,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn compute_pending_async_work_in_store(
         store: &OrbitStore,
         agent_id: &str,
         status: &AgentStatus,
     ) -> PendingAsyncWork {
-        Self::compute_pending_async_work_in_store_with_grace(store, agent_id, status, None)
+        Self::compute_pending_async_work_in_store_for_host(store, agent_id, status, None, None)
     }
 
-    pub(crate) fn compute_pending_async_work_in_store_with_grace(
+    pub(crate) fn compute_pending_async_work_in_store_for_host(
         store: &OrbitStore,
         agent_id: &str,
         status: &AgentStatus,
         grace_agents: Option<&std::collections::HashSet<String>>,
+        self_host_id: Option<&str>,
     ) -> PendingAsyncWork {
         let provider_background_waiting = status.is_background_waiting();
-        let active_managed_subagents =
-            Self::has_active_managed_descendants_in_store_with_grace(store, agent_id, grace_agents);
+        let active_managed_subagents = Self::has_active_managed_descendants_in_store_with_grace(
+            store,
+            agent_id,
+            grace_agents,
+            self_host_id,
+        );
         let active_provider_subagents = store
             .list_provider_subagents(agent_id)
             .map(|subs| {
@@ -3476,9 +3738,18 @@ impl AgentOrchestrator {
                     .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running)
             })
             .unwrap_or(false);
-        let pending_finish_subscriptions = store
-            .has_finish_subscriptions_for_caller(agent_id)
-            .unwrap_or(false);
+        let mut sub_path = std::collections::HashSet::new();
+        sub_path.insert(agent_id.to_string());
+        let mut sub_steps = 0usize;
+        let pending_finish_subscriptions = Self::has_owned_non_cyclic_finish_subs_inner(
+            store,
+            agent_id,
+            grace_agents,
+            self_host_id,
+            &mut sub_path,
+            &mut sub_steps,
+            0,
+        );
         let armed_conditional_timers = store
             .list_armed_conditional_timers(Some(agent_id))
             .map(|timers| !timers.is_empty())
@@ -3607,6 +3878,7 @@ impl AgentOrchestrator {
         let deferred_grace_ids = self.active_deferred_grace_ids();
         let store = Arc::clone(&self.store);
         let pending_cache = Arc::clone(&self.pending_async_agents);
+        let self_host_id = self.host_id.clone();
         tokio::task::spawn_blocking(move || {
             let mut updates: Vec<(String, bool)> = Vec::with_capacity(agents.len());
             for ag in &mut agents {
@@ -3616,11 +3888,12 @@ impl AgentOrchestrator {
                     false
                 } else {
                     deferred_grace_ids.contains(&ag.agent_id)
-                        || Self::compute_pending_async_work_in_store_with_grace(
+                        || Self::compute_pending_async_work_in_store_for_host(
                             &store,
                             &ag.agent_id,
                             &ag.status,
                             Some(&deferred_grace_ids),
+                            Some(&self_host_id),
                         )
                         .any()
                 };
@@ -3647,6 +3920,7 @@ impl AgentOrchestrator {
         let aid = agent_id.to_string();
         let grace_ids = self.active_deferred_grace_ids();
         let in_grace = grace_ids.contains(agent_id);
+        let self_host_id = self.host_id.clone();
         if let Ok(Some(ag)) = self
             .with_store(move |s| {
                 let mut ag = s.get_agent(&aid).ok().flatten()?;
@@ -3656,11 +3930,12 @@ impl AgentOrchestrator {
                     false
                 } else {
                     in_grace
-                        || Self::compute_pending_async_work_in_store_with_grace(
+                        || Self::compute_pending_async_work_in_store_for_host(
                             s,
                             &aid,
                             &ag.status,
                             Some(&grace_ids),
+                            Some(&self_host_id),
                         )
                         .any()
                 };
@@ -3681,8 +3956,9 @@ impl AgentOrchestrator {
     /// goals, or provider `waiting:*` tasks still settle cleanly with `AttentionState::Finished`
     /// and `DaemonBroadcast::SessionSettled` once they complete.
     pub async fn recover_deferred_settlement_state(&self) {
+        let self_host_id = self.host_id.clone();
         let recovered = self
-            .with_store(|s| {
+            .with_store(move |s| {
                 let Ok(agents) = s.list_agents_filtered(None, false, true, None) else {
                     return Vec::new();
                 };
@@ -3693,9 +3969,14 @@ impl AgentOrchestrator {
                     {
                         continue;
                     }
-                    let has_pending =
-                        Self::compute_pending_async_work_in_store(s, &ag.agent_id, &ag.status)
-                            .any();
+                    let has_pending = Self::compute_pending_async_work_in_store_for_host(
+                        s,
+                        &ag.agent_id,
+                        &ag.status,
+                        None,
+                        Some(&self_host_id),
+                    )
+                    .any();
                     if !has_pending {
                         continue;
                     }
@@ -3759,14 +4040,16 @@ impl AgentOrchestrator {
     pub(crate) async fn on_async_dependency_settled(&self, agent_id: &str) {
         let aid = agent_id.to_string();
         let grace_ids = self.active_deferred_grace_ids();
+        let self_host_id = self.host_id.clone();
         let snapshot = self
             .with_store(move |s| {
                 let ag = s.get_agent(&aid).ok().flatten()?;
-                let pending = Self::compute_pending_async_work_in_store_with_grace(
+                let pending = Self::compute_pending_async_work_in_store_for_host(
                     s,
                     &aid,
                     &ag.status,
                     Some(&grace_ids),
+                    Some(&self_host_id),
                 );
                 let has_queued = s.peek_next_queued_prompt(&aid).ok().flatten().is_some();
                 Some((ag, pending.any(), has_queued))
@@ -3845,6 +4128,7 @@ impl AgentOrchestrator {
                 let pending_cache = Arc::clone(&self.pending_async_agents);
                 let aid_task = agent_id.to_string();
                 let grace = self.deferred_settlement_grace();
+                let host_id_task = self.host_id.clone();
 
                 let handle = tokio::spawn(async move {
                     tokio::time::sleep(grace).await;
@@ -3862,6 +4146,7 @@ impl AgentOrchestrator {
                     let deferred_commit = Arc::clone(&deferred_map);
                     let pending_commit = Arc::clone(&pending_cache);
                     let aid_commit = aid_task.clone();
+                    let host_id_commit = host_id_task.clone();
                     let commit_outcome = tokio::task::spawn_blocking(move || {
                         let Some(mut ag) = store_commit.get_agent(&aid_commit).ok().flatten()
                         else {
@@ -3882,14 +4167,14 @@ impl AgentOrchestrator {
                             .filter(|(k, st)| k.as_str() != aid_commit && st.grace_abort.is_some())
                             .map(|(k, _)| k.clone())
                             .collect();
-                        let still_pending_now =
-                            Self::compute_pending_async_work_in_store_with_grace(
-                                &store_commit,
-                                &aid_commit,
-                                &ag.status,
-                                Some(&grace_snapshot),
-                            )
-                            .any();
+                        let still_pending_now = Self::compute_pending_async_work_in_store_for_host(
+                            &store_commit,
+                            &aid_commit,
+                            &ag.status,
+                            Some(&grace_snapshot),
+                            Some(&host_id_commit),
+                        )
+                        .any();
                         let queued_now = store_commit
                             .peek_next_queued_prompt(&aid_commit)
                             .ok()
@@ -17198,6 +17483,7 @@ impl AgentOrchestrator {
         seen_seq: Option<u64>,
     ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
+        let self_host_id = self.host_id.clone();
         if let Some((mut updated, changed, has_pending_in_store)) = self
             .try_store(move |s| -> anyhow::Result<_> {
                 let Some((updated, changed)) =
@@ -17212,7 +17498,14 @@ impl AgentOrchestrator {
                     ) {
                     false
                 } else {
-                    Self::compute_pending_async_work_in_store(s, &aid, &updated.status).any()
+                    Self::compute_pending_async_work_in_store_for_host(
+                        s,
+                        &aid,
+                        &updated.status,
+                        None,
+                        Some(&self_host_id),
+                    )
+                    .any()
                 };
                 Ok(Some((updated, changed, pending)))
             })
@@ -26859,6 +27152,7 @@ impl AgentOrchestrator {
         let sseq_save = source_shim_seq;
         let sgen_save = source_shim_gen.to_string();
         let grace_ids_save = self.active_deferred_grace_ids();
+        let host_id_save = self.host_id.clone();
         let (saved_ev_opt, seq_bump_ag, status_meta_opt) = match self
             .try_store(move |s| -> anyhow::Result<_> {
                 let mut saved_ev_opt = None;
@@ -26918,11 +27212,12 @@ impl AgentOrchestrator {
                     // task (e.g. via `stop_and_wait_driver`) can NEVER lose a queued user prompt.
                     peeked_prompt_id = Some(next_item.queue_id);
                 }
-                let pending_async = Self::compute_pending_async_work_in_store_with_grace(
+                let pending_async = Self::compute_pending_async_work_in_store_for_host(
                     s,
                     &aid_save,
                     &ag.status,
                     Some(&grace_ids_save),
+                    Some(&host_id_save),
                 );
                 let has_pending_async = pending_async.any();
                 let is_top_level_session = !ag.background && ag.parent_agent_id.is_none();
@@ -27176,14 +27471,16 @@ impl AgentOrchestrator {
             if defer_finish_now {
                 let aid_recheck = agent_id.to_string();
                 let grace_ids_recheck = self.active_deferred_grace_ids();
+                let host_id_recheck = self.host_id.clone();
                 let still_pending_after_arm = self
                     .with_store(move |s| {
                         s.get_agent(&aid_recheck).ok().flatten().is_some_and(|a| {
-                            Self::compute_pending_async_work_in_store_with_grace(
+                            Self::compute_pending_async_work_in_store_for_host(
                                 s,
                                 &aid_recheck,
                                 &a.status,
                                 Some(&grace_ids_recheck),
+                                Some(&host_id_recheck),
                             )
                             .any()
                         })
@@ -88233,6 +88530,401 @@ while True:
             .any(),
             "parent must clear pending async work once child #71 transitions to Error"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sibling_peer_finish_subscription_does_not_mark_idle_caller_working_while_owned_subagent_does()
+     {
+        let (tmp, store, orch) = test_orchestrator("peer_vs_owned_sub").await;
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_peer", &cwd);
+        let now = Utc::now();
+
+        let peer_a =
+            make_settlement_test_agent("ag_peer_a", "ws_peer", &cwd, AgentStatus::Idle, None);
+        let peer_b = make_settlement_test_agent(
+            "ag_peer_b",
+            "ws_peer",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "tb_1".into(),
+            },
+            None,
+        );
+        let mut hidden_sub = make_settlement_test_agent(
+            "ag_hidden_sub",
+            "ws_peer",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "ts_1".into(),
+            },
+            Some("ag_peer_a"),
+        );
+        hidden_sub
+            .labels
+            .insert("orbit.session_tier".into(), "subagent".into());
+        let mut router =
+            make_settlement_test_agent("ag_router", "ws_peer", &cwd, AgentStatus::Idle, None);
+        router
+            .labels
+            .insert("orbit.role".into(), "personal_router".into());
+        let mut routed_conv = make_settlement_test_agent(
+            "ag_routed_conv",
+            "ws_peer",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "tr_1".into(),
+            },
+            None,
+        );
+        routed_conv
+            .labels
+            .insert("orbit.routed_by_agent".into(), "ag_router".into());
+
+        store.upsert_agent(&peer_a, None).expect("peer a");
+        store.upsert_agent(&peer_b, None).expect("peer b");
+        store.upsert_agent(&router, None).expect("router");
+        store.upsert_agent(&routed_conv, None).expect("routed");
+
+        // 1. Sibling peer subscription (`message_peer(notify_on_finish=true)` with `require_parent_owner=false`)
+        //    on an independent top-level Conversation MUST NOT mark idle `peer_a` as working.
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_peer_ab".into(),
+                caller_agent_id: "ag_peer_a".into(),
+                child_agent_id: "ag_peer_b".into(),
+                target_host_id: None,
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("insert peer sub");
+        let work_a = AgentOrchestrator::compute_pending_async_work_in_store(
+            &store,
+            "ag_peer_a",
+            &AgentStatus::Idle,
+        );
+        assert!(
+            !work_a.pending_finish_subscriptions && !work_a.any(),
+            "idle conversation watching a sibling top-level peer must not report pending_finish_subscriptions: {work_a:?}"
+        );
+        let enriched = orch
+            .enrich_agent_summaries_async_work(vec![peer_a.clone()])
+            .await;
+        assert!(
+            !enriched[0].has_pending_async_work,
+            "enriched ListAgents summary must report has_pending_async_work=false for sibling peer watch"
+        );
+
+        // 2. Self-subscription or subscription to dead/missing target must never mark pending.
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_self".into(),
+                caller_agent_id: "ag_peer_a".into(),
+                child_agent_id: "ag_peer_a".into(),
+                target_host_id: None,
+                require_parent_owner: true,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("insert self sub");
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_missing".into(),
+                caller_agent_id: "ag_peer_a".into(),
+                child_agent_id: "ag_does_not_exist".into(),
+                target_host_id: None,
+                require_parent_owner: true,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("insert missing sub");
+        assert!(
+            !AgentOrchestrator::compute_pending_async_work_in_store(
+                &store,
+                "ag_peer_a",
+                &AgentStatus::Idle
+            )
+            .any(),
+            "self or missing target subscriptions must never keep caller pending"
+        );
+
+        // 3. Owned hidden subagent subscription DOES mark parent pending.
+        store.upsert_agent(&hidden_sub, None).expect("hidden sub");
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_owned_sub".into(),
+                caller_agent_id: "ag_peer_a".into(),
+                child_agent_id: "ag_hidden_sub".into(),
+                target_host_id: None,
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("insert owned sub");
+        let work_with_sub = AgentOrchestrator::compute_pending_async_work_in_store(
+            &store,
+            "ag_peer_a",
+            &AgentStatus::Idle,
+        );
+        assert!(
+            work_with_sub.pending_finish_subscriptions && work_with_sub.active_managed_subagents,
+            "owned hidden subagent must report pending async work"
+        );
+
+        // 4. PersonalRouter routed conversation (`require_parent_owner=true`) DOES mark router pending.
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_router".into(),
+                caller_agent_id: "ag_router".into(),
+                child_agent_id: "ag_routed_conv".into(),
+                target_host_id: None,
+                require_parent_owner: true,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("insert router sub");
+        assert!(
+            AgentOrchestrator::compute_pending_async_work_in_store(
+                &store,
+                "ag_router",
+                &AgentStatus::Idle
+            )
+            .pending_finish_subscriptions,
+            "require_parent_owner=true subscription must retain pending async work"
+        );
+
+        // 5. Remote host subscription (`target_host_id = Some(...)`) DOES mark caller pending.
+        let remote_caller = make_settlement_test_agent(
+            "ag_remote_caller",
+            "ws_peer",
+            &cwd,
+            AgentStatus::Idle,
+            None,
+        );
+        store
+            .upsert_agent(&remote_caller, None)
+            .expect("remote caller");
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_remote".into(),
+                caller_agent_id: "ag_remote_caller".into(),
+                child_agent_id: "ag_remote_worker".into(),
+                target_host_id: Some("host_other".into()),
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("insert remote sub");
+        assert!(
+            AgentOrchestrator::compute_pending_async_work_in_store(
+                &store,
+                "ag_remote_caller",
+                &AgentStatus::Idle
+            )
+            .pending_finish_subscriptions,
+            "remote host finish subscription must keep caller pending until settled"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cyclic_finish_subscriptions_break_cleanly_while_acyclic_chains_stay_pending() {
+        let (tmp, store, _orch) = test_orchestrator("cycle_vs_dag").await;
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_cyc", &cwd);
+        let now = Utc::now();
+
+        let make_sub = |id: &str, status: AgentStatus, parent: Option<&str>| {
+            let mut ag = make_settlement_test_agent(id, "ws_cyc", &cwd, status, parent);
+            ag.labels
+                .insert("orbit.session_tier".into(), "subagent".into());
+            ag
+        };
+
+        // 1. 2-node all-Idle cycle: s1 <-> s2
+        store
+            .upsert_agent(&make_sub("ag_s1", AgentStatus::Idle, None), None)
+            .expect("s1");
+        store
+            .upsert_agent(&make_sub("ag_s2", AgentStatus::Idle, None), None)
+            .expect("s2");
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_12".into(),
+                caller_agent_id: "ag_s1".into(),
+                child_agent_id: "ag_s2".into(),
+                target_host_id: None,
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("fs_12");
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_21".into(),
+                caller_agent_id: "ag_s2".into(),
+                child_agent_id: "ag_s1".into(),
+                target_host_id: None,
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("fs_21");
+        assert!(
+            !AgentOrchestrator::agent_has_non_cyclic_pending_async_work_excluding(
+                &store,
+                "ag_s2",
+                &AgentStatus::Idle,
+                None,
+                Some("ag_s1"),
+                None,
+            ),
+            "2-node mutual cycle must not report pending work when excluding caller"
+        );
+        assert!(
+            !AgentOrchestrator::compute_pending_async_work_in_store(
+                &store,
+                "ag_s1",
+                &AgentStatus::Idle
+            )
+            .any(),
+            "pure all-Idle 2-node cycle must not report pending async work"
+        );
+
+        // 2. 3-node all-Idle cycle + tadpole: p -> a -> b -> c -> a
+        store
+            .upsert_agent(&make_sub("ag_tp", AgentStatus::Idle, None), None)
+            .expect("tp");
+        store
+            .upsert_agent(&make_sub("ag_ca", AgentStatus::Idle, None), None)
+            .expect("ca");
+        store
+            .upsert_agent(&make_sub("ag_cb", AgentStatus::Idle, None), None)
+            .expect("cb");
+        store
+            .upsert_agent(&make_sub("ag_cc", AgentStatus::Idle, None), None)
+            .expect("cc");
+        for (id, caller, child) in [
+            ("fs_tp_a", "ag_tp", "ag_ca"),
+            ("fs_a_b", "ag_ca", "ag_cb"),
+            ("fs_b_c", "ag_cb", "ag_cc"),
+            ("fs_c_a", "ag_cc", "ag_ca"),
+        ] {
+            store
+                .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                    id: id.into(),
+                    caller_agent_id: caller.into(),
+                    child_agent_id: child.into(),
+                    target_host_id: None,
+                    require_parent_owner: false,
+                    delivered_perm_ids: Vec::new(),
+                    created_at: now,
+                })
+                .expect("insert cycle edge");
+        }
+        assert!(
+            !AgentOrchestrator::agent_has_non_cyclic_pending_async_work_excluding(
+                &store,
+                "ag_ca",
+                &AgentStatus::Idle,
+                None,
+                Some("ag_tp"),
+                None,
+            ),
+            "3-node cycle reachable from caller must break cleanly without deadlocking"
+        );
+        assert!(
+            !AgentOrchestrator::compute_pending_async_work_in_store(
+                &store,
+                "ag_tp",
+                &AgentStatus::Idle
+            )
+            .any(),
+            "tadpole graph ending in pure Idle cycle must not stay stuck pending"
+        );
+
+        // 3. Acyclic 3-node DAG: root (Idle) -> mid (Idle) -> leaf (Running) MUST stay pending.
+        store
+            .upsert_agent(
+                &make_settlement_test_agent("ag_dag_root", "ws_cyc", &cwd, AgentStatus::Idle, None),
+                None,
+            )
+            .expect("root");
+        store
+            .upsert_agent(
+                &make_sub("ag_dag_mid", AgentStatus::Idle, Some("ag_dag_root")),
+                None,
+            )
+            .expect("mid");
+        store
+            .upsert_agent(
+                &make_sub(
+                    "ag_dag_leaf",
+                    AgentStatus::Running {
+                        turn_id: "tl".into(),
+                    },
+                    Some("ag_dag_mid"),
+                ),
+                None,
+            )
+            .expect("leaf");
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_dag_rm".into(),
+                caller_agent_id: "ag_dag_root".into(),
+                child_agent_id: "ag_dag_mid".into(),
+                target_host_id: None,
+                require_parent_owner: true,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("dag rm");
+        store
+            .upsert_finish_subscription(&orbit_store::StoredFinishSubscription {
+                id: "fs_dag_ml".into(),
+                caller_agent_id: "ag_dag_mid".into(),
+                child_agent_id: "ag_dag_leaf".into(),
+                target_host_id: None,
+                require_parent_owner: true,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("dag ml");
+        assert!(
+            AgentOrchestrator::agent_has_non_cyclic_pending_async_work_excluding(
+                &store,
+                "ag_dag_mid",
+                &AgentStatus::Idle,
+                None,
+                Some("ag_dag_root"),
+                None,
+            ),
+            "acyclic DAG with running grandchild must stay pending"
+        );
+
+        // 4. Acyclic leaf transition handoff: leaf becomes Idle (0 subs) -> mid STILL holds off
+        //    root briefly until `fs_dag_ml` is delivered and deleted!
+        store
+            .upsert_agent(
+                &make_sub("ag_dag_leaf", AgentStatus::Idle, Some("ag_dag_mid")),
+                None,
+            )
+            .expect("leaf idle");
+        assert!(
+            AgentOrchestrator::agent_has_non_cyclic_pending_async_work_excluding(
+                &store,
+                "ag_dag_mid",
+                &AgentStatus::Idle,
+                None,
+                Some("ag_dag_root"),
+                None,
+            ),
+            "acyclic owned leaf waiting on finish delivery must stay pending until subscription deletes"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

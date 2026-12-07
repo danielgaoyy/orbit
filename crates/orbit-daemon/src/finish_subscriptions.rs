@@ -39,7 +39,7 @@ pub struct FinishSubscriptionManager {
     orchestrator: Arc<AgentOrchestrator>,
     delivery: Arc<AgentMessageDelivery>,
     connected_hosts: Arc<ConnectedHostsManager>,
-    active_watches: Mutex<HashMap<WatchKey, AbortHandle>>,
+    active_watches: Mutex<HashMap<WatchKey, (String, AbortHandle)>>,
 }
 
 impl FinishSubscriptionManager {
@@ -65,9 +65,24 @@ impl FinishSubscriptionManager {
         let Ok(rows) = self.store.list_finish_subscriptions() else {
             return;
         };
-        // Coalesce duplicate persisted rows for the same (caller, child, host)
+        // Coalesce duplicate persisted rows for the same (caller, child, host) and drop invalid
+        // self-subscriptions so legacy/orphan rows can never keep callers stuck in pending state.
         let mut grouped: HashMap<WatchKey, Vec<StoredFinishSubscription>> = HashMap::new();
-        for row in rows {
+        let mut cleaned_callers: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for mut row in rows {
+            let normalized_host = row
+                .target_host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty() && *h != self.self_host_id)
+                .map(ToOwned::to_owned);
+            if normalized_host.is_none() && row.caller_agent_id == row.child_agent_id {
+                let _ = self.store.delete_finish_subscription(&row.id);
+                cleaned_callers.insert(row.caller_agent_id);
+                continue;
+            }
+            row.target_host_id = normalized_host;
             let key = WatchKey {
                 caller_agent_id: row.caller_agent_id.clone(),
                 child_agent_id: row.child_agent_id.clone(),
@@ -76,12 +91,30 @@ impl FinishSubscriptionManager {
             grouped.entry(key).or_default().push(row);
         }
         for (_, mut group) in grouped {
-            if let Some(primary) = group.pop() {
+            if let Some(mut primary) = group.pop() {
+                let had_extras = !group.is_empty();
                 for extra in group {
+                    if extra.require_parent_owner {
+                        primary.require_parent_owner = true;
+                    }
+                    for perm_id in extra.delivered_perm_ids {
+                        if !primary.delivered_perm_ids.iter().any(|p| p == &perm_id) {
+                            primary.delivered_perm_ids.push(perm_id);
+                        }
+                    }
                     let _ = self.store.delete_finish_subscription(&extra.id);
+                }
+                if had_extras {
+                    let _ = self.store.upsert_finish_subscription(&primary);
+                    cleaned_callers.insert(primary.caller_agent_id.clone());
                 }
                 self.spawn_watch(primary, true).await;
             }
+        }
+        for caller_id in cleaned_callers {
+            self.orchestrator
+                .notify_ancestors_async_dependency_settled(&caller_id)
+                .await;
         }
     }
 
@@ -93,7 +126,12 @@ impl FinishSubscriptionManager {
         target_host_id: Option<String>,
         require_parent_owner: bool,
     ) -> anyhow::Result<StoredFinishSubscription> {
-        let normalized_host = target_host_id.filter(|h| h != &self.self_host_id);
+        let normalized_host = target_host_id
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty() && h != &self.self_host_id);
+        if normalized_host.is_none() && caller_agent_id == child_agent_id {
+            anyhow::bail!("cannot register finish subscription for self (`{caller_agent_id}`)");
+        }
         let sub = StoredFinishSubscription {
             id: format!("fs_{}", Uuid::new_v4().simple()),
             caller_agent_id,
@@ -123,7 +161,7 @@ impl FinishSubscriptionManager {
             .store
             .delete_finish_subscriptions_for_caller(caller_agent_id);
         let mut guard = self.active_watches.lock().await;
-        guard.retain(|k, abort| {
+        guard.retain(|k, (_, abort)| {
             if k.caller_agent_id == caller_agent_id {
                 abort.abort();
                 false
@@ -180,7 +218,7 @@ impl FinishSubscriptionManager {
             );
         }
         let mut guard = self.active_watches.lock().await;
-        guard.retain(|k, abort| {
+        guard.retain(|k, (_, abort)| {
             let matches = k.caller_agent_id == caller_agent_id
                 && normalized
                     .iter()
@@ -204,19 +242,27 @@ impl FinishSubscriptionManager {
             child_agent_id: sub.child_agent_id.clone(),
             target_host_id: sub.target_host_id.clone(),
         };
+        let sub_id = sub.id.clone();
         let this = Arc::clone(self);
         let key_bg = key.clone();
+        let sub_id_bg = sub_id.clone();
+        let mut guard = self.active_watches.lock().await;
         let handle = tokio::spawn(async move {
             if sub.target_host_id.is_some() {
                 this.run_remote_watch(sub, is_recovery).await;
             } else {
                 this.run_local_watch(sub, is_recovery).await;
             }
-            this.active_watches.lock().await.remove(&key_bg);
+            let mut active = this.active_watches.lock().await;
+            if active
+                .get(&key_bg)
+                .is_some_and(|(cur_id, _)| cur_id == &sub_id_bg)
+            {
+                active.remove(&key_bg);
+            }
         });
-        let mut guard = self.active_watches.lock().await;
-        if let Some(prev) = guard.insert(key, handle.abort_handle()) {
-            prev.abort();
+        if let Some((_, prev_abort)) = guard.insert(key, (sub_id, handle.abort_handle())) {
+            prev_abort.abort();
         }
     }
 
@@ -227,7 +273,11 @@ impl FinishSubscriptionManager {
         timeline_has_completed_latest_turn(&events)
     }
 
-    async fn child_has_pending_async_work(&self, child: &AgentSummary) -> bool {
+    async fn child_has_pending_async_work(
+        &self,
+        caller_agent_id: &str,
+        child: &AgentSummary,
+    ) -> bool {
         if child.archived_at.is_some()
             || matches!(
                 child.status,
@@ -236,21 +286,21 @@ impl FinishSubscriptionManager {
         {
             return false;
         }
-        if child.has_pending_async_work || self.orchestrator.cached_has_pending_async_work(child) {
-            return true;
-        }
         let aid = child.agent_id.clone();
         let status = child.status.clone();
+        let caller_id = caller_agent_id.to_string();
+        let self_host_id = self.self_host_id.clone();
         let grace_ids = self.orchestrator.active_deferred_grace_ids();
         self.orchestrator
             .with_store(move |s| {
-                AgentOrchestrator::compute_pending_async_work_in_store_with_grace(
+                AgentOrchestrator::agent_has_non_cyclic_pending_async_work_excluding(
                     s,
                     &aid,
                     &status,
                     Some(&grace_ids),
+                    Some(&caller_id),
+                    Some(&self_host_id),
                 )
-                .any()
             })
             .await
             .unwrap_or(false)
@@ -309,7 +359,10 @@ impl FinishSubscriptionManager {
                         .await;
                 }
                 AgentStatus::Idle => {
-                    if self.child_has_pending_async_work(&cur).await {
+                    if self
+                        .child_has_pending_async_work(&sub.caller_agent_id, &cur)
+                        .await
+                    {
                         saw_running_or_perm = true;
                     } else {
                         // Only settle immediately on snapshot if:
@@ -360,7 +413,10 @@ impl FinishSubscriptionManager {
                             .await;
                         }
                         AgentStatus::Idle => {
-                            if self.child_has_pending_async_work(&ag).await {
+                            if self
+                                .child_has_pending_async_work(&sub.caller_agent_id, &ag)
+                                .await
+                            {
                                 saw_running_or_perm = true;
                             } else if saw_running_or_perm
                                 || ((is_recovery || sub.require_parent_owner)
@@ -411,7 +467,10 @@ impl FinishSubscriptionManager {
                                     if saw_running_or_perm
                                         || self.has_completed_latest_turn(&ag.agent_id) =>
                                 {
-                                    if self.child_has_pending_async_work(&ag).await {
+                                    if self
+                                        .child_has_pending_async_work(&sub.caller_agent_id, &ag)
+                                        .await
+                                    {
                                         saw_running_or_perm = true;
                                     } else {
                                         self.deliver_terminal_and_delete(
@@ -1009,17 +1068,28 @@ impl FinishSubscriptionManager {
             session_mode: None,
             unarchive: false,
         };
-        if self.enqueue_with_retry(msg).await {
-            let _ = self.store.delete_finish_subscription(&sub.id);
-            self.orchestrator
-                .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
-                .await;
+        let delivered = self.enqueue_with_retry(msg).await;
+        // Always delete this subscription row once the watch finishes (even if delivery exhausted
+        // retries) so an exited watch task never leaves an orphaned zombie row in SQLite.
+        let _ = self.store.delete_finish_subscription(&sub.id);
+        self.orchestrator
+            .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+            .await;
+        if delivered {
             info!(
                 notification_id = %message_id,
                 caller = %sub.caller_agent_id,
                 child = %sub.child_agent_id,
                 reason = %reason,
                 "Enqueued durable finish notification for parent agent"
+            );
+        } else {
+            warn!(
+                notification_id = %message_id,
+                caller = %sub.caller_agent_id,
+                child = %sub.child_agent_id,
+                reason = %reason,
+                "Finish notification delivery exhausted retries; cleaned up subscription row"
             );
         }
     }
@@ -1086,11 +1156,14 @@ impl FinishSubscriptionManager {
             session_mode: None,
             unarchive: false,
         };
-        if self.enqueue_with_retry(msg).await {
-            let _ = self.store.delete_finish_subscription(&sub.id);
-            self.orchestrator
-                .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
-                .await;
+        let delivered = self.enqueue_with_retry(msg).await;
+        // Always delete this subscription row once the watch finishes (even if delivery exhausted
+        // retries) so an exited watch task never leaves an orphaned zombie row in SQLite.
+        let _ = self.store.delete_finish_subscription(&sub.id);
+        self.orchestrator
+            .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+            .await;
+        if delivered {
             info!(
                 notification_id = %message_id,
                 caller = %sub.caller_agent_id,
@@ -1098,6 +1171,15 @@ impl FinishSubscriptionManager {
                 remote_host = %target_host_id,
                 reason = %reason,
                 "Enqueued remote finish notification for parent agent"
+            );
+        } else {
+            warn!(
+                notification_id = %message_id,
+                caller = %sub.caller_agent_id,
+                child = %sub.child_agent_id,
+                remote_host = %target_host_id,
+                reason = %reason,
+                "Remote finish notification delivery exhausted retries; cleaned up subscription row"
             );
         }
     }
@@ -1244,5 +1326,513 @@ pub(crate) fn timeline_has_completed_latest_turn(events: &[orbit_protocol::Timel
         (Some(p), Some(r)) => r > p,
         (None, Some(_)) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use orbit_protocol::{
+        AttentionState, OrchestrationConfig, ProviderKind, SessionMode, WorkspaceSetupStatus,
+        WorkspaceSummary,
+    };
+    use tokio::sync::RwLock;
+
+    use crate::keep_awake::KeepAwakeManager;
+    use crate::workspace_runtime::WorkspaceScriptRegistry;
+
+    async fn setup_test_finish_subs(
+        tag: &str,
+        fail_delivery: Arc<AtomicBool>,
+    ) -> (
+        PathBuf,
+        Arc<OrbitStore>,
+        Arc<AgentOrchestrator>,
+        Arc<FinishSubscriptionManager>,
+        Arc<Mutex<Vec<(String, String)>>>,
+        Arc<AtomicUsize>,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("orbit_fs_unit_{tag}_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = Arc::new(OrbitStore::open(dir.join("orbit.db")).expect("open store"));
+        let orch = AgentOrchestrator::new(
+            dir.clone(),
+            "host_local".into(),
+            "tok_test".into(),
+            Arc::new(RwLock::new(0u16)),
+            Arc::new(RwLock::new(OrchestrationConfig::default())),
+            Arc::clone(&store),
+            WorkspaceScriptRegistry::new(),
+            Arc::new(KeepAwakeManager::new(false)),
+            Arc::new(RwLock::new(None)),
+            crate::hooks::HooksEngine::new(dir.clone()),
+        )
+        .await;
+        orch.set_deferred_settlement_grace_for_tests(Some(Duration::from_millis(30)));
+
+        let delivered = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let delivered_cb = Arc::clone(&delivered);
+        let dispatch_count = Arc::new(AtomicUsize::new(0));
+        let dispatch_count_cb = Arc::clone(&dispatch_count);
+        let delivery = AgentMessageDelivery::new(
+            Duration::from_millis(10),
+            Arc::new(move |batch| {
+                let delivered_cb = Arc::clone(&delivered_cb);
+                let dispatch_count_cb = Arc::clone(&dispatch_count_cb);
+                let fail_delivery = Arc::clone(&fail_delivery);
+                Box::pin(async move {
+                    dispatch_count_cb.fetch_add(1, Ordering::SeqCst);
+                    if fail_delivery.load(Ordering::SeqCst) {
+                        anyhow::bail!("simulated delivery failure");
+                    }
+                    delivered_cb
+                        .lock()
+                        .await
+                        .push((batch.recipient_id, batch.wire_prompt));
+                    Ok(())
+                })
+            }),
+        );
+        let connected_hosts = ConnectedHostsManager::new("host_local".into(), Arc::clone(&store));
+        let finish_subs = FinishSubscriptionManager::new(
+            "host_local".into(),
+            Arc::clone(&store),
+            Arc::clone(&orch),
+            delivery,
+            connected_hosts,
+        );
+        (dir, store, orch, finish_subs, delivered, dispatch_count)
+    }
+
+    fn seed_ws_and_agent(
+        store: &OrbitStore,
+        ws_id: &str,
+        cwd: &str,
+        agent_id: &str,
+        status: AgentStatus,
+        parent_agent_id: Option<&str>,
+    ) -> AgentSummary {
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: ws_id.into(),
+                title: "FS Test WS".into(),
+                cwd: cwd.into(),
+                git_branch: Some("main".into()),
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: Some(cwd.into()),
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert ws");
+        let mut labels = HashMap::new();
+        labels.insert(
+            "orbit.session_tier".into(),
+            if parent_agent_id.is_some() {
+                "subagent".into()
+            } else {
+                "conversation".into()
+            },
+        );
+        let ag = AgentSummary {
+            agent_id: agent_id.into(),
+            workspace_id: ws_id.into(),
+            cwd: cwd.into(),
+            title: format!("Agent {agent_id}"),
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            status,
+            parent_agent_id: parent_agent_id.map(ToOwned::to_owned),
+            parent_host_id: None,
+            latest_seq: 1,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+            last_activity_at: Some(now),
+            last_human_prompt_at: Some(now),
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            labels,
+            attention: AttentionState::None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: Some(agent_id.into()),
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            profile_id: None,
+            has_pending_async_work: false,
+        };
+        store.upsert_agent(&ag, None).expect("upsert agent");
+        ag
+    }
+
+    fn seed_completed_turn(store: &OrbitStore, agent_id: &str, reply: &str) {
+        store
+            .append_timeline_event(
+                agent_id,
+                0,
+                Some("t1"),
+                TimelinePayload::UserPrompt {
+                    text: "ping".into(),
+                    message_id: format!("u_{agent_id}"),
+                    badges: Vec::new(),
+                },
+            )
+            .expect("append prompt");
+        store
+            .append_timeline_event(
+                agent_id,
+                0,
+                Some("t1"),
+                TimelinePayload::AssistantMessage {
+                    item_id: format!("m_{agent_id}"),
+                    text: reply.into(),
+                    streaming: false,
+                },
+            )
+            .expect("append reply");
+    }
+
+    #[tokio::test]
+    async fn repeated_register_same_pair_replaces_row_and_settles_with_zero_orphans() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let (dir, store, orch, finish_subs, delivered, _) =
+            setup_test_finish_subs("repeat_reg", fail).await;
+        let cwd = dir.to_string_lossy().to_string();
+
+        seed_ws_and_agent(&store, "ws_1", &cwd, "ag_parent", AgentStatus::Idle, None);
+        let child = seed_ws_and_agent(
+            &store,
+            "ws_1",
+            &cwd,
+            "ag_child",
+            AgentStatus::Running {
+                turn_id: "tc_1".into(),
+            },
+            Some("ag_parent"),
+        );
+
+        // Register 4 times for the same `(ag_parent, ag_child, None)` while child is Running.
+        for _ in 0..4 {
+            finish_subs
+                .register("ag_parent".into(), "ag_child".into(), None, true)
+                .await
+                .expect("register");
+        }
+        assert_eq!(
+            store.list_finish_subscriptions().expect("list").len(),
+            1,
+            "repeated register for the same pair must replace prior rows without leaking orphans"
+        );
+
+        // Finish child -> broadcast Idle.
+        seed_completed_turn(&store, "ag_child", "CHILD_FINISHED_OK");
+        let mut child_done = child.clone();
+        child_done.status = AgentStatus::Idle;
+        store.upsert_agent(&child_done, None).expect("update child");
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(child_done));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if store.list_finish_subscriptions().expect("list").is_empty()
+                && !delivered.lock().await.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            store.list_finish_subscriptions().expect("list").is_empty(),
+            "settling the latest watch must leave zero rows in finish_subscriptions"
+        );
+        assert_eq!(
+            delivered.lock().await.len(),
+            1,
+            "caller must receive exactly one finish notification"
+        );
+        let parent_now = store.get_agent("ag_parent").expect("get").expect("some");
+        assert!(
+            !orch.cached_has_pending_async_work(&parent_now),
+            "parent pending async work cache must clear after subscription settles"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mutual_peer_finish_subscriptions_settle_without_deadlock_on_recovery() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let (dir, store, _orch, finish_subs, delivered, _) =
+            setup_test_finish_subs("mutual_cycle", fail).await;
+        let cwd = dir.to_string_lossy().to_string();
+
+        // Both peers are Idle with completed turns AND mutually subscribed to each other (A <-> B).
+        seed_ws_and_agent(&store, "ws_m", &cwd, "ag_a", AgentStatus::Idle, None);
+        seed_ws_and_agent(&store, "ws_m", &cwd, "ag_b", AgentStatus::Idle, None);
+        seed_completed_turn(&store, "ag_a", "A_DONE");
+        seed_completed_turn(&store, "ag_b", "B_DONE");
+
+        let now = Utc::now();
+        store
+            .upsert_finish_subscription(&StoredFinishSubscription {
+                id: "fs_ab".into(),
+                caller_agent_id: "ag_a".into(),
+                child_agent_id: "ag_b".into(),
+                target_host_id: None,
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("fs_ab");
+        store
+            .upsert_finish_subscription(&StoredFinishSubscription {
+                id: "fs_ba".into(),
+                caller_agent_id: "ag_b".into(),
+                child_agent_id: "ag_a".into(),
+                target_host_id: None,
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("fs_ba");
+
+        finish_subs.start_recovery().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if store.list_finish_subscriptions().expect("list").is_empty()
+                && delivered.lock().await.len() >= 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            store.list_finish_subscriptions().expect("list").is_empty(),
+            "mutual A <-> B finish subscriptions must settle cleanly without deadlocking"
+        );
+        assert_eq!(
+            delivered.lock().await.len(),
+            2,
+            "both A and B must receive their pending completion notifications"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn register_rejects_self_subscription_and_recovery_purges_legacy_self_rows() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let (dir, store, _orch, finish_subs, _, _) =
+            setup_test_finish_subs("self_guard", fail).await;
+        let cwd = dir.to_string_lossy().to_string();
+
+        seed_ws_and_agent(&store, "ws_s", &cwd, "ag_self", AgentStatus::Idle, None);
+        assert!(
+            finish_subs
+                .register("ag_self".into(), "ag_self".into(), None, false)
+                .await
+                .is_err(),
+            "register must reject local self-subscription"
+        );
+
+        // Simulate a legacy pre-upgrade self-subscription persisted directly in SQLite.
+        store
+            .upsert_finish_subscription(&StoredFinishSubscription {
+                id: "fs_legacy_self".into(),
+                caller_agent_id: "ag_self".into(),
+                child_agent_id: "ag_self".into(),
+                target_host_id: None,
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: Utc::now(),
+            })
+            .expect("insert legacy self");
+        finish_subs.start_recovery().await;
+        assert!(
+            store.list_finish_subscriptions().expect("list").is_empty(),
+            "start_recovery must purge legacy self-subscription rows"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_exhaustion_cleans_up_subscription_row_without_leaking() {
+        let fail = Arc::new(AtomicBool::new(true));
+        let (dir, store, orch, finish_subs, _, dispatch_count) =
+            setup_test_finish_subs("fail_delivery", fail).await;
+        let cwd = dir.to_string_lossy().to_string();
+
+        seed_ws_and_agent(&store, "ws_f", &cwd, "ag_caller_f", AgentStatus::Idle, None);
+        let child = seed_ws_and_agent(
+            &store,
+            "ws_f",
+            &cwd,
+            "ag_child_f",
+            AgentStatus::Running {
+                turn_id: "tf_1".into(),
+            },
+            Some("ag_caller_f"),
+        );
+
+        finish_subs
+            .register("ag_caller_f".into(), "ag_child_f".into(), None, true)
+            .await
+            .expect("register");
+        assert_eq!(store.list_finish_subscriptions().expect("list").len(), 1);
+
+        // Archive caller right after the first failed delivery attempt so `enqueue_with_retry`
+        // aborts early and returns `false` — `deliver_terminal_and_delete` must still clean up!
+        let store_bg = Arc::clone(&store);
+        let count_bg = Arc::clone(&dispatch_count);
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if count_bg.load(Ordering::SeqCst) >= 1 {
+                    let _ = store_bg.archive_agent_soft("ag_caller_f");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let mut child_done = child.clone();
+        child_done.status = AgentStatus::Closed;
+        store.upsert_agent(&child_done, None).expect("close child");
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(child_done));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if store.list_finish_subscriptions().expect("list").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            store.list_finish_subscriptions().expect("list").is_empty(),
+            "exiting watch after failed delivery must delete its SQLite row rather than leaking a zombie"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recovery_with_sibling_peer_and_legacy_self_host_sub_leaves_idle_peer_non_working() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let (dir, store, orch, finish_subs, delivered, _) =
+            setup_test_finish_subs("recover_sibling_peer", fail).await;
+        let cwd = dir.to_string_lossy().to_string();
+
+        // Simulate upgrading a host (like devbox v0.14.2) where an Idle top-level conversation A
+        // has a persisted sibling peer subscription watching a still-Running top-level peer B,
+        // plus a legacy row with `target_host_id = Some("host_local")` (self host).
+        let peer_a = seed_ws_and_agent(&store, "ws_r", &cwd, "ag_peer_a", AgentStatus::Idle, None);
+        let peer_b = seed_ws_and_agent(
+            &store,
+            "ws_r",
+            &cwd,
+            "ag_peer_b",
+            AgentStatus::Running {
+                turn_id: "tb_run".into(),
+            },
+            None,
+        );
+        let now = Utc::now();
+        store
+            .upsert_finish_subscription(&StoredFinishSubscription {
+                id: "fs_legacy_1".into(),
+                caller_agent_id: "ag_peer_a".into(),
+                child_agent_id: "ag_peer_b".into(),
+                target_host_id: None,
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: now,
+            })
+            .expect("insert sub 1");
+        store
+            .upsert_finish_subscription(&StoredFinishSubscription {
+                id: "fs_legacy_selfhost".into(),
+                caller_agent_id: "ag_peer_a".into(),
+                child_agent_id: "ag_peer_b".into(),
+                target_host_id: Some("host_local".into()),
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: now + chrono::Duration::seconds(1),
+            })
+            .expect("insert self-host dup");
+
+        orch.recover_deferred_settlement_state().await;
+        finish_subs.start_recovery().await;
+
+        // `start_recovery` coalesces self-host + None into 1 local watch, and Idle sibling `ag_peer_a`
+        // MUST NOT be marked `has_pending_async_work=true` while `ag_peer_b` runs!
+        assert_eq!(
+            store.list_finish_subscriptions().expect("list").len(),
+            1,
+            "self-host duplicate row must coalesce down to 1 local subscription on recovery"
+        );
+        let enriched = orch
+            .enrich_agent_summaries_async_work(vec![peer_a.clone()])
+            .await;
+        assert!(
+            !enriched[0].has_pending_async_work && !orch.cached_has_pending_async_work(&peer_a),
+            "idle sibling peer must NOT report working state after restart recovery"
+        );
+
+        // Once sibling peer B finishes, the recovered watch still fires its finish notification & cleans up.
+        seed_completed_turn(&store, "ag_peer_b", "PEER_B_DONE");
+        let mut peer_b_done = peer_b.clone();
+        peer_b_done.status = AgentStatus::Idle;
+        store
+            .upsert_agent(&peer_b_done, None)
+            .expect("update peer b");
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(peer_b_done));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if store.list_finish_subscriptions().expect("list").is_empty()
+                && !delivered.lock().await.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            store.list_finish_subscriptions().expect("list").is_empty(),
+            "recovered sibling watch must delete row on completion"
+        );
+        assert_eq!(delivered.lock().await.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -70,6 +70,8 @@ export const STATE_KEY_TOPIC: Readonly<Record<keyof OrbitUiState, StoreTopic>> =
   sessionScrollNonce: "stage",
   pendingJumpTarget: "stage",
   stageFindFocusNonce: "stage",
+  stageTransitionDirection: "stage",
+  stageTransitionNonce: "stage",
   slashCommands: "stage",
 
   // composer
@@ -143,6 +145,7 @@ export const STATE_KEY_TOPIC: Readonly<Record<keyof OrbitUiState, StoreTopic>> =
   collapsedHostIds: "sidebar",
   collapsedProjectIds: "sidebar",
   collapsedWorkspaceIds: "sidebar",
+  lastSelectedAgentByWorkspace: "sidebar",
   hiddenProjectKeys: "sidebar",
   threadCustomTitles: "sidebar",
   archivedThreads: "sidebar",
@@ -151,6 +154,7 @@ export const STATE_KEY_TOPIC: Readonly<Record<keyof OrbitUiState, StoreTopic>> =
   sidebarProjectSort: "sidebar",
   sidebarThreadFilter: "sidebar",
   sidebarFilterFocusNonce: "sidebar",
+  workspaceDirectoryOpenNonce: "ui",
 
   // terminal
   terminalTabs: "terminal",

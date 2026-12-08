@@ -955,6 +955,9 @@ export function SharedWorkspaceMenu({
       : null,
   );
 
+  const isExpandedInSidebar = useOrbitSelector((s) =>
+    target ? s.collapsedWorkspaceIds[target.workspace.workspace_id] === false : false,
+  );
   const ws = target?.workspace ?? null;
   const proj = target?.project ?? null;
   const anchor = target?.anchor ?? null;
@@ -1107,6 +1110,24 @@ export function SharedWorkspaceMenu({
                   <span>{t("sidebar.groupNotes")}</span>
                 </span>
               </DropdownMenuItem>
+
+              {hasThreads && (
+                <DropdownMenuItem
+                  onSelect={() => {
+                    onClose();
+                    orbitActions.toggleWorkspaceCollapsed(ws.workspace_id);
+                  }}
+                >
+                  <span className="flex items-center gap-2 whitespace-nowrap">
+                    <Layers className="text-ink-muted size-[13.5px] stroke-[1.75]" />
+                    <span>
+                      {isExpandedInSidebar
+                        ? t("nav.collapseToSingleRow")
+                        : t("nav.expandMembersInSidebar")}
+                    </span>
+                  </span>
+                </DropdownMenuItem>
+              )}
             </DropdownMenuGroup>
 
             {(canHandoff || siblingWorkspaces.length > 0) && (

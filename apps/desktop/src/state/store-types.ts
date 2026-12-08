@@ -642,6 +642,7 @@ export interface OrbitUiState {
   collapsedHostIds: Record<string, boolean>;
   collapsedProjectIds: Record<string, boolean>;
   collapsedWorkspaceIds: Record<string, boolean>;
+  lastSelectedAgentByWorkspace: Record<string, string>;
   hiddenProjectKeys: Record<string, boolean>;
   threadCustomTitles: Record<string, string>;
   archivedThreads: Record<string, ArchivedThreadEntry>;
@@ -651,6 +652,9 @@ export interface OrbitUiState {
   sidebarThreadFilter: SidebarThreadFilter;
   sidebarFilterFocusNonce: number;
   stageFindFocusNonce: number;
+  workspaceDirectoryOpenNonce: number;
+  stageTransitionDirection: "prev" | "next" | null;
+  stageTransitionNonce: number;
 
   // Persistent Multi-Slot PTY Sessions (rendered inside Side Panel Terminal tab)
   terminalTabs: TerminalTabSession[];
@@ -870,6 +874,7 @@ export interface PersistedPrefs {
   archivedSubagents?: Record<string, true>;
   collapsedProjectIds?: Record<string, boolean>;
   collapsedWorkspaceIds?: Record<string, boolean>;
+  lastSelectedAgentByWorkspace?: Record<string, string>;
   seenAgentSeqs?: Record<string, number>;
   threadManualOrder?: Record<string, string[]>;
   sidebarProjectSort?: SidebarProjectSort;

@@ -916,6 +916,28 @@ html:not(.orbit-mac).dark .orbit-native-scroll {
   }
 }
 
+@keyframes orbit-stage-flip-next-in {
+  from {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes orbit-stage-flip-prev-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 @keyframes orbit-bubble-in {
   from {
     opacity: 0;
@@ -973,6 +995,21 @@ html:not(.orbit-mac).dark .orbit-native-scroll {
 
 .orbit-stage-enter {
   animation: orbit-stage-in var(--dur-ui) var(--ease-out-quart);
+}
+
+.orbit-stage-flip-next {
+  animation: orbit-stage-flip-next-in var(--dur-panel) var(--ease-panel);
+}
+
+.orbit-stage-flip-prev {
+  animation: orbit-stage-flip-prev-in var(--dur-panel) var(--ease-panel);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orbit-stage-flip-next,
+  .orbit-stage-flip-prev {
+    animation: orbit-stage-in var(--dur-ui) var(--ease-out-quart);
+  }
 }
 
 .orbit-bubble-enter {

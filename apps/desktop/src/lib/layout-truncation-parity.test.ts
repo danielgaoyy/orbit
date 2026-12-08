@@ -172,16 +172,17 @@ describe("desktop flexbox truncation & overflow guards", () => {
     assert.doesNotMatch(briefingRailSrc, /\bconst MissionGroupCard\b/);
     assert.doesNotMatch(briefingRailSrc, /\bPersonalAgentTopBarCapsule\b/);
 
-    // TopBar aligns Personal Agent header identically to standard sessions (SubagentCrewMiniDock + standard toggle, no special capsule)
+    // TopBar unifies the 40px header across standard sessions and Personal Agent (zero MiniDock clutter, unified switcher + directory + Overview toggle)
     const topBarSrc = readFileSync(
       join(COMPONENTS_ROOT, "layout/top-bar.tsx"),
       "utf8",
     );
     assert.doesNotMatch(topBarSrc, /PersonalAgentTopBarCapsule/);
+    assert.doesNotMatch(topBarSrc, /<SubagentCrewMiniDock\b/);
     assert.match(topBarSrc, /const needsTopBarActivity = hasActiveSession && !overviewVisible;/);
-    assert.doesNotMatch(topBarSrc, /showTopBarCrewRelay\s*=\s*[\s\S]{0,120}!isPersonalAgentSession/);
     assert.match(topBarSrc, /isDefaultPersonalAgentTitle\(/);
-    assert.match(topBarSrc, /<SubagentCrewMiniDock\b/);
+    assert.match(topBarSrc, /data-slot="topbar-session-switcher"/);
+    assert.match(topBarSrc, /data-slot="topbar-orbit-dots"/);
     assert.match(topBarSrc, /data-overview-trigger/);
 
     const stageOverviewSrc = readFileSync(
@@ -199,16 +200,15 @@ describe("desktop flexbox truncation & overflow guards", () => {
     );
     assert.match(boardTabSrc, /<AgentListItem\b/);
 
-    // Side Panel SubagentTab renders the unified 32px semantic context header (Provider + Agent + Model + Effort + Status, crumbs only for depth >= 2)
+    // Side Panel SubagentTab renders a calm 32px semantic context header (Provider + Agent + Model + Effort + Status,
+    // with on-demand lineage & crew popover and sibling stepper instead of horizontal breadcrumb sprawl)
     const subagentTabSrc = readFileSync(
       join(COMPONENTS_ROOT, "side-panel/subagent-tab.tsx"),
       "utf8",
     );
     assert.match(subagentTabSrc, /data-slot="subagent-context-header"/);
-    assert.match(
-      subagentTabSrc,
-      /const ancestorCrumbs = ancestorLineage\.length > 2 \? ancestorLineage\.slice\(0, -1\) : \[\];/,
-    );
+    assert.match(subagentTabSrc, /data-slot="subagent-details-trigger"/);
+    assert.match(subagentTabSrc, /data-slot="subagent-crew-stepper"/);
     assert.match(subagentTabSrc, /<ProviderIcon/);
     assert.match(subagentTabSrc, /runtimeDisplay\.agentLabel/);
     assert.match(subagentTabSrc, /runtimeDisplay\.modelLabel/);

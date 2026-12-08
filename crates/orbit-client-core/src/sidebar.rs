@@ -94,6 +94,8 @@ pub struct SidebarWorkspaceGroupView {
     pub has_conflict: bool,
     pub peer_count: u32,
     pub running_count: u32,
+    #[serde(default)]
+    pub awaiting_count: u32,
     pub unread_count: u32,
     pub is_multi_agent: bool,
     #[serde(default)]
@@ -1542,6 +1544,10 @@ pub fn build_fleet_sidebar_with_ui_prefs(
                     }
                 }
                 let peer_count = convs.len() as u32;
+                let awaiting_count = convs
+                    .iter()
+                    .filter(|c| c.agent.is_awaiting_permission)
+                    .count() as u32;
                 let running_count = convs
                     .iter()
                     .filter(|c| {
@@ -1587,6 +1593,7 @@ pub fn build_fleet_sidebar_with_ui_prefs(
                         has_conflict,
                         peer_count,
                         running_count,
+                        awaiting_count,
                         unread_count,
                         is_multi_agent: peer_count > 1,
                         is_curated: true,

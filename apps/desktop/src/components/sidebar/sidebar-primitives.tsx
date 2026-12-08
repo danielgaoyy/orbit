@@ -3,8 +3,8 @@ import { AlarmClock, FolderPlus, GitBranch } from "lucide-react";
 import {
   type AgentCardView,
   type HostCardView,
-  isAgentTimerWaiting,
 } from "@/lib/orbit-ipc";
+import { resolveSessionSignal } from "@/lib/workspace-navigation";
 import { useI18n } from "@/lib/i18n";
 import { isLocalHostCard } from "@/lib/projects";
 import { IconButton } from "@/components/ui/icon-button";
@@ -117,7 +117,9 @@ export const ConversationStatusGlyph = memo(function ConversationStatusGlyph({
   isUnread: boolean;
 }) {
   const { t } = useI18n();
-  if (agent.is_awaiting_permission) {
+  // Sidebar rows render the running spinner in the trailing slot, so pass running=false semantics via signal check
+  const signal = resolveSessionSignal({ agent, isUnread, isWorktree });
+  if (signal === "awaiting_permission") {
     return (
       <span
         title={t("sidebar.waitingForApproval")}
@@ -125,7 +127,7 @@ export const ConversationStatusGlyph = memo(function ConversationStatusGlyph({
       />
     );
   }
-  if (agent.status_label === "Error") {
+  if (signal === "error") {
     return (
       <span
         title={t("sidebar.error")}
@@ -133,10 +135,10 @@ export const ConversationStatusGlyph = memo(function ConversationStatusGlyph({
       />
     );
   }
-  if (isUnread && agent.attention === "manual_unread") {
+  if (signal === "manual_unread" || signal === "unread") {
     return <span className="bg-signal-info size-[6px] shrink-0 rounded-full" />;
   }
-  if (isAgentTimerWaiting(agent)) {
+  if (signal === "timer") {
     return (
       <span
         title={t("sidebar.timerArmed")}
@@ -149,10 +151,7 @@ export const ConversationStatusGlyph = memo(function ConversationStatusGlyph({
       </span>
     );
   }
-  if (isUnread) {
-    return <span className="bg-signal-info size-[6px] shrink-0 rounded-full" />;
-  }
-  if (isWorktree) {
+  if (signal === "worktree" || (signal === "running" && isWorktree)) {
     return (
       <span
         title={agent.worktree_branch || t("peerStrip.worktree")}

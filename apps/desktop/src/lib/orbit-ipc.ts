@@ -1123,13 +1123,17 @@ export function semanticAgentTabLabel(
   agent: Pick<AgentCardView, "handle" | "title" | "provider">,
   customTitle?: string | null,
 ): string {
+  const custom = customTitle?.trim().replace(/\s+/g, " ") ?? "";
+  if (custom) {
+    return custom;
+  }
   const rawHandle = agent.handle?.trim().replace(/^@+/, "") ?? "";
   if (rawHandle && !isGenericHarnessHandle(rawHandle)) {
     return rawHandle;
   }
-  const titleSource = (customTitle?.trim() || agent.title?.trim() || "").replace(/\s+/g, " ");
+  const titleSource = (agent.title?.trim() || "").replace(/\s+/g, " ");
   if (titleSource && !isGenericHarnessHandle(titleSource)) {
-    return titleSource.length > 18 ? `${titleSource.slice(0, 17)}…` : titleSource;
+    return titleSource;
   }
   return t("common.newSession");
 }
@@ -3562,6 +3566,7 @@ export interface SidebarWorkspaceGroupView {
   has_conflict: boolean;
   peer_count: number;
   running_count: number;
+  awaiting_count?: number;
   unread_count: number;
   is_multi_agent: boolean;
   is_curated?: boolean;

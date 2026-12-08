@@ -437,6 +437,41 @@ function CommandPaletteDialog() {
     const fleetSection = t("palette.sectionFleet");
     list.push(
       {
+        id: "act-workspace-directory",
+        kind: "command",
+        sectionKey: "palette.sectionActions",
+        section: actionsSection,
+        title: t("settings.scWorkspaceDirectory"),
+        subtitle: t("nav.workspaceDirectory"),
+        shortcut: shortcutOf("open_workspace_directory"),
+        icon: <FolderTree className="size-3.5" />,
+        run: () => orbitActions.openWorkspaceDirectory(),
+      },
+      {
+        id: "act-prev-workspace-session",
+        kind: "command",
+        sectionKey: "palette.sectionActions",
+        section: actionsSection,
+        title: t("settings.scPrevWorkspaceSession"),
+        shortcut: shortcutOf("prev_workspace_session"),
+        icon: <Compass className="size-3.5" />,
+        run: () => {
+          orbitActions.stepWorkspaceSession(-1);
+        },
+      },
+      {
+        id: "act-next-workspace-session",
+        kind: "command",
+        sectionKey: "palette.sectionActions",
+        section: actionsSection,
+        title: t("settings.scNextWorkspaceSession"),
+        shortcut: shortcutOf("next_workspace_session"),
+        icon: <Compass className="size-3.5" />,
+        run: () => {
+          orbitActions.stepWorkspaceSession(1);
+        },
+      },
+      {
         id: "act-new-thread",
         kind: "command",
         sectionKey: "palette.sectionActions",

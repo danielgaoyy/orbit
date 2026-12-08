@@ -78,7 +78,12 @@ export interface OrbitCrossSliceActions {
     targetTurnIndex?: number,
   ): Promise<number>;
   selectHost(hostId: string, opts?: { keepDraft?: boolean }): void;
-  selectAgent(hostId: string, agentId: string, jumpToSeq?: number | null): void;
+  selectAgent(
+    hostId: string,
+    agentId: string,
+    jumpToSeq?: number | null,
+    transitionDirection?: "prev" | "next" | null,
+  ): void;
   startNewThreadDraft(
     hostId?: string,
     cwd?: string,

@@ -138,6 +138,8 @@ export function StreamStage() {
   const selectedCwd = useOrbitSelector((s) => s.selectedWorkspaceCwd);
   const isDraft = useOrbitSelector((s) => s.isDraftNewSession);
   const sessionScrollNonce = useOrbitSelector((s) => s.sessionScrollNonce);
+  const stageTransitionDirection = useOrbitSelector((s) => s.stageTransitionDirection);
+  const stageTransitionNonce = useOrbitSelector((s) => s.stageTransitionNonce);
   const pendingJumpTarget = useOrbitSelector((s) => s.pendingJumpTarget);
   const stageFindFocusNonce = useOrbitSelector((s) => s.stageFindFocusNonce);
   const stepDisplayMode = useOrbitSelector((s) => s.stepDisplayMode);
@@ -1575,12 +1577,17 @@ export function StreamStage() {
           contentClassName={stageTurns.length === 0 ? "flex min-h-full flex-col" : undefined}
         >
           <div
-            key={selectedAgentId}
+            key={`${selectedAgentId ?? ""}:${stageTransitionNonce}`}
             ref={contentRef}
             onTransitionEnd={onStageTransitionEnd}
             style={stagePushStyle}
             className={cn(
               "mx-auto w-full min-w-0 max-w-[var(--orbit-stage-max-w,740px)]",
+              stageTransitionDirection === "next"
+                ? "orbit-stage-flip-next"
+                : stageTransitionDirection === "prev"
+                  ? "orbit-stage-flip-prev"
+                  : undefined,
               stageTurns.length === 0 && "flex flex-1 flex-col",
             )}
           >

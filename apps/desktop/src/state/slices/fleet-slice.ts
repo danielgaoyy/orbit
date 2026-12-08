@@ -11,8 +11,15 @@ import {
 } from "@/lib/i18n";
 import {
   PINNED_MANUAL_ORDER_SCOPE,
+  buildRunningParentThreadKeys,
   collectVisibleSidebarThreads,
 } from "@/components/sidebar/sidebar-model";
+import {
+  resolveAdjacentWorkspaceMember,
+  resolveWorkspaceDirectoryModel,
+  resolveWorkspaceEntryAgentId,
+  workspaceScopeKey,
+} from "@/lib/workspace-navigation";
 import { mergeSubsetOrder } from "@/lib/drag/drag-constants";
 import {
   defaultMimeForMedia,
@@ -1563,7 +1570,12 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     },
 
 
-    selectAgent(hostId: string, agentId: string, jumpToSeq?: number | null): void {
+    selectAgent(
+      hostId: string,
+      agentId: string,
+      jumpToSeq?: number | null,
+      transitionDirection?: "prev" | "next" | null,
+    ): void {
       flushPendingSeenMarks();
       ctx.setPendingDraftCreate(null);
       const detail = getState().hostDetails[hostId];
@@ -1645,6 +1657,14 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             typeof jumpToSeq === "number" && jumpToSeq > 0
               ? { hostId, agentId, seq: jumpToSeq, nonce: nextNonce }
               : null;
+          let nextLastByWs = s.lastSelectedAgentByWorkspace;
+          if (ag?.workspace_id && !ag.parent_agent_id) {
+            const wsKey = workspaceScopeKey(hostId, ag.workspace_id);
+            if (nextLastByWs[wsKey] !== agentId) {
+              nextLastByWs = { ...nextLastByWs, [wsKey]: agentId };
+            }
+          }
+          const nextDir = transitionDirection ?? null;
           return {
             ...scoped,
             activeView: "workspace",
@@ -1657,6 +1677,9 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             selectedWorkspaceCwd: nextCwd,
             selectedDiffPath: null,
             archivedThreads: nextArchived,
+            lastSelectedAgentByWorkspace: nextLastByWs,
+            stageTransitionDirection: nextDir,
+            stageTransitionNonce: nextDir ? s.stageTransitionNonce + 1 : s.stageTransitionNonce,
           };
         },
         true,
@@ -1938,8 +1961,30 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     },
 
 
-    renameThread(hostId: string, agentId: string, newTitle: string): void {
+    renameThread(
+      hostId: string,
+      agentId: string,
+      newTitle: string,
+      opts?: { resetToAuto?: boolean },
+    ): void {
       const tKey = threadScopeKey(hostId, agentId);
+      if (opts?.resetToAuto) {
+        setState(
+          (s) => {
+            if (!(tKey in s.threadCustomTitles)) return s;
+            const nextTitles = { ...s.threadCustomTitles };
+            delete nextTitles[tKey];
+            return { ...s, threadCustomTitles: nextTitles };
+          },
+          true,
+        );
+        void orbitIpc.updateAgent({
+          hostId,
+          agentId,
+          labels: { "orbit.title_locked": "0" },
+        });
+        return;
+      }
       const trimmed = newTitle.trim();
       const originalTitle =
         getState().hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId)?.title ?? "";
@@ -3073,6 +3118,119 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     },
 
 
+    openWorkspaceDirectory(): void {
+      const snap = getState();
+      if (
+        snap.activeView !== "workspace" ||
+        snap.workspacePanel !== "conversation" ||
+        snap.isDraftNewSession ||
+        !snap.selectedHostId ||
+        !snap.selectedAgentId
+      ) {
+        return;
+      }
+      setState(
+        (s) => ({
+          ...s,
+          workspaceDirectoryOpenNonce: s.workspaceDirectoryOpenNonce + 1,
+        }),
+        false,
+      );
+    },
+
+
+    openWorkspacePrimarySession(hostId: string, workspaceId: string, fallbackCwd?: string): void {
+      const snap = getState();
+      const detail = snap.hostDetails[hostId] ?? null;
+      const sidebarConvs = snap.sidebarView?.projects
+        .filter((p) => p.host_id === hostId)
+        .flatMap((p) => p.conversations);
+      const runningParentThreadKeys = buildRunningParentThreadKeys(
+        snap.hostDetails,
+        snap.archivedThreads,
+        snap.stageRunningSubagentMeta,
+      );
+      const model = resolveWorkspaceDirectoryModel({
+        hostId,
+        workspaceId,
+        hostDetail: detail,
+        sidebarConversations: sidebarConvs,
+        archivedThreads: snap.archivedThreads,
+        threadCustomTitles: snap.threadCustomTitles,
+        sidebarProjectSort: snap.sidebarProjectSort,
+        threadManualOrder: snap.threadManualOrder,
+        runningParentThreadKeys,
+        workspacePanel: snap.workspacePanel,
+        isDraftNewSession: snap.isDraftNewSession,
+        selectedHostId: snap.selectedHostId,
+        selectedAgentId: snap.selectedAgentId,
+      });
+      const wsKey = workspaceScopeKey(hostId, workspaceId);
+      const targetId = resolveWorkspaceEntryAgentId(
+        model.members,
+        snap.lastSelectedAgentByWorkspace[wsKey],
+      );
+      if (targetId) {
+        ctx.actions.selectAgent(hostId, targetId);
+      } else {
+        ctx.actions.startNewThreadDraft(
+          hostId,
+          fallbackCwd || model.workspace?.cwd || undefined,
+          undefined,
+          undefined,
+          workspaceId,
+        );
+      }
+    },
+
+
+    stepWorkspaceSession(direction: -1 | 1): boolean {
+      const snap = getState();
+      if (
+        snap.activeView !== "workspace" ||
+        snap.workspacePanel !== "conversation" ||
+        snap.isDraftNewSession ||
+        !snap.selectedHostId ||
+        !snap.selectedAgentId
+      ) {
+        return false;
+      }
+      const hostId = snap.selectedHostId;
+      const detail = snap.hostDetails[hostId] ?? null;
+      const activeAgent = detail?.agents.find((a) => a.agent_id === snap.selectedAgentId);
+      if (!activeAgent || !activeAgent.workspace_id || activeAgent.parent_agent_id) {
+        return false;
+      }
+      const sidebarConvs = snap.sidebarView?.projects
+        .filter((p) => p.host_id === hostId)
+        .flatMap((p) => p.conversations);
+      const runningParentThreadKeys = buildRunningParentThreadKeys(
+        snap.hostDetails,
+        snap.archivedThreads,
+        snap.stageRunningSubagentMeta,
+      );
+      const model = resolveWorkspaceDirectoryModel({
+        hostId,
+        workspaceId: activeAgent.workspace_id,
+        hostDetail: detail,
+        sidebarConversations: sidebarConvs,
+        archivedThreads: snap.archivedThreads,
+        threadCustomTitles: snap.threadCustomTitles,
+        sidebarProjectSort: snap.sidebarProjectSort,
+        threadManualOrder: snap.threadManualOrder,
+        runningParentThreadKeys,
+        workspacePanel: snap.workspacePanel,
+        isDraftNewSession: snap.isDraftNewSession,
+        selectedHostId: snap.selectedHostId,
+        selectedAgentId: snap.selectedAgentId,
+      });
+      const target = resolveAdjacentWorkspaceMember(model.members, snap.selectedAgentId, direction);
+      if (!target) return false;
+      ctx.actions.selectAgent(hostId, target.agent.agent_id, null, direction > 0 ? "next" : "prev");
+      return true;
+    },
+
+
     updateViewportWidth(viewportWidth: number): void {
       const nextCompact = getState().isCompactViewport
         ? viewportWidth < COMPACT_VIEWPORT_EXPAND_PX
@@ -3566,7 +3724,8 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
 
     toggleWorkspaceCollapsed(workspaceId: string): void {
-      const nextCollapsed = !getState().collapsedWorkspaceIds[workspaceId];
+      const isCurrentlyCollapsed = getState().collapsedWorkspaceIds[workspaceId] !== false;
+      const nextCollapsed = !isCurrentlyCollapsed;
       setState(
         (s) => ({
           ...s,

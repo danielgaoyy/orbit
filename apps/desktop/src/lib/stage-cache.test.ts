@@ -415,15 +415,15 @@ describe("computeSubagentTurnsFingerprint", () => {
   });
 });
 
-describe("upsertSubagentSidePanelTab (multi-subagent tabs)", () => {
+describe("upsertSubagentSidePanelTab (single Crew slot per parent session)", () => {
   type TestSidePanelTab = StageCachePinTab & { id: string; title: string };
 
-  it("opens distinct tabs for Subagent A and Subagent B without overwriting A, and focuses A without duplicating on re-open", () => {
+  it("consolidates sibling subagents into one reusable Crew tab per parent and upgrades late IDs in place", () => {
     const initialTabs: TestSidePanelTab[] = [
       { id: "tab:review", kind: "review", title: "Review" },
     ];
 
-    // 1. Open provider-native Subagent A
+    // 1. Open provider-native Subagent A -> creates single stable Crew tab for parent-1
     const specA = {
       callId: "call-a",
       role: "Codebase Researcher",
@@ -436,11 +436,11 @@ describe("upsertSubagentSidePanelTab (multi-subagent tabs)", () => {
     };
     const res1 = upsertSubagentSidePanelTab(initialTabs, specA);
     assert.equal(res1.created, true);
-    assert.equal(res1.activeTabId, resolveSubagentTabId(specA));
-    assert.equal(res1.activeTabId, "tab:subagent:provider:host-1:parent-1:prov-sub-a");
+    assert.equal(res1.activeTabId, "tab:subagent:crew:host-1:parent-1");
     assert.equal(res1.tabs.length, 2);
+    assert.equal(resolveSubagentTabId(specA), "tab:subagent:provider:host-1:parent-1:prov-sub-a");
 
-    // 2. Open managed child Subagent B -> appends 2nd distinct subagent tab without overwriting A
+    // 2. Open managed child Subagent B under the SAME parent -> reuses the single Crew slot in place
     const specB = {
       callId: "call-b",
       role: "Rust Core Engineer",
@@ -452,13 +452,13 @@ describe("upsertSubagentSidePanelTab (multi-subagent tabs)", () => {
       effectiveProviderSubagentId: null,
     };
     const res2 = upsertSubagentSidePanelTab(res1.tabs, specB);
-    assert.equal(res2.created, true);
-    assert.equal(res2.activeTabId, "tab:subagent:agent:host-2:child-agent-b");
-    assert.equal(res2.tabs.length, 3);
-    assert.equal(res2.tabs[1].id, res1.activeTabId);
-    assert.equal(res2.tabs[2].id, res2.activeTabId);
+    assert.equal(res2.created, false);
+    assert.equal(res2.activeTabId, "tab:subagent:crew:host-1:parent-1");
+    assert.equal(res2.tabs.length, 2);
+    assert.equal(res2.tabs[1].childAgentId, "child-agent-b");
+    assert.equal(res2.tabs[1].title, "Rust Core Engineer");
 
-    // 3. Re-opening Subagent A focuses A and updates metadata in place without creating a 3rd subagent tab
+    // 3. Switching back to Subagent A updates the Crew slot in place with updated metadata
     const res3 = upsertSubagentSidePanelTab(res2.tabs, {
       ...specA,
       role: "Codebase Researcher (Updated)",
@@ -466,55 +466,57 @@ describe("upsertSubagentSidePanelTab (multi-subagent tabs)", () => {
     });
     assert.equal(res3.created, false);
     assert.equal(res3.activeTabId, res1.activeTabId);
-    assert.equal(res3.tabs.length, 3);
+    assert.equal(res3.tabs.length, 2);
     assert.equal(res3.tabs[1].title, "Codebase Researcher (Updated)");
     assert.equal(res3.tabs[1].subagentPrompt, "Audit parser & tests");
+    assert.equal(res3.tabs[1].providerSubagentId, "prov-sub-a");
+    assert.equal(res3.tabs[1].childAgentId, null);
 
-    // 4. Fallback callId-only subagent gets a distinct call-scoped tab
+    // 4. Fallback callId-only subagent in a DIFFERENT parent gets its own parent-scoped Crew slot
     const res4 = upsertSubagentSidePanelTab(res3.tabs, {
       callId: "call-c",
       role: "Quick Helper",
       promptPreview: "Summarize diff",
       tabHostId: "host-1",
       parentHostId: "host-1",
-      parentAgentId: "parent-1",
+      parentAgentId: "parent-2",
       effectiveChildAgentId: null,
       effectiveProviderSubagentId: null,
     });
     assert.equal(res4.created, true);
-    assert.equal(res4.activeTabId, "tab:subagent:call:call-c");
-    assert.equal(res4.tabs.length, 4);
+    assert.equal(res4.activeTabId, "tab:subagent:crew:host-1:parent-2");
+    assert.equal(res4.tabs.length, 3);
 
-    // 5. Late ID binding for call-c upgrades the fallback tab in place without duplicating it
+    // 5. Late ID binding for call-c upgrades the slot in place without duplicating it
     const res5 = upsertSubagentSidePanelTab(res4.tabs, {
       callId: "call-c",
       role: "Quick Helper",
       promptPreview: "Summarize diff",
       tabHostId: "host-1",
       parentHostId: "host-1",
-      parentAgentId: "parent-1",
+      parentAgentId: "parent-2",
       effectiveChildAgentId: null,
       effectiveProviderSubagentId: "prov-sub-c",
     });
     assert.equal(res5.created, false);
-    assert.equal(res5.tabs.length, 4);
-    assert.equal(res5.activeTabId, "tab:subagent:call:call-c");
-    assert.equal(res5.tabs[3].providerSubagentId, "prov-sub-c");
+    assert.equal(res5.tabs.length, 3);
+    assert.equal(res5.activeTabId, "tab:subagent:crew:host-1:parent-2");
+    assert.equal(res5.tabs[2].providerSubagentId, "prov-sub-c");
 
-    // Subsequent open by bound providerSubagentId matches upgraded tab with zero duplicates
+    // Subsequent open by bound providerSubagentId matches upgraded slot with zero duplicates
     const res6 = upsertSubagentSidePanelTab(res5.tabs, {
       callId: "provider:prov-sub-c",
       role: "Quick Helper",
       promptPreview: "Summarize diff",
       tabHostId: "host-1",
       parentHostId: "host-1",
-      parentAgentId: "parent-1",
+      parentAgentId: "parent-2",
       effectiveChildAgentId: null,
       effectiveProviderSubagentId: "prov-sub-c",
     });
     assert.equal(res6.created, false);
-    assert.equal(res6.tabs.length, 4);
-    assert.equal(res6.activeTabId, "tab:subagent:call:call-c");
+    assert.equal(res6.tabs.length, 3);
+    assert.equal(res6.activeTabId, "tab:subagent:crew:host-1:parent-2");
   });
 });
 

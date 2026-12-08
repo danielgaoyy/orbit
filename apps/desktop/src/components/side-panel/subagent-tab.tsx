@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, ChevronRight, GitBranch } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, GitBranch } from "lucide-react";
 import {
   ConversationViewport,
   useViewportAnchorHold,
@@ -29,6 +29,7 @@ import { Button } from "@/components/ui/button";
 import { ContextBanner } from "@/components/ui/context-banner";
 import { IconButton } from "@/components/ui/icon-button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
+import { Popover, PopoverContent, PopoverTrigger, SimpleTooltip } from "@/components/ui/overlays";
 import { ProviderIcon } from "@/components/ui/provider-icons";
 import { SubagentAvatar } from "@/components/ui/subagent-avatar";
 import {
@@ -626,9 +627,48 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
   );
   const effortLabelText = runtimeDisplay.effort ? formatEffortLabel(runtimeDisplay.effort, t) : null;
   const worktreeBranch = childAgent?.worktree_branch ?? null;
-  // For multi-level subagent trees (depth >= 2), expose clickable parent crumbs without repeating
-  // the current subagent's own title (already shown in the tab strip directly above).
-  const ancestorCrumbs = ancestorLineage.length > 2 ? ancestorLineage.slice(0, -1) : [];
+  // Direct parent shortcut for nested subagents (`depth >= 2`); full lineage & worktree/host metadata
+  // live on-demand inside the compact details popover so the 32px header stays calm and uncluttered.
+  const directParentStep =
+    ancestorLineage.length > 2 ? ancestorLineage[ancestorLineage.length - 2] : null;
+  const directParentIndex = ancestorLineage.length > 2 ? ancestorLineage.length - 2 : -1;
+  const [detailsOpen, setDetailsOpen] = useState(false);
+
+  const currentSiblingIdx = useMemo(() => {
+    if (!currentPeer || siblings.length === 0) return -1;
+    return siblings.findIndex((sa) => sa.key === currentPeer.key);
+  }, [currentPeer, siblings]);
+
+  const handleSelectSibling = useCallback(
+    (sa: ResolvedSubagentItem) => {
+      setDetailsOpen(false);
+      orbitActions.openSubagentTab({
+        callId: sa.callId,
+        role: sa.title,
+        promptPreview: sa.promptPreview,
+        childAgentId: sa.childAgentId,
+        childHostId: sa.childHostId || undefined,
+        parentHostId: parentHostId || undefined,
+        providerSubagentId: sa.providerSubagentId,
+        parentAgentId: parentAgentId || undefined,
+      });
+    },
+    [parentHostId, parentAgentId],
+  );
+
+  const stepSibling = useCallback(
+    (delta: -1 | 1) => {
+      if (siblings.length < 2 || currentSiblingIdx < 0) return;
+      const nextIdx = currentSiblingIdx + delta;
+      if (nextIdx < 0 || nextIdx >= siblings.length) return;
+      handleSelectSibling(siblings[nextIdx]);
+    },
+    [siblings, currentSiblingIdx, handleSelectSibling],
+  );
+
+  const hasPopoverDetails = Boolean(
+    ancestorLineage.length > 1 || worktreeBranch || remoteHostName || siblings.length > 1,
+  );
   const statusLabelText = formatAgentListItemStatusLabel(status, t);
   // Top-level standalone/root workers opened from Personal Agent Briefing can be focused in
   // the main stage, whereas child subagents live exclusively in the Right Side Panel.
@@ -662,95 +702,273 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
     <div className="orbit-stage-enter bg-surface-base flex min-h-0 flex-1 flex-col overflow-hidden">
       <div
         data-slot="subagent-context-header"
-        className="border-border-subtle bg-surface-base flex h-[32px] shrink-0 items-center justify-between gap-3 overflow-hidden border-b px-4 text-[11px] select-none"
+        className="border-border-subtle bg-surface-base flex h-[32px] shrink-0 items-center justify-between gap-2 overflow-hidden border-b px-3 text-[11px] select-none"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-          {ancestorCrumbs.length > 0 && (
-            <>
-              <nav
-                aria-label={t("overview.subagentLineageAria")}
-                className="flex min-w-0 shrink items-center gap-0.5 overflow-hidden text-ink-tertiary"
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+          {directParentStep && directParentIndex >= 0 && (
+            <SimpleTooltip label={t("nav.backToParent", { title: directParentStep.title })} side="bottom">
+              <button
+                type="button"
+                aria-label={t("nav.backToParent", { title: directParentStep.title })}
+                onClick={() => handleOpenLineageStep(directParentStep, directParentIndex)}
+                className="text-ink-muted hover:text-ink-primary hover:bg-accent inline-flex size-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] transition-colors"
               >
-                {ancestorCrumbs.map((step, idx) => (
-                  <span
-                    key={`${step.host_id}::${step.agent_id}`}
-                    className="inline-flex min-w-0 shrink items-center gap-0.5"
-                  >
-                    {idx > 0 && (
-                      <ChevronRight aria-hidden="true" className="text-ink-faint size-3 shrink-0" />
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleOpenLineageStep(step, idx)}
-                      title={step.host_name ? `${step.title} · ${step.host_name}` : step.title}
-                      className="max-w-[110px] shrink-0 cursor-pointer truncate rounded-[4px] px-1 py-0.5 text-ink-tertiary transition-colors hover:bg-accent/70 hover:text-ink-primary"
-                    >
-                      {step.title}
-                    </button>
-                  </span>
-                ))}
-              </nav>
-              <span aria-hidden="true" className="bg-border-subtle mx-0.5 h-3 w-px shrink-0" />
-            </>
+                <ChevronLeft className="size-[13px] stroke-[1.9]" />
+              </button>
+            </SimpleTooltip>
           )}
 
           {(effectiveProvider || runtimeDisplay.agentLabel || runtimeDisplay.modelLabel || effortLabelText) && (
-            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-              {effectiveProvider && (
-                <ProviderIcon
-                  provider={effectiveProvider}
-                  className="size-[13px] shrink-0 opacity-85"
-                />
-              )}
-              {runtimeDisplay.agentLabel && (
-                <span className="text-ink-primary shrink-0 font-medium">
-                  {runtimeDisplay.agentLabel}
-                </span>
-              )}
-              {(runtimeDisplay.modelLabel || effortLabelText) && (
-                <>
-                  {runtimeDisplay.agentLabel && (
-                    <span aria-hidden="true" className="text-ink-faint shrink-0">
-                      ·
-                    </span>
+            hasPopoverDetails ? (
+              <Popover open={detailsOpen} onOpenChange={setDetailsOpen}>
+                <SimpleTooltip label={t("nav.subagentDetailsAndLineage")} side="bottom">
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      data-slot="subagent-details-trigger"
+                      className={cn(
+                        "hover:bg-accent inline-flex h-[22px] min-w-0 max-w-full cursor-pointer items-center gap-1.5 overflow-hidden rounded-[6px] px-1.5 transition-colors",
+                        detailsOpen && "bg-accent",
+                      )}
+                    >
+                      {effectiveProvider && (
+                        <ProviderIcon
+                          provider={effectiveProvider}
+                          className="size-[13px] shrink-0 opacity-85"
+                        />
+                      )}
+                      {runtimeDisplay.agentLabel && (
+                        <span className="text-ink-primary shrink-0 font-medium">
+                          {runtimeDisplay.agentLabel}
+                        </span>
+                      )}
+                      {(runtimeDisplay.modelLabel || effortLabelText) && (
+                        <>
+                          {runtimeDisplay.agentLabel && (
+                            <span aria-hidden="true" className="text-ink-faint shrink-0">
+                              ·
+                            </span>
+                          )}
+                          <span className="flex min-w-0 items-center gap-1 overflow-hidden">
+                            {runtimeDisplay.modelLabel && (
+                              <span
+                                title={runtimeDisplay.rawModel ?? runtimeDisplay.modelLabel}
+                                className="text-ink-secondary min-w-0 truncate"
+                              >
+                                {runtimeDisplay.modelLabel}
+                              </span>
+                            )}
+                            {effortLabelText && (
+                              <span className="text-ink-muted shrink-0">
+                                {effortLabelText}
+                              </span>
+                            )}
+                          </span>
+                        </>
+                      )}
+                      <ChevronDown
+                        className={cn(
+                          "text-ink-faint size-[11px] shrink-0 transition-transform duration-150",
+                          detailsOpen && "rotate-180",
+                        )}
+                      />
+                    </button>
+                  </PopoverTrigger>
+                </SimpleTooltip>
+                <PopoverContent
+                  align="start"
+                  side="bottom"
+                  sideOffset={6}
+                  collisionPadding={12}
+                  className="floating-surface border-border-default flex w-[300px] max-h-[min(420px,65vh)] flex-col gap-2 overflow-y-auto rounded-xl border p-2.5 select-none"
+                >
+                  {ancestorLineage.length > 1 && (
+                    <div className="flex flex-col gap-1">
+                      <div className="text-ink-faint px-1 text-[11px] font-medium">
+                        {t("nav.lineage")}
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        {ancestorLineage.map((step, idx) => {
+                          const isSelf = idx === ancestorLineage.length - 1;
+                          return (
+                            <button
+                              key={`${step.host_id}::${step.agent_id}`}
+                              type="button"
+                              disabled={isSelf}
+                              onClick={() => {
+                                setDetailsOpen(false);
+                                handleOpenLineageStep(step, idx);
+                              }}
+                              style={{ paddingLeft: `${8 + Math.min(idx, 4) * 12}px` }}
+                              className={cn(
+                                "flex h-[26px] w-full items-center gap-1.5 rounded-[6px] pr-2 text-left text-[12px] transition-colors",
+                                isSelf
+                                  ? "bg-accent text-ink-primary font-medium"
+                                  : "text-ink-secondary hover:bg-accent/60 hover:text-ink-primary cursor-pointer",
+                              )}
+                            >
+                              {idx > 0 && (
+                                <ChevronRight aria-hidden="true" className="text-ink-faint size-3 shrink-0" />
+                              )}
+                              <span className="min-w-0 flex-1 truncate">{step.title}</span>
+                              {step.host_name && (
+                                <span className="text-ink-faint shrink-0 text-[10.5px]">
+                                  {step.host_name}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   )}
-                  <span className="flex min-w-0 items-center gap-1 overflow-hidden">
-                    {runtimeDisplay.modelLabel && (
-                      <span
-                        title={runtimeDisplay.rawModel ?? runtimeDisplay.modelLabel}
-                        className="text-ink-secondary min-w-0 truncate"
-                      >
-                        {runtimeDisplay.modelLabel}
-                      </span>
-                    )}
-                    {effortLabelText && (
-                      <span className="text-ink-muted shrink-0">
-                        {effortLabelText}
-                      </span>
-                    )}
+
+                  {(worktreeBranch || remoteHostName) && (
+                    <div className="border-border-subtle flex flex-wrap items-center gap-1.5 border-t pt-2">
+                      {worktreeBranch && (
+                        <span
+                          title={worktreeBranch}
+                          className="bg-surface-recessed text-ink-tertiary inline-flex max-w-full items-center gap-1 rounded-[5px] px-1.5 py-0.5 font-mono text-[10.5px] leading-none"
+                        >
+                          <GitBranch className="size-[10px] shrink-0 opacity-75" />
+                          <span className="truncate">{worktreeBranch}</span>
+                        </span>
+                      )}
+                      {remoteHostName && (
+                        <span
+                          title={remoteHostName}
+                          className="bg-surface-recessed text-ink-tertiary border-border-subtle max-w-full truncate rounded-[5px] border px-1.5 py-0.5 text-[10.5px] leading-none"
+                        >
+                          {remoteHostName}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {siblings.length > 1 && (
+                    <div className="border-border-subtle flex flex-col gap-1 border-t pt-2">
+                      <div className="text-ink-faint px-1 text-[11px] font-medium">
+                        {t("nav.siblingsInSession")}
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        {siblings.map((sa) => {
+                          const isCur = currentPeer?.key === sa.key;
+                          return (
+                            <button
+                              key={sa.key}
+                              type="button"
+                              onClick={() => handleSelectSibling(sa)}
+                              className={cn(
+                                "flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-1.5 text-left text-[12px] transition-colors",
+                                isCur
+                                  ? "bg-accent text-ink-primary font-medium"
+                                  : "text-ink-secondary hover:bg-accent/60 hover:text-ink-primary",
+                              )}
+                            >
+                              <span className="flex min-w-0 items-center gap-2">
+                                <SubagentAvatar
+                                  character={sa.character}
+                                  seedKey={sa.childAgentId || sa.providerSubagentId || sa.callId || sa.key}
+                                  status={sa.status}
+                                  size="xs"
+                                />
+                                <span className="min-w-0 truncate">{sa.title}</span>
+                              </span>
+                              {isCur && <Check className="text-ink-primary size-[12px] shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </PopoverContent>
+              </Popover>
+            ) : (
+              <div className="flex min-w-0 items-center gap-1.5 overflow-hidden px-1">
+                {effectiveProvider && (
+                  <ProviderIcon
+                    provider={effectiveProvider}
+                    className="size-[13px] shrink-0 opacity-85"
+                  />
+                )}
+                {runtimeDisplay.agentLabel && (
+                  <span className="text-ink-primary shrink-0 font-medium">
+                    {runtimeDisplay.agentLabel}
                   </span>
-                </>
-              )}
+                )}
+                {(runtimeDisplay.modelLabel || effortLabelText) && (
+                  <>
+                    {runtimeDisplay.agentLabel && (
+                      <span aria-hidden="true" className="text-ink-faint shrink-0">
+                        ·
+                      </span>
+                    )}
+                    <span className="flex min-w-0 items-center gap-1 overflow-hidden">
+                      {runtimeDisplay.modelLabel && (
+                        <span
+                          title={runtimeDisplay.rawModel ?? runtimeDisplay.modelLabel}
+                          className="text-ink-secondary min-w-0 truncate"
+                        >
+                          {runtimeDisplay.modelLabel}
+                        </span>
+                      )}
+                      {effortLabelText && (
+                        <span className="text-ink-muted shrink-0">
+                          {effortLabelText}
+                        </span>
+                      )}
+                    </span>
+                  </>
+                )}
+              </div>
+            )
+          )}
+
+          {siblings.length > 1 && currentSiblingIdx >= 0 && (
+            <div
+              data-slot="subagent-crew-stepper"
+              className="flex shrink-0 items-center gap-0.5 pl-0.5"
+            >
+              <SimpleTooltip label={t("nav.prevSubagent")} side="bottom">
+                <button
+                  type="button"
+                  disabled={currentSiblingIdx <= 0}
+                  aria-label={t("nav.prevSubagent")}
+                  onClick={() => stepSibling(-1)}
+                  className={cn(
+                    "inline-flex size-[18px] items-center justify-center rounded-[4px] transition-colors",
+                    currentSiblingIdx > 0
+                      ? "text-ink-muted hover:text-ink-primary hover:bg-accent cursor-pointer"
+                      : "text-ink-faint/40 cursor-default",
+                  )}
+                >
+                  <ChevronLeft className="size-[11.5px]" />
+                </button>
+              </SimpleTooltip>
+              <button
+                type="button"
+                onClick={() => setDetailsOpen(true)}
+                className="text-ink-muted hover:text-ink-primary cursor-pointer px-0.5 font-mono text-[10.5px] leading-none tabular-nums"
+              >
+                {currentSiblingIdx + 1}/{siblings.length}
+              </button>
+              <SimpleTooltip label={t("nav.nextSubagent")} side="bottom">
+                <button
+                  type="button"
+                  disabled={currentSiblingIdx >= siblings.length - 1}
+                  aria-label={t("nav.nextSubagent")}
+                  onClick={() => stepSibling(1)}
+                  className={cn(
+                    "inline-flex size-[18px] items-center justify-center rounded-[4px] transition-colors",
+                    currentSiblingIdx < siblings.length - 1
+                      ? "text-ink-muted hover:text-ink-primary hover:bg-accent cursor-pointer"
+                      : "text-ink-faint/40 cursor-default",
+                  )}
+                >
+                  <ChevronRight className="size-[11.5px]" />
+                </button>
+              </SimpleTooltip>
             </div>
-          )}
-
-          {worktreeBranch && (
-            <span
-              title={worktreeBranch}
-              className="bg-surface-recessed text-ink-tertiary inline-flex max-w-[120px] shrink-0 items-center gap-1 rounded-[5px] px-1.5 py-0.5 font-mono text-[10.5px] leading-none"
-            >
-              <GitBranch className="size-[10px] shrink-0 opacity-75" />
-              <span className="truncate">{worktreeBranch}</span>
-            </span>
-          )}
-
-          {remoteHostName && (
-            <span
-              title={remoteHostName}
-              className="bg-surface-recessed text-ink-tertiary border-border-subtle max-w-[110px] shrink-0 truncate rounded-[5px] border px-1.5 py-0.5 text-[10.5px] leading-none"
-            >
-              {remoteHostName}
-            </span>
           )}
         </div>
 

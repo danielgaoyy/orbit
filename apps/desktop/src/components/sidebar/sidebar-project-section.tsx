@@ -1,7 +1,8 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlarmClock,
   AlertTriangle,
+  ChevronDown,
   ChevronRight,
   Folder,
   FolderOpen,
@@ -24,6 +25,11 @@ import {
 import { isLocalHostCard } from "@/lib/projects";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { useI18n } from "@/lib/i18n";
+import {
+  resolveEffectiveSessionTitle,
+  resolveWorkspaceDirectoryModel,
+} from "@/lib/workspace-navigation";
+import { WorkspaceSessionDirectoryContent } from "@/components/layout/workspace-session-directory";
 import { SidebarConversationRow } from "@/components/sidebar/sidebar-conversation-row";
 import {
   MAX_VISIBLE_CONVERSATIONS_PER_PROJECT,
@@ -44,9 +50,9 @@ import {
 } from "@/components/sidebar/use-sidebar-drag";
 import { IconButton } from "@/components/ui/icon-button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
-import { SimpleTooltip } from "@/components/ui/overlays";
+import { Popover, PopoverContent, PopoverTrigger, SimpleTooltip } from "@/components/ui/overlays";
 import { HostStatusIndicator } from "@/components/ui/status-indicator";
-import { orbitActions, threadScopeKey } from "@/state/orbit-store";
+import { orbitActions, threadScopeKey, useOrbitSelector } from "@/state/orbit-store";
 import type { WorkspacePanelMode } from "@/state/store-types";
 import { cn } from "@/lib/utils";
 
@@ -178,24 +184,99 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
   };
 
   const wsCollapsed = ws.wsCollapsed;
-  const wsHasRunning = ws.visiblePeers.some((c) => {
-    const hasSub =
-      Boolean(c.agent.has_running_subagents) ||
-      runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id));
-    return isAgentForegroundRunning(c.agent) || isAgentAsyncWorkRunning(c.agent, hasSub);
-  });
-  const wsHasUnread = ws.visiblePeers.some((c) =>
-    isSidebarConversationUnread(c, {
+  const hostDetail = useOrbitSelector((s) => s.hostDetails[proj.host_id] ?? null);
+  const archivedThreads = useOrbitSelector((s) => s.archivedThreads);
+  const sidebarProjectSort = useOrbitSelector((s) => s.sidebarProjectSort);
+  const threadManualOrder = useOrbitSelector((s) => s.threadManualOrder);
+
+  const [peekOpen, setPeekOpen] = useState(false);
+  const hoverOpenTimerRef = useRef<number | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+
+  const clearHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearHoverTimers(), [clearHoverTimers]);
+
+  const scheduleHoverOpen = useCallback(
+    (e: React.PointerEvent) => {
+      if (e.pointerType !== "mouse") return;
+      clearHoverTimers();
+      hoverOpenTimerRef.current = window.setTimeout(() => {
+        setPeekOpen(true);
+        hoverOpenTimerRef.current = null;
+      }, 220);
+    },
+    [clearHoverTimers],
+  );
+
+  const scheduleHoverClose = useCallback(() => {
+    clearHoverTimers();
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      setPeekOpen(false);
+      hoverCloseTimerRef.current = null;
+    }, 180);
+  }, [clearHoverTimers]);
+
+  // Complete undeduplicated member directory for this workspace (counts & preview always match TopBar)
+  const directoryModel = useMemo(
+    () =>
+      resolveWorkspaceDirectoryModel({
+        hostId: proj.host_id,
+        workspaceId: ws.workspace_id,
+        hostDetail,
+        sidebarConversations: ws.allPeers,
+        archivedThreads,
+        threadCustomTitles,
+        sidebarProjectSort,
+        threadManualOrder,
+        runningParentThreadKeys,
+        workspacePanel,
+        isDraftNewSession,
+        selectedHostId,
+        selectedAgentId,
+      }),
+    [
+      proj.host_id,
+      ws.workspace_id,
+      ws.allPeers,
+      hostDetail,
+      archivedThreads,
+      threadCustomTitles,
+      sidebarProjectSort,
+      threadManualOrder,
+      runningParentThreadKeys,
       workspacePanel,
       isDraftNewSession,
       selectedHostId,
       selectedAgentId,
-      hasRunningSubagents:
-        Boolean(c.agent.has_running_subagents) ||
-        runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id)),
-    }),
+    ],
   );
-  const wsHasTimer = ws.visiblePeers.some((c) => isAgentTimerWaiting(c.agent));
+
+  const totalMembers = directoryModel.totalCount;
+  const isWorkspaceSelected =
+    workspacePanel === "conversation" &&
+    !isDraftNewSession &&
+    selectedHostId === proj.host_id &&
+    directoryModel.activeIndex >= 0;
+  const soleMember = totalMembers === 1 ? directoryModel.members[0] : null;
+  const soleMemberSubtitle =
+    soleMember &&
+    soleMember.effectiveTitle.trim().toLowerCase() !== ws.title.trim().toLowerCase()
+      ? resolveEffectiveSessionTitle(
+          soleMember.agent,
+          threadCustomTitles[threadScopeKey(proj.host_id, soleMember.agent.agent_id)],
+        )
+      : null;
+
   const isDropHover = dragOverDropId === `ws:${ws.workspace_id}`;
   const setWorkspaceHeaderRef = useCallback(
     (el: HTMLDivElement | null) => {
@@ -207,12 +288,14 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
   return (
     <div
       className={cn(
-        "space-y-0.5 rounded-[8px] transition-colors",
+        "@container flex flex-col gap-0.5 rounded-[8px] transition-colors",
         isDropHover && "bg-signal-info-bg/70 ring-signal-info-border ring-1",
       )}
     >
       <div
         ref={setWorkspaceHeaderRef}
+        data-slot="sidebar-workspace-row"
+        data-workspace-collapsed={wsCollapsed ? "true" : "false"}
         onContextMenu={(e) => {
           if (isRenamingThisWs) return;
           e.preventDefault();
@@ -228,7 +311,12 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
             },
           });
         }}
-        className="group/ws hover:bg-accent/55 flex h-[28px] items-center justify-between gap-1 rounded-[8px] pr-2 pl-[20px] transition-colors"
+        className={cn(
+          "group/ws flex h-[30px] items-center justify-between gap-1 rounded-[8px] pr-1.5 pl-[18px] transition-colors",
+          wsCollapsed && isWorkspaceSelected
+            ? "bg-accent text-ink-primary font-medium"
+            : "hover:bg-accent/55",
+        )}
       >
         {isRenamingThisWs ? (
           <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -258,97 +346,185 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
           <button
             type="button"
             title={ws.mission_goal ? `${ws.title}\n${ws.mission_goal}` : ws.title}
-            onClick={() => orbitActions.toggleWorkspaceCollapsed(ws.workspace_id)}
+            onClick={() => {
+              clearHoverTimers();
+              setPeekOpen(false);
+              orbitActions.openWorkspacePrimarySession(
+                proj.host_id,
+                ws.workspace_id,
+                ws.cwd || proj.primary_cwd,
+              );
+            }}
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
           >
-            <span className="text-ink-muted relative inline-flex h-[16px] w-[16px] shrink-0 items-center justify-center">
-              <Layers className="size-[13.5px] stroke-[1.7] transition-opacity duration-150 group-hover/ws:opacity-0" />
-              <ChevronRight
-                className={cn(
-                  "absolute size-[13px] opacity-0 transition-[rotate,opacity] duration-150 ease-[var(--ease-panel)] group-hover/ws:opacity-90",
-                  !wsCollapsed && "rotate-90",
-                )}
-              />
+            <span
+              className={cn(
+                "inline-flex size-[16px] shrink-0 items-center justify-center",
+                wsCollapsed && isWorkspaceSelected ? "text-ink-primary" : "text-ink-muted",
+              )}
+            >
+              <Layers className="size-[13.5px] stroke-[1.7]" />
             </span>
-            <span className="text-ink-secondary group-hover/ws:text-ink-primary truncate text-[12.5px] font-medium transition-colors">
+            <span
+              className={cn(
+                "min-w-0 truncate text-[12.5px] transition-colors",
+                wsCollapsed && isWorkspaceSelected
+                  ? "text-ink-primary font-medium"
+                  : "text-ink-secondary group-hover/ws:text-ink-primary font-medium",
+              )}
+            >
               {ws.title}
             </span>
-            {ws.visiblePeers.length > 0 && (
-              <span
-                className={cn(
-                  "text-ink-faint shrink-0 text-[11px] tabular-nums transition-opacity duration-150 ease-[var(--ease-out-quart)]",
-                  wsMenuOpen
-                    ? "opacity-0"
-                    : "opacity-100 group-hover/ws:opacity-0 group-focus-within/ws:opacity-0 [@media(hover:none)]:opacity-0",
-                )}
-              >
-                {ws.visiblePeers.length}
+            {wsCollapsed && soleMemberSubtitle && (
+              <span className="text-ink-faint hidden min-w-0 flex-1 truncate text-[11.5px] font-normal @[220px]:inline">
+                · {soleMemberSubtitle}
               </span>
-            )}
-            {ws.has_conflict && (
-              <AlertTriangle className="text-signal-warning size-[11.5px] shrink-0" />
-            )}
-            {!ws.has_conflict && wsHasRunning && (
-              <OrbitSpinner size={11} className="text-ink-secondary shrink-0" />
-            )}
-            {!ws.has_conflict && !wsHasRunning && wsCollapsed && wsHasUnread && (
-              <span className="bg-signal-info size-[5.5px] shrink-0 rounded-full" />
-            )}
-            {!ws.has_conflict && !wsHasRunning && wsCollapsed && !wsHasUnread && wsHasTimer && (
-              <AlarmClock
-                aria-label={t("sidebar.timerArmed")}
-                className="text-ink-faint size-[11px] shrink-0 stroke-[1.7]"
-              />
             )}
           </button>
         )}
 
         {!isRenamingThisWs && (
-          <div
-            className={cn(
-              "flex shrink-0 items-center gap-0.5 transition-opacity duration-150 ease-[var(--ease-out-quart)]",
-              wsMenuOpen
-                ? "pointer-events-auto opacity-100"
-                : "pointer-events-none opacity-0 group-hover/ws:pointer-events-auto group-hover/ws:opacity-100 group-focus-within/ws:pointer-events-auto group-focus-within/ws:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
+          <div className="flex shrink-0 items-center gap-0.5">
+            {/* Resting priority signal + hover quick actions (`⋯`) */}
+            <div className="grid shrink-0 items-center justify-items-end">
+              <div
+                className={cn(
+                  "col-start-1 row-start-1 flex items-center gap-1 transition-opacity duration-150 ease-[var(--ease-out-quart)]",
+                  wsMenuOpen
+                    ? "pointer-events-none opacity-0"
+                    : "opacity-100 group-hover/ws:pointer-events-none group-hover/ws:opacity-0",
+                )}
+              >
+                {ws.has_conflict ? (
+                  <AlertTriangle className="text-signal-warning size-[11.5px] shrink-0" />
+                ) : directoryModel.awaitingCount > 0 ? (
+                  <span className="text-signal-warning inline-flex items-center gap-1 text-[11px] font-medium tabular-nums">
+                    <span className="bg-signal-warning size-[5.5px] shrink-0 rounded-full" />
+                    <span>{directoryModel.awaitingCount}</span>
+                  </span>
+                ) : directoryModel.errorCount > 0 ? (
+                  <span className="bg-signal-danger size-[5.5px] shrink-0 rounded-full" />
+                ) : directoryModel.runningCount > 0 ? (
+                  <span className="text-ink-secondary inline-flex items-center gap-1 text-[11px] tabular-nums">
+                    <OrbitSpinner size={10.5} className="text-ink-secondary shrink-0" />
+                    {directoryModel.runningCount > 1 && <span>{directoryModel.runningCount}</span>}
+                  </span>
+                ) : wsCollapsed && directoryModel.unreadCount > 0 ? (
+                  <span className="bg-signal-info size-[5.5px] shrink-0 rounded-full" />
+                ) : wsCollapsed && directoryModel.timerCount > 0 ? (
+                  <AlarmClock
+                    aria-label={t("sidebar.timerArmed")}
+                    className="text-ink-faint size-[11px] shrink-0 stroke-[1.7]"
+                  />
+                ) : null}
+              </div>
+
+              <div
+                className={cn(
+                  "col-start-1 row-start-1 flex items-center gap-0.5 transition-opacity duration-150 ease-[var(--ease-out-quart)]",
+                  wsMenuOpen
+                    ? "pointer-events-auto opacity-100"
+                    : "pointer-events-none opacity-0 group-hover/ws:pointer-events-auto group-hover/ws:opacity-100 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100",
+                )}
+              >
+                <IconButton
+                  size="xs"
+                  aria-label={t("sidebar.groupOptions", { group: ws.title })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const r = e.currentTarget.getBoundingClientRect();
+                    onOpenWsMenu({
+                      workspace: ws,
+                      project: proj,
+                      host,
+                      anchor: {
+                        left: r.left,
+                        top: r.top,
+                        width: r.width,
+                        height: r.height,
+                      },
+                    });
+                  }}
+                >
+                  <MoreHorizontal className="size-[13px]" />
+                </IconButton>
+              </div>
+            </div>
+
+            {/* Stationary trailing count/directory trigger (`12 ▾` or `+` when empty) */}
+            {totalMembers === 0 ? (
+              <IconButton
+                size="xs"
+                tooltip={t("sidebar.newConversationInTarget", { name: ws.title })}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  orbitActions.startNewThreadDraft(
+                    proj.host_id,
+                    ws.cwd || proj.primary_cwd,
+                    undefined,
+                    undefined,
+                    ws.workspace_id,
+                  );
+                }}
+              >
+                <Plus className="size-[13.5px] stroke-[1.85]" />
+              </IconButton>
+            ) : (
+              <Popover
+                open={peekOpen}
+                onOpenChange={(next) => {
+                  clearHoverTimers();
+                  setPeekOpen(next);
+                }}
+              >
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    data-slot="sidebar-workspace-directory-trigger"
+                    aria-label={t("nav.openDirectoryHint", { count: totalMembers })}
+                    title={t("nav.openDirectoryHint", { count: totalMembers })}
+                    onPointerEnter={scheduleHoverOpen}
+                    onPointerLeave={scheduleHoverClose}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      clearHoverTimers();
+                      setPeekOpen((v) => !v);
+                    }}
+                    className={cn(
+                      "text-ink-faint hover:text-ink-primary hover:bg-accent inline-flex h-[22px] min-w-[26px] shrink-0 cursor-pointer items-center justify-center gap-0.5 rounded-[6px] px-1 font-mono text-[11px] leading-none tabular-nums transition-colors",
+                      peekOpen && "bg-accent text-ink-primary",
+                    )}
+                  >
+                    <span>{totalMembers}</span>
+                    <ChevronDown
+                      className={cn(
+                        "size-[10.5px] opacity-65 transition-transform duration-150",
+                        peekOpen && "rotate-180",
+                      )}
+                    />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  side="right"
+                  align="start"
+                  sideOffset={8}
+                  collisionPadding={12}
+                  onPointerEnter={clearHoverTimers}
+                  onPointerLeave={scheduleHoverClose}
+                  className="floating-surface border-border-default w-[336px] overflow-hidden rounded-xl border p-0"
+                >
+                  <WorkspaceSessionDirectoryContent
+                    model={directoryModel}
+                    compact
+                    open={peekOpen}
+                    onClose={() => {
+                      clearHoverTimers();
+                      setPeekOpen(false);
+                    }}
+                  />
+                </PopoverContent>
+              </Popover>
             )}
-          >
-            <IconButton
-              size="xs"
-              aria-label={t("sidebar.groupOptions", { group: ws.title })}
-              onClick={(e) => {
-                e.stopPropagation();
-                const r = e.currentTarget.getBoundingClientRect();
-                onOpenWsMenu({
-                  workspace: ws,
-                  project: proj,
-                  host,
-                  anchor: {
-                    left: r.left,
-                    top: r.top,
-                    width: r.width,
-                    height: r.height,
-                  },
-                });
-              }}
-            >
-              <MoreHorizontal className="size-[13px]" />
-            </IconButton>
-            <IconButton
-              size="xs"
-              tooltip={t("sidebar.newConversationInTarget", { name: ws.title })}
-              onClick={(e) => {
-                e.stopPropagation();
-                orbitActions.startNewThreadDraft(
-                  proj.host_id,
-                  ws.cwd || proj.primary_cwd,
-                  undefined,
-                  undefined,
-                  ws.workspace_id,
-                );
-              }}
-            >
-              <Plus className="size-[13.5px] stroke-[1.85]" />
-            </IconButton>
           </div>
         )}
       </div>

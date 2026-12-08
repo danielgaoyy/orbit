@@ -37,6 +37,12 @@ export interface OpenSubagentTabSpec {
   effectiveProviderSubagentId: string | null;
 }
 
+export function resolveSubagentCrewTabId(spec: Pick<OpenSubagentTabSpec, "tabHostId" | "parentHostId" | "parentAgentId">): string {
+  const host = spec.parentHostId ?? spec.tabHostId ?? "local";
+  const parent = spec.parentAgentId ?? "root";
+  return `tab:subagent:crew:${host}:${parent}`;
+}
+
 export function resolveSubagentTabId(spec: OpenSubagentTabSpec): string {
   if (spec.effectiveChildAgentId) {
     return `tab:subagent:agent:${spec.tabHostId ?? "local"}:${spec.effectiveChildAgentId}`;
@@ -48,20 +54,23 @@ export function resolveSubagentTabId(spec: OpenSubagentTabSpec): string {
 }
 
 /**
- * Inserts a distinct subagent tab or updates & focuses the matching existing subagent tab in place
- * without overwriting other open subagent tabs.
+ * Consolidates subagent inspection for a parent session into a single reusable Crew slot
+ * (`kind === "subagent"`) so opening multiple subagents never floods the Side Panel tab strip.
+ * Preserves exact identity matches first (including legacy or manually pinned subagent tabs),
+ * then reuses the parent session's existing Crew tab in place with a stable tab ID.
  */
 export function upsertSubagentSidePanelTab<T extends StageCachePinTab & { id: string; title: string }>(
   tabs: readonly T[],
   spec: OpenSubagentTabSpec,
 ): { tabs: T[]; activeTabId: string; created: boolean } {
   const canonicalId = resolveSubagentTabId(spec);
+  const crewTabId = resolveSubagentCrewTabId(spec);
   const normalizedHostId = spec.tabHostId ?? undefined;
   const normalizedParentHostId = spec.parentHostId ?? undefined;
   const normalizedParentId = spec.parentAgentId ?? null;
   const normalizedCwd = spec.cwd;
 
-  const existingIdx = tabs.findIndex((t) => {
+  const exactIdx = tabs.findIndex((t) => {
     if (t.kind !== "subagent") return false;
     if (t.id === canonicalId) return true;
     if (
@@ -89,8 +98,20 @@ export function upsertSubagentSidePanelTab<T extends StageCachePinTab & { id: st
     return false;
   });
 
-  if (existingIdx >= 0) {
-    const existing = tabs[existingIdx];
+  const crewSlotIdx =
+    exactIdx >= 0
+      ? exactIdx
+      : tabs.findIndex((t) => {
+          if (t.kind !== "subagent") return false;
+          if (t.id === crewTabId) return true;
+          const tabParentHost = t.parentHostId ?? t.hostId ?? undefined;
+          const targetParentHost = normalizedParentHostId ?? normalizedHostId;
+          const tabParentAgent = t.parentAgentId ?? t.agentId ?? null;
+          return tabParentHost === targetParentHost && tabParentAgent === normalizedParentId;
+        });
+
+  if (crewSlotIdx >= 0) {
+    const existing = tabs[crewSlotIdx];
     const updated: T = {
       ...existing,
       title: spec.role || existing.title || "Subagent",
@@ -100,18 +121,18 @@ export function upsertSubagentSidePanelTab<T extends StageCachePinTab & { id: st
       ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
       subagentCallId: spec.callId || existing.subagentCallId,
       subagentRole: spec.role || existing.subagentRole,
-      subagentPrompt: spec.promptPreview || existing.subagentPrompt,
+      subagentPrompt: spec.promptPreview || "",
       childAgentId: spec.effectiveChildAgentId,
       providerSubagentId: spec.effectiveProviderSubagentId ?? null,
       parentAgentId: normalizedParentId,
     };
     const nextTabs = tabs.slice();
-    nextTabs[existingIdx] = updated;
+    nextTabs[crewSlotIdx] = updated;
     return { tabs: nextTabs, activeTabId: existing.id, created: false };
   }
 
   const newTab = {
-    id: canonicalId,
+    id: crewTabId,
     kind: "subagent",
     title: spec.role || "Subagent",
     hostId: normalizedHostId,
@@ -128,7 +149,7 @@ export function upsertSubagentSidePanelTab<T extends StageCachePinTab & { id: st
 
   return {
     tabs: [...tabs, newTab],
-    activeTabId: canonicalId,
+    activeTabId: crewTabId,
     created: true,
   };
 }

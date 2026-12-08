@@ -28,7 +28,6 @@ import { WorkspaceSidePanel } from "@/components/side-panel/workspace-side-panel
 import { FleetSidebar } from "@/components/sidebar/fleet-sidebar";
 import { RemoteFolderPickerDialog } from "@/components/sidebar/remote-folder-picker-dialog";
 import { StreamStage } from "@/components/stage/stream-stage";
-import { WorkspacePeerStrip } from "@/components/stage/workspace-peer-strip";
 import { IconButton } from "@/components/ui/icon-button";
 import { TooltipProvider } from "@/components/ui/overlays";
 import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary";
@@ -580,7 +579,6 @@ const WorkspaceShellLayout = memo(function WorkspaceShellLayout({
         >
           <TopBar />
           <ConnectionStatusBanner />
-          <WorkspacePeerStrip />
           <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             {workspacePanel === "automations" ? (
               <PanelErrorBoundary

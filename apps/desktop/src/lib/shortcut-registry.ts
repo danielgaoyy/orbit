@@ -10,6 +10,9 @@ export type ShortcutScope = "global" | "stage" | "approvals" | "panels" | "compo
 
 export type ShortcutActionId =
   | "command_palette"
+  | "open_workspace_directory"
+  | "prev_workspace_session"
+  | "next_workspace_session"
   | "find"
   | "sidebar_filter"
   | "open_settings"
@@ -51,6 +54,29 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
     groupKey: "settings.groupNavigation",
     labelKey: "settings.scCommandPalette",
     defaultChord: "Mod+K",
+  },
+  {
+    id: "open_workspace_directory",
+    scope: "global",
+    groupKey: "settings.groupNavigation",
+    labelKey: "settings.scWorkspaceDirectory",
+    defaultChord: "Mod+E",
+  },
+  {
+    id: "prev_workspace_session",
+    scope: "global",
+    groupKey: "settings.groupNavigation",
+    labelKey: "settings.scPrevWorkspaceSession",
+    defaultChord: "Mod+Alt+ArrowLeft",
+    altDefaultChord: "Ctrl+Shift+Tab",
+  },
+  {
+    id: "next_workspace_session",
+    scope: "global",
+    groupKey: "settings.groupNavigation",
+    labelKey: "settings.scNextWorkspaceSession",
+    defaultChord: "Mod+Alt+ArrowRight",
+    altDefaultChord: "Ctrl+Tab",
   },
   {
     id: "find",

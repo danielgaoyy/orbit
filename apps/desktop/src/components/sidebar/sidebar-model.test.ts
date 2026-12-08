@@ -194,10 +194,26 @@ describe("sidebar-model pure derivation & invariants", () => {
       ["a_flat"],
     );
 
-    // Cmd+1..9 order matches exact top-to-bottom visible sidebar sequence
-    const visible = collectVisibleSidebarThreads(baseInput);
+    // Curated workspaces default to a collapsed single row unless explicitly expanded (`false`),
+    // keeping full undeduplicated members in `allPeers` while skipping hidden rows in Cmd+1..9.
+    assert.equal(model.projectRenderModels[0].curatedWorkspaces[0].wsCollapsed, true);
     assert.deepEqual(
-      visible.map((v) => v.agentId),
+      model.projectRenderModels[0].curatedWorkspaces[0].allPeers.map((c) => c.agent.agent_id),
+      ["a_grp"],
+    );
+    const visibleDefault = collectVisibleSidebarThreads(baseInput);
+    assert.deepEqual(
+      visibleDefault.map((v) => v.agentId),
+      ["a_attn", "a_pin", "a_flat"],
+    );
+
+    // Explicitly expanding the workspace reveals its members and includes them in Cmd+1..9 order
+    const visibleExpanded = collectVisibleSidebarThreads({
+      ...baseInput,
+      collapsedWorkspaceIds: { ws_1: false },
+    });
+    assert.deepEqual(
+      visibleExpanded.map((v) => v.agentId),
       ["a_attn", "a_pin", "a_grp", "a_flat"],
     );
   });

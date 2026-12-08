@@ -485,9 +485,13 @@ export type SidebarWorkspaceRenderModel = NonNullable<
   SidebarProjectGroupView["workspaces"]
 >[number] & {
   threadScopeKey: string;
+  /** Complete undeduplicated ordered members in this workspace (includes promoted Attention/Pinned threads). */
+  allPeers: SidebarConversationView[];
+  /** Deduplicated members shown when the workspace tree is explicitly expanded in the sidebar. */
   visiblePeers: SidebarConversationView[];
   /** True when the group actually has active peers, even if temporarily promoted to Attention/Pinned */
   hasActivePeersInGroup: boolean;
+  /** Curated workspaces default to a compact single row (`collapsedWorkspaceIds[id] !== false`) unless filtering. */
   wsCollapsed: boolean;
 };
 
@@ -774,22 +778,24 @@ export function buildSidebarDisplayModel(input: BuildSidebarModelInput): Sidebar
         const activePeersInGroup = ws.conversations.filter((c) =>
           baseVisibleIdSet.has(c.agent.agent_id),
         );
-        const filteredPeers = activePeersInGroup.filter((c) => {
+        const allPeers = useManualThreadOrder
+          ? applyManualThreadOrder(activePeersInGroup, threadManualOrder[wsScopeKey])
+          : activePeersInGroup;
+        const filteredPeers = allPeers.filter((c) => {
           if (isFilteringThreads) {
             return wsTitleMatched || matchedIdSet.has(c.agent.agent_id);
           }
-          // Deduplicate promoted (Attention / Pinned) threads from below
+          // Deduplicate promoted (Attention / Pinned) threads from below when expanded in sidebar tree
           return !promotedThreadKeySet.has(threadKey(proj.host_id, c.agent.agent_id));
         });
-        const visiblePeers = useManualThreadOrder
-          ? applyManualThreadOrder(filteredPeers, threadManualOrder[wsScopeKey])
-          : filteredPeers;
+        const visiblePeers = filteredPeers;
         return {
           ...ws,
           threadScopeKey: wsScopeKey,
+          allPeers,
           visiblePeers,
           hasActivePeersInGroup: activePeersInGroup.length > 0,
-          wsCollapsed: isFilteringThreads ? false : Boolean(collapsedWorkspaceIds[ws.workspace_id]),
+          wsCollapsed: isFilteringThreads ? false : collapsedWorkspaceIds[ws.workspace_id] !== false,
         };
       })
       .filter((ws) => {

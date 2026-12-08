@@ -315,6 +315,32 @@ export function useGlobalErgonomicKeybindings(): void {
         return;
       }
 
+      // 3c. Workspace Session Directory (`⌘E` / custom) & Adjacent Session Flip (`⌘⌥←/→` or `⌃Tab`)
+      if (matchesActionChord(e, "open_workspace_directory", custom, isMac)) {
+        if (!isFocusInsideCodeEditor(e.target, document.activeElement)) {
+          e.preventDefault();
+          if (e.repeat) return;
+          orbitActions.openWorkspaceDirectory();
+          return;
+        }
+      }
+      if (matchesActionChord(e, "prev_workspace_session", custom, isMac)) {
+        if (!isFocusInsideCodeEditor(e.target, document.activeElement)) {
+          if (orbitActions.stepWorkspaceSession(-1)) {
+            e.preventDefault();
+            return;
+          }
+        }
+      }
+      if (matchesActionChord(e, "next_workspace_session", custom, isMac)) {
+        if (!isFocusInsideCodeEditor(e.target, document.activeElement)) {
+          if (orbitActions.stepWorkspaceSession(1)) {
+            e.preventDefault();
+            return;
+          }
+        }
+      }
+
       // 4. Jump to Next Attention / Approval Item (`⌘⇧A` / custom)
       if (matchesActionChord(e, "next_attention", custom, isMac)) {
         e.preventDefault();

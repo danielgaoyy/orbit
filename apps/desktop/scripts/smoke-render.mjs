@@ -74,7 +74,7 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
     custom_direct_endpoint: null,
     via_ssh_tunnel: false,
     last_ping_ms: 1,
-    daemon_version: "0.14.7",
+    daemon_version: "0.14.8",
     os_arch: "darwin/aarch64",
     daemon_pubkey_b64: "",
     direct_endpoints: ["127.0.0.1:6868"],
@@ -204,9 +204,9 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         case "subscribe_core_events":
           return null;
         case "get_bridge_info":
-          return { protocol_version: 2, core_version: "0.14.7", capabilities: [] };
+          return { protocol_version: 2, core_version: "0.14.8", capabilities: [] };
         case "get_app_version":
-          return "0.14.7";
+          return "0.14.8";
         case "export_host_pairing_uri":
           return "orbit://pair/smoke-fixture";
         case "render_qr_svg":

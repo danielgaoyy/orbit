@@ -16,6 +16,7 @@ import {
 } from "@/components/sidebar/sidebar-model";
 import {
   resolveAdjacentWorkspaceMember,
+  resolveNextWorkspaceMemberAfterArchive,
   resolveWorkspaceDirectoryModel,
   resolveWorkspaceEntryAgentId,
   workspaceScopeKey,
@@ -2526,22 +2527,57 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         getState().selectedHostId === hostId &&
         getState().selectedAgentId === agentId;
 
-      const detail = getState().hostDetails[hostId];
+      const preArchive = getState();
+      const detail = preArchive.hostDetails[hostId];
       const targetAgent = detail?.agents.find((a) => a.agent_id === agentId);
-      let fallbackAgentId: string | null = null;
-      if (wasSelected) {
-        const nextCandidate = detail?.agents.find(
-          (a) =>
-            a.agent_id !== agentId &&
-            !a.parent_agent_id &&
-            !a.background &&
-            !a.archived_at_rfc3339 &&
-            !getState().archivedThreads[threadScopeKey(hostId, a.agent_id)],
+      const targetWsKey = targetAgent?.workspace_id
+        ? workspaceScopeKey(hostId, targetAgent.workspace_id)
+        : null;
+      let nextWorkspaceSiblingId: string | null = null;
+      if (targetAgent?.workspace_id && !targetAgent.parent_agent_id) {
+        const sidebarConvs = preArchive.sidebarView?.projects
+          .filter((p) => p.host_id === hostId)
+          .flatMap((p) => p.conversations);
+        const runningParentThreadKeys = buildRunningParentThreadKeys(
+          preArchive.hostDetails,
+          preArchive.archivedThreads,
+          preArchive.stageRunningSubagentMeta,
         );
-        fallbackAgentId = nextCandidate?.agent_id ?? null;
+        const dirModel = resolveWorkspaceDirectoryModel({
+          hostId,
+          workspaceId: targetAgent.workspace_id,
+          hostDetail: detail ?? null,
+          sidebarConversations: sidebarConvs,
+          archivedThreads: preArchive.archivedThreads,
+          threadCustomTitles: preArchive.threadCustomTitles,
+          sidebarProjectSort: preArchive.sidebarProjectSort,
+          threadManualOrder: preArchive.threadManualOrder,
+          runningParentThreadKeys,
+          workspacePanel: preArchive.workspacePanel,
+          isDraftNewSession: preArchive.isDraftNewSession,
+          selectedHostId: preArchive.selectedHostId,
+          selectedAgentId: preArchive.selectedAgentId,
+        });
+        nextWorkspaceSiblingId =
+          resolveNextWorkspaceMemberAfterArchive(dirModel.members, agentId)?.agent.agent_id ?? null;
       }
 
-      const preArchive = getState();
+      let fallbackAgentId: string | null = null;
+      if (wasSelected) {
+        if (nextWorkspaceSiblingId) {
+          fallbackAgentId = nextWorkspaceSiblingId;
+        } else {
+          const nextCandidate = detail?.agents.find(
+            (a) =>
+              a.agent_id !== agentId &&
+              !a.parent_agent_id &&
+              !a.background &&
+              !a.archived_at_rfc3339 &&
+              !preArchive.archivedThreads[threadScopeKey(hostId, a.agent_id)],
+          );
+          fallbackAgentId = nextCandidate?.agent_id ?? null;
+        }
+      }
       const undoEntry: UndoArchiveEntry = {
         hostId,
         agentId,
@@ -2574,8 +2610,18 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           if (wasSelected && !fallbackAgentId) {
             scoped = switchSidePanelScope(scoped, `draft::${hostId}`, { dropCurrent: true });
           }
+          let nextLastSelectedByWs = s.lastSelectedAgentByWorkspace;
+          if (targetWsKey && s.lastSelectedAgentByWorkspace[targetWsKey] === agentId) {
+            nextLastSelectedByWs = { ...s.lastSelectedAgentByWorkspace };
+            if (nextWorkspaceSiblingId) {
+              nextLastSelectedByWs[targetWsKey] = nextWorkspaceSiblingId;
+            } else {
+              delete nextLastSelectedByWs[targetWsKey];
+            }
+          }
           return {
             ...scoped,
+            lastSelectedAgentByWorkspace: nextLastSelectedByWs,
             archivedThreads: {
               ...s.archivedThreads,
               [tKey]: {

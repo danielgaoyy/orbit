@@ -3,7 +3,6 @@ import {
   Archive,
   ArrowLeftRight,
   ChevronDown,
-  ChevronRight,
   Copy,
   Download,
   GitBranch,
@@ -17,6 +16,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  X,
 } from "lucide-react";
 import {
   type HostCardView,
@@ -97,6 +97,7 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
   onStartRename,
   onSelectMember,
   onSplitMember,
+  onArchiveMember,
 }: {
   members: readonly WorkspaceDirectoryMember[];
   activeIndex: number;
@@ -113,6 +114,7 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
   onStartRename: () => void;
   onSelectMember: (member: WorkspaceDirectoryMember, index: number) => void;
   onSplitMember: (member: WorkspaceDirectoryMember) => void;
+  onArchiveMember: (member: WorkspaceDirectoryMember) => void;
 }) {
   const { t } = useI18n();
   const stripRef = useRef<HTMLDivElement | null>(null);
@@ -154,7 +156,8 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
     return () => window.cancelAnimationFrame(raf);
   }, [activeAgentId, members.length, updateScrollEdges]);
 
-  if (members.length < 2) return null;
+  if (members.length === 0) return null;
+  const isSingleTab = members.length === 1;
 
   const maskClass =
     scrollEdges.left && scrollEdges.right
@@ -224,7 +227,9 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
               "flex h-full items-center",
               isActive && editingTitle
                 ? "w-[220px] min-w-[168px] max-w-[260px] flex-[0_1_220px]"
-                : "w-[196px] min-w-[112px] max-w-[196px] flex-[0_1_196px]",
+                : isSingleTab
+                  ? "w-[228px] min-w-[128px] max-w-[260px] flex-[0_1_228px]"
+                  : "w-[196px] min-w-[112px] max-w-[196px] flex-[0_1_196px]",
             )}
           >
             {idx > 0 && (
@@ -283,57 +288,89 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
                 )}
               </div>
             ) : (
-              <SimpleTooltip label={tooltip} side="bottom">
-                <button
-                  type="button"
-                  role="tab"
-                  data-slot="topbar-session-tab"
-                  data-active={isActive ? "true" : "false"}
-                  aria-selected={isActive}
-                  onMouseEnter={() => setHoveredIdx(idx)}
-                  onMouseLeave={() => setHoveredIdx((prev) => (prev === idx ? null : prev))}
-                  onClick={(e) => {
-                    if (e.metaKey || e.ctrlKey) {
-                      onSplitMember(member);
-                      return;
-                    }
-                    if (!isActive) {
-                      onSelectMember(member, idx);
-                    }
-                  }}
-                  onDoubleClick={(e) => {
-                    if (!isActive) return;
-                    e.stopPropagation();
-                    onStartRename();
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "ArrowLeft") {
-                      e.preventDefault();
-                      orbitActions.stepWorkspaceSession(-1);
-                    } else if (e.key === "ArrowRight") {
-                      e.preventDefault();
-                      orbitActions.stepWorkspaceSession(1);
-                    }
-                  }}
-                  className={cn(
-                    "group/tab inline-flex h-[28px] min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] leading-none transition-colors focus-visible:outline-1 focus-visible:outline-ink-secondary",
-                    isActive
-                      ? "bg-accent text-ink-primary font-medium"
-                      : isAwaiting
-                        ? "bg-signal-warning-bg/60 text-ink-primary hover:bg-signal-warning-bg font-medium"
-                        : "text-ink-tertiary hover:bg-accent/55 hover:text-ink-primary font-normal",
-                  )}
-                >
-                  <span className="inline-flex size-[14px] shrink-0 items-center justify-center">
-                    <DirectorySignalGlyph
-                      signal={member.signal}
-                      provider={ag.provider}
-                      isSelected={isActive}
-                    />
+              <div
+                role="tab"
+                tabIndex={0}
+                data-slot="topbar-session-tab"
+                data-active={isActive ? "true" : "false"}
+                aria-selected={isActive}
+                onMouseEnter={() => setHoveredIdx(idx)}
+                onMouseLeave={() => setHoveredIdx((prev) => (prev === idx ? null : prev))}
+                onMouseDown={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    onArchiveMember(member);
+                  }
+                }}
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey) {
+                    onSplitMember(member);
+                    return;
+                  }
+                  if (!isActive) {
+                    onSelectMember(member, idx);
+                  }
+                }}
+                onDoubleClick={(e) => {
+                  if (!isActive) return;
+                  e.stopPropagation();
+                  onStartRename();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    if (!isActive) onSelectMember(member, idx);
+                  } else if (e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    orbitActions.stepWorkspaceSession(-1);
+                  } else if (e.key === "ArrowRight") {
+                    e.preventDefault();
+                    orbitActions.stepWorkspaceSession(1);
+                  }
+                }}
+                className={cn(
+                  "group/tab inline-flex h-[28px] min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-[7px] pr-1 pl-2 text-left text-[12.5px] leading-none transition-colors focus-visible:outline-1 focus-visible:outline-ink-secondary",
+                  isActive
+                    ? "bg-accent text-ink-primary font-medium"
+                    : isAwaiting
+                      ? "bg-signal-warning-bg/60 text-ink-primary hover:bg-signal-warning-bg font-medium"
+                      : "text-ink-tertiary hover:bg-accent/55 hover:text-ink-primary font-normal",
+                )}
+              >
+                <SimpleTooltip label={tooltip} side="bottom">
+                  <span className="flex h-full min-w-0 flex-1 items-center gap-1.5">
+                    <span className="inline-flex size-[14px] shrink-0 items-center justify-center">
+                      <DirectorySignalGlyph
+                        signal={member.signal}
+                        provider={ag.provider}
+                        isSelected={isActive}
+                      />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{member.effectiveTitle}</span>
                   </span>
-                  <span className="min-w-0 flex-1 truncate">{member.effectiveTitle}</span>
-                </button>
-              </SimpleTooltip>
+                </SimpleTooltip>
+                <SimpleTooltip label={t("sidebar.archiveConversation")} side="bottom">
+                  <button
+                    type="button"
+                    data-slot="topbar-session-tab-close"
+                    aria-label={`${t("sidebar.archiveConversation")}: ${member.effectiveTitle}`}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onArchiveMember(member);
+                    }}
+                    className={cn(
+                      "text-ink-tertiary hover:text-ink-primary hover:bg-ink-primary/10 inline-flex size-[17px] shrink-0 cursor-pointer items-center justify-center rounded-[4px] transition-opacity focus-visible:opacity-100 focus-visible:outline-1 focus-visible:outline-ink-secondary",
+                      isActive
+                        ? "opacity-75 hover:opacity-100"
+                        : "opacity-0 group-hover/tab:opacity-80 hover:!opacity-100",
+                    )}
+                  >
+                    <X className="size-[11px] stroke-[2]" />
+                  </button>
+                </SimpleTooltip>
+              </div>
             )}
           </div>
         );
@@ -740,6 +777,10 @@ export const TopBar = memo(function TopBar() {
     orbitActions.openPeerSplitTab(member.hostId, member.agent.agent_id, member.effectiveTitle);
   }, []);
 
+  const handleArchiveDirectoryMember = useCallback((member: WorkspaceDirectoryMember) => {
+    orbitActions.archiveThread(member.hostId, member.agent.agent_id);
+  }, []);
+
   const handleResetAutoTitle = useCallback(() => {
     if (!selectedHostId || !selectedAgentId) return;
     orbitActions.renameThread(selectedHostId, selectedAgentId, "", {
@@ -759,11 +800,8 @@ export const TopBar = memo(function TopBar() {
     );
   }, [directoryModel, activeAgent?.cwd]);
 
-  const showWorkspaceBreadcrumb = Boolean(
-    showWorkspaceControls &&
-      directoryModel?.workspace?.title &&
-      directoryModel.workspace.title !== headerTitle &&
-      !hasMultiplePeers,
+  const showWorkspaceTabs = Boolean(
+    showWorkspaceControls && directoryModel && directoryModel.members.length > 0,
   );
 
   const hasDirectoryAlert = Boolean(
@@ -796,7 +834,7 @@ export const TopBar = memo(function TopBar() {
           willChange: isAnimating ? "transform" : undefined,
         }}
       >
-        {editingTitle && !hasMultiplePeers ? (
+        {editingTitle && !showWorkspaceTabs ? (
           <div className="flex min-w-0 max-w-[360px] flex-1 items-center gap-1">
             <input
               ref={renameInputRef}
@@ -831,96 +869,50 @@ export const TopBar = memo(function TopBar() {
               </SimpleTooltip>
             )}
           </div>
-        ) : showWorkspaceControls && directoryModel ? (
+        ) : showWorkspaceTabs && directoryModel ? (
           <div
             data-slot="topbar-session-switcher"
             className="flex h-full min-w-0 max-w-full flex-1 items-center gap-1 overflow-hidden"
           >
-            {showWorkspaceBreadcrumb && directoryModel.workspace && (
-              <button
-                type="button"
-                onClick={() => setDirectoryOpen(true)}
-                title={directoryModel.workspace.title}
-                className="text-ink-tertiary hover:text-ink-primary hidden max-w-[120px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1 py-0.5 text-[11px] font-medium transition-colors hover:bg-accent @[500px]:inline-flex"
-              >
-                <Layers className="size-[11px] shrink-0 opacity-75" />
-                <span className="truncate">{directoryModel.workspace.title}</span>
-                <ChevronRight className="text-ink-faint size-[10.5px] shrink-0" />
-              </button>
-            )}
-
             <Popover open={directoryOpen} onOpenChange={setDirectoryOpen}>
               <SimpleTooltip
-                label={
-                  hasMultiplePeers
-                    ? t("nav.openDirectoryHint", { count: directoryModel.totalCount })
-                    : t("nav.workspaceDirectory")
-                }
+                label={t("nav.openDirectoryHint", { count: directoryModel.totalCount })}
                 shortcut={directoryShortcut}
                 side="bottom"
               >
                 <PopoverTrigger asChild>
-                  {hasMultiplePeers ? (
-                    <button
-                      type="button"
-                      data-slot="topbar-directory-trigger"
-                      aria-label={t("nav.openDirectoryHint", { count: directoryModel.totalCount })}
-                      className={cn(
-                        "text-ink-secondary hover:text-ink-primary hover:bg-accent inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 text-[12px] font-medium transition-colors",
-                        directoryOpen && "bg-accent text-ink-primary",
-                      )}
-                    >
-                      {hasDirectoryAlert ? (
-                        <span
-                          aria-hidden="true"
-                          className="bg-signal-warning size-[6px] shrink-0 rounded-full"
-                        />
-                      ) : (
-                        <Layers className="text-ink-muted size-[12.5px] shrink-0 stroke-[1.8]" />
-                      )}
-                      {!sidebarOpen && directoryModel.workspace?.title && (
-                        <span className="hidden max-w-[112px] truncate @[520px]:inline">
-                          {directoryModel.workspace.title}
-                        </span>
-                      )}
-                      <span className="text-ink-muted font-mono text-[11px] leading-none tabular-nums">
-                        {directoryModel.totalCount}
+                  <button
+                    type="button"
+                    data-slot="topbar-directory-trigger"
+                    aria-label={t("nav.openDirectoryHint", { count: directoryModel.totalCount })}
+                    className={cn(
+                      "text-ink-secondary hover:text-ink-primary hover:bg-accent inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 text-[12px] font-medium transition-colors",
+                      directoryOpen && "bg-accent text-ink-primary",
+                    )}
+                  >
+                    {hasDirectoryAlert ? (
+                      <span
+                        aria-hidden="true"
+                        className="bg-signal-warning size-[6px] shrink-0 rounded-full"
+                      />
+                    ) : (
+                      <Layers className="text-ink-muted size-[12.5px] shrink-0 stroke-[1.8]" />
+                    )}
+                    {!sidebarOpen && directoryModel.workspace?.title && (
+                      <span className="hidden max-w-[112px] truncate @[520px]:inline">
+                        {directoryModel.workspace.title}
                       </span>
-                      <ChevronDown
-                        className={cn(
-                          "text-ink-faint size-[11px] shrink-0 transition-transform duration-150",
-                          directoryOpen && "rotate-180",
-                        )}
-                      />
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      data-slot="topbar-directory-trigger"
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        startInlineRename();
-                      }}
+                    )}
+                    <span className="text-ink-muted font-mono text-[11px] leading-none tabular-nums">
+                      {directoryModel.totalCount}
+                    </span>
+                    <ChevronDown
                       className={cn(
-                        "text-ink-primary hover:bg-accent inline-flex h-[26px] min-w-0 max-w-[340px] cursor-pointer items-center gap-1 rounded-[7px] px-1.5 text-[13px] leading-[20px] font-medium transition-colors",
-                        directoryOpen && "bg-accent",
+                        "text-ink-faint size-[11px] shrink-0 transition-transform duration-150",
+                        directoryOpen && "rotate-180",
                       )}
-                    >
-                      {directoryModel.hasConflict && (
-                        <span
-                          aria-hidden="true"
-                          className="bg-signal-warning size-[6px] shrink-0 rounded-full"
-                        />
-                      )}
-                      <span className="min-w-0 truncate">{headerTitle}</span>
-                      <ChevronDown
-                        className={cn(
-                          "text-ink-faint size-[12px] shrink-0 transition-transform duration-150",
-                          directoryOpen && "rotate-180",
-                        )}
-                      />
-                    </button>
-                  )}
+                    />
+                  </button>
                 </PopoverTrigger>
               </SimpleTooltip>
               <PopoverContent
@@ -938,28 +930,25 @@ export const TopBar = memo(function TopBar() {
               </PopoverContent>
             </Popover>
 
-            {hasMultiplePeers && (
-              <>
-                <Separator orientation="vertical" className="h-[14px] shrink-0" />
-                <TopBarSessionTabs
-                  members={directoryModel.members}
-                  activeIndex={directoryModel.activeIndex}
-                  editingTitle={editingTitle}
-                  titleDraft={titleDraft}
-                  hasCustomTitle={hasCustomTitle}
-                  isMac={isMac}
-                  renameInputRef={renameInputRef}
-                  ime={ime}
-                  onTitleDraftChange={setTitleDraft}
-                  onCommitRename={commitInlineRename}
-                  onCancelRename={() => setEditingTitle(false)}
-                  onResetAutoTitle={handleResetAutoTitle}
-                  onStartRename={startInlineRename}
-                  onSelectMember={handleSelectDirectoryMember}
-                  onSplitMember={handleSplitDirectoryMember}
-                />
-              </>
-            )}
+            <Separator orientation="vertical" className="h-[14px] shrink-0" />
+            <TopBarSessionTabs
+              members={directoryModel.members}
+              activeIndex={directoryModel.activeIndex}
+              editingTitle={editingTitle}
+              titleDraft={titleDraft}
+              hasCustomTitle={hasCustomTitle}
+              isMac={isMac}
+              renameInputRef={renameInputRef}
+              ime={ime}
+              onTitleDraftChange={setTitleDraft}
+              onCommitRename={commitInlineRename}
+              onCancelRename={() => setEditingTitle(false)}
+              onResetAutoTitle={handleResetAutoTitle}
+              onStartRename={startInlineRename}
+              onSelectMember={handleSelectDirectoryMember}
+              onSplitMember={handleSplitDirectoryMember}
+              onArchiveMember={handleArchiveDirectoryMember}
+            />
 
             <SimpleTooltip label={t("sidebar.groupNewConversation")} side="bottom">
               <button
@@ -1011,7 +1000,7 @@ export const TopBar = memo(function TopBar() {
           </span>
         )}
 
-        {(!showWorkspaceControls || !directoryModel) && (
+        {!showWorkspaceTabs && (
           <div data-tauri-drag-region className="h-full min-w-[12px] flex-1" />
         )}
       </div>

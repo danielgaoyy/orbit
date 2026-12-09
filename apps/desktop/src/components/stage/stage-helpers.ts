@@ -1,8 +1,8 @@
-import { useSyncExternalStore } from "react";
 import {
   createSingletonClock,
   recentRelativeClock,
   slowRelativeClock,
+  useSingletonClock,
 } from "../../lib/live-clock.ts";
 import { DEFAULT_LOCALE, translate, type OrbitLocale } from "../../lib/i18n/index.ts";
 import { extractInlineArtifactDirectives } from "../artifacts/inline-artifact-directives.ts";
@@ -594,7 +594,7 @@ const relativeClock = recentRelativeClock;
 
 export function useSharedRelativeNow(timestampMs: number): number {
   const clock = Date.now() - timestampMs < RECENT_CLOCK_THRESHOLD_MS ? relativeClock : slowRelativeClock;
-  return useSyncExternalStore(clock.subscribe, clock.getSnapshot, clock.getSnapshot);
+  return useSingletonClock(clock, true);
 }
 
 export function formatRelativeTimeLabel(

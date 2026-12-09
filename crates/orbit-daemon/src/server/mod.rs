@@ -44,9 +44,11 @@ use tracing::{info, warn};
 
 use crate::{DaemonConfig, DaemonPersistedConfig, DaemonRuntime, telemetry};
 
+#[cfg(unix)]
+use self::auth::enforce_unix_permissions;
 use self::auth::{
-    SessionAuth, enforce_unix_permissions, ensure_private_dir, extract_bearer_token,
-    validate_request_origin, verify_bearer_token,
+    SessionAuth, ensure_private_dir, extract_bearer_token, validate_request_origin,
+    verify_bearer_token,
 };
 use self::relay::{
     DIRECT_E2EE_HANDSHAKE_SEM, axum_msg_to_tung, serve_e2ee_ws_transport, tung_msg_to_axum,

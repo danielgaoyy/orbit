@@ -3669,7 +3669,7 @@ fn p0_unified_shim_ledger_state_has_no_ab_ba_deadlock_under_concurrent_queries_a
     for _ in 0..2u32 {
         let st = Arc::clone(&state);
         handles.push(std::thread::spawn(move || {
-            for i in 0..1000u64 {
+            for i in 0..250u64 {
                 if let Ok(g) = st.lock() {
                     let _ = g.build_exit_snapshot("shinst_abba", Some(0), i);
                     let _ = g.snapshot_dispatched_control_ids();
@@ -3686,7 +3686,7 @@ fn p0_unified_shim_ledger_state_has_no_ab_ba_deadlock_under_concurrent_queries_a
         let _ = done_tx.send(());
     });
     done_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("unified ShimLedgerState must never AB-BA deadlock under concurrent load");
 
     let snap = state

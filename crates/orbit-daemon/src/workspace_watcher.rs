@@ -840,7 +840,7 @@ fn register_pruned_bfs_watches(
     Ok((watched_dirs, truncated))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 fn is_watch_limit_or_resource_error(err: &notify::Error) -> bool {
     match &err.kind {
         notify::ErrorKind::MaxFilesWatch => true,
@@ -849,7 +849,7 @@ fn is_watch_limit_or_resource_error(err: &notify::Error) -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 fn is_transient_missing_watch_error(err: &notify::Error) -> bool {
     match &err.kind {
         notify::ErrorKind::PathNotFound => true,

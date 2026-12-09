@@ -338,25 +338,70 @@ impl<'a> WaitBackend<'a> {
         aid: &str,
         req_id: &str,
         deadline: Instant,
-    ) -> Vec<PendingPermissionSummary> {
+    ) -> Option<Vec<PendingPermissionSummary>> {
         for attempt in 0..6u32 {
+            if let Self::Local { rt, .. } = *self
+                && rt
+                    .store
+                    .get_resolved_permission_decision(aid, req_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                return None;
+            }
             let Some(perms) = self.list_permissions(aid).await else {
-                return Vec::new();
+                return Some(Vec::new());
             };
-            if perms.iter().any(|p| p.request_id == req_id) || attempt == 5 {
-                return perms;
+            if perms.iter().any(|p| p.request_id == req_id) {
+                return Some(perms);
+            }
+            if let Self::Local { rt, .. } = *self {
+                let still_same_gate = rt.store.get_agent(aid).ok().flatten().is_some_and(|a| {
+                    matches!(
+                        &a.status,
+                        AgentStatus::AwaitingPermission { request_id, .. } if request_id == req_id
+                    )
+                });
+                if !still_same_gate {
+                    return None;
+                }
+            }
+            if attempt == 5 {
+                if let Self::Remote {
+                    rt,
+                    mesh_id,
+                    host_id,
+                } = *self
+                    && perms.is_empty()
+                {
+                    let still_same_gate = fetch_remote_agents(rt, mesh_id, host_id, true, 10)
+                        .await
+                        .ok()
+                        .and_then(|agents| agents.into_iter().find(|a| a.agent_id == aid))
+                        .is_some_and(|a| {
+                            matches!(
+                                &a.status,
+                                AgentStatus::AwaitingPermission { request_id, .. } if request_id == req_id
+                            )
+                        });
+                    if !still_same_gate {
+                        return None;
+                    }
+                }
+                return Some(perms);
             }
             let now = Instant::now();
             if now >= deadline {
                 return if matches!(self, Self::Local { .. }) {
-                    perms
+                    Some(perms)
                 } else {
-                    Vec::new()
+                    Some(Vec::new())
                 };
             }
             tokio::time::sleep(Duration::from_millis(100).min(deadline - now)).await;
         }
-        Vec::new()
+        Some(Vec::new())
     }
 
     async fn last_assistant_text(&self, aid: &str) -> Option<String> {
@@ -481,11 +526,12 @@ async fn evaluate_target(
         }
         AgentStatus::AwaitingPermission { request_id, .. } => {
             state.saw_active = true;
-            if ec.opts.break_on_permission {
-                let perms = ec
+            if ec.opts.break_on_permission
+                && let Some(perms) = ec
                     .backend
                     .fetch_permissions_with_retry(&aid, request_id, ec.deadline)
-                    .await;
+                    .await
+            {
                 let raw = ec.backend.last_assistant_text(&aid).await;
                 state.settled = Some(make("awaiting_permission", None, raw, perms));
                 return true;

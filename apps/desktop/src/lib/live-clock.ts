@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 export interface SingletonClock {
   subscribe: (listener: () => void) => () => void;
   getSnapshot: () => number;
+  getServerSnapshot: () => number;
 }
 
 /**
@@ -60,7 +61,16 @@ export function createSingletonClock(intervalMs: number): SingletonClock {
 
   return {
     subscribe,
-    getSnapshot: () => now,
+    getSnapshot: () => {
+      if (intervalId === null && listeners.size === 0) {
+        const fresh = Date.now();
+        if (Math.abs(fresh - now) >= intervalMs) {
+          now = fresh;
+        }
+      }
+      return now;
+    },
+    getServerSnapshot: () => Date.now(),
   };
 }
 
@@ -82,7 +92,7 @@ export function useSingletonClock(clock: SingletonClock, enabled: boolean): numb
   return useSyncExternalStore(
     enabled ? clock.subscribe : noopSubscribe,
     clock.getSnapshot,
-    clock.getSnapshot,
+    clock.getServerSnapshot,
   );
 }
 

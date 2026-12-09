@@ -1688,18 +1688,19 @@ impl DispatchedPromptLog {
     }
 
     pub(crate) fn all_known_records(&self) -> Vec<DispatchedPromptRecord> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(self.unacked_order.len() + self.recent_order.len());
+        let mut seen: HashSet<&str> =
+            HashSet::with_capacity(self.unacked_order.len() + self.recent_order.len());
         for id in &self.unacked_order {
             if let Some(rec) = self.unacked_records.get(id)
-                && seen.insert(rec.message_id.clone())
+                && seen.insert(rec.message_id.as_str())
             {
                 out.push(rec.clone());
             }
         }
         for id in &self.recent_order {
             if let Some(rec) = self.recent_records.get(id)
-                && seen.insert(rec.message_id.clone())
+                && seen.insert(rec.message_id.as_str())
             {
                 out.push(rec.clone());
             }
@@ -1965,11 +1966,11 @@ impl WriteIdempotencyLedger {
         dispatched_log: &DispatchedPromptLog,
         control_ledger: Option<&ControlWriteDiskLedger>,
     ) -> Vec<ShimWriteStatusEntry> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(keys.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(keys.len());
         for raw in keys {
             let key = raw.trim();
-            if key.is_empty() || !seen.insert(key.to_string()) {
+            if key.is_empty() || !seen.insert(key) {
                 continue;
             }
             let status = match self.entries.get(key) {
@@ -2023,14 +2024,16 @@ impl WriteIdempotencyLedger {
         out
     }
 
-    pub(crate) fn snapshot_all(
+    pub(crate) fn snapshot_all_with_records(
         &self,
         dispatched_log: &DispatchedPromptLog,
+        known_records: &[DispatchedPromptRecord],
     ) -> Vec<ShimWriteStatusEntry> {
-        let mut keys: Vec<String> = self.order.iter().cloned().collect();
-        for rec in dispatched_log.all_known_records() {
+        let mut keys: Vec<String> = Vec::with_capacity(self.order.len() + known_records.len());
+        keys.extend(self.order.iter().cloned());
+        for rec in known_records {
             if !self.entries.contains_key(&rec.message_id) {
-                keys.push(rec.message_id);
+                keys.push(rec.message_id.clone());
             }
         }
         self.query(&keys, dispatched_log)
@@ -2095,26 +2098,24 @@ impl ShimLedgerState {
         if !self.dispatched_log.has_unacked() {
             return None;
         }
+        let dispatched_prompts = self.dispatched_log.all_known_records();
+        let write_entries = self
+            .write_ledger
+            .snapshot_all_with_records(&self.dispatched_log, &dispatched_prompts);
         Some(ShimExitLedgerSnapshot {
             version: 1,
             shim_instance_id: shim_instance_id.to_string(),
             exit_code,
             latest_seq,
-            dispatched_prompts: self.dispatched_log.all_known_records(),
-            write_entries: self.write_ledger.snapshot_all(&self.dispatched_log),
+            dispatched_prompts,
+            write_entries,
         })
     }
 
     pub(crate) fn snapshot_dispatched_control_ids(&self) -> Vec<String> {
-        let mut merged = Vec::new();
-        let mut seen = HashSet::new();
-        for key in self.control_ledger.snapshot() {
-            if seen.insert(key.clone()) {
-                merged.push(key);
-            }
-        }
+        let mut merged = self.control_ledger.snapshot();
         for key in self.write_ledger.control_keys_in_flight_or_delivered() {
-            if seen.insert(key.clone()) {
+            if !self.control_ledger.keys.contains(&key) {
                 merged.push(key);
             }
         }

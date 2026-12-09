@@ -57,12 +57,8 @@ import {
 } from "@/components/ui/overlays";
 import { extractDirectAgentMessagePresentation } from "@/lib/agent-message-clean";
 import { openOrbitLink, prefetchOrbitLink } from "@/lib/file-links";
-import {
-  cancelHoverPrefetch,
-  scheduleHoverPrefetch,
-  shouldPrefetchOnPointerDown,
-} from "@/lib/file-prefetch";
-import { useI18n } from "@/lib/i18n";
+import { cancelHoverPrefetch, makePrefetchTriggerProps } from "@/lib/file-prefetch";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { detectRichMediaKind } from "@/lib/media-utils";
 import {
   type AgentCardView,
@@ -78,7 +74,7 @@ import {
 } from "@/lib/prompt-image-cache";
 import { stripWorkspacePrefix } from "@/lib/timeline-coalesce";
 import { normalizeDirectiveLabel } from "@/lib/slash-commands";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { personalAgentMatchRank } from "@/state/selectors/personal-agent-selectors";
 import {
@@ -96,45 +92,39 @@ import {
 
 export type { PromptSourceMeta };
 
+const PROMPT_BADGE_ICONS: Partial<Record<PromptBadge["kind"], LucideIcon>> = {
+  skill: Sparkles,
+  command: SquareTerminal,
+  folder: Folder,
+  pr: GitPullRequest,
+  web: Globe,
+  terminal: SquareTerminal,
+  image: FileImage,
+  pdf: FileText,
+  video: Film,
+  audio: Music,
+  quote: Quote,
+  element: Crosshair,
+};
+
+const STAGE_ICON_BTN_CLASS =
+  "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md";
+
+const DELIVERY_LABEL_KEYS: Record<string, MessageKey> = {
+  queued: "stage.deliveryQueued",
+  dropped: "stage.deliveryDropped",
+  failed: "stage.deliveryFailed",
+};
+
 function resolvePromptBadgeIcon(badge: PromptBadge): LucideIcon {
-  switch (badge.kind) {
-    case "slash":
-      return resolveSlashCommandIcon(normalizeDirectiveLabel(badge.label));
-    case "skill":
-      return Sparkles;
-    case "command":
-      return SquareTerminal;
-    case "folder":
-      return Folder;
-    case "pr":
-      return GitPullRequest;
-    case "web":
-      return Globe;
-    case "file":
-      return resolveSemanticFileIcon(badge.label);
-    case "git_diff":
-      return /staged/i.test(badge.label) ? GitCompareArrows : FileDiff;
-    case "terminal":
-      return SquareTerminal;
-    case "image":
-      return FileImage;
-    case "pdf":
-      return FileText;
-    case "video":
-      return Film;
-    case "audio":
-      return Music;
-    case "quote":
-      return Quote;
-    case "element":
-      return Crosshair;
-    case "paste": {
-      const cleanName = badge.label.split("·")[0]?.trim() ?? "";
-      return cleanName.includes(".") ? resolveSemanticFileIcon(cleanName) : FileText;
-    }
-    default:
-      return FileText;
+  if (badge.kind === "slash") return resolveSlashCommandIcon(normalizeDirectiveLabel(badge.label));
+  if (badge.kind === "file") return resolveSemanticFileIcon(badge.label);
+  if (badge.kind === "git_diff") return /staged/i.test(badge.label) ? GitCompareArrows : FileDiff;
+  if (badge.kind === "paste") {
+    const cleanName = badge.label.split("·")[0]?.trim() ?? "";
+    return cleanName.includes(".") ? resolveSemanticFileIcon(cleanName) : FileText;
   }
+  return PROMPT_BADGE_ICONS[badge.kind] ?? FileText;
 }
 
 const PromptImageThumbnail = memo(function PromptImageThumbnail({
@@ -429,11 +419,8 @@ export const HoverPillTooltip = memo(function HoverPillTooltip({
         timerRef.current = null;
         if (!el.isConnected) return;
         const rect = el.getBoundingClientRect();
-        const prefersReducedMotion =
-          typeof window !== "undefined" &&
-          window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
         setShiftX(0);
-        setEntering(!prefersReducedMotion);
+        setEntering(!prefersReducedMotion());
         setAnchorPos({ x: rect.left + rect.width / 2, y: rect.top - 6 });
       }, delay);
     },
@@ -522,10 +509,7 @@ export const CopyActionButton = memo(function CopyActionButton({
           aria-label={actionLabel}
           onClick={onClick}
           {...handlers}
-          className={cn(
-            "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md",
-            className,
-          )}
+          className={cn(STAGE_ICON_BTN_CLASS, className)}
         >
           <Copy
             className={cn(
@@ -573,10 +557,7 @@ export const UndoActionButton = memo(function UndoActionButton({
           aria-label={label}
           onClick={onClick}
           {...handlers}
-          className={cn(
-            "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md",
-            className,
-          )}
+          className={cn(STAGE_ICON_BTN_CLASS, className)}
         >
           <Undo2 className="size-[13px] stroke-[1.8]" />
         </button>
@@ -614,10 +595,7 @@ export const ForkActionButton = memo(function ForkActionButton({
             aria-label={t("stage.forkFromHere")}
             onClick={() => onFork(false)}
             {...handlers}
-            className={cn(
-              "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md",
-              className,
-            )}
+            className={cn(STAGE_ICON_BTN_CLASS, className)}
           >
             <GitFork className="size-[13px] stroke-[1.8]" />
           </button>
@@ -639,7 +617,7 @@ export const ForkActionButton = memo(function ForkActionButton({
               data-fork-menu-open={menuOpen ? "true" : undefined}
               {...handlers}
               className={cn(
-                "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md",
+                STAGE_ICON_BTN_CLASS,
                 menuOpen && "bg-accent/65 text-foreground",
                 className,
               )}
@@ -870,20 +848,9 @@ export const UserPromptBubble = memo(function UserPromptBubble({
         ? item.delivery_status
         : null;
   const visibleDelivery =
-    rawDeliveryStatus === "queued" ||
-    rawDeliveryStatus === "dropped" ||
-    rawDeliveryStatus === "failed"
-      ? rawDeliveryStatus
-      : null;
+    rawDeliveryStatus && rawDeliveryStatus in DELIVERY_LABEL_KEYS ? rawDeliveryStatus : null;
   const isDeliveryFailure = visibleDelivery === "dropped" || visibleDelivery === "failed";
-  const deliveryLabel =
-    visibleDelivery === "queued"
-      ? t("stage.deliveryQueued")
-      : visibleDelivery === "dropped"
-        ? t("stage.deliveryDropped")
-        : visibleDelivery === "failed"
-          ? t("stage.deliveryFailed")
-          : null;
+  const deliveryLabel = visibleDelivery ? t(DELIVERY_LABEL_KEYS[visibleDelivery]) : null;
   const canJumpToSource = Boolean(
     sourceAgentId &&
       resolvedSourceHostId &&
@@ -1136,10 +1103,23 @@ export const UserPromptBubble = memo(function UserPromptBubble({
                     badge.kind === "web" ||
                     mediaKind !== null;
                   const fileTarget = badge.path?.trim() || badge.label;
-                  const isClickableMediaBadge = mediaKind !== null && fileTarget.trim().length > 0;
-                  const isClickableFileBadge =
-                    (badge.kind === "file" || badge.kind === "quote") &&
-                    fileTarget.trim().length > 0;
+                  const hasTarget = fileTarget.trim().length > 0;
+                  const isClickableMediaBadge = mediaKind !== null && hasTarget;
+                  const isClickableFileBadge = (badge.kind === "file" || badge.kind === "quote") && hasTarget;
+                  const baseCls =
+                    "text-ink-secondary inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-recessed px-2 py-0.5 text-[13px] leading-[18px]";
+                  const clickableCls = cn(
+                    baseCls,
+                    "hover:text-foreground cursor-pointer transition-colors hover:border-border-strong hover:bg-accent",
+                  );
+                  const badgeBody = (underline: boolean) => (
+                    <>
+                      <BadgeIcon className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
+                      <span className={cn("leading-normal font-medium", (isMono || underline) && "font-mono", underline && "hover:underline")}>
+                        {badge.label}
+                      </span>
+                    </>
+                  );
                   if (isClickableMediaBadge && mediaKind) {
                     return (
                       <button
@@ -1156,12 +1136,9 @@ export const UserPromptBubble = memo(function UserPromptBubble({
                             cwd: cwd || "~",
                           });
                         }}
-                        className="text-ink-secondary hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-recessed px-2 py-0.5 text-[13px] leading-[18px] transition-colors hover:border-border-strong hover:bg-accent"
+                        className={clickableCls}
                       >
-                        <BadgeIcon className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
-                        <span className="font-mono leading-normal font-medium hover:underline">
-                          {badge.label}
-                        </span>
+                        {badgeBody(true)}
                       </button>
                     );
                   }
@@ -1171,41 +1148,21 @@ export const UserPromptBubble = memo(function UserPromptBubble({
                         key={`${badge.kind}-${badge.label}-${idx}`}
                         type="button"
                         title={t("stage.openTargetInPanel", { target: badge.label })}
-                        onMouseEnter={() =>
-                          scheduleHoverPrefetch(() =>
-                            prefetchOrbitLink(fileTarget, { hostId, cwd, intent: "hover" }),
-                          )
-                        }
-                        onMouseLeave={cancelHoverPrefetch}
-                        onPointerDown={(e) => {
-                          if (shouldPrefetchOnPointerDown(e)) {
-                            cancelHoverPrefetch();
-                            prefetchOrbitLink(fileTarget, { hostId, cwd, intent: "press" });
-                          }
-                        }}
+                        {...makePrefetchTriggerProps((intent) => prefetchOrbitLink(fileTarget, { hostId, cwd, intent }))}
                         onClick={(e) => {
                           e.stopPropagation();
                           cancelHoverPrefetch();
                           openOrbitLink(fileTarget, { hostId, cwd });
                         }}
-                        className="text-ink-secondary hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-recessed px-2 py-0.5 text-[13px] leading-[18px] transition-colors hover:border-border-strong hover:bg-accent"
+                        className={clickableCls}
                       >
-                        <BadgeIcon className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
-                        <span className="font-mono leading-normal font-medium hover:underline">
-                          {badge.label}
-                        </span>
+                        {badgeBody(true)}
                       </button>
                     );
                   }
                   return (
-                    <span
-                      key={`${badge.kind}-${badge.label}-${idx}`}
-                      className="text-ink-secondary inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-recessed px-2 py-0.5 text-[13px] leading-[18px]"
-                    >
-                      <BadgeIcon className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
-                      <span className={cn("leading-normal font-medium", isMono && "font-mono")}>
-                        {badge.label}
-                      </span>
+                    <span key={`${badge.kind}-${badge.label}-${idx}`} className={baseCls}>
+                      {badgeBody(false)}
                     </span>
                   );
                 })}

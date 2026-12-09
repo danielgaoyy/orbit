@@ -84,29 +84,16 @@ impl OrbitAppCore {
         host_id: &str,
         path: Option<String>,
     ) -> Result<DirectoryListingView, String> {
-        let request_id = Uuid::new_v4();
-        let WireMessage::DirectoryEntriesResponse {
-            current_path,
-            parent_path,
-            entries,
-            ..
-        } = self
-            .correlated_host_rpc(
-                host_id,
-                request_id,
-                WireMessage::ListDirectory { request_id, path },
-                Duration::from_secs(15),
-                move |m| matches!(m, WireMessage::DirectoryEntriesResponse { request_id: rid, .. } if *rid == request_id),
-            )
-            .await?
-        else {
-            return Err("unexpected daemon reply for list_directory".into());
-        };
-        let view = DirectoryListingView {
-            current_path,
-            parent_path,
-            entries,
-        };
+        let view = host_rpc_match!(
+            self,
+            host_id,
+            15,
+            "list_directory",
+            |request_id| WireMessage::ListDirectory { request_id, path },
+            DirectoryEntriesResponse { current_path, parent_path, entries } => {
+                DirectoryListingView { current_path, parent_path, entries }
+            }
+        )?;
         self.update_confirmed_host(host_id, |state| {
             state.directory_listing = Some(view.clone());
         });
@@ -185,60 +172,41 @@ impl OrbitAppCore {
                 );
             }
         }
-        let request_id = Uuid::new_v4();
-        let reply = self
-            .correlated_host_rpc(
-                host_id,
+        let (board, conflict) = host_rpc_match!(
+            self,
+            host_id,
+            20,
+            "update_workspace_board_cas",
+            |request_id| WireMessage::UpdateWorkspaceBoard {
                 request_id,
-                WireMessage::UpdateWorkspaceBoard {
-                    request_id,
-                    workspace_id: workspace_id.to_string(),
-                    content,
-                    section,
-                    updated_by,
-                    expected_revision,
-                },
-                Duration::from_secs(20),
-                move |m| {
-                    matches!(
-                        m,
-                        WireMessage::WorkspaceBoardSnapshot { request_id: rid, .. }
-                            if *rid == request_id
-                    )
-                },
-            )
-            .await?;
-        match reply {
-            WireMessage::WorkspaceBoardSnapshot {
-                board, conflict, ..
-            } => {
-                if let Ok(mut guard) = self.hosts.write()
-                    && let Some(state) = guard.get_mut(host_id)
-                {
-                    let ws_id = board.workspace_id.clone();
-                    let rev = board.revision;
-                    if let Some(ws) = state
-                        .workspaces
-                        .iter_mut()
-                        .find(|w| w.workspace_id == ws_id)
-                    {
-                        ws.board_revision = rev;
-                    }
-                    state.workspace_boards.insert(ws_id, board.clone());
-                }
-                self.emit(|revision| CoreNotification::FleetChanged { revision });
-                self.emit(|revision| CoreNotification::HostChanged {
-                    revision,
-                    host_id: host_id.to_string(),
-                });
-                Ok(crate::contract::WorkspaceBoardUpdateOutcome {
-                    ok: !conflict,
-                    conflict,
-                    board,
-                })
+                workspace_id: workspace_id.to_string(),
+                content,
+                section,
+                updated_by,
+                expected_revision,
+            },
+            WorkspaceBoardSnapshot { board, conflict } => (board, conflict)
+        )?;
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(state) = guard.get_mut(host_id)
+        {
+            let ws_id = board.workspace_id.clone();
+            let rev = board.revision;
+            if let Some(ws) = state
+                .workspaces
+                .iter_mut()
+                .find(|w| w.workspace_id == ws_id)
+            {
+                ws.board_revision = rev;
             }
-            _ => Err("unexpected daemon reply for update_workspace_board_cas".into()),
+            state.workspace_boards.insert(ws_id, board.clone());
         }
+        self.emit_fleet_and_host_changed(host_id);
+        Ok(crate::contract::WorkspaceBoardUpdateOutcome {
+            ok: !conflict,
+            conflict,
+            board,
+        })
     }
 
     pub fn fetch_workspace_events(
@@ -603,31 +571,15 @@ impl OrbitAppCore {
         workspace_id: &str,
         keep_agents_unclassified: bool,
     ) -> Result<(), String> {
-        let request_id = Uuid::new_v4();
-        match self
-            .correlated_host_rpc(
-                host_id,
+        host_rpc_ack!(self, host_id, 30, "archive_workspace", |request_id| {
+            WireMessage::ArchiveWorkspace {
                 request_id,
-                WireMessage::ArchiveWorkspace {
-                    request_id,
-                    workspace_id: workspace_id.to_string(),
-                    keep_agents_unclassified,
-                },
-                Duration::from_secs(30),
-                move |m| matches!(m, WireMessage::Ack { request_id: rid } if *rid == request_id),
-            )
-            .await?
-        {
-            WireMessage::Ack { .. } => {
-                self.emit(|revision| CoreNotification::FleetChanged { revision });
-                self.emit(|revision| CoreNotification::HostChanged {
-                    revision,
-                    host_id: host_id.to_string(),
-                });
-                Ok(())
+                workspace_id: workspace_id.to_string(),
+                keep_agents_unclassified,
             }
-            _ => Err("unexpected daemon reply for archive_workspace".into()),
-        }
+        })?;
+        self.emit_fleet_and_host_changed(host_id);
+        Ok(())
     }
 
     pub fn unarchive_workspace(self: &Arc<Self>, host_id: &str, workspace_id: &str) {
@@ -645,39 +597,23 @@ impl OrbitAppCore {
         host_id: &str,
         workspace_id: &str,
     ) -> Result<(), String> {
-        let request_id = Uuid::new_v4();
-        match self
-            .correlated_host_rpc(
-                host_id,
+        host_rpc_ack!(self, host_id, 30, "unarchive_workspace", |request_id| {
+            WireMessage::UnarchiveWorkspace {
                 request_id,
-                WireMessage::UnarchiveWorkspace {
-                    request_id,
-                    workspace_id: workspace_id.to_string(),
-                },
-                Duration::from_secs(30),
-                move |m| matches!(m, WireMessage::Ack { request_id: rid } if *rid == request_id),
-            )
-            .await?
-        {
-            WireMessage::Ack { .. } => {
-                if let Ok(mut guard) = self.hosts.write()
-                    && let Some(h) = guard.get_mut(host_id)
-                    && let Some(ws) = h
-                        .workspaces
-                        .iter_mut()
-                        .find(|w| w.workspace_id == workspace_id)
-                {
-                    ws.archived_at = None;
-                }
-                self.emit(|revision| CoreNotification::FleetChanged { revision });
-                self.emit(|revision| CoreNotification::HostChanged {
-                    revision,
-                    host_id: host_id.to_string(),
-                });
-                Ok(())
+                workspace_id: workspace_id.to_string(),
             }
-            _ => Err("unexpected daemon reply for unarchive_workspace".into()),
+        })?;
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+            && let Some(ws) = h
+                .workspaces
+                .iter_mut()
+                .find(|w| w.workspace_id == workspace_id)
+        {
+            ws.archived_at = None;
         }
+        self.emit_fleet_and_host_changed(host_id);
+        Ok(())
     }
 
     pub async fn rename_workspace_confirmed(
@@ -690,42 +626,26 @@ impl OrbitAppCore {
         if trimmed.is_empty() {
             return Err("rename_workspace requires a non-empty title".into());
         }
-        let request_id = Uuid::new_v4();
-        match self
-            .correlated_host_rpc(
-                host_id,
+        host_rpc_ack!(self, host_id, 30, "rename_workspace", |request_id| {
+            WireMessage::RenameWorkspace {
                 request_id,
-                WireMessage::RenameWorkspace {
-                    request_id,
-                    workspace_id: workspace_id.to_string(),
-                    title: trimmed.to_string(),
-                },
-                Duration::from_secs(30),
-                move |m| matches!(m, WireMessage::Ack { request_id: rid } if *rid == request_id),
-            )
-            .await?
-        {
-            WireMessage::Ack { .. } => {
-                if let Ok(mut guard) = self.hosts.write()
-                    && let Some(h) = guard.get_mut(host_id)
-                    && let Some(ws) = h
-                        .workspaces
-                        .iter_mut()
-                        .find(|w| w.workspace_id == workspace_id)
-                {
-                    ws.title = trimmed.to_string();
-                    ws.title_locked = true;
-                    ws.is_curated = true;
-                }
-                self.emit(|revision| CoreNotification::FleetChanged { revision });
-                self.emit(|revision| CoreNotification::HostChanged {
-                    revision,
-                    host_id: host_id.to_string(),
-                });
-                Ok(())
+                workspace_id: workspace_id.to_string(),
+                title: trimmed.to_string(),
             }
-            _ => Err("unexpected daemon reply for rename_workspace".into()),
+        })?;
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+            && let Some(ws) = h
+                .workspaces
+                .iter_mut()
+                .find(|w| w.workspace_id == workspace_id)
+        {
+            ws.title = trimmed.to_string();
+            ws.title_locked = true;
+            ws.is_curated = true;
         }
+        self.emit_fleet_and_host_changed(host_id);
+        Ok(())
     }
 
     pub fn list_workspace_scripts(self: &Arc<Self>, host_id: &str, workspace_id: &str) {
@@ -938,260 +858,93 @@ impl OrbitAppCore {
         workspace_id: Option<String>,
         agent_id: Option<String>,
     ) -> Result<Vec<ArtifactSummary>, String> {
-        let session = {
+        if self.require_online_session(host_id).is_err() {
             let guard = self
                 .hosts
                 .read()
                 .map_err(|_| "host state lock poisoned".to_string())?;
-            guard
-                .get(host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?
-                .session
-                .clone()
-        };
-        let Some(session) = session else {
+            if !guard.contains_key(host_id) {
+                return Err(format!("host `{host_id}` not found"));
+            }
+            drop(guard);
             return Ok(self.cached_artifacts(
                 host_id,
                 workspace_id.as_deref(),
                 agent_id.as_deref(),
             ));
-        };
+        }
+        let unfiltered = workspace_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            && agent_id.as_deref().is_none_or(|s| s.trim().is_empty());
+        self.send_custom_rpc(
+            host_id,
+            move |h, req_id, tx| {
+                h.pending_artifact_lists.insert(req_id, (unfiltered, tx));
+            },
+            |h, req_id| {
+                h.pending_artifact_lists.remove(&req_id);
+            },
+            move |request_id| WireMessage::ListArtifacts {
+                request_id,
+                workspace_id,
+                agent_id,
+            },
+            "list artifacts",
+            Duration::from_secs(15),
+        )
+        .await
+    }
 
-        let unfiltered = workspace_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-            && agent_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none();
-        let core = Arc::clone(self);
-        let owned_host = host_id.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let reg_err = match core.hosts.write() {
-                Ok(mut guard) => match guard.get_mut(&owned_host) {
-                    Some(h) if h.session.is_some() => {
-                        h.pending_artifact_lists
-                            .insert(req_id, (unfiltered, ack_tx));
-                        None
-                    }
-                    Some(_) => Some("Host disconnected".to_string()),
-                    None => Some(format!("host `{owned_host}` removed")),
-                },
-                Err(_) => Some("host state lock poisoned".to_string()),
+    define_host_rpcs! {
+        pub async fn get_artifact_async(self: &Arc<Self>, host_id: &str, artifact_id: &str, version: Option<u32>) -> ArtifactDetail
+            [host_id, 15, "send GetArtifact"] own(artifact_id) => |request_id| WireMessage::GetArtifact { request_id, artifact_id, version };
+        pub async fn upsert_artifact_async(self: &Arc<Self>, req: UpsertArtifactRequest) -> ArtifactSummary
+            [&req.host_id, 60, "send UpsertArtifact"] => |request_id| WireMessage::UpsertArtifact(Box::new(orbit_protocol::UpsertArtifactRequest {
+                request_id, artifact_id: req.artifact_id, workspace_id: req.workspace_id, agent_id: req.agent_id,
+                title: req.title, kind: req.kind, language: req.language, mime_type: req.mime_type,
+                resource_uri: req.resource_uri, mcp_server_name: req.mcp_server_name,
+                content: req.content, summary_note: req.summary_note,
+            }));
+        pub async fn read_mcp_resource_async(self: &Arc<Self>, host_id: &str, artifact_id: &str, artifact_version: Option<u32>, uri: &str) -> McpResourceContent
+            [host_id, 15, "send ReadMcpResource"] own(artifact_id, uri) => |request_id| WireMessage::ReadMcpResource { request_id, artifact_id, artifact_version, uri };
+        pub async fn call_artifact_mcp_tool_async(self: &Arc<Self>, host_id: &str, artifact_id: &str, artifact_version: Option<u32>, tool_name: &str, arguments: serde_json::Value) -> McpToolCallOutcome
+            [host_id, 60, "send CallArtifactMcpTool"] own(artifact_id, tool_name) => |request_id| WireMessage::CallArtifactMcpTool { request_id, artifact_id, artifact_version, tool_name, arguments };
+        pub async fn delete_artifact_async(self: &Arc<Self>, host_id: &str, artifact_id: &str) -> String
+            [host_id, 15, "send DeleteArtifact"] own(artifact_id) => |request_id| WireMessage::DeleteArtifact { request_id, artifact_id };
+        pub async fn test_acp_agent_async(self: &Arc<Self>, host_id: &str, agent_id: &str, cwd: Option<String>) -> AcpProbeResult
+            [host_id, 15, "send TestAcpAgent"] own(agent_id) => |request_id| WireMessage::TestAcpAgent { request_id, agent_id, cwd };
+        pub async fn list_external_mcp_servers_async(self: &Arc<Self>, host_id: &str, cwd: Option<String>) -> Vec<ExternalMcpServerRecord>
+            [host_id, 10, "update MCP servers"] => |request_id| WireMessage::ListExternalMcpServers { request_id, cwd };
+        pub async fn upsert_external_mcp_server_async(self: &Arc<Self>, req: UpsertExternalMcpServerRequest) -> Vec<ExternalMcpServerRecord>
+            [&req.host_id, 10, "update MCP servers"] => |request_id| WireMessage::UpsertExternalMcpServer {
+                request_id, scope: req.scope, cwd: req.cwd, name: req.name, transport: Box::new(req.transport),
+                env: req.env, headers: req.headers, keep_existing_secrets: req.keep_existing_secrets,
+                enabled: req.enabled, create_only: req.create_only,
             };
-            if let Some(err) = reg_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-            if let Err(e) = session
-                .send_wire(WireMessage::ListArtifacts {
-                    request_id: req_id,
-                    workspace_id,
-                    agent_id,
-                })
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host)
-                {
-                    h.pending_artifact_lists.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send ListArtifacts: {e}")));
-                return;
-            }
-            let outcome = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
-                Ok(Ok(Ok(list))) => Ok(list),
-                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                Ok(Err(_)) => Err("Host disconnected while listing artifacts".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host)
-                    {
-                        h.pending_artifact_lists.remove(&req_id);
-                    }
-                    Err("Timed out waiting for artifacts snapshot".to_string())
-                }
-            };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "list_artifacts task cancelled".to_string())?
+        pub async fn toggle_external_mcp_server_async(self: &Arc<Self>, host_id: &str, server_id: &str, enabled: bool, cwd: Option<String>) -> Vec<ExternalMcpServerRecord>
+            [host_id, 10, "update MCP servers"] own(server_id) => |request_id| WireMessage::ToggleExternalMcpServer { request_id, server_id, enabled, cwd };
+        pub async fn delete_external_mcp_server_async(self: &Arc<Self>, host_id: &str, server_id: &str, cwd: Option<String>) -> Vec<ExternalMcpServerRecord>
+            [host_id, 10, "update MCP servers"] own(server_id) => |request_id| WireMessage::DeleteExternalMcpServer { request_id, server_id, cwd };
+        pub async fn probe_external_mcp_server_async(self: &Arc<Self>, host_id: &str, server_id: &str, cwd: Option<String>) -> McpProbeResult
+            [host_id, 12, "send ProbeExternalMcpServer"] own(server_id) => |request_id| WireMessage::ProbeExternalMcpServer { request_id, server_id, cwd };
     }
 
-    pub fn list_artifacts_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        workspace_id: Option<String>,
-        agent_id: Option<String>,
-    ) -> Result<Vec<ArtifactSummary>, String> {
-        let core = Arc::clone(self);
-        let host = host_id.to_string();
-        self.runtime.block_on(async move {
-            core.list_artifacts_async(&host, workspace_id, agent_id)
-                .await
-        })
-    }
-
-    pub async fn get_artifact_async(
-        self: &Arc<Self>,
-        host_id: &str,
-        artifact_id: &str,
-        version: Option<u32>,
-    ) -> Result<ArtifactDetail, String> {
-        let owned_id = artifact_id.to_string();
-        self.send_rpc(
-            host_id,
-            move |req_id| WireMessage::GetArtifact {
-                request_id: req_id,
-                artifact_id: owned_id,
-                version,
-            },
-            "send GetArtifact",
-            Duration::from_secs(15),
-        )
-        .await
-    }
-
-    pub fn get_artifact_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        artifact_id: &str,
-        version: Option<u32>,
-    ) -> Result<ArtifactDetail, String> {
-        let core = Arc::clone(self);
-        let host = host_id.to_string();
-        let aid = artifact_id.to_string();
-        self.runtime
-            .block_on(async move { core.get_artifact_async(&host, &aid, version).await })
-    }
-
-    pub async fn upsert_artifact_async(
-        self: &Arc<Self>,
-        req: UpsertArtifactRequest,
-    ) -> Result<ArtifactSummary, String> {
-        let rpc_host_id = req.host_id;
-        self.send_rpc(
-            &rpc_host_id,
-            move |req_id| {
-                WireMessage::UpsertArtifact(Box::new(orbit_protocol::UpsertArtifactRequest {
-                    request_id: req_id,
-                    artifact_id: req.artifact_id,
-                    workspace_id: req.workspace_id,
-                    agent_id: req.agent_id,
-                    title: req.title,
-                    kind: req.kind,
-                    language: req.language,
-                    mime_type: req.mime_type,
-                    resource_uri: req.resource_uri,
-                    mcp_server_name: req.mcp_server_name,
-                    content: req.content,
-                    summary_note: req.summary_note,
-                }))
-            },
-            "send UpsertArtifact",
-            Duration::from_secs(60),
-        )
-        .await
-    }
-
-    pub fn upsert_artifact_blocking(
-        self: &Arc<Self>,
-        req: UpsertArtifactRequest,
-    ) -> Result<ArtifactSummary, String> {
-        let core = Arc::clone(self);
-        self.runtime
-            .block_on(async move { core.upsert_artifact_async(req).await })
-    }
-
-    /// Read a SEP-1865 `ui://` resource strictly bound to `artifact_id` (and optional `artifact_version`)
-    /// resolved inside that artifact's persisted workspace on `host_id`.
-    pub async fn read_mcp_resource_async(
-        self: &Arc<Self>,
-        host_id: &str,
-        artifact_id: &str,
-        artifact_version: Option<u32>,
-        uri: &str,
-    ) -> Result<McpResourceContent, String> {
-        let owned_artifact = artifact_id.to_string();
-        let owned_uri = uri.to_string();
-        self.send_rpc(
-            host_id,
-            move |req_id| WireMessage::ReadMcpResource {
-                request_id: req_id,
-                artifact_id: owned_artifact,
-                artifact_version,
-                uri: owned_uri,
-            },
-            "send ReadMcpResource",
-            Duration::from_secs(15),
-        )
-        .await
-    }
-
-    /// Invoke a tool strictly scoped to the owning external MCP server and persisted workspace of
-    /// `artifact_id` (and optional `artifact_version`).
-    pub async fn call_artifact_mcp_tool_async(
-        self: &Arc<Self>,
-        host_id: &str,
-        artifact_id: &str,
-        artifact_version: Option<u32>,
-        tool_name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<McpToolCallOutcome, String> {
-        let owned_artifact = artifact_id.to_string();
-        let owned_tool = tool_name.to_string();
-        self.send_rpc(
-            host_id,
-            move |req_id| WireMessage::CallArtifactMcpTool {
-                request_id: req_id,
-                artifact_id: owned_artifact,
-                artifact_version,
-                tool_name: owned_tool,
-                arguments,
-            },
-            "send CallArtifactMcpTool",
-            Duration::from_secs(60),
-        )
-        .await
-    }
-
-    pub async fn delete_artifact_async(
-        self: &Arc<Self>,
-        host_id: &str,
-        artifact_id: &str,
-    ) -> Result<String, String> {
-        let owned_id = artifact_id.to_string();
-        self.send_rpc(
-            host_id,
-            move |req_id| WireMessage::DeleteArtifact {
-                request_id: req_id,
-                artifact_id: owned_id,
-            },
-            "send DeleteArtifact",
-            Duration::from_secs(15),
-        )
-        .await
-    }
-
-    pub fn delete_artifact_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        artifact_id: &str,
-    ) -> Result<String, String> {
-        let core = Arc::clone(self);
-        let host = host_id.to_string();
-        let aid = artifact_id.to_string();
-        self.runtime
-            .block_on(async move { core.delete_artifact_async(&host, &aid).await })
+    define_blocking_rpcs! {
+        pub fn list_artifacts_blocking(self: &Arc<Self>, host_id: &str, workspace_id: Option<String>, agent_id: Option<String>) -> Vec<ArtifactSummary> =>
+            self.runtime.block_on(self.list_artifacts_async(host_id, workspace_id, agent_id));
+        pub fn get_artifact_blocking(self: &Arc<Self>, host_id: &str, artifact_id: &str, version: Option<u32>) -> ArtifactDetail =>
+            self.runtime.block_on(self.get_artifact_async(host_id, artifact_id, version));
+        pub fn upsert_artifact_blocking(self: &Arc<Self>, req: UpsertArtifactRequest) -> ArtifactSummary =>
+            self.runtime.block_on(self.upsert_artifact_async(req));
+        pub fn delete_artifact_blocking(self: &Arc<Self>, host_id: &str, artifact_id: &str) -> String =>
+            self.runtime.block_on(self.delete_artifact_async(host_id, artifact_id));
+        pub fn upsert_custom_acp_agent_blocking(self: &Arc<Self>, host_id: &str, spec: AcpAgentSpec) -> Vec<AcpAgentAvailability> =>
+            self.runtime.block_on(self.upsert_custom_acp_agent_async(host_id, spec));
+        pub fn delete_custom_acp_agent_blocking(self: &Arc<Self>, host_id: &str, agent_id: &str) -> Vec<AcpAgentAvailability> =>
+            self.runtime.block_on(self.delete_custom_acp_agent_async(host_id, agent_id));
+        pub fn refresh_acp_registry_blocking(self: &Arc<Self>, host_id: &str, registry_url: Option<String>) -> crate::contract::AcpRegistryRefreshView =>
+            self.runtime.block_on(self.refresh_acp_registry_async(host_id, registry_url));
+        pub fn test_acp_agent_blocking(self: &Arc<Self>, host_id: &str, agent_id: &str, cwd: Option<String>) -> AcpProbeResult =>
+            self.runtime.block_on(self.test_acp_agent_async(host_id, agent_id, cwd));
     }
 
     // --- Universal ACP Agent Registry & Live Probing ---
@@ -1219,72 +972,13 @@ impl OrbitAppCore {
         make_msg: impl FnOnce(Uuid) -> WireMessage + Send + 'static,
         timeout_secs: u64,
     ) -> Result<crate::contract::AcpRegistryRefreshView, String> {
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            guard
-                .get(host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?
-                .session
-                .clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected".into());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host = host_id.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let reg_err = match core.hosts.write() {
-                Ok(mut guard) => match guard.get_mut(&owned_host) {
-                    Some(h) if h.session.is_some() => {
-                        h.pending_rpcs.insert_typed(req_id, ack_tx);
-                        None
-                    }
-                    Some(_) => Some("Host disconnected".to_string()),
-                    None => Some(format!("host `{owned_host}` removed")),
-                },
-                Err(_) => Some("host state lock poisoned".to_string()),
-            };
-            if let Some(err) = reg_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-            if let Err(e) = session.send_wire(make_msg(req_id)).await {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send ACP RPC: {e}")));
-                return;
-            }
-            let outcome =
-                match tokio::time::timeout(Duration::from_secs(timeout_secs), ack_rx).await {
-                    Ok(Ok(Ok(view))) => Ok(view),
-                    Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                    Ok(Err(_)) => Err("Host disconnected while updating ACP registry".to_string()),
-                    Err(_) => {
-                        if let Ok(mut guard) = core.hosts.write()
-                            && let Some(h) = guard.get_mut(&owned_host)
-                        {
-                            h.pending_rpcs.remove(&req_id);
-                        }
-                        Err("Timed out waiting for daemon ACP registry response".to_string())
-                    }
-                };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "ACP registry task cancelled".to_string())?
+        self.send_rpc(
+            host_id,
+            make_msg,
+            "update ACP registry",
+            Duration::from_secs(timeout_secs),
+        )
+        .await
     }
 
     pub async fn upsert_custom_acp_agent_async(
@@ -1304,40 +998,22 @@ impl OrbitAppCore {
         .map(|v| v.agents)
     }
 
-    pub fn upsert_custom_acp_agent_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        spec: AcpAgentSpec,
-    ) -> Result<Vec<AcpAgentAvailability>, String> {
-        self.runtime
-            .block_on(self.upsert_custom_acp_agent_async(host_id, spec))
-    }
-
     pub async fn delete_custom_acp_agent_async(
         self: &Arc<Self>,
         host_id: &str,
         agent_id: &str,
     ) -> Result<Vec<AcpAgentAvailability>, String> {
-        let owned_id = agent_id.to_string();
+        let agent_id = agent_id.to_string();
         self.send_acp_snapshot_rpc(
             host_id,
             move |request_id| WireMessage::DeleteCustomAcpAgent {
                 request_id,
-                agent_id: owned_id,
+                agent_id,
             },
             10,
         )
         .await
         .map(|v| v.agents)
-    }
-
-    pub fn delete_custom_acp_agent_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        agent_id: &str,
-    ) -> Result<Vec<AcpAgentAvailability>, String> {
-        self.runtime
-            .block_on(self.delete_custom_acp_agent_async(host_id, agent_id))
     }
 
     pub async fn refresh_acp_registry_async(
@@ -1356,218 +1032,6 @@ impl OrbitAppCore {
         .await
     }
 
-    pub fn refresh_acp_registry_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        registry_url: Option<String>,
-    ) -> Result<crate::contract::AcpRegistryRefreshView, String> {
-        self.runtime
-            .block_on(self.refresh_acp_registry_async(host_id, registry_url))
-    }
-
-    pub async fn test_acp_agent_async(
-        self: &Arc<Self>,
-        host_id: &str,
-        agent_id: &str,
-        cwd: Option<String>,
-    ) -> Result<AcpProbeResult, String> {
-        let owned_id = agent_id.to_string();
-        self.send_rpc(
-            host_id,
-            move |req_id| WireMessage::TestAcpAgent {
-                request_id: req_id,
-                agent_id: owned_id,
-                cwd,
-            },
-            "send TestAcpAgent",
-            Duration::from_secs(15),
-        )
-        .await
-    }
-
-    pub fn test_acp_agent_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        agent_id: &str,
-        cwd: Option<String>,
-    ) -> Result<AcpProbeResult, String> {
-        self.runtime
-            .block_on(self.test_acp_agent_async(host_id, agent_id, cwd))
-    }
-
-    // --- External MCP Server Manager (stdio + Streamable HTTP/SSE + live probe) ---
-
-    pub(super) async fn send_external_mcp_snapshot_rpc(
-        self: &Arc<Self>,
-        host_id: &str,
-        make_msg: impl FnOnce(Uuid) -> WireMessage + Send + 'static,
-        timeout_secs: u64,
-    ) -> Result<Vec<ExternalMcpServerRecord>, String> {
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            guard
-                .get(host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?
-                .session
-                .clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected".into());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host = host_id.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let reg_err = match core.hosts.write() {
-                Ok(mut guard) => match guard.get_mut(&owned_host) {
-                    Some(h) if h.session.is_some() => {
-                        h.pending_rpcs.insert_typed(req_id, ack_tx);
-                        None
-                    }
-                    Some(_) => Some("Host disconnected".to_string()),
-                    None => Some(format!("host `{owned_host}` removed")),
-                },
-                Err(_) => Some("host state lock poisoned".to_string()),
-            };
-            if let Some(err) = reg_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-            if let Err(e) = session.send_wire(make_msg(req_id)).await {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send MCP server RPC: {e}")));
-                return;
-            }
-            let outcome =
-                match tokio::time::timeout(Duration::from_secs(timeout_secs), ack_rx).await {
-                    Ok(Ok(Ok(servers))) => Ok(servers),
-                    Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                    Ok(Err(_)) => Err("Host disconnected while updating MCP servers".to_string()),
-                    Err(_) => {
-                        if let Ok(mut guard) = core.hosts.write()
-                            && let Some(h) = guard.get_mut(&owned_host)
-                        {
-                            h.pending_rpcs.remove(&req_id);
-                        }
-                        Err("Timed out waiting for daemon MCP servers response".to_string())
-                    }
-                };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "External MCP server task cancelled".to_string())?
-    }
-
-    pub async fn list_external_mcp_servers_async(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: Option<String>,
-    ) -> Result<Vec<ExternalMcpServerRecord>, String> {
-        self.send_external_mcp_snapshot_rpc(
-            host_id,
-            move |request_id| WireMessage::ListExternalMcpServers { request_id, cwd },
-            10,
-        )
-        .await
-    }
-
-    pub async fn upsert_external_mcp_server_async(
-        self: &Arc<Self>,
-        req: UpsertExternalMcpServerRequest,
-    ) -> Result<Vec<ExternalMcpServerRecord>, String> {
-        let host_id = req.host_id.clone();
-        self.send_external_mcp_snapshot_rpc(
-            &host_id,
-            move |request_id| WireMessage::UpsertExternalMcpServer {
-                request_id,
-                scope: req.scope,
-                cwd: req.cwd,
-                name: req.name,
-                transport: Box::new(req.transport),
-                env: req.env,
-                headers: req.headers,
-                keep_existing_secrets: req.keep_existing_secrets,
-                enabled: req.enabled,
-                create_only: req.create_only,
-            },
-            10,
-        )
-        .await
-    }
-
-    pub async fn toggle_external_mcp_server_async(
-        self: &Arc<Self>,
-        host_id: &str,
-        server_id: &str,
-        enabled: bool,
-        cwd: Option<String>,
-    ) -> Result<Vec<ExternalMcpServerRecord>, String> {
-        let owned_id = server_id.to_string();
-        self.send_external_mcp_snapshot_rpc(
-            host_id,
-            move |request_id| WireMessage::ToggleExternalMcpServer {
-                request_id,
-                server_id: owned_id,
-                enabled,
-                cwd,
-            },
-            10,
-        )
-        .await
-    }
-
-    pub async fn delete_external_mcp_server_async(
-        self: &Arc<Self>,
-        host_id: &str,
-        server_id: &str,
-        cwd: Option<String>,
-    ) -> Result<Vec<ExternalMcpServerRecord>, String> {
-        let owned_id = server_id.to_string();
-        self.send_external_mcp_snapshot_rpc(
-            host_id,
-            move |request_id| WireMessage::DeleteExternalMcpServer {
-                request_id,
-                server_id: owned_id,
-                cwd,
-            },
-            10,
-        )
-        .await
-    }
-
-    pub async fn probe_external_mcp_server_async(
-        self: &Arc<Self>,
-        host_id: &str,
-        server_id: &str,
-        cwd: Option<String>,
-    ) -> Result<McpProbeResult, String> {
-        let owned_id = server_id.to_string();
-        self.send_rpc(
-            host_id,
-            move |req_id| WireMessage::ProbeExternalMcpServer {
-                request_id: req_id,
-                server_id: owned_id,
-                cwd,
-            },
-            "send ProbeExternalMcpServer",
-            Duration::from_secs(12),
-        )
-        .await
-    }
-
     pub(super) fn normalize_managed_skills_cwd(cwd: Option<&str>) -> Option<String> {
         cwd.filter(|s| !s.trim().is_empty() && *s != "~")
             .map(ToString::to_string)
@@ -1580,72 +1044,21 @@ impl OrbitAppCore {
         build_wire: impl FnOnce(Uuid, Option<String>) -> WireMessage + Send + 'static,
     ) -> Result<Vec<ManagedSkillRecord>, String> {
         let normalized_cwd = Self::normalize_managed_skills_cwd(cwd.as_deref());
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to manage skills".to_string());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host = host_id.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let reg_err = match core.hosts.write() {
-                Ok(mut guard) => match guard.get_mut(&owned_host) {
-                    Some(h) if h.session.is_some() => {
-                        h.active_managed_skills_cwd = normalized_cwd.clone();
-                        h.pending_managed_skills_lists
-                            .insert(req_id, (normalized_cwd.clone(), ack_tx));
-                        None
-                    }
-                    Some(_) => Some("Host disconnected".to_string()),
-                    None => Some(format!("host `{owned_host}` removed")),
-                },
-                Err(_) => Some("host state lock poisoned".to_string()),
-            };
-            if let Some(err) = reg_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-            if let Err(e) = session.send_wire(build_wire(req_id, normalized_cwd)).await {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host)
-                {
-                    h.pending_managed_skills_lists.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send skills RPC: {e}")));
-                return;
-            }
-            let outcome = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
-                Ok(Ok(Ok(skills))) => Ok(skills),
-                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                Ok(Err(_)) => Err("Host disconnected while updating skills".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host)
-                    {
-                        h.pending_managed_skills_lists.remove(&req_id);
-                    }
-                    Err("Timed out waiting for managed skills snapshot".to_string())
-                }
-            };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "managed skills request cancelled".to_string())?
+        let reg_cwd = normalized_cwd.clone();
+        self.send_custom_rpc(
+            host_id,
+            move |h, req_id, tx| {
+                h.active_managed_skills_cwd = reg_cwd.clone();
+                h.pending_managed_skills_lists.insert(req_id, (reg_cwd, tx));
+            },
+            |h, req_id| {
+                h.pending_managed_skills_lists.remove(&req_id);
+            },
+            move |request_id| build_wire(request_id, normalized_cwd),
+            "update managed skills",
+            Duration::from_secs(15),
+        )
+        .await
     }
 
     pub async fn list_managed_skills_async(
@@ -1665,19 +1078,15 @@ impl OrbitAppCore {
         skill_id: &str,
         cwd: Option<String>,
     ) -> Result<ManagedSkillContentView, String> {
-        let normalized_cwd = Self::normalize_managed_skills_cwd(cwd.as_deref());
-        let owned_skill_id = skill_id.to_string();
-        self.send_rpc(
-            host_id,
-            move |req_id| WireMessage::ReadManagedSkill {
-                request_id: req_id,
-                skill_id: owned_skill_id,
-                cwd: normalized_cwd,
-            },
-            "send ReadManagedSkill",
-            Duration::from_secs(15),
-        )
-        .await
+        let cwd = Self::normalize_managed_skills_cwd(cwd.as_deref());
+        let skill_id = skill_id.to_string();
+        host_rpc!(self, host_id, 15, "send ReadManagedSkill", |request_id| {
+            WireMessage::ReadManagedSkill {
+                request_id,
+                skill_id,
+                cwd,
+            }
+        })
     }
 
     pub async fn upsert_managed_skill_async(
@@ -1710,11 +1119,11 @@ impl OrbitAppCore {
         enabled: bool,
         cwd: Option<String>,
     ) -> Result<Vec<ManagedSkillRecord>, String> {
-        let owned_skill_id = skill_id.to_string();
+        let skill_id = skill_id.to_string();
         self.request_managed_skills_snapshot(host_id, cwd, move |request_id, cwd| {
             WireMessage::ToggleManagedSkill {
                 request_id,
-                skill_id: owned_skill_id,
+                skill_id,
                 enabled,
                 cwd,
             }
@@ -1728,11 +1137,11 @@ impl OrbitAppCore {
         skill_id: &str,
         cwd: Option<String>,
     ) -> Result<Vec<ManagedSkillRecord>, String> {
-        let owned_skill_id = skill_id.to_string();
+        let skill_id = skill_id.to_string();
         self.request_managed_skills_snapshot(host_id, cwd, move |request_id, cwd| {
             WireMessage::DeleteManagedSkill {
                 request_id,
-                skill_id: owned_skill_id,
+                skill_id,
                 cwd,
             }
         })
@@ -1877,6 +1286,43 @@ impl OrbitAppCore {
         .await
     }
 
+    async fn read_local_raw_file(
+        cwd: String,
+        path: String,
+        offset_bytes: Option<u64>,
+        max_bytes: Option<u64>,
+        expected_etag: Option<String>,
+        writable: bool,
+    ) -> Result<RawFileReadResponse, String> {
+        tokio::task::spawn_blocking(move || {
+            let local = crate::desktop_ops::read_local_workspace_file_chunk_with_writable(
+                &cwd,
+                &path,
+                offset_bytes,
+                max_bytes,
+                expected_etag.as_deref(),
+                writable,
+            )?;
+            Ok(RawFileReadResponse {
+                resolved_path: local.resolved_path,
+                content_kind: local.content_kind,
+                mime_type: local.mime_type,
+                content: local.content,
+                size_bytes: local.size_bytes,
+                truncated: local.truncated,
+                etag: local.etag,
+                mtime_unix_ms: local.mtime_unix_ms,
+                writable: local.writable,
+                line_ending: local.line_ending,
+                offset_bytes: local.offset_bytes,
+                next_offset_bytes: local.next_offset_bytes,
+                etag_mismatch: local.etag_mismatch,
+            })
+        })
+        .await
+        .map_err(|_| "local file read task cancelled".to_string())?
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read_workspace_file_on_host_options(
         self: &Arc<Self>,
@@ -1888,7 +1334,7 @@ impl OrbitAppCore {
         expected_etag: Option<String>,
         prefix_highlight_only: bool,
     ) -> Result<WorkspaceFileView, String> {
-        let (session, is_local) = {
+        let (has_session, is_local) = {
             let guard = self
                 .hosts
                 .read()
@@ -1896,230 +1342,85 @@ impl OrbitAppCore {
             let h = guard
                 .get(host_id)
                 .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            (h.session.clone(), h.is_local)
+            (h.session.is_some(), h.is_local)
         };
 
-        // Fast path for the local host: read directly from disk (with identical canonicalized
-        // workspace & managed-root containment) to avoid WebSocket + Noise_NK + Zstd round-trips
-        // and outside-cwd daemon rejection retries when clicking file/artifact links in chat.
-        // Only advertise `writable: true` when a live local daemon session is connected to save edits.
         if is_local {
-            let owned_host = host_id.to_string();
-            let owned_cwd = cwd.to_string();
-            let owned_path = path.to_string();
-            let owned_expected_etag = expected_etag.clone();
-            let has_session = session.is_some();
-            let local_res = tokio::task::spawn_blocking(move || {
-                let raw = crate::desktop_ops::read_local_workspace_file_chunk_with_writable(
-                    &owned_cwd,
-                    &owned_path,
-                    offset_bytes,
-                    max_bytes,
-                    owned_expected_etag.as_deref(),
-                    has_session,
-                )?;
-                Ok::<WorkspaceFileView, String>(build_workspace_file_view(
-                    &owned_host,
-                    &owned_cwd,
-                    &owned_path,
-                    RawFileReadResponse {
-                        resolved_path: raw.resolved_path,
-                        content_kind: raw.content_kind,
-                        mime_type: raw.mime_type,
-                        content: raw.content,
-                        size_bytes: raw.size_bytes,
-                        truncated: raw.truncated,
-                        etag: raw.etag,
-                        mtime_unix_ms: raw.mtime_unix_ms,
-                        writable: raw.writable,
-                        line_ending: raw.line_ending,
-                        offset_bytes: raw.offset_bytes,
-                        next_offset_bytes: raw.next_offset_bytes,
-                        etag_mismatch: raw.etag_mismatch,
-                    },
-                    prefix_highlight_only,
-                ))
-            })
-            .await
-            .map_err(|_| "local file read task cancelled".to_string())?;
-
-            match local_res {
-                Ok(view) => return Ok(view),
-                Err(err) if !has_session => return Err(err),
-                Err(_) => {
-                    // Fall through to connected daemon RPC (e.g. for custom daemon-side attachment roots)
+            let local_raw = Self::read_local_raw_file(
+                cwd.to_string(),
+                path.to_string(),
+                offset_bytes,
+                max_bytes,
+                expected_etag.clone(),
+                has_session,
+            )
+            .await;
+            match local_raw {
+                Ok(raw) => {
+                    let (h, c, p) = (host_id.to_string(), cwd.to_string(), path.to_string());
+                    return tokio::task::spawn_blocking(move || {
+                        build_workspace_file_view(&h, &c, &p, raw, prefix_highlight_only)
+                    })
+                    .await
+                    .map_err(|_| "file highlight task cancelled".to_string());
                 }
+                Err(err) if !has_session => return Err(err),
+                Err(_) => {}
             }
         }
 
-        let Some(session) = session else {
-            return Err("Remote host is disconnected; reconnect to open files".into());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host_id = host_id.to_string();
-        let owned_cwd = cwd.to_string();
-        let owned_path = path.to_string();
-        let owned_expected_etag = expected_etag;
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some("Host disconnected before reading file".to_string()),
-                        None => Some(format!("host `{owned_host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            let send_res = session
-                .send_wire(WireMessage::ReadWorkspaceFile {
-                    request_id: req_id,
-                    cwd: owned_cwd.clone(),
-                    path: owned_path.clone(),
+        let timeout_secs = if is_local { 8 } else { 45 };
+        let (rpc_cwd, rpc_path, rpc_etag) =
+            (cwd.to_string(), path.to_string(), expected_etag.clone());
+        let raw_res: Result<RawFileReadResponse, String> = host_rpc!(
+            self,
+            host_id,
+            timeout_secs,
+            "read workspace file",
+            |request_id| {
+                WireMessage::ReadWorkspaceFile {
+                    request_id,
+                    cwd: rpc_cwd,
+                    path: rpc_path,
                     max_bytes,
                     offset_bytes,
-                    expected_etag: owned_expected_etag.clone(),
-                })
-                .await;
-
-            if let Err(e) = send_res {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
+                    expected_etag: rpc_etag,
                 }
-                let _ = res_tx.send(Err(format!("failed to request file read: {e}")));
-                return;
             }
-
-            // Generous timeout on remote hosts for up to 25 MiB multimodal media previews
-            let timeout_secs = if is_local { 8 } else { 45 };
-            let raw_res = match tokio::time::timeout(Duration::from_secs(timeout_secs), ack_rx).await
-            {
-                Ok(Ok(Ok(raw))) => Ok(raw),
-                Ok(Ok(Err(rpc_err))) => {
-                    if is_local && rpc_err.contains("outside the workspace directory") {
-                        let fallback_cwd = owned_cwd.clone();
-                        let fallback_path = owned_path.clone();
-                        let fallback_etag = owned_expected_etag.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            crate::desktop_ops::read_local_workspace_file_chunk_with_writable(
-                                &fallback_cwd,
-                                &fallback_path,
-                                offset_bytes,
-                                max_bytes,
-                                fallback_etag.as_deref(),
-                                false,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok(local)) => Ok(RawFileReadResponse {
-                                resolved_path: local.resolved_path,
-                                content_kind: local.content_kind,
-                                mime_type: local.mime_type,
-                                content: local.content,
-                                size_bytes: local.size_bytes,
-                                truncated: local.truncated,
-                                etag: local.etag,
-                                mtime_unix_ms: local.mtime_unix_ms,
-                                writable: local.writable,
-                                line_ending: local.line_ending,
-                                offset_bytes: local.offset_bytes,
-                                next_offset_bytes: local.next_offset_bytes,
-                                etag_mismatch: local.etag_mismatch,
-                            }),
-                            _ => Err(rpc_err),
-                        }
-                    } else {
-                        Err(rpc_err)
-                    }
-                }
-                Ok(Err(_)) => Err("Host disconnected while reading file".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    if is_local {
-                        let fallback_cwd = owned_cwd.clone();
-                        let fallback_path = owned_path.clone();
-                        let fallback_etag = owned_expected_etag.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            crate::desktop_ops::read_local_workspace_file_chunk_with_writable(
-                                &fallback_cwd,
-                                &fallback_path,
-                                offset_bytes,
-                                max_bytes,
-                                fallback_etag.as_deref(),
-                                false,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok(local)) => Ok(RawFileReadResponse {
-                                resolved_path: local.resolved_path,
-                                content_kind: local.content_kind,
-                                mime_type: local.mime_type,
-                                content: local.content,
-                                size_bytes: local.size_bytes,
-                                truncated: local.truncated,
-                                etag: local.etag,
-                                mtime_unix_ms: local.mtime_unix_ms,
-                                writable: local.writable,
-                                line_ending: local.line_ending,
-                                offset_bytes: local.offset_bytes,
-                                next_offset_bytes: local.next_offset_bytes,
-                                etag_mismatch: local.etag_mismatch,
-                            }),
-                            Ok(Err(e)) => Err(e),
-                            Err(_) => Err("local file read task cancelled".to_string()),
-                        }
-                    } else {
-                        Err(
-                            "Timed out waiting for remote daemon to read file (ensure remote orbit daemon is up to date)"
-                                .to_string(),
-                        )
-                    }
-                }
-            };
-
-            let final_view = match raw_res {
-                Ok(raw) => tokio::task::spawn_blocking(move || {
-                    build_workspace_file_view(
-                        &owned_host_id,
-                        &owned_cwd,
-                        &owned_path,
-                        raw,
-                        prefix_highlight_only,
-                    )
-                })
+        );
+        let raw = match raw_res {
+            Ok(raw) => raw,
+            Err(err) if is_local && err.contains("outside the workspace directory") => {
+                Self::read_local_raw_file(
+                    cwd.to_string(),
+                    path.to_string(),
+                    offset_bytes,
+                    max_bytes,
+                    expected_etag,
+                    false,
+                )
                 .await
-                .map_err(|_| "file highlight task cancelled".to_string()),
-                Err(e) => Err(e),
-            };
-            let _ = res_tx.send(final_view);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "file read task cancelled".to_string())?
+                .map_err(|_| err)?
+            }
+            Err(err) if is_local && err.starts_with("Timed out") => {
+                Self::read_local_raw_file(
+                    cwd.to_string(),
+                    path.to_string(),
+                    offset_bytes,
+                    max_bytes,
+                    expected_etag,
+                    false,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
+        let (h, c, p) = (host_id.to_string(), cwd.to_string(), path.to_string());
+        tokio::task::spawn_blocking(move || {
+            build_workspace_file_view(&h, &c, &p, raw, prefix_highlight_only)
+        })
+        .await
+        .map_err(|_| "file highlight task cancelled".to_string())
     }
 
     /// Fuzzy-search workspace code symbols on any connected local or remote Orbit host.
@@ -2127,7 +1428,7 @@ impl OrbitAppCore {
         self: &Arc<Self>,
         req: crate::contract::SearchWorkspaceSymbolsRequest,
     ) -> Result<crate::contract::WorkspaceSymbolsView, String> {
-        let (session, is_local) = {
+        let (has_session, is_local) = {
             let guard = self
                 .hosts
                 .read()
@@ -2135,835 +1436,89 @@ impl OrbitAppCore {
             let h = guard
                 .get(&req.host_id)
                 .ok_or_else(|| format!("host `{}` not found", req.host_id))?;
-            (h.session.clone(), h.is_local)
+            (h.session.is_some(), h.is_local)
         };
-
-        let Some(session) = session else {
+        if !has_session {
             return Ok(crate::contract::WorkspaceSymbolsView {
                 host_id: req.host_id,
                 cwd: req.cwd,
                 symbols: Vec::new(),
                 truncated: false,
             });
-        };
-
-        let core = Arc::clone(self);
-        let owned_host_id = req.host_id.clone();
-        let owned_cwd = req.cwd.clone();
-        let owned_query = req.query.clone();
+        }
         let limit = if req.limit == 0 {
             30
         } else {
             req.limit.min(100)
         };
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some("Host disconnected before searching symbols".to_string()),
-                        None => Some(format!("host `{owned_host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            let send_res = session
-                .send_wire(WireMessage::SearchWorkspaceSymbols {
-                    request_id: req_id,
-                    cwd: owned_cwd.clone(),
-                    query: owned_query,
-                    limit,
-                })
-                .await;
-
-            if let Err(e) = send_res {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to request symbol search: {e}")));
-                return;
-            }
-
-            let timeout_secs = if is_local { 6 } else { 15 };
-            let outcome =
-                match tokio::time::timeout(Duration::from_secs(timeout_secs), ack_rx).await {
-                    Ok(Ok(Ok((symbols, truncated)))) => Ok(crate::contract::WorkspaceSymbolsView {
-                        host_id: owned_host_id,
-                        cwd: owned_cwd,
-                        symbols,
-                        truncated,
-                    }),
-                    Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                    Ok(Err(_)) => Err("Host disconnected while searching symbols".to_string()),
-                    Err(_) => {
-                        if let Ok(mut guard) = core.hosts.write()
-                            && let Some(h) = guard.get_mut(&owned_host_id)
-                        {
-                            h.pending_rpcs.remove(&req_id);
-                        }
-                        Err("Timed out waiting for workspace symbol search".to_string())
-                    }
-                };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "symbol search task cancelled".to_string())?
-    }
-
-    /// Atomically write UTF-8 content to a workspace file on any connected host with optimistic concurrency.
-    pub async fn write_workspace_file_on_host(
-        self: &Arc<Self>,
-        req: WriteWorkspaceFileRequest,
-    ) -> Result<WorkspaceFileWriteResultView, String> {
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(&req.host_id)
-                .ok_or_else(|| format!("host `{}` not found", req.host_id))?;
-            h.session.clone()
-        };
-
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to save files".into());
-        };
-
-        let core = Arc::clone(self);
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&req.host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some("Host disconnected before saving file".to_string()),
-                        None => Some(format!("host `{}` removed", req.host_id)),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            let send_res = session
-                .send_wire(WireMessage::WriteWorkspaceFile {
-                    request_id: req_id,
-                    cwd: req.cwd,
-                    path: req.path,
-                    content: req.content,
-                    expected_etag: req.expected_etag,
-                    force: req.force,
-                })
-                .await;
-
-            if let Err(e) = send_res {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&req.host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send file write: {e}")));
-                return;
-            }
-
-            let out = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err("Host disconnected while saving file".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&req.host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err(
-                        "Timed out waiting for daemon to save file (ensure orbit daemon is up to date)"
-                            .to_string(),
-                    )
-                }
-            };
-            let _ = res_tx.send(out);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "file write task cancelled".to_string())?
-    }
-
-    pub(super) async fn dispatch_path_rules_snapshot_on_host(
-        self: &Arc<Self>,
-        host_id: String,
-        build_wire: impl FnOnce(Uuid) -> WireMessage + Send + 'static,
-        op_label: &'static str,
-    ) -> Result<PathRulesSnapshotView, String> {
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(&host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-
-        let Some(session) = session else {
-            return Err(format!("Host is disconnected; reconnect to {op_label}"));
-        };
-
-        let core = Arc::clone(self);
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some(format!("Host disconnected before {op_label}")),
-                        None => Some(format!("host `{host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            if let Err(e) = session.send_wire(build_wire(req_id)).await {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to {op_label}: {e}")));
-                return;
-            }
-
-            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(format!("Host disconnected while trying to {op_label}")),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err(format!(
-                        "Timed out waiting for daemon to {op_label} (ensure orbit daemon is up to date)"
-                    ))
-                }
-            };
-            let _ = res_tx.send(out);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| format!("{op_label} task cancelled"))?
-    }
-
-    pub async fn list_path_rules_on_host(
-        self: &Arc<Self>,
-        host_id: String,
-        cwd: String,
-    ) -> Result<PathRulesSnapshotView, String> {
-        self.dispatch_path_rules_snapshot_on_host(
-            host_id,
-            move |request_id| WireMessage::ListPathRules { request_id, cwd },
-            "list path rules",
-        )
-        .await
-    }
-
-    pub async fn upsert_path_rule_on_host(
-        self: &Arc<Self>,
-        req: UpsertPathRuleRequest,
-    ) -> Result<PathRulesSnapshotView, String> {
-        self.dispatch_path_rules_snapshot_on_host(
-            req.host_id,
-            move |request_id| {
-                WireMessage::UpsertPathRule(Box::new(orbit_protocol::UpsertPathRuleRequest {
-                    request_id,
-                    cwd: req.cwd,
-                    scope: req.scope,
-                    name: req.name,
-                    description: req.description,
-                    trigger_mode: req.trigger_mode,
-                    globs: req.globs,
-                    enabled: req.enabled,
-                    body: req.body,
-                    expected_etag: req.expected_etag,
-                }))
-            },
-            "save path rule",
-        )
-        .await
-    }
-
-    pub async fn delete_path_rule_on_host(
-        self: &Arc<Self>,
-        req: DeletePathRuleRequest,
-    ) -> Result<PathRulesSnapshotView, String> {
-        self.dispatch_path_rules_snapshot_on_host(
-            req.host_id,
-            move |request_id| WireMessage::DeletePathRule {
+        let timeout_secs = if is_local { 6 } else { 15 };
+        let cwd_wire = req.cwd.clone();
+        let query = req.query;
+        let (symbols, truncated): (Vec<orbit_protocol::WorkspaceSymbolEntry>, bool) = host_rpc!(
+            self,
+            &req.host_id,
+            timeout_secs,
+            "search workspace symbols",
+            |request_id| WireMessage::SearchWorkspaceSymbols {
                 request_id,
-                cwd: req.cwd,
-                path: req.path,
-            },
-            "delete path rule",
-        )
-        .await
-    }
-
-    pub async fn match_path_rules_on_host(
-        self: &Arc<Self>,
-        req: MatchPathRulesRequest,
-    ) -> Result<MatchedPathRulesView, String> {
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(&req.host_id)
-                .ok_or_else(|| format!("host `{}` not found", req.host_id))?;
-            h.session.clone()
-        };
-
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to match path rules".into());
-        };
-
-        let core = Arc::clone(self);
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&req.host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some("Host disconnected before matching path rules".to_string()),
-                        None => Some(format!("host `{}` removed", req.host_id)),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            let send_res = session
-                .send_wire(WireMessage::MatchPathRules {
-                    request_id: req_id,
-                    cwd: req.cwd,
-                    active_paths: req.active_paths,
-                    manual_rule_names: req.manual_rule_names,
-                })
-                .await;
-
-            if let Err(e) = send_res {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&req.host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to match path rules: {e}")));
-                return;
-            }
-
-            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err("Host disconnected while matching path rules".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&req.host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err(
-                        "Timed out waiting for daemon to match path rules (ensure orbit daemon is up to date)"
-                            .to_string(),
-                    )
-                }
-            };
-            let _ = res_tx.send(out);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "match path rules task cancelled".to_string())?
-    }
-
-    /// List discovered and active LSP language servers for a workspace on any connected host.
-    pub async fn list_lsp_servers_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-    ) -> Result<Vec<LspServerStatus>, String> {
-        self.dispatch_lsp_servers_rpc(
-            host_id.to_string(),
-            {
-                let cwd = cwd.to_string();
-                move |request_id| WireMessage::ListLspServers { request_id, cwd }
-            },
-            "list LSP servers",
-            Duration::from_secs(20),
-        )
-        .await
-    }
-
-    /// Restart (or start fresh) a language server for a workspace on any connected host.
-    pub async fn restart_lsp_server_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        server_id: &str,
-    ) -> Result<Vec<LspServerStatus>, String> {
-        self.dispatch_lsp_servers_rpc(
-            host_id.to_string(),
-            {
-                let cwd = cwd.to_string();
-                let server_id = server_id.to_string();
-                move |request_id| WireMessage::RestartLspServer {
-                    request_id,
-                    cwd,
-                    server_id,
-                }
-            },
-            "restart LSP server",
-            Duration::from_secs(20),
-        )
-        .await
-    }
-
-    pub(super) async fn dispatch_lsp_servers_rpc(
-        self: &Arc<Self>,
-        host_id: String,
-        build_wire: impl FnOnce(Uuid) -> WireMessage + Send + 'static,
-        op_label: &'static str,
-        timeout: Duration,
-    ) -> Result<Vec<LspServerStatus>, String> {
-        self.send_rpc(&host_id, build_wire, op_label, timeout).await
-    }
-
-    /// Query workspace or document symbols via LSP on any connected host.
-    pub async fn lsp_query_symbols_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        query: &str,
-        path: Option<String>,
-        limit: u32,
-    ) -> Result<Vec<LspSymbolInfo>, String> {
-        let host_id = host_id.to_string();
-        let cwd = cwd.to_string();
-        let query = query.to_string();
-        self.send_rpc(
-            &host_id,
-            move |req_id| WireMessage::LspQuerySymbols {
-                request_id: req_id,
-                cwd,
+                cwd: cwd_wire,
                 query,
-                path,
                 limit,
-            },
-            "send LSP symbol query",
-            Duration::from_secs(20),
-        )
-        .await
-    }
-
-    /// Fetch LSP diagnostics for a file or workspace on any connected host.
-    pub async fn lsp_get_diagnostics_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: Option<String>,
-    ) -> Result<Vec<LspDiagnostic>, String> {
-        let host_id = host_id.to_string();
-        let cwd = cwd.to_string();
-        self.send_rpc(
-            &host_id,
-            move |req_id| WireMessage::LspGetDiagnostics {
-                request_id: req_id,
-                cwd,
-                path,
-            },
-            "send LSP diagnostics request",
-            Duration::from_secs(20),
-        )
-        .await
-    }
-
-    /// Resolve Go-to-Definition locations at a 1-based `(line, col)` on any connected host.
-    pub async fn lsp_goto_definition_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: &str,
-        line: u32,
-        col: u32,
-    ) -> Result<Vec<LspLocation>, String> {
-        let host_id = host_id.to_string();
-        let cwd = cwd.to_string();
-        let path = path.to_string();
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(&host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to resolve definitions".into());
-        };
-
-        let core = Arc::clone(self);
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let register_err = match core.hosts.write() {
-                Ok(mut guard) => match guard.get_mut(&host_id) {
-                    Some(h) if h.session.is_some() => {
-                        h.pending_rpcs.insert_typed(req_id, ack_tx);
-                        None
-                    }
-                    Some(_) => Some("Host disconnected before resolving definition".to_string()),
-                    None => Some(format!("host `{host_id}` removed")),
-                },
-                Err(_) => Some("host state lock poisoned".to_string()),
-            };
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
             }
-            if let Err(e) = session
-                .send_wire(WireMessage::LspGotoDefinition {
-                    request_id: req_id,
-                    cwd,
-                    path,
-                    line,
-                    col,
-                })
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!(
-                    "failed to send LSP goto-definition request: {e}"
-                )));
-                return;
-            }
-            let out = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err("Host disconnected while resolving definition".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err("Timed out waiting for LSP definition".to_string())
-                }
+        )?;
+        Ok(crate::contract::WorkspaceSymbolsView {
+            host_id: req.host_id,
+            cwd: req.cwd,
+            symbols,
+            truncated,
+        })
+    }
+
+    define_host_rpcs! {
+        pub async fn write_workspace_file_on_host(self: &Arc<Self>, req: WriteWorkspaceFileRequest) -> WorkspaceFileWriteResultView
+            [&req.host_id, 20, "save file"] => |request_id| WireMessage::WriteWorkspaceFile {
+                request_id, cwd: req.cwd, path: req.path, content: req.content, expected_etag: req.expected_etag, force: req.force,
             };
-            let _ = res_tx.send(out);
-        });
-        res_rx
-            .await
-            .map_err(|_| "LSP goto-definition task cancelled".to_string())?
-    }
-
-    /// Resolve `textDocument/hover` documentation at a 1-based `(line, col)` on any connected host.
-    pub async fn lsp_hover_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: &str,
-        line: u32,
-        col: u32,
-        content: Option<String>,
-    ) -> Result<Option<LspHoverInfo>, String> {
-        let host_id = host_id.to_string();
-        let cwd = cwd.to_string();
-        let path = path.to_string();
-        self.send_rpc(
-            &host_id,
-            move |req_id| WireMessage::LspHover {
-                request_id: req_id,
-                cwd,
-                path,
-                line,
-                col,
-                content,
-            },
-            "send LSP hover request",
-            Duration::from_secs(12),
-        )
-        .await
-    }
-
-    /// Resolve workspace-confined `textDocument/references` locations on any connected host.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn lsp_references_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: &str,
-        line: u32,
-        col: u32,
-        include_declaration: bool,
-        content: Option<String>,
-    ) -> Result<Vec<LspReferenceLocation>, String> {
-        let host_id = host_id.to_string();
-        let cwd = cwd.to_string();
-        let path = path.to_string();
-        self.send_rpc(
-            &host_id,
-            move |req_id| WireMessage::LspReferences {
-                request_id: req_id,
-                cwd,
-                path,
-                line,
-                col,
-                include_declaration,
-                content,
-            },
-            "send LSP references request",
-            Duration::from_secs(20),
-        )
-        .await
-    }
-
-    /// Resolve `textDocument/completion` candidates on any connected host.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn lsp_completion_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: &str,
-        line: u32,
-        col: u32,
-        trigger_character: Option<String>,
-        content: Option<String>,
-    ) -> Result<Vec<LspCompletionItem>, String> {
-        let host_id = host_id.to_string();
-        let cwd = cwd.to_string();
-        let path = path.to_string();
-        self.send_rpc(
-            &host_id,
-            move |req_id| WireMessage::LspCompletion {
-                request_id: req_id,
-                cwd,
-                path,
-                line,
-                col,
-                trigger_character,
-                content,
-            },
-            "send LSP completion request",
-            Duration::from_secs(12),
-        )
-        .await
-    }
-
-    /// Resolve `textDocument/codeAction` quick fixes and refactors on any connected host.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn lsp_code_action_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: &str,
-        line: u32,
-        col: u32,
-        end_line: u32,
-        end_col: u32,
-        diagnostics: Vec<LspDiagnostic>,
-        content: Option<String>,
-    ) -> Result<Vec<LspCodeAction>, String> {
-        let host_id = host_id.to_string();
-        let cwd = cwd.to_string();
-        let path = path.to_string();
-        self.send_rpc(
-            &host_id,
-            move |req_id| WireMessage::LspCodeActionRequest {
-                request_id: req_id,
-                cwd,
-                path,
-                line,
-                col,
-                end_line,
-                end_col,
-                diagnostics,
-                content,
-            },
-            "send LSP codeAction request",
-            Duration::from_secs(15),
-        )
-        .await
-    }
-
-    /// Execute `textDocument/rename` atomically inside the workspace on any connected host.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn lsp_rename_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: &str,
-        line: u32,
-        col: u32,
-        new_name: &str,
-        content: Option<String>,
-    ) -> Result<LspWorkspaceEditResult, String> {
-        let host_id = host_id.to_string();
-        let cwd = cwd.to_string();
-        let path = path.to_string();
-        let new_name = new_name.to_string();
-        self.send_rpc(
-            &host_id,
-            move |req_id| WireMessage::LspRename {
-                request_id: req_id,
-                cwd,
-                path,
-                line,
-                col,
-                new_name,
-                content,
-            },
-            "send LSP rename request",
-            Duration::from_secs(20),
-        )
-        .await
-    }
-
-    /// Apply a workspace-confined `LspWorkspaceEdit` atomically on any connected host.
-    pub async fn lsp_apply_workspace_edit_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        edit: LspWorkspaceEdit,
-    ) -> Result<LspWorkspaceEditResult, String> {
-        let host_id = host_id.to_string();
-        let cwd = cwd.to_string();
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(&host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to apply workspace edit".into());
-        };
-
-        let core = Arc::clone(self);
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let register_err = match core.hosts.write() {
-                Ok(mut guard) => match guard.get_mut(&host_id) {
-                    Some(h) if h.session.is_some() => {
-                        h.pending_rpcs.insert_typed(req_id, ack_tx);
-                        None
-                    }
-                    Some(_) => Some("Host disconnected before applying workspace edit".to_string()),
-                    None => Some(format!("host `{host_id}` removed")),
-                },
-                Err(_) => Some("host state lock poisoned".to_string()),
+        pub async fn list_path_rules_on_host(self: &Arc<Self>, host_id: String, cwd: String) -> PathRulesSnapshotView
+            [&host_id, 15, "list path rules"] => |request_id| WireMessage::ListPathRules { request_id, cwd };
+        pub async fn upsert_path_rule_on_host(self: &Arc<Self>, req: UpsertPathRuleRequest) -> PathRulesSnapshotView
+            [&req.host_id, 15, "save path rule"] => |request_id| WireMessage::UpsertPathRule(Box::new(orbit_protocol::UpsertPathRuleRequest {
+                request_id, cwd: req.cwd, scope: req.scope, name: req.name, description: req.description,
+                trigger_mode: req.trigger_mode, globs: req.globs, enabled: req.enabled,
+                body: req.body, expected_etag: req.expected_etag,
+            }));
+        pub async fn delete_path_rule_on_host(self: &Arc<Self>, req: DeletePathRuleRequest) -> PathRulesSnapshotView
+            [&req.host_id, 15, "delete path rule"] => |request_id| WireMessage::DeletePathRule { request_id, cwd: req.cwd, path: req.path };
+        pub async fn match_path_rules_on_host(self: &Arc<Self>, req: MatchPathRulesRequest) -> MatchedPathRulesView
+            [&req.host_id, 15, "match path rules"] => |request_id| WireMessage::MatchPathRules {
+                request_id, cwd: req.cwd, active_paths: req.active_paths, manual_rule_names: req.manual_rule_names,
             };
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-            if let Err(e) = session
-                .send_wire(WireMessage::LspApplyWorkspaceEdit {
-                    request_id: req_id,
-                    cwd,
-                    edit,
-                })
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!(
-                    "failed to send LSP apply-workspace-edit request: {e}"
-                )));
-                return;
-            }
-            let out = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err("Host disconnected while applying workspace edit".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err("Timed out waiting for LSP workspace edit".to_string())
-                }
-            };
-            let _ = res_tx.send(out);
-        });
-        res_rx
-            .await
-            .map_err(|_| "LSP workspace edit task cancelled".to_string())?
+        pub async fn list_lsp_servers_on_host(self: &Arc<Self>, host_id: &str, cwd: &str) -> Vec<LspServerStatus>
+            [host_id, 20, "list LSP servers"] own(cwd) => |request_id| WireMessage::ListLspServers { request_id, cwd };
+        pub async fn restart_lsp_server_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, server_id: &str) -> Vec<LspServerStatus>
+            [host_id, 20, "restart LSP server"] own(cwd, server_id) => |request_id| WireMessage::RestartLspServer { request_id, cwd, server_id };
+        pub async fn lsp_query_symbols_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, query: &str, path: Option<String>, limit: u32) -> Vec<LspSymbolInfo>
+            [host_id, 20, "send LSP symbol query"] own(cwd, query) => |request_id| WireMessage::LspQuerySymbols { request_id, cwd, query, path, limit };
+        pub async fn lsp_get_diagnostics_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, path: Option<String>) -> Vec<LspDiagnostic>
+            [host_id, 20, "send LSP diagnostics request"] own(cwd) => |request_id| WireMessage::LspGetDiagnostics { request_id, cwd, path };
+        pub async fn lsp_goto_definition_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, path: &str, line: u32, col: u32) -> Vec<LspLocation>
+            [host_id, 20, "resolve LSP definition"] own(cwd, path) => |request_id| WireMessage::LspGotoDefinition { request_id, cwd, path, line, col };
+        pub async fn lsp_hover_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, path: &str, line: u32, col: u32, content: Option<String>) -> Option<LspHoverInfo>
+            [host_id, 12, "send LSP hover request"] own(cwd, path) => |request_id| WireMessage::LspHover { request_id, cwd, path, line, col, content };
+        #[allow(clippy::too_many_arguments)]
+        pub async fn lsp_references_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, path: &str, line: u32, col: u32, include_declaration: bool, content: Option<String>) -> Vec<LspReferenceLocation>
+            [host_id, 20, "send LSP references request"] own(cwd, path) => |request_id| WireMessage::LspReferences { request_id, cwd, path, line, col, include_declaration, content };
+        #[allow(clippy::too_many_arguments)]
+        pub async fn lsp_completion_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, path: &str, line: u32, col: u32, trigger_character: Option<String>, content: Option<String>) -> Vec<LspCompletionItem>
+            [host_id, 12, "send LSP completion request"] own(cwd, path) => |request_id| WireMessage::LspCompletion { request_id, cwd, path, line, col, trigger_character, content };
+        #[allow(clippy::too_many_arguments)]
+        pub async fn lsp_code_action_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, path: &str, line: u32, col: u32, end_line: u32, end_col: u32, diagnostics: Vec<LspDiagnostic>, content: Option<String>) -> Vec<LspCodeAction>
+            [host_id, 15, "send LSP codeAction request"] own(cwd, path) => |request_id| WireMessage::LspCodeActionRequest { request_id, cwd, path, line, col, end_line, end_col, diagnostics, content };
+        #[allow(clippy::too_many_arguments)]
+        pub async fn lsp_rename_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, path: &str, line: u32, col: u32, new_name: &str, content: Option<String>) -> LspWorkspaceEditResult
+            [host_id, 20, "send LSP rename request"] own(cwd, path, new_name) => |request_id| WireMessage::LspRename { request_id, cwd, path, line, col, new_name, content };
+        pub async fn lsp_apply_workspace_edit_on_host(self: &Arc<Self>, host_id: &str, cwd: &str, edit: LspWorkspaceEdit) -> LspWorkspaceEditResult
+            [host_id, 20, "apply workspace edit"] own(cwd) => |request_id| WireMessage::LspApplyWorkspaceEdit { request_id, cwd, edit };
     }
 
     /// Open (or reuse) an automatic local loopback preview forwarder for a running workspace
@@ -3285,302 +1840,55 @@ impl OrbitAppCore {
         Ok(false)
     }
 
-    pub(super) async fn dispatch_workspace_entry_mutation_on_host(
-        self: &Arc<Self>,
-        host_id: String,
-        build_wire: impl FnOnce(Uuid) -> WireMessage + Send + 'static,
-        op_label: &'static str,
-    ) -> Result<WorkspaceEntryMutationResultView, String> {
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(&host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-
-        let Some(session) = session else {
-            return Err(format!("Host is disconnected; reconnect to {op_label}"));
-        };
-
-        let core = Arc::clone(self);
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some(format!("Host disconnected before {op_label}")),
-                        None => Some(format!("host `{host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
+    define_host_rpcs! {
+        pub async fn create_workspace_entry_on_host(self: &Arc<Self>, req: CreateWorkspaceEntryRequest) -> WorkspaceEntryMutationResultView
+            [&req.host_id, 15, "create workspace entry"] => |request_id| WireMessage::CreateWorkspaceEntry {
+                request_id, cwd: req.cwd, path: req.path, is_dir: req.is_dir, initial_content: req.initial_content,
             };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            if let Err(e) = session.send_wire(build_wire(req_id)).await {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to {op_label}: {e}")));
-                return;
-            }
-
-            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(format!("Host disconnected while trying to {op_label}")),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err(format!(
-                        "Timed out waiting for daemon to {op_label} (ensure orbit daemon is up to date)"
-                    ))
-                }
+        pub async fn rename_workspace_entry_on_host(self: &Arc<Self>, req: RenameWorkspaceEntryRequest) -> WorkspaceEntryMutationResultView
+            [&req.host_id, 15, "rename workspace entry"] => |request_id| WireMessage::RenameWorkspaceEntry {
+                request_id, cwd: req.cwd, old_path: req.old_path, new_path: req.new_path,
             };
-            let _ = res_tx.send(out);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| format!("{op_label} task cancelled"))?
+        pub async fn delete_workspace_entry_on_host(self: &Arc<Self>, req: DeleteWorkspaceEntryRequest) -> WorkspaceEntryMutationResultView
+            [&req.host_id, 15, "delete workspace entry"] => |request_id| WireMessage::DeleteWorkspaceEntry {
+                request_id, cwd: req.cwd, path: req.path,
+            };
+        pub async fn list_instruction_files_on_host(self: &Arc<Self>, req: ListInstructionFilesRequest) -> InstructionFilesSnapshotView
+            [&req.host_id, 15, "list instruction files"] => |request_id| WireMessage::ListInstructionFiles { request_id, cwd: req.cwd };
+        pub async fn read_instruction_file_on_host(self: &Arc<Self>, req: ReadInstructionFileRequest) -> InstructionFileContentView
+            [&req.host_id, 15, "read instruction file"] => |request_id| WireMessage::ReadInstructionFile { request_id, cwd: req.cwd, path: req.path };
+        pub async fn save_instruction_file_on_host(self: &Arc<Self>, req: SaveInstructionFileRequest) -> InstructionFileSavedView
+            [&req.host_id, 20, "save instruction file"] => |request_id| WireMessage::SaveInstructionFile {
+                request_id, cwd: req.cwd, path: req.path, content: req.content, expected_etag: req.expected_etag,
+            };
     }
 
-    pub async fn create_workspace_entry_on_host(
-        self: &Arc<Self>,
-        req: CreateWorkspaceEntryRequest,
-    ) -> Result<WorkspaceEntryMutationResultView, String> {
-        let host_id = req.host_id;
-        let cwd = req.cwd;
-        let path = req.path;
-        let is_dir = req.is_dir;
-        let initial_content = req.initial_content;
-        self.dispatch_workspace_entry_mutation_on_host(
-            host_id,
-            move |request_id| WireMessage::CreateWorkspaceEntry {
-                request_id,
-                cwd,
-                path,
-                is_dir,
-                initial_content,
-            },
-            "create workspace entry",
-        )
-        .await
-    }
-
-    pub async fn rename_workspace_entry_on_host(
-        self: &Arc<Self>,
-        req: RenameWorkspaceEntryRequest,
-    ) -> Result<WorkspaceEntryMutationResultView, String> {
-        let host_id = req.host_id;
-        let cwd = req.cwd;
-        let old_path = req.old_path;
-        let new_path = req.new_path;
-        self.dispatch_workspace_entry_mutation_on_host(
-            host_id,
-            move |request_id| WireMessage::RenameWorkspaceEntry {
-                request_id,
-                cwd,
-                old_path,
-                new_path,
-            },
-            "rename workspace entry",
-        )
-        .await
-    }
-
-    pub async fn delete_workspace_entry_on_host(
-        self: &Arc<Self>,
-        req: DeleteWorkspaceEntryRequest,
-    ) -> Result<WorkspaceEntryMutationResultView, String> {
-        let host_id = req.host_id;
-        let cwd = req.cwd;
-        let path = req.path;
-        self.dispatch_workspace_entry_mutation_on_host(
-            host_id,
-            move |request_id| WireMessage::DeleteWorkspaceEntry {
-                request_id,
-                cwd,
-                path,
-            },
-            "delete workspace entry",
-        )
-        .await
-    }
-
-    pub fn preview_worktree_handoff_blocking(
-        self: &Arc<Self>,
-        req: PreviewWorktreeHandoffRequest,
-    ) -> Result<WorktreeHandoffPreview, String> {
-        self.run_mobile_rpc(self.preview_worktree_handoff_on_host(req))
-    }
-
-    pub fn execute_worktree_handoff_blocking(
-        self: &Arc<Self>,
-        req: ExecuteWorktreeHandoffRequest,
-    ) -> Result<WorktreeHandoffOutcome, String> {
-        self.run_mobile_rpc(self.execute_worktree_handoff_on_host(req))
-    }
-
-    pub fn read_workspace_file_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: &str,
-    ) -> Result<WorkspaceFileView, String> {
-        self.run_mobile_rpc(self.read_workspace_file_on_host(host_id, cwd, path))
-    }
-
-    pub fn read_workspace_file_prefix_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: &str,
-    ) -> Result<WorkspaceFileView, String> {
-        self.run_mobile_rpc(self.read_workspace_file_on_host_prefix(host_id, cwd, path))
-    }
-
-    pub fn read_workspace_file_request_blocking(
-        self: &Arc<Self>,
-        req: crate::contract::ReadWorkspaceFileRequest,
-    ) -> Result<WorkspaceFileView, String> {
-        self.run_mobile_rpc(self.read_workspace_file_request_on_host(req, true))
-    }
-
-    pub fn search_workspace_symbols_blocking(
-        self: &Arc<Self>,
-        req: crate::contract::SearchWorkspaceSymbolsRequest,
-    ) -> Result<crate::contract::WorkspaceSymbolsView, String> {
-        self.run_mobile_rpc(self.search_workspace_symbols_on_host(req))
-    }
-
-    pub fn write_workspace_file_blocking(
-        self: &Arc<Self>,
-        req: WriteWorkspaceFileRequest,
-    ) -> Result<WorkspaceFileWriteResultView, String> {
-        self.run_mobile_rpc(self.write_workspace_file_on_host(req))
-    }
-
-    pub fn create_workspace_entry_blocking(
-        self: &Arc<Self>,
-        req: CreateWorkspaceEntryRequest,
-    ) -> Result<WorkspaceEntryMutationResultView, String> {
-        self.run_mobile_rpc(self.create_workspace_entry_on_host(req))
-    }
-
-    pub fn rename_workspace_entry_blocking(
-        self: &Arc<Self>,
-        req: RenameWorkspaceEntryRequest,
-    ) -> Result<WorkspaceEntryMutationResultView, String> {
-        self.run_mobile_rpc(self.rename_workspace_entry_on_host(req))
-    }
-
-    pub fn delete_workspace_entry_blocking(
-        self: &Arc<Self>,
-        req: DeleteWorkspaceEntryRequest,
-    ) -> Result<WorkspaceEntryMutationResultView, String> {
-        self.run_mobile_rpc(self.delete_workspace_entry_on_host(req))
-    }
-
-    /// Discover the full project instruction hierarchy (`CLAUDE.md` / `AGENTS.md` / `AGENTS.override.md` / etc.)
-    /// for `cwd` on any connected host.
-    pub async fn list_instruction_files_on_host(
-        self: &Arc<Self>,
-        req: ListInstructionFilesRequest,
-    ) -> Result<InstructionFilesSnapshotView, String> {
-        let rpc_host_id = req.host_id;
-        self.send_rpc(
-            &rpc_host_id,
-            move |req_id| WireMessage::ListInstructionFiles {
-                request_id: req_id,
-                cwd: req.cwd,
-            },
-            "list instruction files",
-            Duration::from_secs(15),
-        )
-        .await
-    }
-
-    /// Read an allowlisted instruction file on any connected host.
-    pub async fn read_instruction_file_on_host(
-        self: &Arc<Self>,
-        req: ReadInstructionFileRequest,
-    ) -> Result<InstructionFileContentView, String> {
-        let rpc_host_id = req.host_id;
-        self.send_rpc(
-            &rpc_host_id,
-            move |req_id| WireMessage::ReadInstructionFile {
-                request_id: req_id,
-                cwd: req.cwd,
-                path: req.path,
-            },
-            "read instruction file",
-            Duration::from_secs(15),
-        )
-        .await
-    }
-
-    /// Atomically save an allowlisted instruction file on any connected host with optimistic etag concurrency.
-    pub async fn save_instruction_file_on_host(
-        self: &Arc<Self>,
-        req: SaveInstructionFileRequest,
-    ) -> Result<InstructionFileSavedView, String> {
-        let rpc_host_id = req.host_id;
-        self.send_rpc(
-            &rpc_host_id,
-            move |req_id| WireMessage::SaveInstructionFile {
-                request_id: req_id,
-                cwd: req.cwd,
-                path: req.path,
-                content: req.content,
-                expected_etag: req.expected_etag,
-            },
-            "save instruction file",
-            Duration::from_secs(20),
-        )
-        .await
-    }
-
-    pub fn list_instruction_files_blocking(
-        self: &Arc<Self>,
-        req: ListInstructionFilesRequest,
-    ) -> Result<InstructionFilesSnapshotView, String> {
-        self.runtime
-            .block_on(self.list_instruction_files_on_host(req))
-    }
-
-    pub fn read_instruction_file_blocking(
-        self: &Arc<Self>,
-        req: ReadInstructionFileRequest,
-    ) -> Result<InstructionFileContentView, String> {
-        self.runtime
-            .block_on(self.read_instruction_file_on_host(req))
-    }
-
-    pub fn save_instruction_file_blocking(
-        self: &Arc<Self>,
-        req: SaveInstructionFileRequest,
-    ) -> Result<InstructionFileSavedView, String> {
-        self.runtime
-            .block_on(self.save_instruction_file_on_host(req))
+    define_blocking_rpcs! {
+        pub fn preview_worktree_handoff_blocking(self: &Arc<Self>, req: PreviewWorktreeHandoffRequest) -> WorktreeHandoffPreview =>
+            self.run_mobile_rpc(self.preview_worktree_handoff_on_host(req));
+        pub fn execute_worktree_handoff_blocking(self: &Arc<Self>, req: ExecuteWorktreeHandoffRequest) -> WorktreeHandoffOutcome =>
+            self.run_mobile_rpc(self.execute_worktree_handoff_on_host(req));
+        pub fn read_workspace_file_blocking(self: &Arc<Self>, host_id: &str, cwd: &str, path: &str) -> WorkspaceFileView =>
+            self.run_mobile_rpc(self.read_workspace_file_on_host(host_id, cwd, path));
+        pub fn read_workspace_file_prefix_blocking(self: &Arc<Self>, host_id: &str, cwd: &str, path: &str) -> WorkspaceFileView =>
+            self.run_mobile_rpc(self.read_workspace_file_on_host_prefix(host_id, cwd, path));
+        pub fn read_workspace_file_request_blocking(self: &Arc<Self>, req: crate::contract::ReadWorkspaceFileRequest) -> WorkspaceFileView =>
+            self.run_mobile_rpc(self.read_workspace_file_request_on_host(req, true));
+        pub fn search_workspace_symbols_blocking(self: &Arc<Self>, req: crate::contract::SearchWorkspaceSymbolsRequest) -> crate::contract::WorkspaceSymbolsView =>
+            self.run_mobile_rpc(self.search_workspace_symbols_on_host(req));
+        pub fn write_workspace_file_blocking(self: &Arc<Self>, req: WriteWorkspaceFileRequest) -> WorkspaceFileWriteResultView =>
+            self.run_mobile_rpc(self.write_workspace_file_on_host(req));
+        pub fn create_workspace_entry_blocking(self: &Arc<Self>, req: CreateWorkspaceEntryRequest) -> WorkspaceEntryMutationResultView =>
+            self.run_mobile_rpc(self.create_workspace_entry_on_host(req));
+        pub fn rename_workspace_entry_blocking(self: &Arc<Self>, req: RenameWorkspaceEntryRequest) -> WorkspaceEntryMutationResultView =>
+            self.run_mobile_rpc(self.rename_workspace_entry_on_host(req));
+        pub fn delete_workspace_entry_blocking(self: &Arc<Self>, req: DeleteWorkspaceEntryRequest) -> WorkspaceEntryMutationResultView =>
+            self.run_mobile_rpc(self.delete_workspace_entry_on_host(req));
+        pub fn list_instruction_files_blocking(self: &Arc<Self>, req: ListInstructionFilesRequest) -> InstructionFilesSnapshotView =>
+            self.runtime.block_on(self.list_instruction_files_on_host(req));
+        pub fn read_instruction_file_blocking(self: &Arc<Self>, req: ReadInstructionFileRequest) -> InstructionFileContentView =>
+            self.runtime.block_on(self.read_instruction_file_on_host(req));
+        pub fn save_instruction_file_blocking(self: &Arc<Self>, req: SaveInstructionFileRequest) -> InstructionFileSavedView =>
+            self.runtime.block_on(self.save_instruction_file_on_host(req));
     }
 }

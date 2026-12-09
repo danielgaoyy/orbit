@@ -4,11 +4,7 @@ impl OrbitMobileCore {
         &self,
         ordered_keys: Vec<String>,
     ) -> Result<Vec<String>, FfiOrbitError> {
-        self.inner
-            .reorder_projects(ordered_keys)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        self.inner.reorder_projects(ordered_keys).map_err(ffi_err)
     }
 
     pub fn project_order(&self) -> Vec<String> {
@@ -23,24 +19,14 @@ impl OrbitMobileCore {
         &self,
         patch: FfiClientUiPreferencesPatch,
     ) -> Result<FfiClientUiPreferences, FfiOrbitError> {
-        self.inner
-            .update_ui_preferences(patch.into())
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.update_ui_preferences(patch.into()))
     }
 
     pub fn seed_ui_preferences(
         &self,
         patch: FfiClientUiPreferencesPatch,
     ) -> Result<FfiClientUiPreferences, FfiOrbitError> {
-        self.inner
-            .seed_ui_preferences_if_unset(patch.into())
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.seed_ui_preferences_if_unset(patch.into()))
     }
 
     pub fn ui_preferences_json(&self) -> String {
@@ -48,35 +34,26 @@ impl OrbitMobileCore {
     }
 
     pub fn update_ui_preferences_json(&self, patch_json: String) -> Result<String, FfiOrbitError> {
-        let patch: orbit_protocol::ClientUiPreferencesPatch = serde_json::from_str(&patch_json)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: format!("invalid ui preferences patch JSON: {e}"),
-            })?;
-        let view = self
-            .inner
-            .update_ui_preferences(patch)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })?;
-        serde_json::to_string(&view).map_err(|e| FfiOrbitError::Core {
-            detail: e.to_string(),
-        })
+        let patch = ffi_from_json!(
+            &patch_json,
+            orbit_protocol::ClientUiPreferencesPatch,
+            "ui preferences patch JSON"
+        )?;
+        let view = self.inner.update_ui_preferences(patch).map_err(ffi_err)?;
+        ffi_to_json!(view)
     }
 
     pub fn seed_ui_preferences_json(&self, patch_json: String) -> Result<String, FfiOrbitError> {
-        let patch: orbit_protocol::ClientUiPreferencesPatch = serde_json::from_str(&patch_json)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: format!("invalid ui preferences seed JSON: {e}"),
-            })?;
+        let patch = ffi_from_json!(
+            &patch_json,
+            orbit_protocol::ClientUiPreferencesPatch,
+            "ui preferences seed JSON"
+        )?;
         let view = self
             .inner
             .seed_ui_preferences_if_unset(patch)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })?;
-        serde_json::to_string(&view).map_err(|e| FfiOrbitError::Core {
-            detail: e.to_string(),
-        })
+            .map_err(ffi_err)?;
+        ffi_to_json!(view)
     }
 
     pub fn reorder_pinned_agents(
@@ -85,9 +62,7 @@ impl OrbitMobileCore {
     ) -> Result<Vec<String>, FfiOrbitError> {
         self.inner
             .reorder_pinned_agents(ordered_keys)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+            .map_err(ffi_err)
     }
 
     pub fn move_agent_to_workspace(
@@ -145,11 +120,7 @@ impl OrbitMobileCore {
             workspace_id,
             active_agent_id,
         };
-        self.inner
-            .rank_mention_candidates(&core_req)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.rank_mention_candidates(&core_req))
     }
 
     pub fn unarchive_agent(&self, host_id: String, agent_id: String) {
@@ -309,11 +280,7 @@ impl OrbitMobileCore {
         host_id: String,
         workspace_id: String,
     ) -> Vec<FfiWorkspaceEvent> {
-        self.inner
-            .workspace_events(&host_id, &workspace_id)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.workspace_events(&host_id, &workspace_id))
     }
 
     pub fn request_git_repos_inspection(
@@ -344,10 +311,10 @@ impl OrbitMobileCore {
         workspace_id: Option<String>,
         agent_id: Option<String>,
     ) -> Result<Vec<FfiArtifactSummary>, FfiOrbitError> {
-        self.inner
-            .list_artifacts_blocking(&host_id, workspace_id, agent_id)
-            .map(|list| list.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res_vec(
+            self.inner
+                .list_artifacts_blocking(&host_id, workspace_id, agent_id),
+        )
     }
 
     pub fn get_artifact(
@@ -356,20 +323,17 @@ impl OrbitMobileCore {
         artifact_id: String,
         version: Option<u32>,
     ) -> Result<FfiArtifactDetail, FfiOrbitError> {
-        self.inner
-            .get_artifact_blocking(&host_id, &artifact_id, version)
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(
+            self.inner
+                .get_artifact_blocking(&host_id, &artifact_id, version),
+        )
     }
 
     pub fn upsert_artifact(
         &self,
         req: FfiUpsertArtifactRequest,
     ) -> Result<FfiArtifactSummary, FfiOrbitError> {
-        self.inner
-            .upsert_artifact_blocking(req.into())
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.upsert_artifact_blocking(req.into()))
     }
 
     pub fn delete_artifact(
@@ -379,17 +343,13 @@ impl OrbitMobileCore {
     ) -> Result<String, FfiOrbitError> {
         self.inner
             .delete_artifact_blocking(&host_id, &artifact_id)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(ffi_err)
     }
 
     // --- Universal ACP Agent Registry & Probing ---
 
     pub fn list_acp_agents(&self, host_id: String) -> Vec<FfiAcpAgentAvailability> {
-        self.inner
-            .list_acp_agents(&host_id)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.list_acp_agents(&host_id))
     }
 
     pub fn refresh_acp_agents(&self, host_id: String) {
@@ -401,10 +361,10 @@ impl OrbitMobileCore {
         host_id: String,
         spec: FfiAcpAgentSpec,
     ) -> Result<Vec<FfiAcpAgentAvailability>, FfiOrbitError> {
-        self.inner
-            .upsert_custom_acp_agent_blocking(&host_id, spec.into())
-            .map(|list| list.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res_vec(
+            self.inner
+                .upsert_custom_acp_agent_blocking(&host_id, spec.into()),
+        )
     }
 
     pub fn delete_custom_acp_agent(
@@ -412,10 +372,10 @@ impl OrbitMobileCore {
         host_id: String,
         agent_id: String,
     ) -> Result<Vec<FfiAcpAgentAvailability>, FfiOrbitError> {
-        self.inner
-            .delete_custom_acp_agent_blocking(&host_id, &agent_id)
-            .map(|list| list.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res_vec(
+            self.inner
+                .delete_custom_acp_agent_blocking(&host_id, &agent_id),
+        )
     }
 
     pub fn test_acp_agent(
@@ -424,10 +384,7 @@ impl OrbitMobileCore {
         agent_id: String,
         cwd: Option<String>,
     ) -> Result<FfiAcpProbeResult, FfiOrbitError> {
-        self.inner
-            .test_acp_agent_blocking(&host_id, &agent_id, cwd)
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.test_acp_agent_blocking(&host_id, &agent_id, cwd))
     }
 
     pub fn refresh_acp_registry(
@@ -438,10 +395,10 @@ impl OrbitMobileCore {
         self.inner
             .refresh_acp_registry_blocking(&host_id, registry_url)
             .map(|view| FfiAcpRegistryRefreshResult {
-                agents: view.agents.into_iter().map(Into::into).collect(),
+                agents: ffi_vec(view.agents),
                 warning: view.warning,
             })
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(ffi_err)
     }
 
     pub fn list_provider_subagents(&self, host_id: String, parent_agent_id: String) {
@@ -465,11 +422,10 @@ impl OrbitMobileCore {
         parent_agent_id: String,
         subagent_id: String,
     ) -> Vec<FfiProviderSubagentEvent> {
-        self.inner
-            .provider_subagent_timeline(&host_id, &parent_agent_id, &subagent_id)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(
+            self.inner
+                .provider_subagent_timeline(&host_id, &parent_agent_id, &subagent_id),
+        )
     }
 
     pub fn provider_subagent_turns(
@@ -479,16 +435,12 @@ impl OrbitMobileCore {
         subagent_id: String,
         fallback_prompt: Option<String>,
     ) -> Vec<FfiStageTurn> {
-        self.inner
-            .provider_subagent_turns(
-                &host_id,
-                &parent_agent_id,
-                &subagent_id,
-                fallback_prompt.as_deref(),
-            )
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.provider_subagent_turns(
+            &host_id,
+            &parent_agent_id,
+            &subagent_id,
+            fallback_prompt.as_deref(),
+        ))
     }
 
     pub fn get_primary_router_selection(&self) -> Option<FfiPrimaryRouterSelection> {
@@ -502,6 +454,6 @@ impl OrbitMobileCore {
         self.inner
             .set_primary_router_selection(selection.map(Into::into))
             .map(|opt| opt.map(Into::into))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(ffi_err)
     }
 }

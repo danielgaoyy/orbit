@@ -477,81 +477,28 @@ impl OrbitAppCore {
         path: &str,
         extra_dirs: Vec<String>,
     ) -> Result<GitReposInspectionView, String> {
-        let session = {
+        if self.require_online_session(host_id).is_err() {
             let guard = self
                 .hosts
                 .read()
                 .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-        let Some(session) = session else {
+            if !guard.contains_key(host_id) {
+                return Err(format!("host `{host_id}` not found"));
+            }
+            drop(guard);
             if let Some(cached) = self.git_repos_inspection(host_id, path) {
                 return Ok(cached);
             }
             return Err("Host is disconnected".into());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host = host_id.to_string();
+        }
         let owned_path = path.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let reg_err = match core.hosts.write() {
-                Ok(mut guard) => match guard.get_mut(&owned_host) {
-                    Some(h) if h.session.is_some() => {
-                        h.pending_rpcs.insert_typed(req_id, ack_tx);
-                        None
-                    }
-                    Some(_) => Some("Host disconnected".to_string()),
-                    None => Some(format!("host `{owned_host}` removed")),
-                },
-                Err(_) => Some("host state lock poisoned".to_string()),
-            };
-            if let Some(err) = reg_err {
-                let _ = res_tx.send(Err(err));
-                return;
+        host_rpc!(self, host_id, 6, "inspect git repositories", |request_id| {
+            WireMessage::InspectGitRepos {
+                request_id,
+                cwd: owned_path,
+                extra_dirs,
             }
-            if let Err(e) = session
-                .send_wire(WireMessage::InspectGitRepos {
-                    request_id: req_id,
-                    cwd: owned_path,
-                    extra_dirs,
-                })
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send InspectGitRepos: {e}")));
-                return;
-            }
-            let outcome = match tokio::time::timeout(Duration::from_secs(6), ack_rx).await {
-                Ok(Ok(Ok(view))) => Ok(view),
-                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                Ok(Err(_)) => Err("Host disconnected while inspecting git repos".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err("Timed out waiting for daemon to inspect git repositories".to_string())
-                }
-            };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "git inspection task cancelled".to_string())?
+        })
     }
 
     pub fn inspect_git_repos_blocking(
@@ -664,128 +611,40 @@ impl OrbitAppCore {
         op_label: &'static str,
         build_wire: impl FnOnce(Uuid) -> WireMessage + Send + 'static,
     ) -> Result<GitMutationOutcome, String> {
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(&host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-
-        let Some(session) = session else {
-            return Err(format!("Host is disconnected; reconnect to {op_label}"));
-        };
-
-        let core = Arc::clone(self);
-        let owned_host_id = host_id.clone();
-        let owned_cwd = cwd.clone();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        struct PendingGitMutationGuard {
-            core: Arc<OrbitAppCore>,
-            host_id: String,
-            req_id: Uuid,
-            armed: bool,
-        }
-
-        impl PendingGitMutationGuard {
-            fn disarm(&mut self) {
-                self.armed = false;
-            }
-        }
-
-        impl Drop for PendingGitMutationGuard {
-            fn drop(&mut self) {
-                if self.armed
-                    && let Ok(mut guard) = self.core.hosts.write()
-                    && let Some(h) = guard.get_mut(&self.host_id)
-                {
-                    h.pending_git_mutations.remove(&self.req_id);
-                }
-            }
-        }
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                        Some(h) if h.session.is_some() => {
-                            let norm_cwd = h.canonical_git_cwd(&owned_cwd);
-                            let origin_repo_root = h.git_repo_root_by_cwd.get(&norm_cwd).cloned();
-                            let origin_identity_epoch = h
-                                .git_cwd_identity_epoch
-                                .get(&norm_cwd)
-                                .copied()
-                                .unwrap_or(0);
-                            h.next_git_status_req_seq = h.next_git_status_req_seq.saturating_add(1);
-                            let dispatch_seq = h.next_git_status_req_seq;
-                            h.pending_git_mutations.insert(
-                                req_id,
-                                PendingGitMutation {
-                                    tx: ack_tx,
-                                    origin_norm_cwd: norm_cwd,
-                                    origin_repo_root,
-                                    origin_identity_epoch,
-                                    dispatch_seq,
-                                    accepted_overlapping_status_cwds: HashMap::new(),
-                                },
-                            );
-                            None
-                        }
-                        Some(_) => Some(format!("Host disconnected before {op_label}")),
-                        None => Some(format!("host `{owned_host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            let mut cleanup = PendingGitMutationGuard {
-                core: Arc::clone(&core),
-                host_id: owned_host_id,
-                req_id,
-                armed: true,
-            };
-
-            // Enforce ONE unified deadline covering BOTH wire enqueue and awaiting the RPC ack;
-            // `cleanup` guarantees `pending_git_mutations` is always pruned on error, timeout, or
-            // task cancellation.
-            let out = match tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-                session
-                    .send_wire(build_wire(req_id))
-                    .await
-                    .map_err(|e| format!("failed to {op_label}: {e}"))?;
-                match ack_rx.await {
-                    Ok(res) => {
-                        cleanup.disarm();
-                        res
-                    }
-                    Err(_) => Err(format!("Host disconnected while trying to {op_label}")),
-                }
-            })
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => Err(format!(
-                    "Timed out waiting for daemon to {op_label} (ensure orbit daemon is up to date)"
-                )),
-            };
-            let _ = res_tx.send(out);
-        });
-
-        let ack = res_rx
-            .await
-            .map_err(|_| format!("{op_label} task cancelled"))??;
+        let reg_cwd = cwd.clone();
+        let ack: GitMutationAck = self
+            .send_custom_rpc(
+                &host_id,
+                move |h, req_id, tx| {
+                    let norm_cwd = h.canonical_git_cwd(&reg_cwd);
+                    let origin_repo_root = h.git_repo_root_by_cwd.get(&norm_cwd).cloned();
+                    let origin_identity_epoch = h
+                        .git_cwd_identity_epoch
+                        .get(&norm_cwd)
+                        .copied()
+                        .unwrap_or(0);
+                    h.next_git_status_req_seq = h.next_git_status_req_seq.saturating_add(1);
+                    let dispatch_seq = h.next_git_status_req_seq;
+                    h.pending_git_mutations.insert(
+                        req_id,
+                        PendingGitMutation {
+                            tx,
+                            origin_norm_cwd: norm_cwd,
+                            origin_repo_root,
+                            origin_identity_epoch,
+                            dispatch_seq,
+                            accepted_overlapping_status_cwds: HashMap::new(),
+                        },
+                    );
+                },
+                |h, req_id| {
+                    h.pending_git_mutations.remove(&req_id);
+                },
+                build_wire,
+                op_label,
+                Duration::from_secs(timeout_secs),
+            )
+            .await?;
 
         // Automatically refresh cached git review data (status fallback + unified diff) for both
         // local and remote fleet hosts after the mutation succeeds—UNLESS `cwd` was rebound to a
@@ -819,677 +678,126 @@ impl OrbitAppCore {
         Ok(ack.outcome)
     }
 
-    pub async fn git_stage_files_on_host(
+    async fn git_mutation_extract<T>(
         self: &Arc<Self>,
         host_id: &str,
         cwd: &str,
-        paths: Vec<String>,
-        all: bool,
-    ) -> Result<GitMutationOutcome, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        self.dispatch_git_mutation_on_host(
-            host_id.to_string(),
-            cwd_owned,
-            25,
-            "stage git files",
-            move |request_id| WireMessage::GitStageFiles {
-                request_id,
-                cwd: cwd_wire,
-                paths,
-                all,
-            },
-        )
-        .await
-    }
-
-    pub async fn git_unstage_files_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        paths: Vec<String>,
-        all: bool,
-    ) -> Result<GitMutationOutcome, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        self.dispatch_git_mutation_on_host(
-            host_id.to_string(),
-            cwd_owned,
-            25,
-            "unstage git files",
-            move |request_id| WireMessage::GitUnstageFiles {
-                request_id,
-                cwd: cwd_wire,
-                paths,
-                all,
-            },
-        )
-        .await
-    }
-
-    pub async fn git_apply_hunk_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        patch: String,
-        reverse: bool,
-        cached: bool,
-    ) -> Result<GitMutationOutcome, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        self.dispatch_git_mutation_on_host(
-            host_id.to_string(),
-            cwd_owned,
-            25,
-            "apply git hunk",
-            move |request_id| WireMessage::GitApplyHunk {
-                request_id,
-                cwd: cwd_wire,
-                patch,
-                reverse,
-                cached,
-            },
-        )
-        .await
-    }
-
-    pub async fn git_discard_files_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        paths: Vec<String>,
-        include_untracked: bool,
-    ) -> Result<GitMutationOutcome, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        self.dispatch_git_mutation_on_host(
-            host_id.to_string(),
-            cwd_owned,
-            25,
-            "discard git changes",
-            move |request_id| WireMessage::GitDiscardFiles {
-                request_id,
-                cwd: cwd_wire,
-                paths,
-                include_untracked,
-            },
-        )
-        .await
-    }
-
-    pub async fn git_commit_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        message: String,
-        amend: bool,
-    ) -> Result<GitCommitResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                30,
-                "commit git changes",
-                move |request_id| WireMessage::GitCommit {
-                    request_id,
-                    cwd: cwd_wire,
-                    message,
-                    amend,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::Committed(res) => Ok(res),
-            other => Err(format!("Unexpected git commit outcome: {other:?}")),
-        }
-    }
-
-    pub async fn git_push_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        remote: Option<String>,
-        branch: Option<String>,
-        set_upstream: bool,
-    ) -> Result<GitPushResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                75,
-                "push git branch",
-                move |request_id| WireMessage::GitPush {
-                    request_id,
-                    cwd: cwd_wire,
-                    remote,
-                    branch,
-                    set_upstream,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::Pushed(res) => Ok(res),
-            other => Err(format!("Unexpected git push outcome: {other:?}")),
-        }
-    }
-
-    pub async fn git_create_pr_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        title: String,
-        body: String,
-        base: Option<String>,
-        draft: bool,
-    ) -> Result<GitCreatePrResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                75,
-                "create pull request",
-                move |request_id| WireMessage::GitCreatePr {
-                    request_id,
-                    cwd: cwd_wire,
-                    title,
-                    body,
-                    base,
-                    draft,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::PrCreated(res) => Ok(res),
-            other => Err(format!("Unexpected git create PR outcome: {other:?}")),
-        }
-    }
-
-    pub(super) async fn dispatch_git_collab_query_on_host(
-        self: &Arc<Self>,
-        host_id: String,
         timeout_secs: u64,
         op_label: &'static str,
-        build_wire: impl FnOnce(Uuid) -> WireMessage + Send + 'static,
-    ) -> Result<GitCollabQueryResult, String> {
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(&host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-
-        let Some(session) = session else {
-            return Err(format!("Host is disconnected; reconnect to {op_label}"));
-        };
-
-        let core = Arc::clone(self);
-        let owned_host_id = host_id.clone();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        struct PendingGitCollabQueryGuard {
-            core: Arc<OrbitAppCore>,
-            host_id: String,
-            req_id: Uuid,
-            armed: bool,
-        }
-
-        impl PendingGitCollabQueryGuard {
-            fn disarm(&mut self) {
-                self.armed = false;
-            }
-        }
-
-        impl Drop for PendingGitCollabQueryGuard {
-            fn drop(&mut self) {
-                if self.armed
-                    && let Ok(mut guard) = self.core.hosts.write()
-                    && let Some(h) = guard.get_mut(&self.host_id)
-                {
-                    h.pending_rpcs.remove(&self.req_id);
-                }
-            }
-        }
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some(format!("Host disconnected before {op_label}")),
-                        None => Some(format!("host `{owned_host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            let mut cleanup = PendingGitCollabQueryGuard {
-                core: Arc::clone(&core),
-                host_id: owned_host_id,
-                req_id,
-                armed: true,
-            };
-
-            let out = match tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-                session
-                    .send_wire(build_wire(req_id))
-                    .await
-                    .map_err(|e| format!("failed to {op_label}: {e}"))?;
-                match ack_rx.await {
-                    Ok(res) => {
-                        cleanup.disarm();
-                        res
-                    }
-                    Err(_) => Err(format!("Host disconnected while trying to {op_label}")),
-                }
-            })
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => Err(format!(
-                    "Timed out waiting for daemon to {op_label} (ensure orbit daemon is up to date)"
-                )),
-            };
-            let _ = res_tx.send(out);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| format!("{op_label} task cancelled"))?
+        build_wire: impl FnOnce(Uuid, String) -> WireMessage + Send + 'static,
+        extract: impl FnOnce(GitMutationOutcome) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let cwd_owned = cwd.to_string();
+        let cwd_wire = cwd_owned.clone();
+        let outcome = self
+            .dispatch_git_mutation_on_host(
+                host_id.to_string(),
+                cwd_owned,
+                timeout_secs,
+                op_label,
+                move |request_id| build_wire(request_id, cwd_wire),
+            )
+            .await?;
+        extract(outcome).map_err(|other| format!("Unexpected {op_label} outcome: {other}"))
     }
 
-    pub async fn git_stash_list_on_host(
+    async fn git_collab_extract<T>(
         self: &Arc<Self>,
         host_id: &str,
         cwd: &str,
-    ) -> Result<GitStashListResult, String> {
+        timeout_secs: u64,
+        op_label: &'static str,
+        build_wire: impl FnOnce(Uuid, String) -> WireMessage + Send + 'static,
+        extract: impl FnOnce(GitCollabQueryResult) -> Result<T, String>,
+    ) -> Result<T, String> {
         let cwd_wire = cwd.to_string();
-        let res = self
-            .dispatch_git_collab_query_on_host(
-                host_id.to_string(),
-                25,
-                "list git stashes",
-                move |request_id| WireMessage::GitStashList {
-                    request_id,
-                    cwd: cwd_wire,
-                },
+        let res: GitCollabQueryResult = self
+            .send_rpc(
+                host_id,
+                move |request_id| build_wire(request_id, cwd_wire),
+                op_label,
+                Duration::from_secs(timeout_secs),
             )
             .await?;
-        match res {
-            GitCollabQueryResult::StashList(list) => Ok(list),
-            other => Err(format!("Unexpected git stash list outcome: {other:?}")),
-        }
+        extract(res).map_err(|other| format!("Unexpected {op_label} outcome: {other}"))
     }
+}
 
-    pub async fn git_stash_push_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        message: Option<String>,
-        include_untracked: bool,
-    ) -> Result<GitStashMutationResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                30,
-                "push git stash",
-                move |request_id| WireMessage::GitStashPush {
-                    request_id,
-                    cwd: cwd_wire,
-                    message,
-                    include_untracked,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::StashMutated(res) => Ok(res),
-            other => Err(format!("Unexpected git stash push outcome: {other:?}")),
+macro_rules! define_git_rpcs {
+    (@one $(#[$meta:meta])* mut $name:ident($($arg:ident : $ty:ty),* $(,)?) [$secs:expr, $op:literal] => |$req:ident, $cwd:ident| $msg:expr) => {
+        $(#[$meta])*
+        pub async fn $name(self: &Arc<Self>, host_id: &str, cwd: &str $(, $arg: $ty)*) -> Result<GitMutationOutcome, String> {
+            let $cwd = cwd.to_string();
+            self.dispatch_git_mutation_on_host(host_id.to_string(), cwd.to_string(), $secs, $op, move |$req| $msg).await
         }
-    }
-
-    pub async fn git_stash_apply_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        stash_ref: String,
-        expected_oid: Option<String>,
-    ) -> Result<GitStashMutationResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                30,
-                "apply git stash",
-                move |request_id| WireMessage::GitStashApply {
-                    request_id,
-                    cwd: cwd_wire,
-                    stash_ref,
-                    expected_oid,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::StashMutated(res) => Ok(res),
-            other => Err(format!("Unexpected git stash apply outcome: {other:?}")),
+    };
+    (@one $(#[$meta:meta])* mut_ext $name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty [$secs:expr, $op:literal] => |$req:ident, $cwd:ident| $msg:expr => $var:ident) => {
+        $(#[$meta])*
+        pub async fn $name(self: &Arc<Self>, host_id: &str, cwd: &str $(, $arg: $ty)*) -> Result<$ret, String> {
+            self.git_mutation_extract(host_id, cwd, $secs, $op, move |$req, $cwd| $msg, |o| match o {
+                GitMutationOutcome::$var(res) => Ok(res),
+                other => Err(format!("{other:?}")),
+            }).await
         }
-    }
-
-    pub async fn git_stash_pop_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        stash_ref: String,
-        expected_oid: Option<String>,
-    ) -> Result<GitStashMutationResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                30,
-                "pop git stash",
-                move |request_id| WireMessage::GitStashPop {
-                    request_id,
-                    cwd: cwd_wire,
-                    stash_ref,
-                    expected_oid,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::StashMutated(res) => Ok(res),
-            other => Err(format!("Unexpected git stash pop outcome: {other:?}")),
+    };
+    (@one $(#[$meta:meta])* collab $name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty [$secs:expr, $op:literal] => |$req:ident, $cwd:ident| $msg:expr => $var:ident) => {
+        $(#[$meta])*
+        pub async fn $name(self: &Arc<Self>, host_id: &str, cwd: &str $(, $arg: $ty)*) -> Result<$ret, String> {
+            self.git_collab_extract(host_id, cwd, $secs, $op, move |$req, $cwd| $msg, |r| match r {
+                GitCollabQueryResult::$var(res) => Ok(res),
+                other => Err(format!("{other:?}")),
+            }).await
         }
-    }
-
-    pub async fn git_stash_drop_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        stash_ref: String,
-        expected_oid: Option<String>,
-    ) -> Result<GitStashMutationResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                25,
-                "drop git stash",
-                move |request_id| WireMessage::GitStashDrop {
-                    request_id,
-                    cwd: cwd_wire,
-                    stash_ref,
-                    expected_oid,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::StashMutated(res) => Ok(res),
-            other => Err(format!("Unexpected git stash drop outcome: {other:?}")),
+    };
+    ($($(#[$meta:meta])* $kind:ident $name:ident($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)? [$secs:expr, $op:literal] => |$req:ident, $cwd:ident| $msg:expr $(=> $var:ident)?;)*) => {
+        impl OrbitAppCore {
+            $(define_git_rpcs!(@one $(#[$meta])* $kind $name($($arg: $ty),*) $(-> $ret)? [$secs, $op] => |$req, $cwd| $msg $(=> $var)?);)*
         }
-    }
+    };
+}
 
-    pub async fn git_rebase_status_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-    ) -> Result<GitRebaseStatus, String> {
-        let cwd_wire = cwd.to_string();
-        let res = self
-            .dispatch_git_collab_query_on_host(
-                host_id.to_string(),
-                25,
-                "inspect git rebase status",
-                move |request_id| WireMessage::GitRebaseStatus {
-                    request_id,
-                    cwd: cwd_wire,
-                },
-            )
-            .await?;
-        match res {
-            GitCollabQueryResult::RebaseStatus(status) => Ok(status),
-            other => Err(format!("Unexpected git rebase status outcome: {other:?}")),
-        }
-    }
-
-    pub async fn git_rebase_start_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        onto_ref: String,
-    ) -> Result<GitRebaseActionResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                30,
-                "start git rebase",
-                move |request_id| WireMessage::GitRebaseStart {
-                    request_id,
-                    cwd: cwd_wire,
-                    onto_ref,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::RebaseAction(res) => Ok(res),
-            other => Err(format!("Unexpected git rebase start outcome: {other:?}")),
-        }
-    }
-
-    pub async fn git_rebase_continue_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-    ) -> Result<GitRebaseActionResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                30,
-                "continue git rebase",
-                move |request_id| WireMessage::GitRebaseContinue {
-                    request_id,
-                    cwd: cwd_wire,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::RebaseAction(res) => Ok(res),
-            other => Err(format!("Unexpected git rebase continue outcome: {other:?}")),
-        }
-    }
-
-    pub async fn git_rebase_abort_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-    ) -> Result<GitRebaseActionResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                30,
-                "abort git rebase",
-                move |request_id| WireMessage::GitRebaseAbort {
-                    request_id,
-                    cwd: cwd_wire,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::RebaseAction(res) => Ok(res),
-            other => Err(format!("Unexpected git rebase abort outcome: {other:?}")),
-        }
-    }
-
-    pub async fn git_rebase_skip_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        expected_step: Option<u32>,
-    ) -> Result<GitRebaseActionResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                30,
-                "skip git rebase commit",
-                move |request_id| WireMessage::GitRebaseSkip {
-                    request_id,
-                    cwd: cwd_wire,
-                    expected_step,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::RebaseAction(res) => Ok(res),
-            other => Err(format!("Unexpected git rebase skip outcome: {other:?}")),
-        }
-    }
-
-    pub async fn git_list_conflicts_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-    ) -> Result<GitConflictListResult, String> {
-        let cwd_wire = cwd.to_string();
-        let res = self
-            .dispatch_git_collab_query_on_host(
-                host_id.to_string(),
-                25,
-                "list git conflicts",
-                move |request_id| WireMessage::GitListConflicts {
-                    request_id,
-                    cwd: cwd_wire,
-                },
-            )
-            .await?;
-        match res {
-            GitCollabQueryResult::ConflictList(list) => Ok(list),
-            other => Err(format!("Unexpected git conflict list outcome: {other:?}")),
-        }
-    }
-
+define_git_rpcs! {
+    mut git_stage_files_on_host(paths: Vec<String>, all: bool) [25, "stage git files"]
+        => |request_id, cwd| WireMessage::GitStageFiles { request_id, cwd, paths, all };
+    mut git_unstage_files_on_host(paths: Vec<String>, all: bool) [25, "unstage git files"]
+        => |request_id, cwd| WireMessage::GitUnstageFiles { request_id, cwd, paths, all };
+    mut git_apply_hunk_on_host(patch: String, reverse: bool, cached: bool) [25, "apply git hunk"]
+        => |request_id, cwd| WireMessage::GitApplyHunk { request_id, cwd, patch, reverse, cached };
+    mut git_discard_files_on_host(paths: Vec<String>, include_untracked: bool) [25, "discard git changes"]
+        => |request_id, cwd| WireMessage::GitDiscardFiles { request_id, cwd, paths, include_untracked };
+    mut_ext git_commit_on_host(message: String, amend: bool) -> GitCommitResult [30, "commit git changes"]
+        => |request_id, cwd| WireMessage::GitCommit { request_id, cwd, message, amend } => Committed;
+    mut_ext git_push_on_host(remote: Option<String>, branch: Option<String>, set_upstream: bool) -> GitPushResult [75, "push git branch"]
+        => |request_id, cwd| WireMessage::GitPush { request_id, cwd, remote, branch, set_upstream } => Pushed;
+    mut_ext git_create_pr_on_host(title: String, body: String, base: Option<String>, draft: bool) -> GitCreatePrResult [75, "create pull request"]
+        => |request_id, cwd| WireMessage::GitCreatePr { request_id, cwd, title, body, base, draft } => PrCreated;
+    collab git_stash_list_on_host() -> GitStashListResult [25, "list git stashes"]
+        => |request_id, cwd| WireMessage::GitStashList { request_id, cwd } => StashList;
+    mut_ext git_stash_push_on_host(message: Option<String>, include_untracked: bool) -> GitStashMutationResult [30, "push git stash"]
+        => |request_id, cwd| WireMessage::GitStashPush { request_id, cwd, message, include_untracked } => StashMutated;
+    mut_ext git_stash_apply_on_host(stash_ref: String, expected_oid: Option<String>) -> GitStashMutationResult [30, "apply git stash"]
+        => |request_id, cwd| WireMessage::GitStashApply { request_id, cwd, stash_ref, expected_oid } => StashMutated;
+    mut_ext git_stash_pop_on_host(stash_ref: String, expected_oid: Option<String>) -> GitStashMutationResult [30, "pop git stash"]
+        => |request_id, cwd| WireMessage::GitStashPop { request_id, cwd, stash_ref, expected_oid } => StashMutated;
+    mut_ext git_stash_drop_on_host(stash_ref: String, expected_oid: Option<String>) -> GitStashMutationResult [25, "drop git stash"]
+        => |request_id, cwd| WireMessage::GitStashDrop { request_id, cwd, stash_ref, expected_oid } => StashMutated;
+    collab git_rebase_status_on_host() -> GitRebaseStatus [25, "inspect git rebase status"]
+        => |request_id, cwd| WireMessage::GitRebaseStatus { request_id, cwd } => RebaseStatus;
+    mut_ext git_rebase_start_on_host(onto_ref: String) -> GitRebaseActionResult [30, "start git rebase"]
+        => |request_id, cwd| WireMessage::GitRebaseStart { request_id, cwd, onto_ref } => RebaseAction;
+    mut_ext git_rebase_continue_on_host() -> GitRebaseActionResult [30, "continue git rebase"]
+        => |request_id, cwd| WireMessage::GitRebaseContinue { request_id, cwd } => RebaseAction;
+    mut_ext git_rebase_abort_on_host() -> GitRebaseActionResult [30, "abort git rebase"]
+        => |request_id, cwd| WireMessage::GitRebaseAbort { request_id, cwd } => RebaseAction;
+    mut_ext git_rebase_skip_on_host(expected_step: Option<u32>) -> GitRebaseActionResult [30, "skip git rebase commit"]
+        => |request_id, cwd| WireMessage::GitRebaseSkip { request_id, cwd, expected_step } => RebaseAction;
+    collab git_list_conflicts_on_host() -> GitConflictListResult [25, "list git conflicts"]
+        => |request_id, cwd| WireMessage::GitListConflicts { request_id, cwd } => ConflictList;
     #[allow(clippy::too_many_arguments)]
-    pub async fn git_resolve_conflict_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-        path: String,
-        block_index: Option<u32>,
-        resolution: GitConflictResolution,
-        auto_stage: bool,
-        expected_sha256: Option<String>,
-    ) -> Result<GitResolveConflictResult, String> {
-        let cwd_owned = cwd.to_string();
-        let cwd_wire = cwd_owned.clone();
-        let outcome = self
-            .dispatch_git_mutation_on_host(
-                host_id.to_string(),
-                cwd_owned,
-                30,
-                "resolve git conflict",
-                move |request_id| WireMessage::GitResolveConflict {
-                    request_id,
-                    cwd: cwd_wire,
-                    path,
-                    block_index,
-                    resolution,
-                    auto_stage,
-                    expected_sha256,
-                },
-            )
-            .await?;
-        match outcome {
-            GitMutationOutcome::ConflictResolved(res) => Ok(res),
-            other => Err(format!(
-                "Unexpected git conflict resolution outcome: {other:?}"
-            )),
-        }
-    }
-
-    pub async fn git_pr_status_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-    ) -> Result<GitPrStatus, String> {
-        let cwd_wire = cwd.to_string();
-        let res = self
-            .dispatch_git_collab_query_on_host(
-                host_id.to_string(),
-                30,
-                "fetch pull request status",
-                move |request_id| WireMessage::GitPrStatus {
-                    request_id,
-                    cwd: cwd_wire,
-                },
-            )
-            .await?;
-        match res {
-            GitCollabQueryResult::PrStatus(status) => Ok(status),
-            other => Err(format!("Unexpected git PR status outcome: {other:?}")),
-        }
-    }
-
-    pub async fn git_generate_commit_message_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        cwd: &str,
-    ) -> Result<GitGeneratedCommitMessage, String> {
-        let cwd_wire = cwd.to_string();
-        let res = self
-            .dispatch_git_collab_query_on_host(
-                host_id.to_string(),
-                20,
-                "generate commit message",
-                move |request_id| WireMessage::GitGenerateCommitMessage {
-                    request_id,
-                    cwd: cwd_wire,
-                },
-            )
-            .await?;
-        match res {
-            GitCollabQueryResult::CommitMessage(msg) => Ok(msg),
-            other => Err(format!(
-                "Unexpected git commit message generation outcome: {other:?}"
-            )),
-        }
-    }
+    mut_ext git_resolve_conflict_on_host(path: String, block_index: Option<u32>, resolution: GitConflictResolution, auto_stage: bool, expected_sha256: Option<String>) -> GitResolveConflictResult [30, "resolve git conflict"]
+        => |request_id, cwd| WireMessage::GitResolveConflict { request_id, cwd, path, block_index, resolution, auto_stage, expected_sha256 } => ConflictResolved;
+    collab git_pr_status_on_host() -> GitPrStatus [30, "fetch pull request status"]
+        => |request_id, cwd| WireMessage::GitPrStatus { request_id, cwd } => PrStatus;
+    collab git_generate_commit_message_on_host() -> GitGeneratedCommitMessage [20, "generate commit message"]
+        => |request_id, cwd| WireMessage::GitGenerateCommitMessage { request_id, cwd } => CommitMessage;
 }

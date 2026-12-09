@@ -272,6 +272,15 @@ impl WarmSideSessionHandle {
             .map_err(|_| "Warm side session terminated unexpectedly during turn".to_string())?
     }
 
+    fn run_cleanup_hooks(&mut self) {
+        for path in self.cleanup_paths.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(cb) = self.on_cleanup.take() {
+            cb();
+        }
+    }
+
     /// Gracefully shut down the resident worker and reap its process group / ephemeral thread.
     pub async fn shutdown(mut self) {
         self.alive.store(false, Ordering::Release);
@@ -282,12 +291,7 @@ impl WarmSideSessionHandle {
         if let Some(pgid_cell) = self.child_pgid.take() {
             terminate_live_pgid_escalating(&pgid_cell, Duration::from_millis(150)).await;
         }
-        for path in self.cleanup_paths.drain(..) {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Some(cb) = self.on_cleanup.take() {
-            cb();
-        }
+        self.run_cleanup_hooks();
     }
 }
 
@@ -305,12 +309,7 @@ impl Drop for WarmSideSessionHandle {
         if let Some(pgid_cell) = self.child_pgid.take() {
             spawn_or_sync_terminate_live_pgid(pgid_cell, Duration::from_millis(150));
         }
-        for path in self.cleanup_paths.drain(..) {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Some(cb) = self.on_cleanup.take() {
-            cb();
-        }
+        self.run_cleanup_hooks();
     }
 }
 
@@ -629,6 +628,141 @@ pub fn build_claude_side_worker_args(
     Ok(args)
 }
 
+fn fallback_side_strategy(has_parent_agent: bool) -> SideQuestionContextStrategy {
+    if has_parent_agent {
+        SideQuestionContextStrategy::ContextSnapshot
+    } else {
+        SideQuestionContextStrategy::WorkspaceOnly
+    }
+}
+
+fn effective_turn_deadline(
+    turn_deadline: tokio::time::Instant,
+    cancel_deadline: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    match cancel_deadline {
+        Some(cd) => cd.min(turn_deadline),
+        None => turn_deadline,
+    }
+}
+
+enum SideStdoutLineAction {
+    Json(Value),
+    Skip,
+    Finish(Result<SideTurnOutcome, String>),
+}
+
+fn parse_side_stdout_next(
+    next: std::io::Result<Option<String>>,
+    cancelled: bool,
+    accumulated: &str,
+    usage: Option<SideQuestionUsage>,
+    worker_label: &str,
+) -> SideStdoutLineAction {
+    let line = match next {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            return SideStdoutLineAction::Finish(if cancelled {
+                Ok(SideTurnOutcome {
+                    full_text: accumulated.to_string(),
+                    cancelled: true,
+                    usage,
+                })
+            } else {
+                Err(format!("{worker_label} side worker exited unexpectedly"))
+            });
+        }
+        Err(e) => {
+            return SideStdoutLineAction::Finish(Err(format!(
+                "{worker_label} side worker stdout error: {e}"
+            )));
+        }
+    };
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return SideStdoutLineAction::Skip;
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(v) => SideStdoutLineAction::Json(v),
+        Err(_) => SideStdoutLineAction::Skip,
+    }
+}
+
+fn upsert_side_step(
+    active_steps: &mut HashMap<String, SideQuestionStepRecord>,
+    step_id: String,
+    step: SideQuestionStepRecord,
+    force_update: bool,
+    event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
+) {
+    let existed = active_steps.contains_key(&step_id);
+    active_steps.insert(step_id, step.clone());
+    let ev = if existed || force_update {
+        SideTurnEvent::StepUpdated(step)
+    } else {
+        SideTurnEvent::StepStarted(step)
+    };
+    let _ = event_tx.send(ev);
+}
+
+struct SpawnedSideChild {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stderr_task: tokio::task::JoinHandle<String>,
+    pgid: Option<u32>,
+}
+
+impl SpawnedSideChild {
+    fn spawn(mut cmd: Command, label: &str) -> Result<Self, String> {
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn warm {label} side worker: {e}"))?;
+        let pgid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("{label} side worker stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("{label} side worker stdout unavailable"))?;
+        let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
+        Ok(Self {
+            child,
+            stdin,
+            stdout_lines: BufReader::new(stdout).lines(),
+            stderr_task,
+            pgid,
+        })
+    }
+
+    async fn teardown(
+        mut self,
+        alive_bg: &AtomicBool,
+        live_pgid_bg: &AtomicU32,
+        sandbox_guard: Option<orbit_shim::sandbox::SideSandboxGuard>,
+    ) {
+        alive_bg.store(false, Ordering::Release);
+        let _ = orbit_shim::process::terminate_child_process_group(&mut self.child, None).await;
+        live_pgid_bg.store(0, Ordering::Release);
+        self.stderr_task.abort();
+        drop(sandbox_guard);
+    }
+}
+
+fn configure_side_command_stdio(cmd: &mut Command, cwd: &Path) {
+    cmd.current_dir(cwd)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_isolated_process_group(cmd);
+    crate::shell_snapshot::apply_cached_shell_env(cmd);
+    strip_orbit_secret_env(cmd, false);
+}
+
 /// Prepare a warm side worker `Command`, optionally wrapped in Orbit's OS-level `/btw` sandbox.
 ///
 /// Always strips `ORBIT_MCP_TOKEN` and other Orbit secrets (scoped `/btw` tokens travel strictly
@@ -666,30 +800,14 @@ fn build_wrapped_side_command(
         .map_err(|e| format!("Failed to prepare /btw OS sandbox: {e}"))?;
         let tier = plan.tier;
         let mut cmd = crate::headless_tokio_command(Path::new(&plan.program));
-        cmd.args(&plan.args)
-            .current_dir(cwd)
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        configure_isolated_process_group(&mut cmd);
-        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-        strip_orbit_secret_env(&mut cmd, false);
+        cmd.args(&plan.args);
+        configure_side_command_stdio(&mut cmd, cwd);
         plan.apply_env(&mut cmd);
         Ok((cmd, tier, Some(plan.into_guard())))
     } else {
         let mut cmd = crate::headless_tokio_command(executable);
-        cmd.args(args)
-            .current_dir(cwd)
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        configure_isolated_process_group(&mut cmd);
-        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-        strip_orbit_secret_env(&mut cmd, false);
+        cmd.args(args);
+        configure_side_command_stdio(&mut cmd, cwd);
         Ok((cmd, orbit_shim::sandbox::SideSandboxTier::None, None))
     }
 }
@@ -710,11 +828,7 @@ fn build_claude_side_worker_args_with_mcp(
 }
 
 struct SpawnedClaudeProcess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout_lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    stderr_task: tokio::task::JoinHandle<String>,
-    pgid: Option<u32>,
+    proc: SpawnedSideChild,
     session_id: String,
     model_id: Option<String>,
     sandbox_guard: Option<orbit_shim::sandbox::SideSandboxGuard>,
@@ -725,8 +839,6 @@ async fn boot_claude_side_process(
     use_native_fork: bool,
 ) -> Result<SpawnedClaudeProcess, String> {
     let target_tier = cfg.side_sandbox.as_ref().map(|_| cfg.side_sandbox_tier);
-    // On Linux inside `bwrap`, `$ORBIT_HOME/runtime` is hidden; pass the single-file RO guest
-    // mount path (e.g. `/tmp/.orbit-side-mcp.json`) so Claude loads the scoped MCP config cleanly.
     let mcp_override: Option<PathBuf> = if cfg!(target_os = "linux")
         && target_tier.is_some_and(|t| t.is_kernel_enforced())
         && let Some(ref host_mcp) = cfg.claude_mcp_config_path
@@ -742,43 +854,28 @@ async fn boot_claude_side_process(
 
     let args =
         build_claude_side_worker_args_with_mcp(cfg, use_native_fork, mcp_override.as_deref())?;
-    let (mut cmd, _tier, sandbox_guard) = build_wrapped_side_command(
+    let (cmd, _tier, sandbox_guard) = build_wrapped_side_command(
         &cfg.executable,
         &args,
         &cfg.cwd,
         cfg.side_sandbox.as_ref(),
         target_tier,
     )?;
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn warm Claude side worker: {e}"))?;
-    let pgid = child.id();
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Claude side worker stdin unavailable".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Claude side worker stdout unavailable".to_string())?;
-    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
-    let mut stdout_lines = BufReader::new(stdout).lines();
+    let mut proc = SpawnedSideChild::spawn(cmd, "Claude")?;
 
     let init_req = json!({
         "request_id": "side_init_1",
         "type": "control_request",
-        "request": {
-            "subtype": "initialize"
-        }
+        "request": { "subtype": "initialize" }
     })
     .to_string();
-    write_ndjson_line(&mut stdin, &init_req).await?;
+    write_ndjson_line(&mut proc.stdin, &init_req).await?;
 
     let mut session_id = String::new();
     let mut model_id = cfg.model.clone();
     let boot_res = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        while let Some(line) = stdout_lines
+        while let Some(line) = proc
+            .stdout_lines
             .next_line()
             .await
             .map_err(|e| format!("Claude side init read failed: {e}"))?
@@ -827,12 +924,12 @@ async fn boot_claude_side_process(
 
     match boot_res {
         Ok(Ok(())) => {
-            // Safety guard: never claim NativeFork without a verified non-parent forked session ID!
             if use_native_fork
                 && let Some(ref parent_sid) = cfg.fork_from_session_id
                 && (session_id.trim().is_empty() || session_id == *parent_sid)
             {
-                let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
+                let _ =
+                    orbit_shim::process::terminate_child_process_group(&mut proc.child, None).await;
                 let reason = if session_id.trim().is_empty() {
                     "Claude --fork-session did not emit a forked session_id; falling back"
                 } else {
@@ -841,19 +938,15 @@ async fn boot_claude_side_process(
                 return Err(reason.to_string());
             }
             Ok(SpawnedClaudeProcess {
-                child,
-                stdin,
-                stdout_lines,
-                stderr_task,
-                pgid,
+                proc,
                 session_id,
                 model_id,
                 sandbox_guard,
             })
         }
         other => {
-            let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
-            let err_out = stderr_task.await.unwrap_or_default();
+            let _ = orbit_shim::process::terminate_child_process_group(&mut proc.child, None).await;
+            let err_out = proc.stderr_task.await.unwrap_or_default();
             let base = match other {
                 Ok(Err(e)) => e,
                 Err(_) => "Claude side worker handshake timed out".to_string(),
@@ -876,31 +969,27 @@ async fn spawn_claude_warm_side_session(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
 
-    let (proc, strategy, cache_eligible) = if want_fork {
+    let forked = if want_fork {
         match boot_claude_side_process(&cfg, true).await {
-            Ok(p) => (p, SideQuestionContextStrategy::NativeFork, true),
+            Ok(p) => Some(p),
             Err(err) => {
                 warn!(
                     error = %err,
                     "Claude native /btw fork unavailable; falling back to warm context snapshot"
                 );
-                let fresh = boot_claude_side_process(&cfg, false).await?;
-                let strat = if cfg.has_parent_agent {
-                    SideQuestionContextStrategy::ContextSnapshot
-                } else {
-                    SideQuestionContextStrategy::WorkspaceOnly
-                };
-                (fresh, strat, false)
+                None
             }
         }
     } else {
-        let fresh = boot_claude_side_process(&cfg, false).await?;
-        let strat = if cfg.has_parent_agent {
-            SideQuestionContextStrategy::ContextSnapshot
-        } else {
-            SideQuestionContextStrategy::WorkspaceOnly
-        };
-        (fresh, strat, false)
+        None
+    };
+    let (spawned, strategy, cache_eligible) = match forked {
+        Some(p) => (p, SideQuestionContextStrategy::NativeFork, true),
+        None => (
+            boot_claude_side_process(&cfg, false).await?,
+            fallback_side_strategy(cfg.has_parent_agent),
+            false,
+        ),
     };
 
     let meta = WarmSideMetadata {
@@ -908,28 +997,25 @@ async fn spawn_claude_warm_side_session(
         cache_eligible,
         effective_provider: ProviderKind::ClaudeCode,
         effective_acp_agent_id: None,
-        effective_model: proc.model_id.clone().or_else(|| cfg.model.clone()),
+        effective_model: spawned.model_id.clone().or_else(|| cfg.model.clone()),
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(4);
     let cancel_notify = Arc::new(Notify::new());
     let alive = Arc::new(AtomicBool::new(true));
-    let live_pgid = Arc::new(AtomicU32::new(proc.pgid.filter(|&p| p > 1).unwrap_or(0)));
+    let live_pgid = Arc::new(AtomicU32::new(
+        spawned.proc.pgid.filter(|&p| p > 1).unwrap_or(0),
+    ));
     let live_pgid_bg = Arc::clone(&live_pgid);
-
     let cancel_bg = Arc::clone(&cancel_notify);
     let alive_bg = Arc::clone(&alive);
     let cwd_bg = cfg.cwd.clone();
     let policy_bg = Arc::clone(&cfg.read_only_policy);
-    let mut child = proc.child;
-    let mut stdin = proc.stdin;
-    let mut stdout_lines = proc.stdout_lines;
-    let stderr_task = proc.stderr_task;
-    let mut session_id = proc.session_id;
-    let _sandbox_guard = proc.sandbox_guard;
+    let mut proc = spawned.proc;
+    let mut session_id = spawned.session_id;
+    let sandbox_guard = spawned.sandbox_guard;
 
     tokio::spawn(async move {
-        let _keep_sandbox_alive = _sandbox_guard;
         let mut ctrl_seq = 1u64;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
@@ -952,15 +1038,15 @@ async fn spawn_claude_warm_side_session(
                         json!({ "role": "user", "content": blocks }),
                     );
                     let frame = Value::Object(user_obj).to_string();
-                    if let Err(err) = write_ndjson_line(&mut stdin, &frame).await {
+                    if let Err(err) = write_ndjson_line(&mut proc.stdin, &frame).await {
                         alive_bg.store(false, Ordering::Release);
                         let _ = reply_tx.send(Err(err));
                         break;
                     }
 
                     let outcome = run_claude_single_turn(
-                        &mut stdin,
-                        &mut stdout_lines,
+                        &mut proc.stdin,
+                        &mut proc.stdout_lines,
                         &mut session_id,
                         &mut ctrl_seq,
                         &cwd_bg,
@@ -970,21 +1056,15 @@ async fn spawn_claude_warm_side_session(
                         req.timeout,
                     )
                     .await;
-
                     let fatal = outcome.is_err();
                     let _ = reply_tx.send(outcome);
                     if fatal {
-                        alive_bg.store(false, Ordering::Release);
                         break;
                     }
                 }
             }
         }
-        alive_bg.store(false, Ordering::Release);
-        let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
-        live_pgid_bg.store(0, Ordering::Release);
-        stderr_task.abort();
-        drop(_keep_sandbox_alive);
+        proc.teardown(&alive_bg, &live_pgid_bg, sandbox_guard).await;
     });
 
     Ok(WarmSideSessionHandle {
@@ -1021,11 +1101,8 @@ async fn run_claude_single_turn(
     let turn_deadline = tokio::time::Instant::now() + timeout;
 
     loop {
-        let effective_deadline = match cancel_deadline {
-            Some(cd) => cd.min(turn_deadline),
-            None => turn_deadline,
-        };
-        let sleep_fut = tokio::time::sleep_until(effective_deadline);
+        let sleep_fut =
+            tokio::time::sleep_until(effective_turn_deadline(turn_deadline, cancel_deadline));
         tokio::pin!(sleep_fut);
 
         tokio::select! {
@@ -1036,45 +1113,22 @@ async fn run_claude_single_turn(
                 let interrupt_req = json!({
                     "request_id": format!("side_int_{ctrl_seq}"),
                     "type": "control_request",
-                    "request": {
-                        "subtype": "interrupt",
-                        "cancel_queued": false
-                    }
+                    "request": { "subtype": "interrupt", "cancel_queued": false }
                 }).to_string();
                 let _ = write_ndjson_line(stdin, &interrupt_req).await;
                 cancel_deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE_TIMEOUT);
             }
             _ = &mut sleep_fut => {
                 if cancelled {
-                    return Ok(SideTurnOutcome {
-                        full_text: accumulated,
-                        cancelled: true,
-                        usage,
-                    });
+                    return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage });
                 }
                 return Err(format!("Side question timed out after {}s", timeout.as_secs()));
             }
             next = stdout_lines.next_line() => {
-                let line = match next {
-                    Ok(Some(l)) => l,
-                    Ok(None) => {
-                        if cancelled {
-                            return Ok(SideTurnOutcome {
-                                full_text: accumulated,
-                                cancelled: true,
-                                usage,
-                            });
-                        }
-                        return Err("Claude side worker exited unexpectedly".to_string());
-                    }
-                    Err(e) => return Err(format!("Claude side worker stdout error: {e}")),
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
+                let v = match parse_side_stdout_next(next, cancelled, &accumulated, usage.clone(), "Claude") {
+                    SideStdoutLineAction::Json(v) => v,
+                    SideStdoutLineAction::Skip => continue,
+                    SideStdoutLineAction::Finish(res) => return res,
                 };
                 if let Some(sid) = v.get("session_id").and_then(Value::as_str)
                     && !sid.trim().is_empty()
@@ -1163,13 +1217,7 @@ async fn run_claude_single_turn(
                                         step_id.clone(),
                                         SideQuestionStepStatus::Running,
                                     );
-                                    let existed = active_steps.contains_key(&step_id);
-                                    active_steps.insert(step_id, step.clone());
-                                    if existed {
-                                        let _ = event_tx.send(SideTurnEvent::StepUpdated(step));
-                                    } else {
-                                        let _ = event_tx.send(SideTurnEvent::StepStarted(step));
-                                    }
+                                    upsert_side_step(&mut active_steps, step_id, step, false, event_tx);
                                 }
                             }
                             if !combined.is_empty() {
@@ -1396,6 +1444,15 @@ pub fn build_codex_side_server_request_reply(req_id: &Value, method: &str) -> (V
     }
 }
 
+fn apply_codex_ephemeral_common_fields(params: &mut Value, model: Option<&str>, fast_mode: bool) {
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        params["model"] = Value::String(m.to_string());
+    }
+    if fast_mode {
+        params["serviceTier"] = Value::String("fast".to_string());
+    }
+}
+
 /// Build the JSON-RPC `thread/fork` params used for Codex `/btw` ephemeral forks.
 pub fn build_codex_ephemeral_fork_params(
     parent_thread_id: &str,
@@ -1412,12 +1469,7 @@ pub fn build_codex_ephemeral_fork_params(
         "approvalPolicy": "never",
         "approvalsReviewer": "user"
     });
-    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-        params["model"] = Value::String(m.to_string());
-    }
-    if fast_mode {
-        params["serviceTier"] = Value::String("fast".to_string());
-    }
+    apply_codex_ephemeral_common_fields(&mut params, model, fast_mode);
     params
 }
 
@@ -1434,12 +1486,7 @@ pub fn build_codex_ephemeral_start_params(
         "approvalPolicy": "never",
         "approvalsReviewer": "user"
     });
-    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-        params["model"] = Value::String(m.to_string());
-    }
-    if fast_mode {
-        params["serviceTier"] = Value::String("fast".to_string());
-    }
+    apply_codex_ephemeral_common_fields(&mut params, model, fast_mode);
     params
 }
 
@@ -1769,13 +1816,7 @@ async fn dispatch_codex_side_notification(
                         SideQuestionStepStatus::Running
                     };
                     let step = classify_side_step(itype, item, item_id.clone(), status);
-                    let existed = st.steps.contains_key(&item_id);
-                    st.steps.insert(item_id, step.clone());
-                    if existed || is_completed {
-                        let _ = st.event_tx.send(SideTurnEvent::StepUpdated(step));
-                    } else {
-                        let _ = st.event_tx.send(SideTurnEvent::StepStarted(step));
-                    }
+                    upsert_side_step(&mut st.steps, item_id, step, is_completed, &st.event_tx);
                 }
             }
         }
@@ -1846,8 +1887,7 @@ async fn spawn_codex_warm_side_session(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (thread_id, resolved_model, strategy, cache_eligible) = if let Some(parent_tid) = want_fork
-    {
+    let forked = if let Some(parent_tid) = want_fork {
         let fork_params = build_codex_ephemeral_fork_params(
             parent_tid,
             &cfg.cwd,
@@ -1871,59 +1911,38 @@ async fn spawn_codex_warm_side_session(
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
                     .or_else(|| cfg.model.clone());
-                (tid, m, SideQuestionContextStrategy::NativeFork, true)
+                Some((tid, m))
             }
             other => {
                 debug!(
                     ?other,
                     "Codex ephemeral thread/fork unavailable; falling back to ephemeral thread/start"
                 );
-                let start_params = build_codex_ephemeral_start_params(
-                    &cfg.cwd,
-                    cfg.model.as_deref(),
-                    cfg.fast_mode,
-                );
-                let res = server.rpc_call("thread/start", start_params).await?;
-                let tid = res
-                    .pointer("/thread/id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Codex thread/start returned empty thread.id".to_string())?
-                    .to_string();
-                let m = res
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .or_else(|| cfg.model.clone());
-                let strat = if cfg.has_parent_agent {
-                    SideQuestionContextStrategy::ContextSnapshot
-                } else {
-                    SideQuestionContextStrategy::WorkspaceOnly
-                };
-                (tid, m, strat, false)
+                None
             }
         }
     } else {
-        let start_params =
-            build_codex_ephemeral_start_params(&cfg.cwd, cfg.model.as_deref(), cfg.fast_mode);
-        let res = server.rpc_call("thread/start", start_params).await?;
-        let tid = res
-            .pointer("/thread/id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Codex thread/start returned empty thread.id".to_string())?
-            .to_string();
-        let m = res
-            .get("model")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .or_else(|| cfg.model.clone());
-        let strat = if cfg.has_parent_agent {
-            SideQuestionContextStrategy::ContextSnapshot
-        } else {
-            SideQuestionContextStrategy::WorkspaceOnly
-        };
-        (tid, m, strat, false)
+        None
+    };
+    let (thread_id, resolved_model, strategy, cache_eligible) = match forked {
+        Some((tid, m)) => (tid, m, SideQuestionContextStrategy::NativeFork, true),
+        None => {
+            let start_params =
+                build_codex_ephemeral_start_params(&cfg.cwd, cfg.model.as_deref(), cfg.fast_mode);
+            let res = server.rpc_call("thread/start", start_params).await?;
+            let tid = res
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Codex thread/start returned empty thread.id".to_string())?
+                .to_string();
+            let m = res
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| cfg.model.clone());
+            (tid, m, fallback_side_strategy(cfg.has_parent_agent), false)
+        }
     };
 
     let meta = WarmSideMetadata {
@@ -2122,31 +2141,14 @@ async fn spawn_acp_warm_side_session(
 
     let spawn_args = acp_side_spawn_args(&cfg);
     let target_tier = cfg.side_sandbox.as_ref().map(|_| cfg.side_sandbox_tier);
-    let (mut cmd, _acp_tier, acp_sandbox_guard) = build_wrapped_side_command(
+    let (cmd, _acp_tier, acp_sandbox_guard) = build_wrapped_side_command(
         &cfg.executable,
         &spawn_args,
         &cfg.cwd,
         cfg.side_sandbox.as_ref(),
         target_tier,
     )?;
-
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "Failed to spawn warm {} ACP side worker: {e}",
-            cfg.provider.display_name()
-        )
-    })?;
-    let pgid = child.id();
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "ACP side worker stdin unavailable".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ACP side worker stdout unavailable".to_string())?;
-    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
-    let mut stdout_lines = BufReader::new(stdout).lines();
+    let mut proc = SpawnedSideChild::spawn(cmd, &format!("{} ACP", cfg.provider.display_name()))?;
 
     let (mut cb_host, mut cb_rx) = AcpCallbackHost::new(cfg.cwd.clone());
     if let Some(ref spec) = cfg.side_sandbox {
@@ -2154,7 +2156,6 @@ async fn spawn_acp_warm_side_session(
     }
     let mut next_rpc_id = 1i64;
 
-    // 1. ACP initialize advertising read-only fs + OS-sandboxed terminal callbacks
     let init_id = next_rpc_id;
     next_rpc_id += 1;
     let init_req = json!({
@@ -2164,10 +2165,7 @@ async fn spawn_acp_warm_side_session(
         "params": {
             "protocolVersion": 1,
             "clientCapabilities": {
-                "fs": {
-                    "readTextFile": true,
-                    "writeTextFile": false
-                },
+                "fs": { "readTextFile": true, "writeTextFile": false },
                 "terminal": true
             },
             "clientInfo": {
@@ -2177,25 +2175,24 @@ async fn spawn_acp_warm_side_session(
         }
     })
     .to_string();
-    write_ndjson_line(&mut stdin, &init_req).await?;
+    write_ndjson_line(&mut proc.stdin, &init_req).await?;
 
-    let init_val = match wait_acp_rpc_response(&mut stdout_lines, init_id).await {
+    let init_val = match wait_acp_rpc_response(&mut proc.stdout_lines, init_id).await {
         Ok(v) => v,
         Err(err) => {
-            let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
-            stderr_task.abort();
+            let _ = orbit_shim::process::terminate_child_process_group(&mut proc.child, None).await;
+            proc.stderr_task.abort();
             return Err(format!("ACP side initialize failed: {err}"));
         }
     };
 
-    // 2. Open session via `session/fork` (if advertised & parent sid available) or `session/new`
     let want_fork = cfg
         .fork_from_session_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (session_id, sess_val, strategy, cache_eligible) = if let Some(parent_sid) = want_fork
+    let forked = if let Some(parent_sid) = want_fork
         && acp_init_supports_fork(&init_val)
     {
         let fork_id = next_rpc_id;
@@ -2211,8 +2208,8 @@ async fn spawn_acp_warm_side_session(
             }
         })
         .to_string();
-        let _ = write_ndjson_line(&mut stdin, &fork_req).await;
-        match wait_acp_rpc_response(&mut stdout_lines, fork_id).await {
+        let _ = write_ndjson_line(&mut proc.stdin, &fork_req).await;
+        match wait_acp_rpc_response(&mut proc.stdout_lines, fork_id).await {
             Ok(val)
                 if val
                     .get("sessionId")
@@ -2224,63 +2221,49 @@ async fn spawn_acp_warm_side_session(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                (sid, val, SideQuestionContextStrategy::NativeFork, true)
+                Some((sid, val))
             }
             other => {
                 debug!(
                     ?other,
                     "ACP native session/fork unavailable; opening fresh side session"
                 );
-                let (sid, val) = match open_fresh_acp_side_session(
-                    &mut stdin,
-                    &mut stdout_lines,
-                    &mut next_rpc_id,
-                    &cfg.cwd,
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(err) => {
-                        let _ =
-                            orbit_shim::process::terminate_child_process_group(&mut child, None)
-                                .await;
-                        stderr_task.abort();
-                        return Err(err);
-                    }
-                };
-                let strat = if cfg.has_parent_agent {
-                    SideQuestionContextStrategy::ContextSnapshot
-                } else {
-                    SideQuestionContextStrategy::WorkspaceOnly
-                };
-                (sid, val, strat, false)
+                None
             }
         }
     } else {
-        let (sid, val) = match open_fresh_acp_side_session(
-            &mut stdin,
-            &mut stdout_lines,
-            &mut next_rpc_id,
-            &cfg.cwd,
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
-                stderr_task.abort();
-                return Err(err);
-            }
-        };
-        let strat = if cfg.has_parent_agent {
-            SideQuestionContextStrategy::ContextSnapshot
-        } else {
-            SideQuestionContextStrategy::WorkspaceOnly
-        };
-        (sid, val, strat, false)
+        None
     };
 
-    // 3. Best-effort set `plan` mode & requested model on the side session
+    let (session_id, sess_val, strategy, cache_eligible) = match forked {
+        Some((sid, val)) => (sid, val, SideQuestionContextStrategy::NativeFork, true),
+        None => {
+            let (sid, val) = match open_fresh_acp_side_session(
+                &mut proc.stdin,
+                &mut proc.stdout_lines,
+                &mut next_rpc_id,
+                &cfg.cwd,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ =
+                        orbit_shim::process::terminate_child_process_group(&mut proc.child, None)
+                            .await;
+                    proc.stderr_task.abort();
+                    return Err(err);
+                }
+            };
+            (
+                sid,
+                val,
+                fallback_side_strategy(cfg.has_parent_agent),
+                false,
+            )
+        }
+    };
+
     if let Some(modes) = sess_val
         .pointer("/modes/availableModes")
         .and_then(Value::as_array)
@@ -2297,8 +2280,8 @@ async fn spawn_acp_warm_side_session(
             "params": { "sessionId": session_id, "modeId": "plan" }
         })
         .to_string();
-        let _ = write_ndjson_line(&mut stdin, &set_mode).await;
-        let _ = wait_acp_rpc_response(&mut stdout_lines, mid).await;
+        let _ = write_ndjson_line(&mut proc.stdin, &set_mode).await;
+        let _ = wait_acp_rpc_response(&mut proc.stdout_lines, mid).await;
     }
 
     if let Some(ref model) = cfg.model
@@ -2313,8 +2296,8 @@ async fn spawn_acp_warm_side_session(
             "params": { "sessionId": session_id, "modelId": model }
         })
         .to_string();
-        let _ = write_ndjson_line(&mut stdin, &set_model).await;
-        let _ = wait_acp_rpc_response(&mut stdout_lines, mid).await;
+        let _ = write_ndjson_line(&mut proc.stdin, &set_model).await;
+        let _ = wait_acp_rpc_response(&mut proc.stdout_lines, mid).await;
     }
 
     drop(_agy_guard);
@@ -2337,17 +2320,14 @@ async fn spawn_acp_warm_side_session(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(4);
     let cancel_notify = Arc::new(Notify::new());
     let alive = Arc::new(AtomicBool::new(true));
-
     let cancel_bg = Arc::clone(&cancel_notify);
     let alive_bg = Arc::clone(&alive);
-    let live_pgid = Arc::new(AtomicU32::new(pgid.filter(|&p| p > 1).unwrap_or(0)));
+    let live_pgid = Arc::new(AtomicU32::new(proc.pgid.filter(|&p| p > 1).unwrap_or(0)));
     let live_pgid_bg = Arc::clone(&live_pgid);
     let cwd_bg = cfg.cwd.clone();
     let policy_bg = Arc::clone(&cfg.read_only_policy);
-    let _keep_sandbox_alive = acp_sandbox_guard;
 
     tokio::spawn(async move {
-        let _keep_sandbox_alive = _keep_sandbox_alive;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 WorkerCommand::Shutdown => break,
@@ -2377,21 +2357,18 @@ async fn spawn_acp_warm_side_session(
                         "jsonrpc": "2.0",
                         "id": prompt_id,
                         "method": "session/prompt",
-                        "params": {
-                            "sessionId": session_id,
-                            "prompt": prompt_blocks
-                        }
+                        "params": { "sessionId": session_id, "prompt": prompt_blocks }
                     })
                     .to_string();
-                    if let Err(err) = write_ndjson_line(&mut stdin, &frame).await {
+                    if let Err(err) = write_ndjson_line(&mut proc.stdin, &frame).await {
                         alive_bg.store(false, Ordering::Release);
                         let _ = reply_tx.send(Err(err));
                         break;
                     }
 
                     let outcome = run_acp_single_turn(
-                        &mut stdin,
-                        &mut stdout_lines,
+                        &mut proc.stdin,
+                        &mut proc.stdout_lines,
                         &mut cb_host,
                         &mut cb_rx,
                         &session_id,
@@ -2406,17 +2383,13 @@ async fn spawn_acp_warm_side_session(
                     let fatal = outcome.is_err();
                     let _ = reply_tx.send(outcome);
                     if fatal {
-                        alive_bg.store(false, Ordering::Release);
                         break;
                     }
                 }
             }
         }
-        alive_bg.store(false, Ordering::Release);
-        let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
-        live_pgid_bg.store(0, Ordering::Release);
-        stderr_task.abort();
-        drop(_keep_sandbox_alive);
+        proc.teardown(&alive_bg, &live_pgid_bg, acp_sandbox_guard)
+            .await;
     });
 
     Ok(WarmSideSessionHandle {
@@ -2495,6 +2468,26 @@ async fn wait_acp_rpc_response(
     .map_err(|_| "ACP side handshake timed out".to_string())?
 }
 
+async fn send_acp_side_permission_denied(
+    stdin: &mut ChildStdin,
+    req_id: &Value,
+    tool_name: &str,
+    reason: String,
+    event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
+) {
+    let err_resp = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": { "code": JSONRPC_PERMISSION_DENIED, "message": reason }
+    })
+    .to_string();
+    let _ = write_ndjson_line(stdin, &err_resp).await;
+    let _ = event_tx.send(SideTurnEvent::WriteBlocked(SideQuestionWriteBlockNotice {
+        tool_name: tool_name.into(),
+        reason,
+    }));
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_acp_single_turn(
     stdin: &mut ChildStdin,
@@ -2516,11 +2509,8 @@ async fn run_acp_single_turn(
     let turn_deadline = tokio::time::Instant::now() + timeout;
 
     loop {
-        let dl = match cancel_deadline {
-            Some(cd) => cd.min(turn_deadline),
-            None => turn_deadline,
-        };
-        let sleep_fut = tokio::time::sleep_until(dl);
+        let sleep_fut =
+            tokio::time::sleep_until(effective_turn_deadline(turn_deadline, cancel_deadline));
         tokio::pin!(sleep_fut);
 
         tokio::select! {
@@ -2540,38 +2530,17 @@ async fn run_acp_single_turn(
             }
             _ = &mut sleep_fut => {
                 if cancelled {
-                    return Ok(SideTurnOutcome {
-                        full_text: accumulated,
-                        cancelled: true,
-                        usage: None,
-                    });
+                    return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage: None });
                 }
                 return Err(format!("ACP side question timed out after {}s", timeout.as_secs()));
             }
             next = stdout_lines.next_line() => {
-                let line = match next {
-                    Ok(Some(l)) => l,
-                    Ok(None) => {
-                        if cancelled {
-                            return Ok(SideTurnOutcome {
-                                full_text: accumulated,
-                                cancelled: true,
-                                usage: None,
-                            });
-                        }
-                        return Err("ACP side worker exited unexpectedly".to_string());
-                    }
-                    Err(e) => return Err(format!("ACP side worker stdout error: {e}")),
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
+                let v = match parse_side_stdout_next(next, cancelled, &accumulated, None, "ACP") {
+                    SideStdoutLineAction::Json(v) => v,
+                    SideStdoutLineAction::Skip => continue,
+                    SideStdoutLineAction::Finish(res) => return res,
                 };
 
-                // Terminal response to our `session/prompt` request
                 if v.get("id").and_then(Value::as_i64) == Some(prompt_rpc_id)
                     && v.get("method").is_none()
                 {
@@ -2590,51 +2559,36 @@ async fn run_acp_single_turn(
                     });
                 }
 
-                // Incoming server->client RPC requests (`fs/*`, `terminal/*`, `session/request_permission`)
                 if let Some(req_id) = v.get("id")
                     && let Some(method) = v.get("method").and_then(Value::as_str)
                 {
                     let params = v.get("params").unwrap_or(&Value::Null);
                     match method {
                         "fs/write_text_file" => {
-                            let reason =
-                                "Workspace files are kept untouched in /btw so your main session isn't modified."
-                                    .to_string();
-                            let err_resp = json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": JSONRPC_PERMISSION_DENIED,
-                                    "message": reason
-                                }
-                            })
-                            .to_string();
-                            let _ = write_ndjson_line(stdin, &err_resp).await;
-                            let _ = event_tx.send(SideTurnEvent::WriteBlocked(
-                                SideQuestionWriteBlockNotice {
-                                    tool_name: "Write".into(),
-                                    reason,
-                                },
-                            ));
+                            send_acp_side_permission_denied(
+                                stdin,
+                                req_id,
+                                "Write",
+                                "Workspace files are kept untouched in /btw so your main session isn't modified.".to_string(),
+                                event_tx,
+                            )
+                            .await;
                         }
-                        "fs/read_text_file" => {
-                            if let Err(reason) = policy.check_tool("Read", params, cwd) {
-                                let err_resp = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "error": {
-                                        "code": JSONRPC_PERMISSION_DENIED,
-                                        "message": reason
-                                    }
-                                })
-                                .to_string();
-                                let _ = write_ndjson_line(stdin, &err_resp).await;
-                                let _ = event_tx.send(SideTurnEvent::WriteBlocked(
-                                    SideQuestionWriteBlockNotice {
-                                        tool_name: "Read".into(),
-                                        reason,
-                                    },
-                                ));
+                        "fs/read_text_file" | "terminal/create" => {
+                            let (policy_tool, display_tool) = if method == "fs/read_text_file" {
+                                ("Read", "Read")
+                            } else {
+                                ("terminal/create", "Terminal")
+                            };
+                            if let Err(reason) = policy.check_tool(policy_tool, params, cwd) {
+                                send_acp_side_permission_denied(
+                                    stdin,
+                                    req_id,
+                                    display_tool,
+                                    reason,
+                                    event_tx,
+                                )
+                                .await;
                             } else if let AcpCallbackOutcome::Reply(reply) =
                                 cb_host.handle_request(req_id, method, params).await
                             {
@@ -2646,30 +2600,6 @@ async fn run_acp_single_turn(
                                 stdin, req_id, params, cwd, policy, event_tx,
                             )
                             .await;
-                        }
-                        "terminal/create" => {
-                            if let Err(reason) = policy.check_tool("terminal/create", params, cwd) {
-                                let err_resp = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "error": {
-                                        "code": JSONRPC_PERMISSION_DENIED,
-                                        "message": reason
-                                    }
-                                })
-                                .to_string();
-                                let _ = write_ndjson_line(stdin, &err_resp).await;
-                                let _ = event_tx.send(SideTurnEvent::WriteBlocked(
-                                    SideQuestionWriteBlockNotice {
-                                        tool_name: "Terminal".into(),
-                                        reason,
-                                    },
-                                ));
-                            } else if let AcpCallbackOutcome::Reply(reply) =
-                                cb_host.handle_request(req_id, method, params).await
-                            {
-                                let _ = write_ndjson_line(stdin, &reply).await;
-                            }
                         }
                         "terminal/output"
                         | "terminal/wait_for_exit"
@@ -2686,7 +2616,6 @@ async fn run_acp_single_turn(
                     continue;
                 }
 
-                // Streaming `session/update` notifications
                 if v.get("method").and_then(Value::as_str) == Some("session/update")
                     && let Some(update) = v.pointer("/params/update")
                 {
@@ -2738,13 +2667,7 @@ async fn run_acp_single_turn(
                             };
                             let step =
                                 classify_side_step(title, raw_input, step_id.clone(), status);
-                            let existed = active_steps.contains_key(&step_id);
-                            active_steps.insert(step_id, step.clone());
-                            if existed {
-                                let _ = event_tx.send(SideTurnEvent::StepUpdated(step));
-                            } else {
-                                let _ = event_tx.send(SideTurnEvent::StepStarted(step));
-                            }
+                            upsert_side_step(&mut active_steps, step_id, step, false, event_tx);
                         }
                         _ => {}
                     }
@@ -2959,36 +2882,17 @@ async fn spawn_pi_warm_side_session(
         pi_args.push("--model".to_string());
         pi_args.push(validated);
     }
-    let (mut cmd, _pi_tier, pi_sandbox_guard) = build_wrapped_side_command(
+    let (cmd, _pi_tier, pi_sandbox_guard) = build_wrapped_side_command(
         &cfg.executable,
         &pi_args,
         &cfg.cwd,
         cfg.side_sandbox.as_ref(),
         Some(effective_tier),
     )?;
+    let mut proc = SpawnedSideChild::spawn(cmd, "Pi")?;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn warm Pi side worker: {e}"))?;
-    let pgid = child.id();
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Pi side worker stdin unavailable".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Pi side worker stdout unavailable".to_string())?;
-    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
-    let mut stdout_lines = BufReader::new(stdout).lines();
-
-    let strategy = if cfg.has_parent_agent {
-        SideQuestionContextStrategy::ContextSnapshot
-    } else {
-        SideQuestionContextStrategy::WorkspaceOnly
-    };
     let meta = WarmSideMetadata {
-        strategy,
+        strategy: fallback_side_strategy(cfg.has_parent_agent),
         cache_eligible: false,
         effective_provider: ProviderKind::Pi,
         effective_acp_agent_id: None,
@@ -2998,15 +2902,12 @@ async fn spawn_pi_warm_side_session(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(4);
     let cancel_notify = Arc::new(Notify::new());
     let alive = Arc::new(AtomicBool::new(true));
-
     let cancel_bg = Arc::clone(&cancel_notify);
     let alive_bg = Arc::clone(&alive);
-    let live_pgid = Arc::new(AtomicU32::new(pgid.filter(|&p| p > 1).unwrap_or(0)));
+    let live_pgid = Arc::new(AtomicU32::new(proc.pgid.filter(|&p| p > 1).unwrap_or(0)));
     let live_pgid_bg = Arc::clone(&live_pgid);
-    let _keep_sandbox_alive = pi_sandbox_guard;
 
     tokio::spawn(async move {
-        let _keep_sandbox_alive = _keep_sandbox_alive;
         let mut req_seq = 1u64;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
@@ -3023,15 +2924,15 @@ async fn spawn_pi_warm_side_session(
                         "message": req.prompt
                     })
                     .to_string();
-                    if let Err(err) = write_ndjson_line(&mut stdin, &frame).await {
+                    if let Err(err) = write_ndjson_line(&mut proc.stdin, &frame).await {
                         alive_bg.store(false, Ordering::Release);
                         let _ = reply_tx.send(Err(err));
                         break;
                     }
 
                     let outcome = run_pi_single_turn(
-                        &mut stdin,
-                        &mut stdout_lines,
+                        &mut proc.stdin,
+                        &mut proc.stdout_lines,
                         &cancel_bg,
                         &event_tx,
                         req.timeout,
@@ -3040,17 +2941,13 @@ async fn spawn_pi_warm_side_session(
                     let fatal = outcome.is_err();
                     let _ = reply_tx.send(outcome);
                     if fatal {
-                        alive_bg.store(false, Ordering::Release);
                         break;
                     }
                 }
             }
         }
-        alive_bg.store(false, Ordering::Release);
-        let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
-        live_pgid_bg.store(0, Ordering::Release);
-        stderr_task.abort();
-        drop(_keep_sandbox_alive);
+        proc.teardown(&alive_bg, &live_pgid_bg, pi_sandbox_guard)
+            .await;
     });
 
     Ok(WarmSideSessionHandle {
@@ -3078,11 +2975,8 @@ async fn run_pi_single_turn(
     let turn_deadline = tokio::time::Instant::now() + timeout;
 
     loop {
-        let dl = match cancel_deadline {
-            Some(cd) => cd.min(turn_deadline),
-            None => turn_deadline,
-        };
-        let sleep_fut = tokio::time::sleep_until(dl);
+        let sleep_fut =
+            tokio::time::sleep_until(effective_turn_deadline(turn_deadline, cancel_deadline));
         tokio::pin!(sleep_fut);
 
         tokio::select! {
@@ -3095,35 +2989,15 @@ async fn run_pi_single_turn(
             }
             _ = &mut sleep_fut => {
                 if cancelled {
-                    return Ok(SideTurnOutcome {
-                        full_text: accumulated,
-                        cancelled: true,
-                        usage: None,
-                    });
+                    return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage: None });
                 }
                 return Err(format!("Pi side question timed out after {}s", timeout.as_secs()));
             }
             next = stdout_lines.next_line() => {
-                let line = match next {
-                    Ok(Some(l)) => l,
-                    Ok(None) => {
-                        if cancelled {
-                            return Ok(SideTurnOutcome {
-                                full_text: accumulated,
-                                cancelled: true,
-                                usage: None,
-                            });
-                        }
-                        return Err("Pi side worker exited unexpectedly".to_string());
-                    }
-                    Err(e) => return Err(format!("Pi side worker stdout error: {e}")),
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
+                let v = match parse_side_stdout_next(next, cancelled, &accumulated, None, "Pi") {
+                    SideStdoutLineAction::Json(v) => v,
+                    SideStdoutLineAction::Skip => continue,
+                    SideStdoutLineAction::Finish(res) => return res,
                 };
                 let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {

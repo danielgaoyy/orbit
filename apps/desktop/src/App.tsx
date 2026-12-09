@@ -44,7 +44,7 @@ import {
   orbitActions,
   useOrbitSelector,
 } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 
 const LazyDetachedTerminalWindow = lazy(() =>
   import("@/components/detached-terminal-window").then((m) => ({
@@ -147,13 +147,6 @@ const LazyGlobalOverlaysHost = memo(function LazyGlobalOverlaysHost() {
     </Suspense>
   );
 });
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
-  );
-}
 
 export default function App() {
   useEffect(() => installGlobalFileDropGuard(), []);

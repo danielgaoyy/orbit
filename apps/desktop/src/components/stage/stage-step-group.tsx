@@ -734,6 +734,49 @@ export const DelegationMilestoneRow = memo(function DelegationMilestoneRow({
   );
 });
 
+function usePersistedDisclosure(args: {
+  agentId: string;
+  turnIndex?: number;
+  turnAnchorSeq?: number;
+  workOrdinal?: number;
+  holdViewport: ViewportAnchorHoldFn;
+  followBottom?: boolean;
+}) {
+  const canPersist =
+    typeof args.turnIndex === "number" &&
+    typeof args.turnAnchorSeq === "number" &&
+    typeof args.workOrdinal === "number" &&
+    Boolean(args.agentId);
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(() =>
+    canPersist
+      ? sharedDisclosureStateStore.get(args.agentId, args.turnIndex!, args.workOrdinal!, args.turnAnchorSeq!)
+      : null,
+  );
+  const foldBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!canPersist) return;
+    const saved = sharedDisclosureStateStore.get(args.agentId, args.turnIndex!, args.workOrdinal!, args.turnAnchorSeq!);
+    setUserExpanded((prev) => (prev === saved ? prev : saved));
+  }, [canPersist, args.agentId, args.turnIndex, args.workOrdinal, args.turnAnchorSeq]);
+
+  const handleOpenChange = (open: boolean) => {
+    args.holdViewport(
+      foldBtnRef.current,
+      () => {
+        setUserExpanded(open);
+        if (canPersist) {
+          sharedDisclosureStateStore.set(args.agentId, args.turnIndex!, args.workOrdinal!, args.turnAnchorSeq!, open);
+        }
+      },
+      "top",
+      { intent: open ? "expand" : "collapse", ...(args.followBottom !== undefined ? { followBottom: args.followBottom } : {}) },
+    );
+  };
+
+  return { userExpanded, foldBtnRef, handleOpenChange };
+}
+
 export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
   items,
   isWorkActive,
@@ -804,26 +847,16 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
   const finishedLabel = thoughtOnly
     ? formatThoughtSummaryLabel(thoughtDurationMs, summaryCounts.thought_count, locale)
     : localizedSummary?.label ?? settledLabel;
-  const canPersist =
-    typeof turnIndex === "number" &&
-    typeof turnAnchorSeq === "number" &&
-    typeof workOrdinal === "number" &&
-    Boolean(agentId);
-
-  const [userExpanded, setUserExpanded] = useState<boolean | null>(() =>
-    canPersist
-      ? sharedDisclosureStateStore.get(agentId, turnIndex, workOrdinal, turnAnchorSeq)
-      : null,
-  );
-  const foldBtnRef = useRef<HTMLButtonElement | null>(null);
+  const { userExpanded, foldBtnRef, handleOpenChange } = usePersistedDisclosure({
+    agentId,
+    turnIndex,
+    turnAnchorSeq,
+    workOrdinal,
+    holdViewport,
+    followBottom: isTrailingLatest,
+  });
   const fallbackStartRef = useRef<number>(Date.now());
   const effectiveLiveStartedAtMs = liveStartedAtMs ?? fallbackStartRef.current;
-
-  useEffect(() => {
-    if (!canPersist) return;
-    const saved = sharedDisclosureStateStore.get(agentId, turnIndex, workOrdinal, turnAnchorSeq);
-    setUserExpanded((prev) => (prev === saved ? prev : saved));
-  }, [canPersist, agentId, turnIndex, workOrdinal, turnAnchorSeq]);
 
   const effectiveMode = resolveEffectiveStepDisplayMode(stepDisplayMode, defaultCollapsed);
   const isAutoExpandCandidate =
@@ -883,20 +916,6 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
   }
 
   if (items.length === 0 && !isWorkActive) return null;
-
-  const handleOpenChange = (open: boolean) => {
-    holdViewport(
-      foldBtnRef.current,
-      () => {
-        setUserExpanded(open);
-        if (canPersist) {
-          sharedDisclosureStateStore.set(agentId, turnIndex, workOrdinal, turnAnchorSeq, open);
-        }
-      },
-      "top",
-      { intent: open ? "expand" : "collapse", followBottom: isTrailingLatest },
-    );
-  };
 
   const showFailureBadge =
     !isWorkActive && summaryCounts.unrecovered_failure_count > 0 && !labelIncludesFailure;
@@ -1011,24 +1030,13 @@ export const TurnWorkedDisclosure = memo(function TurnWorkedDisclosure({
   children: ReactNode | (() => ReactNode);
 }) {
   const { t, locale } = useI18n();
-  const canPersist =
-    typeof turnIndex === "number" &&
-    typeof turnAnchorSeq === "number" &&
-    Boolean(agentId);
-  const workOrdinal = -1;
-
-  const [userExpanded, setUserExpanded] = useState<boolean | null>(() =>
-    canPersist
-      ? sharedDisclosureStateStore.get(agentId, turnIndex, workOrdinal, turnAnchorSeq)
-      : null,
-  );
-  const foldBtnRef = useRef<HTMLButtonElement | null>(null);
-
-  useEffect(() => {
-    if (!canPersist) return;
-    const saved = sharedDisclosureStateStore.get(agentId, turnIndex, workOrdinal, turnAnchorSeq);
-    setUserExpanded((prev) => (prev === saved ? prev : saved));
-  }, [canPersist, agentId, turnIndex, turnAnchorSeq]);
+  const { userExpanded, foldBtnRef, handleOpenChange } = usePersistedDisclosure({
+    agentId,
+    turnIndex,
+    turnAnchorSeq,
+    workOrdinal: -1,
+    holdViewport,
+  });
 
   const defaultOpen = !defaultCollapsed || autoOpenForError;
   const isExpanded = userExpanded !== null ? userExpanded : defaultOpen;
@@ -1036,20 +1044,6 @@ export const TurnWorkedDisclosure = memo(function TurnWorkedDisclosure({
   if (isExpanded && !hasOpened) {
     setHasOpened(true);
   }
-
-  const handleOpenChange = (open: boolean) => {
-    holdViewport(
-      foldBtnRef.current,
-      () => {
-        setUserExpanded(open);
-        if (canPersist) {
-          sharedDisclosureStateStore.set(agentId, turnIndex, workOrdinal, turnAnchorSeq, open);
-        }
-      },
-      "top",
-      { intent: open ? "expand" : "collapse" },
-    );
-  };
 
   const label =
     durationMs !== null && durationMs >= 1000

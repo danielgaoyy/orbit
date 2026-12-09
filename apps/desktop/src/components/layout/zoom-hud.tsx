@@ -12,18 +12,11 @@ import {
   ZOOM_MAX_PERCENT,
   ZOOM_MIN_PERCENT,
 } from "@/lib/typography";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 import { orbitActions } from "@/state/orbit-store";
 
 const ZOOM_HUD_DURATION_MS = 1600;
 const ZOOM_HUD_EXIT_MS = 175;
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
-  );
-}
 
 export const ZoomHud = memo(function ZoomHud({
   state,

@@ -53,25 +53,41 @@ import {
   normalizePatrolPath,
 } from "@/lib/pr-patrol";
 
-function patrolCategoryI18nKey(category: PrPatrolCategory):
-  | "review.patrolCategorySecurity"
-  | "review.patrolCategoryCorrectness"
-  | "review.patrolCategoryConcurrency"
-  | "review.patrolCategoryPerformance"
-  | "review.patrolCategoryMaintainability" {
-  switch (category) {
-    case "security":
-      return "review.patrolCategorySecurity";
-    case "correctness":
-      return "review.patrolCategoryCorrectness";
-    case "concurrency":
-      return "review.patrolCategoryConcurrency";
-    case "performance":
-      return "review.patrolCategoryPerformance";
-    default:
-      return "review.patrolCategoryMaintainability";
-  }
-}
+const PATROL_CATEGORY_KEYS = {
+  security: "review.patrolCategorySecurity",
+  correctness: "review.patrolCategoryCorrectness",
+  concurrency: "review.patrolCategoryConcurrency",
+  performance: "review.patrolCategoryPerformance",
+  maintainability: "review.patrolCategoryMaintainability",
+} as const satisfies Record<PrPatrolCategory, string>;
+
+const PATROL_SEVERITY_STYLES: Record<
+  PrPatrolSeverity,
+  { variant: "destructive" | "warning" | "default"; border: string; pill: string }
+> = {
+  P0: {
+    variant: "destructive",
+    border: "border-l-2 border-l-signal-danger/80",
+    pill: "border-signal-danger-border bg-signal-danger-bg text-signal-danger",
+  },
+  P1: {
+    variant: "warning",
+    border: "border-l-2 border-l-signal-warning/80",
+    pill: "border-signal-warning-border bg-signal-warning-bg text-signal-warning",
+  },
+  P2: {
+    variant: "default",
+    border: "border-l-2 border-l-signal-info/75",
+    pill: "border-signal-info-border bg-signal-info-bg text-signal-info",
+  },
+};
+
+const DIFF_FILE_ACTION_BTN =
+  "border-border text-muted-foreground inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-md border px-1.5 font-sans text-[11px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45";
+const DIFF_HUNK_ACTION_BTN =
+  "text-sky-800/80 dark:text-sky-200/80 inline-flex h-[20px] cursor-pointer items-center gap-1 rounded px-1.5 text-[10.5px] font-medium opacity-80 transition-[color,background-color,opacity] group-hover/hunk:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-45";
+const DIFF_LINE_ACTION_BTN =
+  "inline-flex size-[18px] cursor-pointer items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/15";
 import { type DiffLayoutMode, useOrbitSelector } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
 
@@ -219,28 +235,6 @@ function buildExpandedContextLines(
     });
   }
   return out;
-}
-
-function patrolSeverityVariant(severity: PrPatrolSeverity): "destructive" | "warning" | "default" {
-  if (severity === "P0") return "destructive";
-  if (severity === "P1") return "warning";
-  return "default";
-}
-
-function patrolLineBorderClass(severity: PrPatrolSeverity): string {
-  if (severity === "P0") return "border-l-2 border-l-signal-danger/80";
-  if (severity === "P1") return "border-l-2 border-l-signal-warning/80";
-  return "border-l-2 border-l-signal-info/75";
-}
-
-function patrolInlinePillClass(severity: PrPatrolSeverity): string {
-  if (severity === "P0") {
-    return "border-signal-danger-border bg-signal-danger-bg text-signal-danger";
-  }
-  if (severity === "P1") {
-    return "border-signal-warning-border bg-signal-warning-bg text-signal-warning";
-  }
-  return "border-signal-info-border bg-signal-info-bg text-signal-info";
 }
 
 function buildSplitRows(lines: DiffLineView[]): SplitRow[] {
@@ -1269,6 +1263,143 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
 
   const codeWrapClass = wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre";
 
+  const renderGutterNumber = (opts: {
+    file: DiffFileView;
+    fileKey: string;
+    displayLine: number | null | undefined;
+    side: "old" | "new";
+    commentLine: number | null;
+    code: string;
+    anchorKey: string;
+    padClass?: string;
+    aroundLabel?: boolean;
+  }) => {
+    const pad = opts.padClass ?? "pr-1.5";
+    if ((onOpenFile || onAddComment) && opts.displayLine != null) {
+      const ln = opts.displayLine;
+      return (
+        <button
+          type="button"
+          title={
+            onAddComment
+              ? t("review.gutterRangeOrOpenTitle", { path: opts.file.path, line: ln })
+              : `Open ${opts.file.path} ${opts.aroundLabel ? "around" : "at"} line ${ln}`
+          }
+          onPointerDown={(e) => {
+            if (!e.shiftKey && shouldPrefetchOnPointerDown(e)) onPrefetchFile?.(opts.file.path);
+          }}
+          onClick={(e) => {
+            if (e.shiftKey && onAddComment) {
+              e.preventDefault();
+              handleSelectCommentLine({
+                file: opts.file,
+                fileKey: opts.fileKey,
+                side: opts.side,
+                lineNumber: opts.commentLine,
+                code: opts.code,
+                anchorKey: opts.anchorKey,
+                shiftKey: true,
+              });
+              return;
+            }
+            onOpenFile?.(opts.file.path, ln);
+          }}
+          className={cn(
+            "tabular-nums hover:text-foreground w-8 shrink-0 cursor-pointer text-right text-[11.5px] text-zinc-400 select-none hover:underline dark:text-zinc-600",
+            pad,
+          )}
+        >
+          {ln}
+        </button>
+      );
+    }
+    return (
+      <span
+        className={cn(
+          "tabular-nums w-8 shrink-0 text-right text-[11.5px] text-zinc-400 select-none dark:text-zinc-600",
+          pad,
+        )}
+      >
+        {opts.displayLine ?? ""}
+      </span>
+    );
+  };
+
+  const renderLineActions = (opts: {
+    file: DiffFileView;
+    fileKey: string;
+    side: "old" | "new";
+    lineNumber: number | null;
+    code: string;
+    anchorKey: string;
+    quoteTitle: string;
+    compact?: boolean;
+  }) => {
+    const iconCls = opts.compact ? "text-foreground size-[11.5px]" : "text-foreground size-[12px]";
+    return (
+      <div
+        className={cn(
+          "flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100",
+          opts.compact ? "mr-0.5" : "mr-1 gap-0.5",
+        )}
+      >
+        {onAddComment && (
+          <button
+            type="button"
+            title={t("review.commentLineTitle")}
+            onClick={(e) =>
+              handleSelectCommentLine({
+                file: opts.file,
+                fileKey: opts.fileKey,
+                side: opts.side,
+                lineNumber: opts.lineNumber,
+                code: opts.code,
+                anchorKey: opts.anchorKey,
+                shiftKey: e.shiftKey,
+              })
+            }
+            className={DIFF_LINE_ACTION_BTN}
+          >
+            <MessageSquareText className={iconCls} />
+          </button>
+        )}
+        {onQuoteLine && (
+          <button
+            type="button"
+            title={opts.quoteTitle}
+            onClick={() => onQuoteLine(opts.file.path, opts.lineNumber, opts.code)}
+            className={DIFF_LINE_ACTION_BTN}
+          >
+            <MessageSquarePlus className={iconCls} />
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderPatrolPill = (
+    topPatrol: PrPatrolFinding | null,
+    patrolAnchorKey: string | null,
+    linePatrol: readonly PrPatrolFinding[] | null,
+    marginClass = "ml-2",
+  ) =>
+    topPatrol && patrolAnchorKey && linePatrol ? (
+      <button
+        type="button"
+        title={topPatrol.title}
+        onClick={() => togglePatrolAnchor(patrolAnchorKey)}
+        className={cn(
+          "mt-[1.5px] inline-flex h-[17px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border px-1.5 font-sans text-[10px] font-medium transition-opacity hover:opacity-85",
+          marginClass,
+          PATROL_SEVERITY_STYLES[topPatrol.severity].pill,
+        )}
+      >
+        <ShieldAlert className="size-[10px] shrink-0" />
+        <span className="font-mono">{topPatrol.severity}</span>
+        {linePatrol.length > 1 && <span className="tabular-nums opacity-80">+{linePatrol.length - 1}</span>}
+      </button>
+    ) : null;
+
   const renderRow = (row: DiffVirtualRow, flatIndex: number): ReactNode => {
     const isFindMatch = findOpen && findMatchRowSet.has(flatIndex);
     const isActiveFindMatch = findOpen && activeFindRowIndex === flatIndex;
@@ -1294,9 +1425,9 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
               className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
             >
               {row.collapsed ? (
-                <ChevronRight className="text-muted-foreground h-[14px] w-[14px] shrink-0" />
+                <ChevronRight className="text-muted-foreground size-[14px] shrink-0" />
               ) : (
-                <ChevronDown className="text-muted-foreground h-[14px] w-[14px] shrink-0" />
+                <ChevronDown className="text-muted-foreground size-[14px] shrink-0" />
               )}
               <span
                 className={cn(
@@ -1313,40 +1444,32 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
               )}
               {row.patrolCount > 0 && row.patrolHighestSeverity && (
                 <Badge
-                  variant={patrolSeverityVariant(row.patrolHighestSeverity)}
+                  variant={PATROL_SEVERITY_STYLES[row.patrolHighestSeverity].variant}
                   className="tabular-nums h-[17px] shrink-0 px-1.5 font-mono text-[10px]"
                 >
                   <ShieldAlert className="size-[10px]" />
-                  <span>
-                    {row.patrolHighestSeverity} · {row.patrolCount}
-                  </span>
+                  <span>{row.patrolHighestSeverity} · {row.patrolCount}</span>
                 </Badge>
               )}
             </button>
             <div className="tabular-nums flex shrink-0 items-center gap-1.5 font-mono text-[12px]">
               {row.file.additions > 0 && (
-                <span className="text-emerald-600 dark:text-emerald-400">
-                  +{row.file.additions}
-                </span>
+                <span className="text-emerald-600 dark:text-emerald-400">+{row.file.additions}</span>
               )}
               {row.file.deletions > 0 && (
                 <span className="text-rose-600 dark:text-rose-400">-{row.file.deletions}</span>
               )}
               {gitWriteMode === "unstaged" && (onStageFile || onDiscardFile) && (
-                <div className="flex items-center gap-1 font-sans">
+                <div className="flex items-center gap-1">
                   {onStageFile && (
                     <button
                       type="button"
                       disabled={fileBusy}
                       title={t("review.stageFileTitle", { path: row.file.path })}
                       onClick={() => onStageFile(row.file.path)}
-                      className="border-border text-muted-foreground hover:border-emerald-500/35 hover:bg-emerald-500/[0.10] hover:text-emerald-700 dark:hover:text-emerald-300 inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-md border px-1.5 text-[11px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
+                      className={cn(DIFF_FILE_ACTION_BTN, "hover:border-emerald-500/35 hover:bg-emerald-500/[0.10] hover:text-emerald-700 dark:hover:text-emerald-300")}
                     >
-                      {fileBusy ? (
-                        <Loader2 className="h-[11px] w-[11px] animate-spin" />
-                      ) : (
-                        <Plus className="h-[11px] w-[11px]" />
-                      )}
+                      {fileBusy ? <Loader2 className="size-[11px] animate-spin" /> : <Plus className="size-[11px]" />}
                       <span>{t("review.stage")}</span>
                     </button>
                   )}
@@ -1356,9 +1479,9 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
                       disabled={fileBusy}
                       title={t("review.discardFileTitle", { path: row.file.path })}
                       onClick={() => onDiscardFile(row.file.path)}
-                      className="border-border text-muted-foreground hover:border-rose-500/35 hover:bg-rose-500/[0.10] hover:text-rose-600 dark:hover:text-rose-300 inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-md border px-1.5 text-[11px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
+                      className={cn(DIFF_FILE_ACTION_BTN, "hover:border-rose-500/35 hover:bg-rose-500/[0.10] hover:text-rose-600 dark:hover:text-rose-300")}
                     >
-                      <RotateCcw className="h-[10.5px] w-[10.5px]" />
+                      <RotateCcw className="size-[10.5px]" />
                       <span>{t("review.discard")}</span>
                     </button>
                   )}
@@ -1370,13 +1493,9 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
                   disabled={fileBusy}
                   title={t("review.unstageFileTitle", { path: row.file.path })}
                   onClick={() => onUnstageFile(row.file.path)}
-                  className="border-border text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-md border px-1.5 font-sans text-[11px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
+                  className={cn(DIFF_FILE_ACTION_BTN, "hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]")}
                 >
-                  {fileBusy ? (
-                    <Loader2 className="h-[11px] w-[11px] animate-spin" />
-                  ) : (
-                    <Minus className="h-[11px] w-[11px]" />
-                  )}
+                  {fileBusy ? <Loader2 className="size-[11px] animate-spin" /> : <Minus className="size-[11px]" />}
                   <span>{t("review.unstage")}</span>
                 </button>
               )}
@@ -1392,7 +1511,7 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
                       : "border-border text-muted-foreground hover:text-foreground hover:bg-black/[0.05] dark:hover:bg-white/[0.06]",
                   )}
                 >
-                  <Check className="h-[11px] w-[11px]" />
+                  <Check className="size-[11px]" />
                   <span>{t("review.viewed")}</span>
                 </button>
               )}
@@ -1401,14 +1520,12 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
                   type="button"
                   title={t("review.openFullFile")}
                   onPointerDown={(e) => {
-                    if (shouldPrefetchOnPointerDown(e)) {
-                      onPrefetchFile?.(row.file.path);
-                    }
+                    if (shouldPrefetchOnPointerDown(e)) onPrefetchFile?.(row.file.path);
                   }}
                   onClick={() => onOpenFile(row.file.path)}
-                  className="text-muted-foreground hover:text-foreground inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md opacity-70 transition-[color,background-color,opacity] hover:bg-black/[0.06] hover:opacity-100 dark:hover:bg-white/[0.08]"
+                  className="text-muted-foreground hover:text-foreground inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md opacity-70 transition-[color,background-color,opacity] hover:bg-black/[0.06] hover:opacity-100 dark:hover:bg-white/[0.08]"
                 >
-                  <FileCode2 className="h-[13.5px] w-[13.5px] stroke-[1.75]" />
+                  <FileCode2 className="size-[13.5px] stroke-[1.75]" />
                 </button>
               )}
             </div>
@@ -1420,19 +1537,13 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
         const isUntracked = Boolean(untrackedPaths?.has(row.file.path));
         const hunkBusy = Boolean(busyHunkKeys?.has(row.hunkKey) || busyPaths?.has(row.file.path));
         const hunk = row.hunk;
-        const canActOnHunk = Boolean(gitWriteMode && hunk && !isUntracked);
         return (
           <div className="border-border group/hunk flex h-[28px] items-center justify-between gap-2 border-x bg-sky-500/[0.08] px-3 font-mono text-[11.5px] text-sky-800 select-none dark:bg-sky-500/[0.08] dark:text-sky-300/90">
             <span className="min-w-0 flex-1 truncate">{row.content}</span>
-            {canActOnHunk && hunk && (
+            {gitWriteMode && hunk && !isUntracked && (
               <div className="flex shrink-0 items-center gap-1 font-sans">
                 {hunk.truncated ? (
-                  <span
-                    title={t("review.hunkTruncatedHint")}
-                    className="text-muted-foreground px-1 text-[10.5px] opacity-70"
-                  >
-                    …
-                  </span>
+                  <span title={t("review.hunkTruncatedHint")} className="text-muted-foreground px-1 text-[10.5px] opacity-70">…</span>
                 ) : gitWriteMode === "unstaged" ? (
                   <>
                     {onStageHunk && (
@@ -1440,13 +1551,9 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
                         type="button"
                         disabled={hunkBusy}
                         onClick={() => onStageHunk(row.file.path, hunk)}
-                        className="text-sky-800/80 hover:bg-emerald-500/[0.15] hover:text-emerald-700 dark:text-sky-200/80 dark:hover:bg-emerald-400/[0.16] dark:hover:text-emerald-300 inline-flex h-[20px] cursor-pointer items-center gap-1 rounded px-1.5 text-[10.5px] font-medium opacity-80 transition-[color,background-color,opacity] group-hover/hunk:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-45"
+                        className={cn(DIFF_HUNK_ACTION_BTN, "hover:bg-emerald-500/[0.15] hover:text-emerald-700 dark:hover:bg-emerald-400/[0.16] dark:hover:text-emerald-300")}
                       >
-                        {hunkBusy ? (
-                          <Loader2 className="h-[10.5px] w-[10.5px] animate-spin" />
-                        ) : (
-                          <Plus className="h-[10.5px] w-[10.5px]" />
-                        )}
+                        {hunkBusy ? <Loader2 className="size-[10.5px] animate-spin" /> : <Plus className="size-[10.5px]" />}
                         <span>{t("review.stageHunk")}</span>
                       </button>
                     )}
@@ -1455,9 +1562,9 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
                         type="button"
                         disabled={hunkBusy}
                         onClick={() => onDiscardHunk(row.file.path, hunk)}
-                        className="text-sky-800/75 hover:bg-rose-500/[0.15] hover:text-rose-600 dark:text-sky-200/75 dark:hover:bg-rose-400/[0.16] dark:hover:text-rose-300 inline-flex h-[20px] cursor-pointer items-center gap-1 rounded px-1.5 text-[10.5px] font-medium opacity-80 transition-[color,background-color,opacity] group-hover/hunk:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-45"
+                        className={cn(DIFF_HUNK_ACTION_BTN, "hover:bg-rose-500/[0.15] hover:text-rose-600 dark:hover:bg-rose-400/[0.16] dark:hover:text-rose-300")}
                       >
-                        <RotateCcw className="h-[10px] w-[10px]" />
+                        <RotateCcw className="size-[10px]" />
                         <span>{t("review.discardHunk")}</span>
                       </button>
                     )}
@@ -1468,13 +1575,9 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
                       type="button"
                       disabled={hunkBusy}
                       onClick={() => onUnstageHunk(row.file.path, hunk)}
-                      className="text-sky-800/80 hover:bg-black/[0.08] hover:text-foreground dark:text-sky-200/80 dark:hover:bg-white/[0.10] dark:hover:text-foreground inline-flex h-[20px] cursor-pointer items-center gap-1 rounded px-1.5 text-[10.5px] font-medium opacity-80 transition-[color,background-color,opacity] group-hover/hunk:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-45"
+                      className={cn(DIFF_HUNK_ACTION_BTN, "hover:bg-black/[0.08] hover:text-foreground dark:hover:bg-white/[0.10] dark:hover:text-foreground")}
                     >
-                      {hunkBusy ? (
-                        <Loader2 className="h-[10.5px] w-[10.5px] animate-spin" />
-                      ) : (
-                        <Minus className="h-[10.5px] w-[10.5px]" />
-                      )}
+                      {hunkBusy ? <Loader2 className="size-[10.5px] animate-spin" /> : <Minus className="size-[10.5px]" />}
                       <span>{t("review.unstageHunk")}</span>
                     </button>
                   )
@@ -1486,32 +1589,23 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
       }
 
       case "unified_line": {
-        const { line, file, fileKey, lineIdx, isLastInFile, patrolAnchorKey, patrolFindings: linePatrol } =
-          row;
+        const { line, file, fileKey, lineIdx, isLastInFile, patrolAnchorKey, patrolFindings: linePatrol } = row;
         const rowClass =
           line.kind === "added"
             ? "bg-emerald-500/[0.11] dark:bg-emerald-500/[0.10]"
             : line.kind === "removed"
               ? "bg-rose-500/[0.10] dark:bg-rose-500/[0.10]"
               : "bg-surface-recessed text-ink-secondary";
-        const prefix = line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
         const side: "old" | "new" = line.kind === "removed" ? "old" : "new";
         const targetLn = side === "old" ? line.old_line : (line.new_line ?? line.old_line);
         const anchorKey = `${side}:${targetLn ?? `idx_${lineIdx}`}`;
         const inActiveSelection =
-          activeComment?.fileKey === fileKey &&
-          isLineWithinSelection(targetLn, side, activeComment);
+          activeComment?.fileKey === fileKey && isLineWithinSelection(targetLn, side, activeComment);
         const inSavedRange =
           !inActiveSelection &&
-          (commentsByFileAndAnchor.rangesByFile
-            .get(file.path)
-            ?.some((r) => isLineWithinSelection(targetLn, side, r)) ??
-            false);
+          (commentsByFileAndAnchor.rangesByFile.get(file.path)?.some((r) => isLineWithinSelection(targetLn, side, r)) ?? false);
         const topPatrol = linePatrol?.[0] ?? null;
-        const isPatrolExpanded = Boolean(
-          patrolAnchorKey && expandedPatrolKeys.has(patrolAnchorKey),
-        );
-        const isJumpHighlighted = highlightedRowKey === row.key;
+        const isPatrolExpanded = Boolean(patrolAnchorKey && expandedPatrolKeys.has(patrolAnchorKey));
 
         return (
           <div
@@ -1519,198 +1613,124 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
               "border-border group selectable-text flex w-full items-start border-x px-2 font-(family-name:--orbit-font-code-surface) text-(length:--orbit-code-pane-size) leading-(--orbit-code-line) transition-colors",
               isLastInFile && !isPatrolExpanded && "rounded-b-lg border-b",
               rowClass,
-              !inActiveSelection &&
-                !inSavedRange &&
-                topPatrol &&
-                cn(patrolLineBorderClass(topPatrol.severity), "pl-[6px]"),
-              isJumpHighlighted && "bg-signal-info-bg",
-              inActiveSelection &&
-                "border-l-2 border-l-sky-500/80 bg-sky-500/[0.08] pl-[6px] dark:border-l-sky-400/80 dark:bg-sky-400/[0.09]",
-              inSavedRange &&
-                "border-l-2 border-l-sky-500/45 pl-[6px] dark:border-l-sky-400/45",
+              !inActiveSelection && !inSavedRange && topPatrol && cn(PATROL_SEVERITY_STYLES[topPatrol.severity].border, "pl-[6px]"),
+              highlightedRowKey === row.key && "bg-signal-info-bg",
+              inActiveSelection && "border-l-2 border-l-sky-500/80 bg-sky-500/[0.08] pl-[6px] dark:border-l-sky-400/80 dark:bg-sky-400/[0.09]",
+              inSavedRange && "border-l-2 border-l-sky-500/45 pl-[6px] dark:border-l-sky-400/45",
               isActiveFindMatch
                 ? "bg-amber-400/28 ring-1 ring-inset ring-amber-500/65 dark:bg-amber-400/24"
                 : isFindMatch && "bg-amber-400/14 dark:bg-amber-400/14",
             )}
           >
-            {(onOpenFile || onAddComment) && line.old_line != null ? (
-              <button
-                type="button"
-                title={
-                  onAddComment
-                    ? t("review.gutterRangeOrOpenTitle", {
-                        path: file.path,
-                        line: line.old_line,
-                      })
-                    : `Open ${file.path} around line ${line.old_line}`
-                }
-                onPointerDown={(e) => {
-                  if (!e.shiftKey && shouldPrefetchOnPointerDown(e)) onPrefetchFile?.(file.path);
-                }}
-                onClick={(e) => {
-                  if (e.shiftKey && onAddComment) {
-                    e.preventDefault();
-                    handleSelectCommentLine({
-                      file,
-                      fileKey,
-                      side,
-                      lineNumber: targetLn,
-                      code: line.content,
-                      anchorKey,
-                      shiftKey: true,
-                    });
-                    return;
-                  }
-                  onOpenFile?.(file.path, line.old_line);
-                }}
-                className="tabular-nums hover:text-foreground w-8 shrink-0 cursor-pointer pr-1.5 text-right text-[11.5px] text-zinc-400 select-none hover:underline dark:text-zinc-600"
-              >
-                {line.old_line}
-              </button>
-            ) : (
-              <span className="tabular-nums w-8 shrink-0 pr-1.5 text-right text-[11.5px] text-zinc-400 select-none dark:text-zinc-600">
-                {line.old_line ?? ""}
-              </span>
-            )}
-            {(onOpenFile || onAddComment) && line.new_line != null ? (
-              <button
-                type="button"
-                title={
-                  onAddComment
-                    ? t("review.gutterRangeOrOpenTitle", {
-                        path: file.path,
-                        line: line.new_line,
-                      })
-                    : `Open ${file.path} at line ${line.new_line}`
-                }
-                onPointerDown={(e) => {
-                  if (!e.shiftKey && shouldPrefetchOnPointerDown(e)) onPrefetchFile?.(file.path);
-                }}
-                onClick={(e) => {
-                  if (e.shiftKey && onAddComment) {
-                    e.preventDefault();
-                    handleSelectCommentLine({
-                      file,
-                      fileKey,
-                      side,
-                      lineNumber: targetLn,
-                      code: line.content,
-                      anchorKey,
-                      shiftKey: true,
-                    });
-                    return;
-                  }
-                  onOpenFile?.(file.path, line.new_line);
-                }}
-                className="tabular-nums hover:text-foreground w-8 shrink-0 cursor-pointer pr-2 text-right text-[11.5px] text-zinc-400 select-none hover:underline dark:text-zinc-600"
-              >
-                {line.new_line}
-              </button>
-            ) : (
-              <span className="tabular-nums w-8 shrink-0 pr-2 text-right text-[11.5px] text-zinc-400 select-none dark:text-zinc-600">
-                {line.new_line ?? ""}
-              </span>
-            )}
+            {renderGutterNumber({
+              file,
+              fileKey,
+              displayLine: line.old_line,
+              side,
+              commentLine: targetLn,
+              code: line.content,
+              anchorKey,
+              aroundLabel: true,
+            })}
+            {renderGutterNumber({
+              file,
+              fileKey,
+              displayLine: line.new_line,
+              side,
+              commentLine: targetLn,
+              code: line.content,
+              anchorKey,
+              padClass: "pr-2",
+            })}
             {onAddComment || onQuoteLine ? (
-              <div className="mr-1 flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                {onAddComment && (
-                  <button
-                    type="button"
-                    title={t("review.commentLineTitle")}
-                    onClick={(e) =>
-                      handleSelectCommentLine({
-                        file,
-                        fileKey,
-                        side,
-                        lineNumber: targetLn,
-                        code: line.content,
-                        anchorKey,
-                        shiftKey: e.shiftKey,
-                      })
-                    }
-                    className="inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/15"
-                  >
-                    <MessageSquareText className="text-foreground h-[12px] w-[12px]" />
-                  </button>
-                )}
-                {onQuoteLine && (
-                  <button
-                    type="button"
-                    title="Quick-quote line into Composer"
-                    onClick={() => onQuoteLine(file.path, targetLn, line.content)}
-                    className="inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/15"
-                  >
-                    <MessageSquarePlus className="text-foreground h-[12px] w-[12px]" />
-                  </button>
-                )}
-              </div>
+              renderLineActions({
+                file,
+                fileKey,
+                side,
+                lineNumber: targetLn,
+                code: line.content,
+                anchorKey,
+                quoteTitle: "Quick-quote line into Composer",
+              })
             ) : (
               <span className="w-3 shrink-0 select-none" />
             )}
-            <span className="w-3.5 shrink-0 opacity-60 select-none">{prefix}</span>
-            <span
-              className={cn(
-                "min-w-0 flex-1",
-                !wrapLines && "overflow-x-auto [scrollbar-width:none]",
-                codeWrapClass,
-              )}
-            >
-              {renderTokensWithInlineSpans(
-                line.content,
-                line.tokens,
-                line.inline_changes,
-                line.kind,
-                isDark,
-              )}
+            <span className="w-3.5 shrink-0 opacity-60 select-none">
+              {line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}
             </span>
-            {topPatrol && patrolAnchorKey && linePatrol && (
-              <button
-                type="button"
-                title={topPatrol.title}
-                onClick={() => togglePatrolAnchor(patrolAnchorKey)}
-                className={cn(
-                  "mt-[1.5px] ml-2 inline-flex h-[17px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border px-1.5 font-sans text-[10px] font-medium transition-opacity hover:opacity-85",
-                  patrolInlinePillClass(topPatrol.severity),
-                )}
-              >
-                <ShieldAlert className="size-[10px] shrink-0" />
-                <span className="font-mono">{topPatrol.severity}</span>
-                {linePatrol.length > 1 && (
-                  <span className="tabular-nums opacity-80">+{linePatrol.length - 1}</span>
-                )}
-              </button>
-            )}
+            <span className={cn("min-w-0 flex-1", !wrapLines && "overflow-x-auto [scrollbar-width:none]", codeWrapClass)}>
+              {renderTokensWithInlineSpans(line.content, line.tokens, line.inline_changes, line.kind, isDark)}
+            </span>
+            {renderPatrolPill(topPatrol, patrolAnchorKey, linePatrol)}
           </div>
         );
       }
 
       case "split_pair": {
-        const { left, right, file, fileKey, rowIdx, isLastInFile, patrolAnchorKey, patrolFindings: linePatrol } =
-          row;
+        const { left, right, file, fileKey, rowIdx, isLastInFile, patrolAnchorKey, patrolFindings: linePatrol } = row;
         const topPatrol = linePatrol?.[0] ?? null;
-        const isPatrolExpanded = Boolean(
-          patrolAnchorKey && expandedPatrolKeys.has(patrolAnchorKey),
-        );
-        const isJumpHighlighted = highlightedRowKey === row.key;
-        const leftAk = `old:${left?.old_line ?? `r_${rowIdx}`}`;
-        const rightAk = `new:${right?.new_line ?? `r_${rowIdx}`}`;
+        const isPatrolExpanded = Boolean(patrolAnchorKey && expandedPatrolKeys.has(patrolAnchorKey));
         const savedRanges = commentsByFileAndAnchor.rangesByFile.get(file.path);
-        const leftSelected =
-          Boolean(left) &&
-          activeComment?.fileKey === fileKey &&
-          isLineWithinSelection(left?.old_line, "old", activeComment);
-        const leftSaved =
-          !leftSelected &&
-          Boolean(left) &&
-          (savedRanges?.some((r) => isLineWithinSelection(left?.old_line, "old", r)) ?? false);
-        const rightSelected =
-          Boolean(right) &&
-          activeComment?.fileKey === fileKey &&
-          isLineWithinSelection(right?.new_line, "new", activeComment);
-        const rightSaved =
-          !rightSelected &&
-          Boolean(right) &&
-          (savedRanges?.some((r) => isLineWithinSelection(right?.new_line, "new", r)) ?? false);
+
+        const renderSplitSide = (side: "old" | "new", cell: DiffLineView | undefined) => {
+          const isOld = side === "old";
+          const ln = isOld ? (cell?.old_line ?? null) : (cell?.new_line ?? null);
+          const ak = `${side}:${ln ?? `r_${rowIdx}`}`;
+          const isSelected = Boolean(cell) && activeComment?.fileKey === fileKey && isLineWithinSelection(ln, side, activeComment);
+          const isSaved = !isSelected && Boolean(cell) && (savedRanges?.some((r) => isLineWithinSelection(ln, side, r)) ?? false);
+          return (
+            <div
+              className={cn(
+                "group flex min-w-0 items-start px-1.5",
+                !isOld && "transition-colors",
+                isOld
+                  ? cell?.kind === "removed"
+                    ? "bg-rose-500/[0.10] dark:bg-rose-500/[0.10]"
+                    : cell
+                      ? "text-zinc-600 dark:text-zinc-400"
+                      : "bg-black/[0.015] dark:bg-white/[0.01]"
+                  : cell?.kind === "added"
+                    ? "bg-emerald-500/[0.11] dark:bg-emerald-500/[0.10]"
+                    : cell
+                      ? "text-zinc-700 dark:text-zinc-300"
+                      : "bg-black/[0.015] dark:bg-white/[0.01]",
+                !isOld && !isSelected && !isSaved && topPatrol && cn(PATROL_SEVERITY_STYLES[topPatrol.severity].border, "pl-[4px]"),
+                !isOld && highlightedRowKey === row.key && "bg-signal-info-bg",
+                isSelected && "border-l-2 border-l-sky-500/80 bg-sky-500/[0.08] pl-[4px] dark:border-l-sky-400/80 dark:bg-sky-400/[0.09]",
+                isSaved && "border-l-2 border-l-sky-500/45 pl-[4px] dark:border-l-sky-400/45",
+              )}
+            >
+              {renderGutterNumber({
+                file,
+                fileKey,
+                displayLine: ln,
+                side,
+                commentLine: ln,
+                code: cell?.content ?? "",
+                anchorKey: ak,
+                aroundLabel: isOld,
+              })}
+              {cell && (onAddComment || onQuoteLine) &&
+                renderLineActions({
+                  file,
+                  fileKey,
+                  side,
+                  lineNumber: ln,
+                  code: cell.content,
+                  anchorKey: ak,
+                  quoteTitle: isOld ? "Quote old line into Composer" : "Quote line into Composer",
+                  compact: true,
+                })}
+              <span className="w-3 shrink-0 opacity-60 select-none">
+                {isOld ? (cell?.kind === "removed" ? "-" : " ") : cell?.kind === "added" ? "+" : " "}
+              </span>
+              <span className={cn("min-w-0 flex-1", !wrapLines && "overflow-x-auto [scrollbar-width:none]", codeWrapClass)}>
+                {cell ? renderTokensWithInlineSpans(cell.content, cell.tokens, cell.inline_changes, cell.kind, isDark) : ""}
+              </span>
+              {!isOld && renderPatrolPill(topPatrol, patrolAnchorKey, linePatrol, "ml-1.5")}
+            </div>
+          );
+        };
 
         return (
           <div
@@ -1722,246 +1742,8 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
                 : isFindMatch && "bg-amber-400/12 dark:bg-amber-400/12",
             )}
           >
-            {/* Old side */}
-            <div
-              className={cn(
-                "group flex min-w-0 items-start px-1.5",
-                left?.kind === "removed"
-                  ? "bg-rose-500/[0.10] dark:bg-rose-500/[0.10]"
-                  : left
-                    ? "text-zinc-600 dark:text-zinc-400"
-                    : "bg-black/[0.015] dark:bg-white/[0.01]",
-                leftSelected &&
-                  "border-l-2 border-l-sky-500/80 bg-sky-500/[0.08] pl-[4px] dark:border-l-sky-400/80 dark:bg-sky-400/[0.09]",
-                leftSaved && "border-l-2 border-l-sky-500/45 pl-[4px] dark:border-l-sky-400/45",
-              )}
-            >
-              {(onOpenFile || onAddComment) && left?.old_line != null ? (
-                <button
-                  type="button"
-                  title={
-                    onAddComment
-                      ? t("review.gutterRangeOrOpenTitle", {
-                          path: file.path,
-                          line: left.old_line,
-                        })
-                      : `Open ${file.path} around line ${left.old_line}`
-                  }
-                  onPointerDown={(e) => {
-                    if (!e.shiftKey && shouldPrefetchOnPointerDown(e)) onPrefetchFile?.(file.path);
-                  }}
-                  onClick={(e) => {
-                    if (e.shiftKey && onAddComment) {
-                      e.preventDefault();
-                      handleSelectCommentLine({
-                        file,
-                        fileKey,
-                        side: "old",
-                        lineNumber: left.old_line,
-                        code: left.content,
-                        anchorKey: leftAk,
-                        shiftKey: true,
-                      });
-                      return;
-                    }
-                    onOpenFile?.(file.path, left.old_line);
-                  }}
-                  className="tabular-nums hover:text-foreground w-8 shrink-0 cursor-pointer pr-1.5 text-right text-[11.5px] text-zinc-400 select-none hover:underline dark:text-zinc-600"
-                >
-                  {left.old_line}
-                </button>
-              ) : (
-                <span className="tabular-nums w-8 shrink-0 pr-1.5 text-right text-[11.5px] text-zinc-400 select-none dark:text-zinc-600">
-                  {left?.old_line ?? ""}
-                </span>
-              )}
-              {left && (onAddComment || onQuoteLine) && (
-                <div className="mr-0.5 flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100">
-                  {onAddComment && (
-                    <button
-                      type="button"
-                      title={t("review.commentLineTitle")}
-                      onClick={(e) =>
-                        handleSelectCommentLine({
-                          file,
-                          fileKey,
-                          side: "old",
-                          lineNumber: left.old_line,
-                          code: left.content,
-                          anchorKey: leftAk,
-                          shiftKey: e.shiftKey,
-                        })
-                      }
-                      className="inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/15"
-                    >
-                      <MessageSquareText className="text-foreground h-[11.5px] w-[11.5px]" />
-                    </button>
-                  )}
-                  {onQuoteLine && (
-                    <button
-                      type="button"
-                      title="Quote old line into Composer"
-                      onClick={() => onQuoteLine(file.path, left.old_line, left.content)}
-                      className="inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/15"
-                    >
-                      <MessageSquarePlus className="text-foreground h-[11.5px] w-[11.5px]" />
-                    </button>
-                  )}
-                </div>
-              )}
-              <span className="w-3 shrink-0 opacity-60 select-none">
-                {left?.kind === "removed" ? "-" : " "}
-              </span>
-              <span
-                className={cn(
-                  "min-w-0 flex-1",
-                  !wrapLines && "overflow-x-auto [scrollbar-width:none]",
-                  codeWrapClass,
-                )}
-              >
-                {left
-                  ? renderTokensWithInlineSpans(
-                      left.content,
-                      left.tokens,
-                      left.inline_changes,
-                      left.kind,
-                      isDark,
-                    )
-                  : ""}
-              </span>
-            </div>
-
-            {/* New side */}
-            <div
-              className={cn(
-                "group flex min-w-0 items-start px-1.5 transition-colors",
-                right?.kind === "added"
-                  ? "bg-emerald-500/[0.11] dark:bg-emerald-500/[0.10]"
-                  : right
-                    ? "text-zinc-700 dark:text-zinc-300"
-                    : "bg-black/[0.015] dark:bg-white/[0.01]",
-                !rightSelected &&
-                  !rightSaved &&
-                  topPatrol &&
-                  cn(patrolLineBorderClass(topPatrol.severity), "pl-[4px]"),
-                isJumpHighlighted && "bg-signal-info-bg",
-                rightSelected &&
-                  "border-l-2 border-l-sky-500/80 bg-sky-500/[0.08] pl-[4px] dark:border-l-sky-400/80 dark:bg-sky-400/[0.09]",
-                rightSaved &&
-                  "border-l-2 border-l-sky-500/45 pl-[4px] dark:border-l-sky-400/45",
-              )}
-            >
-              {(onOpenFile || onAddComment) && right?.new_line != null ? (
-                <button
-                  type="button"
-                  title={
-                    onAddComment
-                      ? t("review.gutterRangeOrOpenTitle", {
-                          path: file.path,
-                          line: right.new_line,
-                        })
-                      : `Open ${file.path} at line ${right.new_line}`
-                  }
-                  onPointerDown={(e) => {
-                    if (!e.shiftKey && shouldPrefetchOnPointerDown(e)) onPrefetchFile?.(file.path);
-                  }}
-                  onClick={(e) => {
-                    if (e.shiftKey && onAddComment) {
-                      e.preventDefault();
-                      handleSelectCommentLine({
-                        file,
-                        fileKey,
-                        side: "new",
-                        lineNumber: right.new_line,
-                        code: right.content,
-                        anchorKey: rightAk,
-                        shiftKey: true,
-                      });
-                      return;
-                    }
-                    onOpenFile?.(file.path, right.new_line);
-                  }}
-                  className="tabular-nums hover:text-foreground w-8 shrink-0 cursor-pointer pr-1.5 text-right text-[11.5px] text-zinc-400 select-none hover:underline dark:text-zinc-600"
-                >
-                  {right.new_line}
-                </button>
-              ) : (
-                <span className="tabular-nums w-8 shrink-0 pr-1.5 text-right text-[11.5px] text-zinc-400 select-none dark:text-zinc-600">
-                  {right?.new_line ?? ""}
-                </span>
-              )}
-              {right && (onAddComment || onQuoteLine) && (
-                <div className="mr-0.5 flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100">
-                  {onAddComment && (
-                    <button
-                      type="button"
-                      title={t("review.commentLineTitle")}
-                      onClick={(e) =>
-                        handleSelectCommentLine({
-                          file,
-                          fileKey,
-                          side: "new",
-                          lineNumber: right.new_line,
-                          code: right.content,
-                          anchorKey: rightAk,
-                          shiftKey: e.shiftKey,
-                        })
-                      }
-                      className="inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/15"
-                    >
-                      <MessageSquareText className="text-foreground h-[11.5px] w-[11.5px]" />
-                    </button>
-                  )}
-                  {onQuoteLine && (
-                    <button
-                      type="button"
-                      title="Quote line into Composer"
-                      onClick={() => onQuoteLine(file.path, right.new_line, right.content)}
-                      className="inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/15"
-                    >
-                      <MessageSquarePlus className="text-foreground h-[11.5px] w-[11.5px]" />
-                    </button>
-                  )}
-                </div>
-              )}
-              <span className="w-3 shrink-0 opacity-60 select-none">
-                {right?.kind === "added" ? "+" : " "}
-              </span>
-              <span
-                className={cn(
-                  "min-w-0 flex-1",
-                  !wrapLines && "overflow-x-auto [scrollbar-width:none]",
-                  codeWrapClass,
-                )}
-              >
-                {right
-                  ? renderTokensWithInlineSpans(
-                      right.content,
-                      right.tokens,
-                      right.inline_changes,
-                      right.kind,
-                      isDark,
-                    )
-                  : ""}
-              </span>
-              {topPatrol && patrolAnchorKey && linePatrol && (
-                <button
-                  type="button"
-                  title={topPatrol.title}
-                  onClick={() => togglePatrolAnchor(patrolAnchorKey)}
-                  className={cn(
-                    "mt-[1.5px] ml-1.5 inline-flex h-[17px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border px-1.5 font-sans text-[10px] font-medium transition-opacity hover:opacity-85",
-                    patrolInlinePillClass(topPatrol.severity),
-                  )}
-                >
-                  <ShieldAlert className="size-[10px] shrink-0" />
-                  <span className="font-mono">{topPatrol.severity}</span>
-                  {linePatrol.length > 1 && (
-                    <span className="tabular-nums opacity-80">+{linePatrol.length - 1}</span>
-                  )}
-                </button>
-              )}
-            </div>
+            {renderSplitSide("old", left)}
+            {renderSplitSide("new", right)}
           </div>
         );
       }
@@ -1977,13 +1759,13 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <Badge
-                      variant={patrolSeverityVariant(finding.severity)}
+                      variant={PATROL_SEVERITY_STYLES[finding.severity].variant}
                       className="h-[17px] px-1.5 font-mono text-[10px]"
                     >
                       {finding.severity}
                     </Badge>
                     <span className="text-ink-tertiary text-[10.5px] font-medium">
-                      {t(patrolCategoryI18nKey(finding.category))}
+                      {t(PATROL_CATEGORY_KEYS[finding.category])}
                     </span>
                     <span className="text-ink-faint tabular-nums font-mono text-[10.5px]">
                       {formatPatrolLineRange(finding.start_line, finding.end_line)}

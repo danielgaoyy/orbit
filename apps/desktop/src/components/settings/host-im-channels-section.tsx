@@ -1,15 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { Check, Copy, Loader2, MessageSquare, Send, Trash2 } from "lucide-react";
 import {
-  Check,
-  Copy,
-  Loader2,
-  MessageSquare,
-  Plus,
-  RefreshCw,
-  Send,
-  Trash2,
-} from "lucide-react";
-import {
+  HostResourceActions,
+  HostSectionGuard,
   SettingCard,
   SettingChipInput,
   SettingDrawer,
@@ -18,10 +11,11 @@ import {
   SettingGroupLabel,
   SettingPageHeader,
   SettingResourceRow,
-  SettingSelect,
-  SettingStatusCard,
-  type SettingSelectOption,
+  SettingSelectField,
+  SettingTextField,
+  SettingToggleRow,
   ToggleSwitch,
+  type SettingSelectOption,
   useCopyFeedback,
   useHostIsOnline,
 } from "@/components/settings/settings-primitives";
@@ -29,8 +23,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { IconButton } from "@/components/ui/icon-button";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
@@ -41,8 +35,8 @@ import {
   type ImTransportMode,
   PROVIDER_LIST,
   type ProviderKind,
-  type SessionMode,
   type RouterImMirrorPolicy,
+  type SessionMode,
   type UpsertImChannelRequest,
 } from "@/lib/orbit-ipc";
 import { cn } from "@/lib/utils";
@@ -50,6 +44,10 @@ import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const EMPTY_CHANNELS: readonly ImChannelRecord[] = [];
 const EMPTY_BINDINGS: readonly ImThreadBinding[] = [];
+const PROVIDER_OPTIONS: SettingSelectOption<ProviderKind>[] = PROVIDER_LIST.map((p) => ({
+  value: p.id,
+  label: p.label,
+}));
 
 const PLATFORM_META: Record<
   ImPlatform,
@@ -66,6 +64,8 @@ const PLATFORM_META: Record<
     signingPlaceholderKey?: MessageKey;
     signingPlaceholder?: string;
     signingHintKey?: MessageKey;
+    longHintKey: MessageKey;
+    webhookHintKey: MessageKey;
     chatPlaceholder: string;
     userPlaceholder: string;
   }
@@ -81,6 +81,8 @@ const PLATFORM_META: Record<
     signingLabelKey: "im.larkSigningLabel",
     signingPlaceholderKey: "im.larkSigningPlaceholder",
     signingHintKey: "im.larkSigningHint",
+    longHintKey: "im.larkLongConnHint",
+    webhookHintKey: "im.larkWebhookHint",
     chatPlaceholder: "oc_7c9a...",
     userPlaceholder: "ou_3f8b...",
   },
@@ -92,6 +94,8 @@ const PLATFORM_META: Record<
     signingLabelKey: "im.telegramSigningLabel",
     signingPlaceholder: "X-Telegram-Bot-Api-Secret-Token",
     signingHintKey: "im.telegramSigningHint",
+    longHintKey: "im.telegramLongConnHint",
+    webhookHintKey: "im.telegramWebhookHint",
     chatPlaceholder: "-1001234567890",
     userPlaceholder: "123456789",
   },
@@ -103,6 +107,8 @@ const PLATFORM_META: Record<
     signingLabelKey: "im.slackSigningLabel",
     signingPlaceholderKey: "im.slackSigningPlaceholder",
     signingHintKey: "im.slackSigningHint",
+    longHintKey: "im.slackLongConnHint",
+    webhookHintKey: "im.slackWebhookHint",
     chatPlaceholder: "C0123456789",
     userPlaceholder: "U0123456789",
   },
@@ -113,38 +119,25 @@ const PLATFORM_META: Record<
     primaryPlaceholderKey: "im.discordBotTokenPlaceholder",
     signingLabelKey: "im.discordSigningLabel",
     signingPlaceholder: "",
+    longHintKey: "im.discordLongConnHint",
+    webhookHintKey: "im.discordWebhookHint",
     chatPlaceholder: "123456789012345678",
     userPlaceholder: "987654321098765432",
   },
 };
 
-function platformLabel(
-  platform: ImPlatform,
-  tr: (key: MessageKey) => string,
-): string {
-  const meta = PLATFORM_META[platform];
-  return meta.labelKey ? tr(meta.labelKey) : meta.label;
-}
-
+const PLATFORMS: readonly ImPlatform[] = ["lark", "telegram", "slack", "discord"];
 type PresetSessionMode = "default" | "accept_edits" | "auto" | "plan" | "full_access";
+const PRESET_MODES = new Set<string>(["default", "accept_edits", "auto", "plan", "full_access"]);
 
+const platformLabel = (platform: ImPlatform, tr: (key: MessageKey) => string) =>
+  PLATFORM_META[platform].labelKey ? tr(PLATFORM_META[platform].labelKey) : PLATFORM_META[platform].label;
 
-function toPresetSessionMode(mode: SessionMode): PresetSessionMode {
-  if (
-    mode === "default" ||
-    mode === "accept_edits" ||
-    mode === "auto" ||
-    mode === "plan" ||
-    mode === "full_access"
-  ) {
-    return mode;
-  }
-  return "default";
-}
+const toPresetSessionMode = (mode: SessionMode): PresetSessionMode =>
+  typeof mode === "string" && PRESET_MODES.has(mode) ? (mode as PresetSessionMode) : "default";
 
-function resolveTransportMode(ch: ImChannelRecord): ImTransportMode {
-  return ch.transport_mode ?? "long_connection";
-}
+const resolveTransportMode = (ch: ImChannelRecord): ImTransportMode =>
+  ch.transport_mode ?? "long_connection";
 
 const mergeDraftIntoIds = (values: string[], draft: string): string[] => {
   const pieces = draft.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
@@ -173,47 +166,15 @@ function SecretField({
         )}
       </div>
       <Input
-        id={id} type="password" value={value} disabled={disabled}
+        id={id}
+        type="password"
+        value={value}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.value)}
         placeholder={showSaved && hasExisting ? t("im.keepSavedPlaceholder") : placeholder}
         className="font-mono text-[13px]"
       />
       {hint && <FieldDescription className="text-[11px]">{hint}</FieldDescription>}
-    </Field>
-  );
-}
-
-function IdChipInput({
-  label,
-  placeholder,
-  values,
-  draft,
-  onDraftChange,
-  onChange,
-}: {
-  label: string;
-  placeholder: string;
-  values: string[];
-  draft: string;
-  onDraftChange: (next: string) => void;
-  onChange: (next: string[]) => void;
-}) {
-  const { t } = useI18n();
-  return (
-    <Field>
-      <FieldLabel className="text-ink-primary">{label}</FieldLabel>
-      <SettingChipInput
-        inputAriaLabel={label}
-        placeholder={placeholder}
-        addLabel={t("im.addId")}
-        removeAriaLabel={(id) => t("im.removeId", { id })}
-        values={values}
-        draft={draft}
-        onDraftChange={onDraftChange}
-        onChange={onChange}
-        splitPattern={/[\s,]+/}
-        flushOnBlur
-      />
     </Field>
   );
 }
@@ -246,13 +207,42 @@ interface ChannelFormState {
   mirrorPolicy: RouterImMirrorPolicy;
 }
 
+function buildInitialChannelForm(
+  ch: ImChannelRecord | null,
+  fallbackWorkspace: string,
+  draftMode: SessionMode | null,
+): ChannelFormState {
+  return {
+    channelId: ch?.channel_id ?? null,
+    name: ch?.name ?? "",
+    platform: ch?.platform ?? "lark",
+    transportMode: ch ? resolveTransportMode(ch) : "long_connection",
+    enabled: ch?.enabled ?? true,
+    appId: ch?.app_id ?? "",
+    primarySecret: "",
+    signingSecret: "",
+    appToken: "",
+    publicKey: ch?.public_key ?? "",
+    clearExistingSecrets: false,
+    hasExistingPrimary: Boolean(ch?.has_primary_secret),
+    hasExistingSigning: Boolean(ch?.has_signing_secret),
+    hasExistingAppToken: Boolean(ch?.has_app_token),
+    maskedPrimary: ch?.masked_primary_secret ?? null,
+    maskedSigning: ch?.masked_signing_secret ?? null,
+    maskedAppToken: ch?.masked_app_token ?? null,
+    allowedChatIds: ch ? [...ch.allowed_chat_ids] : [],
+    allowedUserIds: ch ? [...ch.allowed_user_ids] : [],
+    defaultWorkspaceCwd: ch?.default_workspace_cwd ?? fallbackWorkspace,
+    defaultProvider: ch?.default_provider ?? "claude_code",
+    defaultMode: ch?.default_mode ?? (draftMode && draftMode !== "plan" ? draftMode : "default"),
+    forwardApprovals: ch?.forward_approvals ?? true,
+    routeToPersonalRouter: ch?.routing_mode === "personal_router",
+    mirrorPolicy: ch?.router_mirror_policy ?? "milestones_and_approvals",
+  };
+}
+
 function ChannelForm({
-  initial,
-  workspaceOptions,
-  saving,
-  serverError,
-  onClose,
-  onSubmit,
+  initial, workspaceOptions, saving, serverError, onClose, onSubmit,
 }: {
   initial: ChannelFormState;
   workspaceOptions: string[];
@@ -268,69 +258,23 @@ function ChannelForm({
   const [localError, setLocalError] = useState<string | null>(null);
   const meta = PLATFORM_META[form.platform];
   const isEditing = Boolean(form.channelId);
+  const patch = (next: Partial<ChannelFormState>) => setForm((f) => ({ ...f, ...next }));
 
-  const providerOptions: SettingSelectOption<ProviderKind>[] = useMemo(
-    () =>
-      PROVIDER_LIST.map((p) => ({
-        value: p.id,
-        label: p.label,
-      })),
-    [],
-  );
-
-  const transportOptions: SettingSelectOption<ImTransportMode>[] = useMemo(
-    () => [
-      { value: "long_connection", label: t("im.modeLongConnection") },
-      { value: "webhook", label: t("im.modeWebhook") },
-    ],
-    [t],
-  );
-
-  const transportHint = useMemo(() => {
-    const isLong = form.transportMode === "long_connection";
-    switch (form.platform) {
-      case "lark":
-        return isLong ? t("im.larkLongConnHint") : t("im.larkWebhookHint");
-      case "slack":
-        return isLong ? t("im.slackLongConnHint") : t("im.slackWebhookHint");
-      case "discord":
-        return isLong ? t("im.discordLongConnHint") : t("im.discordWebhookHint");
-      case "telegram":
-        return isLong ? t("im.telegramLongConnHint") : t("im.telegramWebhookHint");
-    }
-  }, [form.platform, form.transportMode, t]);
-
-  const showSlackAppToken =
-    form.platform === "slack" && form.transportMode === "long_connection";
-  const showDiscordPublicKey = form.platform === "discord" && form.transportMode === "webhook";
-  const showSigningSecret =
-    form.transportMode === "webhook" && form.platform !== "discord";
-  const hasAnySavedSecret =
-    form.hasExistingPrimary || form.hasExistingSigning || form.hasExistingAppToken;
+  const showSaved = isEditing && !form.clearExistingSecrets;
+  const hasAnySavedSecret = form.hasExistingPrimary || form.hasExistingSigning || form.hasExistingAppToken;
   const canSubmit = Boolean(form.name.trim()) && Boolean(form.defaultWorkspaceCwd.trim());
 
   const handleSave = async () => {
     setLocalError(null);
-    if (!form.name.trim()) {
-      setLocalError(t("im.errNameRequired"));
-      return;
-    }
-    if (!form.defaultWorkspaceCwd.trim()) {
-      setLocalError(t("im.errWorkspaceRequired"));
-      return;
-    }
+    if (!form.name.trim()) return setLocalError(t("im.errNameRequired"));
+    if (!form.defaultWorkspaceCwd.trim()) return setLocalError(t("im.errWorkspaceRequired"));
 
-    // Flush any pending un-submitted IDs typed into chip inputs
     const finalChatIds = mergeDraftIntoIds(form.allowedChatIds, chatDraft);
     const finalUserIds = mergeDraftIntoIds(form.allowedUserIds, userDraft);
     if (chatDraft.trim()) setChatDraft("");
     if (userDraft.trim()) setUserDraft("");
     if (finalChatIds !== form.allowedChatIds || finalUserIds !== form.allowedUserIds) {
-      setForm((f) => ({
-        ...f,
-        allowedChatIds: finalChatIds,
-        allowedUserIds: finalUserIds,
-      }));
+      patch({ allowedChatIds: finalChatIds, allowedUserIds: finalUserIds });
     }
 
     await onSubmit({
@@ -361,108 +305,78 @@ function ChannelForm({
   return (
     <form
       className="flex flex-col gap-4"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (!saving && canSubmit) void handleSave();
-      }}
+      onSubmit={(e) => { e.preventDefault(); if (!saving && canSubmit) void handleSave(); }}
     >
       <FieldGroup className="gap-4">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field>
-            <FieldLabel className="text-ink-primary">{t("im.platform")}</FieldLabel>
-            <SettingSelect
-              ariaLabel={t("im.platform")}
-              value={form.platform}
-              options={[
-                { value: "lark", label: platformLabel("lark", t) },
-                { value: "telegram", label: platformLabel("telegram", t) },
-                { value: "slack", label: platformLabel("slack", t) },
-                { value: "discord", label: platformLabel("discord", t) },
-              ]}
-              disabled={isEditing || saving}
-              triggerClassName="w-full"
-              onChange={(platform) => {
-                setForm((f) => ({
-                  ...f, platform, appId: "", primarySecret: "", signingSecret: "",
-                  appToken: "", publicKey: "", allowedChatIds: [], allowedUserIds: [],
-                }));
-                setChatDraft("");
-                setUserDraft("");
-              }}
-            />
-          </Field>
-
-          <Field>
-            <FieldLabel htmlFor="im-channel-name" className="text-ink-primary">
-              {t("im.channelName")}
-            </FieldLabel>
-            <Input
-              id="im-channel-name"
-              type="text"
-              value={form.name}
-              disabled={saving}
-              onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-              placeholder={t("im.channelNamePlaceholder", { platform: platformLabel(form.platform, t) })}
-            />
-          </Field>
+          <SettingSelectField<ImPlatform>
+            label={t("im.platform")}
+            labelClassName="text-ink-primary"
+            value={form.platform}
+            options={PLATFORMS.map((p) => ({ value: p, label: platformLabel(p, t) }))}
+            disabled={isEditing || saving}
+            triggerClassName="w-full"
+            onChange={(platform) => {
+              patch({
+                platform, appId: "", primarySecret: "", signingSecret: "",
+                appToken: "", publicKey: "", allowedChatIds: [], allowedUserIds: [],
+              });
+              setChatDraft(""); setUserDraft("");
+            }}
+          />
+          <SettingTextField
+            id="im-channel-name"
+            label={t("im.channelName")}
+            labelClassName="text-ink-primary"
+            value={form.name}
+            disabled={saving}
+            placeholder={t("im.channelNamePlaceholder", { platform: platformLabel(form.platform, t) })}
+            onChange={(name) => patch({ name })}
+          />
         </div>
 
-        <Field>
-          <FieldLabel className="text-ink-primary">{t("im.connectionMode")}</FieldLabel>
-          <SettingSelect
-            ariaLabel={t("im.connectionMode")}
-            value={form.transportMode}
-            options={transportOptions}
-            disabled={saving}
-            triggerClassName="w-full"
-            onChange={(transportMode) => setForm((f) => ({ ...f, transportMode }))}
-          />
-          <FieldDescription className="text-[11px]">{transportHint}</FieldDescription>
-        </Field>
+        <SettingSelectField<ImTransportMode>
+          label={t("im.connectionMode")}
+          labelClassName="text-ink-primary"
+          value={form.transportMode}
+          options={[
+            { value: "long_connection", label: t("im.modeLongConnection") },
+            { value: "webhook", label: t("im.modeWebhook") },
+          ]}
+          disabled={saving}
+          triggerClassName="w-full"
+          description={t(form.transportMode === "long_connection" ? meta.longHintKey : meta.webhookHintKey)}
+          onChange={(transportMode) => patch({ transportMode })}
+        />
 
         <div className="border-border-subtle bg-surface-recessed rounded-xl border p-4">
           <FieldGroup className="gap-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-ink-primary text-[13px] font-medium">
-                {t("im.credentials")}
-              </span>
+              <span className="text-ink-primary text-[13px] font-medium">{t("im.credentials")}</span>
               {isEditing && hasAnySavedSecret && (
-                <label
-                  className={cn(
-                    "text-ink-muted flex cursor-pointer items-center gap-2 text-[11px] select-none",
-                    saving && "pointer-events-none opacity-55",
-                  )}
-                >
+                <label className={cn("text-ink-muted flex cursor-pointer items-center gap-2 text-[11px] select-none", saving && "pointer-events-none opacity-55")}>
                   <Checkbox
                     size="sm"
                     checked={form.clearExistingSecrets}
                     disabled={saving}
-                    onCheckedChange={(checked) =>
-                      setForm((f) => ({ ...f, clearExistingSecrets: checked }))
-                    }
+                    onCheckedChange={(clearExistingSecrets) => patch({ clearExistingSecrets })}
                   />
                   <span>{t("im.clearSavedSecrets")}</span>
                 </label>
               )}
             </div>
-
             {meta.showAppId && (
-              <Field>
-                <FieldLabel htmlFor="im-app-id" className="text-[13px]">
-                  {meta.appIdLabelKey ? t(meta.appIdLabelKey) : ""}
-                </FieldLabel>
-                <Input
-                  id="im-app-id"
-                  type="text"
-                  value={form.appId}
-                  disabled={saving}
-                  onChange={(e) => setForm((f) => ({ ...f, appId: e.target.value }))}
-                  placeholder={meta.appIdPlaceholderKey ? t(meta.appIdPlaceholderKey) : ""}
-                  className="font-mono text-[13px]"
-                />
-              </Field>
+              <SettingTextField
+                id="im-app-id"
+                label={meta.appIdLabelKey ? t(meta.appIdLabelKey) : ""}
+                labelClassName="text-[13px]"
+                value={form.appId}
+                disabled={saving}
+                mono
+                placeholder={meta.appIdPlaceholderKey ? t(meta.appIdPlaceholderKey) : ""}
+                onChange={(appId) => patch({ appId })}
+              />
             )}
-
             <SecretField
               id="im-primary-secret"
               label={t(meta.primaryLabelKey)}
@@ -470,12 +384,11 @@ function ChannelForm({
               placeholder={meta.primaryPlaceholderKey ? t(meta.primaryPlaceholderKey) : (meta.primaryPlaceholder ?? "")}
               masked={form.maskedPrimary}
               hasExisting={form.hasExistingPrimary}
-              showSaved={isEditing && !form.clearExistingSecrets}
+              showSaved={showSaved}
               disabled={saving}
-              onChange={(primarySecret) => setForm((f) => ({ ...f, primarySecret }))}
+              onChange={(primarySecret) => patch({ primarySecret })}
             />
-
-            {showSlackAppToken && (
+            {form.platform === "slack" && form.transportMode === "long_connection" && (
               <SecretField
                 id="im-app-token"
                 label={t("im.slackAppTokenLabel")}
@@ -483,29 +396,26 @@ function ChannelForm({
                 placeholder={t("im.slackAppTokenPlaceholder")}
                 masked={form.maskedAppToken}
                 hasExisting={form.hasExistingAppToken}
-                showSaved={isEditing && !form.clearExistingSecrets}
+                showSaved={showSaved}
                 hint={t("im.slackAppTokenHint")}
                 disabled={saving}
-                onChange={(appToken) => setForm((f) => ({ ...f, appToken }))}
+                onChange={(appToken) => patch({ appToken })}
               />
             )}
-
-            {showDiscordPublicKey && (
-              <Field>
-                <FieldLabel htmlFor="im-discord-public-key" className="text-[13px]">
-                  {t("im.discordPublicKeyLabel")}
-                </FieldLabel>
-                <Input
-                  id="im-discord-public-key" type="text" value={form.publicKey} disabled={saving}
-                  onChange={(e) => setForm((f) => ({ ...f, publicKey: e.target.value }))}
-                  placeholder={t("im.discordPublicKeyPlaceholder")}
-                  className="font-mono text-[13px]"
-                />
-                <FieldDescription className="text-[11px]">{t("im.discordPublicKeyHint")}</FieldDescription>
-              </Field>
+            {form.platform === "discord" && form.transportMode === "webhook" && (
+              <SettingTextField
+                id="im-discord-public-key"
+                label={t("im.discordPublicKeyLabel")}
+                labelClassName="text-[13px]"
+                value={form.publicKey}
+                disabled={saving}
+                mono
+                placeholder={t("im.discordPublicKeyPlaceholder")}
+                description={t("im.discordPublicKeyHint")}
+                onChange={(publicKey) => patch({ publicKey })}
+              />
             )}
-
-            {showSigningSecret && (
+            {form.transportMode === "webhook" && form.platform !== "discord" && (
               <SecretField
                 id="im-signing-secret"
                 label={t(meta.signingLabelKey)}
@@ -513,126 +423,102 @@ function ChannelForm({
                 placeholder={meta.signingPlaceholderKey ? t(meta.signingPlaceholderKey) : (meta.signingPlaceholder ?? "")}
                 masked={form.maskedSigning}
                 hasExisting={form.hasExistingSigning}
-                showSaved={isEditing && !form.clearExistingSecrets}
+                showSaved={showSaved}
                 hint={meta.signingHintKey ? t(meta.signingHintKey) : undefined}
                 disabled={saving}
-                onChange={(signingSecret) => setForm((f) => ({ ...f, signingSecret }))}
+                onChange={(signingSecret) => patch({ signingSecret })}
               />
             )}
           </FieldGroup>
         </div>
 
         <FieldGroup className="gap-3">
-          <IdChipInput
-            label={t("im.allowedChatIds")}
-            placeholder={meta.chatPlaceholder}
-            values={form.allowedChatIds}
-            draft={chatDraft}
-            onDraftChange={setChatDraft}
-            onChange={(allowedChatIds) => setForm((f) => ({ ...f, allowedChatIds }))}
-          />
-          <IdChipInput
-            label={t("im.allowedUserIds")}
-            placeholder={meta.userPlaceholder}
-            values={form.allowedUserIds}
-            draft={userDraft}
-            onDraftChange={setUserDraft}
-            onChange={(allowedUserIds) => setForm((f) => ({ ...f, allowedUserIds }))}
-          />
-          <FieldDescription className="text-[11px]">
-            {t("im.allowlistDefaultDenyHint")}
-          </FieldDescription>
+          {(
+            [
+              { label: t("im.allowedChatIds"), placeholder: meta.chatPlaceholder, values: form.allowedChatIds, draft: chatDraft, setDraft: setChatDraft, key: "allowedChatIds" as const },
+              { label: t("im.allowedUserIds"), placeholder: meta.userPlaceholder, values: form.allowedUserIds, draft: userDraft, setDraft: setUserDraft, key: "allowedUserIds" as const },
+            ]
+          ).map((cfg) => (
+            <Field key={cfg.key}>
+              <FieldLabel className="text-ink-primary">{cfg.label}</FieldLabel>
+              <SettingChipInput
+                inputAriaLabel={cfg.label}
+                placeholder={cfg.placeholder}
+                addLabel={t("im.addId")}
+                removeAriaLabel={(id) => t("im.removeId", { id })}
+                values={cfg.values}
+                draft={cfg.draft}
+                onDraftChange={cfg.setDraft}
+                onChange={(next) => patch({ [cfg.key]: next })}
+                splitPattern={/[\s,]+/}
+                flushOnBlur
+              />
+            </Field>
+          ))}
+          <FieldDescription className="text-[11px]">{t("im.allowlistDefaultDenyHint")}</FieldDescription>
         </FieldGroup>
 
-        <Field>
-          <FieldLabel htmlFor="im-default-workspace" className="text-ink-primary">
-            {t("im.defaultWorkspace")}
-          </FieldLabel>
-          <Input
-            id="im-default-workspace"
-            type="text"
-            list="orbit-im-workspaces"
-            value={form.defaultWorkspaceCwd}
-            disabled={saving}
-            onChange={(e) => setForm((f) => ({ ...f, defaultWorkspaceCwd: e.target.value }))}
-            placeholder={t("im.defaultWorkspacePlaceholder")}
-            className="font-mono text-[13px]"
-          />
+        <SettingTextField
+          id="im-default-workspace"
+          label={t("im.defaultWorkspace")}
+          labelClassName="text-ink-primary"
+          list="orbit-im-workspaces"
+          value={form.defaultWorkspaceCwd}
+          disabled={saving}
+          mono
+          placeholder={t("im.defaultWorkspacePlaceholder")}
+          onChange={(defaultWorkspaceCwd) => patch({ defaultWorkspaceCwd })}
+        >
           {workspaceOptions.length > 0 && (
             <datalist id="orbit-im-workspaces">
-              {workspaceOptions.map((dir) => (
-                <option key={dir} value={dir} />
-              ))}
+              {workspaceOptions.map((dir) => <option key={dir} value={dir} />)}
             </datalist>
           )}
-        </Field>
+        </SettingTextField>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field>
-            <FieldLabel className="text-ink-primary">{t("im.defaultProvider")}</FieldLabel>
-            <SettingSelect
-              ariaLabel={t("im.defaultProvider")}
-              value={form.defaultProvider}
-              options={providerOptions}
-              disabled={saving}
-              triggerClassName="w-full"
-              onChange={(defaultProvider) => setForm((f) => ({ ...f, defaultProvider }))}
-            />
-          </Field>
-          <Field>
-            <FieldLabel className="text-ink-primary">{t("im.defaultMode")}</FieldLabel>
-            <SettingSelect
-              ariaLabel={t("im.defaultMode")}
-              value={toPresetSessionMode(form.defaultMode)}
-              options={[
-                { value: "default", label: t("common.default") },
-                { value: "accept_edits", label: t("composer.modeAcceptEdits") },
-                { value: "auto", label: t("im.modeAutoGuardian") },
-                { value: "plan", label: t("plan.label") },
-                { value: "full_access", label: t("composer.modeFullAccess") },
-              ]}
-              disabled={saving}
-              triggerClassName="w-full"
-              onChange={(defaultMode) => setForm((f) => ({ ...f, defaultMode }))}
-            />
-          </Field>
+          <SettingSelectField<ProviderKind>
+            label={t("im.defaultProvider")}
+            labelClassName="text-ink-primary"
+            value={form.defaultProvider}
+            options={PROVIDER_OPTIONS}
+            disabled={saving}
+            triggerClassName="w-full"
+            onChange={(defaultProvider) => patch({ defaultProvider })}
+          />
+          <SettingSelectField<PresetSessionMode>
+            label={t("im.defaultMode")}
+            labelClassName="text-ink-primary"
+            value={toPresetSessionMode(form.defaultMode)}
+            options={[
+              { value: "default", label: t("common.default") },
+              { value: "accept_edits", label: t("composer.modeAcceptEdits") },
+              { value: "auto", label: t("im.modeAutoGuardian") },
+              { value: "plan", label: t("plan.label") },
+              { value: "full_access", label: t("composer.modeFullAccess") },
+            ]}
+            disabled={saving}
+            triggerClassName="w-full"
+            onChange={(defaultMode) => patch({ defaultMode })}
+          />
         </div>
 
-        <div className="border-border-subtle flex items-center justify-between rounded-xl border px-4 py-3">
-          <div className="pr-3">
-            <div className="text-ink-primary text-[13px] font-medium">
-              {t("im.routePersonalRouter")}
-            </div>
-            <div className="text-ink-secondary text-[11px]">
-              {t("im.routePersonalRouterDesc")}
-            </div>
-          </div>
-          <ToggleSwitch
+        <SettingCard>
+          <SettingToggleRow
+            title={t("im.routePersonalRouter")}
+            description={t("im.routePersonalRouterDesc")}
             checked={form.routeToPersonalRouter}
             disabled={saving}
-            ariaLabel={t("im.routePersonalRouter")}
-            onChange={(routeToPersonalRouter) =>
-              setForm((f) => ({ ...f, routeToPersonalRouter }))
-            }
+            onChange={(routeToPersonalRouter) => patch({ routeToPersonalRouter })}
           />
-        </div>
-
-        <div className="border-border-subtle flex items-center justify-between rounded-xl border px-4 py-3">
-          <div className="pr-3">
-            <div className="text-ink-primary text-[13px] font-medium">
-              {t("im.forwardApprovals")}
-            </div>
-            <div className="text-ink-secondary text-[11px]">
-              {t("im.forwardApprovalsDesc")}
-            </div>
-          </div>
-          <ToggleSwitch
+          <SettingToggleRow
+            title={t("im.forwardApprovals")}
+            description={t("im.forwardApprovalsDesc")}
             checked={form.forwardApprovals}
             disabled={saving}
-            ariaLabel={t("im.forwardApprovals")}
-            onChange={(forwardApprovals) => setForm((f) => ({ ...f, forwardApprovals }))}
+            onChange={(forwardApprovals) => patch({ forwardApprovals })}
           />
-        </div>
+        </SettingCard>
 
         {displayError && (
           <FieldError className="border-signal-danger-border bg-signal-danger-bg text-signal-danger rounded-lg border px-3 py-2">
@@ -649,18 +535,11 @@ function ChannelForm({
         onCancel={onClose}
       />
     </form>
-
   );
 }
 
 const ImTestMessageDrawer = memo(function ImTestMessageDrawer({
-  hostId,
-  channel,
-  baseWebhookUrl,
-  isOnline,
-  copiedId,
-  onCopyWebhook,
-  onClose,
+  hostId, channel, baseWebhookUrl, isOnline, copiedId, onCopyWebhook, onClose,
 }: {
   hostId: string;
   channel: ImChannelRecord | null;
@@ -674,20 +553,13 @@ const ImTestMessageDrawer = memo(function ImTestMessageDrawer({
   const [testChatId, setTestChatId] = useState(channel?.allowed_chat_ids[0] ?? "");
   const [testMessage, setTestMessage] = useState(() => t("im.testMessageDefault"));
   const [testBusy, setTestBusy] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    channelId: string;
-    ok: boolean;
-    detail: string;
-  } | null>(null);
+  const [testResult, setTestResult] = useState<{ channelId: string; ok: boolean; detail: string } | null>(null);
 
   const handleSendTest = async (ch: ImChannelRecord) => {
     if (!testChatId.trim()) return;
     setTestBusy(true);
     const res = await orbitActions.testImChannel(
-      hostId,
-      ch.channel_id,
-      testChatId.trim(),
-      (testMessage || t("im.testMessageDefault")).trim(),
+      hostId, ch.channel_id, testChatId.trim(), (testMessage || t("im.testMessageDefault")).trim(),
     );
     setTestBusy(false);
     setTestResult({ channelId: ch.channel_id, ok: res.ok, detail: res.detail });
@@ -697,9 +569,7 @@ const ImTestMessageDrawer = memo(function ImTestMessageDrawer({
     <SettingDrawer
       open={Boolean(channel)}
       title={t("im.testChannelTitle", { name: channel?.name ?? "" })}
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
+      onOpenChange={(open) => { if (!open) onClose(); }}
     >
       {channel && (
         <div className="flex flex-col gap-5">
@@ -708,50 +578,40 @@ const ImTestMessageDrawer = memo(function ImTestMessageDrawer({
               {platformLabel(channel.platform, t)} ·{" "}
               {resolveTransportMode(channel) === "webhook"
                 ? t("im.modeBadgeWebhook")
-                : channel.platform === "telegram"
-                  ? t("im.modeBadgePolling")
-                  : t("im.modeBadgeWs")}
+                : channel.platform === "telegram" ? t("im.modeBadgePolling") : t("im.modeBadgeWs")}
             </span>
             {channel.status_message && <span>{channel.status_message}</span>}
-            <span>{t("im.allowlistSummary", {
-              chats: channel.allowed_chat_ids.length, users: channel.allowed_user_ids.length,
-            })}</span>
+            <span>{t("im.allowlistSummary", { chats: channel.allowed_chat_ids.length, users: channel.allowed_user_ids.length })}</span>
             <span>{t("im.messagesCount", { count: channel.message_count })}</span>
             <code className="text-ink-muted break-all text-[11px]">{channel.default_workspace_cwd}</code>
           </div>
           {resolveTransportMode(channel) === "webhook" && (
             <div className="bg-surface-recessed flex items-center justify-between gap-2 rounded-lg p-3">
               <code className="min-w-0 break-all text-[11px]">{baseWebhookUrl}{channel.webhook_path}</code>
-              <IconButton
-                size="sm"
-                tooltip={t("im.copyWebhookUrl")}
-                onClick={() => onCopyWebhook(channel.channel_id, baseWebhookUrl + channel.webhook_path)}
-              >
+              <IconButton size="sm" tooltip={t("im.copyWebhookUrl")} onClick={() => onCopyWebhook(channel.channel_id, baseWebhookUrl + channel.webhook_path)}>
                 {copiedId === channel.channel_id ? <Check /> : <Copy />}
               </IconButton>
             </div>
           )}
           <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="im-test-chat">{t("im.testChatLabel")}</FieldLabel>
-              <Input
-                id="im-test-chat"
-                value={testChatId}
-                onChange={(e) => setTestChatId(e.target.value)}
-                placeholder={PLATFORM_META[channel.platform].chatPlaceholder}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="im-test-message">{t("im.testMessagePlaceholder")}</FieldLabel>
-              <Input
-                id="im-test-message"
-                value={testMessage}
-                onChange={(e) => setTestMessage(e.target.value)}
-              />
-            </Field>
+            <SettingTextField
+              id="im-test-chat"
+              label={t("im.testChatLabel")}
+              value={testChatId}
+              placeholder={PLATFORM_META[channel.platform].chatPlaceholder}
+              onChange={setTestChatId}
+            />
+            <SettingTextField
+              id="im-test-message"
+              label={t("im.testMessagePlaceholder")}
+              value={testMessage}
+              onChange={setTestMessage}
+            />
           </FieldGroup>
           <Button
-            type="button" size="sm" className="self-end"
+            type="button"
+            size="sm"
+            className="self-end"
             disabled={!isOnline || testBusy || !testChatId.trim()}
             onClick={() => void handleSendTest(channel)}
           >
@@ -769,11 +629,7 @@ const ImTestMessageDrawer = memo(function ImTestMessageDrawer({
   );
 });
 
-export const HostImChannelsSection = memo(function HostImChannelsSection({
-  hostId,
-}: {
-  hostId: string;
-}) {
+export const HostImChannelsSection = memo(function HostImChannelsSection({ hostId }: { hostId: string }) {
   const { t } = useI18n();
   const isOnline = useHostIsOnline(hostId);
   const hostDetail = useOrbitSelector((s) => s.hostDetails[hostId] ?? null);
@@ -784,16 +640,11 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
   const channels = imState?.channels ?? EMPTY_CHANNELS;
   const bindings = imState?.bindings ?? EMPTY_BINDINGS;
   const baseWebhookUrl = imState?.baseWebhookUrl || "http://127.0.0.1:7788";
-  const loading =
-    isOnline &&
-    (!imState || imState.status === "idle" || imState.status === "loading") &&
-    channels.length === 0;
+  const loading = isOnline && (!imState || imState.status === "idle" || imState.status === "loading") && channels.length === 0;
   const saving = Boolean(imState?.saving);
   const error = imState?.error ?? null;
 
   const [refreshing, setRefreshing] = useState(false);
-  const isRefreshing = refreshing || loading;
-
   const [drawerInitial, setDrawerInitial] = useState<ChannelFormState | null>(null);
   const [formServerError, setFormServerError] = useState<string | null>(null);
   const { copiedKey: copiedId, copy: copyFeedback } = useCopyFeedback<string>(1800);
@@ -801,103 +652,32 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
   const [testingId, setTestingId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (hostId && isOnline) {
-      void orbitActions.loadImChannels(hostId);
-    }
+    if (hostId && isOnline) void orbitActions.loadImChannels(hostId);
   }, [hostId, isOnline]);
 
   const hasTransitioningChannel = useMemo(
-    () =>
-      channels.some(
-        (ch) => ch.enabled && (ch.status === "connecting" || ch.status === "reconnecting"),
-      ),
+    () => channels.some((ch) => ch.enabled && (ch.status === "connecting" || ch.status === "reconnecting")),
     [channels],
   );
 
-  // Live refresh while any channel is connecting or reconnecting so WS handshakes update in place
   useEffect(() => {
     if (!hostId || !isOnline || !hasTransitioningChannel || saving || drawerInitial || confirmDeleteId) return;
-    const timer = window.setInterval(() => {
-      void orbitActions.loadImChannels(hostId);
-    }, 3_000);
+    const timer = window.setInterval(() => void orbitActions.loadImChannels(hostId), 3_000);
     return () => window.clearInterval(timer);
   }, [hostId, isOnline, hasTransitioningChannel, saving, drawerInitial, confirmDeleteId]);
 
   const workspaceOptions = useMemo(() => {
     const dirs = new Set<string>();
-    for (const ws of hostDetail?.workspaces ?? []) {
-      if (ws.cwd && !ws.archived_at) dirs.add(ws.cwd);
-    }
+    for (const ws of hostDetail?.workspaces ?? []) if (ws.cwd && !ws.archived_at) dirs.add(ws.cwd);
     for (const proj of fleetProjects ?? []) {
-      if (proj.host_id === hostId) {
-        for (const d of proj.directories) {
-          if (d) dirs.add(d);
-        }
-      }
+      if (proj.host_id === hostId) for (const d of proj.directories) if (d) dirs.add(d);
     }
     return Array.from(dirs);
   }, [hostDetail, fleetProjects, hostId]);
 
-  const openCreateDrawer = () => {
+  const openDrawer = (ch: ImChannelRecord | null) => {
     setFormServerError(null);
-    setDrawerInitial({
-      channelId: null,
-      name: "",
-      platform: "lark",
-      transportMode: "long_connection",
-      enabled: true,
-      appId: "",
-      primarySecret: "",
-      signingSecret: "",
-      appToken: "",
-      publicKey: "",
-      clearExistingSecrets: false,
-      hasExistingPrimary: false,
-      hasExistingSigning: false,
-      hasExistingAppToken: false,
-      maskedPrimary: null,
-      maskedSigning: null,
-      maskedAppToken: null,
-      allowedChatIds: [],
-      allowedUserIds: [],
-      defaultWorkspaceCwd: workspaceOptions[0] ?? "",
-      defaultProvider: "claude_code",
-      defaultMode: draftMode && draftMode !== "plan" ? draftMode : "default",
-      forwardApprovals: true,
-      routeToPersonalRouter: false,
-      mirrorPolicy: "milestones_and_approvals",
-    });
-  };
-
-  const openEditDrawer = (ch: ImChannelRecord) => {
-    setFormServerError(null);
-    setDrawerInitial({
-      channelId: ch.channel_id,
-      name: ch.name,
-      platform: ch.platform,
-      transportMode: resolveTransportMode(ch),
-      enabled: ch.enabled,
-      appId: ch.app_id ?? "",
-      primarySecret: "",
-      signingSecret: "",
-      appToken: "",
-      publicKey: ch.public_key ?? "",
-      clearExistingSecrets: false,
-      hasExistingPrimary: ch.has_primary_secret,
-      hasExistingSigning: ch.has_signing_secret,
-      hasExistingAppToken: Boolean(ch.has_app_token),
-      maskedPrimary: ch.masked_primary_secret ?? null,
-      maskedSigning: ch.masked_signing_secret ?? null,
-      maskedAppToken: ch.masked_app_token ?? null,
-      allowedChatIds: [...ch.allowed_chat_ids],
-      allowedUserIds: [...ch.allowed_user_ids],
-      defaultWorkspaceCwd: ch.default_workspace_cwd,
-      defaultProvider: ch.default_provider,
-      defaultMode: ch.default_mode,
-      forwardApprovals: ch.forward_approvals,
-      routeToPersonalRouter: ch.routing_mode === "personal_router",
-      mirrorPolicy: ch.router_mirror_policy ?? "milestones_and_approvals",
-    });
+    setDrawerInitial(buildInitialChannelForm(ch, workspaceOptions[0] ?? "", draftMode));
   };
 
   const handleToggleEnabled = (ch: ImChannelRecord, nextEnabled: boolean) => {
@@ -924,46 +704,33 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
     });
   };
 
-  const handleCopyWebhook = useCallback(
-    (channelId: string, fullUrl: string) => void copyFeedback(fullUrl, channelId),
-    [copyFeedback],
-  );
-
+  const handleCopyWebhook = useCallback((id: string, url: string) => void copyFeedback(url, id), [copyFeedback]);
   const handleCloseTestDrawer = useCallback(() => setTestingId(null), []);
 
   const bindingsCountByChannel = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const b of bindings) {
-      counts.set(b.channel_id, (counts.get(b.channel_id) ?? 0) + 1);
-    }
+    for (const b of bindings) counts.set(b.channel_id, (counts.get(b.channel_id) ?? 0) + 1);
     return counts;
   }, [bindings]);
 
   const formatStatusPillLabel = (ch: ImChannelRecord): string => {
     if (!ch.enabled) return t("im.statusDisabled");
-    const mode = resolveTransportMode(ch);
-    switch (ch.status) {
-      case "connected":
-        if (mode === "webhook") return t("im.statusWebhookReady");
-        return ch.platform === "telegram"
-          ? t("im.statusConnected")
-          : t("im.statusConnectedWs");
-      case "connecting":
-        return t("im.statusConnecting");
-      case "reconnecting":
-        return t("im.statusReconnecting");
-      case "error":
-        return t("im.statusError");
-      default:
-        return t("im.statusIdle");
+    if (ch.status === "connected") {
+      if (resolveTransportMode(ch) === "webhook") return t("im.statusWebhookReady");
+      return ch.platform === "telegram" ? t("im.statusConnected") : t("im.statusConnectedWs");
     }
+    const statusMap: Partial<Record<ImConnectionStatus, MessageKey>> = {
+      connecting: "im.statusConnecting",
+      reconnecting: "im.statusReconnecting",
+      error: "im.statusError",
+    };
+    return t(statusMap[ch.status] ?? "im.statusIdle");
   };
 
-  const formatTransportLabel = (ch: ImChannelRecord): string => {
-    const mode = resolveTransportMode(ch);
-    if (mode === "webhook") return t("im.modeBadgeWebhook");
-    return ch.platform === "telegram" ? t("im.modeBadgePolling") : t("im.modeBadgeWs");
-  };
+  const formatTransportLabel = (ch: ImChannelRecord) =>
+    resolveTransportMode(ch) === "webhook"
+      ? t("im.modeBadgeWebhook")
+      : ch.platform === "telegram" ? t("im.modeBadgePolling") : t("im.modeBadgeWs");
 
   const testChannel = channels.find((ch) => ch.channel_id === testingId);
   const deleteChannel = channels.find((ch) => ch.channel_id === confirmDeleteId);
@@ -974,30 +741,21 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
         title={t("settings.subTabImChannels")}
         description={t("im.description")}
         action={
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-sm"
-              disabled={!isOnline || isRefreshing}
-              onClick={async () => {
-                if (!isOnline) return;
-                setRefreshing(true);
-                try {
-                  await orbitActions.loadImChannels(hostId);
-                } finally {
-                  setRefreshing(false);
-                }
-              }}
-              title={t("im.refreshChannels")}
-            >
-              <RefreshCw className={cn(isRefreshing && "animate-spin")} />
-            </Button>
-            <Button type="button" size="sm" data-setting-id="im.addChannel" disabled={!isOnline} onClick={openCreateDrawer}>
-              <Plus data-icon="inline-start" />
-              {t("im.addChannel")}
-            </Button>
-          </div>
+          <HostResourceActions
+            online={isOnline}
+            loading={refreshing || loading}
+            refreshLabel={t("im.refreshChannels")}
+            refreshStyle="outline-icon"
+            onRefresh={async () => {
+              if (!isOnline) return;
+              setRefreshing(true);
+              try { await orbitActions.loadImChannels(hostId); } finally { setRefreshing(false); }
+            }}
+            addLabel={t("im.addChannel")}
+            addSettingId="im.addChannel"
+            addVariant="default"
+            onAdd={() => openDrawer(null)}
+          />
         }
       />
 
@@ -1011,23 +769,24 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
 
       <div data-setting-id="im.configuredChannels" className="flex flex-col gap-3">
         <SettingGroupLabel>
-          {t("im.configuredChannels")}
-          {channels.length > 0 ? ` (${channels.length})` : ""}
+          {t("im.configuredChannels")}{channels.length > 0 ? ` (${channels.length})` : ""}
         </SettingGroupLabel>
 
-        {loading ? (
-          <SettingStatusCard loading loadingLabel={t("im.loading")} className="justify-start py-5" />
-        ) : channels.length === 0 ? (
-          <SettingCard>
-            <div className="flex flex-col items-center justify-center gap-2 px-6 py-8 text-center">
-              <MessageSquare className="text-ink-muted size-5" />
-              <div className="text-ink-primary text-[13px] font-medium">{t("im.emptyTitle")}</div>
-              <p className="text-ink-secondary max-w-[360px] text-[13px] leading-relaxed">
-                {t("im.emptyDesc")}
-              </p>
-            </div>
-          </SettingCard>
-        ) : (
+        <HostSectionGuard
+          loading={loading}
+          loadingLabel={t("im.loading")}
+          cardClassName="justify-start py-5"
+          empty={channels.length === 0}
+          emptyContent={
+            <SettingCard>
+              <div className="flex flex-col items-center justify-center gap-2 px-6 py-8 text-center">
+                <MessageSquare className="text-ink-muted size-5" />
+                <div className="text-ink-primary text-[13px] font-medium">{t("im.emptyTitle")}</div>
+                <p className="text-ink-secondary max-w-[360px] text-[13px] leading-relaxed">{t("im.emptyDesc")}</p>
+              </div>
+            </SettingCard>
+          }
+        >
           <SettingCard>
             {channels.map((ch) => {
               const boundCount = bindingsCountByChannel.get(ch.channel_id) ?? 0;
@@ -1056,39 +815,23 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
                       {pillLabel}
                     </Badge>
                   }
-                  onClick={isOnline ? () => openEditDrawer(ch) : undefined}
+                  onClick={isOnline ? () => openDrawer(ch) : undefined}
                   action={
                     <div className="flex items-center gap-2">
-                      <IconButton
-                        size="sm"
-                        tooltip={t("im.test")}
-                        disabled={!isOnline}
-                        onClick={() => setTestingId(ch.channel_id)}
-                      >
+                      <IconButton size="sm" tooltip={t("im.test")} disabled={!isOnline} onClick={() => setTestingId(ch.channel_id)}>
                         <Send />
                       </IconButton>
-                      <IconButton
-                        size="sm"
-                        tone="danger"
-                        tooltip={t("common.delete")}
-                        disabled={!isOnline}
-                        onClick={() => setConfirmDeleteId(ch.channel_id)}
-                      >
+                      <IconButton size="sm" tone="danger" tooltip={t("common.delete")} disabled={!isOnline} onClick={() => setConfirmDeleteId(ch.channel_id)}>
                         <Trash2 />
                       </IconButton>
-                      <ToggleSwitch
-                        checked={ch.enabled}
-                        disabled={!isOnline}
-                        ariaLabel={ch.name}
-                        onChange={(next) => handleToggleEnabled(ch, next)}
-                      />
+                      <ToggleSwitch checked={ch.enabled} disabled={!isOnline} ariaLabel={ch.name} onChange={(next) => handleToggleEnabled(ch, next)} />
                     </div>
                   }
                 />
               );
             })}
           </SettingCard>
-        )}
+        </HostSectionGuard>
       </div>
 
       <ConfirmDialog
@@ -1099,8 +842,9 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
         tone="danger"
         onConfirm={async () => {
           if (!deleteChannel || !isOnline) throw new Error(t("im.hostOffline"));
-          const snapshot = await orbitActions.deleteImChannel(hostId, deleteChannel.channel_id);
-          if (!snapshot) throw new Error(t("common.actionFailed"));
+          if (!(await orbitActions.deleteImChannel(hostId, deleteChannel.channel_id))) {
+            throw new Error(t("common.actionFailed"));
+          }
         }}
       />
 
@@ -1128,10 +872,7 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
             serverError={formServerError ?? error}
             onClose={() => setDrawerInitial(null)}
             onSubmit={async (req) => {
-              if (!isOnline) {
-                setFormServerError(t("im.hostOffline"));
-                return;
-              }
+              if (!isOnline) return setFormServerError(t("im.hostOffline"));
               setFormServerError(null);
               const snapshot = await orbitActions.upsertImChannel(hostId, req);
               if (snapshot) setDrawerInitial(null);

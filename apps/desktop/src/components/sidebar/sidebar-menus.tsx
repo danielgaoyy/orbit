@@ -27,7 +27,9 @@ import {
   Trash2,
   Unlink,
   UserPlus,
+  type LucideIcon,
 } from "lucide-react";
+import type { ReactNode } from "react";
 import {
   type AgentCardView,
   type HostCardView,
@@ -105,6 +107,79 @@ export interface DeleteConversationTarget {
   title: string;
 }
 
+function AnchoredMenu({
+  menuKey,
+  anchor,
+  onClose,
+  children,
+}: {
+  menuKey: string;
+  anchor: MenuAnchorBox;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <DropdownMenu
+      key={`${menuKey}:${anchor.left}:${anchor.top}`}
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DropdownMenuTrigger asChild>
+        <span
+          aria-hidden="true"
+          style={{
+            position: "fixed",
+            left: `${anchor.left}px`,
+            top: `${anchor.top}px`,
+            width: `${anchor.width}px`,
+            height: `${anchor.height}px`,
+            pointerEvents: "none",
+          }}
+        />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" sideOffset={4} finalFocus={false}>
+        {children}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function MenuAction({
+  icon: Icon,
+  label,
+  onSelect,
+  destructive = false,
+  truncate = false,
+}: {
+  icon: LucideIcon;
+  label: string;
+  onSelect: () => void;
+  destructive?: boolean;
+  truncate?: boolean;
+}) {
+  return (
+    <DropdownMenuItem variant={destructive ? "destructive" : undefined} onSelect={onSelect}>
+      <span className={truncate ? "flex min-w-0 items-center gap-2" : "flex items-center gap-2 whitespace-nowrap"}>
+        <Icon className={destructive ? "size-[13.5px] stroke-[1.75]" : "text-ink-muted size-[13.5px] stroke-[1.75]"} />
+        <span className={truncate ? "truncate" : undefined}>{label}</span>
+      </span>
+    </DropdownMenuItem>
+  );
+}
+
+function MenuSubHeader({ icon: Icon, label }: { icon: LucideIcon; label: string }) {
+  return (
+    <DropdownMenuSubTrigger>
+      <span className="flex items-center gap-2 whitespace-nowrap">
+        <Icon className="text-ink-muted size-[13.5px] stroke-[1.75]" />
+        <span>{label}</span>
+      </span>
+    </DropdownMenuSubTrigger>
+  );
+}
+
 /**
  * Single shared Conversation Action/Context Menu for the entire `FleetSidebar`.
  * Replaces mounting N idle `DropdownMenu` roots across every sidebar row.
@@ -165,418 +240,257 @@ export function SharedConversationMenu({
   const tabLabel = semanticAgentTabLabel(agent);
 
   return (
-    <DropdownMenu
-      key={`${threadKey}:${anchor.left}:${anchor.top}`}
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <DropdownMenuTrigger asChild>
-        <span
-          aria-hidden="true"
-          style={{
-            position: "fixed",
-            left: `${anchor.left}px`,
-            top: `${anchor.top}px`,
-            width: `${anchor.width}px`,
-            height: `${anchor.height}px`,
-            pointerEvents: "none",
+    <AnchoredMenu menuKey={threadKey} anchor={anchor} onClose={onClose}>
+      <DropdownMenuGroup>
+        <MenuAction
+          icon={Pencil}
+          label={t("common.rename")}
+          onSelect={() => {
+            onClose();
+            window.requestAnimationFrame(() => onStartRename(threadKey));
           }}
         />
-      </DropdownMenuTrigger>
+        <MenuAction
+          icon={isPinned ? PinOff : Pin}
+          label={isPinned ? t("sidebar.unpin") : t("sidebar.pin")}
+          onSelect={() => orbitActions.togglePinThread(host.host_id, agent.agent_id)}
+        />
+        {!isForegroundRunning && (
+          <MenuAction
+            icon={isUnread ? CheckCircle2 : Circle}
+            label={isUnread ? t("sidebar.markRead") : t("sidebar.markUnread")}
+            onSelect={() =>
+              isUnread
+                ? orbitActions.markThreadRead(host.host_id, agent.agent_id)
+                : orbitActions.markThreadUnread(host.host_id, agent.agent_id)
+            }
+          />
+        )}
+      </DropdownMenuGroup>
 
-      <DropdownMenuContent align="start" sideOffset={4} finalFocus={false}>
-        <DropdownMenuGroup>
-          <DropdownMenuItem
-            onSelect={() => {
-              onClose();
-              window.requestAnimationFrame(() => onStartRename(threadKey));
-            }}
-          >
-            <span className="flex items-center gap-2 whitespace-nowrap">
-              <Pencil className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-              <span>{t("common.rename")}</span>
-            </span>
-          </DropdownMenuItem>
+      <DropdownMenuSeparator />
 
-          <DropdownMenuItem
-            onSelect={() => orbitActions.togglePinThread(host.host_id, agent.agent_id)}
-          >
-            <span className="flex items-center gap-2 whitespace-nowrap">
-              {isPinned ? (
-                <PinOff className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-              ) : (
-                <Pin className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-              )}
-              <span>{isPinned ? t("sidebar.unpin") : t("sidebar.pin")}</span>
-            </span>
-          </DropdownMenuItem>
+      <DropdownMenuGroup>
+        <MenuAction
+          icon={Columns2}
+          label={t("sidebar.openSplit")}
+          onSelect={() => orbitActions.openPeerSplitTab(host.host_id, agent.agent_id, tabLabel)}
+        />
 
-          {!isForegroundRunning && (
-            <DropdownMenuItem
-              onSelect={() => {
-                if (isUnread) {
-                  orbitActions.markThreadRead(host.host_id, agent.agent_id);
-                } else {
-                  orbitActions.markThreadUnread(host.host_id, agent.agent_id);
-                }
-              }}
-            >
-              <span className="flex items-center gap-2 whitespace-nowrap">
-                {isUnread ? (
-                  <CheckCircle2 className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                ) : (
-                  <Circle className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                )}
-                <span>{isUnread ? t("sidebar.markRead") : t("sidebar.markUnread")}</span>
-              </span>
-            </DropdownMenuItem>
-          )}
-        </DropdownMenuGroup>
-
-        <DropdownMenuSeparator />
-
-        <DropdownMenuGroup>
-          <DropdownMenuItem
-            onSelect={() => {
-              orbitActions.openPeerSplitTab(host.host_id, agent.agent_id, tabLabel);
-            }}
-          >
-            <span className="flex items-center gap-2 whitespace-nowrap">
-              <Columns2 className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-              <span>{t("sidebar.openSplit")}</span>
-            </span>
-          </DropdownMenuItem>
-
-          {isGitRepo ? (
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger>
-                <span className="flex items-center gap-2 whitespace-nowrap">
-                  <GitFork className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                  <span>{t("sidebar.fork")}</span>
-                </span>
-              </DropdownMenuSubTrigger>
-              <DropdownMenuSubContent>
-                <DropdownMenuGroup>
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      void orbitActions.forkAgent({
-                        hostId: host.host_id,
-                        sourceAgentId: agent.agent_id,
-                      });
-                    }}
-                  >
-                    <span className="flex items-center gap-2 whitespace-nowrap">
-                      <GitFork className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                      <span>{t("sidebar.forkHere")}</span>
-                    </span>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      void orbitActions.forkAgent({
-                        hostId: host.host_id,
-                        sourceAgentId: agent.agent_id,
-                        worktree: true,
-                      });
-                    }}
-                  >
-                    <span className="flex items-center gap-2 whitespace-nowrap">
-                      <GitBranch className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                      <span>{t("sidebar.forkInNewWorktree")}</span>
-                    </span>
-                  </DropdownMenuItem>
-                </DropdownMenuGroup>
-              </DropdownMenuSubContent>
-            </DropdownMenuSub>
-          ) : (
-            <DropdownMenuItem
-              onSelect={() => {
-                void orbitActions.forkAgent({
-                  hostId: host.host_id,
-                  sourceAgentId: agent.agent_id,
-                });
-              }}
-            >
-              <span className="flex items-center gap-2 whitespace-nowrap">
-                <GitFork className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                <span>{t("sidebar.fork")}</span>
-              </span>
-            </DropdownMenuItem>
-          )}
-
-          {activeWs?.is_worktree && (
-            <DropdownMenuItem
-              onSelect={() => {
-                onClose();
-                orbitActions.openWorktreeHandoffDialog({
-                  hostId: host.host_id,
-                  workspaceId: activeWs.workspace_id,
-                  direction: "worktree_to_local",
-                  defaultMode: "apply",
-                  sourceCwd: activeWs.cwd,
-                });
-              }}
-            >
-              <span className="flex items-center gap-2 whitespace-nowrap">
-                <ArrowLeftRight className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                <span>{t("topbar.applyToLocal")}</span>
-              </span>
-            </DropdownMenuItem>
-          )}
-
+        {isGitRepo ? (
           <DropdownMenuSub>
-            <DropdownMenuSubTrigger>
-              <span className="flex items-center gap-2 whitespace-nowrap">
-                <Layers className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                <span>{t("sidebar.group")}</span>
-              </span>
-            </DropdownMenuSubTrigger>
+            <MenuSubHeader icon={GitFork} label={t("sidebar.fork")} />
             <DropdownMenuSubContent>
-              {otherWorkspaces.length > 0 && (
-                <>
-                  <DropdownMenuGroup>
-                    <DropdownMenuLabel>{t("sidebar.moveTo")}</DropdownMenuLabel>
-                    {otherWorkspaces.map((ws) => (
-                      <DropdownMenuItem
-                        key={ws.workspace_id}
-                        onSelect={() => {
-                          void orbitActions.moveAgentToWorkspace(
-                            host.host_id,
-                            agent.agent_id,
-                            ws.workspace_id,
-                          );
-                        }}
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <FolderInput className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                          <span className="truncate">{ws.title}</span>
-                        </span>
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuGroup>
-                  <DropdownMenuSeparator />
-                </>
-              )}
-
               <DropdownMenuGroup>
-                {onRequestCreateWorkspace && (
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      onClose();
-                      onRequestCreateWorkspace({
-                        hostId: host.host_id,
-                        projectRoot,
-                        moveAgentId: agent.agent_id,
-                      });
-                    }}
-                  >
-                    <span className="flex items-center gap-2 whitespace-nowrap">
-                      <FolderPlus className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                      <span>{t("sidebar.newGroup")}</span>
-                    </span>
-                  </DropdownMenuItem>
-                )}
-
-                {!isCuratedWs && (
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      void orbitActions.organizeProjectWorkspaces(
-                        host.host_id,
-                        projectRoot,
-                        [agent.agent_id],
-                        true,
-                      );
-                    }}
-                  >
-                    <span className="flex items-center gap-2 whitespace-nowrap">
-                      <Sparkles className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                      <span>{t("sidebar.assignAutomatically")}</span>
-                    </span>
-                  </DropdownMenuItem>
-                )}
-
-                {isCuratedWs && (
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      orbitActions.openWorkspaceBoardTab(
-                        host.host_id,
-                        agent.workspace_id,
-                        activeWs?.title,
-                      );
-                    }}
-                  >
-                    <span className="flex items-center gap-2 whitespace-nowrap">
-                      <FileText className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                      <span>{t("sidebar.groupNotes")}</span>
-                    </span>
-                  </DropdownMenuItem>
-                )}
+                <MenuAction
+                  icon={GitFork}
+                  label={t("sidebar.forkHere")}
+                  onSelect={() => void orbitActions.forkAgent({ hostId: host.host_id, sourceAgentId: agent.agent_id })}
+                />
+                <MenuAction
+                  icon={GitBranch}
+                  label={t("sidebar.forkInNewWorktree")}
+                  onSelect={() =>
+                    void orbitActions.forkAgent({ hostId: host.host_id, sourceAgentId: agent.agent_id, worktree: true })
+                  }
+                />
               </DropdownMenuGroup>
-
-              {isCuratedWs && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuGroup>
-                    <DropdownMenuItem
-                      onSelect={() => {
-                        void orbitActions.moveAgentToWorkspace(host.host_id, agent.agent_id, null, {
-                          makeUnclassified: true,
-                        });
-                      }}
-                    >
-                      <span className="flex items-center gap-2 whitespace-nowrap">
-                        <Inbox className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                        <span>{t("sidebar.removeFromGroup")}</span>
-                      </span>
-                    </DropdownMenuItem>
-                  </DropdownMenuGroup>
-                </>
-              )}
             </DropdownMenuSubContent>
           </DropdownMenuSub>
+        ) : (
+          <MenuAction
+            icon={GitFork}
+            label={t("sidebar.fork")}
+            onSelect={() => void orbitActions.forkAgent({ hostId: host.host_id, sourceAgentId: agent.agent_id })}
+          />
+        )}
 
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>
-              <span className="flex items-center gap-2 whitespace-nowrap">
-                <MoreHorizontal className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                <span>{t("common.more")}</span>
-              </span>
-            </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent>
-              <DropdownMenuGroup>
-                <DropdownMenuItem
-                  onSelect={() => {
-                    void orbitActions.spawnWorkspacePeer(
-                      {
-                        host_id: host.host_id,
-                        workspace_id: agent.workspace_id,
-                        cwd: agent.cwd,
-                        provider: altProvider,
-                        mode: "plan",
-                        handle: "reviewer",
-                        initial_prompt: `Join this group alongside @${tabLabel}. Read BOARD.md and inspect recent changes to provide a concise code review.`,
-                      },
-                      { openInSplit: true },
-                    );
-                  }}
-                >
-                  <span className="flex items-center gap-2 whitespace-nowrap">
-                    <UserPlus className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                    <span>{t("sidebar.addReviewer")}</span>
-                  </span>
-                </DropdownMenuItem>
+        {activeWs?.is_worktree && (
+          <MenuAction
+            icon={ArrowLeftRight}
+            label={t("topbar.applyToLocal")}
+            onSelect={() => {
+              onClose();
+              orbitActions.openWorktreeHandoffDialog({
+                hostId: host.host_id,
+                workspaceId: activeWs.workspace_id,
+                direction: "worktree_to_local",
+                defaultMode: "apply",
+                sourceCwd: activeWs.cwd,
+              });
+            }}
+          />
+        )}
 
-                <DropdownMenuItem
-                  onSelect={() => {
-                    void orbitActions.summarizeAgent(host.host_id, agent.agent_id);
-                  }}
-                >
-                  <span className="flex items-center gap-2 whitespace-nowrap">
-                    <Sparkles className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                    <span>{t("topbar.summarize")}</span>
-                  </span>
-                </DropdownMenuItem>
-              </DropdownMenuGroup>
+        <DropdownMenuSub>
+          <MenuSubHeader icon={Layers} label={t("sidebar.group")} />
+          <DropdownMenuSubContent>
+            {otherWorkspaces.length > 0 && (
+              <>
+                <DropdownMenuGroup>
+                  <DropdownMenuLabel>{t("sidebar.moveTo")}</DropdownMenuLabel>
+                  {otherWorkspaces.map((ws) => (
+                    <MenuAction
+                      key={ws.workspace_id}
+                      icon={FolderInput}
+                      label={ws.title}
+                      truncate
+                      onSelect={() =>
+                        void orbitActions.moveAgentToWorkspace(host.host_id, agent.agent_id, ws.workspace_id)
+                      }
+                    />
+                  ))}
+                </DropdownMenuGroup>
+                <DropdownMenuSeparator />
+              </>
+            )}
 
-              <DropdownMenuSeparator />
-
-              <DropdownMenuGroup>
-                <DropdownMenuItem
+            <DropdownMenuGroup>
+              {onRequestCreateWorkspace && (
+                <MenuAction
+                  icon={FolderPlus}
+                  label={t("sidebar.newGroup")}
                   onSelect={() => {
                     onClose();
-                    orbitActions.openExportDialog(host.host_id, agent.agent_id);
+                    onRequestCreateWorkspace({ hostId: host.host_id, projectRoot, moveAgentId: agent.agent_id });
                   }}
-                >
-                  <span className="flex items-center gap-2 whitespace-nowrap">
-                    <Download className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                    <span>{t("topbar.export")}</span>
-                  </span>
-                </DropdownMenuItem>
+                />
+              )}
+              {!isCuratedWs && (
+                <MenuAction
+                  icon={Sparkles}
+                  label={t("sidebar.assignAutomatically")}
+                  onSelect={() =>
+                    void orbitActions.organizeProjectWorkspaces(host.host_id, projectRoot, [agent.agent_id], true)
+                  }
+                />
+              )}
+              {isCuratedWs && (
+                <MenuAction
+                  icon={FileText}
+                  label={t("sidebar.groupNotes")}
+                  onSelect={() =>
+                    orbitActions.openWorkspaceBoardTab(host.host_id, agent.workspace_id, activeWs?.title)
+                  }
+                />
+              )}
+            </DropdownMenuGroup>
 
-                <DropdownMenuItem
-                  onSelect={() => {
-                    void orbitActions.copyThread(host.host_id, agent.agent_id);
-                  }}
-                >
-                  <span className="flex items-center gap-2 whitespace-nowrap">
-                    <Copy className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                    <span>{t("topbar.copyTranscript")}</span>
-                  </span>
-                </DropdownMenuItem>
+            {isCuratedWs && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuGroup>
+                  <MenuAction
+                    icon={Inbox}
+                    label={t("sidebar.removeFromGroup")}
+                    onSelect={() =>
+                      void orbitActions.moveAgentToWorkspace(host.host_id, agent.agent_id, null, {
+                        makeUnclassified: true,
+                      })
+                    }
+                  />
+                </DropdownMenuGroup>
+              </>
+            )}
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
 
-                <DropdownMenuItem
-                  onSelect={() => {
-                    void navigator.clipboard.writeText(agent.agent_id).then(() => {
-                      orbitActions.showToast(t("sidebar.copiedId", { id: agent.agent_id }));
-                    });
-                  }}
-                >
-                  <span className="flex items-center gap-2 whitespace-nowrap">
-                    <Hash className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                    <span>{t("sidebar.copyId")}</span>
-                  </span>
-                </DropdownMenuItem>
-              </DropdownMenuGroup>
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
-        </DropdownMenuGroup>
+        <DropdownMenuSub>
+          <MenuSubHeader icon={MoreHorizontal} label={t("common.more")} />
+          <DropdownMenuSubContent>
+            <DropdownMenuGroup>
+              <MenuAction
+                icon={UserPlus}
+                label={t("sidebar.addReviewer")}
+                onSelect={() =>
+                  void orbitActions.spawnWorkspacePeer(
+                    {
+                      host_id: host.host_id,
+                      workspace_id: agent.workspace_id,
+                      cwd: agent.cwd,
+                      provider: altProvider,
+                      mode: "plan",
+                      handle: "reviewer",
+                      initial_prompt: `Join this group alongside @${tabLabel}. Read BOARD.md and inspect recent changes to provide a concise code review.`,
+                    },
+                    { openInSplit: true },
+                  )
+                }
+              />
+              <MenuAction
+                icon={Sparkles}
+                label={t("topbar.summarize")}
+                onSelect={() => void orbitActions.summarizeAgent(host.host_id, agent.agent_id)}
+              />
+            </DropdownMenuGroup>
 
-        <DropdownMenuSeparator />
+            <DropdownMenuSeparator />
 
-        <DropdownMenuGroup>
-          {isSubagentCard(agent) && (
-            <DropdownMenuItem
-              onSelect={() => {
-                void orbitActions.detachAgent(host.host_id, agent.agent_id);
-              }}
-            >
-              <span className="flex items-center gap-2 whitespace-nowrap">
-                <Unlink className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                <span>{t("sidebar.detach")}</span>
-              </span>
-            </DropdownMenuItem>
-          )}
+            <DropdownMenuGroup>
+              <MenuAction
+                icon={Download}
+                label={t("topbar.export")}
+                onSelect={() => {
+                  onClose();
+                  orbitActions.openExportDialog(host.host_id, agent.agent_id);
+                }}
+              />
+              <MenuAction
+                icon={Copy}
+                label={t("topbar.copyTranscript")}
+                onSelect={() => void orbitActions.copyThread(host.host_id, agent.agent_id)}
+              />
+              <MenuAction
+                icon={Hash}
+                label={t("sidebar.copyId")}
+                onSelect={() =>
+                  void navigator.clipboard
+                    .writeText(agent.agent_id)
+                    .then(() => orbitActions.showToast(t("sidebar.copiedId", { id: agent.agent_id })))
+                }
+              />
+            </DropdownMenuGroup>
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+      </DropdownMenuGroup>
 
-          {isRoutedConversationCard(agent) && !isForegroundRunning && (
-            <DropdownMenuItem
-              onSelect={() => {
-                void orbitActions.harvestConversation(host.host_id, agent.agent_id, {
-                  appendToWorkspaceBoard: isCuratedWs,
-                });
-              }}
-            >
-              <span className="flex items-center gap-2 whitespace-nowrap">
-                <Inbox className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                <span>{t("sidebar.reclaimConversation")}</span>
-              </span>
-            </DropdownMenuItem>
-          )}
+      <DropdownMenuSeparator />
 
-          <DropdownMenuItem
-            onSelect={() => orbitActions.archiveThread(host.host_id, agent.agent_id)}
-          >
-            <span className="flex items-center gap-2 whitespace-nowrap">
-              <Archive className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-              <span>{t("common.archive")}</span>
-            </span>
-          </DropdownMenuItem>
-
-          <DropdownMenuItem
-            variant="destructive"
-            onSelect={() => {
-              onClose();
-              onRequestDelete({ host, agent, title: effectiveTitle });
-            }}
-          >
-            <span className="flex items-center gap-2 whitespace-nowrap">
-              <Trash2 className="size-[13.5px] stroke-[1.75]" />
-              <span>{t("common.delete")}</span>
-            </span>
-          </DropdownMenuItem>
-        </DropdownMenuGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
+      <DropdownMenuGroup>
+        {isSubagentCard(agent) && (
+          <MenuAction
+            icon={Unlink}
+            label={t("sidebar.detach")}
+            onSelect={() => void orbitActions.detachAgent(host.host_id, agent.agent_id)}
+          />
+        )}
+        {isRoutedConversationCard(agent) && !isForegroundRunning && (
+          <MenuAction
+            icon={Inbox}
+            label={t("sidebar.reclaimConversation")}
+            onSelect={() =>
+              void orbitActions.harvestConversation(host.host_id, agent.agent_id, {
+                appendToWorkspaceBoard: isCuratedWs,
+              })
+            }
+          />
+        )}
+        <MenuAction
+          icon={Archive}
+          label={t("common.archive")}
+          onSelect={() => orbitActions.archiveThread(host.host_id, agent.agent_id)}
+        />
+        <MenuAction
+          icon={Trash2}
+          label={t("common.delete")}
+          destructive
+          onSelect={() => {
+            onClose();
+            onRequestDelete({ host, agent, title: effectiveTitle });
+          }}
+        />
+      </DropdownMenuGroup>
+    </AnchoredMenu>
   );
 }
 
@@ -609,148 +523,94 @@ export function SharedProjectMenu({
     ).length >= 2;
 
   return (
-    <DropdownMenu
-      key={`${proj.id}:${anchor.left}:${anchor.top}`}
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <DropdownMenuTrigger asChild>
-        <span
-          aria-hidden="true"
-          style={{
-            position: "fixed",
-            left: `${anchor.left}px`,
-            top: `${anchor.top}px`,
-            width: `${anchor.width}px`,
-            height: `${anchor.height}px`,
-            pointerEvents: "none",
+    <AnchoredMenu menuKey={proj.id} anchor={anchor} onClose={onClose}>
+      <DropdownMenuGroup>
+        <MenuAction
+          icon={Pencil}
+          label={t("common.rename")}
+          onSelect={() => {
+            onClose();
+            window.requestAnimationFrame(() => onStartRenameProject(proj));
           }}
         />
-      </DropdownMenuTrigger>
-
-      <DropdownMenuContent align="start" sideOffset={4} finalFocus={false}>
-        <DropdownMenuGroup>
-          <DropdownMenuItem
-            onSelect={() => {
-              onClose();
-              window.requestAnimationFrame(() => onStartRenameProject(proj));
-            }}
-          >
-            <span className="flex items-center gap-2 whitespace-nowrap">
-              <Pencil className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-              <span>{t("common.rename")}</span>
-            </span>
-          </DropdownMenuItem>
-
-          {isLocal && (
-            <DropdownMenuItem
-              onSelect={() => {
-                void orbitIpc.openInEditor("file_manager", proj.primary_cwd, null);
-              }}
-            >
-              <span className="flex items-center gap-2 whitespace-nowrap">
-                <FolderOpen className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                <span>
-                  {isMac
-                    ? t("sidebar.revealInFinder")
-                    : isWindowsDesktop()
-                      ? t("sidebar.revealInExplorer")
-                      : t("sidebar.openFolder")}
-                </span>
-              </span>
-            </DropdownMenuItem>
-          )}
-
-          <DropdownMenuItem
-            onSelect={() => {
-              void navigator.clipboard.writeText(proj.primary_cwd);
-              orbitActions.showToast(t("sidebar.copiedProjectPath"));
-            }}
-          >
-            <span className="flex items-center gap-2 whitespace-nowrap">
-              <Copy className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-              <span>{t("sidebar.copyPath")}</span>
-            </span>
-          </DropdownMenuItem>
-
-          {!isLocal && isDisconnected && (
-            <DropdownMenuItem
-              onSelect={() => {
-                void orbitIpc.connectHost(host.host_id);
-                void orbitIpc.refreshHost(host.host_id);
-              }}
-            >
-              <span className="flex items-center gap-2 whitespace-nowrap">
-                <RefreshCw className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                <span>{t("banner.reconnect")}</span>
-              </span>
-            </DropdownMenuItem>
-          )}
-        </DropdownMenuGroup>
-
-        {(onRequestCreateWorkspace || canAutoGroup) && (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuGroup>
-              {onRequestCreateWorkspace && (
-                <DropdownMenuItem
-                  onSelect={() => {
-                    onClose();
-                    onRequestCreateWorkspace({
-                      projectId: proj.id,
-                      hostId: proj.host_id,
-                      projectRoot: proj.primary_cwd,
-                    });
-                  }}
-                >
-                  <span className="flex items-center gap-2 whitespace-nowrap">
-                    <FolderPlus className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                    <span>{t("sidebar.newThreadGroup")}</span>
-                  </span>
-                </DropdownMenuItem>
-              )}
-
-              {canAutoGroup && (
-                <DropdownMenuItem
-                  onSelect={() => {
-                    void orbitActions.organizeProjectWorkspaces(
-                      proj.host_id,
-                      proj.primary_cwd,
-                      [],
-                      true,
-                    );
-                  }}
-                >
-                  <span className="flex items-center gap-2 whitespace-nowrap">
-                    <Sparkles className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                    <span>{t("sidebar.organizeThreads")}</span>
-                  </span>
-                </DropdownMenuItem>
-              )}
-            </DropdownMenuGroup>
-          </>
+        {isLocal && (
+          <MenuAction
+            icon={FolderOpen}
+            label={
+              isMac
+                ? t("sidebar.revealInFinder")
+                : isWindowsDesktop()
+                  ? t("sidebar.revealInExplorer")
+                  : t("sidebar.openFolder")
+            }
+            onSelect={() => void orbitIpc.openInEditor("file_manager", proj.primary_cwd, null)}
+          />
         )}
-
-        <DropdownMenuSeparator />
-
-        <DropdownMenuGroup>
-          <DropdownMenuItem
-            variant="destructive"
+        <MenuAction
+          icon={Copy}
+          label={t("sidebar.copyPath")}
+          onSelect={() => {
+            void navigator.clipboard.writeText(proj.primary_cwd);
+            orbitActions.showToast(t("sidebar.copiedProjectPath"));
+          }}
+        />
+        {!isLocal && isDisconnected && (
+          <MenuAction
+            icon={RefreshCw}
+            label={t("banner.reconnect")}
             onSelect={() => {
-              onClose();
-              onRequestDelete(proj);
+              void orbitIpc.connectHost(host.host_id);
+              void orbitIpc.refreshHost(host.host_id);
             }}
-          >
-            <span className="flex items-center gap-2 whitespace-nowrap">
-              <Trash2 className="size-[13.5px] stroke-[1.75]" />
-              <span>{t("common.delete")}</span>
-            </span>
-          </DropdownMenuItem>
-        </DropdownMenuGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
+          />
+        )}
+      </DropdownMenuGroup>
+
+      {(onRequestCreateWorkspace || canAutoGroup) && (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            {onRequestCreateWorkspace && (
+              <MenuAction
+                icon={FolderPlus}
+                label={t("sidebar.newThreadGroup")}
+                onSelect={() => {
+                  onClose();
+                  onRequestCreateWorkspace({
+                    projectId: proj.id,
+                    hostId: proj.host_id,
+                    projectRoot: proj.primary_cwd,
+                  });
+                }}
+              />
+            )}
+            {canAutoGroup && (
+              <MenuAction
+                icon={Sparkles}
+                label={t("sidebar.organizeThreads")}
+                onSelect={() =>
+                  void orbitActions.organizeProjectWorkspaces(proj.host_id, proj.primary_cwd, [], true)
+                }
+              />
+            )}
+          </DropdownMenuGroup>
+        </>
+      )}
+
+      <DropdownMenuSeparator />
+
+      <DropdownMenuGroup>
+        <MenuAction
+          icon={Trash2}
+          label={t("common.delete")}
+          destructive
+          onSelect={() => {
+            onClose();
+            onRequestDelete(proj);
+          }}
+        />
+      </DropdownMenuGroup>
+    </AnchoredMenu>
   );
 }
 
@@ -1046,214 +906,149 @@ export function SharedWorkspaceMenu({
   return (
     <>
       {ws && proj && anchor && (
-        <DropdownMenu
-          key={`${ws.workspace_id}:${anchor.left}:${anchor.top}`}
-          open
-          onOpenChange={(open) => {
-            if (!open) onClose();
-          }}
-        >
-          <DropdownMenuTrigger asChild>
-            <span
-              aria-hidden="true"
-              style={{
-                position: "fixed",
-                left: `${anchor.left}px`,
-                top: `${anchor.top}px`,
-                width: `${anchor.width}px`,
-                height: `${anchor.height}px`,
-                pointerEvents: "none",
+        <AnchoredMenu menuKey={ws.workspace_id} anchor={anchor} onClose={onClose}>
+          <DropdownMenuGroup>
+            <MenuAction
+              icon={Plus}
+              label={t("sidebar.groupNewConversation")}
+              onSelect={() => {
+                onClose();
+                orbitActions.startNewThreadDraft(
+                  proj.host_id,
+                  ws.cwd || proj.primary_cwd,
+                  undefined,
+                  undefined,
+                  ws.workspace_id,
+                );
               }}
             />
-          </DropdownMenuTrigger>
-
-          <DropdownMenuContent align="start" sideOffset={4} finalFocus={false}>
-            <DropdownMenuGroup>
-              <DropdownMenuItem
+            <MenuAction
+              icon={Pencil}
+              label={t("common.rename")}
+              onSelect={() => {
+                onClose();
+                window.requestAnimationFrame(() => onStartRenameWorkspace(ws.workspace_id));
+              }}
+            />
+            <MenuAction
+              icon={FileText}
+              label={t("sidebar.groupNotes")}
+              onSelect={() => {
+                onClose();
+                orbitActions.openWorkspaceBoardTab(proj.host_id, ws.workspace_id, ws.title);
+              }}
+            />
+            {hasThreads && (
+              <MenuAction
+                icon={Layers}
+                label={isExpandedInSidebar ? t("nav.collapseToSingleRow") : t("nav.expandMembersInSidebar")}
                 onSelect={() => {
                   onClose();
-                  orbitActions.startNewThreadDraft(
-                    proj.host_id,
-                    ws.cwd || proj.primary_cwd,
-                    undefined,
-                    undefined,
-                    ws.workspace_id,
-                  );
+                  orbitActions.toggleWorkspaceCollapsed(ws.workspace_id);
                 }}
-              >
-                <span className="flex items-center gap-2 whitespace-nowrap">
-                  <Plus className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                  <span>{t("sidebar.groupNewConversation")}</span>
-                </span>
-              </DropdownMenuItem>
-
-              <DropdownMenuItem
-                onSelect={() => {
-                  onClose();
-                  window.requestAnimationFrame(() => onStartRenameWorkspace(ws.workspace_id));
-                }}
-              >
-                <span className="flex items-center gap-2 whitespace-nowrap">
-                  <Pencil className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                  <span>{t("common.rename")}</span>
-                </span>
-              </DropdownMenuItem>
-
-              <DropdownMenuItem
-                onSelect={() => {
-                  onClose();
-                  orbitActions.openWorkspaceBoardTab(proj.host_id, ws.workspace_id, ws.title);
-                }}
-              >
-                <span className="flex items-center gap-2 whitespace-nowrap">
-                  <FileText className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                  <span>{t("sidebar.groupNotes")}</span>
-                </span>
-              </DropdownMenuItem>
-
-              {hasThreads && (
-                <DropdownMenuItem
-                  onSelect={() => {
-                    onClose();
-                    orbitActions.toggleWorkspaceCollapsed(ws.workspace_id);
-                  }}
-                >
-                  <span className="flex items-center gap-2 whitespace-nowrap">
-                    <Layers className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                    <span>
-                      {isExpandedInSidebar
-                        ? t("nav.collapseToSingleRow")
-                        : t("nav.expandMembersInSidebar")}
-                    </span>
-                  </span>
-                </DropdownMenuItem>
-              )}
-            </DropdownMenuGroup>
-
-            {(canHandoff || siblingWorkspaces.length > 0) && (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuGroup>
-                  {canHandoff && (
-                    <DropdownMenuItem
-                      onSelect={() => {
-                        onClose();
-                        orbitActions.openWorktreeHandoffDialog({
-                          hostId: proj.host_id,
-                          workspaceId: ws.workspace_id,
-                          direction: isWorktreeWs ? "worktree_to_local" : "local_to_worktree",
-                          defaultMode: isWorktreeWs ? "apply" : "move",
-                          sourceCwd: wsSummary?.cwd || ws.cwd || proj.primary_cwd,
-                        });
-                      }}
-                    >
-                      <span className="flex items-center gap-2 whitespace-nowrap">
-                        <ArrowLeftRight className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                        <span>
-                          {isWorktreeWs ? t("topbar.applyToLocal") : t("sidebar.moveToWorktree")}
-                        </span>
-                      </span>
-                    </DropdownMenuItem>
-                  )}
-
-                  {siblingWorkspaces.length > 0 && (
-                    <DropdownMenuSub>
-                      <DropdownMenuSubTrigger>
-                        <span className="flex items-center gap-2 whitespace-nowrap">
-                          <GitMerge className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                          <span>{t("sidebar.mergeInto")}</span>
-                        </span>
-                      </DropdownMenuSubTrigger>
-                      <DropdownMenuSubContent>
-                        <DropdownMenuGroup>
-                          {siblingWorkspaces.slice(0, 8).map((other) => (
-                            <DropdownMenuItem
-                              key={other.workspace_id}
-                              onSelect={() => {
-                                onClose();
-                                setPendingConfirm({
-                                  kind: "merge",
-                                  hostId: proj.host_id,
-                                  sourceWorkspaceId: ws.workspace_id,
-                                  sourceTitle: ws.title,
-                                  targetWorkspaceId: other.workspace_id,
-                                  targetTitle: other.title,
-                                  threadCount: activeThreadCount,
-                                });
-                              }}
-                            >
-                              <span className="flex min-w-0 items-center gap-2">
-                                <Layers className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                                <span className="truncate">{other.title}</span>
-                              </span>
-                            </DropdownMenuItem>
-                          ))}
-                        </DropdownMenuGroup>
-                      </DropdownMenuSubContent>
-                    </DropdownMenuSub>
-                  )}
-                </DropdownMenuGroup>
-              </>
+              />
             )}
+          </DropdownMenuGroup>
 
-            <DropdownMenuSeparator />
-
-            <DropdownMenuGroup>
-              {hasThreads ? (
-                <>
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      void orbitActions.archiveWorkspace(proj.host_id, ws.workspace_id, true);
-                    }}
-                  >
-                    <span className="flex items-center gap-2 whitespace-nowrap">
-                      <Inbox className="text-ink-muted size-[13.5px] stroke-[1.75]" />
-                      <span>{t("sidebar.ungroup")}</span>
-                    </span>
-                  </DropdownMenuItem>
-
-                  <DropdownMenuItem
-                    variant="destructive"
+          {(canHandoff || siblingWorkspaces.length > 0) && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuGroup>
+                {canHandoff && (
+                  <MenuAction
+                    icon={ArrowLeftRight}
+                    label={isWorktreeWs ? t("topbar.applyToLocal") : t("sidebar.moveToWorktree")}
                     onSelect={() => {
                       onClose();
-                      setPendingConfirm({
-                        kind: "archive_all",
+                      orbitActions.openWorktreeHandoffDialog({
                         hostId: proj.host_id,
                         workspaceId: ws.workspace_id,
-                        workspaceTitle: ws.title,
-                        threadCount: activeThreadCount,
-                        runningCount: runningThreadCount,
+                        direction: isWorktreeWs ? "worktree_to_local" : "local_to_worktree",
+                        defaultMode: isWorktreeWs ? "apply" : "move",
+                        sourceCwd: wsSummary?.cwd || ws.cwd || proj.primary_cwd,
                       });
                     }}
-                  >
-                    <span className="flex items-center gap-2 whitespace-nowrap">
-                      <Archive className="size-[13.5px] stroke-[1.75]" />
-                      <span>{t("sidebar.archiveAll")}</span>
-                    </span>
-                  </DropdownMenuItem>
-                </>
-              ) : (
-                <DropdownMenuItem
-                  variant="destructive"
+                  />
+                )}
+
+                {siblingWorkspaces.length > 0 && (
+                  <DropdownMenuSub>
+                    <MenuSubHeader icon={GitMerge} label={t("sidebar.mergeInto")} />
+                    <DropdownMenuSubContent>
+                      <DropdownMenuGroup>
+                        {siblingWorkspaces.slice(0, 8).map((other) => (
+                          <MenuAction
+                            key={other.workspace_id}
+                            icon={Layers}
+                            label={other.title}
+                            truncate
+                            onSelect={() => {
+                              onClose();
+                              setPendingConfirm({
+                                kind: "merge",
+                                hostId: proj.host_id,
+                                sourceWorkspaceId: ws.workspace_id,
+                                sourceTitle: ws.title,
+                                targetWorkspaceId: other.workspace_id,
+                                targetTitle: other.title,
+                                threadCount: activeThreadCount,
+                              });
+                            }}
+                          />
+                        ))}
+                      </DropdownMenuGroup>
+                    </DropdownMenuSubContent>
+                  </DropdownMenuSub>
+                )}
+              </DropdownMenuGroup>
+            </>
+          )}
+
+          <DropdownMenuSeparator />
+
+          <DropdownMenuGroup>
+            {hasThreads ? (
+              <>
+                <MenuAction
+                  icon={Inbox}
+                  label={t("sidebar.ungroup")}
+                  onSelect={() => void orbitActions.archiveWorkspace(proj.host_id, ws.workspace_id, true)}
+                />
+                <MenuAction
+                  icon={Archive}
+                  label={t("sidebar.archiveAll")}
+                  destructive
                   onSelect={() => {
                     onClose();
                     setPendingConfirm({
-                      kind: "delete",
+                      kind: "archive_all",
                       hostId: proj.host_id,
                       workspaceId: ws.workspace_id,
                       workspaceTitle: ws.title,
+                      threadCount: activeThreadCount,
+                      runningCount: runningThreadCount,
                     });
                   }}
-                >
-                  <span className="flex items-center gap-2 whitespace-nowrap">
-                    <Trash2 className="size-[13.5px] stroke-[1.75]" />
-                    <span>{t("common.delete")}</span>
-                  </span>
-                </DropdownMenuItem>
-              )}
-            </DropdownMenuGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
+                />
+              </>
+            ) : (
+              <MenuAction
+                icon={Trash2}
+                label={t("common.delete")}
+                destructive
+                onSelect={() => {
+                  onClose();
+                  setPendingConfirm({
+                    kind: "delete",
+                    hostId: proj.host_id,
+                    workspaceId: ws.workspace_id,
+                    workspaceTitle: ws.title,
+                  });
+                }}
+              />
+            )}
+          </DropdownMenuGroup>
+        </AnchoredMenu>
       )}
 
       <ConfirmDialog

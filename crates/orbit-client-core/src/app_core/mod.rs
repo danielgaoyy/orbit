@@ -126,6 +126,8 @@ const KV_MESH_TOKEN_CACHE: &str = "orbit_mesh_token_cache_v1";
 const KV_MESH_OPT_OUT_TOMBSTONES: &str = "orbit_mesh_opt_out_tombstones_v1";
 const MESH_RECONCILE_DEBOUNCE_MS: u64 = 350;
 
+#[macro_use]
+mod rpc_mux;
 mod automation_ops;
 mod composer_ops;
 mod fleet_mesh;
@@ -133,7 +135,6 @@ mod git_review;
 mod inbound;
 mod notifications;
 mod replica_writer;
-mod rpc_mux;
 mod stage_cache;
 mod state;
 mod terminals;

@@ -26,6 +26,7 @@ import {
   ConversationViewport,
 } from "@/components/conversation/conversation-viewport";
 import { MarkdownBlocksView } from "@/components/markdown-blocks";
+import { SidePanelHeader } from "@/components/side-panel/side-panel-primitives";
 import { IconButton } from "@/components/ui/icon-button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import {
@@ -98,6 +99,64 @@ function stepKindIcon(kind: SideQuestionStepKind) {
     default:
       return Wrench;
   }
+}
+
+function SideAttachmentChips({
+  quotes,
+  attachments,
+  onRemoveQuote,
+  onRemoveAttachment,
+  removeLabel,
+  className,
+}: {
+  quotes?: readonly SideQuestionQuote[];
+  attachments?: readonly SideQuestionAttachment[];
+  onRemoveQuote?: (idx: number) => void;
+  onRemoveAttachment?: (idx: number) => void;
+  removeLabel?: string;
+  className?: string;
+}) {
+  if (!quotes?.length && !attachments?.length) return null;
+  const chipClass = cn(
+    "border-border-subtle bg-surface-recessed text-ink-secondary inline-flex items-center gap-1 border py-0.5",
+    onRemoveQuote || onRemoveAttachment ? "rounded-[7px] pr-1 pl-2 text-[11.5px]" : "rounded-[6px] px-2 text-[11px]",
+  );
+  return (
+    <div className={cn("flex flex-wrap items-center gap-1.5", className)}>
+      {quotes?.map((q, idx) => (
+        <span key={`q-${idx}`} title={q.content.slice(0, 240)} className={cn(chipClass, "max-w-[240px]")}>
+          <FileCode2 className="size-3 shrink-0 text-ink-tertiary" />
+          <span className="truncate font-mono">{q.label}</span>
+          {onRemoveQuote && (
+            <button
+              type="button"
+              aria-label={removeLabel}
+              onClick={() => onRemoveQuote(idx)}
+              className="text-ink-muted hover:text-ink-primary inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded"
+            >
+              <X className="size-3" />
+            </button>
+          )}
+        </span>
+      ))}
+      {attachments?.map((att, idx) => (
+        <span key={`a-${idx}`} title={att.path} className={cn(chipClass, "max-w-[220px]")}>
+          <Paperclip className="size-3 shrink-0 text-ink-tertiary" />
+          <span className="truncate">{att.display_name || att.path}</span>
+          {onRemoveAttachment && (
+            <button
+              type="button"
+              aria-label={removeLabel}
+              onClick={() => onRemoveAttachment(idx)}
+              className="text-ink-muted hover:text-ink-primary inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded"
+            >
+              <X className="size-3" />
+            </button>
+          )}
+        </span>
+      ))}
+    </div>
+  );
 }
 
 const SideEntryTrace = memo(function SideEntryTrace({
@@ -546,7 +605,7 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
       />
 
       {/* 32px Semantic Context Header aligned with SubagentTab */}
-      <div className="border-border-subtle flex h-[32px] shrink-0 items-center justify-between gap-2 border-b px-3 text-[11.5px]">
+      <SidePanelHeader height={32} className="border-border-subtle text-[11.5px]">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           <ProviderIcon provider={effectiveProvider} className="size-[13px] shrink-0 opacity-85" />
           <span
@@ -657,7 +716,7 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
             </IconButton>
           )}
         </div>
-      </div>
+      </SidePanelHeader>
 
       {/* Shared Conversation Viewport matching main StreamStage prose & bubbles */}
       <ConversationViewport
@@ -714,30 +773,11 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
                   className="orbit-bubble-enter flex flex-col gap-3.5"
                 >
                   {/* Attached quote / file chips on user prompt */}
-                  {((entry.quotes?.length ?? 0) > 0 || (entry.attachments?.length ?? 0) > 0) && (
-                    <div className="flex flex-wrap justify-end gap-1.5">
-                      {entry.quotes?.map((q, idx) => (
-                        <span
-                          key={`q-${idx}`}
-                          title={q.content.slice(0, 200)}
-                          className="border-border-subtle bg-surface-recessed text-ink-secondary inline-flex max-w-[240px] items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px]"
-                        >
-                          <FileCode2 className="size-3 shrink-0 text-ink-tertiary" />
-                          <span className="truncate font-mono">{q.label}</span>
-                        </span>
-                      ))}
-                      {entry.attachments?.map((att, idx) => (
-                        <span
-                          key={`a-${idx}`}
-                          title={att.path}
-                          className="border-border-subtle bg-surface-recessed text-ink-secondary inline-flex max-w-[220px] items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px]"
-                        >
-                          <Paperclip className="size-3 shrink-0 text-ink-tertiary" />
-                          <span className="truncate">{att.display_name || att.path}</span>
-                        </span>
-                      ))}
-                    </div>
-                  )}
+                  <SideAttachmentChips
+                    quotes={entry.quotes}
+                    attachments={entry.attachments}
+                    className="justify-end"
+                  />
 
                   <ConversationUserBubble text={entry.question} />
 
@@ -880,44 +920,14 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
         placeholder={t("sideQuestion.placeholder", { provider: effectiveProviderLabel })}
         topSlot={
           stagedQuotes.length > 0 || stagedAttachments.length > 0 ? (
-            <div className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1">
-              {stagedQuotes.map((q, idx) => (
-                <span
-                  key={`sq-quote-${idx}`}
-                  title={q.content.slice(0, 240)}
-                  className="border-border-subtle bg-surface-recessed text-ink-secondary inline-flex max-w-[230px] items-center gap-1 rounded-[7px] border py-0.5 pr-1 pl-2 text-[11.5px]"
-                >
-                  <FileCode2 className="size-3 shrink-0 text-ink-tertiary" />
-                  <span className="truncate font-mono">{q.label}</span>
-                  <button
-                    type="button"
-                    aria-label={t("sideQuestion.removeAttachment")}
-                    onClick={() => orbitActions.removeSideQuestionQuote(idx, scope)}
-                    className="text-ink-muted hover:text-ink-primary inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded"
-                  >
-                    <X className="size-3" />
-                  </button>
-                </span>
-              ))}
-              {stagedAttachments.map((att, idx) => (
-                <span
-                  key={`sq-att-${idx}`}
-                  title={att.path}
-                  className="border-border-subtle bg-surface-recessed text-ink-secondary inline-flex max-w-[210px] items-center gap-1 rounded-[7px] border py-0.5 pr-1 pl-2 text-[11.5px]"
-                >
-                  <Paperclip className="size-3 shrink-0 text-ink-tertiary" />
-                  <span className="truncate">{att.display_name || att.path}</span>
-                  <button
-                    type="button"
-                    aria-label={t("sideQuestion.removeAttachment")}
-                    onClick={() => orbitActions.removeSideQuestionAttachment(idx, scope)}
-                    className="text-ink-muted hover:text-ink-primary inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded"
-                  >
-                    <X className="size-3" />
-                  </button>
-                </span>
-              ))}
-            </div>
+            <SideAttachmentChips
+              quotes={stagedQuotes}
+              attachments={stagedAttachments}
+              removeLabel={t("sideQuestion.removeAttachment")}
+              onRemoveQuote={(idx) => orbitActions.removeSideQuestionQuote(idx, scope)}
+              onRemoveAttachment={(idx) => orbitActions.removeSideQuestionAttachment(idx, scope)}
+              className="mb-1.5 px-1"
+            />
           ) : undefined
         }
         leftControlsSlot={

@@ -149,6 +149,35 @@ fn resolve_side_question_backend(
     ))
 }
 
+async fn dispatch_side_question_backend(
+    effective_provider: ProviderKind,
+    executable: PathBuf,
+    cwd: PathBuf,
+    effective_model: Option<String>,
+    prompt: String,
+    delta_tx: mpsc::UnboundedSender<String>,
+    unsupported_ctx: &str,
+) -> Result<String, String> {
+    match effective_provider {
+        ProviderKind::ClaudeCode => {
+            run_claude_side_question(executable, cwd, effective_model, prompt, delta_tx).await
+        }
+        ProviderKind::Codex => {
+            run_codex_side_question(executable, cwd, effective_model, prompt, delta_tx).await
+        }
+        ProviderKind::Antigravity => {
+            run_agy_side_question(executable, cwd, effective_model, prompt, delta_tx).await
+        }
+        ProviderKind::Acp => Err(format!(
+            "{unsupported_ctx} are not supported on generic ACP agents."
+        )),
+        other => Err(format!(
+            "{unsupported_ctx} are not supported on {}",
+            other.display_name()
+        )),
+    }
+}
+
 /// Execute a single non-persistent side question and stream incremental text deltas through `delta_tx`.
 /// Returns the final accumulated Markdown answer.
 pub async fn run_side_question(
@@ -169,27 +198,15 @@ pub async fn run_side_question(
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     };
 
-    let fut = async {
-        match effective_provider {
-            ProviderKind::ClaudeCode => {
-                run_claude_side_question(executable, cwd, effective_model, prompt, delta_tx).await
-            }
-            ProviderKind::Codex => {
-                run_codex_side_question(executable, cwd, effective_model, prompt, delta_tx).await
-            }
-            ProviderKind::Antigravity => {
-                run_agy_side_question(executable, cwd, effective_model, prompt, delta_tx).await
-            }
-            ProviderKind::Acp => Err(
-                "Ephemeral side questions (/btw) are only supported on native Claude Code, Codex, and Antigravity sessions."
-                    .to_string(),
-            ),
-            other => Err(format!(
-                "Side questions are not supported on {}",
-                other.display_name()
-            )),
-        }
-    };
+    let fut = dispatch_side_question_backend(
+        effective_provider,
+        executable,
+        cwd,
+        effective_model,
+        prompt,
+        delta_tx,
+        "Side questions",
+    );
 
     tokio::time::timeout(Duration::from_secs(SIDE_QUESTION_TIMEOUT_SECS), fut)
         .await
@@ -221,28 +238,15 @@ pub async fn run_ephemeral_text_prompt(
     let drain_task = tokio::spawn(async move { while delta_rx.recv().await.is_some() {} });
 
     let bounded_secs = timeout_secs.clamp(5, 180);
-    let fut = async {
-        match effective_provider {
-            ProviderKind::ClaudeCode => {
-                run_claude_side_question(executable, safe_cwd, effective_model, prompt, delta_tx)
-                    .await
-            }
-            ProviderKind::Codex => {
-                run_codex_side_question(executable, safe_cwd, effective_model, prompt, delta_tx)
-                    .await
-            }
-            ProviderKind::Antigravity => {
-                run_agy_side_question(executable, safe_cwd, effective_model, prompt, delta_tx).await
-            }
-            ProviderKind::Acp => {
-                Err("Ephemeral text prompts are not supported on generic ACP agents.".to_string())
-            }
-            other => Err(format!(
-                "Ephemeral text prompts are not supported on {}",
-                other.display_name()
-            )),
-        }
-    };
+    let fut = dispatch_side_question_backend(
+        effective_provider,
+        executable,
+        safe_cwd,
+        effective_model,
+        prompt,
+        delta_tx,
+        "Ephemeral text prompts",
+    );
 
     let result = tokio::time::timeout(Duration::from_secs(bounded_secs), fut)
         .await
@@ -461,39 +465,66 @@ async fn terminate_side_child(
     pgid_guard.disarm();
 }
 
-async fn run_hardened_guardian_spec(
-    spec: HardenedGuardianCommandSpec,
-    prompt: String,
-) -> Result<String, String> {
-    let mut cmd = crate::headless_tokio_command(&spec.executable);
-    cmd.args(&spec.args)
-        .current_dir(&spec.isolated_cwd)
+#[derive(Clone, Copy)]
+enum SideSnapshotMode {
+    FallbackOnly,
+    CodexGuardian,
+    CodexStream,
+}
+
+struct StreamingSideCommand {
+    executable: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    stdin_prompt: Option<String>,
+    strip_orbit_secrets: bool,
+    label: String,
+    snapshot_mode: SideSnapshotMode,
+    prefer_fallback_when_unstreamed: bool,
+    allow_plain_fallback: bool,
+    delta_tx: Option<mpsc::UnboundedSender<String>>,
+}
+
+async fn run_streaming_side_command<FParse>(
+    cfg: StreamingSideCommand,
+    parse_line: FParse,
+) -> Result<String, String>
+where
+    FParse: Fn(&str) -> ParsedSideEvent,
+{
+    let mut cmd = crate::headless_tokio_command(&cfg.executable);
+    cmd.args(&cfg.args)
+        .current_dir(&cfg.cwd)
         .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
+        .stdin(if cfg.stdin_prompt.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure_isolated_process_group(&mut cmd);
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-    // Strip Orbit internal credentials from the isolated classifier child process.
-    for key in [
-        "ORBIT_MCP_TOKEN",
-        "ORBIT_PAIRING_SECRET",
-        "ORBIT_RELAY_TOKEN",
-        "ORBIT_HOOK_ORIGIN_TOKEN",
-    ] {
-        cmd.env_remove(key);
+    if cfg.strip_orbit_secrets {
+        for key in [
+            "ORBIT_MCP_TOKEN",
+            "ORBIT_PAIRING_SECRET",
+            "ORBIT_RELAY_TOKEN",
+            "ORBIT_HOOK_ORIGIN_TOKEN",
+        ] {
+            cmd.env_remove(key);
+        }
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "Failed to spawn hardened {} Guardian classifier: {e}",
-            spec.provider.display_name()
-        )
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {e}", cfg.label))?;
     let mut pgid_guard = ProcessGroupDropGuard::new(child.id());
 
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(prompt) = cfg.stdin_prompt
+        && let Some(mut stdin) = child.stdin.take()
+    {
         let _ = stdin.write_all(prompt.as_bytes()).await;
         let _ = stdin.shutdown().await;
     }
@@ -501,34 +532,41 @@ async fn run_hardened_guardian_spec(
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "Guardian classifier stdout pipe unavailable".to_string())?;
+        .ok_or_else(|| format!("{} stdout pipe unavailable", cfg.label))?;
     let stderr_task = spawn_bounded_stderr_reader(child.stderr.take());
 
     let mut reader = BufReader::new(stdout).lines();
     let mut accumulated = String::new();
+    let mut plain_fallback = String::new();
     let mut streamed_any = false;
     let mut fallback_final: Option<String> = None;
 
     while let Ok(Some(line)) = reader.next_line().await {
+        if cfg.delta_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+            terminate_side_child(&mut child, &mut pgid_guard).await;
+            return Err("Side question cancelled".to_string());
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let parsed = match spec.provider {
-            ProviderKind::ClaudeCode => parse_claude_side_line(trimmed),
-            ProviderKind::Codex => parse_codex_side_line(trimmed),
-            _ => ParsedSideEvent::Ignore,
-        };
-        match parsed {
-            ParsedSideEvent::Delta(chunk) => {
-                if !chunk.is_empty() {
-                    streamed_any = true;
-                    accumulated.push_str(&chunk);
+        match parse_line(trimmed) {
+            ParsedSideEvent::Delta(chunk) if !chunk.is_empty() => {
+                streamed_any = true;
+                accumulated.push_str(&chunk);
+                if let Some(ref tx) = cfg.delta_tx
+                    && tx.send(chunk).is_err()
+                {
+                    terminate_side_child(&mut child, &mut pgid_guard).await;
+                    return Err("Side question cancelled".to_string());
                 }
             }
-            ParsedSideEvent::Snapshot(full) => {
-                if !full.is_empty() {
-                    if spec.provider == ProviderKind::Codex && !streamed_any {
+            ParsedSideEvent::Snapshot(full) if !full.is_empty() => match cfg.snapshot_mode {
+                SideSnapshotMode::FallbackOnly => {
+                    fallback_final = Some(full);
+                }
+                SideSnapshotMode::CodexGuardian => {
+                    if !streamed_any {
                         if let Some(suffix) = full.strip_prefix(&accumulated) {
                             accumulated.push_str(suffix);
                         } else if accumulated.is_empty() {
@@ -540,41 +578,106 @@ async fn run_hardened_guardian_spec(
                         fallback_final = Some(full);
                     }
                 }
+                SideSnapshotMode::CodexStream => {
+                    if !streamed_any {
+                        let emit = if let Some(suffix) = full.strip_prefix(&accumulated) {
+                            (!suffix.is_empty()).then(|| suffix.to_string())
+                        } else if accumulated.is_empty() {
+                            Some(full)
+                        } else {
+                            Some(format!("\n\n{full}"))
+                        };
+                        if let Some(chunk) = emit {
+                            accumulated.push_str(&chunk);
+                            if let Some(ref tx) = cfg.delta_tx
+                                && tx.send(chunk).is_err()
+                            {
+                                terminate_side_child(&mut child, &mut pgid_guard).await;
+                                return Err("Side question cancelled".to_string());
+                            }
+                        }
+                    } else {
+                        fallback_final = Some(full);
+                    }
+                }
+            },
+            ParsedSideEvent::PlainFallback(raw) if cfg.allow_plain_fallback => {
+                plain_fallback.push_str(&raw);
             }
             ParsedSideEvent::Error(msg) => {
                 terminate_side_child(&mut child, &mut pgid_guard).await;
                 return Err(msg);
             }
-            ParsedSideEvent::PlainFallback(_) | ParsedSideEvent::Ignore => {}
+            _ => {}
         }
     }
 
     let status = child
         .wait()
         .await
-        .map_err(|e| format!("Failed awaiting hardened Guardian classifier: {e}"))?;
+        .map_err(|e| format!("Failed awaiting {}: {e}", cfg.label))?;
     pgid_guard.disarm();
     let err_text = stderr_task.await.unwrap_or_default();
 
-    if (accumulated.trim().is_empty()
-        || (!streamed_any && spec.provider == ProviderKind::ClaudeCode))
-        && let Some(final_text) = fallback_final
-    {
-        accumulated = final_text;
+    let need_fallback = if cfg.prefer_fallback_when_unstreamed {
+        !streamed_any || accumulated.trim().is_empty()
+    } else {
+        accumulated.trim().is_empty()
+    };
+    if need_fallback {
+        if let Some(final_text) = fallback_final {
+            accumulated = final_text.clone();
+            if let Some(ref tx) = cfg.delta_tx {
+                let _ = tx.send(final_text);
+            }
+        } else if cfg.allow_plain_fallback && !streamed_any && !plain_fallback.trim().is_empty() {
+            accumulated = plain_fallback.trim().to_string();
+            if let Some(ref tx) = cfg.delta_tx {
+                let _ = tx.send(accumulated.clone());
+            }
+        }
     }
 
     if !status.success() {
         return Err(if err_text.is_empty() {
-            format!(
-                "Hardened {} Guardian classifier exited with status {status}",
-                spec.provider.display_name()
-            )
+            format!("{} exited with status {status}", cfg.label)
         } else {
             err_text
         });
     }
 
     Ok(accumulated)
+}
+
+async fn run_hardened_guardian_spec(
+    spec: HardenedGuardianCommandSpec,
+    prompt: String,
+) -> Result<String, String> {
+    let provider = spec.provider;
+    run_streaming_side_command(
+        StreamingSideCommand {
+            executable: spec.executable,
+            args: spec.args,
+            cwd: spec.isolated_cwd,
+            stdin_prompt: Some(prompt),
+            strip_orbit_secrets: true,
+            label: format!("Hardened {} Guardian classifier", provider.display_name()),
+            snapshot_mode: if provider == ProviderKind::Codex {
+                SideSnapshotMode::CodexGuardian
+            } else {
+                SideSnapshotMode::FallbackOnly
+            },
+            prefer_fallback_when_unstreamed: provider == ProviderKind::ClaudeCode,
+            allow_plain_fallback: false,
+            delta_tx: None,
+        },
+        move |line| match provider {
+            ProviderKind::ClaudeCode => parse_claude_side_line(line),
+            ProviderKind::Codex => parse_codex_side_line(line),
+            _ => ParsedSideEvent::Ignore,
+        },
+    )
+    .await
 }
 
 async fn run_claude_side_question(
@@ -584,8 +687,7 @@ async fn run_claude_side_question(
     prompt: String,
     delta_tx: mpsc::UnboundedSender<String>,
 ) -> Result<String, String> {
-    let mut cmd = crate::headless_tokio_command(executable);
-    cmd.args([
+    let mut args: Vec<String> = [
         "-p",
         "--no-session-persistence",
         "--tools",
@@ -594,94 +696,29 @@ async fn run_claude_side_question(
         "stream-json",
         "--verbose",
         "--include-partial-messages",
-    ]);
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     if let Some(m) = model.as_deref().filter(|s| !s.trim().is_empty()) {
-        cmd.args(["--model", m]);
+        args.extend(["--model".to_string(), m.to_string()]);
     }
-    cmd.current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_isolated_process_group(&mut cmd);
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn Claude side question process: {e}"))?;
-    let mut pgid_guard = ProcessGroupDropGuard::new(child.id());
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Claude stdout pipe unavailable".to_string())?;
-    let stderr_task = spawn_bounded_stderr_reader(child.stderr.take());
-
-    let mut reader = BufReader::new(stdout).lines();
-    let mut accumulated = String::new();
-    let mut streamed_any = false;
-    let mut fallback_final: Option<String> = None;
-
-    while let Ok(Some(line)) = reader.next_line().await {
-        if delta_tx.is_closed() {
-            terminate_side_child(&mut child, &mut pgid_guard).await;
-            return Err("Side question cancelled".to_string());
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match parse_claude_side_line(trimmed) {
-            ParsedSideEvent::Delta(chunk) => {
-                if !chunk.is_empty() {
-                    streamed_any = true;
-                    accumulated.push_str(&chunk);
-                    if delta_tx.send(chunk).is_err() {
-                        terminate_side_child(&mut child, &mut pgid_guard).await;
-                        return Err("Side question cancelled".to_string());
-                    }
-                }
-            }
-            ParsedSideEvent::Snapshot(full) => {
-                if !full.is_empty() {
-                    fallback_final = Some(full);
-                }
-            }
-            ParsedSideEvent::Error(msg) => {
-                terminate_side_child(&mut child, &mut pgid_guard).await;
-                return Err(msg);
-            }
-            ParsedSideEvent::PlainFallback(_) | ParsedSideEvent::Ignore => {}
-        }
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Failed awaiting Claude side question process: {e}"))?;
-    pgid_guard.disarm();
-    let err_text = stderr_task.await.unwrap_or_default();
-
-    if !streamed_any && let Some(final_text) = fallback_final {
-        accumulated = final_text.clone();
-        let _ = delta_tx.send(final_text);
-    }
-
-    if !status.success() {
-        return Err(if err_text.is_empty() {
-            format!("Claude side question exited with status {status}")
-        } else {
-            err_text
-        });
-    }
-
-    Ok(accumulated)
+    run_streaming_side_command(
+        StreamingSideCommand {
+            executable,
+            args,
+            cwd,
+            stdin_prompt: Some(prompt),
+            strip_orbit_secrets: false,
+            label: "Claude side question".to_string(),
+            snapshot_mode: SideSnapshotMode::FallbackOnly,
+            prefer_fallback_when_unstreamed: true,
+            allow_plain_fallback: false,
+            delta_tx: Some(delta_tx),
+        },
+        parse_claude_side_line,
+    )
+    .await
 }
 
 async fn run_codex_side_question(
@@ -691,130 +728,37 @@ async fn run_codex_side_question(
     prompt: String,
     delta_tx: mpsc::UnboundedSender<String>,
 ) -> Result<String, String> {
-    let mut cmd = crate::headless_tokio_command(executable);
-    cmd.args([
+    let mut args: Vec<String> = [
         "exec",
         "--ephemeral",
         "--skip-git-repo-check",
         "--sandbox",
         "read-only",
         "--json",
-    ]);
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     if let Some(m) = model.as_deref().filter(|s| !s.trim().is_empty()) {
-        cmd.args(["--model", m]);
+        args.extend(["--model".to_string(), m.to_string()]);
     }
-    cmd.arg("-")
-        .current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_isolated_process_group(&mut cmd);
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn Codex side question process: {e}"))?;
-    let mut pgid_guard = ProcessGroupDropGuard::new(child.id());
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Codex stdout pipe unavailable".to_string())?;
-    let stderr_task = spawn_bounded_stderr_reader(child.stderr.take());
-
-    let mut reader = BufReader::new(stdout).lines();
-    let mut accumulated = String::new();
-    let mut streamed_any = false;
-    let mut fallback_final: Option<String> = None;
-
-    while let Ok(Some(line)) = reader.next_line().await {
-        if delta_tx.is_closed() {
-            terminate_side_child(&mut child, &mut pgid_guard).await;
-            return Err("Side question cancelled".to_string());
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match parse_codex_side_line(trimmed) {
-            ParsedSideEvent::Delta(chunk) => {
-                if !chunk.is_empty() {
-                    streamed_any = true;
-                    accumulated.push_str(&chunk);
-                    if delta_tx.send(chunk).is_err() {
-                        terminate_side_child(&mut child, &mut pgid_guard).await;
-                        return Err("Side question cancelled".to_string());
-                    }
-                }
-            }
-            ParsedSideEvent::Snapshot(full) => {
-                if !full.is_empty() {
-                    if !streamed_any {
-                        if let Some(suffix) = full.strip_prefix(&accumulated) {
-                            if !suffix.is_empty() {
-                                accumulated.push_str(suffix);
-                                if delta_tx.send(suffix.to_string()).is_err() {
-                                    terminate_side_child(&mut child, &mut pgid_guard).await;
-                                    return Err("Side question cancelled".to_string());
-                                }
-                            }
-                        } else if accumulated.is_empty() {
-                            accumulated = full.clone();
-                            if delta_tx.send(full).is_err() {
-                                terminate_side_child(&mut child, &mut pgid_guard).await;
-                                return Err("Side question cancelled".to_string());
-                            }
-                        } else {
-                            let sep_chunk = format!("\n\n{full}");
-                            accumulated.push_str(&sep_chunk);
-                            if delta_tx.send(sep_chunk).is_err() {
-                                terminate_side_child(&mut child, &mut pgid_guard).await;
-                                return Err("Side question cancelled".to_string());
-                            }
-                        }
-                    } else {
-                        fallback_final = Some(full);
-                    }
-                }
-            }
-            ParsedSideEvent::Error(msg) => {
-                terminate_side_child(&mut child, &mut pgid_guard).await;
-                return Err(msg);
-            }
-            ParsedSideEvent::PlainFallback(_) | ParsedSideEvent::Ignore => {}
-        }
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Failed awaiting Codex side question process: {e}"))?;
-    pgid_guard.disarm();
-    let err_text = stderr_task.await.unwrap_or_default();
-
-    if accumulated.trim().is_empty()
-        && let Some(final_text) = fallback_final
-    {
-        accumulated = final_text.clone();
-        let _ = delta_tx.send(final_text);
-    }
-
-    if !status.success() {
-        return Err(if err_text.is_empty() {
-            format!("Codex side question exited with status {status}")
-        } else {
-            err_text
-        });
-    }
-
-    Ok(accumulated)
+    args.push("-".to_string());
+    run_streaming_side_command(
+        StreamingSideCommand {
+            executable,
+            args,
+            cwd,
+            stdin_prompt: Some(prompt),
+            strip_orbit_secrets: false,
+            label: "Codex side question".to_string(),
+            snapshot_mode: SideSnapshotMode::CodexStream,
+            prefer_fallback_when_unstreamed: false,
+            allow_plain_fallback: false,
+            delta_tx: Some(delta_tx),
+        },
+        parse_codex_side_line,
+    )
+    .await
 }
 
 async fn run_agy_side_question(
@@ -825,8 +769,7 @@ async fn run_agy_side_question(
     delta_tx: mpsc::UnboundedSender<String>,
 ) -> Result<String, String> {
     let bounded_prompt = truncate_utf8_bytes(&prompt, MAX_AGY_ARGV_BYTES);
-    let mut cmd = crate::headless_tokio_command(executable);
-    cmd.args([
+    let mut args: Vec<String> = [
         "--print",
         &bounded_prompt,
         "--output-format",
@@ -834,98 +777,29 @@ async fn run_agy_side_question(
         "--disable-slash-commands",
         "--print-timeout",
         "85s",
-    ]);
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     if let Some(m) = model.as_deref().filter(|s| !s.trim().is_empty()) {
-        cmd.args(["--model", m]);
+        args.extend(["--model".to_string(), m.to_string()]);
     }
-    cmd.current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_isolated_process_group(&mut cmd);
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn Antigravity side question process: {e}"))?;
-    let mut pgid_guard = ProcessGroupDropGuard::new(child.id());
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Antigravity stdout pipe unavailable".to_string())?;
-    let stderr_task = spawn_bounded_stderr_reader(child.stderr.take());
-
-    let mut reader = BufReader::new(stdout).lines();
-    let mut accumulated = String::new();
-    let mut plain_fallback = String::new();
-    let mut streamed_json_any = false;
-    let mut fallback_final: Option<String> = None;
-
-    while let Ok(Some(line)) = reader.next_line().await {
-        if delta_tx.is_closed() {
-            terminate_side_child(&mut child, &mut pgid_guard).await;
-            return Err("Side question cancelled".to_string());
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match parse_agy_side_line(trimmed) {
-            ParsedSideEvent::Delta(chunk) => {
-                if !chunk.is_empty() {
-                    streamed_json_any = true;
-                    accumulated.push_str(&chunk);
-                    if delta_tx.send(chunk).is_err() {
-                        terminate_side_child(&mut child, &mut pgid_guard).await;
-                        return Err("Side question cancelled".to_string());
-                    }
-                }
-            }
-            ParsedSideEvent::Snapshot(full) => {
-                if !full.is_empty() {
-                    fallback_final = Some(full);
-                }
-            }
-            ParsedSideEvent::PlainFallback(raw) => {
-                plain_fallback.push_str(&raw);
-            }
-            ParsedSideEvent::Error(msg) => {
-                terminate_side_child(&mut child, &mut pgid_guard).await;
-                return Err(msg);
-            }
-            ParsedSideEvent::Ignore => {}
-        }
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Failed awaiting Antigravity side question process: {e}"))?;
-    pgid_guard.disarm();
-    let err_text = stderr_task.await.unwrap_or_default();
-
-    if !streamed_json_any {
-        if let Some(final_text) = fallback_final {
-            accumulated = final_text.clone();
-            let _ = delta_tx.send(final_text);
-        } else if !plain_fallback.trim().is_empty() {
-            accumulated = plain_fallback.trim().to_string();
-            let _ = delta_tx.send(accumulated.clone());
-        }
-    }
-
-    if !status.success() {
-        return Err(if err_text.is_empty() {
-            format!("Antigravity side question exited with status {status}")
-        } else {
-            err_text
-        });
-    }
-
-    Ok(accumulated)
+    run_streaming_side_command(
+        StreamingSideCommand {
+            executable,
+            args,
+            cwd,
+            stdin_prompt: None,
+            strip_orbit_secrets: false,
+            label: "Antigravity side question".to_string(),
+            snapshot_mode: SideSnapshotMode::FallbackOnly,
+            prefer_fallback_when_unstreamed: true,
+            allow_plain_fallback: true,
+            delta_tx: Some(delta_tx),
+        },
+        parse_agy_side_line,
+    )
+    .await
 }
 
 #[derive(Debug, PartialEq, Eq)]

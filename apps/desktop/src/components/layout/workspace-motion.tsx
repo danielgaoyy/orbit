@@ -12,6 +12,7 @@ import {
 } from "react";
 
 import { isMacDesktop } from "@/lib/orbit-ipc";
+import { prefersReducedMotion } from "@/lib/utils";
 import {
   OVERVIEW_DOCK_ENTER_CENTER_PX,
   OVERVIEW_DOCK_MIN_CENTER_PX,
@@ -446,10 +447,6 @@ export function WorkspaceMotionProvider({ children }: { children: ReactNode }) {
     setCommittedSig(toggleSig);
     setCommittedFlags(nextFlags);
 
-    const prefersReducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-
     const nextTarget = snapshotTupleFor(currentV, nextFlags);
     const prevFrom =
       phase === "playing"
@@ -483,7 +480,7 @@ export function WorkspaceMotionProvider({ children }: { children: ReactNode }) {
       shouldRightOpen === prevFlags.shouldRightOpen;
     const scopeSwitched = sidePanelScopeSwitchNonce !== prevFlags.scopeSwitchNonce;
 
-    if (prefersReducedMotion || isResizing || onlyViewPresenceChanged || scopeSwitched) {
+    if (prefersReducedMotion() || isResizing || onlyViewPresenceChanged || scopeSwitched) {
       setPhase("idle");
     } else if (
       phase === "playing" &&

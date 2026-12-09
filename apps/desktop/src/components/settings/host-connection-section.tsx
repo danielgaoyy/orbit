@@ -1,16 +1,5 @@
 import { memo, useEffect, useState } from "react";
-import {
-  ArrowUpCircle,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Cloud,
-  Copy,
-  QrCode,
-  Radio,
-  RefreshCw,
-  Trash2,
-} from "lucide-react";
+import { ArrowUpCircle, Check, ChevronDown, ChevronRight, Cloud, Copy, QrCode, Radio, RefreshCw, Trash2 } from "lucide-react";
 import { PairingQrCard, PairingQrDialog } from "@/components/modals/pairing-qr-dialog";
 import { ConnectedHostMesh } from "@/components/settings/connected-host-mesh";
 import {
@@ -39,16 +28,11 @@ type PendingRelayConfirm =
   | { kind: "deploy_ssh"; ssh: SshHostItem }
   | { kind: "deploy_cf"; ssh: SshHostItem; publicHostname?: string; tunnelToken?: string };
 
-function redactRelayForDisplay(url: string): string {
-  return url
-    .replace(/([?&])ft=[^&#]*/gi, "$1ft=***")
-    .replace(/([?&])token=[^&#]*/gi, "$1token=***");
-}
+const redactRelayForDisplay = (url: string) =>
+  url.replace(/([?&])ft=[^&#]*/gi, "$1ft=***").replace(/([?&])token=[^&#]*/gi, "$1token=***");
 
 export const HostConnectionSection = memo(function HostConnectionSection({
-  hostId,
-  onRemoved,
-  inlinePairing,
+  hostId, onRemoved, inlinePairing,
 }: {
   hostId: string;
   onRemoved: () => void;
@@ -87,24 +71,16 @@ export const HostConnectionSection = memo(function HostConnectionSection({
     setPairingQrOpen(false);
   }, [host?.host_id, host?.relay_url]);
 
-  useEffect(() => {
-    setRelayConfirmOpen(false);
-    setPendingRelayConfirm(null);
-  }, [host?.host_id]);
+  useEffect(() => { setRelayConfirmOpen(false); setPendingRelayConfirm(null); }, [host?.host_id]);
 
   if (!host) return null;
 
   const isLocal = isLocalHostCard(host);
   const relayDirty = relayInput.trim() !== (host.relay_url ?? "").trim();
-
-  const openRelayConfirm = (action: PendingRelayConfirm) => {
-    setPendingRelayConfirm(action);
-    setRelayConfirmOpen(true);
-  };
+  const openRelayConfirm = (action: PendingRelayConfirm) => { setPendingRelayConfirm(action); setRelayConfirmOpen(true); };
 
   const copyValue = async (field: string, value: string) => {
-    const ok = await copyFeedback(value, field);
-    if (!ok) orbitActions.showToast(t("common.copyFailed"));
+    if (!(await copyFeedback(value, field))) orbitActions.showToast(t("common.copyFailed"));
   };
 
   const handleSaveRelay = async (clear = false) => {
@@ -115,10 +91,7 @@ export const HostConnectionSection = memo(function HostConnectionSection({
   };
 
   const handleRequestSaveRelay = () => {
-    if (!relayInput.trim() && host.relay_url) {
-      openRelayConfirm({ kind: "clear" });
-      return;
-    }
+    if (!relayInput.trim() && host.relay_url) return openRelayConfirm({ kind: "clear" });
     void handleSaveRelay(false).catch((err) => setRelayStatusMsg(String(err)));
   };
 
@@ -128,8 +101,9 @@ export const HostConnectionSection = memo(function HostConnectionSection({
     setSharingRelay(true);
     try {
       const count = await orbitActions.applyRelayToAllHosts(val);
-      setRelayStatusMsg(t("settings.fleetRelayShared", { count }));
-      orbitActions.showToast(t("settings.fleetRelayShared", { count }));
+      const msg = t("settings.fleetRelayShared", { count });
+      setRelayStatusMsg(msg);
+      orbitActions.showToast(msg);
     } catch (err) {
       setRelayStatusMsg(String(err));
       throw err;
@@ -154,57 +128,48 @@ export const HostConnectionSection = memo(function HostConnectionSection({
     }
   };
 
-  const handleDeploySshRelay = (ssh: SshHostItem) =>
-    runRelayProvision(ssh.alias, t("settings.fleetRelayDeploying", { host: ssh.alias }), () =>
-      orbitIpc.provisionSshRelay({
-        targetHostId: host.host_id,
-        sshAlias: ssh.alias,
-        fallbackHostname: ssh.host_name,
-        relayPort: 7878,
-        applyToAllHosts: true,
-      }),
-    );
-
-  const handleDeployCfRelay = (ssh: SshHostItem, publicHostname?: string, tunnelToken?: string) =>
-    runRelayProvision(ssh.alias, t("settings.fleetCfDeploying", { host: ssh.alias }), () =>
-      orbitIpc.provisionCloudflareTunnelRelay({
-        targetHostId: host.host_id,
-        sshAlias: ssh.alias,
-        relayPort: 7878,
-        publicHostname: publicHostname?.trim() || null,
-        tunnelToken: tunnelToken?.trim() || null,
-        applyToAllHosts: true,
-      }),
-    );
-
   const upgrading = upgradeState?.status === "upgrading";
-  const isFleetBusy =
-    fleetUpdate.phase === "checking" ||
-    fleetUpdate.phase === "upgrading_hosts" ||
-    fleetUpdate.phase === "upgrading_desktop";
+  const isFleetBusy = fleetUpdate.phase === "checking" || fleetUpdate.phase === "upgrading_hosts" || fleetUpdate.phase === "upgrading_desktop";
   const targetVersion = resolveFleetTargetVersion(appVersion, releaseUpdateInfo);
   const normDaemon = normalizeSemver(host.daemon_version);
-  const isDaemonOutdated = Boolean(
-    targetVersion && normDaemon && compareSemver(normDaemon, targetVersion) < 0,
-  );
+  const isDaemonOutdated = Boolean(targetVersion && normDaemon && compareSemver(normDaemon, targetVersion) < 0);
 
-  const handleUpgradeDaemon = async () => {
-    await orbitActions.upgradeHostDaemon(host.host_id, {
-      force: true,
-      targetVersion,
-    });
-  };
-
-  const handleRemoveHost = async () => {
-    await orbitIpc.removeHost(host.host_id);
-    await orbitActions.reloadFleetAndHosts();
-    onRemoved();
-    orbitActions.showToast(t("settings.fleetRemoved", { host: host.display_name }));
-  };
+  const relayDialogProps = (() => {
+    if (!pendingRelayConfirm) return { title: "", confirmLabel: "" };
+    switch (pendingRelayConfirm.kind) {
+      case "clear":
+        return {
+          title: t("settings.fleetClearRelayConfirm", { host: host.display_name }),
+          description: t("settings.fleetClearRelayDesc"),
+          detail: host.relay_url ? redactRelayForDisplay(host.relay_url) : undefined,
+          confirmLabel: t("settings.fleetClearRelay"),
+        };
+      case "share_all":
+        return {
+          title: t("settings.fleetOverwriteRelayConfirm", { count: hostCount }),
+          description: t("settings.fleetOverwriteRelayDesc"),
+          detail: redactRelayForDisplay(pendingRelayConfirm.relayUrl),
+          confirmLabel: t("settings.fleetOverwriteRelay"),
+        };
+      case "deploy_ssh":
+        return {
+          title: t("settings.fleetDeployRelayConfirm", { host: pendingRelayConfirm.ssh.alias }),
+          description: t("settings.fleetDeployRelayDesc", { count: hostCount }),
+          detail: `${pendingRelayConfirm.ssh.alias} (${pendingRelayConfirm.ssh.display_target})`,
+          confirmLabel: t("settings.fleetDeployReplace"),
+        };
+      case "deploy_cf":
+        return {
+          title: t("settings.deployCfConfirmTitle", { alias: pendingRelayConfirm.ssh.alias }),
+          description: t("settings.deployCfConfirmDesc", { alias: pendingRelayConfirm.ssh.alias, count: hostCount }),
+          detail: `${pendingRelayConfirm.ssh.alias} (${pendingRelayConfirm.ssh.display_target})`,
+          confirmLabel: t("settings.fleetDeployReplace"),
+        };
+    }
+  })();
 
   return (
     <div className="flex flex-col gap-6">
-      {/* Status, Service & Mobile Pairing */}
       <SettingGroup title={inlinePairing ? host.display_name : t("settings.groupStatus")}>
         <SettingCard>
           <SettingRow
@@ -215,11 +180,9 @@ export const HostConnectionSection = memo(function HostConnectionSection({
               </span>
             }
             description={
-              isLocal
-                ? t("settings.runningLocally")
-                : host.ssh_alias
-                  ? t("settings.connectedViaSsh", { alias: host.ssh_alias })
-                  : t("settings.remoteOrbitDaemon")
+              isLocal ? t("settings.runningLocally")
+                : host.ssh_alias ? t("settings.connectedViaSsh", { alias: host.ssh_alias })
+                : t("settings.remoteOrbitDaemon")
             }
           >
             <Button
@@ -227,10 +190,7 @@ export const HostConnectionSection = memo(function HostConnectionSection({
               variant="outline"
               size="sm"
               onClick={() => {
-                void orbitIpc
-                  .connectHost(host.host_id)
-                  .then(() => orbitIpc.refreshHost(host.host_id))
-                  .catch((err) => orbitActions.showToast(String(err)));
+                void orbitIpc.connectHost(host.host_id).then(() => orbitIpc.refreshHost(host.host_id)).catch((err) => orbitActions.showToast(String(err)));
                 orbitActions.showToast(t("settings.reconnectingHost", { host: host.display_name }));
               }}
               className="text-[13px]"
@@ -242,18 +202,13 @@ export const HostConnectionSection = memo(function HostConnectionSection({
 
           <SettingRow
             settingId="settings.hostService"
-            title={isLocal ? t("settings.localService") : t("settings.hostService")}
+            title={t(isLocal ? "settings.localService" : "settings.hostService")}
             description={
               normDaemon
                 ? isDaemonOutdated && targetVersion
-                  ? t("settings.runningVersionOutdated", {
-                      current: normDaemon,
-                      target: targetVersion,
-                    })
+                  ? t("settings.runningVersionOutdated", { current: normDaemon, target: targetVersion })
                   : t("settings.runningVersionCurrent", { current: normDaemon })
-                : isLocal
-                  ? t("settings.localServiceDesc")
-                  : t("settings.hostServiceDesc")
+                : t(isLocal ? "settings.localServiceDesc" : "settings.hostServiceDesc")
             }
           >
             <Button
@@ -261,50 +216,21 @@ export const HostConnectionSection = memo(function HostConnectionSection({
               variant="outline"
               size="sm"
               disabled={upgrading || isFleetBusy}
-              onClick={() => void handleUpgradeDaemon()}
+              onClick={() => void orbitActions.upgradeHostDaemon(host.host_id, { force: true, targetVersion })}
               className="text-[13px]"
             >
-              {upgrading ? (
-                <OrbitSpinner size={13} />
-              ) : isDaemonOutdated ? (
-                <ArrowUpCircle className="size-[13px]" />
-              ) : (
-                <RefreshCw className="size-[13px]" />
-              )}
-              <span>
-                {upgrading
-                  ? t("common.updating")
-                  : isDaemonOutdated
-                    ? t("common.update")
-                    : isLocal
-                      ? t("settings.restart")
-                      : t("common.update")}
-              </span>
+              {upgrading ? <OrbitSpinner size={13} /> : isDaemonOutdated ? <ArrowUpCircle className="size-[13px]" /> : <RefreshCw className="size-[13px]" />}
+              <span>{t(upgrading ? "common.updating" : isDaemonOutdated ? "common.update" : isLocal ? "settings.restart" : "common.update")}</span>
             </Button>
           </SettingRow>
 
           {inlinePairing ? (
             <div data-setting-id="settings.mobilePairing">
-              <PairingQrCard
-                layout="inline"
-                hostId={hostId}
-                hostName={host.display_name}
-                title={t("settings.mobilePairing")}
-                description={t("settings.pairingQrDesc", { host: host.display_name })}
-              />
+              <PairingQrCard layout="inline" hostId={hostId} hostName={host.display_name} title={t("settings.mobilePairing")} description={t("settings.pairingQrDesc", { host: host.display_name })} />
             </div>
           ) : (
-            <SettingRow
-              settingId="settings.mobilePairing"
-              title={t("settings.mobilePairing")}
-              description={t("settings.pairingQrDesc", { host: host.display_name })}
-            >
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setPairingQrOpen(true)}
-                className="text-[13px]"
-              >
+            <SettingRow settingId="settings.mobilePairing" title={t("settings.mobilePairing")} description={t("settings.pairingQrDesc", { host: host.display_name })}>
+              <Button variant="outline" size="sm" onClick={() => setPairingQrOpen(true)} className="text-[13px]">
                 <QrCode className="size-[13px]" />
                 <span>{t("settings.showQr")}</span>
               </Button>
@@ -315,55 +241,33 @@ export const HostConnectionSection = memo(function HostConnectionSection({
 
       <ConnectedHostMesh hostId={hostId} />
 
-      {/* Identity & Advanced Network Disclosures */}
       <div className="flex flex-col gap-3">
         <SettingDisclosureCard
           title={t("settings.fleetHostIdentity")}
-          meta={
-            <Badge variant="secondary" className="max-w-[180px] truncate font-mono tabular-nums">
-              {host.host_id}
-            </Badge>
-          }
+          meta={<Badge variant="secondary" className="max-w-[180px] truncate font-mono tabular-nums">{host.host_id}</Badge>}
           contentClassName="divide-border-subtle divide-y"
         >
-          <div className="flex items-center justify-between gap-4 px-4 py-2 text-[13px]">
-            <span className="text-ink-muted shrink-0">{t("settings.fleetHostId")}</span>
-            <button
-              type="button"
-              onClick={() => void copyValue("id", host.host_id)}
-              className="selectable-text text-ink-primary hover:bg-surface-recessed inline-flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1 font-mono text-[13px] transition-colors"
-            >
-              <span className="truncate">{host.host_id}</span>
-              {copiedField === "id" ? (
-                <Check className="text-signal-success size-[13px] shrink-0" />
+          {[
+            { key: "id", label: t("settings.fleetHostId"), display: host.host_id, copyable: host.host_id },
+            { key: "pubkey", label: t("settings.fleetPublicKey"), display: `${host.daemon_pubkey_b64.slice(0, 26)}…`, copyable: host.daemon_pubkey_b64 },
+            { key: "endpoints", label: t("settings.fleetEndpoints"), display: host.direct_endpoints.join(", ") || "—", copyable: null },
+          ].map((row) => (
+            <div key={row.key} className="flex items-center justify-between gap-4 px-4 py-2 text-[13px]">
+              <span className="text-ink-muted shrink-0">{row.label}</span>
+              {row.copyable ? (
+                <button
+                  type="button"
+                  onClick={() => void copyValue(row.key, row.copyable)}
+                  className="selectable-text text-ink-primary hover:bg-surface-recessed inline-flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1 font-mono text-[13px] transition-colors"
+                >
+                  <span className="truncate">{row.display}</span>
+                  {copiedField === row.key ? <Check className="text-signal-success size-[13px] shrink-0" /> : <Copy className="text-ink-muted size-[13px] shrink-0 opacity-70" />}
+                </button>
               ) : (
-                <Copy className="text-ink-muted size-[13px] shrink-0 opacity-70" />
+                <span className="selectable-text text-ink-secondary truncate px-2 py-1 font-mono text-[13px]">{row.display}</span>
               )}
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between gap-4 px-4 py-2 text-[13px]">
-            <span className="text-ink-muted shrink-0">{t("settings.fleetPublicKey")}</span>
-            <button
-              type="button"
-              onClick={() => void copyValue("pubkey", host.daemon_pubkey_b64)}
-              className="selectable-text text-ink-primary hover:bg-surface-recessed inline-flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1 font-mono text-[13px] transition-colors"
-            >
-              <span className="truncate">{host.daemon_pubkey_b64.slice(0, 26)}…</span>
-              {copiedField === "pubkey" ? (
-                <Check className="text-signal-success size-[13px] shrink-0" />
-              ) : (
-                <Copy className="text-ink-muted size-[13px] shrink-0 opacity-70" />
-              )}
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between gap-4 px-4 py-2 text-[13px]">
-            <span className="text-ink-muted shrink-0">{t("settings.fleetEndpoints")}</span>
-            <span className="selectable-text text-ink-secondary truncate px-2 py-1 font-mono text-[13px]">
-              {host.direct_endpoints.join(", ") || "—"}
-            </span>
-          </div>
+            </div>
+          ))}
         </SettingDisclosureCard>
 
         <SettingDisclosureCard
@@ -373,60 +277,31 @@ export const HostConnectionSection = memo(function HostConnectionSection({
           title={t("settings.advancedRelayTitle")}
           meta={
             <Badge variant="secondary" className="max-w-[220px] truncate font-mono">
-              {host.relay_url
-                ? redactRelayForDisplay(host.relay_url)
-                : t("settings.advancedRelayAutoBadge")}
+              {host.relay_url ? redactRelayForDisplay(host.relay_url) : t("settings.advancedRelayAutoBadge")}
             </Badge>
           }
           contentClassName="flex flex-col gap-3 px-4 py-3"
         >
-          <p className="text-ink-secondary text-[13px] leading-[1.45]">
-            {t("settings.advancedRelayDesc")}
-          </p>
-
+          <p className="text-ink-secondary text-[13px] leading-[1.45]">{t("settings.advancedRelayDesc")}</p>
           <div className="flex flex-wrap items-center gap-2">
             <Input
               type="text"
               value={relayInput}
               onChange={(e) => setRelayInput(e.target.value)}
               {...ime.compositionProps}
-              onKeyDown={(e) => {
-                if (ime.shouldIgnoreKeyDown(e)) return;
-                if (e.key === "Enter" && relayDirty) handleRequestSaveRelay();
-              }}
+              onKeyDown={(e) => { if (!ime.shouldIgnoreKeyDown(e) && e.key === "Enter" && relayDirty) handleRequestSaveRelay(); }}
               placeholder="wss://relay.example.com"
               className="h-[30px] min-w-[200px] flex-1 px-3 font-mono text-[13px]"
             />
-            <Button
-              type="button"
-              size="sm"
-              disabled={!relayDirty}
-              onClick={handleRequestSaveRelay}
-              className="text-[13px]"
-            >
-              {t("settings.fleetSave")}
-            </Button>
+            <Button type="button" size="sm" disabled={!relayDirty} onClick={handleRequestSaveRelay} className="text-[13px]">{t("settings.fleetSave")}</Button>
             {hostCount > 1 && relayInput.trim() && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={sharingRelay}
-                onClick={() => openRelayConfirm({ kind: "share_all", relayUrl: relayInput.trim() })}
-                className="text-[13px]"
-              >
+              <Button type="button" variant="outline" size="sm" disabled={sharingRelay} onClick={() => openRelayConfirm({ kind: "share_all", relayUrl: relayInput.trim() })} className="text-[13px]">
                 {sharingRelay && <OrbitSpinner size={13} />}
                 <span>{t("settings.fleetShareRelay")}</span>
               </Button>
             )}
             {host.relay_url && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => openRelayConfirm({ kind: "clear" })}
-                className="text-[13px]"
-              >
+              <Button type="button" variant="outline" size="sm" onClick={() => openRelayConfirm({ kind: "clear" })} className="text-[13px]">
                 {t("settings.fleetClear")}
               </Button>
             )}
@@ -439,103 +314,40 @@ export const HostConnectionSection = memo(function HostConnectionSection({
                 onClick={() => setShowSshDeploy((v) => !v)}
                 className="text-ink-secondary hover:text-ink-primary inline-flex w-fit cursor-pointer items-center gap-2 text-[13px] font-medium transition-colors"
               >
-                {showSshDeploy ? (
-                  <ChevronDown className="size-[13px]" />
-                ) : (
-                  <ChevronRight className="size-[13px]" />
-                )}
+                {showSshDeploy ? <ChevronDown className="size-[13px]" /> : <ChevronRight className="size-[13px]" />}
                 <span>{t("settings.fleetDeploySsh")}</span>
               </button>
-
               {showSshDeploy && (
                 <div className="flex flex-col gap-2 pt-1">
                   <div className="orbit-native-scroll border-border-subtle bg-surface-recessed/40 divide-border-subtle max-h-48 divide-y overflow-y-auto overscroll-contain rounded-[10px] border">
                     {sshHosts.map((s) => (
-                      <div
-                        key={s.alias}
-                        className="flex items-center justify-between gap-2 px-3 py-2 text-[13px]"
-                      >
+                      <div key={s.alias} className="flex items-center justify-between gap-2 px-3 py-2 text-[13px]">
                         <div className="min-w-0 truncate">
                           <span className="text-ink-primary font-medium">{s.alias}</span>
-                          <span className="selectable-text text-ink-muted ml-2 font-mono text-[11px]">
-                            {s.display_target}
-                          </span>
+                          <span className="selectable-text text-ink-muted ml-2 font-mono text-[11px]">{s.display_target}</span>
                         </div>
                         <div className="flex shrink-0 items-center gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="xs"
-                            disabled={deployingSsh !== null}
-                            onClick={() =>
-                              openRelayConfirm({
-                                kind: "deploy_cf",
-                                ssh: s,
-                                publicHostname: cfHostname.trim() || undefined,
-                                tunnelToken: cfTunnelToken.trim() || undefined,
-                              })
-                            }
-                            className="shrink-0 gap-2 text-[11px]"
-                          >
-                            {deployingSsh === s.alias ? (
-                              <OrbitSpinner size={12} />
-                            ) : (
-                              <Cloud className="size-[12px]" />
-                            )}
+                          <Button type="button" variant="outline" size="xs" disabled={deployingSsh !== null} onClick={() => openRelayConfirm({ kind: "deploy_cf", ssh: s, publicHostname: cfHostname.trim() || undefined, tunnelToken: cfTunnelToken.trim() || undefined })} className="shrink-0 gap-2 text-[11px]">
+                            {deployingSsh === s.alias ? <OrbitSpinner size={12} /> : <Cloud className="size-[12px]" />}
                             <span>{t("settings.deployCloudflareShort")}</span>
                           </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="xs"
-                            disabled={deployingSsh !== null}
-                            onClick={() => openRelayConfirm({ kind: "deploy_ssh", ssh: s })}
-                            className="shrink-0 gap-2 text-[11px]"
-                          >
-                            {deployingSsh === s.alias ? (
-                              <OrbitSpinner size={12} />
-                            ) : (
-                              <Radio className="size-[12px]" />
-                            )}
+                          <Button type="button" variant="outline" size="xs" disabled={deployingSsh !== null} onClick={() => openRelayConfirm({ kind: "deploy_ssh", ssh: s })} className="shrink-0 gap-2 text-[11px]">
+                            {deployingSsh === s.alias ? <OrbitSpinner size={12} /> : <Radio className="size-[12px]" />}
                             <span>{t("settings.fleetDeploy")}</span>
                           </Button>
                         </div>
                       </div>
                     ))}
                   </div>
-
                   <div className="flex flex-col gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowCfCustom((v) => !v)}
-                      className="text-ink-muted hover:text-ink-primary inline-flex w-fit cursor-pointer items-center gap-1 text-[11px] font-medium transition-colors"
-                    >
-                      {showCfCustom ? (
-                        <ChevronDown className="size-[12px]" />
-                      ) : (
-                        <ChevronRight className="size-[12px]" />
-                      )}
+                    <button type="button" onClick={() => setShowCfCustom((v) => !v)} className="text-ink-muted hover:text-ink-primary inline-flex w-fit cursor-pointer items-center gap-1 text-[11px] font-medium transition-colors">
+                      {showCfCustom ? <ChevronDown className="size-[12px]" /> : <ChevronRight className="size-[12px]" />}
                       <span>{t("settings.deployCfCustomToggle")}</span>
                     </button>
-
                     {showCfCustom && (
                       <div className="grid gap-2 sm:grid-cols-2">
-                        <Input
-                          type="text"
-                          value={cfHostname}
-                          onChange={(e) => setCfHostname(e.target.value)}
-                          {...ime.compositionProps}
-                          placeholder={t("settings.deployCfHostnamePlaceholder")}
-                          className="h-[30px] px-3 font-mono text-[13px]"
-                        />
-                        <Input
-                          type="password"
-                          value={cfTunnelToken}
-                          onChange={(e) => setCfTunnelToken(e.target.value)}
-                          {...ime.compositionProps}
-                          placeholder={t("settings.deployCfTokenPlaceholder")}
-                          className="h-[30px] px-3 font-mono text-[13px]"
-                        />
+                        <Input type="text" value={cfHostname} onChange={(e) => setCfHostname(e.target.value)} {...ime.compositionProps} placeholder={t("settings.deployCfHostnamePlaceholder")} className="h-[30px] px-3 font-mono text-[13px]" />
+                        <Input type="password" value={cfTunnelToken} onChange={(e) => setCfTunnelToken(e.target.value)} {...ime.compositionProps} placeholder={t("settings.deployCfTokenPlaceholder")} className="h-[30px] px-3 font-mono text-[13px]" />
                       </div>
                     )}
                   </div>
@@ -552,20 +364,9 @@ export const HostConnectionSection = memo(function HostConnectionSection({
         </SettingDisclosureCard>
       </div>
 
-      {/* Danger Zone: Remove host */}
       <SettingCard className="border-signal-danger-border/55">
-        <SettingRow
-          settingId="settings.fleetRemoveHost"
-          title={t("settings.fleetRemoveHost")}
-          description={t("settings.fleetRemoveDesc")}
-        >
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setConfirmRemoveOpen(true)}
-            className="border-signal-danger-border text-signal-danger hover:bg-signal-danger-bg hover:text-signal-danger text-[13px]"
-          >
+        <SettingRow settingId="settings.fleetRemoveHost" title={t("settings.fleetRemoveHost")} description={t("settings.fleetRemoveDesc")}>
+          <Button type="button" variant="outline" size="sm" onClick={() => setConfirmRemoveOpen(true)} className="border-signal-danger-border text-signal-danger hover:bg-signal-danger-bg hover:text-signal-danger text-[13px]">
             <Trash2 className="size-[13px]" />
             <span>{t("settings.fleetRemoveHost")}</span>
           </Button>
@@ -580,86 +381,47 @@ export const HostConnectionSection = memo(function HostConnectionSection({
         confirmLabel={t("settings.fleetRemoveHost")}
         tone="danger"
         defaultAction="cancel"
-        onConfirm={handleRemoveHost}
+        onConfirm={async () => {
+          await orbitIpc.removeHost(host.host_id);
+          await orbitActions.reloadFleetAndHosts();
+          onRemoved();
+          orbitActions.showToast(t("settings.fleetRemoved", { host: host.display_name }));
+        }}
       />
 
       <ConfirmDialog
         open={relayConfirmOpen && pendingRelayConfirm !== null}
         onOpenChange={setRelayConfirmOpen}
-        title={
-          pendingRelayConfirm?.kind === "clear"
-            ? t("settings.fleetClearRelayConfirm", { host: host.display_name })
-            : pendingRelayConfirm?.kind === "share_all"
-              ? t("settings.fleetOverwriteRelayConfirm", { count: hostCount })
-              : pendingRelayConfirm?.kind === "deploy_ssh"
-                ? t("settings.fleetDeployRelayConfirm", { host: pendingRelayConfirm.ssh.alias })
-                : pendingRelayConfirm?.kind === "deploy_cf"
-                  ? t("settings.deployCfConfirmTitle", { alias: pendingRelayConfirm.ssh.alias })
-                  : ""
-        }
-        description={
-          pendingRelayConfirm?.kind === "clear"
-            ? t("settings.fleetClearRelayDesc")
-            : pendingRelayConfirm?.kind === "share_all"
-              ? t("settings.fleetOverwriteRelayDesc")
-              : pendingRelayConfirm?.kind === "deploy_ssh"
-                ? t("settings.fleetDeployRelayDesc", { count: hostCount })
-                : pendingRelayConfirm?.kind === "deploy_cf"
-                  ? t("settings.deployCfConfirmDesc", {
-                      alias: pendingRelayConfirm.ssh.alias,
-                      count: hostCount,
-                    })
-                  : undefined
-        }
-        detail={
-          pendingRelayConfirm?.kind === "clear" && host.relay_url ? (
-            <span className="selectable-text font-mono text-[11px] break-all">
-              {redactRelayForDisplay(host.relay_url)}
-            </span>
-          ) : pendingRelayConfirm?.kind === "share_all" ? (
-            <span className="selectable-text font-mono text-[11px] break-all">
-              {redactRelayForDisplay(pendingRelayConfirm.relayUrl)}
-            </span>
-          ) : pendingRelayConfirm?.kind === "deploy_ssh" ||
-            pendingRelayConfirm?.kind === "deploy_cf" ? (
-            <span className="selectable-text font-mono text-[11px] break-all">
-              {pendingRelayConfirm.ssh.alias} ({pendingRelayConfirm.ssh.display_target})
-            </span>
-          ) : undefined
-        }
-        confirmLabel={
-          pendingRelayConfirm?.kind === "clear"
-            ? t("settings.fleetClearRelay")
-            : pendingRelayConfirm?.kind === "share_all"
-              ? t("settings.fleetOverwriteRelay")
-              : t("settings.fleetDeployReplace")
-        }
+        title={relayDialogProps.title}
+        description={relayDialogProps.description}
+        detail={relayDialogProps.detail ? <span className="selectable-text font-mono text-[11px] break-all">{relayDialogProps.detail}</span> : undefined}
+        confirmLabel={relayDialogProps.confirmLabel}
         tone="danger"
         defaultAction="cancel"
         onConfirm={async () => {
           if (!pendingRelayConfirm) return;
-          if (pendingRelayConfirm.kind === "clear") {
-            await handleSaveRelay(true);
-          } else if (pendingRelayConfirm.kind === "share_all") {
-            await handleShareRelayAllHosts(pendingRelayConfirm.relayUrl);
-          } else if (pendingRelayConfirm.kind === "deploy_cf") {
-            await handleDeployCfRelay(
-              pendingRelayConfirm.ssh,
-              pendingRelayConfirm.publicHostname,
-              pendingRelayConfirm.tunnelToken,
+          if (pendingRelayConfirm.kind === "clear") await handleSaveRelay(true);
+          else if (pendingRelayConfirm.kind === "share_all") await handleShareRelayAllHosts(pendingRelayConfirm.relayUrl);
+          else if (pendingRelayConfirm.kind === "deploy_cf") {
+            const { ssh, publicHostname, tunnelToken } = pendingRelayConfirm;
+            await runRelayProvision(ssh.alias, t("settings.fleetCfDeploying", { host: ssh.alias }), () =>
+              orbitIpc.provisionCloudflareTunnelRelay({
+                targetHostId: host.host_id, sshAlias: ssh.alias, relayPort: 7878,
+                publicHostname: publicHostname?.trim() || null, tunnelToken: tunnelToken?.trim() || null, applyToAllHosts: true,
+              }),
             );
           } else {
-            await handleDeploySshRelay(pendingRelayConfirm.ssh);
+            const { ssh } = pendingRelayConfirm;
+            await runRelayProvision(ssh.alias, t("settings.fleetRelayDeploying", { host: ssh.alias }), () =>
+              orbitIpc.provisionSshRelay({
+                targetHostId: host.host_id, sshAlias: ssh.alias, fallbackHostname: ssh.host_name, relayPort: 7878, applyToAllHosts: true,
+              }),
+            );
           }
         }}
       />
 
-      <PairingQrDialog
-        open={pairingQrOpen}
-        onOpenChange={setPairingQrOpen}
-        hostId={host.host_id}
-        hostName={host.display_name}
-      />
+      <PairingQrDialog open={pairingQrOpen} onOpenChange={setPairingQrOpen} hostId={host.host_id} hostName={host.display_name} />
     </div>
   );
 });

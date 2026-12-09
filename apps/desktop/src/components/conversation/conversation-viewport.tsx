@@ -24,7 +24,7 @@ import {
   type ViewportAnchorHoldFn,
 } from "@/components/stage/stage-helpers";
 import { useOrbitSelector } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 
 interface ViewportTracking {
   holdActiveRef: RefObject<boolean>;
@@ -372,10 +372,7 @@ export const ConversationViewport = memo(function ConversationViewport({
     }
     if (!jumpPillMounted) return;
     setJumpPillVisible(false);
-    const reduced =
-      typeof window !== "undefined" &&
-      Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-    if (reduced) {
+    if (prefersReducedMotion()) {
       setJumpPillMounted(false);
       return;
     }

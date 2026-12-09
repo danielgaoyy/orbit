@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use crate::attachments::is_path_within_dir;
 use crate::driver::{
     ControlCommandOutcome, ControlCommandReceipt, ControlOpWireKind, DriverEvent,
-    PendingControlBatch, PendingControlStep, ResolvedPermissionTracker, SessionRpcRegistry,
-    ToolCallCache,
+    PendingControlBatch, PlannedControlStep, ResolvedPermissionTracker, SessionRpcRegistry,
+    ToolCallCache, submit_planned_control_batch,
 };
 
 use super::protocol::{
@@ -51,8 +51,7 @@ pub(crate) async fn start_acp_runtime_settings(
     ack: Option<ControlCommandReceipt>,
 ) {
     let provider_label = dialect.control_provider_label();
-    let mut planned: Vec<(&'static str, &'static str, String, Value, AcpSettingEffect)> =
-        Vec::new();
+    let mut planned: Vec<PlannedControlStep<AcpSettingEffect>> = Vec::new();
     let mut local_only_mode: Option<SessionMode> = None;
 
     if let Some(md) = new_mode {
@@ -60,16 +59,18 @@ pub(crate) async fn start_acp_runtime_settings(
             crate::resolve_acp_transition_wire_mode_id(mode, &md, available_modes)
         {
             let tv = serde_json::to_string(&md).unwrap_or_else(|_| "\"default\"".to_string());
-            planned.push((
-                "session/set_mode",
-                "mode",
-                tv,
-                json!({
-                    "sessionId": session_id,
-                    "modeId": wire_mode
-                }),
-                AcpSettingEffect::Mode(md),
-            ));
+            planned.push(PlannedControlStep {
+                method: "session/set_mode".to_string(),
+                target_field: "mode",
+                target_value: tv,
+                payload_template: json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/set_mode",
+                    "params": { "sessionId": session_id, "modeId": wire_mode },
+                })
+                .to_string(),
+                effect: AcpSettingEffect::Mode(md),
+            });
         } else if matches!(mode, SessionMode::Plan)
             && !matches!(md, SessionMode::Plan)
             && !available_modes.is_empty()
@@ -102,16 +103,18 @@ pub(crate) async fn start_acp_runtime_settings(
         })
         .map(ToOwned::to_owned)
     {
-        planned.push((
-            "session/set_model",
-            "model",
-            m.clone(),
-            json!({
-                "sessionId": session_id,
-                "modelId": m
-            }),
-            AcpSettingEffect::Model(m),
-        ));
+        planned.push(PlannedControlStep {
+            method: "session/set_model".to_string(),
+            target_field: "model",
+            target_value: m.clone(),
+            payload_template: json!({
+                "jsonrpc": "2.0",
+                "method": "session/set_model",
+                "params": { "sessionId": session_id, "modelId": m },
+            })
+            .to_string(),
+            effect: AcpSettingEffect::Model(m),
+        });
     }
 
     if let Some(eff) = effort {
@@ -125,121 +128,39 @@ pub(crate) async fn start_acp_runtime_settings(
         });
         if let Some((opt_id, opt_val)) = resolved {
             let tv = serde_json::to_string(&eff).unwrap_or_default();
-            planned.push((
-                "session/set_config_option",
-                "effort",
-                tv,
-                json!({
-                    "sessionId": session_id,
-                    "configId": opt_id,
-                    "value": opt_val
-                }),
-                AcpSettingEffect::Effort(eff),
-            ));
-        }
-    }
-
-    if planned.is_empty() {
-        if let Some(md) = local_only_mode {
-            *mode = md;
-        }
-        if let Some(tx) = ack {
-            tx.send(ControlCommandOutcome::applied_local_only());
-        }
-        return;
-    }
-
-    let templates: Vec<String> = planned
-        .iter()
-        .map(|(m, _, _, params, _)| {
-            json!({
-                "jsonrpc": "2.0",
-                "method": m,
-                "params": params,
-            })
-            .to_string()
-        })
-        .collect();
-    let op_items: Vec<(&str, &str, &str, &str)> = planned
-        .iter()
-        .zip(templates.iter())
-        .map(|((m, tf, tv, _, _), tmpl)| (*m, *tf, tv.as_str(), tmpl.as_str()))
-        .collect();
-    let allocated = match rpc_registry
-        .allocate_and_persist_control_op_batch_with_payloads(
-            next_rpc_id,
-            ack.as_ref().map(|a| a.op_id()),
-            ControlOpWireKind::JsonRpc,
-            &op_items,
-        )
-        .await
-    {
-        Ok(ids) => ids,
-        Err(err) => {
-            let _ = evt_tx
-                .send(DriverEvent::Notice {
-                    level: "warning".into(),
-                    message: format!("Failed to persist {provider_label} control RPC batch: {err}"),
+            planned.push(PlannedControlStep {
+                method: "session/set_config_option".to_string(),
+                target_field: "effort",
+                target_value: tv,
+                payload_template: json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": opt_id,
+                        "value": opt_val,
+                    },
                 })
-                .await;
-            if let Some(tx) = ack {
-                tx.send(ControlCommandOutcome::Rejected { error: err });
-            }
-            return;
-        }
-    };
-
-    if let Some(tx) = ack {
-        let mut steps: VecDeque<PendingControlStep<AcpSettingEffect>> =
-            VecDeque::with_capacity(allocated.len());
-        for (idx, ((id, key, req_line), (method, tf, _, _, effect))) in
-            allocated.into_iter().zip(planned).enumerate()
-        {
-            steps.push_back(PendingControlStep {
-                sub_index: idx as i64,
-                rpc_id: id,
-                rpc_key: key,
-                method: method.to_string(),
-                target_field: tf.to_string(),
-                req_line,
-                effect,
+                .to_string(),
+                effect: AcpSettingEffect::Effort(eff),
             });
         }
-        crate::driver::dispatch_control_batch_first_step(
-            provider_label,
-            shim,
-            evt_tx,
-            rpc_registry,
-            pending_control_batches,
-            steps,
-            tx,
-            local_only_mode,
-            false,
-        )
-        .await;
-        return;
     }
 
-    // Fire-and-forget path (internal tests with `ack: None`): write confirmed sequentially.
-    for (idx, ((_id, key, req), (method, _, _, _, effect))) in
-        allocated.iter().zip(planned).enumerate()
-    {
-        if let Err(err) = crate::driver::write_control_to_shim(shim, req.clone()).await {
-            if !matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
-                rpc_registry.rollback_control_rpc(key).await;
-            }
-            for (_, unsent_key, _) in &allocated[idx + 1..] {
-                rpc_registry.rollback_control_rpc(unsent_key).await;
-            }
-            let _ = evt_tx
-                .send(DriverEvent::Notice {
-                    level: "warning".into(),
-                    message: format!("Failed to send {provider_label} {method}: {err}"),
-                })
-                .await;
-            return;
-        }
-        match effect {
+    if submit_planned_control_batch(
+        provider_label,
+        ControlOpWireKind::JsonRpc,
+        shim,
+        evt_tx,
+        next_rpc_id,
+        rpc_registry,
+        pending_control_batches,
+        planned,
+        ack,
+        local_only_mode.clone(),
+        false,
+        true,
+        |_key, effect| match effect {
             AcpSettingEffect::Mode(md) => {
                 *mode = md;
             }
@@ -249,10 +170,11 @@ pub(crate) async fn start_acp_runtime_settings(
             AcpSettingEffect::Effort(eff) => {
                 *active_effort = Some(eff);
             }
-        }
-    }
-
-    if let Some(md) = local_only_mode {
+        },
+    )
+    .await
+        && let Some(md) = local_only_mode
+    {
         *mode = md;
     }
 }

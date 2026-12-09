@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use orbit_protocol::{MeshScope, ProviderKind, WireMessage};
@@ -7,29 +8,229 @@ use orbit_store::StoredMeshToken;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::im_channels::UpsertImChannelSpec;
+use crate::im_channels::{ImChannelsSnapshotData, UpsertImChannelSpec};
 use crate::manager::DaemonBroadcast;
+use crate::push::{PushManager, PushSnapshotData};
 use crate::server::auth::{MAX_ACTIVE_MESH_TOKENS, MeshTokenRevocationEvent, SessionAuth};
 use crate::server::policy::is_agent_id_visible_to_session_async;
 use crate::server::session::{
-    AbortTaskOnDrop, SessionContext, SessionFrame, rpc_err, run_blocking_store,
+    AbortTaskOnDrop, RpcCtx, SessionFrame, resolve_scoped_mesh_id, rpc_blocking_map,
+    rpc_dispatch_ack, rpc_dispatch_blocking, rpc_dispatch_blocking_inline, rpc_dispatch_map,
+    rpc_dispatch_spawn, rpc_dispatch_wire, rpc_err, rpc_map, rpc_store_map, run_blocking_ok,
+    run_blocking_rpc, run_blocking_store,
 };
 use crate::server::upgrade::authorize_optional_skills_cwd;
+use crate::skills_manager::{SkillManagerError, SkillWritePrecondition};
 use crate::{DaemonPersistedConfig, DaemonRuntime, diagnostics, ide_migrate, resolve_user_home};
+
+fn im_snap(request_id: Uuid, s: ImChannelsSnapshotData) -> WireMessage {
+    WireMessage::ImChannelsSnapshot {
+        request_id,
+        channels: s.channels,
+        bindings: s.bindings,
+        base_webhook_url: s.base_webhook_url,
+    }
+}
+
+fn push_snap(request_id: Uuid, s: PushSnapshotData) -> WireMessage {
+    WireMessage::PushDevicesSnapshot {
+        request_id,
+        devices: s.devices,
+        preferences: s.preferences,
+    }
+}
+
+fn spawn_push_snapshot(
+    ctx: &RpcCtx<'_>,
+    request_id: Uuid,
+    err_code: &'static str,
+    work: impl FnOnce(&PushManager) -> Result<PushSnapshotData, String> + Send + 'static,
+) -> Option<WireMessage> {
+    let push = Arc::clone(&ctx.runtime.push);
+    ctx.spawn_blocking_res(
+        request_id,
+        err_code,
+        move || work(&push),
+        move |s| push_snap(request_id, s),
+    )
+}
+
+fn spawn_account_slot_mutation<
+    T: Send,
+    E: std::fmt::Display + Send,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+>(
+    ctx: &RpcCtx<'_>,
+    request_id: Uuid,
+    err_code: &'static str,
+    run: impl FnOnce(Arc<DaemonRuntime>) -> Fut + Send + 'static,
+) -> Option<WireMessage> {
+    let rt = Arc::clone(ctx.runtime);
+    ctx.spawn_wire(async move {
+        let outcome = run(Arc::clone(&rt))
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        match outcome {
+            Ok(()) => {
+                let _ = rt
+                    .orchestrator
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AccountSlotsUpdated);
+                rt.build_account_slots_snapshot(Some(request_id)).await
+            }
+            Err(e) => rpc_err(request_id, err_code, e),
+        }
+    })
+}
+
+async fn run_managed_skill_rpc<T: Send + 'static>(
+    runtime: &DaemonRuntime,
+    request_id: Uuid,
+    cwd: Option<String>,
+    err_code: &str,
+    work: impl FnOnce(PathBuf, PathBuf, Option<String>) -> Result<T, SkillManagerError> + Send + 'static,
+    ok: impl FnOnce(T) -> WireMessage,
+) -> Option<WireMessage> {
+    let authorized_cwd = match authorize_optional_skills_cwd(&runtime.store, cwd).await {
+        Ok(c) => c,
+        Err(e) => return Some(rpc_err(request_id, "skill_permission_denied", e)),
+    };
+    let (orbit_home, user_home) = (runtime.home_dir.clone(), resolve_user_home());
+    match tokio::task::spawn_blocking(move || work(orbit_home, user_home, authorized_cwd)).await {
+        Ok(Ok(val)) => Some(ok(val)),
+        Ok(Err(e)) => Some(rpc_err(request_id, e.rpc_code(), e)),
+        Err(e) => Some(rpc_err(request_id, err_code, e)),
+    }
+}
+
+macro_rules! dispatch_push_table {
+    ($ctx:expr, $req:expr; $( $var:ident { request_id: $rid:ident $(, $f:ident)* } => $code:expr => |$p:ident| $call:expr );* $(;)?) => {
+        match $req {
+            $( WireMessage::$var { request_id: $rid $(, $f)* } => return Ok(spawn_push_snapshot($ctx, $rid, $code, move |$p| $call)), )*
+            other => other,
+        }
+    };
+}
+
+macro_rules! dispatch_skill_table {
+    ($rt:expr, $req:expr; $( $var:ident { request_id: $rid:ident, cwd $(, $f:ident)* } => $code:expr => |$oh:ident, $uh:ident, $dir:ident| $call:expr => |$val:ident| $reply:expr );* $(;)?) => {
+        match $req {
+            $( WireMessage::$var { request_id: $rid, cwd $(, $f)* } => return Ok(run_managed_skill_rpc($rt, $rid, cwd, $code, move |$oh, $uh, $dir| $call, |$val| $reply).await), )*
+            other => other,
+        }
+    };
+}
+
+macro_rules! dispatch_slot_table {
+    ($ctx:expr, $req:expr; $( $var:ident { request_id: $rid:ident $(, $f:ident)* } => $code:expr => |$rt:ident| $call:expr );* $(;)?) => {
+        match $req {
+            $( WireMessage::$var { request_id: $rid $(, $f)* } => return Ok(spawn_account_slot_mutation($ctx, $rid, $code, move |$rt| async move { $call.await })), )*
+            other => other,
+        }
+    };
+}
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
-    runtime: &Arc<DaemonRuntime>,
+    ctx: &RpcCtx<'_>,
     session_id: Uuid,
-    session: &SessionContext,
     auth: &SessionAuth,
-    session_scope: &Option<MeshScope>,
+    session_scope: Option<&MeshScope>,
     req: WireMessage,
-    use_zstd: &bool,
     subscribed_provider_subagents: &mut HashSet<(String, String)>,
-    out_tx: &mpsc::Sender<SessionFrame>,
 ) -> Option<WireMessage> {
-    match req {
+    handle_wire_rpc_fleet_inner(
+        ctx,
+        session_id,
+        auth,
+        session_scope,
+        req,
+        subscribed_provider_subagents,
+    )
+    .await
+    .unwrap_or(None)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_wire_rpc_fleet_inner(
+    ctx: &RpcCtx<'_>,
+    session_id: Uuid,
+    auth: &SessionAuth,
+    session_scope: Option<&MeshScope>,
+    req: WireMessage,
+    subscribed_provider_subagents: &mut HashSet<(String, String)>,
+) -> Result<Option<WireMessage>, ()> {
+    let runtime = ctx.runtime;
+
+    let req = dispatch_skill_table!(runtime, req;
+        ReadManagedSkill { request_id: r, cwd, skill_id } => "read_managed_skill_failed" => |oh, uh, d| crate::skills_manager::read_managed_skill(&oh, &uh, &skill_id, d.as_deref()) => |o| WireMessage::ManagedSkillContentResponse { request_id: r, skill_id: o.skill_id, content: o.content, etag: o.etag };
+        ToggleManagedSkill { request_id: r, cwd, skill_id, enabled } => "toggle_managed_skill_failed" => |oh, uh, d| crate::skills_manager::toggle_managed_skill(&oh, &uh, &skill_id, enabled, d.as_deref()) => |skills| WireMessage::ManagedSkillsSnapshot { request_id: r, skills };
+        DeleteManagedSkill { request_id: r, cwd, skill_id } => "delete_managed_skill_failed" => |oh, uh, d| crate::skills_manager::delete_managed_skill(&oh, &uh, &skill_id, d.as_deref()) => |skills| WireMessage::ManagedSkillsSnapshot { request_id: r, skills };
+        ImportManagedSkill { request_id: r, cwd, scope, source_markdown_or_path, slug_override, expected_etag, create_only } => "import_managed_skill_failed" => |oh, uh, d| crate::skills_manager::import_managed_skill(&oh, &uh, scope, d.as_deref(), &source_markdown_or_path, slug_override.as_deref(), SkillWritePrecondition::from_wire(create_only, expected_etag)) => |skills| WireMessage::ManagedSkillsSnapshot { request_id: r, skills };
+    );
+
+    let req = dispatch_push_table!(ctx, req;
+        ListPushDevices { request_id: r } => "list_push_devices_failed" => |p| p.list_snapshot();
+        RegisterPushDevice { request_id: r, device_id, platform, device_name, device_token, live_activity_token, sandbox } => "register_push_device_failed" => |p| p.register_device(device_id, platform, device_name, device_token, sandbox, live_activity_token);
+        RegisterLiveActivityToken { request_id: r, device_id, live_activity_token } => "register_live_activity_failed" => |p| p.register_live_activity_token(&device_id, live_activity_token.as_deref());
+        UnregisterPushDevice { request_id: r, device_id } => "unregister_push_device_failed" => |p| p.unregister_device(&device_id);
+        UpdatePushPreferences { request_id: r, preferences, gateway_auth_token, keep_existing_gateway_token } => "update_push_preferences_failed" => |p| p.update_preferences(preferences, gateway_auth_token, keep_existing_gateway_token);
+    );
+
+    let req = dispatch_slot_table!(ctx, req;
+        DeleteAccountSlot { request_id: r, provider, slot_id } => "delete_account_slot_failed" => |rt| rt.account_slots.delete_slot(provider, &slot_id);
+        SetDefaultAccountSlot { request_id: r, provider, slot_id } => "set_default_slot_failed" => |rt| rt.account_slots.set_default_slot(provider, &slot_id);
+        SetAccountFailoverPolicy { request_id: r, policy } => "set_failover_policy_failed" => |rt| rt.account_slots.set_policy(policy);
+    );
+
+    let req = rpc_dispatch_ack!(req;
+        UpdateConnectedHost { request_id: r, registration_id, label, enabled } => "update_connected_host_failed" => runtime.connected_hosts.update_registration_scoped(session_scope.map(|s| s.mesh_id.as_str()), &registration_id, label, enabled).await;
+        CompactAgentContext { request_id: r, agent_id } => "compaction" => runtime.orchestrator.compact_agent(&agent_id, None).await;
+    );
+
+    let req = rpc_dispatch_map!(req;
+        ExportDiagnosticBundle { request_id: r } => "diagnostics" => diagnostics::bundle(runtime).await => |bundle| WireMessage::DiagnosticBundleReady { request_id: r, bundle };
+    );
+
+    let req = rpc_dispatch_blocking_inline!(req;
+        ListProviderSubagents { request_id: r, parent_agent_id } [s = Arc::clone(&runtime.store), paid = parent_agent_id.clone()] => "store_error" => s.list_provider_subagents(&paid) => |subagents| WireMessage::ProviderSubagentsSnapshot { request_id: r, parent_agent_id, subagents };
+        GetAuditChainStatus { request_id: r } [s = Arc::clone(&runtime.store)] => "audit" => s.verify_audit_chain(s.audit_verifying_key().as_ref()) => |verification| WireMessage::AuditChainStatus { request_id: r, verification };
+        ExportAuditChain { request_id: r, after_seq } [s = Arc::clone(&runtime.store)] => "audit" => s.export_audit_chain_jsonl(after_seq) => |(jsonl, next_after_seq)| WireMessage::AuditChainExport { request_id: r, jsonl, next_after_seq };
+    );
+
+    let req = rpc_dispatch_spawn!(ctx, req;
+        ConfigurePersonalRouter { request_id: r, config, external_webhook_secret, activate } [pr = Arc::clone(&runtime.personal_router)] => "configure_personal_router_failed" => pr.configure(*config, external_webhook_secret, activate).await => |status| WireMessage::PersonalRouterStatusSnapshot { request_id: r, status: Box::new(status) };
+        InspectProjectContext { request_id: r, cwd } [pr = Arc::clone(&runtime.personal_router)] => "inspect_project_context_failed" => pr.inspect_local_project_context(&cwd).await => |context| WireMessage::ProjectContextResponse { request_id: r, context: Box::new(context) };
+        StageAttachmentChunk { request_id: r, upload_id, filename, chunk_index, total_chunks, data_b64 } [rt = Arc::clone(runtime)] => "stage_attachment_failed" => rt.attachments.ingest_chunk(upload_id, filename, chunk_index, total_chunks, data_b64).await => |res| WireMessage::AttachmentStaged { request_id: r, upload_id: res.upload_id, chunk_index: res.chunk_index, completed: res.completed, path: res.path, filename: res.filename, size_bytes: res.size_bytes };
+        WarmSideSession { request_id: r, agent_id, cwd, provider, acp_agent_id, model, effort, fast_mode } [ss = Arc::clone(&runtime.side_sessions)] => "warm_side_session_failed" => ss.warm_session(agent_id.as_deref(), &cwd, provider, acp_agent_id.as_deref(), model.as_deref(), effort, fast_mode).await => |res| WireMessage::SideSessionWarmed { request_id: r, scope_key: res.scope_key, strategy: res.strategy, synced_parent_seq: res.synced_parent_seq, warm: res.warm };
+        GetSideQuestionThread { request_id: r, agent_id, cwd } [ss = Arc::clone(&runtime.side_sessions)] => "get_side_question_thread_failed" => ss.get_thread(agent_id.as_deref(), &cwd).await => |thread| WireMessage::SideQuestionThreadLoaded { request_id: r, thread: thread.map(Box::new) };
+        ResetSideQuestionThread { request_id: r, agent_id, cwd, clear_history } [ss = Arc::clone(&runtime.side_sessions)] => "reset_side_question_thread_failed" => ss.reset_thread(agent_id.as_deref(), &cwd, clear_history).await => |()| WireMessage::Ack { request_id: r };
+        PromoteSideQuestionToSession { request_id: r, agent_id, cwd, target, title, initial_prompt } [ss = Arc::clone(&runtime.side_sessions)] => "promote_side_question_failed" => ss.promote_to_session(agent_id.as_deref(), &cwd, *target, title, initial_prompt).await => |(agent, workspace)| WireMessage::AgentForked { request_id: r, agent: Box::new(agent), workspace: workspace.map(Box::new) };
+        ListImChannels { request_id: r } [im = Arc::clone(&runtime.im_channels)] => "list_im_channels_failed" => im.list_snapshot().await => |s| im_snap(r, s);
+        DeleteImChannel { request_id: r, channel_id } [im = Arc::clone(&runtime.im_channels)] => "delete_im_channel_failed" => im.delete_channel(&channel_id).await => |s| im_snap(r, s);
+        RunQaVerification { request_id: r, agent_id, workspace_cwd, criteria_override, budget_override, deterministic_only } [rt = Arc::clone(runtime), aid = agent_id.clone()] => "qa_unauthorized" => rt.run_qa_verification_for_agent(&agent_id, &workspace_cwd, criteria_override, budget_override, deterministic_only).await => |verdict| WireMessage::QaVerificationSnapshot { request_id: Some(r), agent_id: aid, verdict: Some(Box::new(verdict)) };
+        SwitchConversationAccount { request_id: r, agent_id, target_slot_id, resume_partial_turn } [rt = Arc::clone(runtime), aid = agent_id.clone()] => "switch_conversation_account_failed" => rt.orchestrator.switch_conversation_account(&agent_id, target_slot_id, resume_partial_turn).await => |(from_slot_id, to_slot_id, generation, transfer_tier, state)| WireMessage::ConversationAccountSwitched { request_id: r, agent_id: aid, from_slot_id, to_slot_id, generation, transfer_tier, state: Box::new(state) };
+    );
+
+    let req = rpc_dispatch_blocking!(ctx, req;
+        GetSessionUsage { request_id: r, agent_id } [s = Arc::clone(&runtime.store)] => "session_usage_failed" => s.session_usage(&agent_id) => |usage| WireMessage::SessionUsageResponse { request_id: r, usage };
+        GetUsageInsights { request_id: r, days } [s = Arc::clone(&runtime.store)] => "usage_insights_failed" => crate::usage::build_usage_insights_snapshot(&s, days, chrono::Utc::now()) => |snapshot| WireMessage::UsageInsightsResponse { request_id: r, snapshot: Box::new(snapshot) };
+    );
+
+    let req = rpc_dispatch_wire!(ctx, req;
+        DiscoverFleetRouterHosts { request_id: r } [pr = Arc::clone(&runtime.personal_router), scope = session_scope.cloned()] => WireMessage::FleetRouterHostsSnapshot { request_id: r, hosts: pr.discover_fleet_router_hosts_for_scope(scope.as_ref()).await };
+        ListProviderModels { request_id: r, force_refresh } [rt = Arc::clone(runtime)] => WireMessage::ProviderModelsSnapshot { request_id: r, catalogs: rt.get_or_probe_provider_catalogs(force_refresh).await };
+        CancelSideQuestion { request_id: r, target_request_id } [ss = Arc::clone(&runtime.side_sessions)] => { let _ = ss.cancel_request(target_request_id).await; WireMessage::Ack { request_id: r } };
+        TestImChannel { request_id: r, channel_id, target_chat_id, message } [im = Arc::clone(&runtime.im_channels)] => { let (ok, detail) = im.test_channel(&channel_id, &target_chat_id, &message).await; WireMessage::ImChannelTestResponse { request_id: r, ok, detail } };
+        TestPushNotification { request_id: r, device_id } [p = Arc::clone(&runtime.push)] => { let res = p.test_push(device_id.as_deref()).await; WireMessage::PushTestResponse { request_id: r, attempted: res.attempted, delivered: res.delivered, detail: res.detail } };
+        GetTaskRoutingPolicy { request_id: r } [rt = Arc::clone(runtime)] => rt.build_task_routing_snapshot(r).await;
+        UpdateTaskRoutingPolicy { request_id: r, policy } [rt = Arc::clone(runtime)] => match rt.task_router.update_policy(policy).await { Ok(_) => rt.build_task_routing_snapshot(r).await, Err(e) => rpc_err(r, "update_task_routing_failed", e) };
+        ResolveTaskRoute { request_id: r, prompt, explicit_role, workspace_cwd, parent_provider, parent_model, parent_account_slot_id } [rt = Arc::clone(runtime)] => WireMessage::TaskRouteResolved { request_id: r, decision: Box::new(rt.resolve_task_route_for_runtime(&prompt, explicit_role, workspace_cwd.as_deref(), None, None, None, None, parent_provider, parent_model.as_deref(), parent_account_slot_id.as_deref()).await) };
+        ListAccountSlots { request_id: r } [rt = Arc::clone(runtime)] => rt.build_account_slots_snapshot(Some(r)).await;
+    );
+
+    let reply = match req {
         WireMessage::AddConnectedHost {
             request_id,
             label,
@@ -39,94 +240,64 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             mesh_id,
             token_id,
         } => {
-            if let (Some(sc), Some(req_mid)) = (session_scope.as_ref(), mesh_id.as_deref())
-                && !req_mid.trim().is_empty()
-                && req_mid.trim() != sc.mesh_id
-            {
-                return Some(rpc_err(
-                    request_id,
-                    "mesh_scope_forbidden",
-                    format!(
-                        "cannot register connected host into mesh `{req_mid}` from session in `{}`",
-                        sc.mesh_id
-                    ),
-                ));
-            }
-            let effective_req = mesh_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| session_scope.as_ref().map(|s| s.mesh_id.as_str()));
+            let effective_req = match resolve_scoped_mesh_id(
+                session_scope,
+                request_id,
+                mesh_id.as_deref(),
+                "register connected host into mesh",
+            ) {
+                Ok(v) => v,
+                Err(err) => return Ok(Some(err)),
+            };
             let eff_mesh = match runtime
                 .connected_hosts
-                .resolve_effective_mesh_id(effective_req)
+                .resolve_effective_mesh_id(effective_req.as_deref())
             {
                 Ok(m) => m,
-                Err(e) => return Some(rpc_err(request_id, "mesh_id_required", e)),
+                Err(e) => return Ok(Some(rpc_err(request_id, "mesh_id_required", e))),
             };
-            match runtime
-                .connected_hosts
-                .add_from_pairing_uri_with_transport_scoped(
-                    &eff_mesh,
-                    label,
-                    &pairing_uri,
-                    token_id,
-                    ssh_alias,
-                    remote_daemon_port,
-                    None,
-                )
-                .await
-            {
-                Ok(host) => Some(WireMessage::ConnectedHostAdded {
+            rpc_map(
+                request_id,
+                "add_connected_host_failed",
+                runtime
+                    .connected_hosts
+                    .add_from_pairing_uri_with_transport_scoped(
+                        &eff_mesh,
+                        label,
+                        &pairing_uri,
+                        token_id,
+                        ssh_alias,
+                        remote_daemon_port,
+                        None,
+                    )
+                    .await,
+                |host| WireMessage::ConnectedHostAdded {
                     request_id,
                     host: Box::new(host),
-                }),
-                Err(e) => Some(rpc_err(request_id, "add_connected_host_failed", e)),
-            }
-        }
-        WireMessage::UpdateConnectedHost {
-            request_id,
-            registration_id,
-            label,
-            enabled,
-        } => match runtime
-            .connected_hosts
-            .update_registration_scoped(
-                session_scope.as_ref().map(|s| s.mesh_id.as_str()),
-                &registration_id,
-                label,
-                enabled,
+                },
             )
-            .await
-        {
-            Ok(_) => Some(WireMessage::Ack { request_id }),
-            Err(e) => Some(rpc_err(request_id, "update_connected_host_failed", e)),
-        },
+        }
         WireMessage::RemoveConnectedHost {
             request_id,
             registration_id,
-        } => {
-            match runtime
-                .connected_hosts
-                .remove_registration_scoped(
-                    session_scope.as_ref().map(|s| s.mesh_id.as_str()),
-                    &registration_id,
-                )
-                .await
-            {
-                Ok(Some((mesh_id, _))) => {
+        } => match runtime
+            .connected_hosts
+            .remove_registration_scoped(session_scope.map(|s| s.mesh_id.as_str()), &registration_id)
+            .await
+        {
+            Ok(removed) => {
+                if let Some((mesh_id, _)) = removed {
                     let _ = runtime.orchestrator.broadcast_tx.send(
                         DaemonBroadcast::ConnectedHostRemoved {
                             mesh_id,
                             registration_id,
                         },
                     );
-                    Some(WireMessage::Ack { request_id })
                 }
-                Ok(None) => Some(WireMessage::Ack { request_id }),
-                Err(e) => Some(rpc_err(request_id, "remove_connected_host_failed", e)),
+                Some(WireMessage::Ack { request_id })
             }
-        }
+            Err(e) => Some(rpc_err(request_id, "remove_connected_host_failed", e)),
+        },
         WireMessage::SyncMeshMembers {
             request_id,
             mesh_id,
@@ -135,30 +306,25 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
         } => {
             let clean_mesh_id = mesh_id.trim().to_string();
             if clean_mesh_id.is_empty() {
-                return Some(rpc_err(
+                return Ok(Some(rpc_err(
                     request_id,
                     "invalid_mesh_id",
                     "mesh_id cannot be empty in SyncMeshMembers",
-                ));
+                )));
             }
-            if let Some(ref sc) = *session_scope
-                && sc.mesh_id != clean_mesh_id
+            if let Err(err) =
+                resolve_scoped_mesh_id(session_scope, request_id, Some(&clean_mesh_id), "sync mesh")
             {
-                return Some(rpc_err(
-                    request_id,
-                    "mesh_scope_forbidden",
-                    format!(
-                        "cannot sync mesh `{clean_mesh_id}` from session in `{}`",
-                        sc.mesh_id
-                    ),
-                ));
+                return Ok(Some(err));
             }
-            match runtime
-                .connected_hosts
-                .sync_mesh_members(&clean_mesh_id, members, removed_hosts)
-                .await
-            {
-                Ok((hosts, removed_reg_ids)) => {
+            rpc_map(
+                request_id,
+                "sync_mesh_members_failed",
+                runtime
+                    .connected_hosts
+                    .sync_mesh_members(&clean_mesh_id, members, removed_hosts)
+                    .await,
+                |(hosts, removed_reg_ids)| {
                     for registration_id in removed_reg_ids {
                         let _ = runtime.orchestrator.broadcast_tx.send(
                             DaemonBroadcast::ConnectedHostRemoved {
@@ -167,10 +333,9 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                             },
                         );
                     }
-                    Some(WireMessage::ConnectedHostsSnapshot { request_id, hosts })
-                }
-                Err(e) => Some(rpc_err(request_id, "sync_mesh_members_failed", e)),
-            }
+                    WireMessage::ConnectedHostsSnapshot { request_id, hosts }
+                },
+            )
         }
         WireMessage::IssueMeshToken {
             request_id,
@@ -180,35 +345,30 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             allowed_host_ids,
             ttl_secs,
         } => {
-            let clean_mesh_id = mesh_id.trim().to_string();
-            let clean_peer_host_id = peer_host_id.trim().to_string();
+            let (clean_mesh_id, clean_peer_host_id) =
+                (mesh_id.trim().to_string(), peer_host_id.trim().to_string());
             if clean_mesh_id.is_empty() || clean_peer_host_id.is_empty() {
-                return Some(rpc_err(
+                return Ok(Some(rpc_err(
                     request_id,
                     "invalid_mesh_token_request",
                     "mesh_id and peer_host_id must be non-empty",
-                ));
+                )));
             }
-            if let Some(ref sc) = *session_scope
-                && sc.mesh_id != clean_mesh_id
-            {
-                return Some(rpc_err(
-                    request_id,
-                    "mesh_scope_forbidden",
-                    format!(
-                        "cannot issue mesh token for `{clean_mesh_id}` from session in `{}`",
-                        sc.mesh_id
-                    ),
-                ));
+            if let Err(err) = resolve_scoped_mesh_id(
+                session_scope,
+                request_id,
+                Some(&clean_mesh_id),
+                "issue mesh token for",
+            ) {
+                return Ok(Some(err));
             }
             let now = chrono::Utc::now();
             let secret = orbit_crypto::generate_pairing_secret();
-            let token_id = format!("mt_{}", Uuid::new_v4().simple());
             let expires_at =
                 ttl_secs.map(|s| now + chrono::Duration::seconds(s.min(365 * 86_400) as i64));
             let mesh_for_ev = clean_mesh_id.clone();
             let stored = StoredMeshToken {
-                token_id,
+                token_id: format!("mt_{}", Uuid::new_v4().simple()),
                 mesh_id: clean_mesh_id.clone(),
                 peer_host_id: clean_peer_host_id.clone(),
                 label: label
@@ -222,7 +382,7 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                 last_used_at: None,
             };
             let store = Arc::clone(&runtime.store);
-            let res = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 let _ = store.prune_expired_mesh_tokens(now);
                 let revoked_prev = store
                     .revoke_mesh_tokens(None, Some(&clean_mesh_id), Some(&clean_peer_host_id), now)
@@ -236,9 +396,7 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                         revoked_prev,
                         Err((
                             "too_many_mesh_tokens",
-                            format!(
-                                "maximum active scoped mesh tokens ({MAX_ACTIVE_MESH_TOKENS}) reached; revoke unused tokens first"
-                            ),
+                            format!("maximum active scoped mesh tokens ({MAX_ACTIVE_MESH_TOKENS}) reached; revoke unused tokens first"),
                         )),
                     );
                 }
@@ -247,21 +405,16 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                     Err(e) => (revoked_prev, Err(("issue_mesh_token_failed", e.to_string()))),
                 }
             })
-            .await;
-            match res {
+            .await
+            {
                 Ok((revoked_prev, outcome)) => {
                     if revoked_prev > 0 {
                         runtime.notify_mesh_token_revoked(MeshTokenRevocationEvent::Scoped {
-                            token_id: None,
-                            mesh_id: Some(mesh_for_ev),
+                            token_id: None, mesh_id: Some(mesh_for_ev),
                         });
                     }
                     match outcome {
-                        Ok(token) => Some(WireMessage::MeshTokenIssued {
-                            request_id,
-                            token: Box::new(token),
-                            secret,
-                        }),
+                        Ok(token) => Some(WireMessage::MeshTokenIssued { request_id, token: Box::new(token), secret }),
                         Err((code, msg)) => Some(rpc_err(request_id, code, msg)),
                     }
                 }
@@ -272,36 +425,26 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             request_id,
             mesh_id,
         } => {
-            if let (Some(sc), Some(req_mid)) = (session_scope.as_ref(), mesh_id.as_deref())
-                && !req_mid.trim().is_empty()
-                && req_mid.trim() != sc.mesh_id
-            {
-                return Some(rpc_err(
-                    request_id,
-                    "mesh_scope_forbidden",
-                    format!(
-                        "cannot list mesh tokens for `{req_mid}` from session in `{}`",
-                        sc.mesh_id
-                    ),
-                ));
-            }
-            let filter_mid: Option<String> = mesh_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| session_scope.as_ref().map(|s| s.mesh_id.clone()));
-            match run_blocking_store(&runtime.store, move |s| {
-                s.list_mesh_tokens(filter_mid.as_deref())
-            })
-            .await
-            {
-                Ok(tokens) => Some(WireMessage::MeshTokensSnapshot {
+            let filter_mid = match resolve_scoped_mesh_id(
+                session_scope,
+                request_id,
+                mesh_id.as_deref(),
+                "list mesh tokens for",
+            ) {
+                Ok(v) => v,
+                Err(err) => return Ok(Some(err)),
+            };
+            rpc_store_map(
+                &runtime.store,
+                request_id,
+                "store_error",
+                move |s| s.list_mesh_tokens(filter_mid.as_deref()),
+                |tokens| WireMessage::MeshTokensSnapshot {
                     request_id,
                     tokens: tokens.into_iter().map(|t| t.to_summary()).collect(),
-                }),
-                Err(e) => Some(rpc_err(request_id, "store_error", e)),
-            }
+                },
+            )
+            .await
         }
         WireMessage::RevokeMeshToken {
             request_id,
@@ -309,52 +452,42 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             mesh_id,
             peer_host_id,
         } => {
-            if let (Some(sc), Some(req_mid)) = (session_scope.as_ref(), mesh_id.as_deref())
-                && !req_mid.trim().is_empty()
-                && req_mid.trim() != sc.mesh_id
-            {
-                return Some(rpc_err(
-                    request_id,
-                    "mesh_scope_forbidden",
-                    format!(
-                        "cannot revoke mesh tokens for `{req_mid}` from session in `{}`",
-                        sc.mesh_id
-                    ),
-                ));
-            }
-            let eff_mesh: Option<String> = mesh_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| session_scope.as_ref().map(|s| s.mesh_id.clone()));
-            let tid_ev = token_id.clone();
-            let mesh_ev = eff_mesh.clone();
-            match run_blocking_store(&runtime.store, move |s| {
-                s.revoke_mesh_tokens(
-                    token_id.as_deref(),
-                    eff_mesh.as_deref(),
-                    peer_host_id.as_deref(),
-                    chrono::Utc::now(),
-                )
-            })
-            .await
-            {
-                Ok(_) => {
+            let eff_mesh = match resolve_scoped_mesh_id(
+                session_scope,
+                request_id,
+                mesh_id.as_deref(),
+                "revoke mesh tokens for",
+            ) {
+                Ok(v) => v,
+                Err(err) => return Ok(Some(err)),
+            };
+            let (tid_ev, mesh_ev) = (token_id.clone(), eff_mesh.clone());
+            rpc_map(
+                request_id,
+                "revoke_mesh_token_failed",
+                run_blocking_store(&runtime.store, move |s| {
+                    s.revoke_mesh_tokens(
+                        token_id.as_deref(),
+                        eff_mesh.as_deref(),
+                        peer_host_id.as_deref(),
+                        chrono::Utc::now(),
+                    )
+                })
+                .await,
+                |_| {
                     runtime.notify_mesh_token_revoked(MeshTokenRevocationEvent::Scoped {
                         token_id: tid_ev,
                         mesh_id: mesh_ev,
                     });
-                    Some(WireMessage::Ack { request_id })
-                }
-                Err(e) => Some(rpc_err(request_id, "revoke_mesh_token_failed", e)),
-            }
+                    WireMessage::Ack { request_id }
+                },
+            )
         }
-
-        // Host Orchestration Config & Bundled Skills
         WireMessage::GetOrchestrationConfig { request_id } => {
-            let config = runtime.orch_config.read().await.clone();
-            Some(WireMessage::OrchestrationConfigSnapshot { request_id, config })
+            Some(WireMessage::OrchestrationConfigSnapshot {
+                request_id,
+                config: runtime.orch_config.read().await.clone(),
+            })
         }
         WireMessage::UpdateOrchestrationConfig {
             request_id,
@@ -362,9 +495,6 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
         } => {
             {
                 let mut cur = runtime.orch_config.write().await;
-                // Preserve existing account-wide default permission mode when an older client
-                // or Host Settings panel sends an OrchestrationConfig without `default_session_mode`,
-                // and never allow `SessionMode::Plan` to become the account-wide default.
                 if matches!(
                     config.default_session_mode,
                     Some(orbit_protocol::SessionMode::Plan)
@@ -385,64 +515,64 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             runtime
                 .keep_awake
                 .set_enabled(config.keep_awake_while_running);
-            match DaemonPersistedConfig::update(&runtime.home_dir, |cfg| {
-                cfg.orchestration = config.clone()
-            }) {
-                Ok(()) => {
+            rpc_map(
+                request_id,
+                "save_config_failed",
+                DaemonPersistedConfig::update(&runtime.home_dir, |cfg| {
+                    cfg.orchestration = config.clone()
+                }),
+                |()| {
                     let _ = runtime
                         .orchestrator
                         .broadcast_tx
                         .send(DaemonBroadcast::OrchestrationConfigUpdated(config.clone()));
-                    Some(WireMessage::OrchestrationConfigSnapshot { request_id, config })
-                }
-                Err(e) => Some(rpc_err(request_id, "save_config_failed", e)),
-            }
+                    WireMessage::OrchestrationConfigSnapshot { request_id, config }
+                },
+            )
         }
         WireMessage::SetAccountDefaultMode {
             request_id,
             mode,
             updated_at_ms,
         } => {
-            // Never allow transient Plan mode to become the account-wide default permission mode.
             if matches!(mode, orbit_protocol::SessionMode::Plan) {
-                return Some(WireMessage::Ack { request_id });
+                return Ok(Some(WireMessage::Ack { request_id }));
             }
             let updated_cfg = {
                 let mut cur = runtime.orch_config.write().await;
-                let should_apply = if updated_at_ms > 0 {
+                let apply = if updated_at_ms > 0 {
                     updated_at_ms >= cur.default_session_mode_updated_at_ms
                 } else {
-                    // Cold-start / unversioned fallback (`0`) only seeds when host has no default yet.
                     cur.default_session_mode.is_none()
                 };
-                if should_apply {
+                apply.then(|| {
                     cur.default_session_mode = Some(mode.clone());
                     if updated_at_ms > 0 {
                         cur.default_session_mode_updated_at_ms = updated_at_ms;
                     }
-                    Some(cur.clone())
-                } else {
-                    None
-                }
+                    cur.clone()
+                })
             };
             let Some(broadcast_cfg) = updated_cfg else {
-                return Some(WireMessage::Ack { request_id });
+                return Ok(Some(WireMessage::Ack { request_id }));
             };
-            match DaemonPersistedConfig::update(&runtime.home_dir, |cfg| {
-                cfg.orchestration.default_session_mode = Some(mode.clone());
-                if updated_at_ms > 0 {
-                    cfg.orchestration.default_session_mode_updated_at_ms = updated_at_ms;
-                }
-            }) {
-                Ok(()) => {
+            rpc_map(
+                request_id,
+                "save_config_failed",
+                DaemonPersistedConfig::update(&runtime.home_dir, |cfg| {
+                    cfg.orchestration.default_session_mode = Some(mode.clone());
+                    if updated_at_ms > 0 {
+                        cfg.orchestration.default_session_mode_updated_at_ms = updated_at_ms;
+                    }
+                }),
+                |()| {
                     let _ = runtime
                         .orchestrator
                         .broadcast_tx
                         .send(DaemonBroadcast::OrchestrationConfigUpdated(broadcast_cfg));
-                    Some(WireMessage::Ack { request_id })
-                }
-                Err(e) => Some(rpc_err(request_id, "save_config_failed", e)),
-            }
+                    WireMessage::Ack { request_id }
+                },
+            )
         }
         WireMessage::SyncComposerDraft {
             scope_key,
@@ -452,19 +582,15 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             client_seq,
             updated_at_ms,
         } => {
-            let allowed = if !auth.is_mesh_token() {
-                true
-            } else if scope_key == orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE {
-                false
-            } else {
-                is_agent_id_visible_to_session_async(
-                    runtime,
-                    auth,
-                    session_scope.as_ref(),
-                    &scope_key,
-                )
-                .await
-            };
+            let allowed = !auth.is_mesh_token()
+                || (scope_key != orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE
+                    && is_agent_id_visible_to_session_async(
+                        runtime,
+                        auth,
+                        session_scope,
+                        &scope_key,
+                    )
+                    .await);
             if allowed {
                 runtime.orchestrator.sync_live_composer_draft(
                     session_id,
@@ -487,7 +613,7 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                         && is_agent_id_visible_to_session_async(
                             runtime,
                             auth,
-                            session_scope.as_ref(),
+                            session_scope,
                             &d.scope_key,
                         )
                         .await
@@ -500,309 +626,97 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             Some(WireMessage::ComposerDraftsSnapshot { drafts })
         }
         WireMessage::GetPersonalRouterStatus { request_id } => {
-            let status = runtime.personal_router.status_snapshot().await;
             Some(WireMessage::PersonalRouterStatusSnapshot {
                 request_id,
-                status: Box::new(status),
+                status: Box::new(runtime.personal_router.status_snapshot().await),
             })
-        }
-        WireMessage::ConfigurePersonalRouter {
-            request_id,
-            config,
-            external_webhook_secret,
-            activate,
-        } => {
-            let pr = Arc::clone(&runtime.personal_router);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match pr
-                    .configure(*config, external_webhook_secret, activate)
-                    .await
-                {
-                    Ok(status) => WireMessage::PersonalRouterStatusSnapshot {
-                        request_id,
-                        status: Box::new(status),
-                    },
-                    Err(e) => rpc_err(request_id, "configure_personal_router_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
         }
         WireMessage::ProbeRouterCapabilities { request_id } => {
-            let capabilities = runtime.personal_router.probe_local_capabilities().await;
             Some(WireMessage::RouterCapabilitiesResponse {
                 request_id,
-                capabilities: Box::new(capabilities),
+                capabilities: Box::new(runtime.personal_router.probe_local_capabilities().await),
             })
-        }
-        WireMessage::DiscoverFleetRouterHosts { request_id } => {
-            let pr = Arc::clone(&runtime.personal_router);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let scope = session_scope.clone();
-            session.spawn_tracked(async move {
-                let hosts = pr
-                    .discover_fleet_router_hosts_for_scope(scope.as_ref())
-                    .await;
-                let reply = WireMessage::FleetRouterHostsSnapshot { request_id, hosts };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
         }
         WireMessage::ExportHermesBridgeConfig { request_id } => {
-            let bundle = runtime.personal_router.export_hermes_bridge_bundle().await;
             Some(WireMessage::HermesBridgeConfigResponse {
                 request_id,
-                bundle: Box::new(bundle),
+                bundle: Box::new(runtime.personal_router.export_hermes_bridge_bundle().await),
             })
         }
-        WireMessage::InspectProjectContext { request_id, cwd } => {
-            let pr = Arc::clone(&runtime.personal_router);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match pr.inspect_local_project_context(&cwd).await {
-                    Ok(context) => WireMessage::ProjectContextResponse {
-                        request_id,
-                        context: Box::new(context),
-                    },
-                    Err(e) => rpc_err(request_id, "inspect_project_context_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
         WireMessage::GetKeepAwakeStatus { request_id } => {
-            let status = runtime.keep_awake.status();
-            Some(WireMessage::KeepAwakeStatusSnapshot { request_id, status })
+            Some(WireMessage::KeepAwakeStatusSnapshot {
+                request_id,
+                status: runtime.keep_awake.status(),
+            })
         }
         WireMessage::ListOrchestrationSkills { request_id } => {
-            let user_home = resolve_user_home();
-            let skills = crate::skills::inspect_orchestration_skills(&user_home);
-            Some(WireMessage::OrchestrationSkillsSnapshot { request_id, skills })
+            Some(WireMessage::OrchestrationSkillsSnapshot {
+                request_id,
+                skills: crate::skills::inspect_orchestration_skills(&resolve_user_home()),
+            })
         }
         WireMessage::SyncOrchestrationSkills {
             request_id,
             skill_ids,
-        } => {
-            let user_home = resolve_user_home();
-            match crate::skills::sync_orchestration_skills(&user_home, &skill_ids) {
-                Ok(skills) => {
-                    {
-                        let mut cfg = runtime.orch_config.write().await;
-                        cfg.installed_skills = skill_ids;
-                        let _ = DaemonPersistedConfig::update(&runtime.home_dir, |c| {
-                            c.orchestration = cfg.clone()
-                        });
-                    }
-                    Some(WireMessage::OrchestrationSkillsSnapshot { request_id, skills })
-                }
-                Err(e) => Some(rpc_err(request_id, "sync_skills_failed", e)),
+        } => match crate::skills::sync_orchestration_skills(&resolve_user_home(), &skill_ids) {
+            Ok(skills) => {
+                let mut cfg = runtime.orch_config.write().await;
+                cfg.installed_skills = skill_ids;
+                let _ = DaemonPersistedConfig::update(&runtime.home_dir, |c| {
+                    c.orchestration = cfg.clone()
+                });
+                Some(WireMessage::OrchestrationSkillsSnapshot { request_id, skills })
             }
-        }
+            Err(e) => Some(rpc_err(request_id, "sync_skills_failed", e)),
+        },
         WireMessage::ListManagedSkills { request_id, cwd } => {
-            let authorized_cwd = match authorize_optional_skills_cwd(&runtime.store, cwd).await {
+            let auth_cwd = match authorize_optional_skills_cwd(&runtime.store, cwd).await {
                 Ok(c) => c,
-                Err(e) => return Some(rpc_err(request_id, "skill_permission_denied", e)),
+                Err(e) => return Ok(Some(rpc_err(request_id, "skill_permission_denied", e))),
             };
-            let orbit_home = runtime.home_dir.clone();
-            let user_home = resolve_user_home();
-            match tokio::task::spawn_blocking(move || {
-                crate::skills_manager::list_managed_skills(
-                    &orbit_home,
-                    &user_home,
-                    authorized_cwd.as_deref(),
-                )
-            })
-            .await
-            {
-                Ok(skills) => Some(WireMessage::ManagedSkillsSnapshot { request_id, skills }),
-                Err(e) => Some(rpc_err(request_id, "list_managed_skills_failed", e)),
-            }
-        }
-        WireMessage::ReadManagedSkill {
-            request_id,
-            skill_id,
-            cwd,
-        } => {
-            let authorized_cwd = match authorize_optional_skills_cwd(&runtime.store, cwd).await {
-                Ok(c) => c,
-                Err(e) => return Some(rpc_err(request_id, "skill_permission_denied", e)),
-            };
-            let orbit_home = runtime.home_dir.clone();
-            let user_home = resolve_user_home();
-            match tokio::task::spawn_blocking(move || {
-                crate::skills_manager::read_managed_skill(
-                    &orbit_home,
-                    &user_home,
-                    &skill_id,
-                    authorized_cwd.as_deref(),
-                )
-            })
-            .await
-            {
-                Ok(Ok(outcome)) => Some(WireMessage::ManagedSkillContentResponse {
-                    request_id,
-                    skill_id: outcome.skill_id,
-                    content: outcome.content,
-                    etag: outcome.etag,
-                }),
-                Ok(Err(e)) => Some(rpc_err(request_id, e.rpc_code(), e)),
-                Err(e) => Some(rpc_err(request_id, "read_managed_skill_failed", e)),
-            }
-        }
-        WireMessage::UpsertManagedSkill(__boxed_req) => {
-            let orbit_protocol::UpsertManagedSkillRequest {
+            let (oh, uh) = (runtime.home_dir.clone(), resolve_user_home());
+            rpc_map(
                 request_id,
-                scope,
-                cwd,
-                slug,
-                name,
-                description,
-                content,
-                enabled,
-                expected_etag,
-                create_only,
-            } = *__boxed_req;
-
-            let authorized_cwd = match authorize_optional_skills_cwd(&runtime.store, cwd).await {
-                Ok(c) => c,
-                Err(e) => return Some(rpc_err(request_id, "skill_permission_denied", e)),
-            };
-            let orbit_home = runtime.home_dir.clone();
-            let user_home = resolve_user_home();
-            let params = crate::skills_manager::UpsertSkillParams {
-                scope,
-                cwd: authorized_cwd,
-                slug,
-                name,
-                description,
-                content,
-                enabled,
-                precondition: crate::skills_manager::SkillWritePrecondition::from_wire(
-                    create_only,
-                    expected_etag,
-                ),
-            };
-            match tokio::task::spawn_blocking(move || {
-                crate::skills_manager::upsert_managed_skill(&orbit_home, &user_home, params)
-            })
-            .await
-            {
-                Ok(Ok(skills)) => Some(WireMessage::ManagedSkillsSnapshot { request_id, skills }),
-                Ok(Err(e)) => Some(rpc_err(request_id, e.rpc_code(), e)),
-                Err(e) => Some(rpc_err(request_id, "upsert_managed_skill_failed", e)),
-            }
+                "list_managed_skills_failed",
+                run_blocking_ok(move || {
+                    crate::skills_manager::list_managed_skills(&oh, &uh, auth_cwd.as_deref())
+                })
+                .await,
+                |skills| WireMessage::ManagedSkillsSnapshot { request_id, skills },
+            )
         }
-        WireMessage::ToggleManagedSkill {
-            request_id,
-            skill_id,
-            enabled,
-            cwd,
-        } => {
-            let authorized_cwd = match authorize_optional_skills_cwd(&runtime.store, cwd).await {
-                Ok(c) => c,
-                Err(e) => return Some(rpc_err(request_id, "skill_permission_denied", e)),
-            };
-            let orbit_home = runtime.home_dir.clone();
-            let user_home = resolve_user_home();
-            match tokio::task::spawn_blocking(move || {
-                crate::skills_manager::toggle_managed_skill(
-                    &orbit_home,
-                    &user_home,
-                    &skill_id,
-                    enabled,
-                    authorized_cwd.as_deref(),
-                )
-            })
+        WireMessage::UpsertManagedSkill(boxed) => {
+            let r = *boxed;
+            run_managed_skill_rpc(
+                runtime,
+                r.request_id,
+                r.cwd,
+                "upsert_managed_skill_failed",
+                move |oh, uh, cwd| {
+                    crate::skills_manager::upsert_managed_skill(
+                        &oh,
+                        &uh,
+                        crate::skills_manager::UpsertSkillParams {
+                            scope: r.scope,
+                            cwd,
+                            slug: r.slug,
+                            name: r.name,
+                            description: r.description,
+                            content: r.content,
+                            enabled: r.enabled,
+                            precondition: SkillWritePrecondition::from_wire(
+                                r.create_only,
+                                r.expected_etag,
+                            ),
+                        },
+                    )
+                },
+                |skills| WireMessage::ManagedSkillsSnapshot {
+                    request_id: r.request_id,
+                    skills,
+                },
+            )
             .await
-            {
-                Ok(Ok(skills)) => Some(WireMessage::ManagedSkillsSnapshot { request_id, skills }),
-                Ok(Err(e)) => Some(rpc_err(request_id, e.rpc_code(), e)),
-                Err(e) => Some(rpc_err(request_id, "toggle_managed_skill_failed", e)),
-            }
-        }
-        WireMessage::DeleteManagedSkill {
-            request_id,
-            skill_id,
-            cwd,
-        } => {
-            let authorized_cwd = match authorize_optional_skills_cwd(&runtime.store, cwd).await {
-                Ok(c) => c,
-                Err(e) => return Some(rpc_err(request_id, "skill_permission_denied", e)),
-            };
-            let orbit_home = runtime.home_dir.clone();
-            let user_home = resolve_user_home();
-            match tokio::task::spawn_blocking(move || {
-                crate::skills_manager::delete_managed_skill(
-                    &orbit_home,
-                    &user_home,
-                    &skill_id,
-                    authorized_cwd.as_deref(),
-                )
-            })
-            .await
-            {
-                Ok(Ok(skills)) => Some(WireMessage::ManagedSkillsSnapshot { request_id, skills }),
-                Ok(Err(e)) => Some(rpc_err(request_id, e.rpc_code(), e)),
-                Err(e) => Some(rpc_err(request_id, "delete_managed_skill_failed", e)),
-            }
-        }
-        WireMessage::ImportManagedSkill {
-            request_id,
-            scope,
-            cwd,
-            source_markdown_or_path,
-            slug_override,
-            expected_etag,
-            create_only,
-        } => {
-            let authorized_cwd = match authorize_optional_skills_cwd(&runtime.store, cwd).await {
-                Ok(c) => c,
-                Err(e) => return Some(rpc_err(request_id, "skill_permission_denied", e)),
-            };
-            let orbit_home = runtime.home_dir.clone();
-            let user_home = resolve_user_home();
-            match tokio::task::spawn_blocking(move || {
-                crate::skills_manager::import_managed_skill(
-                    &orbit_home,
-                    &user_home,
-                    scope,
-                    authorized_cwd.as_deref(),
-                    &source_markdown_or_path,
-                    slug_override.as_deref(),
-                    crate::skills_manager::SkillWritePrecondition::from_wire(
-                        create_only,
-                        expected_etag,
-                    ),
-                )
-            })
-            .await
-            {
-                Ok(Ok(skills)) => Some(WireMessage::ManagedSkillsSnapshot { request_id, skills }),
-                Ok(Err(e)) => Some(rpc_err(request_id, e.rpc_code(), e)),
-                Err(e) => Some(rpc_err(request_id, "import_managed_skill_failed", e)),
-            }
-        }
-
-        // Provider-Native Subagent Observability
-        WireMessage::ListProviderSubagents {
-            request_id,
-            parent_agent_id,
-        } => {
-            let paid_bg = parent_agent_id.clone();
-            match run_blocking_store(&runtime.store, move |s| s.list_provider_subagents(&paid_bg))
-                .await
-            {
-                Ok(subagents) => Some(WireMessage::ProviderSubagentsSnapshot {
-                    request_id,
-                    parent_agent_id,
-                    subagents,
-                }),
-                Err(e) => Some(rpc_err(request_id, "store_error", e)),
-            }
         }
         WireMessage::SubscribeProviderSubagent {
             request_id,
@@ -811,30 +725,25 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             since_seq,
         } => {
             subscribed_provider_subagents.insert((parent_agent_id.clone(), subagent_id.clone()));
-            let paid_bg = parent_agent_id.clone();
-            let sid_bg = subagent_id.clone();
-            match run_blocking_store(&runtime.store, move |s| {
-                s.fetch_provider_subagent_events_since(&paid_bg, &sid_bg, since_seq, 1000)
-            })
-            .await
-            {
-                Ok((events, has_more)) => Some(WireMessage::ProviderSubagentTimelineCatchup {
+            let (paid, sid) = (parent_agent_id.clone(), subagent_id.clone());
+            rpc_store_map(
+                &runtime.store,
+                request_id,
+                "store_error",
+                move |s| s.fetch_provider_subagent_events_since(&paid, &sid, since_seq, 1000),
+                |(events, has_more)| WireMessage::ProviderSubagentTimelineCatchup {
                     request_id,
                     parent_agent_id,
                     subagent_id,
                     events,
                     has_more,
-                }),
-                Err(e) => Some(rpc_err(request_id, "store_error", e)),
-            }
+                },
+            )
+            .await
         }
-
-        // Quotas & Provider Model Catalogs (spawned off-loop so slow CLI probes never block RPC or PTY!)
         WireMessage::RefreshQuotas { request_id } => {
             let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
+            ctx.spawn_wire(async move {
                 let (snapshots, freshly_probed) =
                     rt.refresh_provider_quotas_with_spares(true).await;
                 if freshly_probed {
@@ -847,17 +756,11 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                         .await;
                     }
                 }
-                let _ = tx
-                    .send(SessionFrame::Wire {
-                        msg: WireMessage::QuotaReport {
-                            request_id: Some(request_id),
-                            snapshots,
-                        },
-                        zstd,
-                    })
-                    .await;
-            });
-            None
+                WireMessage::QuotaReport {
+                    request_id: Some(request_id),
+                    snapshots,
+                }
+            })
         }
         WireMessage::InspectExternalIdeMigration { .. }
         | WireMessage::ExecuteExternalIdeMigration { .. } => {
@@ -875,16 +778,18 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                 conflict,
             }) = req
             else {
-                return None;
+                return Ok(None);
             };
             let cwd = match authorize_optional_skills_cwd(&runtime.store, cwd).await {
                 Ok(c) => c,
-                Err(e) => return Some(rpc_err(request_id, "migration", e)),
+                Err(e) => return Ok(Some(rpc_err(request_id, "migration", e))),
             };
             let home = runtime.home_dir.clone();
             let _lock = runtime.mcp_config_lock.lock().await;
-            Some(
-                match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            rpc_blocking_map(
+                request_id,
+                "migration",
+                move || -> anyhow::Result<_> {
                     Ok(serde_json::to_value(ide_migrate::migrate(
                         &home,
                         &resolve_user_home(),
@@ -893,37 +798,20 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                         apply,
                         conflict,
                     )?)?)
-                })
-                .await
-                {
-                    Ok(Ok(items)) => WireMessage::ExternalIdeMigrationResult { request_id, items },
-                    Ok(Err(e)) => rpc_err(request_id, "migration", e),
-                    Err(e) => rpc_err(request_id, "migration", e),
                 },
+                |items| WireMessage::ExternalIdeMigrationResult { request_id, items },
             )
+            .await
         }
-        WireMessage::CompactAgentContext {
-            request_id,
-            agent_id,
-        } => Some(
-            match runtime.orchestrator.compact_agent(&agent_id, None).await {
-                Ok(()) => WireMessage::Ack { request_id },
-                Err(e) => rpc_err(request_id, "compaction", e),
-            },
-        ),
         WireMessage::GetSandboxConfig { request_id } => {
             let home = runtime.home_dir.clone();
-            Some(
-                match tokio::task::spawn_blocking(move || {
-                    DaemonPersistedConfig::load(&home).sandbox_policy
-                })
-                .await
-                {
-                    Ok(sandbox_policy) => WireMessage::SandboxConfig {
-                        request_id,
-                        sandbox_policy,
-                    },
-                    Err(e) => rpc_err(request_id, "sandbox_config", e),
+            rpc_map(
+                request_id,
+                "sandbox_config",
+                run_blocking_ok(move || DaemonPersistedConfig::load(&home).sandbox_policy).await,
+                |sandbox_policy| WireMessage::SandboxConfig {
+                    request_id,
+                    sandbox_policy,
                 },
             )
         }
@@ -931,32 +819,33 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             request_id,
             sandbox_policy,
         } => {
-            if let Some(ref policy) = sandbox_policy {
-                let bad_path = policy
+            if let Some(ref policy) = sandbox_policy
+                && policy
                     .writable_roots
                     .iter()
                     .chain(policy.denied_read_paths.iter())
-                    .any(|p| p.trim().is_empty() || p.chars().any(char::is_control));
-                if bad_path {
-                    return Some(rpc_err(
-                        request_id,
-                        "sandbox_config",
-                        "sandbox paths must be non-empty and free of control characters",
-                    ));
-                }
+                    .any(|p| p.trim().is_empty() || p.chars().any(char::is_control))
+            {
+                return Ok(Some(rpc_err(
+                    request_id,
+                    "sandbox_config",
+                    "sandbox paths must be non-empty and free of control characters",
+                )));
             }
-            let home = runtime.home_dir.clone();
-            let store = runtime.store.clone();
-            let policy_to_save = sandbox_policy.clone();
-            Some(
-                match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    DaemonPersistedConfig::update(&home, |c| {
-                        c.sandbox_policy = policy_to_save.clone();
-                    })?;
-                    let mode_label = policy_to_save
+            let (home, store, to_save) = (
+                runtime.home_dir.clone(),
+                Arc::clone(&runtime.store),
+                sandbox_policy.clone(),
+            );
+            rpc_blocking_map(
+                request_id,
+                "sandbox_config",
+                move || -> anyhow::Result<()> {
+                    DaemonPersistedConfig::update(&home, |c| c.sandbox_policy = to_save.clone())?;
+                    let mode_label = to_save
                         .as_ref()
                         .map(|p| format!("{:?}", p.mode))
-                        .unwrap_or_else(|| "None".to_string());
+                        .unwrap_or_else(|| "None".into());
                     let _ = store.append_audit_event(
                         "sandbox",
                         "update_config",
@@ -965,146 +854,48 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                         "allow",
                         &serde_json::json!({
                             "mode": mode_label,
-                            "allow_network": policy_to_save.as_ref().is_some_and(|p| p.allow_network),
+                            "allow_network": to_save.as_ref().is_some_and(|p| p.allow_network),
                         }),
                     );
                     Ok(())
-                })
-                .await
-                {
-                    Ok(Ok(())) => WireMessage::SandboxConfig {
-                        request_id,
-                        sandbox_policy,
-                    },
-                    Ok(Err(e)) => rpc_err(request_id, "sandbox_config", e),
-                    Err(e) => rpc_err(request_id, "sandbox_config", e),
+                },
+                |()| WireMessage::SandboxConfig {
+                    request_id,
+                    sandbox_policy,
                 },
             )
-        }
-        WireMessage::GetAuditChainStatus { request_id } => {
-            let s = runtime.store.clone();
-            Some(
-                match tokio::task::spawn_blocking(move || {
-                    s.verify_audit_chain(s.audit_verifying_key().as_ref())
-                })
-                .await
-                {
-                    Ok(Ok(verification)) => WireMessage::AuditChainStatus {
-                        request_id,
-                        verification,
-                    },
-                    Ok(Err(e)) => rpc_err(request_id, "audit", e),
-                    Err(e) => rpc_err(request_id, "audit", e),
-                },
-            )
-        }
-        WireMessage::ExportAuditChain {
-            request_id,
-            after_seq,
-        } => {
-            let s = runtime.store.clone();
-            Some(
-                match tokio::task::spawn_blocking(move || s.export_audit_chain_jsonl(after_seq))
-                    .await
-                {
-                    Ok(Ok((jsonl, next_after_seq))) => WireMessage::AuditChainExport {
-                        request_id,
-                        jsonl,
-                        next_after_seq,
-                    },
-                    Ok(Err(e)) => rpc_err(request_id, "audit", e),
-                    Err(e) => rpc_err(request_id, "audit", e),
-                },
-            )
-        }
-        WireMessage::ExportDiagnosticBundle { request_id } => {
-            Some(match diagnostics::bundle(runtime).await {
-                Ok(bundle) => WireMessage::DiagnosticBundleReady { request_id, bundle },
-                Err(e) => rpc_err(request_id, "diagnostics", e),
-            })
-        }
-        WireMessage::GetSessionUsage {
-            request_id,
-            agent_id,
-        } => {
-            let store = Arc::clone(&runtime.store);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply =
-                    match tokio::task::spawn_blocking(move || store.session_usage(&agent_id)).await
-                    {
-                        Ok(Ok(usage)) => WireMessage::SessionUsageResponse { request_id, usage },
-                        Ok(Err(e)) => rpc_err(request_id, "session_usage_failed", e),
-                        Err(e) => rpc_err(request_id, "session_usage_failed", e),
-                    };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::GetUsageInsights { request_id, days } => {
-            let store = Arc::clone(&runtime.store);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match tokio::task::spawn_blocking(move || {
-                    crate::usage::build_usage_insights_snapshot(&store, days, chrono::Utc::now())
-                })
-                .await
-                {
-                    Ok(Ok(snapshot)) => WireMessage::UsageInsightsResponse {
-                        request_id,
-                        snapshot: Box::new(snapshot),
-                    },
-                    Ok(Err(e)) => rpc_err(request_id, "usage_insights_failed", e),
-                    Err(e) => rpc_err(request_id, "usage_insights_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
+            .await
         }
         WireMessage::GetContextOccupancy {
             request_id,
             agent_id,
         } => {
-            let store = Arc::clone(&runtime.store);
-            let orchestrator = Arc::clone(&runtime.orchestrator);
-            let orbit_home = runtime.home_dir.clone();
-            let user_home = resolve_user_home();
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let single_call_prompt = orchestrator
-                    .latest_single_call_prompt_tokens(&agent_id)
-                    .await;
-                let reply = match tokio::task::spawn_blocking(move || {
-                    crate::usage::compute_context_occupancy(
-                        &store,
-                        &orbit_home,
-                        &user_home,
-                        &agent_id,
-                        single_call_prompt,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(breakdown)) => WireMessage::ContextOccupancyResponse {
-                        request_id,
-                        breakdown,
-                    },
-                    Ok(Err(e)) => rpc_err(request_id, "context_occupancy_failed", e),
-                    Err(e) => rpc_err(request_id, "context_occupancy_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
+            let (store, orch, oh, uh) = (
+                Arc::clone(&runtime.store),
+                Arc::clone(&runtime.orchestrator),
+                runtime.home_dir.clone(),
+                resolve_user_home(),
+            );
+            ctx.spawn_res(
+                request_id,
+                "context_occupancy_failed",
+                async move {
+                    let tokens = orch.latest_single_call_prompt_tokens(&agent_id).await;
+                    run_blocking_rpc(move || {
+                        crate::usage::compute_context_occupancy(&store, &oh, &uh, &agent_id, tokens)
+                    })
+                    .await
+                },
+                move |breakdown| WireMessage::ContextOccupancyResponse {
+                    request_id,
+                    breakdown,
+                },
+            )
         }
         WireMessage::GetControlOperationStatus { request_id, op_id } => {
-            let orchestrator = Arc::clone(&runtime.orchestrator);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match orchestrator.get_control_operation_status(&op_id).await {
+            let orch = Arc::clone(&runtime.orchestrator);
+            ctx.spawn_wire(async move {
+                match orch.get_control_operation_status(&op_id).await {
                     Ok(Some(status)) => WireMessage::ControlOperationStatus {
                         request_id,
                         status: status.into_protocol_view(),
@@ -1121,208 +912,11 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                         },
                     },
                     Err(e) => rpc_err(request_id, "control_operation_status_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
+                }
+            })
         }
-        WireMessage::ListProviderModels {
-            request_id,
-            force_refresh,
-        } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let catalogs = rt.get_or_probe_provider_catalogs(force_refresh).await;
-                let _ = tx
-                    .send(SessionFrame::Wire {
-                        msg: WireMessage::ProviderModelsSnapshot {
-                            request_id,
-                            catalogs,
-                        },
-                        zstd,
-                    })
-                    .await;
-            });
-            None
-        }
-        WireMessage::StageAttachmentChunk {
-            request_id,
-            upload_id,
-            filename,
-            chunk_index,
-            total_chunks,
-            data_b64,
-        } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match rt
-                    .attachments
-                    .ingest_chunk(upload_id, filename, chunk_index, total_chunks, data_b64)
-                    .await
-                {
-                    Ok(res) => WireMessage::AttachmentStaged {
-                        request_id,
-                        upload_id: res.upload_id,
-                        chunk_index: res.chunk_index,
-                        completed: res.completed,
-                        path: res.path,
-                        filename: res.filename,
-                        size_bytes: res.size_bytes,
-                    },
-                    Err(e) => rpc_err(request_id, "stage_attachment_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::WarmSideSession {
-            request_id,
-            agent_id,
-            cwd,
-            provider,
-            acp_agent_id,
-            model,
-            effort,
-            fast_mode,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let side_sessions = Arc::clone(&runtime.side_sessions);
-            let _ = session.spawn_tracked(async move {
-                let reply = match side_sessions
-                    .warm_session(
-                        agent_id.as_deref(),
-                        &cwd,
-                        provider,
-                        acp_agent_id.as_deref(),
-                        model.as_deref(),
-                        effort,
-                        fast_mode,
-                    )
-                    .await
-                {
-                    Ok(res) => WireMessage::SideSessionWarmed {
-                        request_id,
-                        scope_key: res.scope_key,
-                        strategy: res.strategy,
-                        synced_parent_seq: res.synced_parent_seq,
-                        warm: res.warm,
-                    },
-                    Err(e) => rpc_err(request_id, "warm_side_session_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::CancelSideQuestion {
-            request_id,
-            target_request_id,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let side_sessions = Arc::clone(&runtime.side_sessions);
-            session.spawn_tracked(async move {
-                let _ = side_sessions.cancel_request(target_request_id).await;
-                let _ = tx
-                    .send(SessionFrame::Wire {
-                        msg: WireMessage::Ack { request_id },
-                        zstd,
-                    })
-                    .await;
-            });
-            None
-        }
-        WireMessage::GetSideQuestionThread {
-            request_id,
-            agent_id,
-            cwd,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let side_sessions = Arc::clone(&runtime.side_sessions);
-            session.spawn_tracked(async move {
-                let reply = match side_sessions.get_thread(agent_id.as_deref(), &cwd).await {
-                    Ok(thread) => WireMessage::SideQuestionThreadLoaded {
-                        request_id,
-                        thread: thread.map(Box::new),
-                    },
-                    Err(e) => rpc_err(request_id, "get_side_question_thread_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::ResetSideQuestionThread {
-            request_id,
-            agent_id,
-            cwd,
-            clear_history,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let side_sessions = Arc::clone(&runtime.side_sessions);
-            session.spawn_tracked(async move {
-                let reply = match side_sessions
-                    .reset_thread(agent_id.as_deref(), &cwd, clear_history)
-                    .await
-                {
-                    Ok(()) => WireMessage::Ack { request_id },
-                    Err(e) => rpc_err(request_id, "reset_side_question_thread_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::PromoteSideQuestionToSession {
-            request_id,
-            agent_id,
-            cwd,
-            target,
-            title,
-            initial_prompt,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let side_sessions = Arc::clone(&runtime.side_sessions);
-            session.spawn_tracked(async move {
-                let reply = match side_sessions
-                    .promote_to_session(agent_id.as_deref(), &cwd, *target, title, initial_prompt)
-                    .await
-                {
-                    Ok((agent, workspace)) => WireMessage::AgentForked {
-                        request_id,
-                        agent: Box::new(agent),
-                        workspace: workspace.map(Box::new),
-                    },
-                    Err(e) => rpc_err(request_id, "promote_side_question_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::AskSideQuestion(__boxed_req) => {
-            let orbit_protocol::AskSideQuestionRequest {
-                request_id,
-                agent_id,
-                cwd,
-                provider,
-                acp_agent_id,
-                model,
-                effort,
-                fast_mode,
-                question,
-                context_summary: _,
-                attachments,
-                quotes,
-                force_fresh_fork,
-                entry_id,
-                rich_events,
-            } = *__boxed_req;
-
+        WireMessage::AskSideQuestion(boxed) => {
+            let r = *boxed;
             struct CancelSideOnDrop {
                 side_sessions: Arc<crate::side_session::SideSessionManager>,
                 request_id: Uuid,
@@ -1331,40 +925,34 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             impl Drop for CancelSideOnDrop {
                 fn drop(&mut self) {
                     if !self.completed {
-                        let mgr = Arc::clone(&self.side_sessions);
-                        let rid = self.request_id;
+                        let (mgr, rid) = (Arc::clone(&self.side_sessions), self.request_id);
                         tokio::spawn(async move {
                             let _ = mgr.cancel_request(rid).await;
                         });
                     }
                 }
             }
-
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let keep_awake = runtime.keep_awake.clone();
-            let side_sessions = Arc::clone(&runtime.side_sessions);
+            let (forward_tx, zstd, keep_awake, side_sessions) = (
+                ctx.out_tx.clone(),
+                ctx.zstd,
+                runtime.keep_awake.clone(),
+                Arc::clone(&runtime.side_sessions),
+            );
             let fallback_scope =
-                orbit_protocol::canonical_side_question_scope_key(agent_id.as_deref(), &cwd);
-            let fallback_entry_id = entry_id
+                orbit_protocol::canonical_side_question_scope_key(r.agent_id.as_deref(), &r.cwd);
+            let fallback_entry_id = r
+                .entry_id
                 .clone()
                 .unwrap_or_else(|| format!("sqe_{}", Uuid::new_v4().simple()));
-            let _ = session.spawn_tracked(async move {
-                let _keep_awake_lease =
-                    keep_awake.acquire_lease(format!("side_question:{request_id}"));
+            let (request_id, rich_events) = (r.request_id, r.rich_events);
+            ctx.spawn_wire(async move {
+                let _lease = keep_awake.acquire_lease(format!("side_question:{request_id}"));
                 let mut cancel_guard = CancelSideOnDrop {
                     side_sessions: Arc::clone(&side_sessions),
                     request_id,
                     completed: false,
                 };
-                let (ev_tx, mut ev_rx) = mpsc::channel::<(
-                    String,
-                    String,
-                    String,
-                    orbit_protocol::SideQuestionEventPayload,
-                )>(256);
-                let forward_tx = tx.clone();
-                // Aborted immediately by `forward_abort` if the outer tracked task is cancelled.
+                let (ev_tx, mut ev_rx) = mpsc::channel(256);
                 let forward_task = tokio::spawn(async move {
                     while let Some((scope_key, side_thread_id, eid, event)) = ev_rx.recv().await {
                         let wire = if rich_events {
@@ -1396,22 +984,21 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                     }
                 });
                 let forward_abort = AbortTaskOnDrop(forward_task.abort_handle());
-
                 let result = side_sessions
                     .ask_side_question(
                         crate::side_session::DaemonAskSideQuestionParams {
                             request_id,
-                            agent_id,
-                            cwd,
-                            provider,
-                            acp_agent_id,
-                            model,
-                            effort,
-                            fast_mode,
-                            question,
-                            attachments,
-                            quotes,
-                            force_fresh_fork,
+                            agent_id: r.agent_id,
+                            cwd: r.cwd,
+                            provider: r.provider,
+                            acp_agent_id: r.acp_agent_id,
+                            model: r.model,
+                            effort: r.effort,
+                            fast_mode: r.fast_mode,
+                            question: r.question,
+                            attachments: r.attachments,
+                            quotes: r.quotes,
+                            force_fresh_fork: r.force_fresh_fork,
                             entry_id: Some(fallback_entry_id.clone()),
                         },
                         ev_tx,
@@ -1420,19 +1007,18 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                 cancel_guard.completed = true;
                 std::mem::forget(forward_abort);
                 let _ = forward_task.await;
-
-                let done_msg = if rich_events {
+                if rich_events {
                     match result {
-                        Ok(outcome) => WireMessage::SideQuestionEvent {
+                        Ok(o) => WireMessage::SideQuestionEvent {
                             request_id,
-                            scope_key: outcome.scope_key,
-                            side_thread_id: outcome.side_thread_id,
-                            entry_id: outcome.entry_id,
+                            scope_key: o.scope_key,
+                            side_thread_id: o.side_thread_id,
+                            entry_id: o.entry_id,
                             event: Box::new(orbit_protocol::SideQuestionEventPayload::Done {
-                                full_text: outcome.full_text,
+                                full_text: o.full_text,
                                 error: None,
-                                cancelled: outcome.cancelled,
-                                usage: outcome.usage,
+                                cancelled: o.cancelled,
+                                usage: o.usage,
                             }),
                         },
                         Err(err) => WireMessage::SideQuestionEvent {
@@ -1450,314 +1036,51 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                     }
                 } else {
                     match result {
-                        Ok(outcome) => {
-                            let error = if outcome.cancelled && outcome.full_text.trim().is_empty()
-                            {
-                                Some("Cancelled".to_string())
-                            } else {
-                                None
-                            };
-                            WireMessage::SideQuestionDone {
-                                request_id,
-                                full_text: outcome.full_text,
-                                error,
-                            }
-                        }
+                        Ok(o) => WireMessage::SideQuestionDone {
+                            request_id,
+                            error: (o.cancelled && o.full_text.trim().is_empty())
+                                .then(|| "Cancelled".to_string()),
+                            full_text: o.full_text,
+                        },
                         Err(err) => WireMessage::SideQuestionDone {
                             request_id,
                             full_text: String::new(),
                             error: Some(err),
                         },
                     }
-                };
-                let _ = tx
-                    .send(SessionFrame::Wire {
-                        msg: done_msg,
-                        zstd,
-                    })
-                    .await;
-            });
-            None
+                }
+            })
         }
-
-        // Bidirectional IM Channels (Lark / Feishu, Telegram, Slack, Discord + Remote Approvals)
-        WireMessage::ListImChannels { request_id } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
+        WireMessage::UpsertImChannel(boxed) => {
+            let r = *boxed;
             let im = Arc::clone(&runtime.im_channels);
-            session.spawn_tracked(async move {
-                let reply = match im.list_snapshot().await {
-                    Ok(snap) => WireMessage::ImChannelsSnapshot {
-                        request_id,
-                        channels: snap.channels,
-                        bindings: snap.bindings,
-                        base_webhook_url: snap.base_webhook_url,
-                    },
-                    Err(e) => rpc_err(request_id, "list_im_channels_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::UpsertImChannel(__boxed_req) => {
-            let orbit_protocol::UpsertImChannelRequest {
-                request_id,
-                channel_id,
-                name,
-                platform,
-                enabled,
-                transport_mode,
-                app_id,
-                primary_secret,
-                signing_secret,
-                app_token,
-                public_key,
-                keep_existing_secrets,
-                allowed_chat_ids,
-                allowed_user_ids,
-                default_workspace_cwd,
-                default_provider,
-                default_mode,
-                forward_approvals,
-                routing_mode,
-                router_mirror_policy,
-            } = *__boxed_req;
-
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let im = Arc::clone(&runtime.im_channels);
-            session.spawn_tracked(async move {
-                let spec = UpsertImChannelSpec {
-                    channel_id,
-                    name,
-                    platform,
-                    enabled,
-                    transport_mode,
-                    app_id,
-                    primary_secret,
-                    signing_secret,
-                    app_token,
-                    public_key,
-                    keep_existing_secrets,
-                    allowed_chat_ids,
-                    allowed_user_ids,
-                    default_workspace_cwd,
-                    default_provider,
-                    default_mode,
-                    forward_approvals,
-                    routing_mode,
-                    router_mirror_policy,
-                };
-                let reply = match im.upsert_channel(spec).await {
-                    Ok(snap) => WireMessage::ImChannelsSnapshot {
-                        request_id,
-                        channels: snap.channels,
-                        bindings: snap.bindings,
-                        base_webhook_url: snap.base_webhook_url,
-                    },
-                    Err(e) => rpc_err(request_id, "upsert_im_channel_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::DeleteImChannel {
-            request_id,
-            channel_id,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let im = Arc::clone(&runtime.im_channels);
-            session.spawn_tracked(async move {
-                let reply = match im.delete_channel(&channel_id).await {
-                    Ok(snap) => WireMessage::ImChannelsSnapshot {
-                        request_id,
-                        channels: snap.channels,
-                        bindings: snap.bindings,
-                        base_webhook_url: snap.base_webhook_url,
-                    },
-                    Err(e) => rpc_err(request_id, "delete_im_channel_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::TestImChannel {
-            request_id,
-            channel_id,
-            target_chat_id,
-            message,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let im = Arc::clone(&runtime.im_channels);
-            session.spawn_tracked(async move {
-                let (ok, detail) = im
-                    .test_channel(&channel_id, &target_chat_id, &message)
-                    .await;
-                let reply = WireMessage::ImChannelTestResponse {
-                    request_id,
-                    ok,
-                    detail,
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::ListPushDevices { request_id } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let push = Arc::clone(&runtime.push);
-            session.spawn_tracked(async move {
-                let reply = match tokio::task::spawn_blocking(move || push.list_snapshot()).await {
-                    Ok(Ok(snap)) => WireMessage::PushDevicesSnapshot {
-                        request_id,
-                        devices: snap.devices,
-                        preferences: snap.preferences,
-                    },
-                    Ok(Err(e)) => rpc_err(request_id, "list_push_devices_failed", e),
-                    Err(e) => rpc_err(request_id, "list_push_devices_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::RegisterPushDevice {
-            request_id,
-            device_id,
-            platform,
-            device_name,
-            device_token,
-            live_activity_token,
-            sandbox,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let push = Arc::clone(&runtime.push);
-            session.spawn_tracked(async move {
-                let reply = match tokio::task::spawn_blocking(move || {
-                    push.register_device(
-                        device_id,
-                        platform,
-                        device_name,
-                        device_token,
-                        sandbox,
-                        live_activity_token,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(snap)) => WireMessage::PushDevicesSnapshot {
-                        request_id,
-                        devices: snap.devices,
-                        preferences: snap.preferences,
-                    },
-                    Ok(Err(e)) => rpc_err(request_id, "register_push_device_failed", e),
-                    Err(e) => rpc_err(request_id, "register_push_device_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::RegisterLiveActivityToken {
-            request_id,
-            device_id,
-            live_activity_token,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let push = Arc::clone(&runtime.push);
-            session.spawn_tracked(async move {
-                let reply = match tokio::task::spawn_blocking(move || {
-                    push.register_live_activity_token(&device_id, live_activity_token.as_deref())
-                })
-                .await
-                {
-                    Ok(Ok(snap)) => WireMessage::PushDevicesSnapshot {
-                        request_id,
-                        devices: snap.devices,
-                        preferences: snap.preferences,
-                    },
-                    Ok(Err(e)) => rpc_err(request_id, "register_live_activity_failed", e),
-                    Err(e) => rpc_err(request_id, "register_live_activity_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::UnregisterPushDevice {
-            request_id,
-            device_id,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let push = Arc::clone(&runtime.push);
-            session.spawn_tracked(async move {
-                let reply =
-                    match tokio::task::spawn_blocking(move || push.unregister_device(&device_id))
-                        .await
-                    {
-                        Ok(Ok(snap)) => WireMessage::PushDevicesSnapshot {
-                            request_id,
-                            devices: snap.devices,
-                            preferences: snap.preferences,
-                        },
-                        Ok(Err(e)) => rpc_err(request_id, "unregister_push_device_failed", e),
-                        Err(e) => rpc_err(request_id, "unregister_push_device_failed", e),
-                    };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::UpdatePushPreferences {
-            request_id,
-            preferences,
-            gateway_auth_token,
-            keep_existing_gateway_token,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let push = Arc::clone(&runtime.push);
-            session.spawn_tracked(async move {
-                let reply = match tokio::task::spawn_blocking(move || {
-                    push.update_preferences(
-                        preferences,
-                        gateway_auth_token,
-                        keep_existing_gateway_token,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(snap)) => WireMessage::PushDevicesSnapshot {
-                        request_id,
-                        devices: snap.devices,
-                        preferences: snap.preferences,
-                    },
-                    Ok(Err(e)) => rpc_err(request_id, "update_push_preferences_failed", e),
-                    Err(e) => rpc_err(request_id, "update_push_preferences_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::TestPushNotification {
-            request_id,
-            device_id,
-        } => {
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            let push = Arc::clone(&runtime.push);
-            session.spawn_tracked(async move {
-                let res = push.test_push(device_id.as_deref()).await;
-                let reply = WireMessage::PushTestResponse {
-                    request_id,
-                    attempted: res.attempted,
-                    delivered: res.delivered,
-                    detail: res.detail,
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
+            let spec = UpsertImChannelSpec {
+                channel_id: r.channel_id,
+                name: r.name,
+                platform: r.platform,
+                enabled: r.enabled,
+                transport_mode: r.transport_mode,
+                app_id: r.app_id,
+                primary_secret: r.primary_secret,
+                signing_secret: r.signing_secret,
+                app_token: r.app_token,
+                public_key: r.public_key,
+                keep_existing_secrets: r.keep_existing_secrets,
+                allowed_chat_ids: r.allowed_chat_ids,
+                allowed_user_ids: r.allowed_user_ids,
+                default_workspace_cwd: r.default_workspace_cwd,
+                default_provider: r.default_provider,
+                default_mode: r.default_mode,
+                forward_approvals: r.forward_approvals,
+                routing_mode: r.routing_mode,
+                router_mirror_policy: r.router_mirror_policy,
+            };
+            ctx.spawn_res(
+                r.request_id,
+                "upsert_im_channel_failed",
+                async move { im.upsert_channel(spec).await },
+                move |s| im_snap(r.request_id, s),
+            )
         }
         WireMessage::NotifyFleetVaultChanged {
             request_id,
@@ -1774,126 +1097,18 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                 });
             Some(WireMessage::Ack { request_id })
         }
-        WireMessage::GetTaskRoutingPolicy { request_id } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = rt.build_task_routing_snapshot(request_id).await;
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::UpdateTaskRoutingPolicy { request_id, policy } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match rt.task_router.update_policy(policy).await {
-                    Ok(_) => rt.build_task_routing_snapshot(request_id).await,
-                    Err(e) => rpc_err(request_id, "update_task_routing_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::ResolveTaskRoute {
-            request_id,
-            prompt,
-            explicit_role,
-            workspace_cwd,
-            parent_provider,
-            parent_model,
-            parent_account_slot_id,
-        } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let decision = rt
-                    .resolve_task_route_for_runtime(
-                        &prompt,
-                        explicit_role,
-                        workspace_cwd.as_deref(),
-                        None,
-                        None,
-                        None,
-                        None,
-                        parent_provider,
-                        parent_model.as_deref(),
-                        parent_account_slot_id.as_deref(),
-                    )
-                    .await;
-                let _ = tx
-                    .send(SessionFrame::Wire {
-                        msg: WireMessage::TaskRouteResolved {
-                            request_id,
-                            decision: Box::new(decision),
-                        },
-                        zstd,
-                    })
-                    .await;
-            });
-            None
-        }
         WireMessage::GetQaVerification {
             request_id,
             agent_id,
-        } => {
-            let verdict = runtime.qa_verifier.get_verdict(&agent_id).await;
-            Some(WireMessage::QaVerificationSnapshot {
-                request_id: Some(request_id),
-                agent_id,
-                verdict: verdict.map(Box::new),
-            })
-        }
-        WireMessage::RunQaVerification {
-            request_id,
+        } => Some(WireMessage::QaVerificationSnapshot {
+            request_id: Some(request_id),
+            verdict: runtime
+                .qa_verifier
+                .get_verdict(&agent_id)
+                .await
+                .map(Box::new),
             agent_id,
-            workspace_cwd,
-            criteria_override,
-            budget_override,
-            deterministic_only,
-        } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match rt
-                    .run_qa_verification_for_agent(
-                        &agent_id,
-                        &workspace_cwd,
-                        criteria_override,
-                        budget_override,
-                        deterministic_only,
-                    )
-                    .await
-                {
-                    Ok(verdict) => WireMessage::QaVerificationSnapshot {
-                        request_id: Some(request_id),
-                        agent_id,
-                        verdict: Some(Box::new(verdict)),
-                    },
-                    Err(message) => WireMessage::RpcError {
-                        request_id: Some(request_id),
-                        code: "qa_unauthorized".to_string(),
-                        message,
-                    },
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::ListAccountSlots { request_id } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = rt.build_account_slots_snapshot(Some(request_id)).await;
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
+        }),
         WireMessage::CreateAccountSlot {
             request_id,
             provider,
@@ -1901,10 +1116,8 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             isolation_kind,
         } => {
             let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match rt
+            ctx.spawn_wire(async move {
+                match rt
                     .account_slots
                     .create_slot(provider, label, isolation_kind)
                     .await
@@ -1922,107 +1135,8 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
                         }
                     }
                     Err(e) => rpc_err(request_id, "create_account_slot_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::DeleteAccountSlot {
-            request_id,
-            provider,
-            slot_id,
-        } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match rt.account_slots.delete_slot(provider, &slot_id).await {
-                    Ok(()) => {
-                        let _ = rt
-                            .orchestrator
-                            .broadcast_tx
-                            .send(DaemonBroadcast::AccountSlotsUpdated);
-                        rt.build_account_slots_snapshot(Some(request_id)).await
-                    }
-                    Err(e) => rpc_err(request_id, "delete_account_slot_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::SetDefaultAccountSlot {
-            request_id,
-            provider,
-            slot_id,
-        } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match rt.account_slots.set_default_slot(provider, &slot_id).await {
-                    Ok(()) => {
-                        let _ = rt
-                            .orchestrator
-                            .broadcast_tx
-                            .send(DaemonBroadcast::AccountSlotsUpdated);
-                        rt.build_account_slots_snapshot(Some(request_id)).await
-                    }
-                    Err(e) => rpc_err(request_id, "set_default_slot_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::SetAccountFailoverPolicy { request_id, policy } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match rt.account_slots.set_policy(policy).await {
-                    Ok(_) => {
-                        let _ = rt
-                            .orchestrator
-                            .broadcast_tx
-                            .send(DaemonBroadcast::AccountSlotsUpdated);
-                        rt.build_account_slots_snapshot(Some(request_id)).await
-                    }
-                    Err(e) => rpc_err(request_id, "set_failover_policy_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
-        }
-        WireMessage::SwitchConversationAccount {
-            request_id,
-            agent_id,
-            target_slot_id,
-            resume_partial_turn,
-        } => {
-            let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let reply = match rt
-                    .orchestrator
-                    .switch_conversation_account(&agent_id, target_slot_id, resume_partial_turn)
-                    .await
-                {
-                    Ok((from_slot_id, to_slot_id, generation, transfer_tier, state)) => {
-                        WireMessage::ConversationAccountSwitched {
-                            request_id,
-                            agent_id,
-                            from_slot_id,
-                            to_slot_id,
-                            generation,
-                            transfer_tier,
-                            state: Box::new(state),
-                        }
-                    }
-                    Err(e) => rpc_err(request_id, "switch_conversation_account_failed", e),
-                };
-                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
-            });
-            None
+                }
+            })
         }
         WireMessage::ReconcileConversationFailover {
             request_id,
@@ -2030,74 +1144,34 @@ pub(crate) async fn handle_wire_rpc_fleet_and_extensions(
             action,
         } => {
             let rt = Arc::clone(runtime);
-            let tx = out_tx.clone();
-            let zstd = *use_zstd;
-            session.spawn_tracked(async move {
-                let agent = rt.store.get_agent(&agent_id).ok().flatten();
-                let provider = agent
-                    .as_ref()
-                    .map(|a| a.provider)
-                    .unwrap_or(ProviderKind::Codex);
-                let pending_msg = rt
-                    .account_slots
-                    .get_failover_state(&agent_id)
-                    .await
-                    .and_then(|s| s.pending_msg_id);
-                let delivered = match pending_msg.as_deref() {
-                    Some(mid) => rt
-                        .store
-                        .has_user_prompt_message_id(&agent_id, mid)
-                        .unwrap_or(false),
-                    None => false,
-                };
-                let state = rt
-                    .account_slots
-                    .reconcile_delivery(&agent_id, provider, action, delivered)
-                    .await;
-                let _ = rt
-                    .orchestrator
-                    .broadcast_tx
-                    .send(DaemonBroadcast::ConversationFailoverUpdated(state.clone()));
+            ctx.spawn_wire(async move {
+                let provider = rt.store.get_agent(&agent_id).ok().flatten().map(|a| a.provider).unwrap_or(ProviderKind::Codex);
+                let pending_msg = rt.account_slots.get_failover_state(&agent_id).await.and_then(|s| s.pending_msg_id);
+                let delivered = pending_msg
+                    .as_deref()
+                    .and_then(|mid| rt.store.has_user_prompt_message_id(&agent_id, mid).ok())
+                    .unwrap_or(false);
+                let state = rt.account_slots.reconcile_delivery(&agent_id, provider, action, delivered).await;
+                let _ = rt.orchestrator.broadcast_tx.send(DaemonBroadcast::ConversationFailoverUpdated(state.clone()));
                 if action == orbit_protocol::FailoverReconcileAction::ManualResend
                     && let Some(blocked) = rt.account_slots.take_blocked_prompt(&agent_id).await
                 {
-                    let resend_msg_id = format!(
-                        "{}_resend_{}",
-                        blocked.msg_id,
-                        &Uuid::new_v4().simple().to_string()[..8]
-                    );
+                    let resend_msg_id = format!("{}_resend_{}", blocked.msg_id, &Uuid::new_v4().simple().to_string()[..8]);
                     if let Err(err) = rt
                         .orchestrator
                         .send_prompt_with_options_with_human_flag(
-                            &agent_id,
-                            blocked.prompt,
-                            None,
-                            Vec::new(),
-                            orbit_protocol::ActiveTurnBehavior::Queue,
-                            Some(resend_msg_id),
-                            false,
+                            &agent_id, blocked.prompt, None, Vec::new(),
+                            orbit_protocol::ActiveTurnBehavior::Queue, Some(resend_msg_id), false,
                         )
                         .await
                     {
-                        tracing::warn!(
-                            agent_id = %agent_id,
-                            error = %err,
-                            "manual resend after failover reconcile failed"
-                        );
+                        tracing::warn!(agent_id = %agent_id, error = %err, "manual resend after failover reconcile failed");
                     }
                 }
-                let _ = tx
-                    .send(SessionFrame::Wire {
-                        msg: WireMessage::ConversationFailoverUpdated {
-                            request_id: Some(request_id),
-                            state: Box::new(state),
-                        },
-                        zstd,
-                    })
-                    .await;
-            });
-            None
+                WireMessage::ConversationFailoverUpdated { request_id: Some(request_id), state: Box::new(state) }
+            })
         }
         _ => None,
-    }
+    };
+    Ok(reply)
 }

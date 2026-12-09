@@ -69,6 +69,23 @@ import {
   WakeupEventRow,
 } from "./stage-step-group";
 
+const PLAN_NOTICE_RE = /^Plan:\n\[[x~ !-]\] /;
+
+function filterPlanNoticeSegments<T extends { kind: string; item?: TimelineItemView }>(
+  segs: readonly T[],
+  hasPlanSteps: boolean,
+): readonly T[] {
+  if (!hasPlanSteps) return segs;
+  return segs.filter(
+    (seg) => !(seg.kind === "notice" && seg.item?.item_type === "notice" && PLAN_NOTICE_RE.test(seg.item.message)),
+  );
+}
+
+function ensureEllipsis(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.endsWith("…") ? trimmed : `${trimmed}…`;
+}
+
 const StageNoticeSegment = memo(function StageNoticeSegment({
   item,
   isLiveTrailing = false,
@@ -89,6 +106,19 @@ const StageNoticeSegment = memo(function StageNoticeSegment({
         ? t("stage.apiRetryRecoveredOne")
         : t("stage.apiRetryRecoveredMany", { count: retry.attempt });
     const hasDetail = Boolean(retry.detail);
+    const headerRow = (
+      <>
+        <span className="flex h-[1lh] shrink-0 items-center">
+          <RotateCw className="size-3.5 shrink-0 text-signal-warning" />
+        </span>
+        <span className="min-w-0 font-medium text-ink-secondary tabular-nums">{label}</span>
+        {retry.summary && (
+          <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-tertiary">
+            {retry.summary}
+          </span>
+        )}
+      </>
+    );
     return (
       <div className="orbit-stage-enter min-w-0 rounded-[10px] border border-border-subtle bg-surface-recessed/70 transition-[background-color,border-color] duration-[var(--dur-ui)] ease-[var(--ease-out-quart)]">
         {hasDetail ? (
@@ -108,15 +138,7 @@ const StageNoticeSegment = memo(function StageNoticeSegment({
             }}
             className="flex min-h-[32px] w-full min-w-0 items-start gap-2 rounded-[10px] px-3 py-1.5 text-left text-[13px] leading-[1.45] hover:bg-surface-raised/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-strong"
           >
-            <span className="flex h-[1lh] shrink-0 items-center">
-              <RotateCw className="size-3.5 shrink-0 text-signal-warning" />
-            </span>
-            <span className="min-w-0 font-medium text-ink-secondary tabular-nums">{label}</span>
-            {retry.summary && (
-              <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-tertiary">
-                {retry.summary}
-              </span>
-            )}
+            {headerRow}
             <span className="ml-auto flex h-[1lh] shrink-0 items-center">
               <ChevronRight
                 className={cn(
@@ -128,15 +150,7 @@ const StageNoticeSegment = memo(function StageNoticeSegment({
           </button>
         ) : (
           <div className="flex min-h-[32px] w-full min-w-0 items-start gap-2 px-3 py-1.5 text-left text-[13px] leading-[1.45]">
-            <span className="flex h-[1lh] shrink-0 items-center">
-              <RotateCw className="size-3.5 shrink-0 text-signal-warning" />
-            </span>
-            <span className="min-w-0 font-medium text-ink-secondary tabular-nums">{label}</span>
-            {retry.summary && (
-              <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-tertiary">
-                {retry.summary}
-              </span>
-            )}
+            {headerRow}
           </div>
         )}
         {detailOpen && hasDetail && (
@@ -351,17 +365,23 @@ const PersonalAgentReportHeader = memo(function PersonalAgentReportHeader({
     ? `${t("personalAgent.reportFrom", { source: sourceLabel })} · ${hostName}`
     : t("personalAgent.reportFrom", { source: sourceLabel });
 
+  const dotAndLabel = (
+    <>
+      <span
+        aria-hidden="true"
+        className={cn(
+          "size-1.5 shrink-0 rounded-full",
+          isError ? "bg-signal-danger" : targetAgentId ? "bg-ink-faint group-hover:bg-ink-secondary" : "bg-ink-faint",
+        )}
+      />
+      <span className="truncate">{labelText}</span>
+    </>
+  );
+
   if (!targetAgentId) {
     return (
       <div className="flex items-center gap-1.5 px-[10px] pb-0.5 text-[11px] font-medium text-ink-muted">
-        <span
-          aria-hidden="true"
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            isError ? "bg-signal-danger" : "bg-ink-faint",
-          )}
-        />
-        <span className="truncate">{labelText}</span>
+        {dotAndLabel}
       </div>
     );
   }
@@ -373,14 +393,7 @@ const PersonalAgentReportHeader = memo(function PersonalAgentReportHeader({
         onClick={() => orbitActions.selectAgent(targetHostId, targetAgentId)}
         className="group inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-[11px] font-medium text-ink-muted transition-colors hover:text-ink-primary"
       >
-        <span
-          aria-hidden="true"
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            isError ? "bg-signal-danger" : "bg-ink-faint group-hover:bg-ink-secondary",
-          )}
-        />
-        <span className="truncate">{labelText}</span>
+        {dotAndLabel}
         <ArrowUpRight className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-80" />
       </button>
     </div>
@@ -528,13 +541,10 @@ export const TurnStageSection = memo(function TurnStageSection({
   delegatedPromptSource?: PromptSourceMeta | null;
 }) {
   const { t, locale } = useI18n();
-  const rawSegments = useMemo(() => {
-    if (!hasPlanSteps) return turn.live_segments;
-    return turn.live_segments.filter((seg) => {
-      if (seg.kind !== "notice" || seg.item.item_type !== "notice") return true;
-      return !/^Plan:\n\[[x~ !-]\] /.test(seg.item.message);
-    });
-  }, [hasPlanSteps, turn.live_segments]);
+  const rawSegments = useMemo(
+    () => filterPlanNoticeSegments(turn.live_segments, hasPlanSteps),
+    [hasPlanSteps, turn.live_segments],
+  );
   // When `hostArtifacts` is passed from StreamStage, avoid touching `s.hostDetails` so
   // historical turns register 0 topic subscriptions and never wake on `host_changed` bursts.
   const fallbackHostArtifacts = useOrbitSelector((s) =>
@@ -554,16 +564,11 @@ export const TurnStageSection = memo(function TurnStageSection({
     const coreDisplaySegments =
       !isPersonalAgentSession && turn.display_segments != null ? turn.display_segments : null;
     const sourceSegments = coreDisplaySegments
-      ? hasPlanSteps
-        ? coreDisplaySegments.filter((seg) => {
-            if (seg.kind !== "notice" || seg.item.item_type !== "notice") return true;
-            return !/^Plan:\n\[[x~ !-]\] /.test(seg.item.message);
-          })
-        : coreDisplaySegments
+      ? filterPlanNoticeSegments(coreDisplaySegments, hasPlanSteps)
       : rawSegments;
 
     let filteredAny = sourceSegments.length !== (coreDisplaySegments ?? turn.live_segments).length;
-    const out: typeof sourceSegments = [];
+    const out: Array<(typeof sourceSegments)[number]> = [];
     for (const seg of sourceSegments) {
       if (seg.kind === "wakeup") {
         if (isHiddenWakeupLabel(seg.label)) {
@@ -969,61 +974,75 @@ export const TurnStageSection = memo(function TurnStageSection({
 
                 const split =
                   stepGroupSplits.get(seg.key) ?? splitStepGroupChronologically(seg.items);
-
-                if (!split.hasDelegations) {
+                const sharedActivityProps = {
+                  defaultCollapsed: autoFoldCompleted,
+                  stepDisplayMode,
+                  hostId,
+                  cwd,
+                  agentId,
+                  turnIndex: turn.turn_index,
+                  turnAnchorSeq: turn.anchor_seq,
+                  thinkingSignature: _thinkingSignature,
+                  getThinkingDurationMs,
+                  holdViewport,
+                  sessionSubagents,
+                  onOpenSubagent,
+                };
+                const renderWorkGroup = (opts: {
+                  key: string;
+                  items: TimelineItemView[];
+                  summary: typeof seg.summary;
+                  hasProjectedSummary?: boolean;
+                  thoughtDurationMs: number | null;
+                  hasRunningStep: boolean;
+                  hasFollowingContent: boolean;
+                  liveStartedAtMs: number | null;
+                  foldHint?: typeof seg.fold_hint;
+                }) => {
                   const workOrdinal = nextWorkOrdinal++;
-                  const isTrailingFailedGroup =
-                    !seg.has_running_step && seg.summary.counts.unrecovered_failure_count > 0;
-                  const isGroupActive =
+                  const hasFailures = opts.summary.counts.unrecovered_failure_count > 0;
+                  const isActive =
                     isTurnActive &&
-                    !seg.has_following_content &&
-                    (seg.has_running_step || (isLastSeg && !isTrailingFailedGroup));
-                  const groupThoughtMs =
-                    computeTotalThinkingDurationMs(seg.items, agentId, getThinkingDurationMs) ??
-                    seg.thought_duration_ms ??
-                    null;
-                  const groupLiveStartMs = seg.started_at_ms ?? liveStartedAtMs;
-
-                  const isTrailingLatest =
-                    Boolean(isLastTurn) &&
-                    isLastSeg &&
-                    !seg.has_following_content &&
-                    !needsTrailingActivity;
-
+                    !opts.hasFollowingContent &&
+                    (opts.hasRunningStep || (isLastSeg && !(!opts.hasRunningStep && hasFailures)));
                   return (
                     <TurnActivityDisclosure
-                      key={seg.key}
-                      items={seg.items}
-                      isWorkActive={isGroupActive}
-                      isTrailingLatest={isTrailingLatest}
-                      liveLabel={seg.summary.live_label}
-                      settledLabel={seg.summary.label}
-                      hasProjectedSummary
-                      thoughtDurationMs={groupThoughtMs}
-                      summaryCounts={seg.summary.counts}
-                      labelIncludesFailure={seg.summary.label_includes_failure}
-                      defaultCollapsed={autoFoldCompleted}
-                      stepDisplayMode={stepDisplayMode}
-                      autoOpenForError={
-                        !isGroupActive &&
-                        !seg.has_following_content &&
-                        seg.summary.counts.unrecovered_failure_count > 0
+                      key={opts.key}
+                      {...sharedActivityProps}
+                      items={opts.items}
+                      isWorkActive={isActive}
+                      isTrailingLatest={
+                        Boolean(isLastTurn) && isLastSeg && !opts.hasFollowingContent && !needsTrailingActivity
                       }
-                      liveStartedAtMs={groupLiveStartMs}
-                      hostId={hostId}
-                      cwd={cwd}
-                      agentId={agentId}
-                      turnIndex={turn.turn_index}
-                      turnAnchorSeq={turn.anchor_seq}
+                      liveLabel={opts.summary.live_label}
+                      settledLabel={opts.summary.label}
+                      hasProjectedSummary={opts.hasProjectedSummary}
+                      thoughtDurationMs={opts.thoughtDurationMs}
+                      summaryCounts={opts.summary.counts}
+                      labelIncludesFailure={opts.summary.label_includes_failure}
+                      autoOpenForError={!isActive && !opts.hasFollowingContent && hasFailures}
+                      liveStartedAtMs={opts.liveStartedAtMs}
                       workOrdinal={workOrdinal}
-                      foldHint={seg.fold_hint}
-                      thinkingSignature={_thinkingSignature}
-                      getThinkingDurationMs={getThinkingDurationMs}
-                      holdViewport={holdViewport}
-                      sessionSubagents={sessionSubagents}
-                      onOpenSubagent={onOpenSubagent}
+                      foldHint={opts.foldHint}
                     />
                   );
+                };
+
+                if (!split.hasDelegations) {
+                  return renderWorkGroup({
+                    key: seg.key,
+                    items: seg.items,
+                    summary: seg.summary,
+                    hasProjectedSummary: true,
+                    thoughtDurationMs:
+                      computeTotalThinkingDurationMs(seg.items, agentId, getThinkingDurationMs) ??
+                      seg.thought_duration_ms ??
+                      null,
+                    hasRunningStep: seg.has_running_step,
+                    hasFollowingContent: seg.has_following_content,
+                    liveStartedAtMs: seg.started_at_ms ?? liveStartedAtMs,
+                    foldHint: seg.fold_hint,
+                  });
                 }
 
                 return split.chunks.map((chunk, chunkIdx) => {
@@ -1047,68 +1066,26 @@ export const TurnStageSection = memo(function TurnStageSection({
                     );
                   }
 
-                  const workOrdinal = nextWorkOrdinal++;
-                  const hasFollowingChunk = chunkIdx < split.chunks.length - 1;
-                  const chunkHasFollowingContent = seg.has_following_content || hasFollowingChunk;
                   const chunkThoughtMs = computeTotalThinkingDurationMs(
                     chunk.items,
                     agentId,
                     getThinkingDurationMs,
                   );
-                  const chunkSummary = summarizeWorkChunk(chunk.items, chunkThoughtMs, locale);
-                  const chunkHasRunningStep = chunk.items.some(
-                    (it) => it.item_type === "tool_call" && it.status === "running",
-                  );
-                  const chunkIsTrailingFailed =
-                    !chunkHasRunningStep && chunkSummary.counts.unrecovered_failure_count > 0;
-                  const isChunkActive =
-                    isTurnActive &&
-                    !chunkHasFollowingContent &&
-                    (chunkHasRunningStep || (isLastSeg && !chunkIsTrailingFailed));
                   const firstChunkTs = chunk.items[0]?.timestamp_ms ?? null;
-                  const chunkLiveStartMs =
-                    typeof firstChunkTs === "number" && firstChunkTs > 0
-                      ? firstChunkTs
-                      : (seg.started_at_ms ?? liveStartedAtMs);
-
-                  const isChunkTrailingLatest =
-                    Boolean(isLastTurn) &&
-                    isLastSeg &&
-                    !chunkHasFollowingContent &&
-                    !needsTrailingActivity;
-
-                  return (
-                    <TurnActivityDisclosure
-                      key={chunkKey}
-                      items={chunk.items}
-                      isWorkActive={isChunkActive}
-                      isTrailingLatest={isChunkTrailingLatest}
-                      liveLabel={chunkSummary.live_label}
-                      settledLabel={chunkSummary.label}
-                      thoughtDurationMs={chunkThoughtMs}
-                      summaryCounts={chunkSummary.counts}
-                      labelIncludesFailure={chunkSummary.label_includes_failure}
-                      defaultCollapsed={autoFoldCompleted}
-                      stepDisplayMode={stepDisplayMode}
-                      autoOpenForError={
-                        !isChunkActive &&
-                        !chunkHasFollowingContent &&
-                        chunkSummary.counts.unrecovered_failure_count > 0
-                      }
-                      liveStartedAtMs={chunkLiveStartMs}
-                      hostId={hostId}
-                      cwd={cwd}
-                      agentId={agentId}
-                      turnIndex={turn.turn_index}
-                      turnAnchorSeq={turn.anchor_seq}
-                      workOrdinal={workOrdinal}
-                      thinkingSignature={_thinkingSignature}
-                      getThinkingDurationMs={getThinkingDurationMs}
-                      holdViewport={holdViewport}
-                      sessionSubagents={sessionSubagents}
-                      onOpenSubagent={onOpenSubagent}
-                    />
-                  );
+                  return renderWorkGroup({
+                    key: chunkKey,
+                    items: chunk.items,
+                    summary: summarizeWorkChunk(chunk.items, chunkThoughtMs, locale),
+                    thoughtDurationMs: chunkThoughtMs,
+                    hasRunningStep: chunk.items.some(
+                      (it) => it.item_type === "tool_call" && it.status === "running",
+                    ),
+                    hasFollowingContent: seg.has_following_content || chunkIdx < split.chunks.length - 1,
+                    liveStartedAtMs:
+                      typeof firstChunkTs === "number" && firstChunkTs > 0
+                        ? firstChunkTs
+                        : (seg.started_at_ms ?? liveStartedAtMs),
+                  });
                 });
               };
 
@@ -1198,15 +1175,11 @@ export const TurnStageSection = memo(function TurnStageSection({
                   : lastRawSeg.kind === "wakeup" &&
                       !isHiddenWakeupLabel(lastRawSeg.label) &&
                       lastRawSeg.label.trim()
-                    ? lastRawSeg.label.trim().endsWith("…")
-                      ? lastRawSeg.label.trim()
-                      : `${lastRawSeg.label.trim()}…`
+                    ? ensureEllipsis(lastRawSeg.label)
                     : agentStatusLabel &&
                         /waking/i.test(agentStatusLabel) &&
                         !/background[_\s]task/i.test(agentStatusLabel)
-                      ? agentStatusLabel.trim().endsWith("…")
-                        ? agentStatusLabel.trim()
-                        : `${agentStatusLabel.trim()}…`
+                      ? ensureEllipsis(agentStatusLabel)
                       : t("stage.thinkingPending");
               return (
                 <TurnActivityDisclosure

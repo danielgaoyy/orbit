@@ -33,7 +33,7 @@ import {
 } from "@/lib/orbit-ipc";
 import { normalizeProjectPath } from "@/lib/projects";
 import { useImeCompositionGuard } from "@/lib/ime";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { SidebarConversationRow } from "@/components/sidebar/sidebar-conversation-row";
 import type {
   ActiveConversationMenuState,
@@ -96,6 +96,17 @@ import {
   useOrbitSelector,
 } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
+
+const PROJECT_SORT_OPTIONS = [
+  { id: "recent", labelKey: "sidebar.sortRecent", Icon: Clock },
+  { id: "alphabetical", labelKey: "sidebar.sortName", Icon: ArrowDownAZ },
+  { id: "manual", labelKey: "sidebar.sortCustom", Icon: ArrowUpDown },
+] as const satisfies ReadonlyArray<{ id: "recent" | "alphabetical" | "manual"; labelKey: MessageKey; Icon: typeof Clock }>;
+
+const THREAD_FILTER_OPTIONS = [
+  { id: "all", labelKey: "sidebar.filterAll", Icon: List },
+  { id: "active_unread", labelKey: "sidebar.filterActiveUnread", Icon: CircleDot },
+] as const satisfies ReadonlyArray<{ id: "all" | "active_unread"; labelKey: MessageKey; Icon: typeof List }>;
 
 const SidebarPersonalAgentRow = memo(function SidebarPersonalAgentRow({
   activePersonalAgent,
@@ -221,23 +232,6 @@ export const FleetSidebar = memo(function FleetSidebar() {
   const isFilteringThreads = trimmedFilter.length > 0;
   const showFilterBar = filterOpen || isFilteringThreads;
 
-  // Respond to global `⌘F` / `Ctrl+F` (`orbitActions.focusSidebarFilter()`)
-  const settingsShortcut = useActionShortcutDisplay("open_settings");
-  const lastFilterNonceRef = useRef(sidebarFilterFocusNonce);
-  useEffect(() => {
-    if (sidebarFilterFocusNonce === lastFilterNonceRef.current) return;
-    lastFilterNonceRef.current = sidebarFilterFocusNonce;
-    const active = document.activeElement as HTMLElement | null;
-    if (active && active !== filterInputRef.current) {
-      previousFocusRef.current = active;
-    }
-    setFilterOpen(true);
-    window.requestAnimationFrame(() => {
-      filterInputRef.current?.focus();
-      filterInputRef.current?.select();
-    });
-  }, [sidebarFilterFocusNonce]);
-
   const openFilterBar = useCallback(() => {
     const active = document.activeElement as HTMLElement | null;
     if (active && active !== filterInputRef.current) {
@@ -249,6 +243,15 @@ export const FleetSidebar = memo(function FleetSidebar() {
       filterInputRef.current?.select();
     });
   }, []);
+
+  // Respond to global `⌘F` / `Ctrl+F` (`orbitActions.focusSidebarFilter()`)
+  const settingsShortcut = useActionShortcutDisplay("open_settings");
+  const lastFilterNonceRef = useRef(sidebarFilterFocusNonce);
+  useEffect(() => {
+    if (sidebarFilterFocusNonce === lastFilterNonceRef.current) return;
+    lastFilterNonceRef.current = sidebarFilterFocusNonce;
+    openFilterBar();
+  }, [sidebarFilterFocusNonce, openFilterBar]);
 
   const hasFleetUpdatesAvailable = useMemo(() => {
     if (releaseUpdateInfo?.has_newer_version) return true;
@@ -517,24 +520,18 @@ export const FleetSidebar = memo(function FleetSidebar() {
 
   const handleFilterKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (ime.shouldIgnoreKeyDown(e)) return;
-    if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       if (visibleNavItems.length === 0) return;
       e.preventDefault();
       const curIdx = keyboardFocusedNavId
         ? visibleNavItems.findIndex((it) => it.navId === keyboardFocusedNavId)
         : -1;
-      const next = visibleNavItems[(curIdx + 1) % visibleNavItems.length];
-      setKeyboardFocusedNavId(next.navId);
-      navRowRefs.current.get(next.navId)?.scrollIntoView({ block: "nearest" });
-      return;
-    }
-    if (e.key === "ArrowUp") {
-      if (visibleNavItems.length === 0) return;
-      e.preventDefault();
-      const curIdx = keyboardFocusedNavId
-        ? visibleNavItems.findIndex((it) => it.navId === keyboardFocusedNavId)
-        : -1;
-      const nextIdx = curIdx <= 0 ? visibleNavItems.length - 1 : curIdx - 1;
+      const nextIdx =
+        e.key === "ArrowDown"
+          ? (curIdx + 1) % visibleNavItems.length
+          : curIdx <= 0
+            ? visibleNavItems.length - 1
+            : curIdx - 1;
       const next = visibleNavItems[nextIdx];
       setKeyboardFocusedNavId(next.navId);
       navRowRefs.current.get(next.navId)?.scrollIntoView({ block: "nearest" });
@@ -922,106 +919,42 @@ export const FleetSidebar = memo(function FleetSidebar() {
                   <DropdownMenuContent align="start" sideOffset={6} finalFocus={false}>
                     <DropdownMenuGroup>
                       <DropdownMenuLabel>{t("sidebar.sortBy")}</DropdownMenuLabel>
-                      <DropdownMenuItem
-                        onSelect={() => orbitActions.setSidebarViewPrefs({ projectSort: "recent" })}
-                      >
-                        <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
-                          <Clock
-                            className={cn(
-                              "size-[13.5px] stroke-[1.75]",
-                              sidebarProjectSort === "recent"
-                                ? "text-ink-primary"
-                                : "text-ink-muted",
-                            )}
-                          />
-                          <span>{t("sidebar.sortRecent")}</span>
-                        </span>
-                        {sidebarProjectSort === "recent" && (
-                          <Check className="text-ink-primary size-[13px] stroke-[2]" />
-                        )}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onSelect={() =>
-                          orbitActions.setSidebarViewPrefs({ projectSort: "alphabetical" })
-                        }
-                      >
-                        <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
-                          <ArrowDownAZ
-                            className={cn(
-                              "size-[13.5px] stroke-[1.75]",
-                              sidebarProjectSort === "alphabetical"
-                                ? "text-ink-primary"
-                                : "text-ink-muted",
-                            )}
-                          />
-                          <span>{t("sidebar.sortName")}</span>
-                        </span>
-                        {sidebarProjectSort === "alphabetical" && (
-                          <Check className="text-ink-primary size-[13px] stroke-[2]" />
-                        )}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onSelect={() => orbitActions.setSidebarViewPrefs({ projectSort: "manual" })}
-                      >
-                        <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
-                          <ArrowUpDown
-                            className={cn(
-                              "size-[13.5px] stroke-[1.75]",
-                              sidebarProjectSort === "manual"
-                                ? "text-ink-primary"
-                                : "text-ink-muted",
-                            )}
-                          />
-                          <span>{t("sidebar.sortCustom")}</span>
-                        </span>
-                        {sidebarProjectSort === "manual" && (
-                          <Check className="text-ink-primary size-[13px] stroke-[2]" />
-                        )}
-                      </DropdownMenuItem>
+                      {PROJECT_SORT_OPTIONS.map(({ id, labelKey, Icon }) => {
+                        const active = sidebarProjectSort === id;
+                        return (
+                          <DropdownMenuItem
+                            key={id}
+                            onSelect={() => orbitActions.setSidebarViewPrefs({ projectSort: id })}
+                          >
+                            <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
+                              <Icon className={cn("size-[13.5px] stroke-[1.75]", active ? "text-ink-primary" : "text-ink-muted")} />
+                              <span>{t(labelKey)}</span>
+                            </span>
+                            {active && <Check className="text-ink-primary size-[13px] stroke-[2]" />}
+                          </DropdownMenuItem>
+                        );
+                      })}
                     </DropdownMenuGroup>
 
                     <DropdownMenuSeparator />
 
                     <DropdownMenuGroup>
                       <DropdownMenuLabel>{t("sidebar.show")}</DropdownMenuLabel>
-                      <DropdownMenuItem
-                        onSelect={() => orbitActions.setSidebarViewPrefs({ threadFilter: "all" })}
-                      >
-                        <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
-                          <List
-                            className={cn(
-                              "size-[13.5px] stroke-[1.75]",
-                              sidebarThreadFilter === "all"
-                                ? "text-ink-primary"
-                                : "text-ink-muted",
-                            )}
-                          />
-                          <span>{t("sidebar.filterAll")}</span>
-                        </span>
-                        {sidebarThreadFilter === "all" && (
-                          <Check className="text-ink-primary size-[13px] stroke-[2]" />
-                        )}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onSelect={() =>
-                          orbitActions.setSidebarViewPrefs({ threadFilter: "active_unread" })
-                        }
-                      >
-                        <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
-                          <CircleDot
-                            className={cn(
-                              "size-[13.5px] stroke-[1.75]",
-                              sidebarThreadFilter === "active_unread"
-                                ? "text-ink-primary"
-                                : "text-ink-muted",
-                            )}
-                          />
-                          <span>{t("sidebar.filterActiveUnread")}</span>
-                        </span>
-                        {sidebarThreadFilter === "active_unread" && (
-                          <Check className="text-ink-primary size-[13px] stroke-[2]" />
-                        )}
-                      </DropdownMenuItem>
+                      {THREAD_FILTER_OPTIONS.map(({ id, labelKey, Icon }) => {
+                        const active = sidebarThreadFilter === id;
+                        return (
+                          <DropdownMenuItem
+                            key={id}
+                            onSelect={() => orbitActions.setSidebarViewPrefs({ threadFilter: id })}
+                          >
+                            <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
+                              <Icon className={cn("size-[13.5px] stroke-[1.75]", active ? "text-ink-primary" : "text-ink-muted")} />
+                              <span>{t(labelKey)}</span>
+                            </span>
+                            {active && <Check className="text-ink-primary size-[13px] stroke-[2]" />}
+                          </DropdownMenuItem>
+                        );
+                      })}
                     </DropdownMenuGroup>
 
                     <DropdownMenuSeparator />

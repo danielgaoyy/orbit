@@ -6,24 +6,20 @@ impl OrbitMobileCore {
         master_key_bytes: Vec<u8>,
     ) -> Result<Arc<Self>, FfiOrbitError> {
         let raw = zeroize::Zeroizing::new(master_key_bytes);
-        let key: [u8; 32] = raw.as_slice().try_into().map_err(|_| FfiOrbitError::Core {
-            detail: "expected a 32-byte master key".into(),
-        })?;
+        let key: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| ffi_err("expected a 32-byte master key"))?;
         let key = zeroize::Zeroizing::new(key);
-        let inner = OrbitAppCore::open_with_master_key(db_path, Some(*key)).map_err(|e| {
-            FfiOrbitError::Core {
-                detail: e.to_string(),
-            }
-        })?;
+        let inner = OrbitAppCore::open_with_master_key(db_path, Some(*key)).map_err(ffi_err)?;
         Ok(Arc::new(Self { inner }))
     }
 
     #[uniffi::constructor]
     pub fn open(db_path: String) -> Result<Arc<Self>, FfiOrbitError> {
-        let inner = OrbitAppCore::open(&db_path, false).map_err(|e| FfiOrbitError::Core {
-            detail: e.to_string(),
-        })?;
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner: OrbitAppCore::open(&db_path, false).map_err(ffi_err)?,
+        }))
     }
 
     #[uniffi::constructor]
@@ -31,19 +27,16 @@ impl OrbitMobileCore {
         db_path: String,
         auto_discover_local: bool,
     ) -> Result<Arc<Self>, FfiOrbitError> {
-        let inner =
-            OrbitAppCore::open(&db_path, auto_discover_local).map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })?;
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner: OrbitAppCore::open(&db_path, auto_discover_local).map_err(ffi_err)?,
+        }))
     }
 
     #[uniffi::constructor]
     pub fn open_in_memory() -> Result<Arc<Self>, FfiOrbitError> {
-        let inner = OrbitAppCore::open_in_memory().map_err(|e| FfiOrbitError::Core {
-            detail: e.to_string(),
-        })?;
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner: OrbitAppCore::open_in_memory().map_err(ffi_err)?,
+        }))
     }
 
     pub fn subscribe(&self, listener: Arc<dyn MobileCoreListener>) {
@@ -76,11 +69,7 @@ impl OrbitMobileCore {
     }
 
     pub fn search_messages(&self, query: String, limit: u32) -> Vec<FfiConversationSearchHit> {
-        self.inner
-            .search_messages(query, limit)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.search_messages(query, limit))
     }
 
     pub fn export_agent_transcript(
@@ -90,10 +79,10 @@ impl OrbitMobileCore {
         options: FfiExportOptions,
     ) -> Result<FfiExportedTranscript, FfiOrbitError> {
         let core_opts: ExportOptions = options.into();
-        self.inner
-            .export_agent_transcript(&host_id, &agent_id, &core_opts)
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(
+            self.inner
+                .export_agent_transcript(&host_id, &agent_id, &core_opts),
+        )
     }
 
     pub fn list_agent_code_blocks(
@@ -101,10 +90,7 @@ impl OrbitMobileCore {
         host_id: String,
         agent_id: String,
     ) -> Result<Vec<FfiExtractedCodeBlock>, FfiOrbitError> {
-        self.inner
-            .list_agent_code_blocks(&host_id, &agent_id)
-            .map(|list| list.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res_vec(self.inner.list_agent_code_blocks(&host_id, &agent_id))
     }
 
     pub fn fleet_sidebar_request(&self, req: FfiFleetSidebarRequest) -> FfiFleetSidebar {
@@ -141,12 +127,7 @@ impl OrbitMobileCore {
         &self,
         req: FfiUpdateHostConfigRequest,
     ) -> Result<FfiHostCard, FfiOrbitError> {
-        self.inner
-            .update_host_config_request(req.into())
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.update_host_config_request(req.into()))
     }
 
     pub fn rewind_agent_request(
@@ -165,30 +146,21 @@ impl OrbitMobileCore {
         &self,
         req: FfiForkAgentRequest,
     ) -> Result<FfiForkAgentResult, FfiOrbitError> {
-        self.inner
-            .fork_agent_blocking(req.into())
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.fork_agent_blocking(req.into()))
     }
 
     pub fn preview_worktree_handoff(
         &self,
         req: FfiPreviewWorktreeHandoffRequest,
     ) -> Result<FfiWorktreeHandoffPreview, FfiOrbitError> {
-        self.inner
-            .preview_worktree_handoff_blocking(req.into())
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.preview_worktree_handoff_blocking(req.into()))
     }
 
     pub fn execute_worktree_handoff(
         &self,
         req: FfiExecuteWorktreeHandoffRequest,
     ) -> Result<FfiWorktreeHandoffOutcome, FfiOrbitError> {
-        self.inner
-            .execute_worktree_handoff_blocking(req.into())
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.execute_worktree_handoff_blocking(req.into()))
     }
 
     pub fn read_workspace_file_request(
@@ -198,13 +170,10 @@ impl OrbitMobileCore {
         req.host_id = harmony_parity::normalize_required_id(&req.host_id, "host_id")?;
         req.cwd = harmony_parity::validate_required_path(&req.cwd, "cwd")?;
         req.path = harmony_parity::validate_required_path(&req.path, "path")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .read_workspace_file_request_on_host(req.into(), true),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .read_workspace_file_request_on_host(req.into(), true),
+        )
     }
 
     pub fn resolve_model_selection(
@@ -220,11 +189,7 @@ impl OrbitMobileCore {
         platform: FfiClientPlatform,
         query: Option<String>,
     ) -> Vec<FfiSlashCommand> {
-        self.inner
-            .slash_commands(platform.into(), query.as_deref())
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.slash_commands(platform.into(), query.as_deref()))
     }
 
     pub fn compose_prompt(&self, req: FfiComposePromptRequest) -> FfiComposedPrompt {
@@ -234,11 +199,7 @@ impl OrbitMobileCore {
 
     pub fn rank_mention_candidates(&self, req: FfiMentionRankRequest) -> Vec<FfiMentionCandidate> {
         let core_req: MentionRankRequest = req.into();
-        self.inner
-            .rank_mention_candidates(&core_req)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.rank_mention_candidates(&core_req))
     }
 
     pub fn host_detail(&self, host_id: String) -> Option<FfiHostDetail> {
@@ -314,16 +275,11 @@ impl OrbitMobileCore {
     }
 
     pub fn seed_thread_prefs(&self, seeds: Vec<FfiThreadPrefSeed>) {
-        self.inner
-            .seed_thread_prefs(seeds.into_iter().map(Into::into).collect());
+        self.inner.seed_thread_prefs(ffi_vec(seeds));
     }
 
     pub fn fallback_provider_catalogs(&self) -> Vec<FfiProviderModelCatalog> {
-        self.inner
-            .fallback_provider_catalogs()
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.fallback_provider_catalogs())
     }
 
     pub fn describe_tool_item(
@@ -340,8 +296,7 @@ impl OrbitMobileCore {
                 ..
             } => {
                 let core_detail: ToolCallDetail = detail.into();
-                let core_diffs: Vec<DiffFileView> =
-                    diff_files.into_iter().map(Into::into).collect();
+                let core_diffs: Vec<DiffFileView> = ffi_vec(diff_files);
                 Some(
                     describe_tool_detail(
                         status.into(),
@@ -378,20 +333,11 @@ impl OrbitMobileCore {
     }
 
     pub fn pair_host(&self, pairing_uri: String) -> Result<FfiHostCard, FfiOrbitError> {
-        self.inner
-            .pair_host(&pairing_uri)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.pair_host(&pairing_uri))
     }
 
     pub fn remove_host(&self, host_id: String) -> Result<(), FfiOrbitError> {
-        self.inner
-            .remove_host(&host_id)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        self.inner.remove_host(&host_id).map_err(ffi_err)
     }
 
     pub fn update_host_relay(
@@ -401,17 +347,13 @@ impl OrbitMobileCore {
     ) -> Result<(), FfiOrbitError> {
         self.inner
             .update_host_relay(&host_id, relay_url.as_deref())
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+            .map_err(ffi_err)
     }
 
     pub fn apply_relay_to_fleet(&self, raw_relay_url: String) -> Result<u32, FfiOrbitError> {
         self.inner
             .apply_relay_to_fleet(&raw_relay_url)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+            .map_err(ffi_err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -426,21 +368,16 @@ impl OrbitMobileCore {
         relay_url: Option<String>,
         reconnect: bool,
     ) -> Result<FfiHostCard, FfiOrbitError> {
-        self.inner
-            .update_host_config(
-                &host_id,
-                custom_name,
-                route_mode.map(Into::into),
-                ssh_alias,
-                remote_daemon_port,
-                custom_direct_endpoint,
-                relay_url,
-                reconnect,
-            )
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.update_host_config(
+            &host_id,
+            custom_name,
+            route_mode.map(Into::into),
+            ssh_alias,
+            remote_daemon_port,
+            custom_direct_endpoint,
+            relay_url,
+            reconnect,
+        ))
     }
 
     pub fn set_host_mesh_participate(
@@ -448,12 +385,7 @@ impl OrbitMobileCore {
         host_id: String,
         participate: bool,
     ) -> Result<FfiHostCard, FfiOrbitError> {
-        self.inner
-            .set_host_mesh_participate(&host_id, participate)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.set_host_mesh_participate(&host_id, participate))
     }
 
     pub fn upsert_project(
@@ -463,20 +395,14 @@ impl OrbitMobileCore {
         name: String,
         directories: Vec<String>,
     ) -> Result<FfiClientProject, FfiOrbitError> {
-        self.inner
-            .upsert_project(project_id.as_deref(), &host_id, &name, directories)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(
+            self.inner
+                .upsert_project(project_id.as_deref(), &host_id, &name, directories),
+        )
     }
 
     pub fn remove_project(&self, project_id: String) -> Result<(), FfiOrbitError> {
-        self.inner
-            .remove_project(&project_id)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        self.inner.remove_project(&project_id).map_err(ffi_err)
     }
 
     pub fn list_directory(&self, host_id: String, path: Option<String>) {
@@ -489,10 +415,7 @@ impl OrbitMobileCore {
         path: Option<String>,
     ) -> Result<FfiDirectoryListing, FfiOrbitError> {
         let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
-        self.inner
-            .run_mobile_rpc(self.inner.list_directory_confirmed(&host_id, path))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.list_directory_confirmed(&host_id, path))
     }
 
     pub fn connect_all_hosts(&self) {

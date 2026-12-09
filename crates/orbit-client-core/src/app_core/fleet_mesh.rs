@@ -1150,148 +1150,80 @@ impl OrbitAppCore {
             (session, h.daemon_protocol_version.unwrap_or(0))
         };
 
-        let core = Arc::clone(self);
         let owned_host_id = host_id.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
-
-        self.runtime.spawn(async move {
-            if daemon_pv >= 4 {
-                let req_id = Uuid::new_v4();
-                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-                {
-                    let Ok(mut guard) = core.hosts.write() else {
-                        let _ = res_tx.send(Err("host state lock poisoned".to_string()));
-                        return;
-                    };
-                    let Some(h) = guard.get_mut(&owned_host_id) else {
-                        let _ = res_tx.send(Err(format!("host `{owned_host_id}` removed")));
-                        return;
-                    };
-                    h.pending_rpcs.insert_typed_drop_on_disconnect(req_id, ack_tx);
-                }
-
-                if let Err(e) = session
-                    .send_wire(WireMessage::UpgradeDaemon {
-                        request_id: req_id,
-                        target_version,
-                    })
-                    .await
-                {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host_id)
-                    {
+        if daemon_pv >= 4 {
+            let res: Result<(), String> = self
+                .send_custom_rpc(
+                    host_id,
+                    |h, req_id, tx| h.pending_rpcs.insert_typed_drop_on_disconnect(req_id, tx),
+                    |h, req_id| {
                         h.pending_rpcs.remove(&req_id);
-                    }
-                    let _ = res_tx.send(Err(format!("Failed to send upgrade request: {e}")));
-                    return;
+                    },
+                    move |request_id| WireMessage::UpgradeDaemon {
+                        request_id,
+                        target_version,
+                    },
+                    "self-upgrade remote daemon",
+                    Duration::from_secs(95),
+                )
+                .await;
+            let msg = match res {
+                Ok(()) => "Daemon upgraded and restarting",
+                // Connection drop right after daemon starts restarting is expected & healthy
+                Err(ref e) if e.starts_with("Host disconnected while trying to") => {
+                    "Daemon restarting with update"
                 }
+                Err(err) => return Err(err),
+            };
+            let core = Arc::clone(self);
+            self.runtime
+                .spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1800)).await;
+                    core.connect_host_async(owned_host_id);
+                })
+                .await
+                .map_err(|_| "Remote upgrade task terminated unexpectedly".to_string())?;
+            return Ok(msg.to_string());
+        }
 
-                let outcome = match tokio::time::timeout(Duration::from_secs(95), ack_rx).await {
-                    Ok(Ok(Ok(()))) => {
-                        tokio::time::sleep(Duration::from_millis(1800)).await;
-                        core.connect_host_async(owned_host_id.clone());
-                        Ok("Daemon upgraded and restarting".to_string())
-                    }
-                    Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                    // Connection drop right after daemon starts restarting is expected & healthy
-                    Ok(Err(_)) => {
-                        tokio::time::sleep(Duration::from_millis(1800)).await;
-                        core.connect_host_async(owned_host_id.clone());
-                        Ok("Daemon restarting with update".to_string())
-                    }
-                    Err(_) => {
-                        if let Ok(mut guard) = core.hosts.write()
-                            && let Some(h) = guard.get_mut(&owned_host_id)
-                        {
-                            h.pending_rpcs.remove(&req_id);
-                        }
-                        Err("Timed out waiting for remote daemon self-upgrade".to_string())
-                    }
-                };
-                let _ = res_tx.send(outcome);
-                return;
-            }
-
-            // Pre-v4 remote daemon fallback: execute installer + `orbit daemon up` over a one-shot remote PTY
-            let req_id = Uuid::new_v4();
-            let (term_tx, term_rx) = tokio::sync::oneshot::channel();
-            {
-                let Ok(mut guard) = core.hosts.write() else {
-                    let _ = res_tx.send(Err("host state lock poisoned".to_string()));
-                    return;
-                };
-                let Some(h) = guard.get_mut(&owned_host_id) else {
-                    let _ = res_tx.send(Err(format!("host `{owned_host_id}` removed")));
-                    return;
-                };
-                h.pending_rpcs.insert_typed(req_id, term_tx);
-            }
-
-            if let Err(e) = session
-                .send_wire(WireMessage::CreateTerminal {
-                    request_id: req_id,
+        // Pre-v4 remote daemon fallback: execute installer + `orbit daemon up` over a one-shot remote PTY
+        let terminal_id: String = host_rpc!(
+            self,
+            host_id,
+            12,
+            "open remote update shell",
+            |request_id| {
+                WireMessage::CreateTerminal {
+                    request_id,
                     cwd: "~".to_string(),
                     title: Some("Orbit Auto-Update".to_string()),
                     cols: 120,
                     rows: 30,
                     slot: None,
-                })
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
                 }
-                let _ = res_tx.send(Err(format!("Failed to open remote update shell: {e}")));
-                return;
             }
-
-            let terminal_id = match tokio::time::timeout(Duration::from_secs(12), term_rx).await {
-                Ok(Ok(Ok(tid))) => tid,
-                Ok(Ok(Err(rpc_err))) => {
-                    let _ = res_tx.send(Err(rpc_err));
-                    return;
-                }
-                Ok(Err(_)) => {
-                    let _ = res_tx.send(Err("Host disconnected before update started".to_string()));
-                    return;
-                }
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    let _ = res_tx.send(Err("Timed out starting remote update shell".to_string()));
-                    return;
-                }
-            };
-
-            let repo = orbit_protocol::configured_github_repo();
-            let cmd = format!(
-                "export PATH=\"$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\" && curl -fsSL https://raw.githubusercontent.com/{repo}/main/deploy/install.sh | ORBIT_GITHUB_REPO='{repo}' sh && orbit daemon up; exit"
-            );
-            if let Err(e) = session
-                .send_wire(WireMessage::SendTerminalKeys {
-                    request_id: Uuid::new_v4(),
-                    terminal_id,
-                    text: Some(cmd),
-                    keys: vec!["Enter".to_string()],
-                })
-                .await
-            {
-                let _ = res_tx.send(Err(format!("Failed to dispatch remote update command: {e}")));
-                return;
-            }
-
-            // Give the remote host a few seconds to download, swap, and restart `orbit daemon up`
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            core.connect_host_async(owned_host_id);
-            let _ = res_tx.send(Ok("Remote daemon update triggered".to_string()));
-        });
-
-        res_rx
+        )?;
+        let repo = orbit_protocol::configured_github_repo();
+        let cmd = format!(
+            "export PATH=\"$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\" && curl -fsSL https://raw.githubusercontent.com/{repo}/main/deploy/install.sh | ORBIT_GITHUB_REPO='{repo}' sh && orbit daemon up; exit"
+        );
+        let core = Arc::clone(self);
+        self.runtime
+            .spawn(async move {
+                session
+                    .send_wire(WireMessage::SendTerminalKeys {
+                        request_id: Uuid::new_v4(),
+                        terminal_id,
+                        text: Some(cmd),
+                        keys: vec!["Enter".to_string()],
+                    })
+                    .await
+                    .map_err(|e| format!("Failed to dispatch remote update command: {e}"))?;
+                // Give the remote host a few seconds to download, swap, and restart `orbit daemon up`
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                core.connect_host_async(owned_host_id);
+                Ok("Remote daemon update triggered".to_string())
+            })
             .await
             .map_err(|_| "Remote upgrade task terminated unexpectedly".to_string())?
     }
@@ -1355,7 +1287,6 @@ impl OrbitAppCore {
             guard
                 .iter()
                 .map(|(hid, h)| {
-                    let is_local = h.is_local;
                     let custom_alias = h
                         .profile
                         .custom_name
@@ -1363,116 +1294,93 @@ impl OrbitAppCore {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned);
-                    let display_name = h.effective_display_name();
                     (
                         hid.clone(),
-                        display_name,
+                        h.effective_display_name(),
                         custom_alias,
-                        is_local,
-                        h.session.clone(),
+                        h.is_local,
+                        h.session.is_some(),
                     )
                 })
                 .collect()
         };
 
+        let fallback_cap = |host_id, host_name, is_local, online, score, reason: &str| {
+            orbit_protocol::RouterHostCapabilities {
+                host_id,
+                host_name,
+                is_local,
+                online,
+                hermes_installed: false,
+                hermes_version: None,
+                hermes_has_existing_memory: false,
+                hermes_acp_ready: false,
+                hermes_gateway_running: false,
+                available_providers: Vec::new(),
+                active_router_agent_id: None,
+                active_router_status: None,
+                router_enabled: false,
+                recommended_score: score,
+                recommendation_reason: Some(reason.to_string()),
+            }
+        };
+
         let core = Arc::clone(self);
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-        self.runtime.spawn(async move {
-            let mut tasks = Vec::with_capacity(host_entries.len());
-            for (hid, name, custom_alias, is_local, session_opt) in host_entries {
-                let c = Arc::clone(&core);
-                tasks.push(tokio::spawn(async move {
-                    let Some(session) = session_opt else {
-                        return orbit_protocol::RouterHostCapabilities {
-                            host_id: hid,
-                            host_name: name,
-                            is_local,
-                            online: false,
-                            hermes_installed: false,
-                            hermes_version: None,
-                            hermes_has_existing_memory: false,
-                            hermes_acp_ready: false,
-                            hermes_gateway_running: false,
-                            available_providers: Vec::new(),
-                            active_router_agent_id: None,
-                            active_router_status: None,
-                            router_enabled: false,
-                            recommended_score: 0,
-                            recommendation_reason: Some("主机未连接".to_string()),
-                        };
-                    };
-                    let req_id = Uuid::new_v4();
-                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-                    let ok_reg = if let Ok(mut guard) = c.hosts.write()
-                        && let Some(h) = guard.get_mut(&hid)
-                    {
-                        h.pending_rpcs
-                            .insert_typed::<orbit_protocol::RouterHostCapabilities>(req_id, ack_tx);
-                        true
-                    } else {
-                        false
-                    };
-                    if ok_reg
-                        && session
-                            .send_wire(WireMessage::ProbeRouterCapabilities { request_id: req_id })
-                            .await
-                            .is_ok()
-                        && let Ok(Ok(Ok(mut cap))) =
-                            tokio::time::timeout(Duration::from_secs(6), ack_rx).await
-                    {
-                        cap.host_id = hid;
-                        cap.is_local = is_local;
-                        cap.online = true;
-                        if let Some(alias) = custom_alias {
-                            cap.host_name = alias;
-                        } else if cap.host_name.trim().is_empty() {
-                            cap.host_name = name;
+        self.runtime
+            .spawn(async move {
+                let mut tasks = Vec::with_capacity(host_entries.len());
+                for (hid, name, custom_alias, is_local, online) in host_entries {
+                    let c = Arc::clone(&core);
+                    tasks.push(tokio::spawn(async move {
+                        if !online {
+                            return fallback_cap(hid, name, is_local, false, 0, "主机未连接");
                         }
-                        return cap;
-                    }
-                    if let Ok(mut guard) = c.hosts.write()
-                        && let Some(h) = guard.get_mut(&hid)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    orbit_protocol::RouterHostCapabilities {
-                        host_id: hid,
-                        host_name: name,
-                        is_local,
-                        online: true,
-                        hermes_installed: false,
-                        hermes_version: None,
-                        hermes_has_existing_memory: false,
-                        hermes_acp_ready: false,
-                        hermes_gateway_running: false,
-                        available_providers: Vec::new(),
-                        active_router_agent_id: None,
-                        active_router_status: None,
-                        router_enabled: false,
-                        recommended_score: 5,
-                        recommendation_reason: Some("该主机 Daemon 版本较旧或探测超时".to_string()),
-                    }
-                }));
-            }
-
-            let mut out = Vec::with_capacity(tasks.len());
-            for t in tasks {
-                if let Ok(cap) = t.await {
-                    out.push(cap);
+                        if let Ok(mut cap) = c
+                            .send_rpc::<orbit_protocol::RouterHostCapabilities>(
+                                &hid,
+                                |request_id| WireMessage::ProbeRouterCapabilities { request_id },
+                                "probe router capabilities",
+                                Duration::from_secs(6),
+                            )
+                            .await
+                        {
+                            cap.host_id = hid;
+                            cap.is_local = is_local;
+                            cap.online = true;
+                            if let Some(alias) = custom_alias {
+                                cap.host_name = alias;
+                            } else if cap.host_name.trim().is_empty() {
+                                cap.host_name = name;
+                            }
+                            return cap;
+                        }
+                        fallback_cap(
+                            hid,
+                            name,
+                            is_local,
+                            true,
+                            5,
+                            "该主机 Daemon 版本较旧或探测超时",
+                        )
+                    }));
                 }
-            }
-            out.sort_by(|a, b| {
-                b.recommended_score
-                    .cmp(&a.recommended_score)
-                    .then_with(|| b.online.cmp(&a.online))
-                    .then_with(|| a.host_name.cmp(&b.host_name))
-            });
-            let _ = res_tx.send(Ok(out));
-        });
 
-        res_rx
+                let mut out = Vec::with_capacity(tasks.len());
+                for t in tasks {
+                    if let Ok(cap) = t.await {
+                        out.push(cap);
+                    }
+                }
+                out.sort_by(|a, b| {
+                    b.recommended_score
+                        .cmp(&a.recommended_score)
+                        .then_with(|| b.online.cmp(&a.online))
+                        .then_with(|| a.host_name.cmp(&b.host_name))
+                });
+                out
+            })
             .await
-            .map_err(|_| "fleet router discovery cancelled".to_string())?
+            .map_err(|_| "fleet router discovery cancelled".to_string())
     }
 
     /// Build a zero-IO chief-of-staff briefing projection across all paired hosts in memory.
@@ -1586,31 +1494,19 @@ impl OrbitAppCore {
         limit: u32,
         since_ms: Option<i64>,
     ) -> Result<Vec<orbit_protocol::PersonalAgentActivityEntry>, String> {
-        let request_id = Uuid::new_v4();
         let clamped_limit = limit.clamp(1, 200);
-        match self
-            .correlated_host_rpc(
-                host_id,
+        host_rpc_match!(
+            self,
+            host_id,
+            15,
+            "list_personal_agent_activity",
+            |request_id| WireMessage::ListPersonalAgentActivity {
                 request_id,
-                WireMessage::ListPersonalAgentActivity {
-                    request_id,
-                    limit: clamped_limit,
-                    since_ms,
-                },
-                Duration::from_secs(15),
-                move |m| {
-                    matches!(
-                        m,
-                        WireMessage::PersonalAgentActivitySnapshot { request_id: rid, .. }
-                            if *rid == request_id
-                    )
-                },
-            )
-            .await?
-        {
-            WireMessage::PersonalAgentActivitySnapshot { entries, .. } => Ok(entries),
-            _ => Err("unexpected daemon reply for list_personal_agent_activity".into()),
-        }
+                limit: clamped_limit,
+                since_ms,
+            },
+            PersonalAgentActivitySnapshot { entries } => entries
+        )
     }
 
     /// Return the user's persisted global Primary Personal Router host selection (if configured).

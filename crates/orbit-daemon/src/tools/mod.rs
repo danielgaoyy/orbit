@@ -2,11 +2,7 @@
 //!
 //! Exposed to agents via the built-in MCP Server (`POST /mcp/agents`) and `orbit mcp` stdio bridge.
 //! Exposes a compact Core Pack (13 tools, including `orbit_tool_search`) plus 7 deferred Capability
-//! Packs (20 total composite tools) discovered and invoked on demand via `orbit_tool_search`
-//! (aligned with Claude Code `ToolSearch` / Codex `tool_search`) so `tools/list` never mutates
-//! mid-conversation and normal chats never guess capability packs from prompt keywords. Enabled
-//! plugin operations add one shared catalog entry. Legacy tool names remain available through
-//! `execute_tool`.
+//! Packs (20 total composite tools) discovered and invoked on demand via `orbit_tool_search`.
 
 mod dispatch_collab;
 mod dispatch_core;
@@ -16,13 +12,17 @@ mod registry;
 mod tests;
 mod wait_barrier;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
+use chrono::{DateTime, Utc};
 use orbit_protocol::{
-    ActiveTurnBehavior, McpToolPack, McpToolPolicy, MeshScope, ProviderKind, SessionMode,
-    TimelinePayload, ToolCallDetail, WireMessage, WorktreeCreateMode,
+    ActiveTurnBehavior, AgentMessageKind, AgentProfile, AgentSummary, McpToolPack, McpToolPolicy,
+    MeshScope, ProviderKind, ReasoningEffort, SessionMode, TaskRouteDecision, TimelinePayload,
+    ToolCallDetail, WireMessage, WorktreeCreateMode,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::DaemonRuntime;
 use crate::manager::DaemonBroadcast;
+use crate::messaging::AgentPromptSource;
 
 use dispatch_collab::execute_tool_inner_collab;
 use dispatch_core::execute_tool_inner;
@@ -99,12 +100,445 @@ impl std::fmt::Display for BoardCasConflictError {
         )
     }
 }
-
 impl std::error::Error for BoardCasConflictError {}
 
-/// When Personal Router runs on an ACP engine (e.g. Hermes) and omits `provider`,
-/// pick an available coding provider on the target host (local or remote) instead of
-/// inheriting `ProviderKind::Acp` without an `acp_agent_id`.
+macro_rules! peer_rpc {
+    ($ctx:expr, $host:expr, $secs:expr, |$rid:ident| $msg:expr => $pat:pat => $out:expr, $label:expr) => {{
+        match $ctx.rpc($host, $secs, |$rid| $msg).await? {
+            $pat => $out,
+            ::orbit_protocol::WireMessage::RpcError { message, .. } => {
+                ::anyhow::bail!("remote host `{}` error: {message}", $host)
+            }
+            _ => ::anyhow::bail!("unexpected remote reply to {}", $label),
+        }
+    }};
+    (plain $ctx:expr, $host:expr, $secs:expr, |$rid:ident| $msg:expr => $pat:pat => $out:expr, $label:expr) => {{
+        match $ctx.rpc($host, $secs, |$rid| $msg).await? {
+            $pat => $out,
+            ::orbit_protocol::WireMessage::RpcError { message, .. } => ::anyhow::bail!("{message}"),
+            _ => ::anyhow::bail!("unexpected remote reply to {}", $label),
+        }
+    }};
+}
+pub(super) use peer_rpc;
+
+#[derive(Clone, Copy)]
+pub(super) struct ToolCtx<'a> {
+    pub(super) rt: &'a Arc<DaemonRuntime>,
+    pub(super) caller_id: Option<&'a str>,
+    pub(super) caller: Option<&'a AgentSummary>,
+    pub(super) scope: Option<&'a MeshScope>,
+    pub(super) mesh: Option<&'a str>,
+    pub(super) host: Option<&'a str>,
+}
+
+impl<'a> ToolCtx<'a> {
+    pub(super) fn host_id(&self) -> String {
+        self.host
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.rt.host_info.host_id.clone())
+    }
+
+    pub(super) fn is_router(&self) -> bool {
+        self.caller.is_some_and(AgentSummary::is_personal_router)
+    }
+
+    pub(super) fn ws_id(&self, args: &Value) -> anyhow::Result<String> {
+        opt_str(args, "workspace_id")
+            .or_else(|| {
+                self.host
+                    .is_none()
+                    .then(|| self.caller.map(|c| c.workspace_id.clone()))
+                    .flatten()
+            })
+            .ok_or_else(|| anyhow::anyhow!("`workspace_id` is required"))
+    }
+
+    pub(super) fn local_ws_id(&self, args: &Value) -> anyhow::Result<String> {
+        opt_str(args, "workspace_id")
+            .or_else(|| self.caller.map(|c| c.workspace_id.clone()))
+            .ok_or_else(|| anyhow::anyhow!("`workspace_id` is required"))
+    }
+
+    pub(super) async fn rpc(
+        &self,
+        remote: &str,
+        secs: u64,
+        build: impl FnOnce(Uuid) -> WireMessage,
+    ) -> anyhow::Result<WireMessage> {
+        let rid = Uuid::new_v4();
+        send_scoped_peer_rpc(
+            self.rt,
+            self.mesh,
+            remote,
+            rid,
+            build(rid),
+            Duration::from_secs(secs),
+        )
+        .await
+    }
+
+    pub(super) async fn rpc_ok(
+        &self,
+        remote: &str,
+        secs: u64,
+        build: impl FnOnce(Uuid) -> WireMessage,
+    ) -> anyhow::Result<()> {
+        if let WireMessage::RpcError { message, .. } = self.rpc(remote, secs, build).await? {
+            anyhow::bail!("{message}");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn fetch_remote_agents(
+        &self,
+        remote: &str,
+        include_archived: bool,
+        secs: u64,
+    ) -> anyhow::Result<Vec<AgentSummary>> {
+        fetch_remote_agents(self.rt, self.mesh, remote, include_archived, secs).await
+    }
+
+    pub(super) async fn update_remote_labels(
+        &self,
+        remote: &str,
+        agent_id: String,
+        labels: HashMap<String, String>,
+    ) {
+        let _ = self
+            .rpc(remote, 10, |request_id| {
+                WireMessage::UpdateAgent(Box::new(orbit_protocol::UpdateAgentRequest {
+                    request_id,
+                    agent_id,
+                    title: None,
+                    model: None,
+                    effort: None,
+                    fast_mode: None,
+                    mode: None,
+                    labels: Some(labels),
+                    handle: None,
+                    task_summary: None,
+                }))
+            })
+            .await;
+    }
+
+    pub(super) async fn authorize_remote_control(
+        &self,
+        remote: &str,
+        target_agent_id: &str,
+    ) -> anyhow::Result<()> {
+        authorize_remote_agent_control(self.rt, self.mesh, remote, self.caller_id, target_agent_id)
+            .await
+    }
+
+    pub(super) async fn authorize_ownership(
+        &self,
+        target_agent_id: &str,
+        error_code: &str,
+    ) -> anyhow::Result<()> {
+        let Some(cid) = self.caller_id else {
+            return Ok(());
+        };
+        let Some(c) = self.caller else {
+            anyhow::bail!("unknown_caller_agent: caller `{cid}` not found");
+        };
+        if c.is_personal_router() {
+            return Ok(());
+        }
+        if let Some(remote) = self.host {
+            let agents = self.fetch_remote_agents(remote, true, 15).await?;
+            let owns = is_remote_worker_spawned_by_caller(
+                &agents,
+                remote,
+                target_agent_id,
+                cid,
+                &self.rt.host_info.host_id,
+            );
+            anyhow::ensure!(
+                owns,
+                "{error_code}: caller `{cid}` can only modify workers it spawned; cannot modify unrelated remote agent `{target_agent_id}`"
+            );
+        } else if target_agent_id != cid
+            && !is_worker_spawned_by_caller(
+                &self.rt.store,
+                &self.rt.host_info.host_id,
+                target_agent_id,
+                cid,
+            )?
+        {
+            anyhow::bail!(
+                "{error_code}: caller `{cid}` can only modify itself or workers it spawned; cannot modify unrelated agent `{target_agent_id}`"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn authorize_mode_mutation(
+        &self,
+        target_agent_id: &str,
+        requested_mode: &SessionMode,
+    ) -> anyhow::Result<()> {
+        let Some(cid) = self.caller_id else {
+            return Ok(());
+        };
+        let account_default = self
+            .rt
+            .orch_config
+            .read()
+            .await
+            .default_session_mode
+            .clone();
+        let ceiling = resolve_caller_authority_ceiling(Some(cid), self.caller, account_default)?;
+        if let Some(ref c_mode) = ceiling
+            && !crate::workflows::session_mode_ceiling_allows(c_mode, requested_mode)
+        {
+            anyhow::bail!(
+                "mode_escalation_denied: caller `{cid}` with ceiling `{c_mode:?}` cannot set agent `{target_agent_id}` to `{requested_mode:?}`"
+            );
+        }
+        self.authorize_ownership(target_agent_id, "mode_change_forbidden")
+            .await
+    }
+
+    pub(super) fn initial_prompt_source(&self, event: Option<&str>) -> Option<AgentPromptSource> {
+        self.caller_id.map(|cid| AgentPromptSource {
+            kind: AgentMessageKind::DirectMessage,
+            source_agent_id: Some(cid.to_string()),
+            source_host_id: Some(self.rt.host_info.host_id.clone()),
+            source_title: self.caller.map(caller_display_title),
+            event: event.map(ToOwned::to_owned),
+            permission_context: None,
+        })
+    }
+
+    pub(super) fn spawn_labels(
+        &self,
+        creates_primary: bool,
+        workspace_helper: bool,
+        route: Option<&TaskRouteDecision>,
+    ) -> HashMap<String, String> {
+        let mut labels = HashMap::new();
+        if let Some(d) = route {
+            labels.insert(orbit_protocol::LABEL_TASK_ROLE.into(), d.role.slug());
+            if let Some(ref slot_id) = d.resolved_account_slot_id {
+                labels.insert(
+                    orbit_protocol::LABEL_ACCOUNT_SLOT_ID.into(),
+                    slot_id.clone(),
+                );
+            }
+        }
+        if self.is_router()
+            && let Some(cid) = self.caller_id
+        {
+            labels.insert(orbit_protocol::LABEL_ROUTED_BY_AGENT.into(), cid.into());
+            labels.insert(
+                orbit_protocol::LABEL_SESSION_TIER.into(),
+                orbit_protocol::SESSION_TIER_CONVERSATION.into(),
+            );
+        } else if !creates_primary {
+            labels.insert(
+                orbit_protocol::LABEL_SESSION_TIER.into(),
+                orbit_protocol::SESSION_TIER_SUBAGENT.into(),
+            );
+            if workspace_helper {
+                labels.insert("orbit.workspace_helper".into(), "1".into());
+            }
+        }
+        labels
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn attach_inline_wait(
+        &self,
+        child_agent_id: &str,
+        min_settled_seq: Option<u64>,
+        explicit_notify: Option<bool>,
+        require_parent_owner: bool,
+        update_status: bool,
+        args: &Value,
+        notify_on_finish: &mut bool,
+        result: &mut Value,
+    ) -> anyhow::Result<()> {
+        let (barrier, reg_fallback) = Box::pin(run_inline_wait_with_fallback(
+            self.rt,
+            self.caller_id,
+            self.mesh,
+            self.host,
+            child_agent_id,
+            min_settled_seq,
+            explicit_notify,
+            require_parent_owner,
+            args,
+        ))
+        .await?;
+        if reg_fallback {
+            *notify_on_finish = true;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("notify_on_finish".into(), Value::Bool(true));
+            }
+        }
+        merge_inline_wait_fields(result, barrier, update_status);
+        Ok(())
+    }
+
+    pub(super) async fn resolve_spawn_config(
+        &self,
+        args: &Value,
+        allow_remote: bool,
+        route_cwd_opt: Option<Option<&str>>,
+        fallback_claude: bool,
+    ) -> anyhow::Result<ResolvedSpawnConfig> {
+        let remote_host = allow_remote.then_some(self.host).flatten();
+        let account_default = self
+            .rt
+            .orch_config
+            .read()
+            .await
+            .default_session_mode
+            .clone();
+        let caller_ceiling =
+            resolve_caller_authority_ceiling(self.caller_id, self.caller, account_default.clone())?;
+        let profile_id = opt_str_any(args, &["profile_id", "profile"]);
+        let profile = match (remote_host, profile_id.as_deref()) {
+            (Some(remote), Some(pid)) => {
+                let resp = self
+                    .rpc(remote, 10, |request_id| WireMessage::ListProfiles {
+                        request_id,
+                    })
+                    .await
+                    .with_context(|| {
+                        format!("failed to resolve profile `{pid}` on remote host `{remote}`")
+                    })?;
+                let profiles = match resp {
+                    WireMessage::ProfilesSnapshot { profiles, .. } => profiles,
+                    WireMessage::RpcError { message, .. } => anyhow::bail!(
+                        "failed to resolve profile `{pid}` on remote host `{remote}`: {message}"
+                    ),
+                    other => anyhow::bail!(
+                        "unexpected reply while resolving profile `{pid}` on remote host `{remote}`: {other:?}"
+                    ),
+                };
+                Some(
+                    profiles
+                        .into_iter()
+                        .find(|p| p.profile_id == pid || p.name == pid)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("profile `{pid}` not found on remote host `{remote}`")
+                        })?,
+                )
+            }
+            (None, Some(pid)) => Some(lookup_local_profile(&self.rt.store, pid)?),
+            (_, None) => None,
+        };
+
+        let task_route_decision = if let Some(route_cwd) = route_cwd_opt
+            && let Some(role_raw) = opt_str_any(args, &["task_type", "task_role"])
+        {
+            let prompt = opt_str_any(args, &["initial_prompt", "prompt"]).unwrap_or_default();
+            let d = self
+                .rt
+                .resolve_task_route_for_runtime(
+                    &prompt,
+                    Some(orbit_protocol::TaskRole::from_slug_or_custom(&role_raw)),
+                    route_cwd,
+                    None,
+                    None,
+                    None,
+                    None,
+                    self.caller.map(|c| c.provider),
+                    self.caller.and_then(|c| c.model.as_deref()),
+                    None,
+                )
+                .await;
+            if let Some(ref blocked) = d.blocked_reason {
+                anyhow::bail!("{blocked}");
+            }
+            Some(d)
+        } else {
+            None
+        };
+
+        let (provider, inline_model) = if let Some(p_raw) = opt_str(args, "provider") {
+            parse_provider_and_model(&p_raw)?
+        } else if let Some(ref prof) = profile {
+            (prof.provider, None)
+        } else if let Some(routed) = task_route_decision
+            .as_ref()
+            .and_then(|d| d.resolved_provider)
+        {
+            (routed, None)
+        } else if self.is_router() && self.caller.is_some_and(|c| c.provider == ProviderKind::Acp) {
+            (
+                pick_router_fallback_coding_provider(self.rt, self.mesh, remote_host).await,
+                None,
+            )
+        } else if let Some(c) = self.caller {
+            (c.provider, None)
+        } else if fallback_claude {
+            (ProviderKind::ClaudeCode, None)
+        } else {
+            anyhow::bail!("missing required string argument `provider` (or supply `profile_id`)");
+        };
+
+        let acp_agent_id = opt_str(args, "acp_agent_id").or_else(|| {
+            (provider == ProviderKind::Acp)
+                .then(|| {
+                    profile
+                        .as_ref()
+                        .and_then(|p| p.acp_agent_id.clone())
+                        .or_else(|| self.caller.and_then(|c| c.acp_agent_id.clone()))
+                })
+                .flatten()
+        });
+        let model = opt_str(args, "model")
+            .or(inline_model)
+            .or_else(|| profile.as_ref().and_then(|p| p.model.clone()))
+            .or_else(|| {
+                task_route_decision
+                    .as_ref()
+                    .and_then(|d| d.resolved_model.clone())
+            });
+        let effort = opt_str(args, "effort")
+            .and_then(|s| ReasoningEffort::from_slug(&s))
+            .or_else(|| profile.as_ref().and_then(|p| p.effort))
+            .or_else(|| task_route_decision.as_ref().and_then(|d| d.resolved_effort));
+        let explicit_mode = parse_spawn_mode_arg(opt_str(args, "mode").as_deref());
+        let resolved_mode = resolve_spawned_session_mode(
+            explicit_mode.clone(),
+            profile.as_ref().map(|p| p.mode.clone()),
+            self.caller,
+            account_default,
+        );
+        let mode =
+            enforce_spawn_mode_authority(&explicit_mode, resolved_mode, caller_ceiling.as_ref())?;
+
+        Ok(ResolvedSpawnConfig {
+            provider,
+            acp_agent_id,
+            model,
+            effort,
+            fast_mode: opt_bool(args, "fast_mode"),
+            mode,
+            profile_id,
+            profile,
+            task_route_decision,
+        })
+    }
+}
+
+pub(super) struct ResolvedSpawnConfig {
+    pub(super) provider: ProviderKind,
+    pub(super) acp_agent_id: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<ReasoningEffort>,
+    pub(super) fast_mode: Option<bool>,
+    pub(super) mode: SessionMode,
+    pub(super) profile_id: Option<String>,
+    pub(super) profile: Option<AgentProfile>,
+    pub(super) task_route_decision: Option<TaskRouteDecision>,
+}
+
 async fn pick_router_fallback_coding_provider(
     rt: &Arc<DaemonRuntime>,
     target_mesh_id: Option<&str>,
@@ -141,6 +575,31 @@ async fn pick_router_fallback_coding_provider(
         .unwrap_or(ProviderKind::Acp)
 }
 
+async fn emit_caller_warning_notice(
+    runtime: &Arc<DaemonRuntime>,
+    caller_agent_id: Option<&str>,
+    message: String,
+) {
+    let Some(cid) = caller_agent_id else {
+        return;
+    };
+    let notice = TimelinePayload::Notice {
+        level: "warning".into(),
+        message,
+    };
+    let (store, cid_owned) = (Arc::clone(&runtime.store), cid.to_string());
+    if let Ok(Ok((saved_ev, true))) = tokio::task::spawn_blocking(move || {
+        store.append_timeline_event_deduped(&cid_owned, 1, None, notice)
+    })
+    .await
+    {
+        let _ = runtime
+            .orchestrator
+            .broadcast_tx
+            .send(DaemonBroadcast::TimelineLive(saved_ev));
+    }
+}
+
 /// Execute any Orbit orchestration tool by name with caller scoping & policy checks.
 pub async fn execute_tool(
     runtime: &Arc<DaemonRuntime>,
@@ -158,9 +617,7 @@ pub async fn execute_tool(
     .await
 }
 
-/// Execute any Orbit orchestration tool with verified hook-origin provenance so callbacks from a
-/// running hook suppress recursive `PostToolUse` loops and self-rule re-entry without bypassing
-/// unrelated `PreToolUse` security rules.
+/// Execute any Orbit orchestration tool with verified hook-origin provenance.
 pub async fn execute_tool_with_context(
     runtime: &Arc<DaemonRuntime>,
     caller_agent_id: Option<&str>,
@@ -188,8 +645,7 @@ async fn execute_tool_with_context_inner(
     let (policy, caller) = match caller_agent_id {
         None => (McpToolPolicy::default(), None),
         Some(cid) => {
-            let store = Arc::clone(&runtime.store);
-            let cid_owned = cid.to_string();
+            let (store, cid_owned) = (Arc::clone(&runtime.store), cid.to_string());
             tokio::task::spawn_blocking(move || {
                 let ag = store.get_agent(&cid_owned).ok().flatten();
                 let pol = ag
@@ -210,22 +666,10 @@ async fn execute_tool_with_context_inner(
         ));
     }
 
-    // `orbit_tool_search(action="call")` acts as an on-demand proxy for deferred capability packs
-    // (aligned with Claude Code `ToolSearch` / Codex `tool_search`). Unwrap here before hook and
-    // policy enforcement so the target tool goes through the exact same `McpToolPolicy`,
-    // `PreToolUse` (including `Block` and `updated_input`), `PostToolUse`, and ACL checks.
     if name == "orbit_tool_search"
-        && args
-            .get("action")
-            .and_then(Value::as_str)
-            .is_some_and(|a| a.trim().eq_ignore_ascii_case("call"))
+        && opt_str(&args, "action").is_some_and(|a| a.eq_ignore_ascii_case("call"))
     {
-        let Some(target_tool) = args
-            .get("tool")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(target_tool) = opt_str(&args, "tool") else {
             return ToolExecResult::err(
                 "missing required parameter `tool` for `orbit_tool_search(action=\"call\")`",
             );
@@ -233,39 +677,14 @@ async fn execute_tool_with_context_inner(
         if target_tool == "orbit_tool_search" {
             return ToolExecResult::err("recursive `orbit_tool_search` invocation is not allowed");
         }
-        let target_args = match args.get("arguments") {
-            None | Some(Value::Null) => json!({}),
-            Some(Value::Object(map)) => Value::Object(map.clone()),
-            Some(Value::String(raw)) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    json!({})
-                } else {
-                    match serde_json::from_str::<Value>(trimmed) {
-                        Ok(Value::Object(map)) => Value::Object(map),
-                        Ok(_) => {
-                            return ToolExecResult::err(
-                                "`arguments` JSON must decode to a JSON object",
-                            );
-                        }
-                        Err(e) => {
-                            return ToolExecResult::err(format!(
-                                "invalid JSON in `arguments`: {e}"
-                            ));
-                        }
-                    }
-                }
-            }
-            Some(_) => {
-                return ToolExecResult::err(
-                    "`arguments` must be a JSON-encoded object string or JSON object",
-                );
-            }
+        let target_args = match parse_json_object_arg(&args, "arguments") {
+            Ok(v) => v,
+            Err(e) => return ToolExecResult::err(e.to_string()),
         };
         return Box::pin(execute_tool_with_context(
             runtime,
             caller_agent_id,
-            target_tool,
+            &target_tool,
             target_args,
             hook_origin,
         ))
@@ -277,7 +696,6 @@ async fn execute_tool_with_context_inner(
         Ok(mapped) => mapped.to_string(),
         Err(e) => return ToolExecResult::err(e.to_string()),
     };
-
     if policy.disabled_tools.iter().any(|d| d == &resolved) {
         return ToolExecResult::err(format!(
             "tool `{resolved}` is disabled by this agent's profile policy"
@@ -296,41 +714,25 @@ async fn execute_tool_with_context_inner(
         ));
     }
 
-    // Security invariant: derive hook `cwd` strictly from the authorized caller agent's cwd
-    // (NEVER from untrusted raw MCP `arguments.cwd`). When no authorized caller exists, `hook_cwd`
-    // stays `None` so project-scoped hooks are never loaded from an untrusted path and global
-    // hooks execute inside `$ORBIT_HOME`.
     let hook_cwd = caller.as_ref().map(|c| PathBuf::from(&c.cwd));
     let provider_slug = caller.as_ref().map(|c| c.provider.slug().to_string());
     let mut hook_targets = vec![resolved.clone()];
     if name != resolved {
         hook_targets.push(name.to_string());
     }
-
-    // Synchronous PreToolUse lifecycle hook gate before executing any Orbit MCP tool.
-    // When invoked from inside an active hook subprocess, skip only the originating rule ID so
-    // unrelated PreToolUse security hooks still enforce policy while preventing self-recursion.
-    let skip_rule_id = if hook_origin.from_hook {
-        hook_origin.origin_rule_id.as_deref()
-    } else {
-        None
-    };
+    let skip_rule_id = hook_origin
+        .from_hook
+        .then_some(hook_origin.origin_rule_id.as_deref())
+        .flatten();
     let pre_payload = json!({
-        "event": "pre_tool_use",
-        "agent_id": caller_agent_id,
+        "event": "pre_tool_use", "agent_id": caller_agent_id,
         "workspace_id": caller.as_ref().map(|c| c.workspace_id.as_str()),
         "cwd": hook_cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
-        "tool_name": &resolved,
-        "raw_tool_name": name,
-        "tool_input": &args,
-        "tool_detail": {
-            "kind": "mcp",
-            "tool_name": &resolved,
-            "arguments": &args,
-        },
+        "tool_name": &resolved, "raw_tool_name": name, "tool_input": &args,
+        "tool_detail": { "kind": "mcp", "tool_name": &resolved, "arguments": &args },
         "provider": provider_slug.as_deref(),
     });
-    let pre_outcome = runtime
+    let pre = runtime
         .hooks
         .dispatch_event_with_options(
             orbit_protocol::HookEventKind::PreToolUse,
@@ -340,66 +742,37 @@ async fn execute_tool_with_context_inner(
             skip_rule_id,
         )
         .await;
-    if pre_outcome.decision == orbit_protocol::HookDecision::Block {
-        let hook_name = pre_outcome
+    if pre.decision == orbit_protocol::HookDecision::Block {
+        let hook_name = pre
             .blocking_hook_name
             .as_deref()
             .unwrap_or("lifecycle hook");
-        let reason = pre_outcome
+        let reason = pre
             .reason
             .as_deref()
             .unwrap_or("blocked by PreToolUse hook");
-        if let Some(cid) = caller_agent_id {
-            let notice = TimelinePayload::Notice {
-                level: "warning".into(),
-                message: format!("PreToolUse hook `{hook_name}` blocked `{resolved}`: {reason}"),
-            };
-            let store_bg = Arc::clone(&runtime.store);
-            let cid_bg = cid.to_string();
-            if let Ok(Ok((saved_ev, mutated))) = tokio::task::spawn_blocking(move || {
-                store_bg.append_timeline_event_deduped(&cid_bg, 1, None, notice)
-            })
-            .await
-                && mutated
-            {
-                let _ = runtime
-                    .orchestrator
-                    .broadcast_tx
-                    .send(DaemonBroadcast::TimelineLive(saved_ev));
-            }
-        }
+        emit_caller_warning_notice(
+            runtime,
+            caller_agent_id,
+            format!("PreToolUse hook `{hook_name}` blocked `{resolved}`: {reason}"),
+        )
+        .await;
         return ToolExecResult::err(format!(
             "Tool `{resolved}` blocked by PreToolUse hook `{hook_name}`: {reason}"
         ));
     }
 
-    // Strict `updated_input` enforcement: must be a JSON object (preserving tool-name immutability).
-    // If a PreToolUse hook supplies a malformed / non-object `updated_input`, fail closed instead
-    // of silently running the unrewritten arguments.
-    let effective_args = match pre_outcome.updated_input {
+    let effective_args = match pre.updated_input {
         Some(updated) if updated.is_object() => updated,
         Some(_) => {
             let reason =
                 "PreToolUse hook returned malformed non-object `updated_input` (fail-closed)";
-            if let Some(cid) = caller_agent_id {
-                let notice = TimelinePayload::Notice {
-                    level: "warning".into(),
-                    message: format!("Blocked `{resolved}`: {reason}"),
-                };
-                let store_bg = Arc::clone(&runtime.store);
-                let cid_bg = cid.to_string();
-                if let Ok(Ok((saved_ev, mutated))) = tokio::task::spawn_blocking(move || {
-                    store_bg.append_timeline_event_deduped(&cid_bg, 1, None, notice)
-                })
-                .await
-                    && mutated
-                {
-                    let _ = runtime
-                        .orchestrator
-                        .broadcast_tx
-                        .send(DaemonBroadcast::TimelineLive(saved_ev));
-                }
-            }
+            emit_caller_warning_notice(
+                runtime,
+                caller_agent_id,
+                format!("Blocked `{resolved}`: {reason}"),
+            )
+            .await;
             return ToolExecResult::err(format!("Tool `{resolved}` blocked: {reason}"));
         }
         None => args,
@@ -415,13 +788,12 @@ async fn execute_tool_with_context_inner(
     {
         Ok(val) => ToolExecResult::ok(val),
         Err(e) => {
-            if let Some(cas_err) = e.downcast_ref::<BoardCasConflictError>() {
+            if let Some(cas) = e.downcast_ref::<BoardCasConflictError>() {
                 let structured = json!({
-                    "error": cas_err.to_string(),
-                    "conflict": true,
-                    "expected_revision": cas_err.expected,
-                    "current_revision": cas_err.current_board.revision,
-                    "current_board": cas_err.current_board,
+                    "error": cas.to_string(), "conflict": true,
+                    "expected_revision": cas.expected,
+                    "current_revision": cas.current_board.revision,
+                    "current_board": cas.current_board,
                 });
                 let text =
                     serde_json::to_string_pretty(&structured).unwrap_or_else(|_| e.to_string());
@@ -436,18 +808,12 @@ async fn execute_tool_with_context_inner(
         }
     };
 
-    // Bounded asynchronous PostToolUse hook dispatch after MCP tool completion.
-    // Suppressed when this MCP call originated from an active hook subprocess to break
-    // cross-MCP `PostToolUse -> orbit mcp -> PostToolUse` infinite loops.
     if !hook_origin.from_hook {
         let post_payload = json!({
-            "event": "post_tool_use",
-            "agent_id": caller_agent_id,
+            "event": "post_tool_use", "agent_id": caller_agent_id,
             "workspace_id": caller.as_ref().map(|c| c.workspace_id.as_str()),
             "cwd": hook_cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
-            "provider": provider_slug.as_deref(),
-            "tool_name": &resolved,
-            "raw_tool_name": name,
+            "provider": provider_slug.as_deref(), "tool_name": &resolved, "raw_tool_name": name,
             "status": if exec_result.is_error { "failed" } else { "completed" },
             "exit_code": if exec_result.is_error { Some(1) } else { Some(0) },
             "output_preview": crate::hooks::truncate_hook_preview(&exec_result.text, 2048),
@@ -460,11 +826,10 @@ async fn execute_tool_with_context_inner(
             post_payload,
         );
     }
-
     exec_result
 }
 
-fn send_scoped_peer_rpc<'a>(
+pub(super) fn send_scoped_peer_rpc<'a>(
     rt: &'a DaemonRuntime,
     target_mesh_id: Option<&'a str>,
     target_host_id: &'a str,
@@ -482,7 +847,7 @@ fn send_scoped_peer_rpc<'a>(
     })
 }
 
-fn send_agent_scoped_rpc<'a>(
+pub(super) fn send_agent_scoped_rpc<'a>(
     rt: &'a DaemonRuntime,
     target_mesh_id: Option<&'a str>,
     caller_agent_id: Option<&'a str>,
@@ -521,6 +886,36 @@ fn send_agent_scoped_rpc<'a>(
             .send_rpc_in_mesh(&mesh_id, target_host_id, request_id, msg, timeout)
             .await
     })
+}
+
+pub(super) async fn fetch_remote_agents(
+    rt: &DaemonRuntime,
+    mesh_id: Option<&str>,
+    remote_host_id: &str,
+    include_archived: bool,
+    timeout_secs: u64,
+) -> anyhow::Result<Vec<AgentSummary>> {
+    let request_id = Uuid::new_v4();
+    match send_scoped_peer_rpc(
+        rt,
+        mesh_id,
+        remote_host_id,
+        request_id,
+        WireMessage::ListAgents {
+            request_id,
+            workspace_id: None,
+            include_archived,
+            include_background: true,
+            parent_agent_id: None,
+        },
+        Duration::from_secs(timeout_secs),
+    )
+    .await?
+    {
+        WireMessage::AgentsSnapshot { agents, .. } => Ok(agents),
+        WireMessage::RpcError { message, .. } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("unexpected remote reply to ListAgents"),
+    }
 }
 
 fn ensure_schedule_visible_to_caller(
@@ -563,7 +958,7 @@ async fn authorize_remote_agent_control(
         .flatten()
         .and_then(|a| a.mesh_scope());
     let req_id = Uuid::new_v4();
-    let resp = send_agent_scoped_rpc(
+    let agents = match send_agent_scoped_rpc(
         rt,
         target_mesh_id,
         Some(caller_id),
@@ -578,8 +973,8 @@ async fn authorize_remote_agent_control(
         },
         Duration::from_secs(15),
     )
-    .await?;
-    let agents = match resp {
+    .await?
+    {
         WireMessage::AgentsSnapshot { agents, .. } => agents,
         WireMessage::RpcError { message, .. } => {
             anyhow::bail!("remote host `{remote_host_id}` error: {message}")
@@ -602,15 +997,12 @@ async fn authorize_remote_agent_control(
             sc.mesh_id
         );
     }
-    if target.parent_agent_id.as_deref() == Some(caller_id)
-        && target.parent_host_id.as_deref() == Some(rt.host_info.host_id.as_str())
-    {
-        return Ok(());
-    }
-    if rt
-        .personal_router
-        .is_authorized_global_router(caller_id, true)
-        .await
+    if (target.parent_agent_id.as_deref() == Some(caller_id)
+        && target.parent_host_id.as_deref() == Some(rt.host_info.host_id.as_str()))
+        || rt
+            .personal_router
+            .is_authorized_global_router(caller_id, true)
+            .await
     {
         return Ok(());
     }
@@ -648,16 +1040,101 @@ async fn resolve_target_host_id(
     )
 }
 
+// ==================== ARG EXTRACTION & CALLER HELPERS ====================
+
 fn str_arg(args: &Value, key: &str) -> anyhow::Result<String> {
     opt_str(args, key).ok_or_else(|| anyhow::anyhow!("missing required parameter `{key}`"))
 }
-
 fn opt_str(args: &Value, key: &str) -> Option<String> {
     args.get(key)
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+fn opt_str_any(args: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| opt_str(args, k))
+}
+fn opt_bool(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
+}
+fn bool_or(args: &Value, key: &str, default: bool) -> bool {
+    opt_bool(args, key).unwrap_or(default)
+}
+fn opt_u64(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(Value::as_u64)
+}
+fn opt_u32(args: &Value, key: &str) -> Option<u32> {
+    opt_u64(args, key).and_then(|v| u32::try_from(v).ok())
+}
+fn opt_f64(args: &Value, key: &str) -> Option<f64> {
+    args.get(key).and_then(Value::as_f64)
+}
+fn str_list(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn opt_rfc3339(args: &Value, key: &str) -> Option<DateTime<Utc>> {
+    opt_str(args, key)
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+pub(super) fn parse_json_object_arg(args: &Value, key: &str) -> anyhow::Result<Value> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::Object(map)) => Ok(Value::Object(map.clone())),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(json!({}));
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Object(map)) => Ok(Value::Object(map)),
+                Ok(_) => anyhow::bail!("`{key}` JSON must decode to a JSON object"),
+                Err(e) => anyhow::bail!("invalid JSON in `{key}`: {e}"),
+            }
+        }
+        Some(_) => anyhow::bail!("`{key}` must be a JSON-encoded object string or JSON object"),
+    }
+}
+
+fn caller_display_title(c: &AgentSummary) -> String {
+    if c.is_personal_router() {
+        c.title.clone()
+    } else {
+        c.handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(|h| format!("@{h}"))
+            .unwrap_or_else(|| c.title.clone())
+    }
+}
+
+fn lookup_local_profile(
+    store: &orbit_store::OrbitStore,
+    pid: &str,
+) -> anyhow::Result<AgentProfile> {
+    match store.get_profile(pid)? {
+        Some(p) => Ok(p),
+        None => store
+            .get_profile_by_name(pid)?
+            .ok_or_else(|| anyhow::anyhow!("profile `{pid}` not found")),
+    }
+}
+
+fn resolve_wait_notify(args: &Value, caller_agent_id: Option<&str>) -> (bool, Option<bool>, bool) {
+    let wait = bool_or(args, "wait", false);
+    let explicit = opt_bool(args, "notify_on_finish");
+    let notify = explicit.unwrap_or(!wait && caller_agent_id.is_some());
+    (wait, explicit, notify)
 }
 
 fn parse_provider_and_model(raw: &str) -> anyhow::Result<(ProviderKind, Option<String>)> {
@@ -678,15 +1155,22 @@ fn parse_provider_and_model(raw: &str) -> anyhow::Result<(ProviderKind, Option<S
     Ok((provider, model_part))
 }
 
+fn parse_concrete_session_mode(lower: &str) -> SessionMode {
+    match lower {
+        "default" | "ask" | "always_ask" | "always-ask" => SessionMode::Default,
+        "auto" | "guardian" => SessionMode::Auto,
+        "plan" => SessionMode::Plan,
+        "accept_edits" | "accept-edits" => SessionMode::AcceptEdits,
+        "full_access" | "full-access" | "bypass" => SessionMode::FullAccess,
+        other => SessionMode::Custom(other.to_string()),
+    }
+}
+
 /// Parsed `mode` parameter for agent/peer/schedule/workflow spawn tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnModeRequest {
-    /// Omitted or explicitly `"inherit"`.
     Inherit,
-    /// Caller passed `"default"`, which LLMs frequently mistake for "inherit default"
-    /// even though Orbit's `SessionMode::Default` means Always Ask.
     AmbiguousDefault,
-    /// Caller explicitly selected a concrete permission mode (e.g. `"plan"`, `"ask"`, `"auto"`).
     Explicit(SessionMode),
 }
 
@@ -697,109 +1181,58 @@ pub(crate) fn parse_spawn_mode_arg(raw: Option<&str>) -> SpawnModeRequest {
     match s.to_ascii_lowercase().as_str() {
         "inherit" => SpawnModeRequest::Inherit,
         "default" => SpawnModeRequest::AmbiguousDefault,
-        "ask" | "always_ask" | "always-ask" => SpawnModeRequest::Explicit(SessionMode::Default),
-        "auto" | "guardian" => SpawnModeRequest::Explicit(SessionMode::Auto),
-        "plan" => SpawnModeRequest::Explicit(SessionMode::Plan),
-        "accept_edits" | "accept-edits" => SpawnModeRequest::Explicit(SessionMode::AcceptEdits),
-        "full_access" | "full-access" | "bypass" => {
-            SpawnModeRequest::Explicit(SessionMode::FullAccess)
-        }
-        other => SpawnModeRequest::Explicit(SessionMode::Custom(other.to_string())),
+        other => SpawnModeRequest::Explicit(parse_concrete_session_mode(other)),
     }
 }
 
 /// Resolve the effective `SessionMode` when spawning a new agent/peer/schedule/workflow via Orbit MCP.
-///
-/// Precedence:
-/// 1. Explicit `mode` argument supplied by the caller (`"plan"`, `"ask"`, `"auto"`,
-///    `"accept_edits"`, `"full_access"`, or custom).
-/// 2. Ambiguous `"default"` string: under a `FullAccess` parent/global baseline, treat as inherit
-///    so models that pass `"default"` expecting "use default" do not silently downgrade to
-///    Always Ask (callers wanting Always Ask explicitly pass `"ask"`). Outside `FullAccess`,
-///    preserve legacy `SessionMode::Default`.
-/// 3. Selected `AgentProfile.mode`: explicit read-only `Plan` profiles ALWAYS apply; non-`Plan`
-///    profile defaults (such as `"accept_edits"`) do NOT silently downgrade a `FullAccess`
-///    parent/global baseline.
-/// 4. Baseline mode:
-///    - Regular `Conversation` / `Subagent` callers inherit `caller.mode`.
-///    - `PersonalRouter` uses account-wide `default_session_mode` (excluding transient `Plan`),
-///      falling back to its own non-`Plan` mode, then `SessionMode::AcceptEdits`.
-///    - External callers without a caller session use account-wide `default_session_mode`
-///      (excluding `Plan`), else `SessionMode::AcceptEdits`.
 pub fn resolve_spawned_session_mode(
     explicit_mode: SpawnModeRequest,
     profile_mode: Option<SessionMode>,
-    caller: Option<&orbit_protocol::AgentSummary>,
+    caller: Option<&AgentSummary>,
     account_default_mode: Option<SessionMode>,
 ) -> SessionMode {
-    let clean_account_default = account_default_mode.filter(|m| !matches!(m, SessionMode::Plan));
-    let caller_is_router = caller.is_some_and(orbit_protocol::AgentSummary::is_personal_router);
-    let baseline = if let Some(c) = caller {
-        if caller_is_router {
-            clean_account_default
-                .or_else(|| (!matches!(c.mode, SessionMode::Plan)).then(|| c.mode.clone()))
-                .unwrap_or(SessionMode::AcceptEdits)
-        } else {
-            c.mode.clone()
-        }
-    } else {
-        clean_account_default.unwrap_or(SessionMode::AcceptEdits)
+    let clean_default = account_default_mode.filter(|m| !matches!(m, SessionMode::Plan));
+    let baseline = match caller {
+        Some(c) if c.is_personal_router() => clean_default
+            .or_else(|| (!matches!(c.mode, SessionMode::Plan)).then(|| c.mode.clone()))
+            .unwrap_or(SessionMode::AcceptEdits),
+        Some(c) => c.mode.clone(),
+        None => clean_default.unwrap_or(SessionMode::AcceptEdits),
     };
-
     match explicit_mode {
         SpawnModeRequest::Explicit(m) => return m,
-        SpawnModeRequest::AmbiguousDefault => {
-            if !matches!(baseline, SessionMode::FullAccess) {
-                return SessionMode::Default;
-            }
+        SpawnModeRequest::AmbiguousDefault if !matches!(baseline, SessionMode::FullAccess) => {
+            return SessionMode::Default;
         }
-        SpawnModeRequest::Inherit => {}
+        SpawnModeRequest::AmbiguousDefault | SpawnModeRequest::Inherit => {}
     }
-
-    if let Some(pm) = profile_mode {
-        if matches!(pm, SessionMode::Plan) {
-            return SessionMode::Plan;
-        }
-        if !matches!(baseline, SessionMode::FullAccess) {
-            return pm;
-        }
+    if let Some(pm) = profile_mode
+        && (matches!(pm, SessionMode::Plan) || !matches!(baseline, SessionMode::FullAccess))
+    {
+        return pm;
     }
-
     baseline
 }
 
 fn parse_runtime_session_mode(raw: &str) -> anyhow::Result<SessionMode> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("`mode` must be a non-empty permission mode string");
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "inherit" => anyhow::bail!(
-            "`mode: \"inherit\"` is only supported when spawning new sessions/schedules/workflows; omit `mode`/`session_mode` to preserve the target agent's existing mode"
-        ),
-        "default" | "ask" | "always_ask" | "always-ask" => Ok(SessionMode::Default),
-        "auto" | "guardian" => Ok(SessionMode::Auto),
-        "plan" => Ok(SessionMode::Plan),
-        "accept_edits" | "accept-edits" => Ok(SessionMode::AcceptEdits),
-        "full_access" | "full-access" | "bypass" => Ok(SessionMode::FullAccess),
-        other => Ok(SessionMode::Custom(other.to_string())),
-    }
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "`mode` must be a non-empty permission mode string"
+    );
+    let lower = trimmed.to_ascii_lowercase();
+    anyhow::ensure!(
+        lower != "inherit",
+        "`mode: \"inherit\"` is only supported when spawning new sessions/schedules/workflows; omit `mode`/`session_mode` to preserve the target agent's existing mode"
+    );
+    Ok(parse_concrete_session_mode(&lower))
 }
 
 /// Resolve the maximum `SessionMode` authority ceiling for an MCP tool caller.
-///
-/// - Human / external operator (`caller_agent_id == None`): `Ok(None)` (unrestricted).
-/// - Agent caller (`Some(cid)`) whose agent record cannot be found: fails closed with an error.
-/// - `PersonalRouter`: the higher privilege rank between the account-wide baseline
-///   (`account_default_mode` excluding transient `Plan`, defaulting to `AcceptEdits`) and the
-///   router's own non-`Plan` active `SessionMode`. Thus a fresh router running in default `Auto`
-///   can dispatch `AcceptEdits` coding conversations, while `FullAccess` still requires either
-///   an explicit `FullAccess` account default or switching the Personal Router itself to
-///   `FullAccess`.
-/// - Regular `Conversation` / `Subagent`: strictly the caller's own active `SessionMode`.
 pub fn resolve_caller_authority_ceiling(
     caller_agent_id: Option<&str>,
-    caller: Option<&orbit_protocol::AgentSummary>,
+    caller: Option<&AgentSummary>,
     account_default_mode: Option<SessionMode>,
 ) -> anyhow::Result<Option<SessionMode>> {
     let Some(cid) = caller_agent_id else {
@@ -810,29 +1243,24 @@ pub fn resolve_caller_authority_ceiling(
             "unknown_caller_agent: caller `{cid}` not found; refusing privileged mode operation"
         );
     };
-    if c.is_personal_router() {
-        let account_baseline = account_default_mode
-            .filter(|m| !matches!(m, SessionMode::Plan))
-            .unwrap_or(SessionMode::AcceptEdits);
-        let ceiling = if !matches!(c.mode, SessionMode::Plan)
-            && crate::workflows::session_mode_privilege_rank(&c.mode)
-                > crate::workflows::session_mode_privilege_rank(&account_baseline)
-        {
-            c.mode.clone()
-        } else {
-            account_baseline
-        };
-        Ok(Some(ceiling))
-    } else {
-        Ok(Some(c.mode.clone()))
+    if !c.is_personal_router() {
+        return Ok(Some(c.mode.clone()));
     }
+    let baseline = account_default_mode
+        .filter(|m| !matches!(m, SessionMode::Plan))
+        .unwrap_or(SessionMode::AcceptEdits);
+    let ceiling = if !matches!(c.mode, SessionMode::Plan)
+        && crate::workflows::session_mode_privilege_rank(&c.mode)
+            > crate::workflows::session_mode_privilege_rank(&baseline)
+    {
+        c.mode.clone()
+    } else {
+        baseline
+    };
+    Ok(Some(ceiling))
 }
 
 /// Enforce the caller's authority ceiling when spawning a new agent, peer, or schedule.
-///
-/// - Explicit escalation requests (`Explicit(m)` exceeding ceiling) are rejected with a clear error.
-/// - Inherited/profile-derived modes exceeding ceiling (e.g., a `Plan` parent referencing a
-///   `FullAccess` profile without specifying `mode`) are clamped to `ceiling`.
 pub fn enforce_spawn_mode_authority(
     explicit_req: &SpawnModeRequest,
     resolved_mode: SessionMode,
@@ -852,111 +1280,10 @@ pub fn enforce_spawn_mode_authority(
     Ok(ceiling.clone())
 }
 
-/// Verify that an agent caller owns `target_agent_id` (self, descendant worker, or Personal Router).
-#[allow(clippy::too_many_arguments)]
-async fn authorize_agent_ownership(
-    rt: &Arc<DaemonRuntime>,
-    caller_agent_id: Option<&str>,
-    caller: Option<&orbit_protocol::AgentSummary>,
-    target_host: Option<&str>,
-    target_mesh_id: Option<&str>,
-    target_agent_id: &str,
-    error_code: &str,
-) -> anyhow::Result<()> {
-    let Some(cid) = caller_agent_id else {
-        return Ok(());
-    };
-    if caller.is_none() {
-        anyhow::bail!("unknown_caller_agent: caller `{cid}` not found");
-    }
-    let caller_is_router = caller.is_some_and(orbit_protocol::AgentSummary::is_personal_router);
-    if caller_is_router {
-        return Ok(());
-    }
-    if let Some(remote_host_id) = target_host {
-        let agents_req_id = Uuid::new_v4();
-        let agents_resp = send_scoped_peer_rpc(
-            rt,
-            target_mesh_id,
-            remote_host_id,
-            agents_req_id,
-            WireMessage::ListAgents {
-                request_id: agents_req_id,
-                workspace_id: None,
-                parent_agent_id: None,
-                include_background: true,
-                include_archived: true,
-            },
-            Duration::from_secs(15),
-        )
-        .await?;
-        let owns_remote = match agents_resp {
-            WireMessage::AgentsSnapshot { agents, .. } => is_remote_worker_spawned_by_caller(
-                &agents,
-                remote_host_id,
-                target_agent_id,
-                cid,
-                &rt.host_info.host_id,
-            ),
-            WireMessage::RpcError { message, .. } => anyhow::bail!("{message}"),
-            _ => false,
-        };
-        if !owns_remote {
-            anyhow::bail!(
-                "{error_code}: caller `{cid}` can only modify workers it spawned; cannot modify unrelated remote agent `{target_agent_id}`"
-            );
-        }
-    } else if target_agent_id != cid
-        && !is_worker_spawned_by_caller(&rt.store, &rt.host_info.host_id, target_agent_id, cid)?
-    {
-        anyhow::bail!(
-            "{error_code}: caller `{cid}` can only modify itself or workers it spawned; cannot modify unrelated agent `{target_agent_id}`"
-        );
-    }
-    Ok(())
-}
-
-/// Authorize an MCP mode-changing operation (`set_agent_mode`, `update_agent(mode=...)`, or
-/// `send_agent_prompt(session_mode=...)`) against both caller ownership and privilege ceiling.
-#[allow(clippy::too_many_arguments)]
-async fn authorize_mode_mutation(
-    rt: &Arc<DaemonRuntime>,
-    caller_agent_id: Option<&str>,
-    caller: Option<&orbit_protocol::AgentSummary>,
-    target_host: Option<&str>,
-    target_mesh_id: Option<&str>,
-    target_agent_id: &str,
-    requested_mode: &SessionMode,
-    account_default_mode: Option<SessionMode>,
-) -> anyhow::Result<()> {
-    let Some(cid) = caller_agent_id else {
-        return Ok(());
-    };
-    let ceiling = resolve_caller_authority_ceiling(Some(cid), caller, account_default_mode)?;
-    if let Some(ref c_mode) = ceiling
-        && !crate::workflows::session_mode_ceiling_allows(c_mode, requested_mode)
-    {
-        anyhow::bail!(
-            "mode_escalation_denied: caller `{cid}` with ceiling `{c_mode:?}` cannot set agent `{target_agent_id}` to `{requested_mode:?}`"
-        );
-    }
-    authorize_agent_ownership(
-        rt,
-        Some(cid),
-        caller,
-        target_host,
-        target_mesh_id,
-        target_agent_id,
-        "mode_change_forbidden",
-    )
-    .await
-}
-
 fn parse_turn_behavior(raw: Option<&str>) -> ActiveTurnBehavior {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("steer") => ActiveTurnBehavior::Steer,
         Some("interrupt") => ActiveTurnBehavior::Interrupt,
-        Some("queue") | None => ActiveTurnBehavior::Queue,
         _ => ActiveTurnBehavior::Queue,
     }
 }
@@ -970,9 +1297,8 @@ fn parse_worktree_mode(raw: Option<&str>) -> WorktreeCreateMode {
 }
 
 fn sha256_json(val: &Value) -> String {
-    let bytes = serde_json::to_vec(val).unwrap_or_default();
     let mut h = Sha256::new();
-    h.update(&bytes);
+    h.update(serde_json::to_vec(val).unwrap_or_default());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -980,27 +1306,19 @@ fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
-        let head: String = s.chars().take(max).collect();
-        format!("{head}… [truncated]")
+        format!("{}… [truncated]", s.chars().take(max).collect::<String>())
     }
 }
 
 fn summarize_timeline_event(ev: &orbit_protocol::TimelineEvent) -> Value {
     match &ev.payload {
         TimelinePayload::UserPrompt { text, .. } => json!({
-            "seq": ev.seq,
-            "type": "user_prompt",
-            "timestamp": ev.timestamp,
-            "text": truncate_chars(text, 800),
+            "seq": ev.seq, "type": "user_prompt", "timestamp": ev.timestamp, "text": truncate_chars(text, 800),
         }),
         TimelinePayload::AssistantMessage {
             text, streaming, ..
         } => json!({
-            "seq": ev.seq,
-            "type": "assistant_message",
-            "timestamp": ev.timestamp,
-            "streaming": streaming,
-            "text": truncate_chars(text, 1600),
+            "seq": ev.seq, "type": "assistant_message", "timestamp": ev.timestamp, "streaming": streaming, "text": truncate_chars(text, 1600),
         }),
         TimelinePayload::ToolCall { status, detail, .. } => {
             let label = match detail {
@@ -1018,13 +1336,7 @@ fn summarize_timeline_event(ev: &orbit_protocol::TimelineEvent) -> Value {
                 ToolCallDetail::Subagent { role, .. } => format!("subagent: {role}"),
                 ToolCallDetail::Generic { tool_name, .. } => format!("tool: {tool_name}"),
             };
-            json!({
-                "seq": ev.seq,
-                "type": "tool_call",
-                "timestamp": ev.timestamp,
-                "status": status,
-                "summary": label,
-            })
+            json!({ "seq": ev.seq, "type": "tool_call", "timestamp": ev.timestamp, "status": status, "summary": label })
         }
         TimelinePayload::AgentMessage {
             kind,
@@ -1033,39 +1345,57 @@ fn summarize_timeline_event(ev: &orbit_protocol::TimelineEvent) -> Value {
             text,
             ..
         } => json!({
-            "seq": ev.seq,
-            "type": "agent_message",
-            "kind": kind,
-            "source_agent_id": source_agent_id,
-            "event": event,
-            "text": truncate_chars(text, 1000),
+            "seq": ev.seq, "type": "agent_message", "kind": kind, "source_agent_id": source_agent_id, "event": event, "text": truncate_chars(text, 1000),
         }),
         TimelinePayload::PermissionRequest {
             request_id, title, ..
         } => json!({
-            "seq": ev.seq,
-            "type": "permission_request",
-            "request_id": request_id,
-            "title": title,
+            "seq": ev.seq, "type": "permission_request", "request_id": request_id, "title": title,
         }),
         TimelinePayload::StatusChanged { status } => json!({
-            "seq": ev.seq,
-            "type": "status_changed",
-            "timestamp": ev.timestamp,
-            "status": status,
+            "seq": ev.seq, "type": "status_changed", "timestamp": ev.timestamp, "status": status,
         }),
         TimelinePayload::Notice { level, message } => json!({
-            "seq": ev.seq,
-            "type": "notice",
-            "level": level,
-            "message": message,
+            "seq": ev.seq, "type": "notice", "level": level, "message": message,
         }),
-        _ => json!({
-            "seq": ev.seq,
-            "type": "other",
-            "timestamp": ev.timestamp,
-        }),
+        _ => json!({ "seq": ev.seq, "type": "other", "timestamp": ev.timestamp }),
     }
+}
+
+fn lineage_owned_by_caller(
+    target_agent_id: &str,
+    target_host_id: &str,
+    caller_agent_id: &str,
+    caller_host_id: &str,
+    mut lookup: impl FnMut(&str) -> anyhow::Result<Option<AgentSummary>>,
+) -> anyhow::Result<bool> {
+    let mut visited = HashSet::new();
+    let mut current = target_agent_id.to_string();
+    for _ in 0..32 {
+        if !visited.insert(current.clone()) {
+            return Ok(false);
+        }
+        let Some(agent) = lookup(&current)? else {
+            return Ok(false);
+        };
+        if agent.routed_by_agent_id() == Some(caller_agent_id)
+            && agent.routed_by_host_id().unwrap_or(target_host_id) == caller_host_id
+        {
+            return Ok(true);
+        }
+        let Some(parent_id) = agent.parent_agent_id else {
+            return Ok(false);
+        };
+        let eff_parent_host = agent.parent_host_id.as_deref().unwrap_or(target_host_id);
+        if parent_id == caller_agent_id && eff_parent_host == caller_host_id {
+            return Ok(true);
+        }
+        if eff_parent_host != target_host_id {
+            return Ok(false);
+        }
+        current = parent_id;
+    }
+    Ok(false)
 }
 
 fn is_worker_spawned_by_caller(
@@ -1077,70 +1407,32 @@ fn is_worker_spawned_by_caller(
     if target_agent_id == caller_agent_id {
         return Ok(false);
     }
-    let mut visited = std::collections::HashSet::new();
-    let mut current = target_agent_id.to_string();
-    for _ in 0..32 {
-        if !visited.insert(current.clone()) {
-            return Ok(false);
-        }
-        let Some(agent) = store.get_agent(&current)? else {
-            return Ok(false);
-        };
-        let eff_routed_host = agent.routed_by_host_id().unwrap_or(local_host_id);
-        if agent.routed_by_agent_id() == Some(caller_agent_id) && eff_routed_host == local_host_id {
-            return Ok(true);
-        }
-        let Some(parent_id) = agent.parent_agent_id else {
-            return Ok(false);
-        };
-        let eff_parent_host = agent.parent_host_id.as_deref().unwrap_or(local_host_id);
-        if eff_parent_host != local_host_id {
-            return Ok(false);
-        }
-        if parent_id == caller_agent_id {
-            return Ok(true);
-        }
-        current = parent_id;
-    }
-    Ok(false)
+    lineage_owned_by_caller(
+        target_agent_id,
+        local_host_id,
+        caller_agent_id,
+        local_host_id,
+        |id| Ok(store.get_agent(id)?),
+    )
 }
 
 fn is_remote_worker_spawned_by_caller(
-    remote_agents: &[orbit_protocol::AgentSummary],
+    remote_agents: &[AgentSummary],
     remote_host_id: &str,
     target_agent_id: &str,
     caller_agent_id: &str,
     caller_host_id: &str,
 ) -> bool {
-    let by_id: std::collections::HashMap<&str, &orbit_protocol::AgentSummary> = remote_agents
+    let by_id: HashMap<&str, &AgentSummary> = remote_agents
         .iter()
         .map(|a| (a.agent_id.as_str(), a))
         .collect();
-    let mut visited = std::collections::HashSet::new();
-    let mut current = target_agent_id;
-    for _ in 0..32 {
-        if !visited.insert(current) {
-            return false;
-        }
-        let Some(agent) = by_id.get(current) else {
-            return false;
-        };
-        let eff_routed_host = agent.routed_by_host_id().unwrap_or(remote_host_id);
-        if agent.routed_by_agent_id() == Some(caller_agent_id) && eff_routed_host == caller_host_id
-        {
-            return true;
-        }
-        let Some(parent_id) = agent.parent_agent_id.as_deref() else {
-            return false;
-        };
-        let eff_parent_host = agent.parent_host_id.as_deref().unwrap_or(remote_host_id);
-        if parent_id == caller_agent_id && eff_parent_host == caller_host_id {
-            return true;
-        }
-        if eff_parent_host != remote_host_id {
-            return false;
-        }
-        current = parent_id;
-    }
-    false
+    lineage_owned_by_caller(
+        target_agent_id,
+        remote_host_id,
+        caller_agent_id,
+        caller_host_id,
+        |id| Ok(by_id.get(id).copied().cloned()),
+    )
+    .unwrap_or(false)
 }

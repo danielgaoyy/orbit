@@ -2911,90 +2911,30 @@ impl OrbitAppCore {
         feedback: Option<String>,
         target_mode: Option<SessionMode>,
     ) -> Result<(), String> {
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to resolve plan approval".into());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host_id = host_id.to_string();
         let owned_agent_id = agent_id.to_string();
+        let reg_agent_id = owned_agent_id.clone();
         let owned_perm_id = permission_request_id.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = match core.hosts.write() {
-                Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                    Some(h) if h.session.is_some() => {
-                        h.pending_rpcs.insert_typed(req_id, ack_tx);
-                        None
-                    }
-                    Some(_) => Some("Host disconnected before resolving plan approval".to_string()),
-                    None => Some(format!("host `{owned_host_id}` removed")),
-                },
-                Err(_) => Some("host state lock poisoned".to_string()),
-            };
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            core.record_agent_request(&owned_host_id, req_id, &owned_agent_id);
-            if let Err(e) = session
-                .send_wire(WireMessage::ResolvePlanApproval {
-                    request_id: req_id,
-                    agent_id: owned_agent_id,
-                    permission_request_id: owned_perm_id,
-                    action,
-                    edited_plan_markdown,
-                    feedback,
-                    target_mode,
-                })
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
+        self.send_rpc_with_hooks(
+            host_id,
+            move |h, req_id| {
+                if !reg_agent_id.starts_with("opt_") {
+                    h.agent_req_by_req_id.insert(req_id, reg_agent_id);
                 }
-                let _ = res_tx.send(Err(format!("failed to send plan approval response: {e}")));
-                return;
-            }
-
-            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
-                Ok(Ok(Ok(()))) => Ok(()),
-                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                Ok(Err(_)) => Err("Host disconnected while resolving plan approval".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err(
-                        "Timed out waiting for daemon to resolve plan approval (ensure orbit daemon is up to date)"
-                            .to_string(),
-                    )
-                }
-            };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "Plan approval task canceled".to_string())?
+            },
+            |_, _| {},
+            move |request_id| WireMessage::ResolvePlanApproval {
+                request_id,
+                agent_id: owned_agent_id,
+                permission_request_id: owned_perm_id,
+                action,
+                edited_plan_markdown,
+                feedback,
+                target_mode,
+            },
+            "resolve plan approval",
+            Duration::from_secs(60),
+        )
+        .await
     }
 
     pub fn answer_question(
@@ -3024,79 +2964,27 @@ impl OrbitAppCore {
         question_request_id: &str,
         answers: Vec<Vec<String>>,
     ) -> Result<(), String> {
-        let core = Arc::clone(self);
-        let owned_host_id = host_id.to_string();
         let owned_agent_id = agent_id.to_string();
+        let reg_agent_id = owned_agent_id.clone();
         let owned_qreq_id = question_request_id.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let session = match core.hosts.write() {
-                Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                    Some(h) => {
-                        let Some(session) = h.session.clone() else {
-                            let _ = res_tx.send(Err(
-                                "Host is disconnected; reconnect before answering question"
-                                    .to_string(),
-                            ));
-                            return;
-                        };
-                        if !owned_agent_id.starts_with("opt_") {
-                            h.agent_req_by_req_id.insert(req_id, owned_agent_id.clone());
-                        }
-                        h.pending_rpcs.insert_typed(req_id, ack_tx);
-                        session
-                    }
-                    None => {
-                        let _ = res_tx.send(Err(format!("host `{owned_host_id}` not found")));
-                        return;
-                    }
-                },
-                Err(_) => {
-                    let _ = res_tx.send(Err("host state lock poisoned".to_string()));
-                    return;
+        self.send_rpc_with_hooks(
+            host_id,
+            move |h, req_id| {
+                if !reg_agent_id.starts_with("opt_") {
+                    h.agent_req_by_req_id.insert(req_id, reg_agent_id);
                 }
-            };
-
-            if let Err(e) = session
-                .send_wire(WireMessage::AnswerQuestion {
-                    request_id: req_id,
-                    agent_id: owned_agent_id,
-                    question_request_id: owned_qreq_id,
-                    answers,
-                })
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send question answer: {e}")));
-                return;
-            }
-
-            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
-                Ok(Ok(Ok(()))) => Ok(()),
-                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                Ok(Err(_)) => Err("Host disconnected while answering question".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err("Timed out waiting for daemon to confirm question answer".to_string())
-                }
-            };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "Answer question task canceled".to_string())?
+            },
+            |_, _| {},
+            move |request_id| WireMessage::AnswerQuestion {
+                request_id,
+                agent_id: owned_agent_id,
+                question_request_id: owned_qreq_id,
+                answers,
+            },
+            "answer question",
+            Duration::from_secs(60),
+        )
+        .await
     }
 
     pub fn stage_attachment(
@@ -3320,84 +3208,14 @@ impl OrbitAppCore {
         if agent_id.starts_with("opt_") {
             return Err("Wait for the session to finish initializing before rewinding".into());
         }
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to preview rewind".into());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host_id = host_id.to_string();
-        let owned_agent_id = agent_id.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some("Host disconnected before previewing rewind".to_string()),
-                        None => Some(format!("host `{owned_host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
+        let agent_id = agent_id.to_string();
+        host_rpc!(self, host_id, 15, "preview rewind", |request_id| {
+            WireMessage::PreviewRewindAgent {
+                request_id,
+                agent_id,
+                to_seq,
             }
-
-            if let Err(e) = session
-                .send_wire(WireMessage::PreviewRewindAgent {
-                    request_id: req_id,
-                    agent_id: owned_agent_id,
-                    to_seq,
-                })
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send rewind preview request: {e}")));
-                return;
-            }
-
-            let outcome = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
-                Ok(Ok(Ok(view))) => Ok(view),
-                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                Ok(Err(_)) => Err("Host disconnected while previewing rewind".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err("Timed out waiting for daemon rewind preview".to_string())
-                }
-            };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "rewind preview task cancelled".to_string())?
+        })
     }
 
     /// Rewind an agent conversation (and optionally restore workspace files) to strictly before `to_before_seq`.
@@ -3412,89 +3230,16 @@ impl OrbitAppCore {
         if agent_id.starts_with("opt_") {
             return Err("Wait for the session to finish initializing before rewinding".into());
         }
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(host_id)
-                .ok_or_else(|| format!("host `{host_id}` not found"))?;
-            h.session.clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to rewind this session".into());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host_id = host_id.to_string();
-        let owned_agent_id = agent_id.to_string();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some("Host disconnected before rewinding session".to_string()),
-                        None => Some(format!("host `{owned_host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
+        let agent_id = agent_id.to_string();
+        host_rpc!(self, host_id, 60, "rewind session", |request_id| {
+            WireMessage::RewindAgent {
+                request_id,
+                agent_id,
+                to_before_seq,
+                restore_files,
+                restore_paths,
             }
-
-            if let Err(e) = session
-                .send_wire(WireMessage::RewindAgent {
-                    request_id: req_id,
-                    agent_id: owned_agent_id,
-                    to_before_seq,
-                    restore_files,
-                    restore_paths,
-                })
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send rewind request: {e}")));
-                return;
-            }
-
-            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
-                Ok(Ok(Ok(view))) => Ok(view),
-                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                Ok(Err(_)) => Err("Host disconnected while rewinding session".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err(
-                        "Timed out waiting for daemon to rewind session (ensure orbit daemon is up to date)"
-                            .to_string(),
-                    )
-                }
-            };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "Rewind task terminated unexpectedly".to_string())?
+        })
     }
 
     /// Fork/branch an existing conversation on `req.host_id` (same directory or fresh git worktree).
@@ -3505,91 +3250,18 @@ impl OrbitAppCore {
         if req.source_agent_id.starts_with("opt_") {
             return Err("Wait for the session to finish initializing before forking".into());
         }
-        let session = {
-            let guard = self
-                .hosts
-                .read()
-                .map_err(|_| "host state lock poisoned".to_string())?;
-            let h = guard
-                .get(&req.host_id)
-                .ok_or_else(|| format!("host `{}` not found", req.host_id))?;
-            h.session.clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to fork this session".into());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host_id = req.host_id.clone();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some("Host disconnected before forking session".to_string()),
-                        None => Some(format!("host `{owned_host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".to_string()),
-                }
-            };
-
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
-            }
-
-            if let Err(e) = session
-                .send_wire(WireMessage::ForkAgent(Box::new(orbit_protocol::ForkAgentRequest {
-                    request_id: req_id,
-                    source_agent_id: req.source_agent_id,
-                    up_to_seq: req.up_to_seq,
-                    target: req.target,
-                    title: req.title,
-                    initial_prompt: req.initial_prompt,
-                    parent_agent_id: None,
-                    parent_host_id: None,
-                })))
-                .await
-            {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to send fork request: {e}")));
-                return;
-            }
-
-            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
-                Ok(Ok(Ok(view))) => Ok(view),
-                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
-                Ok(Err(_)) => Err("Host disconnected while forking session".to_string()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err(
-                        "Timed out waiting for daemon to fork session (ensure orbit daemon is up to date)"
-                            .to_string(),
-                    )
-                }
-            };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "Fork task terminated unexpectedly".to_string())?
+        host_rpc!(self, &req.host_id, 60, "fork session", |request_id| {
+            WireMessage::ForkAgent(Box::new(orbit_protocol::ForkAgentRequest {
+                request_id,
+                source_agent_id: req.source_agent_id,
+                up_to_seq: req.up_to_seq,
+                target: req.target,
+                title: req.title,
+                initial_prompt: req.initial_prompt,
+                parent_agent_id: None,
+                parent_host_id: None,
+            }))
+        })
     }
 
     /// Server-verified safe batch permission resolution on a connected host.
@@ -3787,18 +3459,20 @@ impl OrbitAppCore {
         Ok(request_id)
     }
 
+    fn supports_rich_side_sessions(&self, host_id: &str) -> bool {
+        self.hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
+            .unwrap_or(false)
+    }
+
     /// Predictively pre-warm the host's resident `/btw` side worker (0 LLM tokens consumed).
     pub async fn warm_side_session_on_host(
         &self,
         req: WarmSideSessionRequest,
     ) -> Result<WarmSideSessionResultView, String> {
-        let supported = self
-            .hosts
-            .read()
-            .ok()
-            .and_then(|g| g.get(&req.host_id).map(|h| h.supports_rich_side_sessions))
-            .unwrap_or(false);
-        if !supported {
+        if !self.supports_rich_side_sessions(&req.host_id) {
             return Ok(WarmSideSessionResultView {
                 scope_key: orbit_protocol::canonical_side_question_scope_key(
                     req.agent_id.as_deref(),
@@ -3809,45 +3483,25 @@ impl OrbitAppCore {
                 warm: false,
             });
         }
-        let request_id = Uuid::new_v4();
-        match self
-            .correlated_host_rpc(
-                &req.host_id,
+        host_rpc_match!(
+            self,
+            &req.host_id,
+            20,
+            "warm_side_session",
+            |request_id| WireMessage::WarmSideSession {
                 request_id,
-                WireMessage::WarmSideSession {
-                    request_id,
-                    agent_id: req.agent_id,
-                    cwd: req.cwd,
-                    provider: req.provider,
-                    acp_agent_id: req.acp_agent_id,
-                    model: req.model,
-                    effort: req.effort,
-                    fast_mode: req.fast_mode,
-                },
-                Duration::from_secs(20),
-                move |m| {
-                    matches!(
-                        m,
-                        WireMessage::SideSessionWarmed { request_id: rid, .. } if *rid == request_id
-                    )
-                },
-            )
-            .await?
-        {
-            WireMessage::SideSessionWarmed {
-                scope_key,
-                strategy,
-                synced_parent_seq,
-                warm,
-                ..
-            } => Ok(WarmSideSessionResultView {
-                scope_key,
-                strategy,
-                synced_parent_seq,
-                warm,
-            }),
-            _ => Err("unexpected daemon reply for warm_side_session".into()),
-        }
+                agent_id: req.agent_id,
+                cwd: req.cwd,
+                provider: req.provider,
+                acp_agent_id: req.acp_agent_id,
+                model: req.model,
+                effort: req.effort,
+                fast_mode: req.fast_mode,
+            },
+            SideSessionWarmed { scope_key, strategy, synced_parent_seq, warm } => {
+                WarmSideSessionResultView { scope_key, strategy, synced_parent_seq, warm }
+            }
+        )
     }
 
     pub fn warm_side_session_blocking(
@@ -3866,13 +3520,7 @@ impl OrbitAppCore {
         let Ok(target_uuid) = Uuid::parse_str(target_request_id.trim()) else {
             return Ok(());
         };
-        let supported = self
-            .hosts
-            .read()
-            .ok()
-            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
-            .unwrap_or(false);
-        if !supported {
+        if !self.supports_rich_side_sessions(host_id) {
             if let Ok(mut guard) = self.hosts.write()
                 && let Some(h) = guard.get_mut(host_id)
                 && let Some(st) = h.pending_side_questions.remove(&target_uuid)
@@ -3881,23 +3529,12 @@ impl OrbitAppCore {
             }
             return Ok(());
         }
-        let request_id = Uuid::new_v4();
-        match self
-            .correlated_host_rpc(
-                host_id,
+        host_rpc_ack!(self, host_id, 8, "cancel_side_question", |request_id| {
+            WireMessage::CancelSideQuestion {
                 request_id,
-                WireMessage::CancelSideQuestion {
-                    request_id,
-                    target_request_id: target_uuid,
-                },
-                Duration::from_secs(8),
-                move |m| matches!(m, WireMessage::Ack { request_id: rid } if *rid == request_id),
-            )
-            .await?
-        {
-            WireMessage::Ack { .. } => Ok(()),
-            _ => Err("unexpected daemon reply for cancel_side_question".into()),
-        }
+                target_request_id: target_uuid,
+            }
+        })
     }
 
     pub fn cancel_side_question_blocking(
@@ -3916,41 +3553,21 @@ impl OrbitAppCore {
         agent_id: Option<String>,
         cwd: String,
     ) -> Result<Option<SideQuestionThreadView>, String> {
-        let supported = self
-            .hosts
-            .read()
-            .ok()
-            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
-            .unwrap_or(false);
-        if !supported {
+        if !self.supports_rich_side_sessions(host_id) {
             return Ok(None);
         }
-        let request_id = Uuid::new_v4();
-        match self
-            .correlated_host_rpc(
-                host_id,
+        host_rpc_match!(
+            self,
+            host_id,
+            10,
+            "get_side_question_thread",
+            |request_id| WireMessage::GetSideQuestionThread {
                 request_id,
-                WireMessage::GetSideQuestionThread {
-                    request_id,
-                    agent_id,
-                    cwd,
-                },
-                Duration::from_secs(10),
-                move |m| {
-                    matches!(
-                        m,
-                        WireMessage::SideQuestionThreadLoaded { request_id: rid, .. }
-                            if *rid == request_id
-                    )
-                },
-            )
-            .await?
-        {
-            WireMessage::SideQuestionThreadLoaded { thread, .. } => {
-                Ok(thread.map(|t| project_side_question_thread(*t)))
-            }
-            _ => Err("unexpected daemon reply for get_side_question_thread".into()),
-        }
+                agent_id,
+                cwd,
+            },
+            SideQuestionThreadLoaded { thread } => thread.map(|t| project_side_question_thread(*t))
+        )
     }
 
     pub fn get_side_question_thread_blocking(
@@ -3971,34 +3588,23 @@ impl OrbitAppCore {
         cwd: String,
         clear_history: bool,
     ) -> Result<(), String> {
-        let supported = self
-            .hosts
-            .read()
-            .ok()
-            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
-            .unwrap_or(false);
-        if !supported {
+        if !self.supports_rich_side_sessions(host_id) {
             return Ok(());
         }
-        let request_id = Uuid::new_v4();
-        match self
-            .correlated_host_rpc(
-                host_id,
-                request_id,
+        host_rpc_ack!(
+            self,
+            host_id,
+            10,
+            "reset_side_question_thread",
+            |request_id| {
                 WireMessage::ResetSideQuestionThread {
                     request_id,
                     agent_id,
                     cwd,
                     clear_history,
-                },
-                Duration::from_secs(10),
-                move |m| matches!(m, WireMessage::Ack { request_id: rid } if *rid == request_id),
-            )
-            .await?
-        {
-            WireMessage::Ack { .. } => Ok(()),
-            _ => Err("unexpected daemon reply for reset_side_question_thread".into()),
-        }
+                }
+            }
+        )
     }
 
     pub fn reset_side_question_thread_blocking(
@@ -4022,7 +3628,7 @@ impl OrbitAppCore {
         self: &Arc<Self>,
         req: PromoteSideQuestionRequest,
     ) -> Result<ForkAgentResultView, String> {
-        let session = {
+        {
             let guard = self
                 .hosts
                 .read()
@@ -4036,74 +3642,23 @@ impl OrbitAppCore {
                         .into(),
                 );
             }
-            h.session.clone()
-        };
-        let Some(session) = session else {
-            return Err("Host is disconnected; reconnect to promote this side thread".into());
-        };
-
-        let core = Arc::clone(self);
-        let owned_host_id = req.host_id.clone();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            let req_id = Uuid::new_v4();
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-
-            let register_err = {
-                match core.hosts.write() {
-                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
-                        Some(h) if h.session.is_some() => {
-                            h.pending_rpcs.insert_typed(req_id, ack_tx);
-                            None
-                        }
-                        Some(_) => Some("Host disconnected before promoting side thread".into()),
-                        None => Some(format!("host `{owned_host_id}` removed")),
-                    },
-                    Err(_) => Some("host state lock poisoned".into()),
+        }
+        host_rpc!(
+            self,
+            &req.host_id,
+            30,
+            "promote side thread",
+            |request_id| {
+                WireMessage::PromoteSideQuestionToSession {
+                    request_id,
+                    agent_id: req.agent_id,
+                    cwd: req.cwd,
+                    target: Box::new(req.target),
+                    title: req.title,
+                    initial_prompt: req.initial_prompt,
                 }
-            };
-            if let Some(err) = register_err {
-                let _ = res_tx.send(Err(err));
-                return;
             }
-
-            let wire_msg = WireMessage::PromoteSideQuestionToSession {
-                request_id: req_id,
-                agent_id: req.agent_id,
-                cwd: req.cwd,
-                target: Box::new(req.target),
-                title: req.title,
-                initial_prompt: req.initial_prompt,
-            };
-            if let Err(e) = session.send_wire(wire_msg).await {
-                if let Ok(mut guard) = core.hosts.write()
-                    && let Some(h) = guard.get_mut(&owned_host_id)
-                {
-                    h.pending_rpcs.remove(&req_id);
-                }
-                let _ = res_tx.send(Err(format!("failed to promote side thread: {e}")));
-                return;
-            }
-
-            let outcome = match tokio::time::timeout(Duration::from_secs(30), ack_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err("Host disconnected while promoting side thread".into()),
-                Err(_) => {
-                    if let Ok(mut guard) = core.hosts.write()
-                        && let Some(h) = guard.get_mut(&owned_host_id)
-                    {
-                        h.pending_rpcs.remove(&req_id);
-                    }
-                    Err("Timed out waiting for side thread promotion".into())
-                }
-            };
-            let _ = res_tx.send(outcome);
-        });
-
-        res_rx
-            .await
-            .map_err(|_| "promote side question task aborted".to_string())?
+        )
     }
 
     pub fn promote_side_question_to_session_blocking(

@@ -21,10 +21,12 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::attachments::build_codex_input_items_async;
 use crate::driver::{
-    DeferredPromptPriority, DriverCommand, DriverEvent, PromptOrigin, ProviderSessionHandle,
-    QueuedDriverPrompt, SessionLaunchConfig, emit_dropped_queued_prompts, emit_prompt_delivery,
-    emit_shim_frame_boundary, emit_turn_activated,
-    hydrate_persisted_deferred_prompts_with_settlement,
+    ActorRuntimeCore, ConfirmUncertainStep, ControlCommandOutcome, ControlCommandReceipt,
+    DeferredOpenSegments, DeferredPromptPriority, DriverCommand, DriverEvent, EofAttributionStep,
+    FrameAttributionStep, FrameUncertainStep, NextShimFrameAction, ProviderSessionHandle,
+    QueuedDriverPrompt, ReattachSegmentGuard, SessionLaunchConfig, UncertainPreSendResolution,
+    UncertainPromptDispatch, UncertainWakeStep, deferred_priority_for, emit_prompt_delivery,
+    emit_turn_activated, emit_turn_running_dispatched, handle_query_write_status, wait_deadline,
 };
 
 /// Resolve effective `CODEX_HOME` directory from process environment or `$HOME/.codex`.
@@ -611,6 +613,260 @@ fn hydrate_codex_turn_open_segments(
     }
 }
 
+struct CodexActorState {
+    cfg: SessionLaunchConfig,
+    shim: orbit_shim::ShimClient,
+    evt_tx: mpsc::Sender<DriverEvent>,
+    core: ActorRuntimeCore,
+    next_id: u64,
+    thread_id: String,
+    mode: SessionMode,
+    resolved_model: Option<String>,
+    current_effort: Option<ReasoningEffort>,
+    current_fast_mode: bool,
+    service_tier_explicitly_controlled: bool,
+    inject_handoff_on_next_prompt: bool,
+    pending_handoff_context: Option<String>,
+    native_turn_id: Option<String>,
+    client_turn_id: Option<String>,
+    msg_accum: HashMap<String, String>,
+    thought_accum: HashMap<String, String>,
+    reattach_guard: ReattachSegmentGuard,
+    deferred_open_segments: DeferredOpenSegments,
+    pending_proposed_plan: Option<String>,
+    pending_synthetic_plan_gate: Option<String>,
+    had_plan_collaboration_mode: bool,
+    pending_approvals: HashMap<String, PendingCodexApproval>,
+    pending_questions: HashMap<String, PendingCodexQuestion>,
+    pending_gate_order: VecDeque<String>,
+    pending_turn_start_rpc_id: Option<u64>,
+    pending_interrupt_on_turn_started: bool,
+    thread_observed_active_for_turn: bool,
+    pending_fallback_settlement: Option<(tokio::time::Instant, PendingCodexFallbackSettlement)>,
+    collab_subagents: CodexCollabSubagentTracker,
+    usage_tracker: CodexTurnUsageTracker,
+    suspended_live_turn: Option<SuspendedCodexLiveTurn>,
+}
+
+impl CodexActorState {
+    fn active_turn_id_owned(&self) -> Option<String> {
+        self.client_turn_id
+            .clone()
+            .or_else(|| self.native_turn_id.clone())
+    }
+
+    fn has_open_gates(&self) -> bool {
+        !self.pending_approvals.is_empty()
+            || !self.pending_questions.is_empty()
+            || self.pending_synthetic_plan_gate.is_some()
+    }
+
+    async fn emit_post_gate_status(&mut self) {
+        emit_codex_post_gate_status(
+            &self.pending_approvals,
+            &self.pending_questions,
+            &self.pending_synthetic_plan_gate,
+            &mut self.pending_gate_order,
+            &self.client_turn_id,
+            &self.evt_tx,
+        )
+        .await;
+    }
+
+    async fn cancel_pending_gates(&mut self) {
+        cancel_pending_codex_approvals_and_questions(
+            &self.shim,
+            &mut self.pending_approvals,
+            &mut self.pending_questions,
+            &mut self.pending_gate_order,
+        )
+        .await;
+    }
+
+    async fn send_turn_interrupt(&mut self, nat_tid: &str) {
+        let _ = send_codex_control_rpc(
+            &self.shim,
+            &mut self.next_id,
+            &mut self.core.rpc_registry,
+            &self.evt_tx,
+            "turn/interrupt",
+            json!({
+                "threadId": self.thread_id,
+                "turnId": nat_tid
+            }),
+        )
+        .await;
+    }
+
+    fn apply_settings(
+        &mut self,
+        new_mode: Option<SessionMode>,
+        model: Option<String>,
+        effort: Option<ReasoningEffort>,
+        fast_mode: Option<bool>,
+        ack: Option<ControlCommandReceipt>,
+    ) {
+        if !ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
+            return;
+        }
+        if let Some(md) = new_mode {
+            if matches!(self.mode, SessionMode::Plan) || matches!(md, SessionMode::Plan) {
+                self.had_plan_collaboration_mode = true;
+            }
+            self.mode = md;
+        }
+        if let Some(m) = model {
+            if effort.is_none()
+                && m.to_ascii_lowercase().contains("luna")
+                && self.current_effort == Some(ReasoningEffort::Ultra)
+            {
+                self.current_effort = Some(ReasoningEffort::Max);
+            }
+            self.resolved_model = Some(m);
+        }
+        if effort.is_some() {
+            self.current_effort = effort;
+        }
+        if let Some(fm) = fast_mode {
+            self.current_fast_mode = fm;
+            self.service_tier_explicitly_controlled = true;
+        }
+        if let Some(tx) = ack {
+            tx.send(ControlCommandOutcome::applied_local_only());
+        }
+    }
+
+    async fn promote_uncertain_prompt(&mut self, u: UncertainPromptDispatch) {
+        self.core.seen_prompt_ids.record(u.message_id.as_deref());
+        self.had_plan_collaboration_mode = u.codex_next_had_plan_collab;
+        self.pending_turn_start_rpc_id = u.rpc_u64;
+        self.client_turn_id = Some(u.turn_id.clone());
+        self.core.active_turn_message_ids = u.message_ids;
+        self.msg_accum.clear();
+        self.thought_accum.clear();
+        emit_turn_running_dispatched(
+            &self.evt_tx,
+            &u.turn_id,
+            u.message_id,
+            &self.core.active_turn_message_ids,
+        )
+        .await;
+    }
+
+    async fn activate_already_dispatched_turn(&mut self, already: QueuedDriverPrompt) {
+        self.pending_interrupt_on_turn_started = false;
+        self.core.active_turn_is_historical_recovery = false;
+        if self
+            .suspended_live_turn
+            .as_ref()
+            .is_some_and(|s| s.client_turn_id == already.turn_id)
+            && let Some(suspended) = self.suspended_live_turn.take()
+        {
+            self.client_turn_id = Some(suspended.client_turn_id);
+            self.native_turn_id = suspended.native_turn_id;
+            self.core.active_turn_message_ids = if !suspended.message_ids.is_empty() {
+                suspended.message_ids
+            } else {
+                already.message_ids
+            };
+            self.msg_accum = suspended.msg_accum;
+            self.thought_accum = suspended.thought_accum;
+            self.reattach_guard = suspended.reattach_guard;
+            self.deferred_open_segments = suspended.deferred_open_segments;
+        } else {
+            self.core.active_turn_message_ids = already.message_ids;
+            self.client_turn_id = Some(already.turn_id.clone());
+            hydrate_codex_turn_open_segments(
+                &mut self.msg_accum,
+                &mut self.reattach_guard,
+                &mut self.deferred_open_segments,
+                &already.turn_id,
+                self.core.boot_seq,
+                &mut self.core.historical_open_segments,
+            );
+            self.thought_accum.clear();
+        }
+        emit_turn_running_dispatched(
+            &self.evt_tx,
+            &already.turn_id,
+            already.message_id,
+            &self.core.active_turn_message_ids,
+        )
+        .await;
+    }
+
+    async fn restore_suspended_live_turn(&mut self, suspended: SuspendedCodexLiveTurn) {
+        self.core.active_turn_is_historical_recovery = false;
+        self.client_turn_id = Some(suspended.client_turn_id.clone());
+        self.native_turn_id = suspended.native_turn_id;
+        self.core.active_turn_message_ids = suspended.message_ids;
+        self.msg_accum = suspended.msg_accum;
+        self.thought_accum = suspended.thought_accum;
+        self.reattach_guard = suspended.reattach_guard;
+        self.deferred_open_segments = suspended.deferred_open_segments;
+        emit_turn_activated(&self.evt_tx, &suspended.client_turn_id, None).await;
+    }
+
+    /// Dispatches a queued prompt to Codex. Returns `false` if the actor must break & exit.
+    async fn dispatch_queued_turn(
+        &mut self,
+        next_q: QueuedDriverPrompt,
+        fatal_on_err: bool,
+    ) -> bool {
+        self.pending_interrupt_on_turn_started = false;
+        self.core.active_turn_message_ids = next_q.message_ids;
+        if dispatch_codex_turn(
+            &self.cfg,
+            &self.thread_id,
+            &self.mode,
+            &mut self.had_plan_collaboration_mode,
+            &self.resolved_model,
+            self.current_effort,
+            self.current_fast_mode,
+            self.service_tier_explicitly_controlled,
+            &next_q.turn_id,
+            &next_q.prompt,
+            &mut self.next_id,
+            &mut self.core.rpc_registry,
+            &mut self.pending_turn_start_rpc_id,
+            &mut self.client_turn_id,
+            &mut self.msg_accum,
+            &mut self.thought_accum,
+            &self.shim,
+            &self.evt_tx,
+            next_q.message_id.clone(),
+            Some(next_q.message_id),
+        )
+        .await
+        .is_err()
+        {
+            let dropped = std::mem::take(&mut self.core.active_turn_message_ids);
+            emit_prompt_delivery(
+                &self.evt_tx,
+                &next_q.turn_id,
+                &dropped,
+                AgentMessageDeliveryStatus::Dropped,
+                None,
+            )
+            .await;
+            if fatal_on_err {
+                self.core.drop_queued_prompts(&self.evt_tx).await;
+                return false;
+            }
+            return true;
+        }
+        emit_prompt_delivery(
+            &self.evt_tx,
+            &next_q.turn_id,
+            &self.core.active_turn_message_ids,
+            AgentMessageDeliveryStatus::Dispatched,
+            None,
+        )
+        .await;
+        true
+    }
+}
+
 #[cfg(test)]
 async fn run_codex_actor(
     cfg: SessionLaunchConfig,
@@ -645,18 +901,17 @@ async fn run_codex_actor_with_readiness(
     let mut next_id: u64 = rpc_registry
         .initial_next_rpc_id(is_reattached, 1000, 2)
         .max(2) as u64;
-    let mut mode = cfg.mode.clone();
+    let mode = cfg.mode.clone();
 
     let mut inject_handoff_on_next_prompt = false;
-    let mut pending_handoff_context = cfg.fallback_handoff_context.clone();
+    let pending_handoff_context = cfg.fallback_handoff_context.clone();
 
     let strict_tool_gating = cfg
         .extra_env
         .get("ORBIT_STRICT_TOOL_GATING")
         .is_some_and(|v| v == "1");
 
-    let (thread_id, mut resolved_model) = if is_reattached
-        && let Some(ref tid) = cfg.resume_session_id
+    let (thread_id, resolved_model) = if is_reattached && let Some(ref tid) = cfg.resume_session_id
     {
         (tid.clone(), cfg.model.clone())
     } else {
@@ -955,9 +1210,9 @@ async fn run_codex_actor_with_readiness(
         });
         (tid, model)
     };
-    let mut current_effort = cfg.effort;
-    let mut current_fast_mode = cfg.fast_mode;
-    let mut service_tier_explicitly_controlled = cfg.fast_mode;
+    let current_effort = cfg.effort;
+    let current_fast_mode = cfg.fast_mode;
+    let service_tier_explicitly_controlled = cfg.fast_mode;
 
     let _ = evt_tx
         .send(DriverEvent::SessionInitialized {
@@ -975,16 +1230,14 @@ async fn run_codex_actor_with_readiness(
             .await;
     }
 
-    let mut native_turn_id: Option<String> = None;
-    let mut client_turn_id: Option<String> = if is_reattached {
+    let client_turn_id: Option<String> = if is_reattached {
         cfg.persisted_active_turn_id.clone()
     } else {
         None
     };
     let mut msg_accum: HashMap<String, String> = HashMap::new();
-    let mut thought_accum: HashMap<String, String> = HashMap::new();
-    let mut reattach_guard = crate::driver::ReattachSegmentGuard::default();
-    let mut deferred_open_segments = crate::driver::DeferredOpenSegments::default();
+    let mut reattach_guard = ReattachSegmentGuard::default();
+    let mut deferred_open_segments = DeferredOpenSegments::default();
     if is_reattached {
         let reattach_boot_seq = crate::driver::resolve_reattach_replay_bounds(
             is_reattached,
@@ -1010,27 +1263,40 @@ async fn run_codex_actor_with_readiness(
                 }
             }
         }
-        reattach_guard = crate::driver::ReattachSegmentGuard::new(
-            &cfg.persisted_reattach_state.open_segment_provenance,
-        );
+        reattach_guard =
+            ReattachSegmentGuard::new(&cfg.persisted_reattach_state.open_segment_provenance);
     }
-    let mut historical_open_segments: HashMap<String, Vec<crate::driver::PersistedOpenSegment>> =
-        cfg.persisted_reattach_state
-            .persisted_historical_open_segments
-            .clone();
-    let mut tool_detail_cache: crate::driver::ToolCallCache<ToolCallDetail> =
-        crate::driver::ToolCallCache::default();
-    let mut pending_proposed_plan: Option<String> = None;
+
+    let pending_turn_start_rpc_id: Option<u64> = if is_reattached {
+        client_turn_id
+            .as_deref()
+            .and_then(|tid| rpc_registry.prompt_rpc_for_turn(tid))
+            .and_then(|k| k.strip_prefix("n:")?.parse::<u64>().ok())
+    } else {
+        None
+    };
+
+    let Some(mut core) = ActorRuntimeCore::init_for_session(
+        "Codex",
+        &cfg,
+        &shim,
+        is_reattached,
+        rpc_registry,
+        client_turn_id.as_deref(),
+        &evt_tx,
+    )
+    .await
+    else {
+        return;
+    };
+
     let mut pending_synthetic_plan_gate: Option<String> = None;
-    let mut had_plan_collaboration_mode = matches!(mode, SessionMode::Plan);
     let mut pending_approvals: HashMap<String, PendingCodexApproval> = HashMap::new();
-    let mut pending_questions: HashMap<String, PendingCodexQuestion> = HashMap::new();
     let mut pending_gate_order: VecDeque<String> = VecDeque::new();
-    let mut resolved_perms = crate::driver::ResolvedPermissionTracker::default();
     if is_reattached {
         for p in &cfg.persisted_reattach_state.persisted_pending_permissions {
             if p.resolved {
-                resolved_perms.record(
+                core.resolved_perms.record(
                     p.provider_rpc_id_json.clone(),
                     p.source_shim_seq,
                     p.request_id.clone(),
@@ -1065,212 +1331,65 @@ async fn run_codex_actor_with_readiness(
             }
         }
     }
-    let mut pending_human_steers: VecDeque<QueuedDriverPrompt> = VecDeque::new();
-    let mut queued_prompts: VecDeque<QueuedDriverPrompt> = VecDeque::new();
-    let mut pending_interrupt_replacement: Option<QueuedDriverPrompt> = None;
-    let mut active_turn_message_ids: Vec<String> = Vec::new();
-    let mut pending_turn_start_rpc_id: Option<u64> = if is_reattached {
-        client_turn_id
-            .as_deref()
-            .and_then(|tid| rpc_registry.prompt_rpc_for_turn(tid))
-            .and_then(|k| k.strip_prefix("n:")?.parse::<u64>().ok())
-    } else {
-        None
+
+    let had_plan_collaboration_mode = matches!(mode, SessionMode::Plan);
+    let thread_observed_active_for_turn = is_reattached && client_turn_id.is_some();
+
+    let mut state = CodexActorState {
+        cfg,
+        shim,
+        evt_tx,
+        core,
+        next_id,
+        thread_id,
+        mode,
+        resolved_model,
+        current_effort,
+        current_fast_mode,
+        service_tier_explicitly_controlled,
+        inject_handoff_on_next_prompt,
+        pending_handoff_context,
+        native_turn_id: None,
+        client_turn_id,
+        msg_accum,
+        thought_accum: HashMap::new(),
+        reattach_guard,
+        deferred_open_segments,
+        pending_proposed_plan: None,
+        pending_synthetic_plan_gate,
+        had_plan_collaboration_mode,
+        pending_approvals,
+        pending_questions: HashMap::new(),
+        pending_gate_order,
+        pending_turn_start_rpc_id,
+        pending_interrupt_on_turn_started: false,
+        thread_observed_active_for_turn,
+        pending_fallback_settlement: None,
+        collab_subagents: CodexCollabSubagentTracker::default(),
+        usage_tracker: CodexTurnUsageTracker::default(),
+        suspended_live_turn: None,
     };
-    let mut pending_interrupt_on_turn_started = false;
-    let mut thread_observed_active_for_turn = is_reattached && client_turn_id.is_some();
-    let mut pending_fallback_settlement: Option<(
-        tokio::time::Instant,
-        PendingCodexFallbackSettlement,
-    )> = None;
-    let mut collab_subagents = CodexCollabSubagentTracker::default();
-    let mut usage_tracker = CodexTurnUsageTracker::default();
-    let mut seen_prompt_ids = crate::driver::PromptMessageIdDeduper::default();
-    let mut uncertain_prompts = crate::driver::UncertainPromptTracker::default();
-    let mut pending_attribution_frames =
-        crate::driver::PendingAttributionBuffer::for_session_config(&cfg, &shim, is_reattached);
-    if is_reattached {
-        for u in &cfg.persisted_reattach_state.in_flight_prompts {
-            uncertain_prompts.push(u.clone());
-        }
-    }
-    let ack_latest_seq = if is_reattached {
-        shim.attach_ack_seq().unwrap_or(0).max(
-            cfg.persisted_reattach_state
-                .persisted_attribution_dedup_through_seq,
-        )
-    } else {
-        0
-    };
-    let (boot_seq, _) = crate::driver::resolve_reattach_replay_bounds(
-        is_reattached,
-        cfg.shim_after_seq,
-        cfg.shim_seq_tracker.load(Ordering::Relaxed),
-        ack_latest_seq,
-    );
-    let mut ready_replay_frames = crate::driver::ReplaySpillQueue::default();
-    let mut reattach_merger = match crate::driver::ReattachJournalRingMerger::from_reattach_state(
-        is_reattached,
-        &cfg.persisted_reattach_state.persisted_attribution_journals,
-        boot_seq,
-        shim.earliest_buffered_seq(),
-        shim.attach_ack_seq().unwrap_or(0),
-    ) {
-        Ok(m) => m.with_required_frame_digests(
-            cfg.persisted_reattach_state.required_frame_digests.clone(),
-        ),
-        Err(err) => {
-            tracing::warn!(
-                agent_id = %cfg.agent_id,
-                error = %err,
-                "Codex persisted attribution journal failed validation at boot (fail-closed)"
-            );
-            crate::driver::emit_reattach_merge_failure(
-                &evt_tx,
-                &err,
-                &cfg.persisted_reattach_state.shim_generation_id,
-                shim.shim_instance_id(),
-                boot_seq.saturating_add(1),
-            )
-            .await;
-            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-            return;
-        }
-    };
-    let mut last_seen_frame_seq = boot_seq;
-    let mut active_turn_is_historical_recovery = false;
-    let mut suspended_live_turn: Option<SuspendedCodexLiveTurn> = None;
-    let effective_earliest_seq = crate::driver::effective_reattach_earliest_seq(
-        shim.earliest_buffered_seq(),
-        cfg.persisted_reattach_state
-            .persisted_attribution_earliest_seq,
-    );
-    let mut reattach_router = if is_reattached {
-        hydrate_persisted_deferred_prompts_with_settlement(
-            &cfg.persisted_deferred_prompts,
-            shim.dispatched_prompts(),
-            &cfg.persisted_reattach_state.extra_dispatched_prompts,
-            &cfg.persisted_settled_turn_ids,
-            &cfg.persisted_reattach_state.settled_within_confirmed_cursor,
-            client_turn_id.as_deref(),
-            boot_seq,
-            effective_earliest_seq,
-            ack_latest_seq,
-            cfg.persisted_reattach_state
-                .persisted_status_settled_at_boot,
-            cfg.persisted_reattach_state.max_settled_shim_seq,
-            &cfg.persisted_reattach_state
-                .active_pending_dispatch_turn_ids,
-            &mut seen_prompt_ids,
-            &mut pending_interrupt_replacement,
-            &mut pending_human_steers,
-            &mut queued_prompts,
-        )
-    } else {
-        crate::driver::ReattachReplayRouter::default()
-    };
-    let mut boot_deferred_drain_pending =
-        is_reattached && reattach_router.is_replaying(last_seen_frame_seq);
-    emit_shim_frame_boundary(&evt_tx, boot_seq).await;
-    let mut pending_frame_boundary: Option<u64> = None;
 
     // R15-01 / R16-01 / R17-01 / R20-01: Resume any already-dispatched follow-up turn ready at
     // `boot_seq` WITHOUT writing to stdin, or once replay finishes dispatch the highest-priority
     // persisted deferred prompt.
     if is_reattached
-        && native_turn_id.is_none()
-        && client_turn_id.is_none()
-        && pending_approvals.is_empty()
-        && pending_questions.is_empty()
-        && pending_synthetic_plan_gate.is_none()
+        && state.native_turn_id.is_none()
+        && state.client_turn_id.is_none()
+        && !state.has_open_gates()
     {
-        if let Some(already) = reattach_router.pop_ready_at_boot(boot_seq) {
-            pending_interrupt_on_turn_started = false;
-            active_turn_message_ids = already.message_ids;
-            client_turn_id = Some(already.turn_id.clone());
-            hydrate_codex_turn_open_segments(
-                &mut msg_accum,
-                &mut reattach_guard,
-                &mut deferred_open_segments,
-                &already.turn_id,
-                boot_seq,
-                &mut historical_open_segments,
-            );
-            thought_accum.clear();
-            emit_turn_activated(&evt_tx, &already.turn_id, already.message_id).await;
-            let _ = evt_tx
-                .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                    turn_id: already.turn_id.clone(),
-                }))
-                .await;
-            emit_prompt_delivery(
-                &evt_tx,
-                &already.turn_id,
-                &active_turn_message_ids,
-                AgentMessageDeliveryStatus::Dispatched,
-                None,
-            )
-            .await;
-        } else if !reattach_router.is_replaying(last_seen_frame_seq)
-            && !uncertain_prompts.has_new_turn()
-            && let Some(next_q) = pending_interrupt_replacement
-                .take()
-                .or_else(|| pending_human_steers.pop_front())
-                .or_else(|| queued_prompts.pop_front())
+        if let Some(already) = state
+            .core
+            .reattach_router
+            .pop_ready_at_boot(state.core.boot_seq)
         {
-            pending_interrupt_on_turn_started = false;
-            active_turn_message_ids = next_q.message_ids;
-            if dispatch_codex_turn(
-                &cfg,
-                &thread_id,
-                &mode,
-                &mut had_plan_collaboration_mode,
-                &resolved_model,
-                current_effort,
-                current_fast_mode,
-                service_tier_explicitly_controlled,
-                &next_q.turn_id,
-                &next_q.prompt,
-                &mut next_id,
-                &mut rpc_registry,
-                &mut pending_turn_start_rpc_id,
-                &mut client_turn_id,
-                &mut msg_accum,
-                &mut thought_accum,
-                &shim,
-                &evt_tx,
-                next_q.message_id.clone(),
-                Some(next_q.message_id),
-            )
-            .await
-            .is_err()
-            {
-                let dropped = std::mem::take(&mut active_turn_message_ids);
-                emit_prompt_delivery(
-                    &evt_tx,
-                    &next_q.turn_id,
-                    &dropped,
-                    AgentMessageDeliveryStatus::Dropped,
-                    None,
-                )
-                .await;
-                emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                emit_dropped_queued_prompts(
-                    &evt_tx,
-                    pending_interrupt_replacement.take(),
-                    &mut queued_prompts,
-                )
-                .await;
-                return;
-            }
-            emit_prompt_delivery(
-                &evt_tx,
-                &next_q.turn_id,
-                &active_turn_message_ids,
-                AgentMessageDeliveryStatus::Dispatched,
-                None,
-            )
-            .await;
+            state.activate_already_dispatched_turn(already).await;
+        } else if !state.core.is_replaying()
+            && !state.core.uncertain_prompts.has_new_turn()
+            && let Some(next_q) = state.core.pop_next_queued_prompt()
+            && !state.dispatch_queued_turn(next_q, true).await
+        {
+            return;
         }
     }
 
@@ -1278,270 +1397,87 @@ async fn run_codex_actor_with_readiness(
         let _ = tx.send(crate::driver::DriverReadiness::Ready);
     }
 
-    let mut uncertain_wake_deadline = crate::driver::ActorDeadline::new(Duration::from_millis(250));
-
     loop {
-        if let Some(seq) = pending_frame_boundary.take()
-            && pending_attribution_frames
-                .oldest_seq()
-                .is_none_or(|min_seq| seq < min_seq)
-        {
-            cfg.shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
-            emit_shim_frame_boundary(&evt_tx, seq).await;
-        }
-        if !reattach_router.is_replaying(last_seen_frame_seq) {
-            if suspended_live_turn.is_some()
-                && (client_turn_id.is_none() || active_turn_is_historical_recovery)
-                && let Some(suspended) = suspended_live_turn.take()
+        state.core.flush_frame_boundary_if_safe(&state.evt_tx).await;
+        if !state.core.is_replaying() {
+            if state.suspended_live_turn.is_some()
+                && (state.client_turn_id.is_none() || state.core.active_turn_is_historical_recovery)
+                && let Some(suspended) = state.suspended_live_turn.take()
             {
-                active_turn_is_historical_recovery = false;
-                client_turn_id = Some(suspended.client_turn_id.clone());
-                native_turn_id = suspended.native_turn_id;
-                active_turn_message_ids = suspended.message_ids;
-                msg_accum = suspended.msg_accum;
-                thought_accum = suspended.thought_accum;
-                reattach_guard = suspended.reattach_guard;
-                deferred_open_segments = suspended.deferred_open_segments;
-                emit_turn_activated(&evt_tx, &suspended.client_turn_id, None).await;
+                state.restore_suspended_live_turn(suspended).await;
             }
-            if boot_deferred_drain_pending {
-                boot_deferred_drain_pending = false;
-                if native_turn_id.is_none()
-                    && client_turn_id.is_none()
-                    && pending_approvals.is_empty()
-                    && pending_questions.is_empty()
-                    && pending_synthetic_plan_gate.is_none()
-                    && !reattach_router.has_pending_turns()
-                    && let Some(next_q) = pending_interrupt_replacement
-                        .take()
-                        .or_else(|| pending_human_steers.pop_front())
-                        .or_else(|| queued_prompts.pop_front())
+            if state.core.boot_deferred_drain_pending {
+                state.core.boot_deferred_drain_pending = false;
+                if state.native_turn_id.is_none()
+                    && state.client_turn_id.is_none()
+                    && !state.has_open_gates()
+                    && !state.core.reattach_router.has_pending_turns()
+                    && let Some(next_q) = state.core.pop_next_queued_prompt()
+                    && !state.dispatch_queued_turn(next_q, true).await
                 {
-                    pending_interrupt_on_turn_started = false;
-                    active_turn_message_ids = next_q.message_ids;
-                    if dispatch_codex_turn(
-                        &cfg,
-                        &thread_id,
-                        &mode,
-                        &mut had_plan_collaboration_mode,
-                        &resolved_model,
-                        current_effort,
-                        current_fast_mode,
-                        service_tier_explicitly_controlled,
-                        &next_q.turn_id,
-                        &next_q.prompt,
-                        &mut next_id,
-                        &mut rpc_registry,
-                        &mut pending_turn_start_rpc_id,
-                        &mut client_turn_id,
-                        &mut msg_accum,
-                        &mut thought_accum,
-                        &shim,
-                        &evt_tx,
-                        next_q.message_id.clone(),
-                        Some(next_q.message_id),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        let dropped = std::mem::take(&mut active_turn_message_ids);
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            &next_q.turn_id,
-                            &dropped,
-                            AgentMessageDeliveryStatus::Dropped,
-                            None,
-                        )
-                        .await;
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut queued_prompts,
-                        )
-                        .await;
-                        break;
-                    }
-                    emit_prompt_delivery(
-                        &evt_tx,
-                        &next_q.turn_id,
-                        &active_turn_message_ids,
-                        AgentMessageDeliveryStatus::Dispatched,
-                        None,
-                    )
-                    .await;
+                    break;
                 }
             }
         }
-        let Some(reattach_ready_before_rx) = crate::driver::check_reattach_ready_before_rx(
-            "Codex",
-            &cfg.agent_id,
-            &cfg.persisted_reattach_state.shim_generation_id,
-            shim.shim_instance_id(),
-            last_seen_frame_seq,
-            &mut pending_attribution_frames,
-            &mut ready_replay_frames,
-            &mut reattach_merger,
-            &evt_tx,
-        )
-        .await
+        let Some(reattach_ready_before_rx) = state
+            .core
+            .check_reattach_ready_before_rx(&state.shim, &state.evt_tx)
+            .await
         else {
             break;
         };
-        let uncertain_wake_active = client_turn_id.is_none()
-            && native_turn_id.is_none()
-            && ready_replay_frames.is_empty()
-            && uncertain_prompts.has_new_turn()
-            && (crate::driver::has_any_queued_prompt(
-                &pending_interrupt_replacement,
-                &pending_human_steers,
-                &queued_prompts,
-            ) || !pending_attribution_frames.is_empty());
-        let uncertain_wake_at = uncertain_wake_deadline.sync(uncertain_wake_active);
+        let uncertain_wake_at = state.core.sync_uncertain_wake_deadline(
+            state.client_turn_id.is_none() && state.native_turn_id.is_none(),
+        );
+        let fallback_dl = state.pending_fallback_settlement.as_ref().map(|(d, _)| *d);
 
         tokio::select! {
-            _ = async {
-                if let Some((deadline, _)) = pending_fallback_settlement {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if pending_fallback_settlement.is_some()
-                && ready_replay_frames.is_empty()
-                && !reattach_router.is_replaying(last_seen_frame_seq) =>
-            {
-                if let Some((_, settlement)) = pending_fallback_settlement.take()
-                    && (client_turn_id.is_some() || native_turn_id.is_some())
+            _ = wait_deadline(fallback_dl), if fallback_dl.is_some() && state.core.can_accept_commands() => {
+                if let Some((_, settlement)) = state.pending_fallback_settlement.take()
+                    && (state.client_turn_id.is_some() || state.native_turn_id.is_some())
                 {
-                    let has_open_gates = !pending_approvals.is_empty()
-                        || !pending_questions.is_empty()
-                        || pending_synthetic_plan_gate.is_some();
                     match settlement {
-                        PendingCodexFallbackSettlement::Idle if has_open_gates => {}
+                        PendingCodexFallbackSettlement::Idle if state.has_open_gates() => {}
                         PendingCodexFallbackSettlement::Idle => {
-                            if let Some(ref tid) =
-                                client_turn_id.clone().or_else(|| native_turn_id.clone())
-                            {
-                                let settled_ids = std::mem::take(&mut active_turn_message_ids);
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    tid,
-                                    &settled_ids,
-                                    AgentMessageDeliveryStatus::Settled,
-                                    None,
-                                )
+                            let tid = state.active_turn_id_owned();
+                            state.core.emit_settled_active_turn(tid.as_deref(), &state.evt_tx).await;
+                            state.native_turn_id = None;
+                            state.client_turn_id = None;
+                            state.pending_turn_start_rpc_id = None;
+                            state.pending_interrupt_on_turn_started = false;
+                            state.thread_observed_active_for_turn = false;
+                            state.collab_subagents
+                                .settle_all_running(ProviderSubagentStatus::Completed, &state.evt_tx)
                                 .await;
-                            }
-                            native_turn_id = None;
-                            client_turn_id = None;
-                            pending_turn_start_rpc_id = None;
-                            pending_interrupt_on_turn_started = false;
-                            thread_observed_active_for_turn = false;
-                            collab_subagents
-                                .settle_all_running(ProviderSubagentStatus::Completed, &evt_tx)
-                                .await;
-                            if !active_turn_is_historical_recovery
-                                && let Some(usage_evt) = usage_tracker.finalize_turn(&Value::Null)
+                            if !state.core.active_turn_is_historical_recovery
+                                && let Some(usage_evt) = state.usage_tracker.finalize_turn(&Value::Null)
                             {
-                                let _ = evt_tx.send(usage_evt).await;
+                                let _ = state.evt_tx.send(usage_evt).await;
                             }
-                            let _ = evt_tx
+                            let _ = state.evt_tx
                                 .send(DriverEvent::StatusChanged(AgentStatus::Idle))
                                 .await;
-                            if pending_synthetic_plan_gate.is_none()
-                                && !reattach_router.has_pending_turns()
-                                && let Some(next_q) = pending_interrupt_replacement
-                                    .take()
-                                    .or_else(|| pending_human_steers.pop_front())
-                                    .or_else(|| queued_prompts.pop_front())
+                            if state.pending_synthetic_plan_gate.is_none()
+                                && !state.core.reattach_router.has_pending_turns()
+                                && let Some(next_q) = state.core.pop_next_queued_prompt()
+                                && !state.dispatch_queued_turn(next_q, true).await
                             {
-                                active_turn_message_ids = next_q.message_ids;
-                                if dispatch_codex_turn(
-                                    &cfg,
-                                    &thread_id,
-                                    &mode,
-                                    &mut had_plan_collaboration_mode,
-                                    &resolved_model,
-                                    current_effort,
-                                    current_fast_mode,
-                                    service_tier_explicitly_controlled,
-                                    &next_q.turn_id,
-                                    &next_q.prompt,
-                                    &mut next_id,
-                                    &mut rpc_registry,
-                                    &mut pending_turn_start_rpc_id,
-                                    &mut client_turn_id,
-                                    &mut msg_accum,
-                                    &mut thought_accum,
-                                    &shim,
-                                    &evt_tx,
-                                    next_q.message_id.clone(),
-                                    Some(next_q.message_id),
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    let dropped = std::mem::take(&mut active_turn_message_ids);
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &next_q.turn_id,
-                                        &dropped,
-                                        AgentMessageDeliveryStatus::Dropped,
-                                        None,
-                                    )
-                                    .await;
-                                    emit_dropped_queued_prompts(
-                                        &evt_tx,
-                                        None,
-                                        &mut pending_human_steers,
-                                    )
-                                    .await;
-                                    emit_dropped_queued_prompts(
-                                        &evt_tx,
-                                        pending_interrupt_replacement.take(),
-                                        &mut queued_prompts,
-                                    )
-                                    .await;
-                                    break;
-                                }
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
+                                break;
                             }
                         }
                         PendingCodexFallbackSettlement::Error(err_msg) => {
-                            cancel_pending_codex_approvals_and_questions(
-                                &shim,
-                                &mut pending_approvals,
-                                &mut pending_questions,
-                                &mut pending_gate_order,
-                            )
-                            .await;
-                            if let Some(ref tid) =
-                                client_turn_id.clone().or_else(|| native_turn_id.clone())
-                            {
-                                let settled_ids = std::mem::take(&mut active_turn_message_ids);
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    tid,
-                                    &settled_ids,
-                                    AgentMessageDeliveryStatus::Settled,
-                                    None,
-                                )
+                            state.cancel_pending_gates().await;
+                            let tid = state.active_turn_id_owned();
+                            state.core.emit_settled_active_turn(tid.as_deref(), &state.evt_tx).await;
+                            state.native_turn_id = None;
+                            state.client_turn_id = None;
+                            state.pending_turn_start_rpc_id = None;
+                            state.pending_interrupt_on_turn_started = false;
+                            state.thread_observed_active_for_turn = false;
+                            state.collab_subagents
+                                .settle_all_running(ProviderSubagentStatus::Failed, &state.evt_tx)
                                 .await;
-                            }
-                            native_turn_id = None;
-                            client_turn_id = None;
-                            pending_turn_start_rpc_id = None;
-                            pending_interrupt_on_turn_started = false;
-                            thread_observed_active_for_turn = false;
-                            collab_subagents
-                                .settle_all_running(ProviderSubagentStatus::Failed, &evt_tx)
-                                .await;
-                            let _ = evt_tx
+                            let _ = state.evt_tx
                                 .send(DriverEvent::StatusChanged(AgentStatus::Error {
                                     message: err_msg,
                                     recoverable: true,
@@ -1551,2218 +1487,1093 @@ async fn run_codex_actor_with_readiness(
                     }
                 }
             }
-            _ = crate::driver::wait_deadline(uncertain_wake_at), if uncertain_wake_at.is_some() => {
-                uncertain_wake_deadline.clear();
-                if !pending_attribution_frames.is_empty() {
-                    match crate::driver::check_pending_attribution_buffer(
-                        &mut uncertain_prompts,
-                        &cfg.shim_socket,
-                        &shim,
-                    )
-                    .await
-                    {
-                        crate::driver::PendingBufferCheck::StillUnknownDefer => continue,
-                        crate::driver::PendingBufferCheck::FlushAndReplay {
-                            promote_without_seq,
-                        } => {
-                            if let Some(u) = promote_without_seq {
-                                seen_prompt_ids.record(u.message_id.as_deref());
-                                had_plan_collaboration_mode = u.codex_next_had_plan_collab;
-                                pending_turn_start_rpc_id = u.rpc_u64;
-                                client_turn_id = Some(u.turn_id.clone());
-                                active_turn_message_ids = u.message_ids;
-                                msg_accum.clear();
-                                thought_accum.clear();
-                                crate::driver::emit_turn_running_dispatched(
-                                    &evt_tx,
-                                    &u.turn_id,
-                                    u.message_id,
-                                    &active_turn_message_ids,
-                                )
-                                .await;
-                            }
-                            if !crate::driver::drain_pending_attribution_or_fail_closed(
-                                "Codex",
-                                &cfg.agent_id,
-                                "wake",
-                                &mut pending_attribution_frames,
-                                &mut ready_replay_frames,
-                                None,
-                                None,
-                                &evt_tx,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                match crate::driver::resolve_uncertain_prompt_for_new_send(
-                    &mut uncertain_prompts,
-                    &cfg.shim_socket,
-                    &shim,
-                    last_seen_frame_seq,
-                )
-                .await
-                {
-                    crate::driver::UncertainPreSendResolution::PromoteDeliveredAndQueue(u) => {
-                        seen_prompt_ids.record(u.message_id.as_deref());
-                        had_plan_collaboration_mode = u.codex_next_had_plan_collab;
-                        pending_turn_start_rpc_id = u.rpc_u64;
-                        client_turn_id = Some(u.turn_id.clone());
-                        active_turn_message_ids = u.message_ids;
-                        msg_accum.clear();
-                        thought_accum.clear();
-                        emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                        let _ = evt_tx
-                            .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                turn_id: u.turn_id.clone(),
-                            }))
-                            .await;
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            &u.turn_id,
-                            &active_turn_message_ids,
-                            AgentMessageDeliveryStatus::Dispatched,
-                            None,
-                        )
-                        .await;
-                    }
-                    crate::driver::UncertainPreSendResolution::Clear => {
-                        if let Some(next_q) = pending_interrupt_replacement
-                            .take()
-                            .or_else(|| pending_human_steers.pop_front())
-                            .or_else(|| queued_prompts.pop_front())
+            _ = wait_deadline(uncertain_wake_at), if uncertain_wake_at.is_some() => {
+                match state.core.step_uncertain_wake(&state.shim, &state.evt_tx).await {
+                    UncertainWakeStep::Done => {}
+                    UncertainWakeStep::FatalExit => break,
+                    UncertainWakeStep::Promote { dispatch, drain_after } => {
+                        state.promote_uncertain_prompt(dispatch).await;
+                        if drain_after
+                            && !state.core.drain_pending_attribution("wake", None, None, &state.evt_tx).await
                         {
-                            active_turn_message_ids = next_q.message_ids;
-                            if dispatch_codex_turn(
-                                &cfg,
-                                &thread_id,
-                                &mode,
-                                &mut had_plan_collaboration_mode,
-                                &resolved_model,
-                                current_effort,
-                                current_fast_mode,
-                                service_tier_explicitly_controlled,
-                                &next_q.turn_id,
-                                &next_q.prompt,
-                                &mut next_id,
-                                &mut rpc_registry,
-                                &mut pending_turn_start_rpc_id,
-                                &mut client_turn_id,
-                                &mut msg_accum,
-                                &mut thought_accum,
-                                &shim,
-                                &evt_tx,
-                                next_q.message_id.clone(),
-                                Some(next_q.message_id),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                let dropped = std::mem::take(&mut active_turn_message_ids);
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &dropped,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                            } else {
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
-                            }
+                            break;
                         }
                     }
-                    crate::driver::UncertainPreSendResolution::StillInFlightQueueBehind { .. } => {}
+                    UncertainWakeStep::DispatchQueued(next_q) => {
+                        let _ = state.dispatch_queued_turn(next_q, false).await;
+                    }
                 }
             }
-            maybe_cmd = cmd_rx.recv(), if !reattach_router.is_replaying(last_seen_frame_seq) && ready_replay_frames.is_empty() => {
+            maybe_cmd = cmd_rx.recv(), if state.core.can_accept_commands() => {
                 let Some(cmd) = maybe_cmd else { break; };
-                match cmd {
-                    DriverCommand::SendPrompt {
-                        turn_id,
-                        mut prompt,
-                        behavior,
-                        origin,
-                        message_ids,
-                        message_id,
-                        delivery_receipt,
-                    } => {
-                        if delivery_receipt
-                            .as_ref()
-                            .is_some_and(|r| !r.try_begin_dispatch())
-                        {
-                            continue;
-                        }
-                        let is_dup = seen_prompt_ids.contains(message_id.as_deref());
-                        let has_pending_gates = !pending_approvals.is_empty()
-                            || !pending_questions.is_empty()
-                            || pending_synthetic_plan_gate.is_some();
-                        // R12-01 / R22-01: Emit `TurnActivated` only when this prompt actually
-                        // launches immediately on the peer, and defer `delivery_receipt`
-                        // acknowledgement + `seen_prompt_ids.record` for immediate / mid-turn
-                        // steer writes until AFTER `write_prompt_to_shim` confirms the child
-                        // stdin pipe accepted the bytes.
-                        let will_dispatch_immediately = !is_dup
-                            && native_turn_id.is_none()
-                            && client_turn_id.is_none()
-                            && (!has_pending_gates
-                                || matches!(behavior, ActiveTurnBehavior::Interrupt));
-                        let will_steer_immediately = !is_dup
-                            && native_turn_id.is_some()
-                            && matches!(behavior, ActiveTurnBehavior::Steer)
-                            && !has_pending_gates;
-                        if is_dup {
-                            if let Some(ref receipt) = delivery_receipt {
-                                receipt.acknowledge_without_activating(message_id.clone());
-                            }
-                            continue;
-                        }
-                        if native_turn_id.is_none()
-                            && client_turn_id.is_none()
-                            && uncertain_prompts.has_new_turn()
-                            && !uncertain_prompts.contains_message_id(message_id.as_deref())
-                        {
-                            let mut queue_blocking_tid: Option<String> = None;
-                            match crate::driver::resolve_uncertain_prompt_for_new_send(
-                                &mut uncertain_prompts,
-                                &cfg.shim_socket,
-                                &shim,
-                                last_seen_frame_seq,
-                            )
-                            .await
-                            {
-                                crate::driver::UncertainPreSendResolution::Clear => {}
-                                crate::driver::UncertainPreSendResolution::PromoteDeliveredAndQueue(
-                                    u,
-                                ) => {
-                                    seen_prompt_ids.record(u.message_id.as_deref());
-                                    had_plan_collaboration_mode = u.codex_next_had_plan_collab;
-                                    pending_turn_start_rpc_id = u.rpc_u64;
-                                    client_turn_id = Some(u.turn_id.clone());
-                                    active_turn_message_ids = u.message_ids;
-                                    msg_accum.clear();
-                                    thought_accum.clear();
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &u.turn_id,
-                                        &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                    queue_blocking_tid = Some(u.turn_id);
-                                }
-                                crate::driver::UncertainPreSendResolution::StillInFlightQueueBehind {
-                                    blocking_turn_id,
-                                } => {
-                                    queue_blocking_tid = Some(blocking_turn_id);
-                                }
-                            }
-                            if let Some(blocking_tid) = queue_blocking_tid {
-                                seen_prompt_ids.record(message_id.as_deref());
-                                let priority = if matches!(behavior, ActiveTurnBehavior::Interrupt)
-                                {
-                                    DeferredPromptPriority::InterruptReplacement
-                                } else if origin == PromptOrigin::Human
-                                    && matches!(behavior, ActiveTurnBehavior::Steer)
-                                {
-                                    DeferredPromptPriority::HumanSteer
-                                } else {
-                                    DeferredPromptPriority::Queue
-                                };
-                                if let Some(ref receipt) = delivery_receipt {
-                                    receipt.acknowledge_deferred_in_queue(
-                                        message_id.clone(),
-                                        priority,
-                                    );
-                                }
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &turn_id,
-                                    &message_ids,
-                                    AgentMessageDeliveryStatus::Queued,
-                                    Some(blocking_tid),
-                                )
-                                .await;
-                                let queued = QueuedDriverPrompt {
-                                    turn_id,
-                                    prompt,
-                                    message_ids,
-                                    message_id,
-                                };
-                                match priority {
-                                    DeferredPromptPriority::InterruptReplacement => {
-                                        if let Some(prev_rep) =
-                                            pending_interrupt_replacement.replace(queued)
-                                        {
-                                            emit_prompt_delivery(
-                                                &evt_tx,
-                                                &prev_rep.turn_id,
-                                                &prev_rep.message_ids,
-                                                AgentMessageDeliveryStatus::Dropped,
-                                                None,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    DeferredPromptPriority::HumanSteer => {
-                                        pending_human_steers.push_back(queued);
-                                    }
-                                    DeferredPromptPriority::Queue => {
-                                        queued_prompts.push_back(queued);
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                        if !will_dispatch_immediately && !will_steer_immediately {
-                            seen_prompt_ids.record(message_id.as_deref());
-                            if let Some(ref receipt) = delivery_receipt {
-                                let priority = if matches!(behavior, ActiveTurnBehavior::Interrupt)
-                                {
-                                    DeferredPromptPriority::InterruptReplacement
-                                } else if origin == PromptOrigin::Human
-                                    && matches!(behavior, ActiveTurnBehavior::Steer)
-                                {
-                                    DeferredPromptPriority::HumanSteer
-                                } else {
-                                    DeferredPromptPriority::Queue
-                                };
-                                receipt.acknowledge_deferred_in_queue(message_id.clone(), priority);
-                            }
-                        }
-                        if inject_handoff_on_next_prompt {
-                            inject_handoff_on_next_prompt = false;
-                            if let Some(ctx) = pending_handoff_context.take()
-                                && !ctx.trim().is_empty()
-                                && !prompt.contains("[Prior Conversation Context in this Workspace]")
-                            {
-                                prompt = format!("{ctx}\n\n{prompt}");
-                            }
-                        }
-                        if let Some(ref active_nat_tid) = native_turn_id {
-                            let blocking_tid = client_turn_id
-                                .clone()
-                                .or_else(|| Some(active_nat_tid.clone()));
-                            match behavior {
-                                ActiveTurnBehavior::Steer => {
-                                    // Option A: while any approval, question, or synthetic plan
-                                    // gate is pending, queue non-destructively instead of sending
-                                    // `turn/steer` mid-gate.
-                                    if has_pending_gates {
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &turn_id,
-                                            &message_ids,
-                                            AgentMessageDeliveryStatus::Queued,
-                                            blocking_tid,
-                                        )
-                                        .await;
-                                        let queued = QueuedDriverPrompt {
-                                            turn_id,
-                                            prompt,
-                                            message_ids,
-                                            message_id,
-                                        };
-                                        if origin == PromptOrigin::Human {
-                                            pending_human_steers.push_back(queued);
-                                        } else {
-                                            queued_prompts.push_back(queued);
-                                        }
-                                        continue;
-                                    }
-                                    let input_items = build_codex_input_items_async(
-                                        prompt,
-                                        cfg.attachments_dir.clone(),
-                                    )
-                                    .await;
-                                    let reused_req_id = message_id
-                                        .as_deref()
-                                        .and_then(|mid| uncertain_prompts.take_by_message_id(mid))
-                                        .and_then(|u| u.rpc_u64);
-                                    let mut next_i64 = next_id.max(1) as i64;
-                                    let (alloc_id, steer_rpc_key) = match rpc_registry
-                                        .allocate_or_reuse_control_rpc(
-                                            &mut next_i64,
-                                            reused_req_id.map(|id| id as i64),
-                                            "turn/steer",
-                                        )
-                                        .await
-                                    {
-                                        Ok(pair) => pair,
-                                        Err(err) => {
-                                            let msg = format!(
-                                                "failed to persist Codex turn/steer RPC binding: {err}"
-                                            );
-                                            if let Some(ref receipt) = delivery_receipt {
-                                                receipt.reject_confirmed_unsent(msg.clone());
-                                            }
-                                            let _ = evt_tx
-                                                .send(DriverEvent::Notice {
-                                                    level: "error".into(),
-                                                    message: msg,
-                                                })
-                                                .await;
-                                            emit_prompt_delivery(
-                                                &evt_tx,
-                                                client_turn_id
-                                                    .as_deref()
-                                                    .unwrap_or(active_nat_tid),
-                                                &message_ids,
-                                                AgentMessageDeliveryStatus::Dropped,
-                                                None,
-                                            )
-                                            .await;
-                                            continue;
-                                        }
-                                    };
-                                    next_id = next_i64.max(1) as u64;
-                                    let req_id = alloc_id.max(1) as u64;
-                                    let steer = json!({
-                                        "id": req_id,
-                                        "method": "turn/steer",
-                                        "params": {
-                                            "threadId": thread_id,
-                                            "expectedTurnId": active_nat_tid,
-                                            "input": input_items
-                                        }
-                                    });
-                                    if let Err(err) = crate::driver::write_prompt_to_shim(
-                                        &shim,
-                                        steer.to_string(),
-                                        message_id.clone(),
-                                        Some(
-                                            client_turn_id
-                                                .as_deref()
-                                                .unwrap_or(active_nat_tid)
-                                                .to_string(),
-                                        ),
-                                    )
-                                    .await
-                                    {
-                                        if !matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_))
-                                        {
-                                            rpc_registry.rollback_control_rpc(&steer_rpc_key).await;
-                                        }
-                                        if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_))
-                                        {
-                                            uncertain_prompts.record(
-                                                crate::driver::UncertainPromptDispatch {
-                                                    turn_id: client_turn_id
-                                                        .as_deref()
-                                                        .unwrap_or(active_nat_tid)
-                                                        .to_string(),
-                                                    message_id: message_id.clone(),
-                                                    prompt: String::new(),
-                                                    message_ids: message_ids.clone(),
-                                                    rpc_key: None,
-                                                    rpc_u64: Some(req_id),
-                                                    is_mid_turn_inject: true,
-                                                    codex_next_had_plan_collab:
-                                                        had_plan_collaboration_mode,
-                                                },
-                                            );
-                                        }
-                                        if let Some(ref receipt) = delivery_receipt {
-                                            crate::driver::reject_prompt_receipt_for_shim_err(
-                                                receipt, &err,
-                                            );
-                                        }
-                                        if !matches!(
-                                            err,
-                                            orbit_shim::ShimError::WriteAckTimedOut(_)
-                                        ) {
-                                            emit_prompt_delivery(
-                                                &evt_tx,
-                                                client_turn_id
-                                                    .as_deref()
-                                                    .unwrap_or(active_nat_tid),
-                                                &message_ids,
-                                                AgentMessageDeliveryStatus::Dropped,
-                                                None,
-                                            )
-                                            .await;
-                                        }
-                                    } else {
-                                        seen_prompt_ids.record(message_id.as_deref());
-                                        if let Some(ref receipt) = delivery_receipt {
-                                            receipt.acknowledge_without_activating(
-                                                message_id.clone(),
-                                            );
-                                        }
-                                        active_turn_message_ids.extend(message_ids.iter().cloned());
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            client_turn_id.as_deref().unwrap_or(active_nat_tid),
-                                            &message_ids,
-                                            AgentMessageDeliveryStatus::Dispatched,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    continue;
-                                }
-                                ActiveTurnBehavior::Queue => {
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &turn_id,
-                                        &message_ids,
-                                        AgentMessageDeliveryStatus::Queued,
-                                        blocking_tid,
-                                    )
-                                    .await;
-                                    queued_prompts.push_back(QueuedDriverPrompt {
-                                        turn_id,
-                                        prompt,
-                                        message_ids,
-                                        message_id,
-                                    });
-                                    continue;
-                                }
-                                ActiveTurnBehavior::Interrupt => {
-                                    pending_synthetic_plan_gate = None;
-                                    cancel_pending_codex_approvals_and_questions(
-                                        &shim,
-                                        &mut pending_approvals,
-                                        &mut pending_questions,
-                                        &mut pending_gate_order,
-                                    )
-                                    .await;
-                                    let _ = send_codex_control_rpc(
-                                        &shim,
-                                        &mut next_id,
-                                        &mut rpc_registry,
-                                        &evt_tx,
-                                        "turn/interrupt",
-                                        json!({
-                                            "threadId": thread_id,
-                                            "turnId": active_nat_tid
-                                        }),
-                                    )
-                                    .await;
-                                    if let Some(prev_rep) = pending_interrupt_replacement.take() {
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &prev_rep.turn_id,
-                                            &prev_rep.message_ids,
-                                            AgentMessageDeliveryStatus::Dropped,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &turn_id,
-                                        &message_ids,
-                                        AgentMessageDeliveryStatus::Queued,
-                                        blocking_tid,
-                                    )
-                                    .await;
-                                    pending_interrupt_replacement = Some(QueuedDriverPrompt {
-                                        turn_id,
-                                        prompt,
-                                        message_ids,
-                                        message_id,
-                                    });
-                                    continue;
-                                }
-                            }
-                        } else if let Some(ref blocking_ctid) = client_turn_id {
-                            let blocking_tid = Some(blocking_ctid.clone());
-                            match behavior {
-                                ActiveTurnBehavior::Queue => {
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &turn_id,
-                                        &message_ids,
-                                        AgentMessageDeliveryStatus::Queued,
-                                        blocking_tid,
-                                    )
-                                    .await;
-                                    queued_prompts.push_back(QueuedDriverPrompt {
-                                        turn_id,
-                                        prompt,
-                                        message_ids,
-                                        message_id,
-                                    });
-                                }
-                                ActiveTurnBehavior::Steer => {
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &turn_id,
-                                        &message_ids,
-                                        AgentMessageDeliveryStatus::Queued,
-                                        blocking_tid,
-                                    )
-                                    .await;
-                                    let queued = QueuedDriverPrompt {
-                                        turn_id,
-                                        prompt,
-                                        message_ids,
-                                        message_id,
-                                    };
-                                    if origin == PromptOrigin::Human {
-                                        pending_human_steers.push_back(queued);
-                                    } else {
-                                        queued_prompts.push_back(queued);
-                                    }
-                                }
-                                ActiveTurnBehavior::Interrupt => {
-                                    pending_synthetic_plan_gate = None;
-                                    cancel_pending_codex_approvals_and_questions(
-                                        &shim,
-                                        &mut pending_approvals,
-                                        &mut pending_questions,
-                                        &mut pending_gate_order,
-                                    )
-                                    .await;
-                                    pending_interrupt_on_turn_started = true;
-                                    if let Some(prev_rep) = pending_interrupt_replacement.take() {
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &prev_rep.turn_id,
-                                            &prev_rep.message_ids,
-                                            AgentMessageDeliveryStatus::Dropped,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &turn_id,
-                                        &message_ids,
-                                        AgentMessageDeliveryStatus::Queued,
-                                        blocking_tid,
-                                    )
-                                    .await;
-                                    pending_interrupt_replacement = Some(QueuedDriverPrompt {
-                                        turn_id,
-                                        prompt,
-                                        message_ids,
-                                        message_id,
-                                    });
-                                }
-                            }
-                            continue;
-                        } else if has_pending_gates {
-                            match behavior {
-                                ActiveTurnBehavior::Interrupt => {
-                                    // Explicit Interrupt clears any synthetic turn-end plan gate
-                                    // or orphaned approval/question gate and immediately falls
-                                    // through to dispatch the replacement turn (`turn/start`).
-                                    pending_synthetic_plan_gate = None;
-                                    cancel_pending_codex_approvals_and_questions(
-                                        &shim,
-                                        &mut pending_approvals,
-                                        &mut pending_questions,
-                                        &mut pending_gate_order,
-                                    )
-                                    .await;
-                                }
-                                ActiveTurnBehavior::Steer => {
-                                    // Option A: hold steer prompts behind open plan/approval gate
-                                    // in priority lane until user resolves or explicitly interrupts.
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &turn_id,
-                                        &message_ids,
-                                        AgentMessageDeliveryStatus::Queued,
-                                        None,
-                                    )
-                                    .await;
-                                    let queued = QueuedDriverPrompt {
-                                        turn_id,
-                                        prompt,
-                                        message_ids,
-                                        message_id,
-                                    };
-                                    if origin == PromptOrigin::Human {
-                                        pending_human_steers.push_back(queued);
-                                    } else {
-                                        queued_prompts.push_back(queued);
-                                    }
-                                    continue;
-                                }
-                                ActiveTurnBehavior::Queue => {
-                                    // Hold queued prompts while a synthetic turn-end plan gate is
-                                    // awaiting explicit user review so queued work never executes
-                                    // before plan approval.
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &turn_id,
-                                        &message_ids,
-                                        AgentMessageDeliveryStatus::Queued,
-                                        None,
-                                    )
-                                    .await;
-                                    queued_prompts.push_back(QueuedDriverPrompt {
-                                        turn_id,
-                                        prompt,
-                                        message_ids,
-                                        message_id,
-                                    });
-                                    continue;
-                                }
-                            }
-                        }
-
-                        let reused_rpc_id = message_id
-                            .as_deref()
-                            .and_then(|mid| uncertain_prompts.take_by_message_id(mid))
-                            .and_then(|u| u.rpc_u64);
-                        let mut attempted_rpc_id: Option<u64> = None;
-                        let mut attempted_plan_collab = had_plan_collaboration_mode;
-                        pending_interrupt_on_turn_started = false;
-                        thread_observed_active_for_turn = false;
-                        pending_fallback_settlement = None;
-                        active_turn_message_ids = message_ids;
-                        if let Err(err) = dispatch_codex_turn_inner(
-                            &cfg,
-                            &thread_id,
-                            &mode,
-                            &mut had_plan_collaboration_mode,
-                            &resolved_model,
-                            current_effort,
-                            current_fast_mode,
-                            service_tier_explicitly_controlled,
-                            &turn_id,
-                            &prompt,
-                            &mut next_id,
-                            &mut rpc_registry,
-                            &mut pending_turn_start_rpc_id,
-                            &mut client_turn_id,
-                            &mut msg_accum,
-                            &mut thought_accum,
-                            &shim,
-                            &evt_tx,
-                            message_id.clone(),
-                            None,
-                            delivery_receipt.as_ref(),
-                            reused_rpc_id,
-                            Some(&mut attempted_rpc_id),
-                            Some(&mut attempted_plan_collab),
-                        )
-                        .await
-                        {
-                            let dropped = std::mem::take(&mut active_turn_message_ids);
-                            if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
-                                uncertain_prompts.record(crate::driver::UncertainPromptDispatch {
-                                    turn_id: turn_id.clone(),
-                                    message_id: message_id.clone(),
-                                    prompt,
-                                    message_ids: dropped.clone(),
-                                    rpc_key: None,
-                                    rpc_u64: attempted_rpc_id,
-                                    is_mid_turn_inject: false,
-                                    codex_next_had_plan_collab: attempted_plan_collab,
-                                });
-                            }
-                            if let Some(ref receipt) = delivery_receipt {
-                                crate::driver::reject_prompt_receipt_for_shim_err(receipt, &err);
-                            }
-                            if matches!(err, orbit_shim::ShimError::ChannelClosed) {
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &turn_id,
-                                    &dropped,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    None,
-                                    &mut pending_human_steers,
-                                )
-                                .await;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    pending_interrupt_replacement.take(),
-                                    &mut queued_prompts,
-                                )
-                                .await;
-                                break;
-                            }
-                            continue;
-                        }
-                        seen_prompt_ids.record(message_id.as_deref());
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            &turn_id,
-                            &active_turn_message_ids,
-                            AgentMessageDeliveryStatus::Dispatched,
-                            None,
-                        )
-                        .await;
-                    }
-                    DriverCommand::Interrupt => {
-                        uncertain_prompts.clear();
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
-                            .await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut queued_prompts,
-                        )
-                        .await;
-                        let had_rpc_gates =
-                            !pending_approvals.is_empty() || !pending_questions.is_empty();
-                        cancel_pending_codex_approvals_and_questions(
-                            &shim,
-                            &mut pending_approvals,
-                            &mut pending_questions,
-                            &mut pending_gate_order,
-                        )
-                        .await;
-                        let had_synthetic_gate = pending_synthetic_plan_gate.take().is_some();
-                        if let Some(ref nat_tid) = native_turn_id {
-                            pending_interrupt_on_turn_started = false;
-                            let _ = send_codex_control_rpc(
-                                &shim,
-                                &mut next_id,
-                                &mut rpc_registry,
-                                &evt_tx,
-                                "turn/interrupt",
-                                json!({
-                                    "threadId": thread_id,
-                                    "turnId": nat_tid
-                                }),
-                            )
-                            .await;
-                        } else if client_turn_id.is_some() {
-                            pending_interrupt_on_turn_started = true;
-                        } else if had_synthetic_gate || had_rpc_gates {
-                            let _ = evt_tx
-                                .send(DriverEvent::StatusChanged(AgentStatus::Idle))
-                                .await;
-                        }
-                    }
-                    DriverCommand::InterruptAndDrainQueue => {
-                        let had_rpc_gates =
-                            !pending_approvals.is_empty() || !pending_questions.is_empty();
-                        cancel_pending_codex_approvals_and_questions(
-                            &shim,
-                            &mut pending_approvals,
-                            &mut pending_questions,
-                            &mut pending_gate_order,
-                        )
-                        .await;
-                        let had_synthetic_gate = pending_synthetic_plan_gate.take().is_some();
-                        if let Some(ref nat_tid) = native_turn_id {
-                            pending_interrupt_on_turn_started = false;
-                            let _ = send_codex_control_rpc(
-                                &shim,
-                                &mut next_id,
-                                &mut rpc_registry,
-                                &evt_tx,
-                                "turn/interrupt",
-                                json!({
-                                    "threadId": thread_id,
-                                    "turnId": nat_tid
-                                }),
-                            )
-                            .await;
-                        } else if client_turn_id.is_some() {
-                            pending_interrupt_on_turn_started = true;
-                        } else if let Some(next_q) = pending_interrupt_replacement
-                            .take()
-                            .or_else(|| pending_human_steers.pop_front())
-                            .or_else(|| queued_prompts.pop_front())
-                        {
-                            pending_interrupt_on_turn_started = false;
-                            active_turn_message_ids = next_q.message_ids;
-                            if dispatch_codex_turn(
-                                &cfg,
-                                &thread_id,
-                                &mode,
-                                &mut had_plan_collaboration_mode,
-                                &resolved_model,
-                                current_effort,
-                                current_fast_mode,
-                                service_tier_explicitly_controlled,
-                                &next_q.turn_id,
-                                &next_q.prompt,
-                                &mut next_id,
-                                &mut rpc_registry,
-                                &mut pending_turn_start_rpc_id,
-                                &mut client_turn_id,
-                                &mut msg_accum,
-                                &mut thought_accum,
-                                &shim,
-                                &evt_tx,
-                                next_q.message_id.clone(),
-                                Some(next_q.message_id),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                let dropped = std::mem::take(&mut active_turn_message_ids);
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &dropped,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    None,
-                                    &mut pending_human_steers,
-                                )
-                                .await;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    pending_interrupt_replacement.take(),
-                                    &mut queued_prompts,
-                                )
-                                .await;
-                                break;
-                            }
-                            emit_prompt_delivery(
-                                &evt_tx,
-                                &next_q.turn_id,
-                                &active_turn_message_ids,
-                                AgentMessageDeliveryStatus::Dispatched,
-                                None,
-                            )
-                            .await;
-                        } else if had_synthetic_gate || had_rpc_gates {
-                            let _ = evt_tx
-                                .send(DriverEvent::StatusChanged(AgentStatus::Idle))
-                                .await;
-                        }
-                    }
-                    DriverCommand::SetMode {
-                        mode: new_mode,
-                        ack,
-                    } => {
-                        if ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-                            if matches!(mode, SessionMode::Plan)
-                                || matches!(new_mode, SessionMode::Plan)
-                            {
-                                had_plan_collaboration_mode = true;
-                            }
-                            mode = new_mode;
-                            if let Some(tx) = ack {
-                                tx.send(crate::driver::ControlCommandOutcome::applied_local_only());
-                            }
-                        }
-                    }
-                    DriverCommand::SetConfig {
-                        model,
-                        effort,
-                        fast_mode,
-                        ack,
-                    } => {
-                        if ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-                            if let Some(m) = model {
-                                if effort.is_none()
-                                    && m.to_ascii_lowercase().contains("luna")
-                                    && current_effort == Some(ReasoningEffort::Ultra)
-                                {
-                                    current_effort = Some(ReasoningEffort::Max);
-                                }
-                                resolved_model = Some(m);
-                            }
-                            if effort.is_some() {
-                                current_effort = effort;
-                            }
-                            if let Some(fm) = fast_mode {
-                                current_fast_mode = fm;
-                                service_tier_explicitly_controlled = true;
-                            }
-                            if let Some(tx) = ack {
-                                tx.send(crate::driver::ControlCommandOutcome::applied_local_only());
-                            }
-                        }
-                    }
-                    DriverCommand::UpdateSettings {
-                        mode: new_mode,
-                        model,
-                        effort,
-                        fast_mode,
-                        ack,
-                    } => {
-                        if ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-                            if let Some(md) = new_mode {
-                                if matches!(mode, SessionMode::Plan)
-                                    || matches!(md, SessionMode::Plan)
-                                {
-                                    had_plan_collaboration_mode = true;
-                                }
-                                mode = md;
-                            }
-                            if let Some(m) = model {
-                                if effort.is_none()
-                                    && m.to_ascii_lowercase().contains("luna")
-                                    && current_effort == Some(ReasoningEffort::Ultra)
-                                {
-                                    current_effort = Some(ReasoningEffort::Max);
-                                }
-                                resolved_model = Some(m);
-                            }
-                            if effort.is_some() {
-                                current_effort = effort;
-                            }
-                            if let Some(fm) = fast_mode {
-                                current_fast_mode = fm;
-                                service_tier_explicitly_controlled = true;
-                            }
-                            if let Some(tx) = ack {
-                                tx.send(crate::driver::ControlCommandOutcome::applied_local_only());
-                            }
-                        }
-                    }
-                    DriverCommand::ResolvePermission {
-                        request_id,
-                        decision,
-                        delivery_receipt,
-                    } => {
-                        if let Some(app) = pending_approvals.remove(&request_id) {
-                            let resp = json!({
-                                "id": app.rpc_id,
-                                "result": app.kind.response_result(decision.as_str())
-                            });
-                            let require_ack = delivery_receipt.is_some();
-                            if let Err(err) = crate::driver::write_permission_response_to_shim(
-                                &shim,
-                                &request_id,
-                                decision.as_str(),
-                                resp.to_string(),
-                                require_ack,
-                            )
-                            .await
-                            {
-                                pending_approvals.insert(request_id.clone(), app);
-                                if let Some(receipt) = delivery_receipt {
-                                    receipt.confirm_err(format!(
-                                        "failed to write Codex permission response to child stdin: {err}"
-                                    ));
-                                }
-                            } else {
-                                resolved_perms.record(
-                                    app.rpc_id.to_string(),
-                                    app.source_shim_seq,
-                                    request_id.clone(),
-                                );
-                                if let Some(receipt) = delivery_receipt {
-                                    receipt.confirm_ok();
-                                }
-                                emit_codex_post_gate_status(
-                                    &pending_approvals,
-                                    &pending_questions,
-                                    &pending_synthetic_plan_gate,
-                                    &mut pending_gate_order,
-                                    &client_turn_id,
-                                    &evt_tx,
-                                )
-                                .await;
-                            }
-                        } else if pending_synthetic_plan_gate.as_deref() == Some(request_id.as_str()) {
-                            pending_synthetic_plan_gate = None;
-                            if let Some(receipt) = delivery_receipt {
-                                receipt.confirm_ok();
-                            }
-                            emit_codex_post_gate_status(
-                                &pending_approvals,
-                                &pending_questions,
-                                &pending_synthetic_plan_gate,
-                                &mut pending_gate_order,
-                                &client_turn_id,
-                                &evt_tx,
-                            )
-                            .await;
-                        } else if let Some(receipt) = delivery_receipt {
-                            receipt.confirm_err(format!(
-                                "permission request `{request_id}` not found in attached Codex driver"
-                            ));
-                        }
-                    }
-                    DriverCommand::ResolvePlanApproval {
-                        request_id,
-                        action,
-                        edited_plan_markdown,
-                        target_mode,
-                        delivery_receipt,
-                        ..
-                    } => {
-                        let has_rpc_app = pending_approvals.contains_key(&request_id);
-                        let is_synthetic =
-                            pending_synthetic_plan_gate.as_deref() == Some(request_id.as_str());
-                        if !has_rpc_app && !is_synthetic {
-                            if let Some(r) = delivery_receipt {
-                                r.confirm_err(format!(
-                                    "plan approval `{request_id}` not found in attached Codex driver"
-                                ));
-                            }
-                            continue;
-                        }
-                        if let Some(app) = pending_approvals.get(&request_id) {
-                            // Codex RPC plan approval (`accept`/`decline`) carries no inline edited
-                            // plan field; when the user edited the plan, decline the stale gate so
-                            // the daemon launches one clean build turn with the approved edits.
-                            let has_edits = edited_plan_markdown
-                                .as_deref()
-                                .is_some_and(|s| !s.trim().is_empty());
-                            let wire_dec = match action {
-                                orbit_protocol::PlanApprovalAction::ApproveAndBuild
-                                    if !has_edits =>
-                                {
-                                    "accept"
-                                }
-                                _ => "decline",
-                            };
-                            let resp = json!({
-                                "id": app.rpc_id,
-                                "result": { "decision": wire_dec }
-                            });
-                            if shim.write_stdin_line(resp.to_string()).await.is_err() {
-                                // Retain pending approval and previous mode on write failure so a
-                                // daemon retry finds the gate intact.
-                                if let Some(r) = delivery_receipt {
-                                    r.confirm_err(
-                                        "Codex shim stdin closed while sending plan approval",
-                                    );
-                                }
-                                continue;
-                            }
-                            pending_approvals.remove(&request_id);
-                            if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild)
-                            {
-                                if matches!(mode, SessionMode::Plan) {
-                                    had_plan_collaboration_mode = true;
-                                }
-                                mode = target_mode;
-                            }
-                            if let Some(r) = delivery_receipt {
-                                r.confirm_ok();
-                            }
-                            emit_codex_post_gate_status(
-                                &pending_approvals,
-                                &pending_questions,
-                                &pending_synthetic_plan_gate,
-                                &mut pending_gate_order,
-                                &client_turn_id,
-                                &evt_tx,
-                            )
-                            .await;
-                        } else if is_synthetic {
-                            pending_synthetic_plan_gate = None;
-                            if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild)
-                            {
-                                if matches!(mode, SessionMode::Plan) {
-                                    had_plan_collaboration_mode = true;
-                                }
-                                mode = target_mode;
-                            }
-                            if let Some(r) = delivery_receipt {
-                                r.confirm_ok();
-                            }
-                            if matches!(action, orbit_protocol::PlanApprovalAction::Dismiss) {
-                                // Synthetic turn-end gate dismissed: resume any queued prompts held
-                            // behind the gate when no other gates remain, or emit post-gate status.
-                            if pending_approvals.is_empty()
-                                && pending_questions.is_empty()
-                                && let Some(next_q) = pending_interrupt_replacement
-                                    .take()
-                                    .or_else(|| pending_human_steers.pop_front())
-                                    .or_else(|| queued_prompts.pop_front())
-                            {
-                                active_turn_message_ids = next_q.message_ids;
-                                if dispatch_codex_turn(
-                                    &cfg,
-                                    &thread_id,
-                                    &mode,
-                                    &mut had_plan_collaboration_mode,
-                                    &resolved_model,
-                                    current_effort,
-                                    current_fast_mode,
-                                    service_tier_explicitly_controlled,
-                                    &next_q.turn_id,
-                                    &next_q.prompt,
-                                    &mut next_id,
-                                    &mut rpc_registry,
-                                    &mut pending_turn_start_rpc_id,
-                                    &mut client_turn_id,
-                                    &mut msg_accum,
-                                    &mut thought_accum,
-                                    &shim,
-                                    &evt_tx,
-                                    next_q.message_id.clone(),
-                                    Some(next_q.message_id),
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    let dropped = std::mem::take(&mut active_turn_message_ids);
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &next_q.turn_id,
-                                        &dropped,
-                                        AgentMessageDeliveryStatus::Dropped,
-                                        None,
-                                    )
-                                    .await;
-                                    emit_dropped_queued_prompts(
-                                        &evt_tx,
-                                        None,
-                                        &mut pending_human_steers,
-                                    )
-                                    .await;
-                                    emit_dropped_queued_prompts(
-                                        &evt_tx,
-                                        pending_interrupt_replacement.take(),
-                                        &mut queued_prompts,
-                                    )
-                                    .await;
-                                    break;
-                                }
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
-                            } else {
-                                emit_codex_post_gate_status(
-                                    &pending_approvals,
-                                    &pending_questions,
-                                    &pending_synthetic_plan_gate,
-                                    &mut pending_gate_order,
-                                    &client_turn_id,
-                                    &evt_tx,
-                                )
-                                .await;
-                            }
-                            }
-                        }
-                    }
-                    DriverCommand::AnswerQuestion { request_id, answers } => {
-                        if let Some(pq) = pending_questions.remove(&request_id) {
-                            let mut ans_map = serde_json::Map::new();
-                            for (idx, qid) in pq.question_ids.iter().enumerate() {
-                                let selected = answers.get(idx).cloned().unwrap_or_default();
-                                ans_map.insert(qid.clone(), json!({ "answers": selected }));
-                            }
-                            let resp = json!({
-                                "id": pq.rpc_id,
-                                "result": { "answers": ans_map }
-                            });
-                            let _ = shim.write_stdin_line(resp.to_string()).await;
-                            emit_codex_post_gate_status(
-                                &pending_approvals,
-                                &pending_questions,
-                                &pending_synthetic_plan_gate,
-                                &mut pending_gate_order,
-                                &client_turn_id,
-                                &evt_tx,
-                            )
-                            .await;
-                        }
-                    }
-                    DriverCommand::ConfirmUncertainPrompt {
-                        turn_id,
-                        message_id,
-                        dispatched_after_seq,
-                        mut receipt,
-                    } => {
-                        let mut promoted = false;
-                        match crate::driver::resolve_confirm_uncertain_prompt(
-                            &mut uncertain_prompts,
-                            &cfg.shim_socket,
-                            &shim,
-                            &turn_id,
-                            &message_id,
-                            dispatched_after_seq,
-                            last_seen_frame_seq,
-                        )
-                        .await
-                        {
-                            crate::driver::ConfirmUncertainOutcome::PromoteNow(u) => {
-                                promoted = true;
-                                seen_prompt_ids.record(u.message_id.as_deref());
-                                if u.is_mid_turn_inject {
-                                    active_turn_message_ids.extend(u.message_ids.iter().cloned());
-                                    let target_tid = client_turn_id
-                                        .clone()
-                                        .or_else(|| native_turn_id.clone())
-                                        .unwrap_or(u.turn_id);
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &target_tid,
-                                        &u.message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                } else {
-                                    had_plan_collaboration_mode = u.codex_next_had_plan_collab;
-                                    pending_turn_start_rpc_id = u.rpc_u64;
-                                    client_turn_id = Some(u.turn_id.clone());
-                                    active_turn_message_ids = u.message_ids;
-                                    msg_accum.clear();
-                                    thought_accum.clear();
-                                    crate::driver::emit_turn_running_dispatched(
-                                        &evt_tx,
-                                        &u.turn_id,
-                                        u.message_id,
-                                        &active_turn_message_ids,
-                                    )
-                                    .await;
-                                }
-                                if !crate::driver::drain_pending_attribution_or_fail_closed(
-                                    "Codex",
-                                    &cfg.agent_id,
-                                    "confirm",
-                                    &mut pending_attribution_frames,
-                                    &mut ready_replay_frames,
-                                    None,
-                                    Some(&mut receipt),
-                                    &evt_tx,
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                            }
-                            crate::driver::ConfirmUncertainOutcome::DeferUntilAfterSeq(_) => {
-                                if !crate::driver::drain_pending_attribution_or_fail_closed(
-                                    "Codex",
-                                    &cfg.agent_id,
-                                    "deferred",
-                                    &mut pending_attribution_frames,
-                                    &mut ready_replay_frames,
-                                    None,
-                                    Some(&mut receipt),
-                                    &evt_tx,
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                            }
-                            crate::driver::ConfirmUncertainOutcome::NotFound => {}
-                        }
-                        if let Some(r) = receipt {
-                            r.resolve(promoted);
-                        }
-                    }
-                    DriverCommand::QueryWriteStatus { keys, receipt } => {
-                        let res = shim
-                            .query_write_status_in_band(&keys, std::time::Duration::from_millis(500))
-                            .await
-                            .ok();
-                        receipt.resolve(res);
-                    }
-                    DriverCommand::Shutdown => {
-                        let _ = shim.kill().await;
-                        break;
-                    }
+                if !handle_codex_driver_command(&mut state, cmd).await {
+                    break;
                 }
             }
-
             maybe_frame = async {
-                if !ready_replay_frames.is_empty() || reattach_ready_before_rx {
+                if !state.core.ready_replay_frames.is_empty() || reattach_ready_before_rx {
                     None
                 } else {
-                    shim.rx.recv().await
+                    state.shim.rx.recv().await
                 }
             } => {
-                let maybe_frame = match crate::driver::resolve_next_shim_frame(
-                    "Codex",
-                    &cfg.agent_id,
-                    &cfg.persisted_reattach_state.shim_generation_id,
-                    shim.shim_instance_id(),
-                    last_seen_frame_seq,
-                    reattach_ready_before_rx,
-                    maybe_frame,
-                    &mut pending_attribution_frames,
-                    &mut ready_replay_frames,
-                    &mut reattach_merger,
-                    &evt_tx,
-                )
-                .await
-                {
-                    crate::driver::NextShimFrameAction::Frame(f) => Some(f),
-                    crate::driver::NextShimFrameAction::Skip => continue,
-                    crate::driver::NextShimFrameAction::Eof => None,
-                    crate::driver::NextShimFrameAction::FatalFailClosed => break,
-                };
-                let Some(frame) = maybe_frame else {
-                    if !pending_attribution_frames.is_empty() {
-                        match crate::driver::check_pending_attribution_buffer(
-                            &mut uncertain_prompts,
-                            &cfg.shim_socket,
-                            &shim,
-                        )
-                        .await
-                        {
-                            crate::driver::PendingBufferCheck::FlushAndReplay {
-                                promote_without_seq,
-                            } => {
-                                if let Some(u) = promote_without_seq {
-                                    seen_prompt_ids.record(u.message_id.as_deref());
-                                    had_plan_collaboration_mode = u.codex_next_had_plan_collab;
-                                    pending_turn_start_rpc_id = u.rpc_u64;
-                                    client_turn_id = Some(u.turn_id.clone());
-                                    active_turn_message_ids = u.message_ids;
-                                    msg_accum.clear();
-                                    thought_accum.clear();
-                                    crate::driver::emit_turn_running_dispatched(
-                                        &evt_tx,
-                                        &u.turn_id,
-                                        u.message_id,
-                                        &active_turn_message_ids,
-                                    )
-                                    .await;
-                                }
-                                if pending_attribution_frames
-                                    .drain_into_replay(
-                                        &mut ready_replay_frames,
-                                        Some(ShimFrame::Exited { code: None }),
-                                    )
-                                    .is_ok()
-                                {
-                                    continue;
-                                }
-                                pending_attribution_frames.preserve_on_exit(&uncertain_prompts, None);
-                            }
-                            crate::driver::PendingBufferCheck::StillUnknownDefer => {
-                                pending_attribution_frames.preserve_on_exit(&uncertain_prompts, None);
-                            }
-                        }
-                    }
-                    ready_replay_frames.clear();
-                    collab_subagents
-                        .settle_all_running(ProviderSubagentStatus::Failed, &evt_tx)
-                        .await;
-                    let active_tid = client_turn_id.clone().or_else(|| native_turn_id.clone());
-                    crate::driver::drop_all_pending_and_active_prompts(
-                        &evt_tx,
-                        active_tid.as_deref(),
-                        &mut active_turn_message_ids,
-                        &mut pending_human_steers,
-                        &mut pending_interrupt_replacement,
-                        &mut queued_prompts,
-                    )
-                    .await;
+                if !handle_codex_shim_step(&mut state, maybe_frame, reattach_ready_before_rx).await {
                     break;
-                };
-                if !pending_attribution_frames.is_empty() {
-                    let check_outcome = if matches!(frame, ShimFrame::Exited { .. }) {
-                        crate::driver::check_pending_attribution_buffer(
-                            &mut uncertain_prompts,
-                            &cfg.shim_socket,
-                            &shim,
-                        )
-                        .await
-                    } else {
-                        crate::driver::check_pending_attribution_buffer_throttled(
-                            &mut uncertain_prompts,
-                            &mut pending_attribution_frames,
-                            &cfg.shim_socket,
-                            &shim,
-                        )
-                        .await
-                    };
-                    match check_outcome
-                    {
-                        crate::driver::PendingBufferCheck::StillUnknownDefer => {
-                            if let ShimFrame::Exited { code } = frame {
-                                pending_attribution_frames.preserve_on_exit(&uncertain_prompts, code);
-                            } else {
-                                if !crate::driver::push_pending_attribution_or_fail_closed(
-                                    "Codex",
-                                    &cfg.agent_id,
-                                    &mut pending_attribution_frames,
-                                    &mut ready_replay_frames,
-                                    frame,
-                                    &evt_tx,
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-                        crate::driver::PendingBufferCheck::FlushAndReplay {
-                            promote_without_seq,
-                        } => {
-                            if let Some(u) = promote_without_seq {
-                                seen_prompt_ids.record(u.message_id.as_deref());
-                                had_plan_collaboration_mode = u.codex_next_had_plan_collab;
-                                pending_turn_start_rpc_id = u.rpc_u64;
-                                client_turn_id = Some(u.turn_id.clone());
-                                active_turn_message_ids = u.message_ids;
-                                msg_accum.clear();
-                                thought_accum.clear();
-                                crate::driver::emit_turn_running_dispatched(
-                                    &evt_tx,
-                                    &u.turn_id,
-                                    u.message_id,
-                                    &active_turn_message_ids,
-                                )
-                                .await;
-                            }
-                            if !crate::driver::drain_pending_attribution_or_fail_closed(
-                                "Codex",
-                                &cfg.agent_id,
-                                "frame",
-                                &mut pending_attribution_frames,
-                                &mut ready_replay_frames,
-                                Some(frame),
-                                None,
-                                &evt_tx,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                let frame_seq = frame.seq();
-                if !matches!(frame, ShimFrame::StdoutLine { .. }) {
-                    pending_frame_boundary = frame_seq;
-                    if let Some(seq) = pending_frame_boundary {
-                        last_seen_frame_seq = last_seen_frame_seq.max(seq);
-                        crate::driver::emit_shim_frame_begin(&evt_tx, seq).await;
-                    }
-                }
-                match frame {
-                    ShimFrame::StdoutLine { line, .. } => {
-                        let parsed_pre = serde_json::from_str::<Value>(&line).ok();
-                        if client_turn_id.is_none()
-                            && native_turn_id.is_none()
-                            && uncertain_prompts.has_new_turn()
-                            && let Some(ref val_pre) = parsed_pre
-                        {
-                            let rpc_id_pre = val_pre.get("id").and_then(|v| v.as_u64());
-                            let method_pre = val_pre.get("method").and_then(|v| v.as_str());
-                            let needs_frame_attr = (rpc_id_pre.is_some()
-                                && method_pre.is_some())
-                                || (rpc_id_pre.is_none()
-                                    && method_pre.is_some_and(|m| {
-                                        m.starts_with("turn/") || m.starts_with("item/")
-                                    }));
-                            if needs_frame_attr {
-                                match crate::driver::resolve_uncertain_prompt_for_frame(
-                                    &mut uncertain_prompts,
-                                    &cfg.shim_socket,
-                                    &shim,
-                                    frame_seq,
-                                )
-                                .await
-                                {
-                                    crate::driver::UncertainFrameResolution::DeferAttribution => {
-                                        if let Err(err) =
-                                            pending_attribution_frames.push_stdout(frame_seq, line)
-                                        {
-                                            tracing::warn!(
-                                                agent_id = %cfg.agent_id,
-                                                error = %err,
-                                                "Codex PendingAttributionBuffer spill failed (fail-closed)"
-                                            );
-                                            pending_attribution_frames.clear();
-                                            ready_replay_frames.clear();
-                                            let _ = evt_tx
-                                                .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                                    "Pending attribution spill failed (fail-closed): {err}"
-                                                ) })
-                                                .await;
-                                            let _ = evt_tx
-                                                .send(DriverEvent::Exited { code: None })
-                                                .await;
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    crate::driver::UncertainFrameResolution::Promote(u) => {
-                                        seen_prompt_ids.record(u.message_id.as_deref());
-                                        had_plan_collaboration_mode =
-                                            u.codex_next_had_plan_collab;
-                                        pending_turn_start_rpc_id = u.rpc_u64;
-                                        client_turn_id = Some(u.turn_id.clone());
-                                        active_turn_message_ids = u.message_ids;
-                                        msg_accum.clear();
-                                        thought_accum.clear();
-                                        emit_turn_activated(&evt_tx, &u.turn_id, u.message_id)
-                                            .await;
-                                        let _ = evt_tx
-                                            .send(DriverEvent::StatusChanged(
-                                                AgentStatus::Running {
-                                                    turn_id: u.turn_id.clone(),
-                                                },
-                                            ))
-                                            .await;
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &u.turn_id,
-                                            &active_turn_message_ids,
-                                            AgentMessageDeliveryStatus::Dispatched,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    crate::driver::UncertainFrameResolution::AttributeToPriorTurn => {}
-                                }
-                            }
-                        }
-                        pending_frame_boundary = frame_seq;
-                        if let Some(seq) = pending_frame_boundary {
-                            last_seen_frame_seq = last_seen_frame_seq.max(seq);
-                            crate::driver::emit_shim_frame_begin(&evt_tx, seq).await;
-                        }
-                        if let Some(switched) = reattach_router
-                            .take_turn_for_frame(pending_frame_boundary, client_turn_id.as_deref())
-                        {
-                            let already = switched.prompt;
-                            if switched.historical_recovery {
-                                if !active_turn_is_historical_recovery
-                                    && let Some(live_tid) = client_turn_id.take()
-                                {
-                                    suspended_live_turn = Some(SuspendedCodexLiveTurn {
-                                        client_turn_id: live_tid,
-                                        native_turn_id: native_turn_id.take(),
-                                        message_ids: std::mem::take(&mut active_turn_message_ids),
-                                        msg_accum: std::mem::take(&mut msg_accum),
-                                        thought_accum: std::mem::take(&mut thought_accum),
-                                        reattach_guard: std::mem::take(&mut reattach_guard),
-                                        deferred_open_segments: std::mem::take(
-                                            &mut deferred_open_segments,
-                                        ),
-                                    });
-                                }
-                                pending_interrupt_on_turn_started = false;
-                                active_turn_is_historical_recovery = true;
-                                active_turn_message_ids = already.message_ids;
-                                client_turn_id = Some(already.turn_id.clone());
-                                hydrate_codex_turn_open_segments(
-                                    &mut msg_accum,
-                                    &mut reattach_guard,
-                                    &mut deferred_open_segments,
-                                    &already.turn_id,
-                                    boot_seq,
-                                    &mut historical_open_segments,
-                                );
-                                thought_accum.clear();
-                                emit_turn_activated(&evt_tx, &already.turn_id, already.message_id)
-                                    .await;
-                            } else {
-                                pending_interrupt_on_turn_started = false;
-                                active_turn_is_historical_recovery = false;
-                                if suspended_live_turn
-                                    .as_ref()
-                                    .is_some_and(|s| s.client_turn_id == already.turn_id)
-                                    && let Some(suspended) = suspended_live_turn.take()
-                                {
-                                    client_turn_id = Some(suspended.client_turn_id);
-                                    native_turn_id = suspended.native_turn_id;
-                                    active_turn_message_ids = if !suspended.message_ids.is_empty() {
-                                        suspended.message_ids
-                                    } else {
-                                        already.message_ids
-                                    };
-                                    msg_accum = suspended.msg_accum;
-                                    thought_accum = suspended.thought_accum;
-                                    reattach_guard = suspended.reattach_guard;
-                                    deferred_open_segments = suspended.deferred_open_segments;
-                                } else {
-                                    active_turn_message_ids = already.message_ids;
-                                    client_turn_id = Some(already.turn_id.clone());
-                                    hydrate_codex_turn_open_segments(
-                                        &mut msg_accum,
-                                        &mut reattach_guard,
-                                        &mut deferred_open_segments,
-                                        &already.turn_id,
-                                        boot_seq,
-                                        &mut historical_open_segments,
-                                    );
-                                    thought_accum.clear();
-                                }
-                                emit_turn_activated(&evt_tx, &already.turn_id, already.message_id)
-                                    .await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: already.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &already.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
-                            }
-                        }
-                        let Ok(val) = serde_json::from_str::<Value>(&line) else { continue; };
-                        let raw_rpc_id = val
-                            .get("id")
-                            .filter(|v| v.is_number() || v.is_string())
-                            .cloned();
-                        let rpc_id = raw_rpc_id.as_ref().and_then(Value::as_u64);
-                        let method = val.get("method").and_then(|v| v.as_str());
-
-                        if let (Some(id_val), Some(m)) = (raw_rpc_id, method) {
-                            // Server -> Client interactive RPC request
-                            pending_fallback_settlement = None;
-                            handle_codex_server_request(
-                                &id_val,
-                                m,
-                                &val["params"],
-                                &mode,
-                                &client_turn_id,
-                                pending_frame_boundary,
-                                &tool_detail_cache,
-                                &shim,
-                                &mut pending_approvals,
-                                &mut pending_questions,
-                                &mut pending_gate_order,
-                                &resolved_perms,
-                                &evt_tx,
-                            )
-                            .await;
-                        } else if rpc_id.is_none()
-                            && val.get("id").is_none_or(Value::is_null)
-                            && let Some(m) = method
-                        {
-                            if m == "serverRequest/resolved"
-                                && codex_notification_matches_thread(&val["params"], &thread_id)
-                                && let Some(req_rpc_id) = val["params"]
-                                    .get("requestId")
-                                    .or_else(|| val["params"].get("request_id"))
-                                    .filter(|v| v.is_number() || v.is_string())
-                            {
-                                let before_a = pending_approvals.len();
-                                let before_q = pending_questions.len();
-                                pending_approvals.retain(|_, app| &app.rpc_id != req_rpc_id);
-                                pending_questions.retain(|_, pq| &pq.rpc_id != req_rpc_id);
-                                if pending_approvals.len() != before_a
-                                    || pending_questions.len() != before_q
-                                {
-                                    emit_codex_post_gate_status(
-                                        &pending_approvals,
-                                        &pending_questions,
-                                        &pending_synthetic_plan_gate,
-                                        &mut pending_gate_order,
-                                        &client_turn_id,
-                                        &evt_tx,
-                                    )
-                                    .await;
-                                }
-                                continue;
-                            }
-                            if m == "turn/completed"
-                                && codex_notification_matches_thread(&val["params"], &thread_id)
-                            {
-                                if !active_turn_is_historical_recovery {
-                                    cancel_pending_codex_approvals_and_questions(
-                                        &shim,
-                                        &mut pending_approvals,
-                                        &mut pending_questions,
-                                        &mut pending_gate_order,
-                                    )
-                                    .await;
-                                }
-                                if let Some(ref tid) =
-                                    client_turn_id.clone().or_else(|| native_turn_id.clone())
-                                {
-                                    let settled_ids = std::mem::take(&mut active_turn_message_ids);
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        tid,
-                                        &settled_ids,
-                                        AgentMessageDeliveryStatus::Settled,
-                                        None,
-                                    )
-                                    .await;
-                                }
-                            }
-                            let has_open_gates = !pending_approvals.is_empty()
-                                || !pending_questions.is_empty()
-                                || pending_synthetic_plan_gate.is_some();
-                            let notif_outcome = handle_codex_notification(
-                                &cfg.agent_id,
-                                &thread_id,
-                                m,
-                                &val["params"],
-                                &mode,
-                                active_turn_is_historical_recovery,
-                                has_open_gates,
-                                pending_frame_boundary,
-                                &mut native_turn_id,
-                                &mut client_turn_id,
-                                &mut thread_observed_active_for_turn,
-                                &mut pending_fallback_settlement,
-                                &mut collab_subagents,
-                                &mut msg_accum,
-                                &mut thought_accum,
-                                &mut reattach_guard,
-                                &mut deferred_open_segments,
-                                &mut tool_detail_cache,
-                                &mut pending_proposed_plan,
-                                &mut pending_synthetic_plan_gate,
-                                &mut pending_gate_order,
-                                &mut usage_tracker,
-                                &evt_tx,
-                            )
-                            .await;
-                            if m == "turn/started"
-                                && codex_notification_matches_thread(&val["params"], &thread_id)
-                                && pending_interrupt_on_turn_started
-                                && let Some(ref nat_tid) = native_turn_id
-                            {
-                                pending_interrupt_on_turn_started = false;
-                                let _ = send_codex_control_rpc(
-                                    &shim,
-                                    &mut next_id,
-                                    &mut rpc_registry,
-                                    &evt_tx,
-                                    "turn/interrupt",
-                                    json!({
-                                        "threadId": thread_id,
-                                        "turnId": nat_tid
-                                    }),
-                                )
-                                .await;
-                            }
-                            if notif_outcome == CodexNotificationOutcome::ThreadClosed {
-                                if !active_turn_is_historical_recovery {
-                                    cancel_pending_codex_approvals_and_questions(
-                                        &shim,
-                                        &mut pending_approvals,
-                                        &mut pending_questions,
-                                        &mut pending_gate_order,
-                                    )
-                                    .await;
-                                }
-                                if let Some(ref tid) =
-                                    client_turn_id.clone().or_else(|| native_turn_id.clone())
-                                {
-                                    let settled_ids = std::mem::take(&mut active_turn_message_ids);
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        tid,
-                                        &settled_ids,
-                                        AgentMessageDeliveryStatus::Settled,
-                                        None,
-                                    )
-                                    .await;
-                                }
-                                native_turn_id = None;
-                                client_turn_id = None;
-                                pending_turn_start_rpc_id = None;
-                                pending_interrupt_on_turn_started = false;
-                                thread_observed_active_for_turn = false;
-                                pending_fallback_settlement = None;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    None,
-                                    &mut pending_human_steers,
-                                )
-                                .await;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    pending_interrupt_replacement.take(),
-                                    &mut queued_prompts,
-                                )
-                                .await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                                        message: "Codex thread closed unexpectedly".into(),
-                                        recoverable: true,
-                                    }))
-                                    .await;
-                            } else if notif_outcome == CodexNotificationOutcome::TurnCompleted {
-                                let was_historical_recovery =
-                                    std::mem::take(&mut active_turn_is_historical_recovery);
-                                let replay_still_pending = reattach_router.has_pending_turns()
-                                    || (was_historical_recovery
-                                        && pending_frame_boundary
-                                            .is_some_and(|s| s < reattach_router.reattach_latest_seq()));
-                                pending_interrupt_on_turn_started = false;
-                                pending_turn_start_rpc_id = None;
-                                thread_observed_active_for_turn = false;
-                                pending_fallback_settlement = None;
-                                active_turn_message_ids.clear();
-                                reattach_guard.clear();
-                                deferred_open_segments.clear();
-                                if pending_synthetic_plan_gate.is_none()
-                                    && let Some(already) =
-                                        reattach_router.pop_ready_on_turn_end(pending_frame_boundary)
-                                {
-                                    active_turn_is_historical_recovery = false;
-                                    if suspended_live_turn
-                                        .as_ref()
-                                        .is_some_and(|s| s.client_turn_id == already.turn_id)
-                                        && let Some(suspended) = suspended_live_turn.take()
-                                    {
-                                        client_turn_id = Some(suspended.client_turn_id);
-                                        native_turn_id = suspended.native_turn_id;
-                                        active_turn_message_ids =
-                                            if !suspended.message_ids.is_empty() {
-                                                suspended.message_ids
-                                            } else {
-                                                already.message_ids
-                                            };
-                                        msg_accum = suspended.msg_accum;
-                                        thought_accum = suspended.thought_accum;
-                                        reattach_guard = suspended.reattach_guard;
-                                        deferred_open_segments = suspended.deferred_open_segments;
-                                    } else {
-                                        active_turn_message_ids = already.message_ids;
-                                        client_turn_id = Some(already.turn_id.clone());
-                                        hydrate_codex_turn_open_segments(
-                                            &mut msg_accum,
-                                            &mut reattach_guard,
-                                            &mut deferred_open_segments,
-                                            &already.turn_id,
-                                            boot_seq,
-                                            &mut historical_open_segments,
-                                        );
-                                        thought_accum.clear();
-                                    }
-                                    emit_turn_activated(
-                                        &evt_tx,
-                                        &already.turn_id,
-                                        already.message_id,
-                                    )
-                                    .await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: already.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &already.turn_id,
-                                        &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                } else if was_historical_recovery
-                                    && !reattach_router.has_pending_turns()
-                                    && let Some(suspended) = suspended_live_turn.take()
-                                {
-                                    client_turn_id = Some(suspended.client_turn_id.clone());
-                                    native_turn_id = suspended.native_turn_id;
-                                    active_turn_message_ids = suspended.message_ids;
-                                    msg_accum = suspended.msg_accum;
-                                    thought_accum = suspended.thought_accum;
-                                    reattach_guard = suspended.reattach_guard;
-                                    deferred_open_segments = suspended.deferred_open_segments;
-                                    emit_turn_activated(&evt_tx, &suspended.client_turn_id, None)
-                                        .await;
-                                } else if pending_synthetic_plan_gate.is_none()
-                                    && !replay_still_pending
-                                    && let Some(next_q) = pending_interrupt_replacement
-                                        .take()
-                                        .or_else(|| pending_human_steers.pop_front())
-                                        .or_else(|| queued_prompts.pop_front())
-                                {
-                                    active_turn_message_ids = next_q.message_ids;
-                                    if dispatch_codex_turn(
-                                        &cfg,
-                                        &thread_id,
-                                        &mode,
-                                        &mut had_plan_collaboration_mode,
-                                        &resolved_model,
-                                        current_effort,
-                                        current_fast_mode,
-                                        service_tier_explicitly_controlled,
-                                        &next_q.turn_id,
-                                        &next_q.prompt,
-                                        &mut next_id,
-                                        &mut rpc_registry,
-                                        &mut pending_turn_start_rpc_id,
-                                        &mut client_turn_id,
-                                        &mut msg_accum,
-                                        &mut thought_accum,
-                                        &shim,
-                                        &evt_tx,
-                                        next_q.message_id.clone(),
-                                        Some(next_q.message_id),
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        let dropped =
-                                            std::mem::take(&mut active_turn_message_ids);
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &next_q.turn_id,
-                                            &dropped,
-                                            AgentMessageDeliveryStatus::Dropped,
-                                            None,
-                                        )
-                                        .await;
-                                        emit_dropped_queued_prompts(
-                                            &evt_tx,
-                                            None,
-                                            &mut pending_human_steers,
-                                        )
-                                        .await;
-                                        emit_dropped_queued_prompts(
-                                            &evt_tx,
-                                            pending_interrupt_replacement.take(),
-                                            &mut queued_prompts,
-                                        )
-                                        .await;
-                                        break;
-                                    }
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &next_q.turn_id,
-                                        &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                }
-                            }
-                        } else if let Some(rid) = rpc_id
-                            && method.is_none()
-                        {
-                            let rpc_key = crate::driver::RpcId::Num(rid as i64).as_key();
-                            let is_known_control_resp = rpc_registry
-                                .consume_control_rpc(&rpc_key, pending_frame_boundary)
-                                .await;
-                            if !is_known_control_resp
-                                && pending_turn_start_rpc_id.is_none()
-                                && client_turn_id.is_none()
-                                && let Some(u) = uncertain_prompts.take_by_rpc_u64(rid)
-                            {
-                                seen_prompt_ids.record(u.message_id.as_deref());
-                                had_plan_collaboration_mode = u.codex_next_had_plan_collab;
-                                pending_turn_start_rpc_id = u.rpc_u64;
-                                client_turn_id = Some(u.turn_id.clone());
-                                active_turn_message_ids = u.message_ids;
-                                msg_accum.clear();
-                                thought_accum.clear();
-                                emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: u.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &u.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
-                            }
-                            let is_turn_start_resp = !is_known_control_resp
-                                && pending_turn_start_rpc_id.is_some()
-                                && pending_turn_start_rpc_id == Some(rid);
-                            if is_turn_start_resp {
-                                pending_turn_start_rpc_id = None;
-                                rpc_registry
-                                    .mark_rpc_resolved(&rpc_key, pending_frame_boundary)
-                                    .await;
-                            }
-                            if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
-                                let msg = err
-                                    .get("message")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Codex RPC error")
-                                    .to_string();
-                                if is_turn_start_resp {
-                                    let failed_tid = client_turn_id.take();
-                                    native_turn_id = None;
-                                    pending_interrupt_on_turn_started = false;
-                                    thread_observed_active_for_turn = false;
-                                    pending_fallback_settlement = None;
-                                    msg_accum.clear();
-                                    thought_accum.clear();
-                                    let dropped_ids = std::mem::take(&mut active_turn_message_ids);
-                                    if let Some(ref tid) = failed_tid {
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            tid,
-                                            &dropped_ids,
-                                            AgentMessageDeliveryStatus::Dropped,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    if pending_synthetic_plan_gate.is_none()
-                                        && let Some(next_q) = pending_interrupt_replacement
-                                            .take()
-                                            .or_else(|| pending_human_steers.pop_front())
-                                            .or_else(|| queued_prompts.pop_front())
-                                    {
-                                        active_turn_message_ids = next_q.message_ids;
-                                        if dispatch_codex_turn(
-                                            &cfg,
-                                            &thread_id,
-                                            &mode,
-                                            &mut had_plan_collaboration_mode,
-                                            &resolved_model,
-                                            current_effort,
-                                            current_fast_mode,
-                                            service_tier_explicitly_controlled,
-                                            &next_q.turn_id,
-                                            &next_q.prompt,
-                                            &mut next_id,
-                                            &mut rpc_registry,
-                                            &mut pending_turn_start_rpc_id,
-                                            &mut client_turn_id,
-                                            &mut msg_accum,
-                                            &mut thought_accum,
-                                            &shim,
-                                            &evt_tx,
-                                            next_q.message_id.clone(),
-                                            Some(next_q.message_id),
-                                        )
-                                        .await
-                                        .is_err()
-                                        {
-                                            let dropped =
-                                                std::mem::take(&mut active_turn_message_ids);
-                                            emit_prompt_delivery(
-                                                &evt_tx,
-                                                &next_q.turn_id,
-                                                &dropped,
-                                                AgentMessageDeliveryStatus::Dropped,
-                                                None,
-                                            )
-                                            .await;
-                                            emit_dropped_queued_prompts(
-                                                &evt_tx,
-                                                None,
-                                                &mut pending_human_steers,
-                                            )
-                                            .await;
-                                            emit_dropped_queued_prompts(
-                                                &evt_tx,
-                                                pending_interrupt_replacement.take(),
-                                                &mut queued_prompts,
-                                            )
-                                            .await;
-                                            break;
-                                        }
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &next_q.turn_id,
-                                            &active_turn_message_ids,
-                                            AgentMessageDeliveryStatus::Dispatched,
-                                            None,
-                                        )
-                                        .await;
-                                    } else {
-                                        let _ = evt_tx
-                                            .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                                                message: msg,
-                                                recoverable: true,
-                                            }))
-                                            .await;
-                                    }
-                                } else if !msg.contains("no active turn") {
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice {
-                                            level: "error".into(),
-                                            message: msg,
-                                        })
-                                        .await;
-                                }
-                            } else if is_turn_start_resp
-                                && native_turn_id.is_none()
-                                && let Some(tid) =
-                                    val.pointer("/result/turn/id").and_then(|v| v.as_str())
-                            {
-                                native_turn_id = Some(tid.to_string());
-                                thread_observed_active_for_turn = true;
-                                pending_fallback_settlement = None;
-                                if pending_interrupt_on_turn_started {
-                                    pending_interrupt_on_turn_started = false;
-                                    let _ = send_codex_control_rpc(
-                                        &shim,
-                                        &mut next_id,
-                                        &mut rpc_registry,
-                                        &evt_tx,
-                                        "turn/interrupt",
-                                        json!({
-                                            "threadId": thread_id,
-                                            "turnId": tid
-                                        }),
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                    }
-                    ShimFrame::Exited { code } => {
-                        let sub_term = if code.is_some_and(|c| c != 0) {
-                            ProviderSubagentStatus::Failed
-                        } else {
-                            ProviderSubagentStatus::Completed
-                        };
-                        collab_subagents.settle_all_running(sub_term, &evt_tx).await;
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
-                            .await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut queued_prompts,
-                        )
-                        .await;
-                        if let Some(ref tid) =
-                            client_turn_id.clone().or_else(|| native_turn_id.clone())
-                        {
-                            let active_ids = std::mem::take(&mut active_turn_message_ids);
-                            emit_prompt_delivery(
-                                &evt_tx,
-                                tid,
-                                &active_ids,
-                                AgentMessageDeliveryStatus::Dropped,
-                                None,
-                            )
-                            .await;
-                        }
-                        let _ = evt_tx.send(DriverEvent::Exited { code }).await;
-                        if let Some(seq) = pending_frame_boundary.take()
-                            && pending_attribution_frames
-                                .oldest_seq()
-                                .is_none_or(|min_seq| seq < min_seq)
-                        {
-                            cfg.shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
-                            emit_shim_frame_boundary(&evt_tx, seq).await;
-                        }
-                        break;
-                    }
-                    _ => {}
                 }
             }
         }
     }
+}
+
+async fn handle_codex_driver_command(state: &mut CodexActorState, cmd: DriverCommand) -> bool {
+    match cmd {
+        DriverCommand::SendPrompt {
+            turn_id,
+            mut prompt,
+            behavior,
+            origin,
+            message_ids,
+            message_id,
+            delivery_receipt,
+        } => {
+            if !state
+                .core
+                .check_send_prompt_entry(message_id.as_deref(), delivery_receipt.as_ref())
+            {
+                return true;
+            }
+            let has_pending_gates = state.has_open_gates();
+            let will_dispatch_immediately = state.native_turn_id.is_none()
+                && state.client_turn_id.is_none()
+                && (!has_pending_gates || matches!(behavior, ActiveTurnBehavior::Interrupt));
+            let will_steer_immediately = state.native_turn_id.is_some()
+                && matches!(behavior, ActiveTurnBehavior::Steer)
+                && !has_pending_gates;
+            if state.native_turn_id.is_none()
+                && state.client_turn_id.is_none()
+                && state.core.uncertain_prompts.has_new_turn()
+                && !state
+                    .core
+                    .uncertain_prompts
+                    .contains_message_id(message_id.as_deref())
+            {
+                let queue_blocking_tid =
+                    match state.core.resolve_pre_send_uncertain(&state.shim).await {
+                        UncertainPreSendResolution::Clear => None,
+                        UncertainPreSendResolution::PromoteDeliveredAndQueue(u) => {
+                            let tid = u.turn_id.clone();
+                            state.promote_uncertain_prompt(u).await;
+                            Some(tid)
+                        }
+                        UncertainPreSendResolution::StillInFlightQueueBehind {
+                            blocking_turn_id,
+                        } => Some(blocking_turn_id),
+                    };
+                if let Some(blocking_tid) = queue_blocking_tid {
+                    let priority = deferred_priority_for(behavior, origin);
+                    state
+                        .core
+                        .enqueue_prompt(
+                            &state.evt_tx,
+                            priority,
+                            QueuedDriverPrompt {
+                                turn_id,
+                                prompt,
+                                message_ids,
+                                message_id,
+                            },
+                            Some(blocking_tid),
+                            delivery_receipt.as_ref(),
+                            true,
+                        )
+                        .await;
+                    return true;
+                }
+            }
+            let priority = deferred_priority_for(behavior, origin);
+            if !will_dispatch_immediately && !will_steer_immediately {
+                state.core.seen_prompt_ids.record(message_id.as_deref());
+                if let Some(ref receipt) = delivery_receipt {
+                    receipt.acknowledge_deferred_in_queue(message_id.clone(), priority);
+                }
+            }
+            if state.inject_handoff_on_next_prompt {
+                state.inject_handoff_on_next_prompt = false;
+                if let Some(ctx) = state.pending_handoff_context.take()
+                    && !ctx.trim().is_empty()
+                    && !prompt.contains("[Prior Conversation Context in this Workspace]")
+                {
+                    prompt = format!("{ctx}\n\n{prompt}");
+                }
+            }
+            if let Some(active_nat_tid) = state.native_turn_id.clone() {
+                let blocking_tid = state
+                    .client_turn_id
+                    .clone()
+                    .or_else(|| Some(active_nat_tid.clone()));
+                match behavior {
+                    ActiveTurnBehavior::Steer if !has_pending_gates => {
+                        let input_items = build_codex_input_items_async(
+                            prompt,
+                            state.cfg.attachments_dir.clone(),
+                        )
+                        .await;
+                        let reused_req_id = message_id
+                            .as_deref()
+                            .and_then(|mid| state.core.uncertain_prompts.take_by_message_id(mid))
+                            .and_then(|u| u.rpc_u64);
+                        let mut next_i64 = state.next_id.max(1) as i64;
+                        let (alloc_id, steer_rpc_key) = match state
+                            .core
+                            .rpc_registry
+                            .allocate_or_reuse_control_rpc(
+                                &mut next_i64,
+                                reused_req_id.map(|id| id as i64),
+                                "turn/steer",
+                            )
+                            .await
+                        {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                let msg = format!(
+                                    "failed to persist Codex turn/steer RPC binding: {err}"
+                                );
+                                if let Some(ref receipt) = delivery_receipt {
+                                    receipt.reject_confirmed_unsent(msg.clone());
+                                }
+                                let _ = state
+                                    .evt_tx
+                                    .send(DriverEvent::Notice {
+                                        level: "error".into(),
+                                        message: msg,
+                                    })
+                                    .await;
+                                let target_tid =
+                                    state.client_turn_id.as_deref().unwrap_or(&active_nat_tid);
+                                emit_prompt_delivery(
+                                    &state.evt_tx,
+                                    target_tid,
+                                    &message_ids,
+                                    AgentMessageDeliveryStatus::Dropped,
+                                    None,
+                                )
+                                .await;
+                                return true;
+                            }
+                        };
+                        state.next_id = next_i64.max(1) as u64;
+                        let req_id = alloc_id.max(1) as u64;
+                        let steer = json!({
+                            "id": req_id,
+                            "method": "turn/steer",
+                            "params": {
+                                "threadId": state.thread_id,
+                                "expectedTurnId": active_nat_tid,
+                                "input": input_items
+                            }
+                        });
+                        let target_tid = state.client_turn_id.clone().unwrap_or(active_nat_tid);
+                        if let Err(err) = crate::driver::write_prompt_to_shim(
+                            &state.shim,
+                            steer.to_string(),
+                            message_id.clone(),
+                            Some(target_tid.clone()),
+                        )
+                        .await
+                        {
+                            if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                                state
+                                    .core
+                                    .uncertain_prompts
+                                    .record(UncertainPromptDispatch {
+                                        turn_id: target_tid.clone(),
+                                        message_id: message_id.clone(),
+                                        prompt: String::new(),
+                                        message_ids: message_ids.clone(),
+                                        rpc_key: None,
+                                        rpc_u64: Some(req_id),
+                                        is_mid_turn_inject: true,
+                                        codex_next_had_plan_collab: state
+                                            .had_plan_collaboration_mode,
+                                    });
+                            } else {
+                                state
+                                    .core
+                                    .rpc_registry
+                                    .rollback_control_rpc(&steer_rpc_key)
+                                    .await;
+                                emit_prompt_delivery(
+                                    &state.evt_tx,
+                                    &target_tid,
+                                    &message_ids,
+                                    AgentMessageDeliveryStatus::Dropped,
+                                    None,
+                                )
+                                .await;
+                            }
+                            if let Some(ref receipt) = delivery_receipt {
+                                crate::driver::reject_prompt_receipt_for_shim_err(receipt, &err);
+                            }
+                        } else {
+                            state.core.seen_prompt_ids.record(message_id.as_deref());
+                            if let Some(ref receipt) = delivery_receipt {
+                                receipt.acknowledge_without_activating(message_id.clone());
+                            }
+                            state
+                                .core
+                                .active_turn_message_ids
+                                .extend(message_ids.iter().cloned());
+                            emit_prompt_delivery(
+                                &state.evt_tx,
+                                &target_tid,
+                                &message_ids,
+                                AgentMessageDeliveryStatus::Dispatched,
+                                None,
+                            )
+                            .await;
+                        }
+                        return true;
+                    }
+                    ActiveTurnBehavior::Interrupt => {
+                        state.pending_synthetic_plan_gate = None;
+                        state.cancel_pending_gates().await;
+                        state.send_turn_interrupt(&active_nat_tid).await;
+                        state
+                            .core
+                            .enqueue_prompt(
+                                &state.evt_tx,
+                                DeferredPromptPriority::InterruptReplacement,
+                                QueuedDriverPrompt {
+                                    turn_id,
+                                    prompt,
+                                    message_ids,
+                                    message_id,
+                                },
+                                blocking_tid,
+                                None,
+                                false,
+                            )
+                            .await;
+                        return true;
+                    }
+                    _ => {
+                        state
+                            .core
+                            .enqueue_prompt(
+                                &state.evt_tx,
+                                priority,
+                                QueuedDriverPrompt {
+                                    turn_id,
+                                    prompt,
+                                    message_ids,
+                                    message_id,
+                                },
+                                blocking_tid,
+                                None,
+                                false,
+                            )
+                            .await;
+                        return true;
+                    }
+                }
+            } else if let Some(blocking_ctid) = state.client_turn_id.clone() {
+                if matches!(behavior, ActiveTurnBehavior::Interrupt) {
+                    state.pending_synthetic_plan_gate = None;
+                    state.cancel_pending_gates().await;
+                    state.pending_interrupt_on_turn_started = true;
+                }
+                state
+                    .core
+                    .enqueue_prompt(
+                        &state.evt_tx,
+                        priority,
+                        QueuedDriverPrompt {
+                            turn_id,
+                            prompt,
+                            message_ids,
+                            message_id,
+                        },
+                        Some(blocking_ctid),
+                        None,
+                        false,
+                    )
+                    .await;
+                return true;
+            } else if has_pending_gates {
+                if matches!(behavior, ActiveTurnBehavior::Interrupt) {
+                    state.pending_synthetic_plan_gate = None;
+                    state.cancel_pending_gates().await;
+                } else {
+                    state
+                        .core
+                        .enqueue_prompt(
+                            &state.evt_tx,
+                            priority,
+                            QueuedDriverPrompt {
+                                turn_id,
+                                prompt,
+                                message_ids,
+                                message_id,
+                            },
+                            None,
+                            None,
+                            false,
+                        )
+                        .await;
+                    return true;
+                }
+            }
+
+            let reused_rpc_id = message_id
+                .as_deref()
+                .and_then(|mid| state.core.uncertain_prompts.take_by_message_id(mid))
+                .and_then(|u| u.rpc_u64);
+            let mut attempted_rpc_id: Option<u64> = None;
+            let mut attempted_plan_collab = state.had_plan_collaboration_mode;
+            state.pending_interrupt_on_turn_started = false;
+            state.thread_observed_active_for_turn = false;
+            state.pending_fallback_settlement = None;
+            state.core.active_turn_message_ids = message_ids;
+            if let Err(err) = dispatch_codex_turn_inner(
+                &state.cfg,
+                &state.thread_id,
+                &state.mode,
+                &mut state.had_plan_collaboration_mode,
+                &state.resolved_model,
+                state.current_effort,
+                state.current_fast_mode,
+                state.service_tier_explicitly_controlled,
+                &turn_id,
+                &prompt,
+                &mut state.next_id,
+                &mut state.core.rpc_registry,
+                &mut state.pending_turn_start_rpc_id,
+                &mut state.client_turn_id,
+                &mut state.msg_accum,
+                &mut state.thought_accum,
+                &state.shim,
+                &state.evt_tx,
+                message_id.clone(),
+                None,
+                delivery_receipt.as_ref(),
+                reused_rpc_id,
+                Some(&mut attempted_rpc_id),
+                Some(&mut attempted_plan_collab),
+            )
+            .await
+            {
+                let dropped = std::mem::take(&mut state.core.active_turn_message_ids);
+                if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                    state
+                        .core
+                        .uncertain_prompts
+                        .record(UncertainPromptDispatch {
+                            turn_id: turn_id.clone(),
+                            message_id: message_id.clone(),
+                            prompt,
+                            message_ids: dropped.clone(),
+                            rpc_key: None,
+                            rpc_u64: attempted_rpc_id,
+                            is_mid_turn_inject: false,
+                            codex_next_had_plan_collab: attempted_plan_collab,
+                        });
+                }
+                if let Some(ref receipt) = delivery_receipt {
+                    crate::driver::reject_prompt_receipt_for_shim_err(receipt, &err);
+                }
+                if matches!(err, orbit_shim::ShimError::ChannelClosed) {
+                    emit_prompt_delivery(
+                        &state.evt_tx,
+                        &turn_id,
+                        &dropped,
+                        AgentMessageDeliveryStatus::Dropped,
+                        None,
+                    )
+                    .await;
+                    state.core.drop_queued_prompts(&state.evt_tx).await;
+                    return false;
+                }
+                return true;
+            }
+            state.core.seen_prompt_ids.record(message_id.as_deref());
+            emit_prompt_delivery(
+                &state.evt_tx,
+                &turn_id,
+                &state.core.active_turn_message_ids,
+                AgentMessageDeliveryStatus::Dispatched,
+                None,
+            )
+            .await;
+        }
+        DriverCommand::Interrupt => {
+            state.core.uncertain_prompts.clear();
+            state.core.drop_queued_prompts(&state.evt_tx).await;
+            let had_rpc_gates =
+                !state.pending_approvals.is_empty() || !state.pending_questions.is_empty();
+            state.cancel_pending_gates().await;
+            let had_synthetic_gate = state.pending_synthetic_plan_gate.take().is_some();
+            if let Some(nat_tid) = state.native_turn_id.clone() {
+                state.pending_interrupt_on_turn_started = false;
+                state.send_turn_interrupt(&nat_tid).await;
+            } else if state.client_turn_id.is_some() {
+                state.pending_interrupt_on_turn_started = true;
+            } else if had_synthetic_gate || had_rpc_gates {
+                let _ = state
+                    .evt_tx
+                    .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                    .await;
+            }
+        }
+        DriverCommand::InterruptAndDrainQueue => {
+            let had_rpc_gates =
+                !state.pending_approvals.is_empty() || !state.pending_questions.is_empty();
+            state.cancel_pending_gates().await;
+            let had_synthetic_gate = state.pending_synthetic_plan_gate.take().is_some();
+            if let Some(nat_tid) = state.native_turn_id.clone() {
+                state.pending_interrupt_on_turn_started = false;
+                state.send_turn_interrupt(&nat_tid).await;
+            } else if state.client_turn_id.is_some() {
+                state.pending_interrupt_on_turn_started = true;
+            } else if let Some(next_q) = state.core.pop_next_queued_prompt() {
+                if !state.dispatch_queued_turn(next_q, true).await {
+                    return false;
+                }
+            } else if had_synthetic_gate || had_rpc_gates {
+                let _ = state
+                    .evt_tx
+                    .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                    .await;
+            }
+        }
+        DriverCommand::SetMode {
+            mode: new_mode,
+            ack,
+        } => {
+            state.apply_settings(Some(new_mode), None, None, None, ack);
+        }
+        DriverCommand::SetConfig {
+            model,
+            effort,
+            fast_mode,
+            ack,
+        } => {
+            state.apply_settings(None, model, effort, fast_mode, ack);
+        }
+        DriverCommand::UpdateSettings {
+            mode: new_mode,
+            model,
+            effort,
+            fast_mode,
+            ack,
+        } => {
+            state.apply_settings(new_mode, model, effort, fast_mode, ack);
+        }
+        DriverCommand::ResolvePermission {
+            request_id,
+            decision,
+            delivery_receipt,
+        } => {
+            if let Some(app) = state.pending_approvals.remove(&request_id) {
+                let resp = json!({
+                    "id": app.rpc_id,
+                    "result": app.kind.response_result(decision.as_str())
+                });
+                let require_ack = delivery_receipt.is_some();
+                if let Err(err) = crate::driver::write_permission_response_to_shim(
+                    &state.shim,
+                    &request_id,
+                    decision.as_str(),
+                    resp.to_string(),
+                    require_ack,
+                )
+                .await
+                {
+                    state.pending_approvals.insert(request_id.clone(), app);
+                    if let Some(receipt) = delivery_receipt {
+                        receipt.confirm_err(format!(
+                            "failed to write Codex permission response to child stdin: {err}"
+                        ));
+                    }
+                } else {
+                    state.core.resolved_perms.record(
+                        app.rpc_id.to_string(),
+                        app.source_shim_seq,
+                        request_id.clone(),
+                    );
+                    if let Some(receipt) = delivery_receipt {
+                        receipt.confirm_ok();
+                    }
+                    state.emit_post_gate_status().await;
+                }
+            } else if state.pending_synthetic_plan_gate.as_deref() == Some(request_id.as_str()) {
+                state.pending_synthetic_plan_gate = None;
+                if let Some(receipt) = delivery_receipt {
+                    receipt.confirm_ok();
+                }
+                state.emit_post_gate_status().await;
+            } else if let Some(receipt) = delivery_receipt {
+                receipt.confirm_err(format!(
+                    "permission request `{request_id}` not found in attached Codex driver"
+                ));
+            }
+        }
+        DriverCommand::ResolvePlanApproval {
+            request_id,
+            action,
+            edited_plan_markdown,
+            target_mode,
+            delivery_receipt,
+            ..
+        } => {
+            let has_rpc_app = state.pending_approvals.contains_key(&request_id);
+            let is_synthetic =
+                state.pending_synthetic_plan_gate.as_deref() == Some(request_id.as_str());
+            if !has_rpc_app && !is_synthetic {
+                if let Some(r) = delivery_receipt {
+                    r.confirm_err(format!(
+                        "plan approval `{request_id}` not found in attached Codex driver"
+                    ));
+                }
+                return true;
+            }
+            if let Some(app) = state.pending_approvals.get(&request_id) {
+                let has_edits = edited_plan_markdown
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let wire_dec = match action {
+                    orbit_protocol::PlanApprovalAction::ApproveAndBuild if !has_edits => "accept",
+                    _ => "decline",
+                };
+                let resp = json!({
+                    "id": app.rpc_id,
+                    "result": { "decision": wire_dec }
+                });
+                if state.shim.write_stdin_line(resp.to_string()).await.is_err() {
+                    if let Some(r) = delivery_receipt {
+                        r.confirm_err("Codex shim stdin closed while sending plan approval");
+                    }
+                    return true;
+                }
+                state.pending_approvals.remove(&request_id);
+                if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
+                    if matches!(state.mode, SessionMode::Plan) {
+                        state.had_plan_collaboration_mode = true;
+                    }
+                    state.mode = target_mode;
+                }
+                if let Some(r) = delivery_receipt {
+                    r.confirm_ok();
+                }
+                state.emit_post_gate_status().await;
+            } else if is_synthetic {
+                state.pending_synthetic_plan_gate = None;
+                if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
+                    if matches!(state.mode, SessionMode::Plan) {
+                        state.had_plan_collaboration_mode = true;
+                    }
+                    state.mode = target_mode;
+                }
+                if let Some(r) = delivery_receipt {
+                    r.confirm_ok();
+                }
+                if matches!(action, orbit_protocol::PlanApprovalAction::Dismiss) {
+                    if state.pending_approvals.is_empty()
+                        && state.pending_questions.is_empty()
+                        && let Some(next_q) = state.core.pop_next_queued_prompt()
+                    {
+                        if !state.dispatch_queued_turn(next_q, true).await {
+                            return false;
+                        }
+                    } else {
+                        state.emit_post_gate_status().await;
+                    }
+                }
+            }
+        }
+        DriverCommand::AnswerQuestion {
+            request_id,
+            answers,
+        } => {
+            if let Some(pq) = state.pending_questions.remove(&request_id) {
+                let mut ans_map = serde_json::Map::new();
+                for (idx, qid) in pq.question_ids.iter().enumerate() {
+                    let selected = answers.get(idx).cloned().unwrap_or_default();
+                    ans_map.insert(qid.clone(), json!({ "answers": selected }));
+                }
+                let resp = json!({
+                    "id": pq.rpc_id,
+                    "result": { "answers": ans_map }
+                });
+                let _ = state.shim.write_stdin_line(resp.to_string()).await;
+                state.emit_post_gate_status().await;
+            }
+        }
+        DriverCommand::ConfirmUncertainPrompt {
+            turn_id,
+            message_id,
+            dispatched_after_seq,
+            receipt,
+        } => {
+            let active_fallback = state.active_turn_id_owned();
+            match state
+                .core
+                .begin_confirm_uncertain_prompt(
+                    &state.shim,
+                    &state.evt_tx,
+                    &turn_id,
+                    &message_id,
+                    dispatched_after_seq,
+                    active_fallback.as_deref(),
+                    receipt,
+                )
+                .await
+            {
+                ConfirmUncertainStep::Done => {}
+                ConfirmUncertainStep::FatalExit => return false,
+                ConfirmUncertainStep::PromoteAndFinish { dispatch, receipt } => {
+                    state.promote_uncertain_prompt(dispatch).await;
+                    if !state
+                        .core
+                        .finish_confirm_uncertain_prompt(receipt, &state.evt_tx)
+                        .await
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        DriverCommand::QueryWriteStatus { keys, receipt } => {
+            handle_query_write_status(&state.shim, &keys, receipt).await;
+        }
+        DriverCommand::Shutdown => {
+            let _ = state.shim.kill().await;
+            return false;
+        }
+    }
+    true
+}
+
+async fn handle_codex_shim_step(
+    state: &mut CodexActorState,
+    raw_maybe_frame: Option<ShimFrame>,
+    reattach_ready_before_rx: bool,
+) -> bool {
+    let maybe_frame = match state
+        .core
+        .resolve_next_shim_frame(
+            &state.shim,
+            reattach_ready_before_rx,
+            raw_maybe_frame,
+            &state.evt_tx,
+        )
+        .await
+    {
+        NextShimFrameAction::Frame(f) => Some(f),
+        NextShimFrameAction::Skip => return true,
+        NextShimFrameAction::Eof => None,
+        NextShimFrameAction::FatalFailClosed => return false,
+    };
+    let Some(frame) = maybe_frame else {
+        match state.core.step_eof_pending_attribution(&state.shim).await {
+            EofAttributionStep::ContinueReplay { promote } => {
+                if let Some(u) = promote {
+                    state.promote_uncertain_prompt(u).await;
+                }
+                return true;
+            }
+            EofAttributionStep::ProceedExit {
+                promote_before_drop,
+            } => {
+                if let Some(u) = promote_before_drop {
+                    state.promote_uncertain_prompt(u).await;
+                }
+                state
+                    .collab_subagents
+                    .settle_all_running(ProviderSubagentStatus::Failed, &state.evt_tx)
+                    .await;
+                let active_tid = state.active_turn_id_owned();
+                state
+                    .core
+                    .drop_all_pending_and_active_prompts(active_tid.as_deref(), &state.evt_tx)
+                    .await;
+                return false;
+            }
+        }
+    };
+    let frame = match state
+        .core
+        .step_frame_pending_attribution(&state.shim, frame, &state.evt_tx)
+        .await
+    {
+        FrameAttributionStep::Proceed(f) => f,
+        FrameAttributionStep::HandledContinue => return true,
+        FrameAttributionStep::FatalExit => return false,
+        FrameAttributionStep::PromoteAndDrain { dispatch, frame } => {
+            state.promote_uncertain_prompt(dispatch).await;
+            return state
+                .core
+                .drain_pending_attribution("frame", Some(frame), None, &state.evt_tx)
+                .await;
+        }
+    };
+    let frame_seq = frame.seq();
+    if !matches!(frame, ShimFrame::StdoutLine { .. }) {
+        state
+            .core
+            .begin_frame_boundary(frame_seq, &state.evt_tx)
+            .await;
+    }
+    match frame {
+        ShimFrame::StdoutLine { line, .. } => {
+            handle_codex_stdout_line(state, line, frame_seq).await
+        }
+        ShimFrame::Exited { code } => {
+            let sub_term = if code.is_some_and(|c| c != 0) {
+                ProviderSubagentStatus::Failed
+            } else {
+                ProviderSubagentStatus::Completed
+            };
+            state
+                .collab_subagents
+                .settle_all_running(sub_term, &state.evt_tx)
+                .await;
+            let active_tid = state.active_turn_id_owned();
+            state
+                .core
+                .drop_all_pending_and_active_prompts(active_tid.as_deref(), &state.evt_tx)
+                .await;
+            let _ = state.evt_tx.send(DriverEvent::Exited { code }).await;
+            state.core.flush_frame_boundary_if_safe(&state.evt_tx).await;
+            false
+        }
+        _ => true,
+    }
+}
+
+async fn handle_codex_stdout_line(
+    state: &mut CodexActorState,
+    mut line: String,
+    frame_seq: Option<u64>,
+) -> bool {
+    let parsed_pre = serde_json::from_str::<Value>(&line).ok();
+    if state.client_turn_id.is_none()
+        && state.native_turn_id.is_none()
+        && state.core.uncertain_prompts.has_new_turn()
+        && let Some(ref val_pre) = parsed_pre
+    {
+        let rpc_id_pre = val_pre.get("id").and_then(|v| v.as_u64());
+        let method_pre = val_pre.get("method").and_then(|v| v.as_str());
+        let needs_frame_attr = (rpc_id_pre.is_some() && method_pre.is_some())
+            || (rpc_id_pre.is_none()
+                && method_pre.is_some_and(|m| m.starts_with("turn/") || m.starts_with("item/")));
+        if needs_frame_attr {
+            match state
+                .core
+                .resolve_frame_uncertain_prompt(&state.shim, &state.evt_tx, frame_seq, line)
+                .await
+            {
+                FrameUncertainStep::DeferredContinue => return true,
+                FrameUncertainStep::FatalExit => return false,
+                FrameUncertainStep::Promote {
+                    dispatch,
+                    line: restored,
+                } => {
+                    line = restored;
+                    state.promote_uncertain_prompt(dispatch).await;
+                }
+                FrameUncertainStep::Proceed(restored) => {
+                    line = restored;
+                }
+            }
+        }
+    }
+    let _ = line;
+    state
+        .core
+        .begin_frame_boundary(frame_seq, &state.evt_tx)
+        .await;
+    if let Some(switched) = state.core.reattach_router.take_turn_for_frame(
+        state.core.pending_frame_boundary,
+        state.client_turn_id.as_deref(),
+    ) {
+        let already = switched.prompt;
+        if switched.historical_recovery {
+            if !state.core.active_turn_is_historical_recovery
+                && let Some(live_tid) = state.client_turn_id.take()
+            {
+                state.suspended_live_turn = Some(SuspendedCodexLiveTurn {
+                    client_turn_id: live_tid,
+                    native_turn_id: state.native_turn_id.take(),
+                    message_ids: std::mem::take(&mut state.core.active_turn_message_ids),
+                    msg_accum: std::mem::take(&mut state.msg_accum),
+                    thought_accum: std::mem::take(&mut state.thought_accum),
+                    reattach_guard: std::mem::take(&mut state.reattach_guard),
+                    deferred_open_segments: std::mem::take(&mut state.deferred_open_segments),
+                });
+            }
+            state.pending_interrupt_on_turn_started = false;
+            state.core.active_turn_is_historical_recovery = true;
+            state.core.active_turn_message_ids = already.message_ids;
+            state.client_turn_id = Some(already.turn_id.clone());
+            hydrate_codex_turn_open_segments(
+                &mut state.msg_accum,
+                &mut state.reattach_guard,
+                &mut state.deferred_open_segments,
+                &already.turn_id,
+                state.core.boot_seq,
+                &mut state.core.historical_open_segments,
+            );
+            state.thought_accum.clear();
+            emit_turn_activated(&state.evt_tx, &already.turn_id, already.message_id).await;
+        } else {
+            state.activate_already_dispatched_turn(already).await;
+        }
+    }
+    let Some(val) = parsed_pre else {
+        return true;
+    };
+    let raw_rpc_id = val
+        .get("id")
+        .filter(|v| v.is_number() || v.is_string())
+        .cloned();
+    let rpc_id = raw_rpc_id.as_ref().and_then(Value::as_u64);
+    let method = val.get("method").and_then(|v| v.as_str());
+
+    if let (Some(id_val), Some(m)) = (raw_rpc_id, method) {
+        state.pending_fallback_settlement = None;
+        handle_codex_server_request(
+            &id_val,
+            m,
+            &val["params"],
+            &state.mode,
+            &state.client_turn_id,
+            state.core.pending_frame_boundary,
+            &state.core.tool_cache,
+            &state.shim,
+            &mut state.pending_approvals,
+            &mut state.pending_questions,
+            &mut state.pending_gate_order,
+            &state.core.resolved_perms,
+            &state.evt_tx,
+        )
+        .await;
+    } else if rpc_id.is_none()
+        && val.get("id").is_none_or(Value::is_null)
+        && let Some(m) = method
+    {
+        if m == "serverRequest/resolved"
+            && codex_notification_matches_thread(&val["params"], &state.thread_id)
+            && let Some(req_rpc_id) = val["params"]
+                .get("requestId")
+                .or_else(|| val["params"].get("request_id"))
+                .filter(|v| v.is_number() || v.is_string())
+        {
+            let before_a = state.pending_approvals.len();
+            let before_q = state.pending_questions.len();
+            state
+                .pending_approvals
+                .retain(|_, app| &app.rpc_id != req_rpc_id);
+            state
+                .pending_questions
+                .retain(|_, pq| &pq.rpc_id != req_rpc_id);
+            if state.pending_approvals.len() != before_a
+                || state.pending_questions.len() != before_q
+            {
+                state.emit_post_gate_status().await;
+            }
+            return true;
+        }
+        if m == "turn/completed"
+            && codex_notification_matches_thread(&val["params"], &state.thread_id)
+        {
+            if !state.core.active_turn_is_historical_recovery {
+                state.cancel_pending_gates().await;
+            }
+            let tid = state.active_turn_id_owned();
+            state
+                .core
+                .emit_settled_active_turn(tid.as_deref(), &state.evt_tx)
+                .await;
+        }
+        let has_open_gates = state.has_open_gates();
+        let notif_outcome = handle_codex_notification(
+            &state.cfg.agent_id,
+            &state.thread_id,
+            m,
+            &val["params"],
+            &state.mode,
+            state.core.active_turn_is_historical_recovery,
+            has_open_gates,
+            state.core.pending_frame_boundary,
+            &mut state.native_turn_id,
+            &mut state.client_turn_id,
+            &mut state.thread_observed_active_for_turn,
+            &mut state.pending_fallback_settlement,
+            &mut state.collab_subagents,
+            &mut state.msg_accum,
+            &mut state.thought_accum,
+            &mut state.reattach_guard,
+            &mut state.deferred_open_segments,
+            &mut state.core.tool_cache,
+            &mut state.pending_proposed_plan,
+            &mut state.pending_synthetic_plan_gate,
+            &mut state.pending_gate_order,
+            &mut state.usage_tracker,
+            &state.evt_tx,
+        )
+        .await;
+        if m == "turn/started"
+            && codex_notification_matches_thread(&val["params"], &state.thread_id)
+            && state.pending_interrupt_on_turn_started
+            && let Some(nat_tid) = state.native_turn_id.clone()
+        {
+            state.pending_interrupt_on_turn_started = false;
+            state.send_turn_interrupt(&nat_tid).await;
+        }
+        if notif_outcome == CodexNotificationOutcome::ThreadClosed {
+            if !state.core.active_turn_is_historical_recovery {
+                state.cancel_pending_gates().await;
+            }
+            let tid = state.active_turn_id_owned();
+            state
+                .core
+                .emit_settled_active_turn(tid.as_deref(), &state.evt_tx)
+                .await;
+            state.native_turn_id = None;
+            state.client_turn_id = None;
+            state.pending_turn_start_rpc_id = None;
+            state.pending_interrupt_on_turn_started = false;
+            state.thread_observed_active_for_turn = false;
+            state.pending_fallback_settlement = None;
+            state.core.drop_queued_prompts(&state.evt_tx).await;
+            let _ = state
+                .evt_tx
+                .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                    message: "Codex thread closed unexpectedly".into(),
+                    recoverable: true,
+                }))
+                .await;
+        } else if notif_outcome == CodexNotificationOutcome::TurnCompleted {
+            let was_historical_recovery =
+                std::mem::take(&mut state.core.active_turn_is_historical_recovery);
+            let replay_still_pending = state.core.is_replay_still_pending(was_historical_recovery);
+            state.pending_interrupt_on_turn_started = false;
+            state.pending_turn_start_rpc_id = None;
+            state.thread_observed_active_for_turn = false;
+            state.pending_fallback_settlement = None;
+            state.core.active_turn_message_ids.clear();
+            state.reattach_guard.clear();
+            state.deferred_open_segments.clear();
+            if state.pending_synthetic_plan_gate.is_none()
+                && let Some(already) = state
+                    .core
+                    .reattach_router
+                    .pop_ready_on_turn_end(state.core.pending_frame_boundary)
+            {
+                state.activate_already_dispatched_turn(already).await;
+            } else if was_historical_recovery
+                && !state.core.reattach_router.has_pending_turns()
+                && let Some(suspended) = state.suspended_live_turn.take()
+            {
+                state.restore_suspended_live_turn(suspended).await;
+            } else if state.pending_synthetic_plan_gate.is_none()
+                && !replay_still_pending
+                && let Some(next_q) = state.core.pop_next_queued_prompt()
+                && !state.dispatch_queued_turn(next_q, true).await
+            {
+                return false;
+            }
+        }
+    } else if let Some(rid) = rpc_id
+        && method.is_none()
+    {
+        let rpc_key = crate::driver::RpcId::Num(rid as i64).as_key();
+        let is_known_control_resp = state
+            .core
+            .rpc_registry
+            .consume_control_rpc(&rpc_key, state.core.pending_frame_boundary)
+            .await;
+        if !is_known_control_resp
+            && state.pending_turn_start_rpc_id.is_none()
+            && state.client_turn_id.is_none()
+            && let Some(u) = state.core.uncertain_prompts.take_by_rpc_u64(rid)
+        {
+            state.promote_uncertain_prompt(u).await;
+        }
+        let is_turn_start_resp = !is_known_control_resp
+            && state.pending_turn_start_rpc_id.is_some()
+            && state.pending_turn_start_rpc_id == Some(rid);
+        if is_turn_start_resp {
+            state.pending_turn_start_rpc_id = None;
+            state
+                .core
+                .rpc_registry
+                .mark_rpc_resolved(&rpc_key, state.core.pending_frame_boundary)
+                .await;
+        }
+        if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+            let msg = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Codex RPC error")
+                .to_string();
+            if is_turn_start_resp {
+                let failed_tid = state.client_turn_id.take();
+                state.native_turn_id = None;
+                state.pending_interrupt_on_turn_started = false;
+                state.thread_observed_active_for_turn = false;
+                state.pending_fallback_settlement = None;
+                state.msg_accum.clear();
+                state.thought_accum.clear();
+                let dropped_ids = std::mem::take(&mut state.core.active_turn_message_ids);
+                if let Some(ref tid) = failed_tid {
+                    emit_prompt_delivery(
+                        &state.evt_tx,
+                        tid,
+                        &dropped_ids,
+                        AgentMessageDeliveryStatus::Dropped,
+                        None,
+                    )
+                    .await;
+                }
+                if state.pending_synthetic_plan_gate.is_none()
+                    && let Some(next_q) = state.core.pop_next_queued_prompt()
+                {
+                    if !state.dispatch_queued_turn(next_q, true).await {
+                        return false;
+                    }
+                } else {
+                    let _ = state
+                        .evt_tx
+                        .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                            message: msg,
+                            recoverable: true,
+                        }))
+                        .await;
+                }
+            } else if !msg.contains("no active turn") {
+                let _ = state
+                    .evt_tx
+                    .send(DriverEvent::Notice {
+                        level: "error".into(),
+                        message: msg,
+                    })
+                    .await;
+            }
+        } else if is_turn_start_resp
+            && state.native_turn_id.is_none()
+            && let Some(tid) = val.pointer("/result/turn/id").and_then(|v| v.as_str())
+        {
+            state.native_turn_id = Some(tid.to_string());
+            state.thread_observed_active_for_turn = true;
+            state.pending_fallback_settlement = None;
+            if state.pending_interrupt_on_turn_started {
+                state.pending_interrupt_on_turn_started = false;
+                state.send_turn_interrupt(tid).await;
+            }
+        }
+    }
+    true
 }
 
 async fn wait_codex_id_response(

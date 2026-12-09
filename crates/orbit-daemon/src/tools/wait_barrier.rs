@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use orbit_protocol::{
-    AgentMessageDeliveryStatus, AgentStatus, AgentSummary, PendingPermissionSummary,
+    AgentMessageDeliveryStatus, AgentStatus, AgentSummary, PendingPermissionSummary, TimelineEvent,
     TimelinePayload, WireMessage,
 };
 use serde_json::{Value, json};
@@ -60,38 +60,29 @@ pub(super) struct WaitBarrierOptions {
 
 impl WaitBarrierOptions {
     pub(super) fn from_args(args: &Value, default_suppress: bool) -> anyhow::Result<Self> {
-        let wait_mode = WaitMode::parse(opt_str(args, "wait_mode").as_deref())?;
-        let timeout_secs = args
-            .get("timeout_seconds")
-            .and_then(Value::as_u64)
-            .unwrap_or(120)
-            .clamp(1, 300);
-        let break_on_permission = args
-            .get("break_on_permission")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let suppress_finish_notifications = args
-            .get("suppress_finish_notifications")
-            .and_then(Value::as_bool)
-            .unwrap_or(default_suppress);
-        let max_response_chars = args
-            .get("max_response_chars")
-            .and_then(Value::as_u64)
-            .unwrap_or(4000)
-            .clamp(200, 16_000) as usize;
         Ok(Self {
-            wait_mode,
-            timeout: Duration::from_secs(timeout_secs),
-            break_on_permission,
-            suppress_finish_notifications,
-            max_response_chars,
+            wait_mode: WaitMode::parse(opt_str(args, "wait_mode").as_deref())?,
+            timeout: Duration::from_secs(
+                opt_u64(args, "timeout_seconds")
+                    .unwrap_or(120)
+                    .clamp(1, 300),
+            ),
+            break_on_permission: bool_or(args, "break_on_permission", true),
+            suppress_finish_notifications: bool_or(
+                args,
+                "suppress_finish_notifications",
+                default_suppress,
+            ),
+            max_response_chars: opt_u64(args, "max_response_chars")
+                .unwrap_or(4000)
+                .clamp(200, 16_000) as usize,
         })
     }
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct WaitSettledResult {
-    pub(super) agent_id: String,
+struct WaitSettledResult {
+    agent_id: String,
     host_id: String,
     title: Option<String>,
     outcome: &'static str,
@@ -112,20 +103,15 @@ impl WaitSettledResult {
 
     fn to_json(&self) -> Value {
         json!({
-            "agent_id": self.agent_id,
-            "host_id": self.host_id,
-            "title": self.title,
-            "outcome": self.outcome,
-            "status": self.status,
-            "error": self.error,
-            "last_assistant_message": self.last_assistant_message,
-            "truncated": self.truncated,
+            "agent_id": self.agent_id, "host_id": self.host_id, "title": self.title,
+            "outcome": self.outcome, "status": self.status, "error": self.error,
+            "last_assistant_message": self.last_assistant_message, "truncated": self.truncated,
             "pending_permissions": self.pending_permissions,
         })
     }
 }
 
-pub(super) struct WaitTargetState {
+struct WaitTargetState {
     spec: WaitTargetSpec,
     saw_active: bool,
     existed_at_start: bool,
@@ -133,7 +119,7 @@ pub(super) struct WaitTargetState {
     settled: Option<WaitSettledResult>,
 }
 
-pub(super) fn clip_wait_response(raw: Option<String>, max_chars: usize) -> (Option<String>, bool) {
+fn clip_wait_response(raw: Option<String>, max_chars: usize) -> (Option<String>, bool) {
     let Some(text) = raw else {
         return (None, false);
     };
@@ -144,10 +130,10 @@ pub(super) fn clip_wait_response(raw: Option<String>, max_chars: usize) -> (Opti
     let total = trimmed.chars().count();
     if total > max_chars {
         let head: String = trimmed.chars().take(max_chars).collect();
-        let omitted = total - max_chars;
         (
             Some(format!(
-                "{head}\n[truncated {omitted} chars; use get_agent_activity for full response]"
+                "{head}\n[truncated {} chars; use get_agent_activity for full response]",
+                total - max_chars
             )),
             true,
         )
@@ -156,8 +142,8 @@ pub(super) fn clip_wait_response(raw: Option<String>, max_chars: usize) -> (Opti
     }
 }
 
-pub(super) fn timeline_ready_for_wait(
-    events: &[orbit_protocol::TimelineEvent],
+fn timeline_ready_for_wait(
+    events: &[TimelineEvent],
     min_settled_seq: Option<u64>,
     saw_active: bool,
 ) -> bool {
@@ -181,19 +167,17 @@ pub(super) fn timeline_ready_for_wait(
         } => Some(e.seq),
         _ => None,
     });
-    if let Some(base_seq) = min_settled_seq {
-        let completed_after_base =
-            last_reply_seq.is_some_and(|r| r > base_seq && last_prompt_seq.is_none_or(|p| r > p));
-        let active_after_base = saw_active && last_prompt_seq.is_some_and(|p| p > base_seq);
-        completed_after_base || active_after_base
+    if let Some(base) = min_settled_seq {
+        let completed =
+            last_reply_seq.is_some_and(|r| r > base && last_prompt_seq.is_none_or(|p| r > p));
+        let active = saw_active && last_prompt_seq.is_some_and(|p| p > base);
+        completed || active
     } else {
         saw_active || crate::finish_subscriptions::timeline_has_completed_latest_turn(events)
     }
 }
 
-pub(super) fn latest_non_streaming_assistant_text(
-    events: &[orbit_protocol::TimelineEvent],
-) -> Option<String> {
+fn latest_non_streaming_assistant_text(events: &[TimelineEvent]) -> Option<String> {
     events.iter().rev().find_map(|e| match &e.payload {
         TimelinePayload::AssistantMessage {
             streaming: false,
@@ -220,33 +204,14 @@ pub(super) async fn fetch_remote_agent_summary(
     remote_host_id: &str,
     agent_id: &str,
 ) -> anyhow::Result<AgentSummary> {
-    let req_id = Uuid::new_v4();
-    let resp = send_scoped_peer_rpc(
-        rt,
-        mesh_id,
-        remote_host_id,
-        req_id,
-        WireMessage::ListAgents {
-            request_id: req_id,
-            workspace_id: None,
-            include_archived: true,
-            include_background: true,
-            parent_agent_id: None,
-        },
-        Duration::from_secs(15),
-    )
-    .await?;
-    match resp {
-        WireMessage::AgentsSnapshot { agents, .. } => agents
-            .into_iter()
-            .find(|a| a.agent_id == agent_id)
-            .ok_or_else(|| anyhow::anyhow!("remote agent `{agent_id}` not found")),
-        WireMessage::RpcError { message, .. } => anyhow::bail!("{message}"),
-        _ => anyhow::bail!("unexpected remote response to ListAgents"),
-    }
+    fetch_remote_agents(rt, mesh_id, remote_host_id, true, 15)
+        .await?
+        .into_iter()
+        .find(|a| a.agent_id == agent_id)
+        .ok_or_else(|| anyhow::anyhow!("remote agent `{agent_id}` not found"))
 }
 
-pub(super) async fn local_child_has_pending_async_work(
+async fn local_child_has_pending_async_work(
     rt: &Arc<DaemonRuntime>,
     caller_agent_id: Option<&str>,
     ag: &AgentSummary,
@@ -256,479 +221,369 @@ pub(super) async fn local_child_has_pending_async_work(
     {
         return false;
     }
-    let aid = ag.agent_id.clone();
-    let status = ag.status.clone();
-    let excluded_caller = caller_agent_id.map(ToOwned::to_owned);
-    let self_host_id = rt.host_info.host_id.clone();
-    let grace_ids = rt.orchestrator.active_deferred_grace_ids();
+    let (aid, status, excluded, self_host, grace) = (
+        ag.agent_id.clone(),
+        ag.status.clone(),
+        caller_agent_id.map(ToOwned::to_owned),
+        rt.host_info.host_id.clone(),
+        rt.orchestrator.active_deferred_grace_ids(),
+    );
     rt.orchestrator
         .with_store(move |s| {
             AgentOrchestrator::agent_has_non_cyclic_pending_async_work_excluding(
                 s,
                 &aid,
                 &status,
-                Some(&grace_ids),
-                excluded_caller.as_deref(),
-                Some(&self_host_id),
+                Some(&grace),
+                excluded.as_deref(),
+                Some(&self_host),
             )
         })
         .await
         .unwrap_or(false)
 }
 
-pub(super) async fn fetch_local_permissions_with_retry(
-    rt: &Arc<DaemonRuntime>,
-    agent_id: &str,
-    request_id: &str,
-    deadline: Instant,
-) -> Vec<PendingPermissionSummary> {
-    for attempt in 0..6u32 {
-        let perms = rt
-            .orchestrator
-            .list_pending_permissions(Some(agent_id))
-            .await;
-        if perms.iter().any(|p| p.request_id == request_id) || attempt == 5 {
-            return perms;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return perms;
-        }
-        let sleep_dur = Duration::from_millis(100).min(deadline - now);
-        tokio::time::sleep(sleep_dur).await;
-    }
-    Vec::new()
-}
-
-pub(super) async fn fetch_remote_permissions_with_retry(
-    rt: &Arc<DaemonRuntime>,
-    mesh_id: Option<&str>,
-    remote_host_id: &str,
-    agent_id: &str,
-    request_id: &str,
-    deadline: Instant,
-) -> Vec<PendingPermissionSummary> {
-    for attempt in 0..6u32 {
-        let req_id = Uuid::new_v4();
-        let resp = send_scoped_peer_rpc(
-            rt,
-            mesh_id,
-            remote_host_id,
-            req_id,
-            WireMessage::ListPendingPermissions {
-                request_id: req_id,
-                agent_id: Some(agent_id.to_string()),
-            },
-            Duration::from_secs(10),
-        )
-        .await;
-        match resp {
-            Ok(WireMessage::PendingPermissionsSnapshot { permissions, .. }) => {
-                if permissions.iter().any(|p| p.request_id == request_id) || attempt == 5 {
-                    return permissions;
-                }
-            }
-            _ => return Vec::new(),
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Vec::new();
-        }
-        let sleep_dur = Duration::from_millis(100).min(deadline - now);
-        tokio::time::sleep(sleep_dur).await;
-    }
-    Vec::new()
-}
-
-pub(super) async fn fetch_remote_timeline_tail(
+async fn fetch_remote_timeline_tail(
     rt: &Arc<DaemonRuntime>,
     mesh_id: Option<&str>,
     remote_host_id: &str,
     agent_id: &str,
     tail_limit: u32,
-) -> anyhow::Result<Vec<orbit_protocol::TimelineEvent>> {
-    let req_id = Uuid::new_v4();
-    let resp = send_scoped_peer_rpc(
+) -> anyhow::Result<Vec<TimelineEvent>> {
+    let request_id = Uuid::new_v4();
+    match send_scoped_peer_rpc(
         rt,
         mesh_id,
         remote_host_id,
-        req_id,
+        request_id,
         WireMessage::SubscribeTimeline {
-            request_id: req_id,
+            request_id,
             agent_id: agent_id.to_string(),
             since_seq: 0,
             tail_limit: Some(tail_limit),
         },
         Duration::from_secs(15),
     )
-    .await?;
-    match resp {
+    .await?
+    {
         WireMessage::TimelineCatchup { events, .. } => Ok(events),
         WireMessage::RpcError { message, .. } => anyhow::bail!("{message}"),
-        _ => anyhow::bail!("unexpected remote response to SubscribeTimeline"),
+        _ => anyhow::bail!("unexpected remote reply to SubscribeTimeline"),
     }
 }
 
-pub(super) async fn evaluate_local_wait_target(
-    rt: &Arc<DaemonRuntime>,
-    caller_agent_id: Option<&str>,
-    state: &mut WaitTargetState,
-    opts: &WaitBarrierOptions,
-    deadline: Instant,
-    is_initial: bool,
-    final_snapshot: bool,
-) -> bool {
-    let aid = state.spec.agent_id.clone();
-    let host_id = rt.host_info.host_id.clone();
-    let ag_opt = rt.store.get_agent(&aid).ok().flatten();
-    let Some(ag) = ag_opt else {
-        let outcome = if state.disappeared || (!is_initial && state.existed_at_start) {
-            "deleted"
-        } else {
-            "not_found"
-        };
-        if !final_snapshot || state.settled.is_none() {
-            state.settled = Some(WaitSettledResult {
-                agent_id: aid,
-                host_id,
-                title: None,
-                outcome,
-                status: None,
-                error: None,
-                last_assistant_message: None,
-                truncated: false,
-                pending_permissions: Vec::new(),
-            });
-        }
-        return false;
-    };
-    if is_initial {
-        state.existed_at_start = true;
-    }
-
-    if ag.archived_at.is_some() {
-        let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
-        let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-        state.settled = Some(WaitSettledResult {
-            agent_id: aid,
-            host_id,
-            title: Some(ag.title),
-            outcome: "archived",
-            status: Some(ag.status),
-            error: None,
-            last_assistant_message: msg,
-            truncated,
-            pending_permissions: Vec::new(),
-        });
-        return false;
-    }
-
-    let build_result = |outcome: &'static str,
-                        error: Option<String>,
-                        msg: Option<String>,
-                        truncated: bool,
-                        perms: Vec<PendingPermissionSummary>,
-                        ag_ref: &AgentSummary| WaitSettledResult {
-        agent_id: ag_ref.agent_id.clone(),
-        host_id: host_id.clone(),
-        title: Some(ag_ref.title.clone()),
-        outcome,
-        status: Some(ag_ref.status.clone()),
-        error,
-        last_assistant_message: msg,
-        truncated,
-        pending_permissions: perms,
-    };
-
-    match &ag.status {
-        AgentStatus::Initializing => {}
-        AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
-            state.saw_active = true;
-        }
-        AgentStatus::AwaitingPermission { request_id, .. } => {
-            state.saw_active = true;
-            if opts.break_on_permission {
-                let perms =
-                    fetch_local_permissions_with_retry(rt, &aid, request_id, deadline).await;
-                let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
-                let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-                state.settled = Some(build_result(
-                    "awaiting_permission",
-                    None,
-                    msg,
-                    truncated,
-                    perms,
-                    &ag,
-                ));
-                return true;
-            }
-        }
-        AgentStatus::Error { message, .. } => {
-            let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
-            let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-            state.settled = Some(build_result(
-                "error",
-                Some(message.clone()),
-                msg,
-                truncated,
-                Vec::new(),
-                &ag,
-            ));
-            return false;
-        }
-        AgentStatus::Closed => {
-            let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
-            let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-            state.settled = Some(build_result(
-                "closed",
-                None,
-                msg,
-                truncated,
-                Vec::new(),
-                &ag,
-            ));
-            return false;
-        }
-        AgentStatus::Idle => {
-            let has_delivery = rt.delivery.has_pending(&aid).await;
-            let has_async = local_child_has_pending_async_work(rt, caller_agent_id, &ag).await;
-            if has_delivery || has_async {
-                state.saw_active = true;
-            } else {
-                let events = rt
-                    .store
-                    .fetch_timeline_tail_budgeted(&aid, 80, usize::MAX)
-                    .map(|(evs, _)| evs)
-                    .unwrap_or_default();
-                if timeline_ready_for_wait(&events, state.spec.min_settled_seq, state.saw_active) {
-                    let raw = rt
-                        .store
-                        .last_assistant_message_text(&aid)
-                        .ok()
-                        .flatten()
-                        .or_else(|| latest_non_streaming_assistant_text(&events));
-                    let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-                    state.settled = Some(build_result(
-                        "completed",
-                        None,
-                        msg,
-                        truncated,
-                        Vec::new(),
-                        &ag,
-                    ));
-                    return false;
-                }
-            }
-        }
-    }
-
-    if final_snapshot && state.settled.is_none() {
-        let perms = rt.orchestrator.list_pending_permissions(Some(&aid)).await;
-        let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
-        let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-        state.settled = Some(build_result("pending", None, msg, truncated, perms, &ag));
-    }
-    false
+#[derive(Clone, Copy)]
+enum WaitBackend<'a> {
+    Local {
+        rt: &'a Arc<DaemonRuntime>,
+        caller_agent_id: Option<&'a str>,
+    },
+    Remote {
+        rt: &'a Arc<DaemonRuntime>,
+        mesh_id: Option<&'a str>,
+        host_id: &'a str,
+    },
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn evaluate_remote_wait_target(
-    rt: &Arc<DaemonRuntime>,
-    mesh_id: Option<&str>,
-    remote_host_id: &str,
-    ag_opt: Option<&AgentSummary>,
-    state: &mut WaitTargetState,
-    opts: &WaitBarrierOptions,
+#[derive(Clone, Copy)]
+struct EvalCtx<'a> {
+    backend: WaitBackend<'a>,
+    opts: &'a WaitBarrierOptions,
     deadline: Instant,
-    is_initial: bool,
-    final_snapshot: bool,
-) -> bool {
-    let aid = state.spec.agent_id.clone();
-    let host_id = remote_host_id.to_string();
-    let Some(ag) = ag_opt else {
-        let outcome = if state.disappeared || (!is_initial && state.existed_at_start) {
-            "deleted"
-        } else {
-            "not_found"
-        };
-        if !final_snapshot || state.settled.is_none() {
-            state.settled = Some(WaitSettledResult {
-                agent_id: aid,
-                host_id,
-                title: None,
-                outcome,
-                status: None,
-                error: None,
-                last_assistant_message: None,
-                truncated: false,
-                pending_permissions: Vec::new(),
-            });
+}
+
+impl<'a> WaitBackend<'a> {
+    fn host_id(&self) -> String {
+        match *self {
+            Self::Local { rt, .. } => rt.host_info.host_id.clone(),
+            Self::Remote { host_id, .. } => host_id.to_string(),
         }
-        return false;
-    };
-    if is_initial {
-        state.existed_at_start = true;
     }
 
-    if ag.archived_at.is_some() {
-        let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
-            .await
-            .ok()
-            .and_then(|evs| latest_non_streaming_assistant_text(&evs));
-        let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-        state.settled = Some(WaitSettledResult {
-            agent_id: aid,
-            host_id,
-            title: Some(ag.title.clone()),
-            outcome: "archived",
-            status: Some(ag.status.clone()),
-            error: None,
-            last_assistant_message: msg,
-            truncated,
-            pending_permissions: Vec::new(),
-        });
-        return false;
-    }
-
-    match &ag.status {
-        AgentStatus::Initializing => {}
-        AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
-            state.saw_active = true;
-        }
-        AgentStatus::AwaitingPermission { request_id, .. } => {
-            state.saw_active = true;
-            if opts.break_on_permission {
-                let perms = fetch_remote_permissions_with_retry(
-                    rt,
-                    mesh_id,
-                    remote_host_id,
-                    &aid,
-                    request_id,
-                    deadline,
-                )
-                .await;
-                let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
-                    .await
-                    .ok()
-                    .and_then(|evs| latest_non_streaming_assistant_text(&evs));
-                let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-                state.settled = Some(WaitSettledResult {
-                    agent_id: aid,
-                    host_id,
-                    title: Some(ag.title.clone()),
-                    outcome: "awaiting_permission",
-                    status: Some(ag.status.clone()),
-                    error: None,
-                    last_assistant_message: msg,
-                    truncated,
-                    pending_permissions: perms,
-                });
-                return true;
+    async fn list_permissions(&self, aid: &str) -> Option<Vec<PendingPermissionSummary>> {
+        match *self {
+            Self::Local { rt, .. } => {
+                Some(rt.orchestrator.list_pending_permissions(Some(aid)).await)
             }
-        }
-        AgentStatus::Error { message, .. } => {
-            let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
-                .await
-                .ok()
-                .and_then(|evs| latest_non_streaming_assistant_text(&evs));
-            let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-            state.settled = Some(WaitSettledResult {
-                agent_id: aid,
-                host_id,
-                title: Some(ag.title.clone()),
-                outcome: "error",
-                status: Some(ag.status.clone()),
-                error: Some(message.clone()),
-                last_assistant_message: msg,
-                truncated,
-                pending_permissions: Vec::new(),
-            });
-            return false;
-        }
-        AgentStatus::Closed => {
-            let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
-                .await
-                .ok()
-                .and_then(|evs| latest_non_streaming_assistant_text(&evs));
-            let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-            state.settled = Some(WaitSettledResult {
-                agent_id: aid,
-                host_id,
-                title: Some(ag.title.clone()),
-                outcome: "closed",
-                status: Some(ag.status.clone()),
-                error: None,
-                last_assistant_message: msg,
-                truncated,
-                pending_permissions: Vec::new(),
-            });
-            return false;
-        }
-        AgentStatus::Idle => {
-            if ag.has_pending_async_work {
-                state.saw_active = true;
-            } else {
-                let events = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 80)
-                    .await
-                    .unwrap_or_default();
-                if timeline_ready_for_wait(&events, state.spec.min_settled_seq, state.saw_active) {
-                    let raw = latest_non_streaming_assistant_text(&events);
-                    let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-                    state.settled = Some(WaitSettledResult {
-                        agent_id: aid,
-                        host_id,
-                        title: Some(ag.title.clone()),
-                        outcome: "completed",
-                        status: Some(ag.status.clone()),
-                        error: None,
-                        last_assistant_message: msg,
-                        truncated,
-                        pending_permissions: Vec::new(),
-                    });
-                    return false;
-                }
-            }
-        }
-    }
-
-    if final_snapshot && state.settled.is_none() {
-        let perm_req_id = Uuid::new_v4();
-        let perms = if let Ok(WireMessage::PendingPermissionsSnapshot { permissions, .. }) =
-            send_scoped_peer_rpc(
+            Self::Remote {
                 rt,
                 mesh_id,
-                remote_host_id,
-                perm_req_id,
-                WireMessage::ListPendingPermissions {
-                    request_id: perm_req_id,
-                    agent_id: Some(aid.clone()),
-                },
-                Duration::from_secs(10),
-            )
-            .await
-        {
-            permissions
+                host_id,
+            } => {
+                let request_id = Uuid::new_v4();
+                match send_scoped_peer_rpc(
+                    rt,
+                    mesh_id,
+                    host_id,
+                    request_id,
+                    WireMessage::ListPendingPermissions {
+                        request_id,
+                        agent_id: Some(aid.to_string()),
+                    },
+                    Duration::from_secs(10),
+                )
+                .await
+                {
+                    Ok(WireMessage::PendingPermissionsSnapshot { permissions, .. }) => {
+                        Some(permissions)
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    async fn fetch_permissions_with_retry(
+        &self,
+        aid: &str,
+        req_id: &str,
+        deadline: Instant,
+    ) -> Vec<PendingPermissionSummary> {
+        for attempt in 0..6u32 {
+            let Some(perms) = self.list_permissions(aid).await else {
+                return Vec::new();
+            };
+            if perms.iter().any(|p| p.request_id == req_id) || attempt == 5 {
+                return perms;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return if matches!(self, Self::Local { .. }) {
+                    perms
+                } else {
+                    Vec::new()
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(100).min(deadline - now)).await;
+        }
+        Vec::new()
+    }
+
+    async fn last_assistant_text(&self, aid: &str) -> Option<String> {
+        match *self {
+            Self::Local { rt, .. } => rt.store.last_assistant_message_text(aid).ok().flatten(),
+            Self::Remote {
+                rt,
+                mesh_id,
+                host_id,
+            } => fetch_remote_timeline_tail(rt, mesh_id, host_id, aid, 60)
+                .await
+                .ok()
+                .and_then(|evs| latest_non_streaming_assistant_text(&evs)),
+        }
+    }
+
+    async fn has_pending_work(&self, ag: &AgentSummary) -> bool {
+        match *self {
+            Self::Local {
+                rt,
+                caller_agent_id,
+            } => {
+                rt.delivery.has_pending(&ag.agent_id).await
+                    || local_child_has_pending_async_work(rt, caller_agent_id, ag).await
+            }
+            Self::Remote { .. } => ag.has_pending_async_work,
+        }
+    }
+
+    async fn fetch_idle_timeline(&self, aid: &str) -> Vec<TimelineEvent> {
+        match *self {
+            Self::Local { rt, .. } => rt
+                .store
+                .fetch_timeline_tail_budgeted(aid, 80, usize::MAX)
+                .map(|(e, _)| e)
+                .unwrap_or_default(),
+            Self::Remote {
+                rt,
+                mesh_id,
+                host_id,
+            } => fetch_remote_timeline_tail(rt, mesh_id, host_id, aid, 80)
+                .await
+                .unwrap_or_default(),
+        }
+    }
+
+    fn completed_assistant_text(&self, aid: &str, events: &[TimelineEvent]) -> Option<String> {
+        match *self {
+            Self::Local { rt, .. } => rt
+                .store
+                .last_assistant_message_text(aid)
+                .ok()
+                .flatten()
+                .or_else(|| latest_non_streaming_assistant_text(events)),
+            Self::Remote { .. } => latest_non_streaming_assistant_text(events),
+        }
+    }
+}
+
+async fn evaluate_target(
+    ec: EvalCtx<'_>,
+    ag_opt: Option<&AgentSummary>,
+    state: &mut WaitTargetState,
+    is_initial: bool,
+    final_snapshot: bool,
+) -> bool {
+    let (aid, host_id) = (state.spec.agent_id.clone(), ec.backend.host_id());
+    let Some(ag) = ag_opt else {
+        let outcome = if state.disappeared || (!is_initial && state.existed_at_start) {
+            "deleted"
         } else {
-            Vec::new()
+            "not_found"
         };
-        let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
-            .await
-            .ok()
-            .and_then(|evs| latest_non_streaming_assistant_text(&evs));
-        let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
-        state.settled = Some(WaitSettledResult {
-            agent_id: aid,
-            host_id,
+        if !final_snapshot || state.settled.is_none() {
+            state.settled = Some(WaitSettledResult {
+                agent_id: aid,
+                host_id,
+                title: None,
+                outcome,
+                status: None,
+                error: None,
+                last_assistant_message: None,
+                truncated: false,
+                pending_permissions: Vec::new(),
+            });
+        }
+        return false;
+    };
+    if is_initial {
+        state.existed_at_start = true;
+    }
+
+    let make = |outcome: &'static str,
+                error: Option<String>,
+                raw: Option<String>,
+                perms: Vec<PendingPermissionSummary>| {
+        let (last_assistant_message, truncated) =
+            clip_wait_response(raw, ec.opts.max_response_chars);
+        WaitSettledResult {
+            agent_id: ag.agent_id.clone(),
+            host_id: host_id.clone(),
             title: Some(ag.title.clone()),
-            outcome: "pending",
+            outcome,
             status: Some(ag.status.clone()),
-            error: None,
-            last_assistant_message: msg,
+            error,
+            last_assistant_message,
             truncated,
             pending_permissions: perms,
-        });
+        }
+    };
+
+    if ag.archived_at.is_some() {
+        let raw = ec.backend.last_assistant_text(&aid).await;
+        state.settled = Some(make("archived", None, raw, Vec::new()));
+        return false;
+    }
+
+    match &ag.status {
+        AgentStatus::Initializing => {}
+        AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
+            state.saw_active = true
+        }
+        AgentStatus::AwaitingPermission { request_id, .. } => {
+            state.saw_active = true;
+            if ec.opts.break_on_permission {
+                let perms = ec
+                    .backend
+                    .fetch_permissions_with_retry(&aid, request_id, ec.deadline)
+                    .await;
+                let raw = ec.backend.last_assistant_text(&aid).await;
+                state.settled = Some(make("awaiting_permission", None, raw, perms));
+                return true;
+            }
+        }
+        AgentStatus::Error { message, .. } => {
+            let raw = ec.backend.last_assistant_text(&aid).await;
+            state.settled = Some(make("error", Some(message.clone()), raw, Vec::new()));
+            return false;
+        }
+        AgentStatus::Closed => {
+            let raw = ec.backend.last_assistant_text(&aid).await;
+            state.settled = Some(make("closed", None, raw, Vec::new()));
+            return false;
+        }
+        AgentStatus::Idle => {
+            if ec.backend.has_pending_work(ag).await {
+                state.saw_active = true;
+            } else {
+                let events = ec.backend.fetch_idle_timeline(&aid).await;
+                if timeline_ready_for_wait(&events, state.spec.min_settled_seq, state.saw_active) {
+                    let raw = ec.backend.completed_assistant_text(&aid, &events);
+                    state.settled = Some(make("completed", None, raw, Vec::new()));
+                    return false;
+                }
+            }
+        }
+    }
+
+    if final_snapshot && state.settled.is_none() {
+        let perms = ec.backend.list_permissions(&aid).await.unwrap_or_default();
+        let raw = ec.backend.last_assistant_text(&aid).await;
+        state.settled = Some(make("pending", None, raw, perms));
     }
     false
+}
+
+async fn run_eval_pass(
+    ec: EvalCtx<'_>,
+    states: &mut [WaitTargetState],
+    is_initial: bool,
+    final_snapshot: bool,
+    timed_out: bool,
+) -> bool {
+    let remote_snap: Option<HashMap<String, AgentSummary>> = match ec.backend {
+        WaitBackend::Remote {
+            rt,
+            mesh_id,
+            host_id,
+        } => Some(
+            fetch_remote_agents(
+                rt,
+                mesh_id,
+                host_id,
+                true,
+                if final_snapshot { 10 } else { 15 },
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.agent_id.clone(), a))
+            .collect(),
+        ),
+        WaitBackend::Local { .. } => None,
+    };
+    let mut broke = false;
+    for st in states.iter_mut().filter(|s| s.settled.is_none()) {
+        let local_ag = match ec.backend {
+            WaitBackend::Local { rt, .. } => rt.store.get_agent(&st.spec.agent_id).ok().flatten(),
+            WaitBackend::Remote { .. } => None,
+        };
+        let ag_ref = remote_snap
+            .as_ref()
+            .map_or(local_ag.as_ref(), |m| m.get(&st.spec.agent_id));
+        if evaluate_target(ec, ag_ref, st, is_initial, final_snapshot).await {
+            broke = true;
+        }
+        if final_snapshot
+            && timed_out
+            && let Some(ref mut res) = st.settled
+            && res.outcome == "pending"
+        {
+            res.outcome = "timed_out";
+        }
+    }
+    broke
+}
+
+fn mark_active_status(states: &mut [WaitTargetState], agent_id: &str, status: &AgentStatus) {
+    if matches!(
+        status,
+        AgentStatus::Running { .. }
+            | AgentStatus::AutonomousWakeup { .. }
+            | AgentStatus::AwaitingPermission { .. }
+    ) && let Some(st) = states.iter_mut().find(|s| s.spec.agent_id == agent_id)
+    {
+        st.saw_active = true;
+    }
 }
 
 pub(super) async fn await_agents_barrier(
@@ -739,16 +594,16 @@ pub(super) async fn await_agents_barrier(
     targets: &[WaitTargetSpec],
     opts: &WaitBarrierOptions,
 ) -> anyhow::Result<Value> {
-    let mut seen = HashSet::new();
-    let mut states: Vec<WaitTargetState> = Vec::new();
+    let (mut seen, mut states) = (HashSet::new(), Vec::new());
     for spec in targets {
         let aid = spec.agent_id.trim();
         if aid.is_empty() {
             continue;
         }
-        if caller_agent_id.is_some_and(|cid| cid == aid) {
-            anyhow::bail!("cannot wait on self (`{aid}`)");
-        }
+        anyhow::ensure!(
+            caller_agent_id != Some(aid),
+            "cannot wait on self (`{aid}`)"
+        );
         if seen.insert(aid.to_string()) {
             states.push(WaitTargetState {
                 spec: WaitTargetSpec {
@@ -762,290 +617,132 @@ pub(super) async fn await_agents_barrier(
             });
         }
     }
-    if states.is_empty() {
-        anyhow::bail!("missing required non-empty `agent_ids` or `agent_id` for wait");
-    }
+    anyhow::ensure!(
+        !states.is_empty(),
+        "missing required non-empty `agent_ids` or `agent_id` for wait"
+    );
 
-    let tracked_ids: HashSet<String> = states.iter().map(|s| s.spec.agent_id.clone()).collect();
+    let tracked: HashSet<String> = states.iter().map(|s| s.spec.agent_id.clone()).collect();
     let started_at = Instant::now();
     let deadline = started_at + opts.timeout;
-    let mut timed_out = false;
-    let mut broken_on_permission = false;
+    let backend = match target_host {
+        Some(host_id) => WaitBackend::Remote {
+            rt,
+            mesh_id: target_mesh_id,
+            host_id,
+        },
+        None => WaitBackend::Local {
+            rt,
+            caller_agent_id,
+        },
+    };
+    let ec = EvalCtx {
+        backend,
+        opts,
+        deadline,
+    };
 
-    if let Some(remote_host_id) = target_host {
-        let mut remote_rx = rt.connected_hosts.remote_events_tx.subscribe();
-        let mut first_eval = true;
-        loop {
-            let req_id = Uuid::new_v4();
-            let snapshot_map: HashMap<String, AgentSummary> = match send_scoped_peer_rpc(
-                rt,
-                target_mesh_id,
-                remote_host_id,
-                req_id,
-                WireMessage::ListAgents {
-                    request_id: req_id,
-                    workspace_id: None,
-                    include_archived: true,
-                    include_background: true,
-                    parent_agent_id: None,
-                },
-                Duration::from_secs(15),
-            )
-            .await
-            {
-                Ok(WireMessage::AgentsSnapshot { agents, .. }) => agents
-                    .into_iter()
-                    .map(|a| (a.agent_id.clone(), a))
-                    .collect(),
-                _ => HashMap::new(),
-            };
-
-            for st in &mut states {
-                if st.settled.is_some() {
-                    continue;
-                }
-                let ag_opt = snapshot_map.get(&st.spec.agent_id);
-                if evaluate_remote_wait_target(
-                    rt,
-                    target_mesh_id,
-                    remote_host_id,
-                    ag_opt,
-                    st,
-                    opts,
-                    deadline,
-                    first_eval,
-                    false,
-                )
-                .await
-                {
-                    broken_on_permission = true;
-                }
-            }
-            first_eval = false;
-
-            let settled_count = states.iter().filter(|s| s.settled.is_some()).count();
-            let done = broken_on_permission
-                || match opts.wait_mode {
-                    WaitMode::All => settled_count == states.len(),
-                    WaitMode::Any => settled_count > 0,
-                };
-            if done {
-                break;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                timed_out = true;
-                break;
-            }
-            let wait_for = (deadline - now).min(Duration::from_millis(500));
-            match tokio::time::timeout(wait_for, remote_rx.recv()).await {
-                Ok(Ok(RemoteHostEvent::AgentUpdated {
-                    mesh_id: ev_mesh,
-                    host_id,
-                    agent,
-                })) if target_mesh_id.is_none_or(|m| m == ev_mesh)
-                    && host_id == remote_host_id
-                    && tracked_ids.contains(&agent.agent_id) =>
-                {
-                    if let Some(st) = states
-                        .iter_mut()
-                        .find(|s| s.spec.agent_id == agent.agent_id)
-                        && matches!(
-                            agent.status,
-                            AgentStatus::Running { .. }
-                                | AgentStatus::AutonomousWakeup { .. }
-                                | AgentStatus::AwaitingPermission { .. }
-                        )
-                    {
-                        st.saw_active = true;
-                    }
-                }
-                Ok(Ok(RemoteHostEvent::HostRemoved {
-                    mesh_id: ev_mesh,
-                    host_id,
-                })) if target_mesh_id.is_none_or(|m| m == ev_mesh) && host_id == remote_host_id => {
-                    for st in &mut states {
-                        if st.settled.is_none() {
-                            st.disappeared = true;
-                        }
-                    }
-                    break;
-                }
-                Ok(Ok(_)) => {
-                    // Drain closely spaced unrelated events briefly before re-polling? No, loop checks
-                    // deadline/poll cleanly; unrelated events simply wake or re-wait next iter.
-                }
-                _ => {}
-            }
-        }
-
-        if states.iter().any(|s| s.settled.is_none()) {
-            let final_req_id = Uuid::new_v4();
-            let final_map: HashMap<String, AgentSummary> = match send_scoped_peer_rpc(
-                rt,
-                target_mesh_id,
-                remote_host_id,
-                final_req_id,
-                WireMessage::ListAgents {
-                    request_id: final_req_id,
-                    workspace_id: None,
-                    include_archived: true,
-                    include_background: true,
-                    parent_agent_id: None,
-                },
-                Duration::from_secs(10),
-            )
-            .await
-            {
-                Ok(WireMessage::AgentsSnapshot { agents, .. }) => agents
-                    .into_iter()
-                    .map(|a| (a.agent_id.clone(), a))
-                    .collect(),
-                _ => HashMap::new(),
-            };
-            for st in &mut states {
-                if st.settled.is_none() {
-                    let ag_opt = final_map.get(&st.spec.agent_id);
-                    evaluate_remote_wait_target(
-                        rt,
-                        target_mesh_id,
-                        remote_host_id,
-                        ag_opt,
-                        st,
-                        opts,
-                        deadline,
-                        false,
-                        true,
-                    )
-                    .await;
-                    if timed_out
-                        && let Some(ref mut res) = st.settled
-                        && res.outcome == "pending"
-                    {
-                        res.outcome = "timed_out";
-                    }
-                }
-            }
-        }
-    } else {
-        let mut rx = rt.orchestrator.broadcast_tx.subscribe();
+    let mut remote_rx = target_host.map(|_| rt.connected_hosts.remote_events_tx.subscribe());
+    let mut local_rx = if target_host.is_none() {
+        let rx = rt.orchestrator.broadcast_tx.subscribe();
         for st in &states {
             rt.delivery.flush_recipient(&st.spec.agent_id).await;
         }
-        let mut first_eval = true;
-        loop {
-            for st in &mut states {
-                if st.settled.is_some() {
-                    continue;
-                }
-                if evaluate_local_wait_target(
-                    rt,
-                    caller_agent_id,
-                    st,
-                    opts,
-                    deadline,
-                    first_eval,
-                    false,
-                )
-                .await
-                {
-                    broken_on_permission = true;
-                }
-            }
-            first_eval = false;
+        Some(rx)
+    } else {
+        None
+    };
 
-            let settled_count = states.iter().filter(|s| s.settled.is_some()).count();
-            let done = broken_on_permission
-                || match opts.wait_mode {
-                    WaitMode::All => settled_count == states.len(),
-                    WaitMode::Any => settled_count > 0,
-                };
-            if done {
-                break;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                timed_out = true;
-                break;
-            }
-            let wait_for = (deadline - now).min(Duration::from_millis(200));
-            match tokio::time::timeout(wait_for, rx.recv()).await {
-                Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if tracked_ids.contains(&ag.agent_id) => {
-                    if let Some(st) = states.iter_mut().find(|s| s.spec.agent_id == ag.agent_id)
-                        && matches!(
-                            ag.status,
-                            AgentStatus::Running { .. }
-                                | AgentStatus::AutonomousWakeup { .. }
-                                | AgentStatus::AwaitingPermission { .. }
-                        )
-                    {
-                        st.saw_active = true;
-                    }
-                }
-                Ok(Ok(DaemonBroadcast::AgentDeleted(deleted_id)))
-                    if tracked_ids.contains(&deleted_id) =>
+    let (mut timed_out, mut broken_on_permission, mut first_eval) = (false, false, true);
+    loop {
+        if run_eval_pass(ec, &mut states, first_eval, false, false).await {
+            broken_on_permission = true;
+        }
+        first_eval = false;
+        let settled = states.iter().filter(|s| s.settled.is_some()).count();
+        let done = broken_on_permission
+            || match opts.wait_mode {
+                WaitMode::All => settled == states.len(),
+                WaitMode::Any => settled > 0,
+            };
+        if done {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+
+        if let (Some(remote_host_id), Some(rx)) = (target_host, remote_rx.as_mut()) {
+            match tokio::time::timeout((deadline - now).min(Duration::from_millis(500)), rx.recv())
+                .await
+            {
+                Ok(Ok(RemoteHostEvent::AgentUpdated {
+                    mesh_id: ev_m,
+                    host_id,
+                    agent,
+                })) if target_mesh_id.is_none_or(|m| m == ev_m)
+                    && host_id == remote_host_id
+                    && tracked.contains(&agent.agent_id) =>
                 {
-                    if let Some(st) = states.iter_mut().find(|s| s.spec.agent_id == deleted_id) {
+                    mark_active_status(&mut states, &agent.agent_id, &agent.status);
+                }
+                Ok(Ok(RemoteHostEvent::HostRemoved {
+                    mesh_id: ev_m,
+                    host_id,
+                })) if target_mesh_id.is_none_or(|m| m == ev_m) && host_id == remote_host_id => {
+                    for st in states.iter_mut().filter(|s| s.settled.is_none()) {
+                        st.disappeared = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        } else if let Some(rx) = local_rx.as_mut() {
+            match tokio::time::timeout((deadline - now).min(Duration::from_millis(200)), rx.recv())
+                .await
+            {
+                Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if tracked.contains(&ag.agent_id) => {
+                    mark_active_status(&mut states, &ag.agent_id, &ag.status);
+                }
+                Ok(Ok(DaemonBroadcast::AgentDeleted(id))) if tracked.contains(&id) => {
+                    if let Some(st) = states.iter_mut().find(|s| s.spec.agent_id == id) {
                         st.disappeared = true;
                     }
                 }
                 _ => {}
             }
         }
-
-        if states.iter().any(|s| s.settled.is_none()) {
-            for st in &mut states {
-                if st.settled.is_none() {
-                    evaluate_local_wait_target(
-                        rt,
-                        caller_agent_id,
-                        st,
-                        opts,
-                        deadline,
-                        false,
-                        true,
-                    )
-                    .await;
-                    if timed_out
-                        && let Some(ref mut res) = st.settled
-                        && res.outcome == "pending"
-                    {
-                        res.outcome = "timed_out";
-                    }
-                }
-            }
-        }
     }
 
-    let mut settled_pairs: Vec<(String, Option<String>)> = Vec::new();
-    let mut results_json = Vec::with_capacity(states.len());
-    let mut terminal_count = 0usize;
-    let mut pending_count = 0usize;
-    for st in &states {
-        if let Some(ref res) = st.settled {
-            if matches!(res.outcome, "pending" | "timed_out") {
-                pending_count += 1;
-            } else {
-                terminal_count += 1;
-            }
-            if opts.suppress_finish_notifications && res.is_terminal_for_suppression() {
-                settled_pairs.push((res.agent_id.clone(), target_host.map(ToOwned::to_owned)));
-            }
-            results_json.push(res.to_json());
-        }
+    if states.iter().any(|s| s.settled.is_none()) {
+        run_eval_pass(ec, &mut states, false, true, timed_out).await;
     }
 
-    let suppressed = if opts.suppress_finish_notifications && !settled_pairs.is_empty() {
-        if let Some(cid) = caller_agent_id {
-            rt.finish_subs.cancel_for_pairs(cid, &settled_pairs).await;
-            true
+    let (mut settled_pairs, mut results_json) = (Vec::new(), Vec::with_capacity(states.len()));
+    let (mut terminal_count, mut pending_count) = (0usize, 0usize);
+    for res in states.iter().filter_map(|s| s.settled.as_ref()) {
+        if matches!(res.outcome, "pending" | "timed_out") {
+            pending_count += 1;
         } else {
-            false
+            terminal_count += 1;
         }
+        if opts.suppress_finish_notifications && res.is_terminal_for_suppression() {
+            settled_pairs.push((res.agent_id.clone(), target_host.map(ToOwned::to_owned)));
+        }
+        results_json.push(res.to_json());
+    }
+
+    let suppressed = if opts.suppress_finish_notifications
+        && !settled_pairs.is_empty()
+        && let Some(cid) = caller_agent_id
+    {
+        rt.finish_subs.cancel_for_pairs(cid, &settled_pairs).await;
+        true
     } else {
         false
     };
-
     let completed = !timed_out
         && !broken_on_permission
         && match opts.wait_mode {
@@ -1054,16 +751,11 @@ pub(super) async fn await_agents_barrier(
         };
 
     Ok(json!({
-        "ok": true,
-        "wait_mode": opts.wait_mode.as_str(),
-        "completed": completed,
-        "timed_out": timed_out,
-        "broken_on_permission": broken_on_permission,
+        "ok": true, "wait_mode": opts.wait_mode.as_str(), "completed": completed,
+        "timed_out": timed_out, "broken_on_permission": broken_on_permission,
         "elapsed_ms": started_at.elapsed().as_millis() as u64,
-        "settled_count": terminal_count,
-        "pending_count": pending_count,
-        "suppressed_finish_notifications": suppressed,
-        "results": results_json,
+        "settled_count": terminal_count, "pending_count": pending_count,
+        "suppressed_finish_notifications": suppressed, "results": results_json,
     }))
 }
 
@@ -1071,33 +763,27 @@ pub(super) fn merge_inline_wait_fields(target: &mut Value, wait_res: Value, upda
     let Some(obj) = target.as_object_mut() else {
         return;
     };
-    obj.insert("waited".to_string(), Value::Bool(true));
-    if let Some(v) = wait_res.get("timed_out").cloned() {
-        obj.insert("timed_out".to_string(), v);
-    }
-    if let Some(v) = wait_res.get("broken_on_permission").cloned() {
-        obj.insert("broken_on_permission".to_string(), v);
+    obj.insert("waited".into(), Value::Bool(true));
+    for key in ["timed_out", "broken_on_permission"] {
+        if let Some(v) = wait_res.get(key).cloned() {
+            obj.insert(key.into(), v);
+        }
     }
     if let Some(first) = wait_res
         .get("results")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+        .and_then(|a| a.first())
     {
-        if let Some(v) = first.get("outcome").cloned() {
-            obj.insert("outcome".to_string(), v);
+        for key in ["outcome", "last_assistant_message", "pending_permissions"] {
+            if let Some(v) = first.get(key).cloned() {
+                obj.insert(key.into(), v);
+            }
         }
-        if let Some(v) = first.get("last_assistant_message").cloned() {
-            obj.insert("last_assistant_message".to_string(), v);
-        }
-        if let Some(v) = first.get("pending_permissions").cloned() {
-            obj.insert("pending_permissions".to_string(), v);
-        }
-        if update_status && let Some(status) = first.get("status").filter(|s| !s.is_null()).cloned()
-        {
-            obj.insert("status".to_string(), status);
+        if update_status && let Some(s) = first.get("status").filter(|s| !s.is_null()).cloned() {
+            obj.insert("status".into(), s);
         }
     }
-    obj.insert("wait_result".to_string(), wait_res);
+    obj.insert("wait_result".into(), wait_res);
 }
 
 #[allow(clippy::too_many_arguments)]

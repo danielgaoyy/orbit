@@ -10,7 +10,7 @@ import {
 import { useWorkspaceMotion } from "@/components/layout/workspace-motion";
 import { Card } from "@/components/ui/card";
 import { OVERVIEW_PANEL_WIDTH_PX } from "@/lib/workspace-layout";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 /**
@@ -127,13 +127,11 @@ export const PopoverStageRailShell = memo(function PopoverStageRailShell({
   mountedRef.current = popoverMounted;
 
   useEffect(() => {
-    const prefersReducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const reducedMotion = prefersReducedMotion();
 
     if (isPopoverVisible) {
       setPopoverMounted(true);
-      if (prefersReducedMotion) {
+      if (reducedMotion) {
         setIsPopoverAnimating(false);
         setPopoverVisualOpen(true);
         const raf = window.requestAnimationFrame(() => {
@@ -162,7 +160,7 @@ export const PopoverStageRailShell = memo(function PopoverStageRailShell({
       setIsPopoverAnimating(false);
       return undefined;
     }
-    if (prefersReducedMotion) {
+    if (reducedMotion) {
       setIsPopoverAnimating(false);
       setPopoverMounted(false);
       return undefined;

@@ -13,19 +13,29 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import {
+  SidePanelErrorBar,
+  SidePanelHeader,
+  SidePanelIconBtn,
+  makeFilePrefetchProps,
+} from "@/components/side-panel/side-panel-primitives";
 import { resolveSemanticFileIcon } from "@/components/composer/mention-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import {
-  cancelHoverPrefetch,
-  scheduleHoverPrefetch,
-  shouldPrefetchOnPointerDown,
-} from "@/lib/file-prefetch";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { useI18n } from "@/lib/i18n";
 import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
 
 const EMPTY_FILES: readonly string[] = [];
+
+const HOVER_ROW_BTN = (group: "drow" | "frow", danger = false) =>
+  cn(
+    "text-muted-foreground pointer-events-none inline-flex h-[18px] cursor-pointer items-center justify-center rounded opacity-0 transition-opacity hover:bg-black/10 focus-visible:pointer-events-auto focus-visible:opacity-100 dark:hover:bg-white/10",
+    group === "drow"
+      ? "group-focus-within/drow:pointer-events-auto group-focus-within/drow:opacity-100 group-hover/drow:pointer-events-auto group-hover/drow:opacity-100"
+      : "group-focus-within/frow:pointer-events-auto group-focus-within/frow:opacity-100 group-hover/frow:pointer-events-auto group-hover/frow:opacity-100",
+    danger ? "hover:text-rose-600 dark:hover:text-rose-400" : "hover:text-foreground",
+  );
 
 interface TreeNode {
   name: string;
@@ -397,6 +407,42 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
     setExpandedDirs((prev) => ({ ...prev, [dirPath]: !currentlyOpen }));
   };
 
+  const requestDelete = (path: string, name: string, isDir: boolean) => {
+    if (!hostId || !cwd) return;
+    setActionError(null);
+    setCreateMode(null);
+    setRenamingPath(null);
+    setConfirmDeleteTarget({ hostId, cwd, path, name, isDir });
+  };
+
+  const renderRenameInput = (icon: React.ReactNode, nodePath: string) => (
+    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      {icon}
+      <input
+        ref={renameInputRef}
+        type="text"
+        value={renameValue}
+        readOnly={renameBusy}
+        onChange={(e) => setRenameValue(e.target.value)}
+        {...ime.compositionProps}
+        onKeyDown={(e) => {
+          if (ime.shouldIgnoreKeyDown(e)) return;
+          if (e.key === "Enter") {
+            e.preventDefault();
+            void submitRename(nodePath);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            cancelRename(true);
+          }
+        }}
+        onBlur={() => {
+          if (!renameBusy) cancelRename(false);
+        }}
+        className="border-border bg-background text-foreground h-[21px] min-w-0 flex-1 rounded border px-1.5 font-mono text-[12px] outline-none read-only:opacity-60"
+      />
+    </div>
+  );
+
   const renderTree = (nodes: TreeNode[], depth: number): React.ReactNode =>
     nodes.map((node) => {
       const isRenaming = renamingPath === node.path;
@@ -404,6 +450,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
       if (node.isDir) {
         const isOpen = expandedDirs[node.path] ?? depth === 0;
         const isDirty = dirtyDirs.has(node.path);
+        const dirBtn = HOVER_ROW_BTN("drow");
         return (
           <div key={node.path}>
             <div
@@ -411,31 +458,10 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
               className="group/drow hover:bg-accent/60 text-foreground/85 flex h-[27px] w-full items-center justify-between gap-1.5 rounded-md pr-1.5 text-left text-[12.5px] transition-colors"
             >
               {isRenaming ? (
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <Folder className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
-                  <input
-                    ref={renameInputRef}
-                    type="text"
-                    value={renameValue}
-                    readOnly={renameBusy}
-                    onChange={(e) => setRenameValue(e.target.value)}
-                    {...ime.compositionProps}
-                    onKeyDown={(e) => {
-                      if (ime.shouldIgnoreKeyDown(e)) return;
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void submitRename(node.path);
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        cancelRename(true);
-                      }
-                    }}
-                    onBlur={() => {
-                      if (!renameBusy) cancelRename(false);
-                    }}
-                    className="border-border bg-background text-foreground h-[21px] min-w-0 flex-1 rounded border px-1.5 font-mono text-[12px] outline-none read-only:opacity-60"
-                  />
-                </div>
+                renderRenameInput(
+                  <Folder className="text-muted-foreground size-[13.5px] shrink-0 stroke-[1.75]" />,
+                  node.path,
+                )
               ) : (
                 <>
                   <button
@@ -445,14 +471,14 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                   >
                     <ChevronRight
                       className={cn(
-                        "text-muted-foreground h-[12px] w-[12px] shrink-0 transition-transform duration-150",
+                        "text-muted-foreground size-[12px] shrink-0 transition-transform duration-150",
                         isOpen && "rotate-90",
                       )}
                     />
                     {isOpen ? (
-                      <FolderOpen className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
+                      <FolderOpen className="text-muted-foreground size-[13.5px] shrink-0 stroke-[1.75]" />
                     ) : (
-                      <Folder className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
+                      <Folder className="text-muted-foreground size-[13.5px] shrink-0 stroke-[1.75]" />
                     )}
                     <span className="truncate">{node.name}</span>
                   </button>
@@ -468,9 +494,9 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                             setExpandedDirs((prev) => ({ ...prev, [node.path]: true }));
                             startCreate("file", `${node.path}/`);
                           }}
-                          className="text-muted-foreground hover:text-foreground pointer-events-none inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded opacity-0 transition-opacity hover:bg-black/10 focus-visible:pointer-events-auto focus-visible:opacity-100 group-focus-within/drow:pointer-events-auto group-focus-within/drow:opacity-100 group-hover/drow:pointer-events-auto group-hover/drow:opacity-100 dark:hover:bg-white/10"
+                          className={cn(dirBtn, "w-[18px]")}
                         >
-                          <FilePlus className="h-[11.5px] w-[11.5px]" />
+                          <FilePlus className="size-[11.5px]" />
                         </button>
                         <button
                           type="button"
@@ -480,9 +506,9 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                             e.stopPropagation();
                             startRename(node.path, node.name);
                           }}
-                          className="text-muted-foreground hover:text-foreground pointer-events-none inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded opacity-0 transition-opacity hover:bg-black/10 focus-visible:pointer-events-auto focus-visible:opacity-100 group-focus-within/drow:pointer-events-auto group-focus-within/drow:opacity-100 group-hover/drow:pointer-events-auto group-hover/drow:opacity-100 dark:hover:bg-white/10"
+                          className={cn(dirBtn, "w-[18px]")}
                         >
-                          <Pencil className="h-[11px] w-[11px]" />
+                          <Pencil className="size-[11px]" />
                         </button>
                         <button
                           type="button"
@@ -490,27 +516,18 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                           aria-label={`Delete ${node.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            setActionError(null);
-                            setCreateMode(null);
-                            setRenamingPath(null);
-                            setConfirmDeleteTarget({
-                              hostId,
-                              cwd,
-                              path: node.path,
-                              name: node.name,
-                              isDir: true,
-                            });
+                            requestDelete(node.path, node.name, true);
                           }}
-                          className="text-muted-foreground pointer-events-none inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded opacity-0 transition-opacity hover:bg-black/10 hover:text-rose-600 focus-visible:pointer-events-auto focus-visible:opacity-100 group-focus-within/drow:pointer-events-auto group-focus-within/drow:opacity-100 group-hover/drow:pointer-events-auto group-hover/drow:opacity-100 dark:hover:bg-white/10 dark:hover:text-rose-400"
+                          className={cn(HOVER_ROW_BTN("drow", true), "w-[18px]")}
                         >
-                          <Trash2 className="h-[11px] w-[11px]" />
+                          <Trash2 className="size-[11px]" />
                         </button>
                       </>
                     )}
                     {isDirty && !isOpen && (
                       <span
                         title={t("sidePanel.containsModified")}
-                        className="ml-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500/80"
+                        className="ml-0.5 size-1.5 shrink-0 rounded-full bg-amber-500/80"
                       />
                     )}
                   </div>
@@ -524,6 +541,8 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
 
       const Icon = resolveSemanticFileIcon(node.path);
       const status = gitStatusMap.get(node.path);
+      const fileBtn = HOVER_ROW_BTN("frow");
+      const prefetchProps = hostId ? makeFilePrefetchProps(node.path, { hostId, cwd }) : {};
 
       return (
         <div
@@ -532,56 +551,18 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
           className="group/frow hover:bg-accent/60 text-foreground/80 hover:text-foreground flex h-[27px] w-full items-center justify-between gap-1.5 rounded-md pr-1.5 text-[12.5px] transition-colors"
         >
           {isRenaming ? (
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <Icon className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
-              <input
-                ref={renameInputRef}
-                type="text"
-                value={renameValue}
-                readOnly={renameBusy}
-                onChange={(e) => setRenameValue(e.target.value)}
-                {...ime.compositionProps}
-                onKeyDown={(e) => {
-                  if (ime.shouldIgnoreKeyDown(e)) return;
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void submitRename(node.path);
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    cancelRename(true);
-                  }
-                }}
-                onBlur={() => {
-                  if (!renameBusy) cancelRename(false);
-                }}
-                className="border-border bg-background text-foreground h-[21px] min-w-0 flex-1 rounded border px-1.5 font-mono text-[12px] outline-none read-only:opacity-60"
-              />
-            </div>
+            renderRenameInput(
+              <Icon className="text-muted-foreground size-[13.5px] shrink-0 stroke-[1.75]" />,
+              node.path,
+            )
           ) : (
             <>
               <button
                 type="button"
-                onMouseEnter={() => {
-                  if (hostId) {
-                    scheduleHoverPrefetch(() =>
-                      orbitActions.prefetchWorkspaceFile(node.path, { hostId, cwd, intent: "hover" }),
-                    );
-                  }
-                }}
-                onMouseLeave={cancelHoverPrefetch}
-                onPointerDown={(e) => {
-                  if (hostId && shouldPrefetchOnPointerDown(e)) {
-                    cancelHoverPrefetch();
-                    orbitActions.prefetchWorkspaceFile(node.path, { hostId, cwd, intent: "press" });
-                  }
-                }}
-                onClick={() => {
-                  cancelHoverPrefetch();
-                  if (hostId) orbitActions.openFileInSidePanel(node.path, { hostId, cwd });
-                }}
+                {...prefetchProps}
                 className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
               >
-                <Icon className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
+                <Icon className="text-muted-foreground size-[13.5px] shrink-0 stroke-[1.75]" />
                 <span className="truncate">{node.name}</span>
               </button>
               <div className="flex shrink-0 items-center gap-0.5">
@@ -597,7 +578,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                     });
                     orbitActions.showToast(t("sidePanel.attachedToast", { name: node.name }));
                   }}
-                  className="text-muted-foreground hover:text-foreground pointer-events-none inline-flex h-[18px] cursor-pointer items-center rounded px-1 font-mono text-[10.5px] opacity-0 transition-opacity hover:bg-black/10 focus-visible:pointer-events-auto focus-visible:opacity-100 group-focus-within/frow:pointer-events-auto group-focus-within/frow:opacity-100 group-hover/frow:pointer-events-auto group-hover/frow:opacity-100 dark:hover:bg-white/10"
+                  className={cn(fileBtn, "px-1 font-mono text-[10.5px]")}
                 >
                   @
                 </button>
@@ -609,7 +590,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                     void navigator.clipboard.writeText(node.path);
                     orbitActions.showToast(t("sidePanel.copiedRelativePath"));
                   }}
-                  className="text-muted-foreground hover:text-foreground pointer-events-none inline-flex h-[18px] cursor-pointer items-center rounded px-1 text-[10.5px] opacity-0 transition-opacity hover:bg-black/10 focus-visible:pointer-events-auto focus-visible:opacity-100 group-focus-within/frow:pointer-events-auto group-focus-within/frow:opacity-100 group-hover/frow:pointer-events-auto group-hover/frow:opacity-100 dark:hover:bg-white/10"
+                  className={cn(fileBtn, "px-1 text-[10.5px]")}
                 >
                   {t("common.copy")}
                 </button>
@@ -623,9 +604,9 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                         e.stopPropagation();
                         startRename(node.path, node.name);
                       }}
-                      className="text-muted-foreground hover:text-foreground pointer-events-none inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded opacity-0 transition-opacity hover:bg-black/10 focus-visible:pointer-events-auto focus-visible:opacity-100 group-focus-within/frow:pointer-events-auto group-focus-within/frow:opacity-100 group-hover/frow:pointer-events-auto group-hover/frow:opacity-100 dark:hover:bg-white/10"
+                      className={cn(fileBtn, "w-[18px]")}
                     >
-                      <Pencil className="h-[11px] w-[11px]" />
+                      <Pencil className="size-[11px]" />
                     </button>
                     <button
                       type="button"
@@ -633,20 +614,11 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                       aria-label={`Delete ${node.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setActionError(null);
-                        setCreateMode(null);
-                        setRenamingPath(null);
-                        setConfirmDeleteTarget({
-                          hostId,
-                          cwd,
-                          path: node.path,
-                          name: node.name,
-                          isDir: false,
-                        });
+                        requestDelete(node.path, node.name, false);
                       }}
-                      className="text-muted-foreground pointer-events-none inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded opacity-0 transition-opacity hover:bg-black/10 hover:text-rose-600 focus-visible:pointer-events-auto focus-visible:opacity-100 group-focus-within/frow:pointer-events-auto group-focus-within/frow:opacity-100 group-hover/frow:pointer-events-auto group-hover/frow:opacity-100 dark:hover:bg-white/10 dark:hover:text-rose-400"
+                      className={cn(HOVER_ROW_BTN("frow", true), "w-[18px]")}
                     >
-                      <Trash2 className="h-[11px] w-[11px]" />
+                      <Trash2 className="size-[11px]" />
                     </button>
                   </>
                 )}
@@ -674,8 +646,8 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
   return (
     <div className="orbit-stage-enter flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* Compact Search & File Tree Actions Header */}
-      <div className="border-border flex h-[36px] shrink-0 items-center gap-1.5 border-b px-3">
-        <Search className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0" />
+      <SidePanelHeader className="justify-start gap-1.5">
+        <Search className="text-muted-foreground size-[13.5px] shrink-0" />
         <input
           type="text"
           value={query}
@@ -688,48 +660,34 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
         </span>
         {canMutate && (
           <>
-            <button
-              type="button"
+            <SidePanelIconBtn
+              active={createMode === "file"}
               title="New file"
               aria-label="New file"
               onClick={() => startCreate("file")}
-              className={cn(
-                "inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors",
-                createMode === "file"
-                  ? "bg-accent text-foreground"
-                  : "text-muted-foreground hover:bg-accent hover:text-foreground",
-              )}
             >
-              <FilePlus className="h-[13.5px] w-[13.5px]" />
-            </button>
-            <button
-              type="button"
+              <FilePlus className="size-[13.5px]" />
+            </SidePanelIconBtn>
+            <SidePanelIconBtn
+              active={createMode === "dir"}
               title="New folder"
               aria-label="New folder"
               onClick={() => startCreate("dir")}
-              className={cn(
-                "inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors",
-                createMode === "dir"
-                  ? "bg-accent text-foreground"
-                  : "text-muted-foreground hover:bg-accent hover:text-foreground",
-              )}
             >
-              <FolderPlus className="h-[13.5px] w-[13.5px]" />
-            </button>
+              <FolderPlus className="size-[13.5px]" />
+            </SidePanelIconBtn>
           </>
         )}
         {hostId && cwd && (
-          <button
-            type="button"
+          <SidePanelIconBtn
             title="Refresh file index"
             aria-label="Refresh file index"
             onClick={() => void orbitActions.ensureWorkspaceFiles(hostId, cwd, true)}
-            className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors"
           >
-            <RefreshCw className="h-[13px] w-[13px]" />
-          </button>
+            <RefreshCw className="size-[13px]" />
+          </SidePanelIconBtn>
         )}
-      </div>
+      </SidePanelHeader>
 
       {/* Inline Create File / Folder Strip */}
       {createMode && (
@@ -828,17 +786,11 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
 
       {/* Subtle Action Error Banner */}
       {actionError && (
-        <div className="flex items-center justify-between gap-2 border-b border-rose-500/25 bg-rose-500/[0.08] px-3 py-1.5 text-[11.5px] text-rose-700 dark:text-rose-300">
-          <span className="min-w-0 truncate">{actionError}</span>
-          <button
-            type="button"
-            onClick={() => setActionError(null)}
-            aria-label="Dismiss error"
-            className="inline-flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded hover:bg-rose-500/15"
-          >
-            <X className="h-[12px] w-[12px]" />
-          </button>
-        </div>
+        <SidePanelErrorBar
+          message={actionError}
+          onDismiss={() => setActionError(null)}
+          dismissLabel="Dismiss error"
+        />
       )}
 
       {/* Tree / Filtered Results */}
@@ -853,44 +805,20 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
               No files match “{query}”.
             </div>
           ) : (
-            <div className="space-y-0.5">
+            <div className="flex flex-col gap-0.5">
               {filteredList.map((filePath) => {
                 const Icon = resolveSemanticFileIcon(filePath);
                 const status = gitStatusMap.get(filePath);
+                const prefetchProps = hostId ? makeFilePrefetchProps(filePath, { hostId, cwd }) : {};
                 return (
                   <button
                     key={filePath}
                     type="button"
-                    onMouseEnter={() => {
-                      if (hostId) {
-                        scheduleHoverPrefetch(() =>
-                          orbitActions.prefetchWorkspaceFile(filePath, {
-                            hostId,
-                            cwd,
-                            intent: "hover",
-                          }),
-                        );
-                      }
-                    }}
-                    onMouseLeave={cancelHoverPrefetch}
-                    onPointerDown={(e) => {
-                      if (hostId && shouldPrefetchOnPointerDown(e)) {
-                        cancelHoverPrefetch();
-                        orbitActions.prefetchWorkspaceFile(filePath, {
-                          hostId,
-                          cwd,
-                          intent: "press",
-                        });
-                      }
-                    }}
-                    onClick={() => {
-                      cancelHoverPrefetch();
-                      if (hostId) orbitActions.openFileInSidePanel(filePath, { hostId, cwd });
-                    }}
+                    {...prefetchProps}
                     className="hover:bg-accent/60 text-foreground/85 hover:text-foreground flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors"
                   >
                     <span className="flex min-w-0 items-center gap-2">
-                      <Icon className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
+                      <Icon className="text-muted-foreground size-[13.5px] shrink-0 stroke-[1.75]" />
                       <span className="truncate font-mono">{filePath}</span>
                     </span>
                     {status && (
@@ -904,7 +832,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
             </div>
           )
         ) : (
-          <div className="space-y-0.5">{renderTree(tree, 0)}</div>
+          <div className="flex flex-col gap-0.5">{renderTree(tree, 0)}</div>
         )}
       </ScrollArea>
     </div>

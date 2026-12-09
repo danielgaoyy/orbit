@@ -9,25 +9,29 @@ import {
   useState,
   type Dispatch,
   type ReactNode,
+  type Ref,
   type SetStateAction,
 } from "react";
 import { Dialog } from "@base-ui/react/dialog";
-import { ChevronRight, Loader2, Plus, X } from "lucide-react";
+import { ChevronRight, Loader2, Plus, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
+import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Select, type SelectOption, type SelectProps } from "@/components/ui/select";
 import { HostStatusIndicator } from "@/components/ui/status-indicator";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/lib/i18n";
 import { isLocalHostCard } from "@/lib/projects";
 import type { HostCardView, HostConnectionState } from "@/lib/orbit-ipc";
-import { cn } from "@/lib/utils";
+import { cn, errorMessage } from "@/lib/utils";
 import { useOrbitSelector } from "@/state/orbit-store";
 
-export { HostStatusIndicator };
+export { HostStatusIndicator, errorMessage };
 
 /**
  * Subscribe strictly to a host's boolean online state rather than the volatile
@@ -169,7 +173,7 @@ export const SettingGroup = memo(function SettingGroup({
   children: ReactNode;
 }) {
   return (
-    <section data-setting-id={settingId} className="space-y-3">
+    <section data-setting-id={settingId} className="flex flex-col gap-3">
       <SettingGroupLabel action={action}>{title}</SettingGroupLabel>
       {children}
     </section>
@@ -225,6 +229,381 @@ export const SettingRow = memo(function SettingRow({
     </div>
   );
 });
+
+export const SettingToggleRow = memo(function SettingToggleRow({
+  title,
+  description,
+  checked,
+  onChange,
+  disabled = false,
+  settingId,
+  ariaLabel,
+  extra,
+}: SettingAnchorProps & {
+  title: ReactNode;
+  description?: ReactNode;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+  ariaLabel?: string;
+  extra?: ReactNode;
+}) {
+  const control = (
+    <ToggleSwitch
+      checked={checked}
+      disabled={disabled}
+      ariaLabel={ariaLabel ?? (typeof title === "string" ? title : undefined)}
+      onChange={onChange}
+    />
+  );
+  return (
+    <SettingRow settingId={settingId} title={title} description={description} disabled={disabled}>
+      {extra ? <div className="flex items-center gap-2">{extra}{control}</div> : control}
+    </SettingRow>
+  );
+});
+
+export function SettingSelectRow<T extends string | number>({
+  title,
+  description,
+  settingId,
+  disabled = false,
+  extra,
+  ariaLabel,
+  ...selectProps
+}: SettingAnchorProps & {
+  title: ReactNode;
+  description?: ReactNode;
+  disabled?: boolean;
+  extra?: ReactNode;
+} & SelectProps<T>) {
+  const control = (
+    <SettingSelect<T>
+      {...selectProps}
+      disabled={disabled}
+      ariaLabel={ariaLabel ?? (typeof title === "string" ? title : undefined)}
+    />
+  );
+  return (
+    <SettingRow settingId={settingId} title={title} description={description} disabled={disabled}>
+      {extra ? <div className="flex items-center gap-2">{extra}{control}</div> : control}
+    </SettingRow>
+  );
+}
+
+export function SettingTextField({
+  id,
+  label,
+  value,
+  onChange,
+  placeholder,
+  type = "text",
+  disabled = false,
+  required = false,
+  pattern,
+  autoFocus = false,
+  mono = false,
+  inputRef,
+  labelClassName,
+  inputClassName,
+  description,
+  error,
+  list,
+  min,
+  max,
+  step,
+  autoComplete,
+  children,
+}: {
+  id?: string;
+  label: ReactNode;
+  value: string;
+  onChange: (next: string) => void;
+  placeholder?: string;
+  type?: string;
+  disabled?: boolean;
+  required?: boolean;
+  pattern?: string;
+  autoFocus?: boolean;
+  mono?: boolean;
+  inputRef?: Ref<HTMLInputElement>;
+  labelClassName?: string;
+  inputClassName?: string;
+  description?: ReactNode;
+  error?: ReactNode;
+  list?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  autoComplete?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <Field data-invalid={error ? "" : undefined}>
+      <FieldLabel htmlFor={id} className={labelClassName}>{label}</FieldLabel>
+      <Input
+        id={id}
+        ref={inputRef}
+        type={type}
+        value={value}
+        disabled={disabled}
+        required={required}
+        pattern={pattern}
+        autoFocus={autoFocus}
+        list={list}
+        min={min}
+        max={max}
+        step={step}
+        autoComplete={autoComplete}
+        placeholder={placeholder}
+        aria-invalid={error ? true : undefined}
+        onChange={(e) => onChange(e.target.value)}
+        className={cn(mono && "font-mono text-[13px]", inputClassName)}
+      />
+      {description && <FieldDescription className="text-[11px]">{description}</FieldDescription>}
+      {error && <FieldError className="text-[11px]">{error}</FieldError>}
+      {children}
+    </Field>
+  );
+}
+
+export function SettingTextareaField({
+  id,
+  label,
+  value,
+  onChange,
+  placeholder,
+  rows = 4,
+  disabled = false,
+  required = false,
+  mono = false,
+  labelClassName,
+  textareaClassName,
+  description,
+  error,
+}: {
+  id?: string;
+  label: ReactNode;
+  value: string;
+  onChange: (next: string) => void;
+  placeholder?: string;
+  rows?: number;
+  disabled?: boolean;
+  required?: boolean;
+  mono?: boolean;
+  labelClassName?: string;
+  textareaClassName?: string;
+  description?: ReactNode;
+  error?: ReactNode;
+}) {
+  return (
+    <Field data-invalid={error ? "" : undefined}>
+      <FieldLabel htmlFor={id} className={labelClassName}>{label}</FieldLabel>
+      <Textarea
+        id={id}
+        rows={rows}
+        value={value}
+        disabled={disabled}
+        required={required}
+        placeholder={placeholder}
+        aria-invalid={error ? true : undefined}
+        onChange={(e) => onChange(e.target.value)}
+        className={cn(mono && "font-mono text-[13px]", textareaClassName)}
+      />
+      {description && <FieldDescription className="text-[11px]">{description}</FieldDescription>}
+      {error && <FieldError className="text-[11px]">{error}</FieldError>}
+    </Field>
+  );
+}
+
+export function SettingSelectField<T extends string | number>({
+  label,
+  labelClassName,
+  description,
+  ariaLabel,
+  children,
+  ...selectProps
+}: {
+  label: ReactNode;
+  labelClassName?: string;
+  description?: ReactNode;
+  children?: ReactNode;
+} & SelectProps<T>) {
+  return (
+    <Field>
+      <FieldLabel className={labelClassName}>{label}</FieldLabel>
+      <SettingSelect<T>
+        {...selectProps}
+        ariaLabel={ariaLabel ?? (typeof label === "string" ? label : undefined)}
+      />
+      {description && <FieldDescription className="text-[11px]">{description}</FieldDescription>}
+      {children}
+    </Field>
+  );
+}
+
+export const HostResourceActions = memo(function HostResourceActions({
+  online = true,
+  loading = false,
+  onRefresh,
+  refreshLabel,
+  refreshStyle = "icon-button",
+  addLabel,
+  addSettingId,
+  addVariant = "outline",
+  onAdd,
+  extra,
+}: {
+  online?: boolean;
+  loading?: boolean;
+  onRefresh?: () => void;
+  refreshLabel?: string;
+  refreshStyle?: "icon-button" | "ghost-icon" | "outline-icon";
+  addLabel?: ReactNode;
+  addSettingId?: string;
+  addVariant?: "default" | "outline";
+  onAdd?: () => void;
+  extra?: ReactNode;
+}) {
+  const label = refreshLabel ?? t("common.refresh");
+  return (
+    <div className="flex items-center gap-2">
+      {onRefresh &&
+        (refreshStyle === "icon-button" ? (
+          <IconButton disabled={loading || !online} tooltip={label} onClick={onRefresh}>
+            <RefreshCw className={cn(loading && "animate-spin")} />
+          </IconButton>
+        ) : (
+          <Button
+            type="button"
+            variant={refreshStyle === "outline-icon" ? "outline" : "ghost"}
+            size="icon-sm"
+            aria-label={label}
+            title={label}
+            disabled={loading || !online}
+            onClick={onRefresh}
+          >
+            <RefreshCw className={cn(loading && "animate-spin")} />
+          </Button>
+        ))}
+      {extra}
+      {addLabel && onAdd && (
+        <Button
+          type="button"
+          data-setting-id={addSettingId}
+          variant={addVariant}
+          size="sm"
+          disabled={!online}
+          onClick={onAdd}
+          className="text-[13px]"
+        >
+          <Plus data-icon="inline-start" />
+          {addLabel}
+        </Button>
+      )}
+    </div>
+  );
+});
+
+export function HostSectionGuard({
+  online = true,
+  offlineMessage,
+  loading = false,
+  loadingLabel,
+  error,
+  empty = false,
+  emptyMessage,
+  emptyContent,
+  cardClassName,
+  settingId,
+  fallback = false,
+  children,
+}: {
+  online?: boolean;
+  offlineMessage?: ReactNode;
+  loading?: boolean;
+  loadingLabel?: ReactNode;
+  error?: string | null;
+  empty?: boolean;
+  emptyMessage?: ReactNode;
+  emptyContent?: ReactNode;
+  cardClassName?: string;
+  settingId?: string;
+  fallback?: boolean;
+  children: ReactNode;
+}) {
+  if (!online && offlineMessage) {
+    return (
+      <SettingStatusCard
+        settingId={settingId}
+        fallback={fallback}
+        className={cardClassName}
+        message={offlineMessage}
+      />
+    );
+  }
+  if (loading) {
+    return (
+      <>
+        <SettingErrorBanner message={error} />
+        <SettingStatusCard loading loadingLabel={loadingLabel} className={cardClassName} />
+      </>
+    );
+  }
+  if (empty) {
+    return (
+      <>
+        <SettingErrorBanner message={error} />
+        {emptyContent ?? (
+          <SettingStatusCard
+            settingId={settingId}
+            fallback={fallback}
+            className={cardClassName}
+            message={emptyMessage}
+          />
+        )}
+      </>
+    );
+  }
+  return (
+    <>
+      <SettingErrorBanner message={error} />
+      {children}
+    </>
+  );
+}
+
+export function formatKeyValueLines(
+  map: Record<string, string>,
+  sep: string,
+  sort = false,
+): string {
+  const entries = Object.entries(map);
+  if (sort) entries.sort(([a], [b]) => a.localeCompare(b));
+  return entries.map(([k, v]) => `${k}${sep}${v}`).join("\n");
+}
+
+export function parseKeyValueLines(
+  raw: string,
+  sep: "=" | ":",
+  opts?: { skipComments?: boolean; trimValue?: boolean; keyPattern?: RegExp },
+): { values: Record<string, string>; invalidLine: string | null } {
+  const values: Record<string, string> = Object.create(null);
+  const trimValue = opts?.trimValue ?? true;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || (opts?.skipComments && trimmed.startsWith("#"))) continue;
+    const idx = trimmed.indexOf(sep);
+    if (idx <= 0) return { values, invalidLine: trimmed };
+    const key = trimmed.slice(0, idx).trim();
+    const val = trimValue ? trimmed.slice(idx + 1).trim() : trimmed.slice(idx + 1);
+    if (!key || (opts?.keyPattern && !opts.keyPattern.test(key))) {
+      return { values, invalidLine: trimmed };
+    }
+    values[key] = val;
+  }
+  return { values, invalidLine: null };
+}
 
 export const SettingDisclosureCard = memo(function SettingDisclosureCard({
   title,
@@ -430,10 +809,6 @@ export function hostConnectionLabel(state: HostConnectionState): string {
     default:
       return t("settings.statusOffline");
   }
-}
-
-export function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 export function parseArgsLine(raw: string): string[] {

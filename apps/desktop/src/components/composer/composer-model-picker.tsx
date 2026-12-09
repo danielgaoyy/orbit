@@ -620,28 +620,24 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       ? `${activeTriggerLabel} ${activeEffortLabel}`
       : activeTriggerLabel;
 
-  const focusFlyoutFirstItem = useCallback(() => {
+  const focusFirstButton = useCallback((ref: React.RefObject<HTMLDivElement | null>) => {
     window.requestAnimationFrame(() => {
-      const firstBtn = thinkingSubmenuRef.current?.querySelector<HTMLButtonElement>("button");
-      firstBtn?.focus();
+      ref.current?.querySelector<HTMLButtonElement>("button")?.focus();
     });
   }, []);
-
-  const focusLevel3FirstItem = useCallback(() => {
-    window.requestAnimationFrame(() => {
-      const firstBtn = level3SubmenuRef.current?.querySelector<HTMLButtonElement>("button");
-      firstBtn?.focus();
-    });
-  }, []);
+  const isModelLeafActive = (modelId: string) =>
+    effectiveBrowsedProvider === activeProvider &&
+    resolvedSelectedModelIdOnActive?.toLowerCase() === modelId.toLowerCase();
+  const resolveLeafEffort = (leaf: BrowsedModelLeaf | null, isActive: boolean): ReasoningEffort | null =>
+    leaf && leaf.thinkingOptions.length > 0
+      ? isActive
+        ? effectiveActiveEffort
+        : (leaf.defaultEffort ?? leaf.thinkingOptions[0]?.effort ?? null)
+      : null;
 
   const renderThinkingOptionButtons = (target: BrowsedModelLeaf, markL2Item = false) =>
     target.thinkingOptions.map((opt) => {
-      const isTargetActive =
-        effectiveBrowsedProvider === activeProvider &&
-        resolvedSelectedModelIdOnActive?.toLowerCase() === target.id.toLowerCase();
-      const isSelected =
-        isTargetActive &&
-        (opt.effort === effectiveActiveEffort);
+      const isSelected = isModelLeafActive(target.id) && opt.effort === effectiveActiveEffort;
       return (
         <button
           key={opt.effort}
@@ -919,109 +915,83 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
               {effectiveBrowsedProvider === "acp" ? (
                 <div className="flex flex-col gap-0.5">
                   {canSwitchAgentEngine ? (
-                    <>
-                      {installedAcpAgents.map((item) => {
-                        const isSelectedAcp =
-                          activeProvider === "acp" && effectiveAcpAgentId === item.spec.id;
-                        return (
-                          <button
-                            key={item.spec.id}
-                            type="button"
-                            title={item.spec.name}
-                            onMouseEnter={() => scheduleFlyoutRow(null, null, true)}
-                            onClick={() => {
-                              orbitActions.setDraftConfig({
-                                provider: "acp",
-                                acpAgentId: item.spec.id,
-                                model: null,
-                                fastMode: false,
-                              });
-                              setModelPopoverOpen(false);
-                            }}
-                            className={cn(
-                              "flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 overflow-hidden rounded-[7px] px-2 text-left transition-colors",
-                              isSelectedAcp
-                                ? "bg-accent text-ink-primary"
-                                : "hover:bg-accent/65",
-                            )}
-                          >
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span
-                                className={cn(
-                                  "truncate text-[13px]",
-                                  isSelectedAcp
-                                    ? "text-ink-primary font-medium"
-                                    : "text-ink-secondary font-normal",
-                                )}
-                              >
-                                {item.spec.name}
-                              </span>
-                              {item.spec.source === "custom" && (
-                                <span className="text-ink-muted shrink-0 text-[11px]">
-                                  {t("common.custom")}
-                                </span>
+                    installedAcpAgents.map((item) => {
+                      const isSelectedAcp =
+                        activeProvider === "acp" && effectiveAcpAgentId === item.spec.id;
+                      return (
+                        <button
+                          key={item.spec.id}
+                          type="button"
+                          title={item.spec.name}
+                          onMouseEnter={() => scheduleFlyoutRow(null, null, true)}
+                          onClick={() => {
+                            orbitActions.setDraftConfig({
+                              provider: "acp",
+                              acpAgentId: item.spec.id,
+                              model: null,
+                              fastMode: false,
+                            });
+                            setModelPopoverOpen(false);
+                          }}
+                          className={cn(
+                            "flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 overflow-hidden rounded-[7px] px-2 text-left transition-colors",
+                            isSelectedAcp ? "bg-accent text-ink-primary" : "hover:bg-accent/65",
+                          )}
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "truncate text-[13px]",
+                                isSelectedAcp ? "text-ink-primary font-medium" : "text-ink-secondary font-normal",
                               )}
-                            </div>
-                            {isSelectedAcp && (
-                              <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
+                            >
+                              {item.spec.name}
+                            </span>
+                            {item.spec.source === "custom" && (
+                              <span className="text-ink-muted shrink-0 text-[11px]">
+                                {t("common.custom")}
+                              </span>
                             )}
-                          </button>
-                        );
-                      })}
-                      {selectedHostId && (
-                        <div className="border-border-subtle mt-1 border-t pt-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setModelPopoverOpen(false);
-                              orbitActions.openSettings(`host:${selectedHostId}:acp`);
-                            }}
-                            className="text-ink-muted hover:text-ink-primary hover:bg-accent/65 flex h-[26px] w-full cursor-pointer items-center rounded-[7px] px-2 text-left text-[13px] transition-colors"
-                          >
-                            {t("composer.manageAcpAgents")}
-                          </button>
-                        </div>
-                      )}
-                    </>
+                          </div>
+                          {isSelectedAcp && (
+                            <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
+                          )}
+                        </button>
+                      );
+                    })
                   ) : (
-                    <>
-                      <div
-                        title={[
-                          activeAcpSpec?.name ??
-                            effectiveAcpAgentId ??
-                            t("composer.acpAgentFallback"),
-                          rawActiveModel,
-                        ]
-                          .filter(Boolean)
-                          .join(" — ")}
-                        className="text-ink-primary flex items-center justify-between gap-2 overflow-hidden px-2 py-1 text-[13px] font-medium"
-                      >
-                        <span className="min-w-0 truncate">
-                          {activeAcpSpec?.name ??
-                            effectiveAcpAgentId ??
-                            t("composer.acpAgentFallback")}
+                    <div
+                      title={[
+                        activeAcpSpec?.name ?? effectiveAcpAgentId ?? t("composer.acpAgentFallback"),
+                        rawActiveModel,
+                      ]
+                        .filter(Boolean)
+                        .join(" — ")}
+                      className="text-ink-primary flex items-center justify-between gap-2 overflow-hidden px-2 py-1 text-[13px] font-medium"
+                    >
+                      <span className="min-w-0 truncate">
+                        {activeAcpSpec?.name ?? effectiveAcpAgentId ?? t("composer.acpAgentFallback")}
+                      </span>
+                      {rawActiveModel && (
+                        <span className="text-ink-muted min-w-0 max-w-[55%] shrink-0 truncate font-mono text-[11px] font-normal">
+                          {rawActiveModel}
                         </span>
-                        {rawActiveModel && (
-                          <span className="text-ink-muted min-w-0 max-w-[55%] shrink-0 truncate font-mono text-[11px] font-normal">
-                            {rawActiveModel}
-                          </span>
-                        )}
-                      </div>
-                      {selectedHostId && (
-                        <div className="border-border-subtle mt-1 border-t pt-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setModelPopoverOpen(false);
-                              orbitActions.openSettings(`host:${selectedHostId}:acp`);
-                            }}
-                            className="text-ink-muted hover:text-ink-primary hover:bg-accent/65 flex h-[26px] w-full cursor-pointer items-center rounded-[7px] px-2 text-left text-[13px] transition-colors"
-                          >
-                            {t("composer.manageAcpAgents")}
-                          </button>
-                        </div>
                       )}
-                    </>
+                    </div>
+                  )}
+                  {selectedHostId && (
+                    <div className="border-border-subtle mt-1 border-t pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModelPopoverOpen(false);
+                          orbitActions.openSettings(`host:${selectedHostId}:acp`);
+                        }}
+                        className="text-ink-muted hover:text-ink-primary hover:bg-accent/65 flex h-[26px] w-full cursor-pointer items-center rounded-[7px] px-2 text-left text-[13px] transition-colors"
+                      >
+                        {t("composer.manageAcpAgents")}
+                      </button>
+                    </div>
                   )}
                 </div>
               ) : (
@@ -1045,14 +1015,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
 
                     const primaryTargetLeaf: BrowsedModelLeaf | null =
                       row.kind === "group" ? (activeGroupChild ?? row.children[0] ?? null) : row;
-                    const rowEffort: ReasoningEffort | null =
-                      primaryTargetLeaf && primaryTargetLeaf.thinkingOptions.length > 0
-                        ? isModelActive
-                          ? effectiveActiveEffort
-                          : (primaryTargetLeaf.defaultEffort ??
-                            primaryTargetLeaf.thinkingOptions[0]?.effort ??
-                            null)
-                        : null;
+                    const rowEffort = resolveLeafEffort(primaryTargetLeaf, isModelActive);
                     const rowSecondary =
                       row.kind === "group"
                         ? [
@@ -1098,19 +1061,15 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                             }
                           }}
                           onKeyDown={(e) => {
-                            if (e.key === "ArrowDown") {
+                            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                               e.preventDefault();
-                              const nextRow = browsedRows[(rowIdx + 1) % browsedRows.length];
+                              const delta = e.key === "ArrowDown" ? 1 : -1;
+                              const nextRow = browsedRows[(rowIdx + delta + browsedRows.length) % browsedRows.length];
                               if (nextRow) rowRefs.current.get(nextRow.key)?.focus();
-                            } else if (e.key === "ArrowUp") {
-                              e.preventDefault();
-                              const prevRow =
-                                browsedRows[(rowIdx - 1 + browsedRows.length) % browsedRows.length];
-                              if (prevRow) rowRefs.current.get(prevRow.key)?.focus();
                             } else if (e.key === "ArrowRight" && hasFlyout) {
                               e.preventDefault();
                               scheduleFlyoutRow(row.key, e.currentTarget, true);
-                              focusFlyoutFirstItem();
+                              focusFirstButton(thinkingSubmenuRef);
                             }
                           }}
                           onClick={() => {
@@ -1171,7 +1130,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                               scheduleFlyoutRow(null, null, true);
                             } else {
                               scheduleFlyoutRow(row.key, rowRefs.current.get(row.key) ?? null, true);
-                              focusFlyoutFirstItem();
+                              focusFirstButton(thinkingSubmenuRef);
                             }
                           }}
                         />
@@ -1226,19 +1185,11 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                         className="text-popover-foreground floating-surface orbit-inline-flyout-side border-border-default relative flex w-[188px] flex-col gap-0.5 rounded-[11px] border p-1"
                       >
                         {hoveredRow.children.map((child) => {
-                          const isChildActive =
-                            effectiveBrowsedProvider === activeProvider &&
-                            resolvedSelectedModelIdOnActive?.toLowerCase() ===
-                              child.id.toLowerCase();
+                          const isChildActive = isModelLeafActive(child.id);
                           const isL3Open = hoveredSubKey === child.key;
                           const childHasFlyout =
                             child.thinkingOptions.length > 0 || child.supportsFastMode;
-                          const childEffort: ReasoningEffort | null =
-                            child.thinkingOptions.length > 0
-                              ? isChildActive
-                                ? effectiveActiveEffort
-                                : (child.defaultEffort ?? child.thinkingOptions[0]?.effort ?? null)
-                              : null;
+                          const childEffort = resolveLeafEffort(child, isChildActive);
                           const childEffortLabel = childEffort
                             ? formatEffortLabel(childEffort, t)
                             : null;
@@ -1278,7 +1229,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                       e.preventDefault();
                                       e.stopPropagation();
                                       scheduleLevel3Row(child.key, e.currentTarget, true);
-                                      focusLevel3FirstItem();
+                                      focusFirstButton(level3SubmenuRef);
                                     }
                                   }}
                                   onClick={(e) => {
@@ -1331,7 +1282,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                     scheduleLevel3Row(null, null, true);
                                   } else {
                                     scheduleLevel3Row(child.key, subRowRefs.current.get(child.key) ?? null, true);
-                                    focusLevel3FirstItem();
+                                    focusFirstButton(level3SubmenuRef);
                                   }
                                 }}
                               />
@@ -1386,19 +1337,9 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                         {renderThinkingOptionButtons(hoveredRow, true)}
 
                         {hoveredRow.supportsFastMode && (() => {
-                          const isHoveredModelActive =
-                            effectiveBrowsedProvider === activeProvider &&
-                            resolvedSelectedModelIdOnActive?.toLowerCase() ===
-                              hoveredRow.id.toLowerCase();
+                          const isHoveredModelActive = isModelLeafActive(hoveredRow.id);
                           const fastChecked = isHoveredModelActive && isFastActive;
-                          const targetEffort: ReasoningEffort | null =
-                            hoveredRow.thinkingOptions.length > 0
-                              ? isHoveredModelActive
-                                ? effectiveActiveEffort
-                                : (hoveredRow.defaultEffort ??
-                                  hoveredRow.thinkingOptions[0]?.effort ??
-                                  null)
-                              : null;
+                          const targetEffort = resolveLeafEffort(hoveredRow, isHoveredModelActive);
                           return (
                             <>
                               {hoveredRow.thinkingOptions.length > 0 && (

@@ -1,20 +1,19 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Bot, Check, ChevronRight, Copy, ExternalLink, RefreshCw, Server } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import {
   SettingCard,
+  SettingErrorBanner,
   SettingGroup,
   SettingResourceRow,
-  SettingRow,
-  SettingSelect,
-  ToggleSwitch,
+  SettingSelectRow,
+  SettingTextField,
+  SettingTextareaField,
+  SettingToggleRow,
   errorMessage,
   useCopyFeedback,
 } from "./settings-primitives";
-import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
+import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { Field, FieldLabel } from "@/components/ui/field";
 import { useI18n } from "@/lib/i18n";
 import {
   type HermesBridgeBundle,
@@ -27,39 +26,37 @@ import {
   type RouterStatusSnapshot,
   orbitIpc,
 } from "@/lib/orbit-ipc";
-import { orbitActions } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
+import { orbitActions } from "@/state/orbit-store";
 
-interface HostPersonalRouterSectionProps {
-  hostId?: string;
-}
+const INITIAL_DRAFT: PersonalRouterConfig = {
+  enabled: false,
+  router_agent_id: null,
+  provider: "acp",
+  acp_agent_id: "hermes",
+  model: null,
+  effort: null,
+  cwd: null,
+  scope: "global_fleet",
+  pre_review_mode: "medium_risk_only",
+  share_host_hermes_memory: true,
+  soul_prompt_override: null,
+  external_webhook_url: null,
+  has_external_webhook_secret: false,
+};
+
+const POLICY_KEYS = ["scope", "pre_review_mode", "share_host_hermes_memory", "soul_prompt_override", "external_webhook_url"] as const;
 
 function formatHermesVersion(raw?: string | null): string {
   const trimmed = (raw ?? "").trim();
-  if (!trimmed) return "ready";
-  return trimmed.replace(/^(?:hermes\s+agent|hermes)\s+/i, "").trim() || trimmed;
+  return trimmed ? trimmed.replace(/^(?:hermes\s+agent|hermes)\s+/i, "").trim() || trimmed : "ready";
 }
 
-/**
- * Policy fields owned exclusively by the advanced-options form: they are edited into the
- * local draft and must only reach the daemon through "Save Policy". Engine switches commit
- * the server-side config instead, so these stay out of that payload.
- */
-function hasUnsavedPolicyEdits(draft: PersonalRouterConfig, saved?: PersonalRouterConfig | null) {
+function hasUnsavedPolicyEdits(draft: PersonalRouterConfig, saved?: PersonalRouterConfig | null): boolean {
   if (!saved) return false;
-  return (
-    draft.scope !== saved.scope ||
-    draft.pre_review_mode !== saved.pre_review_mode ||
-    draft.share_host_hermes_memory !== saved.share_host_hermes_memory ||
-    (draft.soul_prompt_override ?? null) !== (saved.soul_prompt_override ?? null) ||
-    (draft.external_webhook_url ?? null) !== (saved.external_webhook_url ?? null)
-  );
+  return POLICY_KEYS.some((k) => (draft[k] ?? null) !== (saved[k] ?? null));
 }
 
-/**
- * Rebases the draft onto a fresh server snapshot while keeping policy fields the user has
- * edited but not yet saved, so switching engines neither submits nor discards them.
- */
 function rebaseDraftOntoSnapshot(
   next: PersonalRouterConfig,
   savedBefore: PersonalRouterConfig | null,
@@ -78,9 +75,7 @@ function rebaseDraftOntoSnapshot(
   };
 }
 
-export const HostPersonalRouterSection = memo(function HostPersonalRouterSection({
-  hostId,
-}: HostPersonalRouterSectionProps) {
+export const HostPersonalRouterSection = memo(function HostPersonalRouterSection({ hostId }: { hostId?: string }) {
   const { t } = useI18n();
   const [status, setStatus] = useState<RouterStatusSnapshot | null>(null);
   const [fleetHosts, setFleetHosts] = useState<RouterHostCapabilities[]>([]);
@@ -94,23 +89,9 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
   const { copiedKey, copy } = useCopyFeedback<string>(1600);
   const [webhookSecretDraft, setWebhookSecretDraft] = useState("");
   const [pendingEngine, setPendingEngine] = useState<string | null>(null);
+  const [draft, setDraft] = useState<PersonalRouterConfig>(INITIAL_DRAFT);
   const requestRef = useRef(0);
-
-  const [draft, setDraft] = useState<PersonalRouterConfig>({
-    enabled: false,
-    router_agent_id: null,
-    provider: "acp",
-    acp_agent_id: "hermes",
-    model: null,
-    effort: null,
-    cwd: null,
-    scope: "global_fleet",
-    pre_review_mode: "medium_risk_only",
-    share_host_hermes_memory: true,
-    soul_prompt_override: null,
-    external_webhook_url: null,
-    has_external_webhook_secret: false,
-  });
+  const loadedHostRef = useRef<string | null>(null);
 
   const effectiveHostId =
     primarySelection?.host_id ??
@@ -123,10 +104,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
   const scanFleetHosts = useCallback(async (options?: { silent?: boolean }) => {
     if (!options?.silent) setDiscovering(true);
     try {
-      const [hosts, primary] = await Promise.all([
-        orbitIpc.discoverFleetRouterHosts(),
-        orbitIpc.getPrimaryRouterSelection(),
-      ]);
+      const [hosts, primary] = await Promise.all([orbitIpc.discoverFleetRouterHosts(), orbitIpc.getPrimaryRouterSelection()]);
       setFleetHosts(hosts);
       setPrimarySelection(primary);
     } catch (err) {
@@ -136,22 +114,11 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
     }
   }, []);
 
-  const loadedHostRef = useRef<string | null>(null);
   const loadStatus = useCallback(async (targetHostId: string | null) => {
     const request = ++requestRef.current;
-    setBridgeBundle(null);
-    setWebhookSecretDraft("");
-    setPendingEngine(null);
-    if (!targetHostId) {
-      loadedHostRef.current = null;
-      setStatus(null);
-      setLoading(false);
-      return;
-    }
-    if (loadedHostRef.current !== targetHostId) {
-      setStatus(null);
-      setLoading(true);
-    }
+    setBridgeBundle(null); setWebhookSecretDraft(""); setPendingEngine(null);
+    if (!targetHostId) { loadedHostRef.current = null; setStatus(null); setLoading(false); return; }
+    if (loadedHostRef.current !== targetHostId) { setStatus(null); setLoading(true); }
     try {
       const snap = await orbitIpc.getPersonalRouterStatus(targetHostId);
       if (request !== requestRef.current) return;
@@ -165,51 +132,39 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
     }
   }, []);
 
-  useEffect(() => {
-    setError(null);
-    void scanFleetHosts();
-  }, [scanFleetHosts]);
-
+  useEffect(() => { setError(null); void scanFleetHosts(); }, [scanFleetHosts]);
   useEffect(() => {
     void loadStatus(effectiveHostId);
-    return () => {
-      requestRef.current++;
-    };
+    return () => { requestRef.current++; };
   }, [effectiveHostId, loadStatus]);
+
+  const commitPrimarySelection = async (targetHostId: string, agentId: string | null, openAfter = false) => {
+    const nextPrimary = await orbitIpc.setPrimaryRouterSelection({
+      host_id: targetHostId, agent_id: agentId, updated_at_ms: Date.now(),
+    });
+    setPrimarySelection(nextPrimary);
+    orbitActions.setPrimaryRouterHostId(nextPrimary?.host_id ?? targetHostId);
+    if (openAfter && agentId) {
+      orbitActions.selectAgent(targetHostId, agentId);
+      orbitActions.closeSettings();
+    }
+  };
 
   const applyEngineSwitch = async (value: string) => {
     if (!effectiveHostId) return;
     const provider: ProviderKind = value.startsWith("acp:") ? "acp" : (value as ProviderKind);
     const acpId = value.startsWith("acp:") ? value.slice(4) : null;
-    // Base the payload on the server-side saved config, never on `draft`: unsaved advanced
-    // policy edits must not be committed by an engine switch.
     const savedBefore = status?.config ?? null;
     const draftBefore = draft;
-    const base = savedBefore ?? draftBefore;
-    const nextCfg: PersonalRouterConfig = {
-      ...base,
-      enabled: true,
-      provider,
-      acp_agent_id: acpId,
-      model: null,
-      effort: null,
-    };
-    setSaving(true);
-    setError(null);
+    setSaving(true); setError(null);
     try {
-      const snap = await orbitIpc.configurePersonalRouter(effectiveHostId, nextCfg, true);
+      const snap = await orbitIpc.configurePersonalRouter(effectiveHostId, {
+        ...(savedBefore ?? draftBefore), enabled: true, provider, acp_agent_id: acpId, model: null, effort: null,
+      }, true);
       loadedHostRef.current = effectiveHostId;
       setStatus(snap);
       setDraft(rebaseDraftOntoSnapshot(snap.config, savedBefore, draftBefore));
-      if (snap.router_agent?.agent_id) {
-        const nextPrimary = await orbitIpc.setPrimaryRouterSelection({
-          host_id: effectiveHostId,
-          agent_id: snap.router_agent.agent_id,
-          updated_at_ms: Date.now(),
-        });
-        setPrimarySelection(nextPrimary);
-        orbitActions.setPrimaryRouterHostId(nextPrimary?.host_id ?? effectiveHostId);
-      }
+      if (snap.router_agent?.agent_id) await commitPrimarySelection(effectiveHostId, snap.router_agent.agent_id);
       void scanFleetHosts({ silent: true });
     } catch (err) {
       setError(errorMessage(err));
@@ -218,50 +173,21 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
     }
   };
 
-  /**
-   * Engine switches archive the live Router conversation on the daemon side, which is
-   * destructive and unrecoverable, so gate it behind confirmation whenever such a session
-   * actually exists. First-time setup has nothing to lose and switches directly.
-   */
-  const handleEngineSwitch = (value: string) => {
-    if (!effectiveHostId) return;
-    if (status?.router_agent?.agent_id) {
-      setPendingEngine(value);
-      return;
-    }
-    void applyEngineSwitch(value);
-  };
-
   const handleSave = async (activate: boolean) => {
     if (!effectiveHostId) return;
-    setSaving(true);
-    setError(null);
+    setSaving(true); setError(null);
     try {
-      const nextCfg: PersonalRouterConfig = {
-        ...draft,
-        enabled: activate ? true : draft.enabled,
-      };
       const snap = await orbitIpc.configurePersonalRouter(
         effectiveHostId,
-        nextCfg,
+        { ...draft, enabled: activate ? true : draft.enabled },
         activate,
-        webhookSecretDraft.trim() ? webhookSecretDraft.trim() : undefined,
+        webhookSecretDraft.trim() || undefined,
       );
       loadedHostRef.current = effectiveHostId;
       setStatus(snap);
       setDraft(snap.config);
       setWebhookSecretDraft("");
-      if (activate && snap.router_agent?.agent_id) {
-        const nextPrimary = await orbitIpc.setPrimaryRouterSelection({
-          host_id: effectiveHostId,
-          agent_id: snap.router_agent.agent_id,
-          updated_at_ms: Date.now(),
-        });
-        setPrimarySelection(nextPrimary);
-        orbitActions.setPrimaryRouterHostId(nextPrimary?.host_id ?? effectiveHostId);
-        orbitActions.selectAgent(effectiveHostId, snap.router_agent.agent_id);
-        orbitActions.closeSettings();
-      }
+      if (activate && snap.router_agent?.agent_id) await commitPrimarySelection(effectiveHostId, snap.router_agent.agent_id, true);
       void scanFleetHosts({ silent: true });
     } catch (err) {
       setError(errorMessage(err));
@@ -277,9 +203,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
       orbitActions.closeSettings();
       return;
     }
-
-    setActivatingHostId(target.host_id);
-    setError(null);
+    setActivatingHostId(target.host_id); setError(null);
     try {
       const existingSnap = await orbitIpc.getPersonalRouterStatus(target.host_id);
       const existing = existingSnap.config;
@@ -288,40 +212,19 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
         orbitActions.closeSettings();
         return;
       }
-
       const useFallbackProvider =
-        !target.hermes_installed &&
-        !existing.enabled &&
-        !existing.router_agent_id &&
-        existing.provider === "acp" &&
-        (existing.acp_agent_id ?? "hermes") === "hermes";
-      const provider: ProviderKind = useFallbackProvider
-        ? (target.available_providers[0] ?? "claude_code")
-        : existing.provider;
-      const acpAgentId = useFallbackProvider ? null : (existing.acp_agent_id ?? null);
-
-      const nextCfg: PersonalRouterConfig = {
+        !target.hermes_installed && !existing.enabled && !existing.router_agent_id &&
+        existing.provider === "acp" && (existing.acp_agent_id ?? "hermes") === "hermes";
+      const snap = await orbitIpc.configurePersonalRouter(target.host_id, {
         ...existing,
         enabled: true,
         router_agent_id: existing.router_agent_id ?? target.active_router_agent_id ?? null,
-        provider,
-        acp_agent_id: acpAgentId,
-      };
-
-      const snap = await orbitIpc.configurePersonalRouter(target.host_id, nextCfg, true);
-      const nextPrimary = await orbitIpc.setPrimaryRouterSelection({
-        host_id: target.host_id,
-        agent_id: snap.router_agent?.agent_id ?? target.active_router_agent_id ?? null,
-        updated_at_ms: Date.now(),
-      });
-      setPrimarySelection(nextPrimary);
-      orbitActions.setPrimaryRouterHostId(nextPrimary?.host_id ?? target.host_id);
+        provider: useFallbackProvider ? (target.available_providers[0] ?? "claude_code") : existing.provider,
+        acp_agent_id: useFallbackProvider ? null : (existing.acp_agent_id ?? null),
+      }, true);
       setStatus(snap);
       setDraft(snap.config);
-      if (snap.router_agent?.agent_id) {
-        orbitActions.selectAgent(target.host_id, snap.router_agent.agent_id);
-        orbitActions.closeSettings();
-      }
+      await commitPrimarySelection(target.host_id, snap.router_agent?.agent_id ?? target.active_router_agent_id ?? null, Boolean(snap.router_agent?.agent_id));
       void scanFleetHosts();
     } catch (err) {
       setError(errorMessage(err));
@@ -330,18 +233,6 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
     }
   };
 
-  const handleExportBridge = async () => {
-    if (!effectiveHostId) return;
-    try {
-      const bundle = await orbitIpc.exportHermesBridgeConfig(effectiveHostId);
-      setBridgeBundle(bundle);
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  };
-
-  const copyText = (key: string, text: string) => void copy(text, key);
-
   const engine = draft.provider === "acp" ? `acp:${draft.acp_agent_id ?? "hermes"}` : draft.provider;
   const engines = [
     { value: "acp:hermes", label: "Hermes Agent (ACP)" },
@@ -349,22 +240,16 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
     { value: "codex", label: "OpenAI Codex" },
     { value: "antigravity", label: "Antigravity (agy)" },
   ];
-  if (!engines.some((option) => option.value === engine)) engines.push({ value: engine, label: engine });
-  const pending = saving || loading || !!activatingHostId;
-  const pendingEngineLabel =
-    engines.find((option) => option.value === pendingEngine)?.label ?? pendingEngine ?? "";
-  const keepsPolicyDraft = hasUnsavedPolicyEdits(draft, status?.config);
+  if (!engines.some((o) => o.value === engine)) engines.push({ value: engine, label: engine });
+  const pending = saving || loading || Boolean(activatingHostId);
+  const pendingEngineLabel = engines.find((o) => o.value === pendingEngine)?.label ?? pendingEngine ?? "";
+
   return (
     <SettingGroup
       title={t("settings.navPersonalRouter")}
       action={
         <div className="flex items-center gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={discovering || pending}
-            onClick={() => void scanFleetHosts()}
-          >
+          <Button size="sm" variant="outline" disabled={discovering || pending} onClick={() => void scanFleetHosts()}>
             <RefreshCw className={cn(discovering && "animate-spin")} />
             {t(discovering ? "settings.personalAgentScanning" : "settings.personalAgentScanFleet")}
           </Button>
@@ -388,20 +273,11 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
       }
     >
       <div className="flex flex-col gap-3">
-        <p className="text-[13px] text-ink-secondary">{t("settings.personalAgentDesc")}</p>
-        {error && (
-          <p
-            role="alert"
-            className="rounded-lg border border-signal-danger-border bg-signal-danger-bg p-3 text-[13px] text-signal-danger"
-          >
-            {error}
-          </p>
-        )}
+        <p className="text-ink-secondary text-[13px]">{t("settings.personalAgentDesc")}</p>
+        <SettingErrorBanner message={error} className="p-3" />
         <SettingCard settingId="settings.personalAgentChooseHost">
           {!fleetHosts.length && (
-            <p className="px-4 py-3 text-[13px] text-ink-muted">
-              {t(discovering ? "common.loading" : "settings.personalAgentNoHosts")}
-            </p>
+            <p className="text-ink-muted px-4 py-3 text-[13px]">{t(discovering ? "common.loading" : "settings.personalAgentNoHosts")}</p>
           )}
           {fleetHosts.map((host) => {
             const primary = primarySelection?.host_id === host.host_id;
@@ -411,160 +287,117 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
               host.hermes_has_existing_memory && "~/.hermes/memories",
               host.hermes_gateway_running && t("settings.agentGatewayActive"),
               host.recommendation_reason,
-            ]
-              .filter(Boolean)
-              .join(" · ");
+            ].filter(Boolean).join(" · ");
             return (
               <SettingResourceRow
                 key={host.host_id}
-                icon={
-                  <Server
-                    className={cn("size-[15px]", host.online ? "text-ink-secondary" : "text-ink-faint")}
-                  />
-                }
+                icon={<Server className={cn("size-[15px]", host.online ? "text-ink-secondary" : "text-ink-faint")} />}
                 title={host.host_name}
                 description={capabilities}
-                status={
-                  primary
-                    ? t("settings.personalAgentActiveBadge")
-                    : t(host.online ? "common.online" : "common.offline")
-                }
+                status={primary ? t("settings.personalAgentActiveBadge") : t(host.online ? "common.online" : "common.offline")}
                 action={
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={!host.online || pending}
-                    onClick={() => void handleSelectPrimaryHost(host)}
-                  >
-                    {t(
-                      activatingHostId === host.host_id
-                        ? "settings.personalAgentActivating"
-                        : primary && host.active_router_agent_id
-                          ? "settings.personalAgentOpenAction"
-                          : "settings.personalAgentUseAction",
-                    )}
+                  <Button size="sm" variant="outline" disabled={!host.online || pending} onClick={() => void handleSelectPrimaryHost(host)}>
+                    {t(activatingHostId === host.host_id ? "settings.personalAgentActivating" : primary && host.active_router_agent_id ? "settings.personalAgentOpenAction" : "settings.personalAgentUseAction")}
                   </Button>
                 }
               />
             );
           })}
         </SettingCard>
+
         {effectiveHostId && (
           <>
             <SettingCard>
-              <SettingRow
+              <SettingSelectRow
                 settingId="settings.personalAgentEngineLabel"
                 title={t("settings.personalAgentEngineLabel")}
                 description={t("settings.personalAgentEngineHint")}
-              >
-                <SettingSelect
-                  disabled={pending || !status}
-                  value={engine}
-                  options={engines}
-                  ariaLabel={t("settings.personalAgentEngineLabel")}
-                  onChange={handleEngineSwitch}
-                />
-              </SettingRow>
+                disabled={pending || !status}
+                value={engine}
+                options={engines}
+                onChange={(val) => {
+                  if (status?.router_agent?.agent_id) setPendingEngine(val);
+                  else void applyEngineSwitch(val);
+                }}
+              />
             </SettingCard>
-            <details className="group/router rounded-xl border border-border-subtle bg-surface-raised">
+            <details className="group/router border-border-subtle bg-surface-raised rounded-xl border">
               <summary
                 data-setting-id="settings.personalAgentAdvancedOptions"
                 className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-[13px] font-medium [&::-webkit-details-marker]:hidden"
               >
                 {t("settings.personalAgentAdvancedOptions")}
-                <ChevronRight className="size-[14px] text-ink-muted group-open/router:rotate-90" />
+                <ChevronRight className="text-ink-muted size-[14px] group-open/router:rotate-90" />
               </summary>
-              <fieldset
-                disabled={pending || !status}
-                className="space-y-3 border-t border-border-subtle px-4 py-3"
-              >
-                <SettingRow title={t("settings.personalAgentScopeLabel")} disabled={pending || !status}>
-                  <SettingSelect<RouterScope>
-                    value={draft.scope}
-                    disabled={pending || !status}
-                    ariaLabel={t("settings.personalAgentScopeLabel")}
-                    options={[
-                      { value: "global_fleet", label: t("settings.agentFleetScope") },
-                      { value: "local_host_only", label: t("settings.agentLocalScope") },
-                    ]}
-                    onChange={(scope) => setDraft((d) => ({ ...d, scope }))}
-                  />
-                </SettingRow>
-                <SettingRow title={t("settings.personalAgentGuardianLabel")} disabled={pending || !status}>
-                  <SettingSelect<RouterPreReviewMode>
-                    value={draft.pre_review_mode}
-                    disabled={pending || !status}
-                    ariaLabel={t("settings.personalAgentGuardianLabel")}
-                    options={[
-                      { value: "medium_risk_only", label: t("settings.agentReviewMedium") },
-                      { value: "assist_only", label: t("settings.agentAssistOnly") },
-                      { value: "disabled", label: t("settings.agentReviewDisabled") },
-                    ]}
-                    onChange={(pre_review_mode) => setDraft((d) => ({ ...d, pre_review_mode }))}
-                  />
-                </SettingRow>
-                <SettingRow title={t("settings.personalAgentShareHermesMemory")} disabled={pending || !status}>
-                  <ToggleSwitch
-                    checked={draft.share_host_hermes_memory}
-                    disabled={pending || !status}
-                    ariaLabel={t("settings.personalAgentShareHermesMemory")}
-                    onChange={(share_host_hermes_memory) =>
-                      setDraft((d) => ({ ...d, share_host_hermes_memory }))
-                    }
-                  />
-                </SettingRow>
-                <Field>
-                  <FieldLabel htmlFor="router-discipline">
-                    {t("settings.personalAgentCustomDiscipline")}
-                  </FieldLabel>
-                  <Textarea
-                    id="router-discipline"
-                    value={draft.soul_prompt_override ?? ""}
-                    onChange={(event) =>
-                      setDraft((d) => ({ ...d, soul_prompt_override: event.target.value || null }))
-                    }
-                    rows={3}
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="router-webhook">{t("settings.personalAgentWebhookUrl")}</FieldLabel>
-                  <Input
-                    id="router-webhook"
-                    value={draft.external_webhook_url ?? ""}
-                    type="url"
-                    placeholder="http://127.0.0.1:8642/webhooks/orbit"
-                    onChange={(event) =>
-                      setDraft((d) => ({ ...d, external_webhook_url: event.target.value || null }))
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="router-secret">
-                    {t("settings.personalAgentWebhookSecret")}
-                  </FieldLabel>
-                  <Input
-                    id="router-secret"
-                    type="password"
-                    autoComplete="new-password"
-                    value={webhookSecretDraft}
-                    placeholder={draft.has_external_webhook_secret ? "••••••••" : undefined}
-                    onChange={(event) => setWebhookSecretDraft(event.target.value)}
-                  />
-                </Field>
+              <fieldset disabled={pending || !status} className="border-border-subtle flex flex-col gap-3 border-t px-4 py-3">
+                <SettingSelectRow<RouterScope>
+                  title={t("settings.personalAgentScopeLabel")}
+                  disabled={pending || !status}
+                  value={draft.scope}
+                  options={[
+                    { value: "global_fleet", label: t("settings.agentFleetScope") },
+                    { value: "local_host_only", label: t("settings.agentLocalScope") },
+                  ]}
+                  onChange={(scope) => setDraft((d) => ({ ...d, scope }))}
+                />
+                <SettingSelectRow<RouterPreReviewMode>
+                  title={t("settings.personalAgentGuardianLabel")}
+                  disabled={pending || !status}
+                  value={draft.pre_review_mode}
+                  options={[
+                    { value: "medium_risk_only", label: t("settings.agentReviewMedium") },
+                    { value: "assist_only", label: t("settings.agentAssistOnly") },
+                    { value: "disabled", label: t("settings.agentReviewDisabled") },
+                  ]}
+                  onChange={(pre_review_mode) => setDraft((d) => ({ ...d, pre_review_mode }))}
+                />
+                <SettingToggleRow
+                  title={t("settings.personalAgentShareHermesMemory")}
+                  disabled={pending || !status}
+                  checked={draft.share_host_hermes_memory}
+                  onChange={(share_host_hermes_memory) => setDraft((d) => ({ ...d, share_host_hermes_memory }))}
+                />
+                <SettingTextareaField
+                  id="router-discipline"
+                  label={t("settings.personalAgentCustomDiscipline")}
+                  rows={3}
+                  value={draft.soul_prompt_override ?? ""}
+                  onChange={(v) => setDraft((d) => ({ ...d, soul_prompt_override: v || null }))}
+                />
+                <SettingTextField
+                  id="router-webhook"
+                  label={t("settings.personalAgentWebhookUrl")}
+                  type="url"
+                  value={draft.external_webhook_url ?? ""}
+                  placeholder="http://127.0.0.1:8642/webhooks/orbit"
+                  onChange={(v) => setDraft((d) => ({ ...d, external_webhook_url: v || null }))}
+                />
+                <SettingTextField
+                  id="router-secret"
+                  label={t("settings.personalAgentWebhookSecret")}
+                  type="password"
+                  autoComplete="new-password"
+                  value={webhookSecretDraft}
+                  placeholder={draft.has_external_webhook_secret ? "••••••••" : undefined}
+                  onChange={setWebhookSecretDraft}
+                />
                 <div className="flex flex-wrap gap-2">
-                  <Button size="sm" onClick={() => void handleSave(false)}>
-                    {t("settings.personalAgentSavePolicy")}
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => void handleExportBridge()}>
+                  <Button size="sm" onClick={() => void handleSave(false)}>{t("settings.personalAgentSavePolicy")}</Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={async () => {
+                      try { setBridgeBundle(await orbitIpc.exportHermesBridgeConfig(effectiveHostId)); }
+                      catch (err) { setError(errorMessage(err)); }
+                    }}
+                  >
                     <ExternalLink />
                     {t("settings.personalAgentExportBridge")}
                   </Button>
                 </div>
                 {bridgeBundle && (
-                  <div className="space-y-3 rounded-lg bg-surface-recessed p-3">
-                    <div className="text-[13px] font-medium">
-                      {bridgeBundle.host_name} · ~/.hermes/config.yaml
-                    </div>
+                  <div className="bg-surface-recessed flex flex-col gap-3 rounded-lg p-3">
+                    <div className="text-[13px] font-medium">{bridgeBundle.host_name} · ~/.hermes/config.yaml</div>
                     {[
                       { key: "mcp", title: "Streamable HTTP MCP", body: bridgeBundle.mcp_yaml_snippet },
                       { key: "toolset", title: "ACP", body: bridgeBundle.acp_toolset_yaml_snippet },
@@ -572,12 +405,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
                       <div key={item.key}>
                         <div className="flex items-center justify-between text-[11px]">
                           <span>{item.title}</span>
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            aria-label={t("common.copy")}
-                            onClick={() => void copyText(item.key, item.body)}
-                          >
+                          <Button size="icon-sm" variant="ghost" aria-label={t("common.copy")} onClick={() => void copy(item.body, item.key)}>
                             {copiedKey === item.key ? <Check /> : <Copy />}
                           </Button>
                         </div>
@@ -591,22 +419,17 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
           </>
         )}
       </div>
+
       <ConfirmDialog
         open={pendingEngine !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingEngine(null);
-        }}
+        onOpenChange={(open) => { if (!open) setPendingEngine(null); }}
         title={t("settings.personalAgentSwitchConfirmTitle", { engine: pendingEngineLabel })}
         description={t("settings.personalAgentSwitchConfirmBody")}
-        detail={
-          keepsPolicyDraft ? t("settings.personalAgentSwitchConfirmDraftKept") : undefined
-        }
+        detail={hasUnsavedPolicyEdits(draft, status?.config) ? t("settings.personalAgentSwitchConfirmDraftKept") : undefined}
         confirmLabel={t("settings.personalAgentSwitchConfirmAction")}
         tone="danger"
         defaultAction="cancel"
-        onConfirm={async () => {
-          if (pendingEngine !== null) await applyEngineSwitch(pendingEngine);
-        }}
+        onConfirm={async () => { if (pendingEngine !== null) await applyEngineSwitch(pendingEngine); }}
       />
     </SettingGroup>
   );

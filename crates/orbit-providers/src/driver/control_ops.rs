@@ -157,6 +157,223 @@ pub fn record_failed_control_settlement(
     true
 }
 
+/// Planned control step built by a provider's runtime settings starter (`start_*_runtime_settings`)
+/// before atomic SQLite reservation and dispatch via [`submit_planned_control_batch`].
+pub(crate) struct PlannedControlStep<E> {
+    pub(crate) method: String,
+    pub(crate) target_field: &'static str,
+    pub(crate) target_value: String,
+    pub(crate) payload_template: String,
+    pub(crate) effect: E,
+}
+
+/// Persists and dispatches a planned batch of runtime settings updates across ACP, Claude, Pi,
+/// and Antigravity — handling empty/local-only completion, atomic batch persistence, acked
+/// `PendingControlBatch` dispatch, and fire-and-forget test fallback in one shared routine.
+///
+/// Returns `true` when the caller should apply any trailing local-only state updates (i.e. when
+/// `planned` was empty or fire-and-forget writes all succeeded).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn submit_planned_control_batch<E, FFApply>(
+    provider_label: &str,
+    wire_kind: super::types::ControlOpWireKind,
+    shim: &orbit_shim::ShimClient,
+    evt_tx: &mpsc::Sender<DriverEvent>,
+    next_rpc_id: &mut i64,
+    rpc_registry: &mut SessionRpcRegistry,
+    pending_control_batches: &mut HashMap<String, PendingControlBatch<E>>,
+    planned: Vec<PlannedControlStep<E>>,
+    ack: Option<ControlCommandReceipt>,
+    local_only_mode: Option<SessionMode>,
+    local_only_flag: bool,
+    emit_ff_write_error_notice: bool,
+    mut apply_ff_effect: FFApply,
+) -> bool
+where
+    FFApply: FnMut(&str, E),
+{
+    if planned.is_empty() {
+        if let Some(tx) = ack {
+            tx.send(ControlCommandOutcome::applied_local_only());
+        }
+        return true;
+    }
+
+    let op_items: Vec<(&str, &str, &str, &str)> = planned
+        .iter()
+        .map(|s| {
+            (
+                s.method.as_str(),
+                s.target_field,
+                s.target_value.as_str(),
+                s.payload_template.as_str(),
+            )
+        })
+        .collect();
+    let allocated = match rpc_registry
+        .allocate_and_persist_control_op_batch_with_payloads(
+            next_rpc_id,
+            ack.as_ref().map(|a| a.op_id()),
+            wire_kind,
+            &op_items,
+        )
+        .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            let _ = evt_tx
+                .send(DriverEvent::Notice {
+                    level: "warning".into(),
+                    message: format!("Failed to persist {provider_label} control RPC batch: {err}"),
+                })
+                .await;
+            if let Some(tx) = ack {
+                tx.send(ControlCommandOutcome::Rejected { error: err });
+            }
+            return false;
+        }
+    };
+
+    if let Some(tx) = ack {
+        let steps: VecDeque<PendingControlStep<E>> = allocated
+            .into_iter()
+            .zip(planned)
+            .enumerate()
+            .map(|(idx, ((id, key, req_line), step))| PendingControlStep {
+                sub_index: idx as i64,
+                rpc_id: id,
+                rpc_key: key,
+                method: step.method,
+                target_field: step.target_field.to_string(),
+                req_line,
+                effect: step.effect,
+            })
+            .collect();
+        dispatch_control_batch_first_step(
+            provider_label,
+            shim,
+            evt_tx,
+            rpc_registry,
+            pending_control_batches,
+            steps,
+            tx,
+            local_only_mode,
+            local_only_flag,
+        )
+        .await;
+        return false;
+    }
+
+    for (idx, ((_id, key, req_line), step)) in allocated.iter().zip(planned).enumerate() {
+        if let Err(err) = write_control_to_shim(shim, req_line.clone()).await {
+            if !matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                rpc_registry.rollback_control_rpc(key).await;
+            }
+            for (_, unsent_key, _) in &allocated[idx + 1..] {
+                rpc_registry.rollback_control_rpc(unsent_key).await;
+            }
+            if emit_ff_write_error_notice {
+                let _ = evt_tx
+                    .send(DriverEvent::Notice {
+                        level: "warning".into(),
+                        message: format!("Failed to send {provider_label} {}: {err}", step.method),
+                    })
+                    .await;
+            }
+            return false;
+        }
+        apply_ff_effect(key, step.effect);
+    }
+    true
+}
+
+async fn ack_and_reclaim_control_response(
+    shim: &orbit_shim::ShimClient,
+    rpc_registry: &mut SessionRpcRegistry,
+    key: &str,
+) {
+    let keys = [key.to_string()];
+    if let Ok(true) = shim
+        .ack_control_responses_confirmed(&keys, std::time::Duration::from_secs(1))
+        .await
+    {
+        rpc_registry.mark_control_responses_reclaimed(&keys).await;
+    }
+}
+
+fn send_batch_error_outcome(
+    ack: ControlCommandReceipt,
+    applied: ControlAppliedFields,
+    persisted: ControlPersistedFields,
+    error: String,
+    transport_failure: bool,
+) {
+    if applied.is_empty() && !persisted.any() {
+        ack.send(ControlCommandOutcome::Rejected { error });
+    } else {
+        ack.send(ControlCommandOutcome::PartialDelivery {
+            error,
+            applied,
+            persisted,
+            transport_failure,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_and_record_failed_settlement(
+    evt_tx: &mpsc::Sender<DriverEvent>,
+    rpc_registry: &mut SessionRpcRegistry,
+    failed_control_settlements: &mut Vec<FailedControlSettlement>,
+    pending_frame_boundary: &mut Option<u64>,
+    op_id: String,
+    sub_index: i64,
+    rpc_key: String,
+    target_field: String,
+    target_value: String,
+    status: &str,
+    error_message: String,
+    frame_seq: Option<u64>,
+    settle_err: String,
+) {
+    *pending_frame_boundary = None;
+    rpc_registry
+        .persist_control_settlement_handoff(ControlSettlementHandoff {
+            op_id: op_id.clone(),
+            sub_index,
+            rpc_key: rpc_key.clone(),
+            frame_seq: frame_seq.unwrap_or(0),
+            target_field: target_field.clone(),
+            target_value: target_value.clone(),
+            status: status.to_string(),
+            error_message: error_message.clone(),
+        })
+        .await;
+    let is_first = record_failed_control_settlement(
+        failed_control_settlements,
+        FailedControlSettlement {
+            op_id: op_id.clone(),
+            sub_index,
+            rpc_key: rpc_key.clone(),
+            target_field,
+            target_value,
+            status: status.to_string(),
+            error_message,
+            frame_seq,
+        },
+    );
+    if is_first {
+        let _ = evt_tx
+            .send(DriverEvent::ControlSettlementFailed {
+                op_id,
+                rpc_key,
+                frame_seq: frame_seq.unwrap_or(0),
+                error: settle_err,
+            })
+            .await;
+    }
+}
+
 /// Atomically claims the earliest non-superseded step `'reserved' -> 'dispatched'` BEFORE writing
 /// to `shim.stdin` with deterministic `control_write_id`, parks the batch in
 /// `pending_control_batches`, or cancels remaining `'reserved'` steps on definite failure
@@ -333,82 +550,46 @@ where
             .await
         {
             Err(settle_err) => {
-                *pending_frame_boundary = None;
-                let handoff = ControlSettlementHandoff {
-                    op_id: batch.op_id.clone(),
-                    sub_index: batch.current.sub_index,
-                    rpc_key: key.clone(),
-                    frame_seq: frame_seq.unwrap_or(0),
-                    target_field: batch.current.target_field.clone(),
-                    target_value: cached_meta.target_value.clone(),
-                    status: "rejected".into(),
-                    error_message: err_msg.clone(),
-                };
-                rpc_registry
-                    .persist_control_settlement_handoff(handoff)
-                    .await;
-                let is_first = record_failed_control_settlement(
+                persist_and_record_failed_settlement(
+                    evt_tx,
+                    rpc_registry,
                     failed_control_settlements,
-                    FailedControlSettlement {
-                        op_id: batch.op_id.clone(),
-                        sub_index: batch.current.sub_index,
-                        rpc_key: key.clone(),
-                        target_field: batch.current.target_field.clone(),
-                        target_value: cached_meta.target_value,
-                        status: "rejected".into(),
-                        error_message: err_msg.clone(),
-                        frame_seq,
-                    },
-                );
-                if is_first {
-                    let _ = evt_tx
-                        .send(DriverEvent::ControlSettlementFailed {
-                            op_id: batch.op_id.clone(),
-                            rpc_key: key,
-                            frame_seq: frame_seq.unwrap_or(0),
-                            error: settle_err.clone(),
-                        })
-                        .await;
-                }
+                    pending_frame_boundary,
+                    batch.op_id.clone(),
+                    batch.current.sub_index,
+                    key,
+                    batch.current.target_field.clone(),
+                    cached_meta.target_value,
+                    "rejected",
+                    err_msg.clone(),
+                    frame_seq,
+                    settle_err.clone(),
+                )
+                .await;
                 let combined_err =
                     format!("{err_msg} (additionally failed to persist rejection: {settle_err})");
-                if batch.applied.is_empty() && !batch.persisted.any() {
-                    batch.ack.send(ControlCommandOutcome::Rejected {
-                        error: combined_err,
-                    });
-                } else {
-                    batch.ack.send(ControlCommandOutcome::PartialDelivery {
-                        error: combined_err,
-                        applied: batch.applied,
-                        persisted: batch.persisted,
-                        transport_failure: false,
-                    });
-                }
+                send_batch_error_outcome(
+                    batch.ack,
+                    batch.applied,
+                    batch.persisted,
+                    combined_err,
+                    false,
+                );
                 return OnlineControlBatchOutcome {
                     settled_ok: false,
                     completed_local_only: None,
                 };
             }
             Ok(outcome_opt) => {
-                if let Ok(true) = shim
-                    .ack_control_responses_confirmed(
-                        std::slice::from_ref(&key),
-                        std::time::Duration::from_secs(1),
-                    )
-                    .await
-                {
-                    rpc_registry
-                        .mark_control_responses_reclaimed(std::slice::from_ref(&key))
-                        .await;
-                }
+                ack_and_reclaim_control_response(shim, rpc_registry, &key).await;
                 if outcome_opt.is_some() {
                     rpc_registry.remove_control_rpc_local(&key);
-                    for rem in batch.remaining {
+                    for rem in &batch.remaining {
                         rpc_registry.remove_control_rpc_local(&rem.rpc_key);
                     }
                 } else {
                     let _ = rpc_registry.consume_control_rpc(&key, frame_seq).await;
-                    for rem in batch.remaining {
+                    for rem in &batch.remaining {
                         rpc_registry.rollback_control_rpc(&rem.rpc_key).await;
                     }
                 }
@@ -420,18 +601,7 @@ where
                         })
                         .await;
                 }
-                if batch.applied.is_empty() && !batch.persisted.any() {
-                    batch
-                        .ack
-                        .send(ControlCommandOutcome::Rejected { error: err_msg });
-                } else {
-                    batch.ack.send(ControlCommandOutcome::PartialDelivery {
-                        error: err_msg,
-                        applied: batch.applied,
-                        persisted: batch.persisted,
-                        transport_failure: false,
-                    });
-                }
+                send_batch_error_outcome(batch.ack, batch.applied, batch.persisted, err_msg, false);
                 return OnlineControlBatchOutcome {
                     settled_ok: true,
                     completed_local_only: None,
@@ -445,76 +615,34 @@ where
         .await
     {
         Err(settle_err) => {
-            *pending_frame_boundary = None;
-            let handoff = ControlSettlementHandoff {
-                op_id: batch.op_id.clone(),
-                sub_index: batch.current.sub_index,
-                rpc_key: key.clone(),
-                frame_seq: frame_seq.unwrap_or(0),
-                target_field: batch.current.target_field.clone(),
-                target_value: cached_meta.target_value.clone(),
-                status: "applied".into(),
-                error_message: String::new(),
-            };
-            rpc_registry
-                .persist_control_settlement_handoff(handoff)
-                .await;
-            let is_first = record_failed_control_settlement(
+            persist_and_record_failed_settlement(
+                evt_tx,
+                rpc_registry,
                 failed_control_settlements,
-                FailedControlSettlement {
-                    op_id: batch.op_id.clone(),
-                    sub_index: batch.current.sub_index,
-                    rpc_key: key.clone(),
-                    target_field: batch.current.target_field.clone(),
-                    target_value: cached_meta.target_value,
-                    status: "applied".into(),
-                    error_message: String::new(),
-                    frame_seq,
-                },
-            );
-            if is_first {
-                let _ = evt_tx
-                    .send(DriverEvent::ControlSettlementFailed {
-                        op_id: batch.op_id.clone(),
-                        rpc_key: key,
-                        frame_seq: frame_seq.unwrap_or(0),
-                        error: settle_err.clone(),
-                    })
-                    .await;
-            }
+                pending_frame_boundary,
+                batch.op_id.clone(),
+                batch.current.sub_index,
+                key,
+                batch.current.target_field.clone(),
+                cached_meta.target_value,
+                "applied",
+                String::new(),
+                frame_seq,
+                settle_err.clone(),
+            )
+            .await;
             let err_out = format!(
                 "failed to persist control settlement for {}: {settle_err}",
                 batch.current.method
             );
-            if batch.applied.is_empty() && !batch.persisted.any() {
-                batch
-                    .ack
-                    .send(ControlCommandOutcome::Rejected { error: err_out });
-            } else {
-                batch.ack.send(ControlCommandOutcome::PartialDelivery {
-                    error: err_out,
-                    applied: batch.applied,
-                    persisted: batch.persisted,
-                    transport_failure: false,
-                });
-            }
+            send_batch_error_outcome(batch.ack, batch.applied, batch.persisted, err_out, false);
             OnlineControlBatchOutcome {
                 settled_ok: false,
                 completed_local_only: None,
             }
         }
         Ok(outcome_opt) => {
-            if let Ok(true) = shim
-                .ack_control_responses_confirmed(
-                    std::slice::from_ref(&key),
-                    std::time::Duration::from_secs(1),
-                )
-                .await
-            {
-                rpc_registry
-                    .mark_control_responses_reclaimed(std::slice::from_ref(&key))
-                    .await;
-            }
+            ack_and_reclaim_control_response(shim, rpc_registry, &key).await;
             let applied_to_agent = outcome_opt.as_ref().is_none_or(|o| o.applied_to_agent);
             if outcome_opt.is_some() {
                 rpc_registry.remove_control_rpc_local(&key);
@@ -564,7 +692,7 @@ where
                                     )
                                     .await;
                                 rpc_registry.rollback_control_rpc(&next_step.rpc_key).await;
-                                for rem in batch.remaining {
+                                for rem in &batch.remaining {
                                     rpc_registry.remove_control_rpc_local(&rem.rpc_key);
                                 }
                             }
@@ -577,18 +705,13 @@ where
                                     ),
                                 })
                                 .await;
-                            if batch.applied.is_empty() && !batch.persisted.any() {
-                                batch
-                                    .ack
-                                    .send(ControlCommandOutcome::Rejected { error: msg });
-                            } else {
-                                batch.ack.send(ControlCommandOutcome::PartialDelivery {
-                                    error: msg,
-                                    applied: batch.applied,
-                                    persisted: batch.persisted,
-                                    transport_failure: true,
-                                });
-                            }
+                            send_batch_error_outcome(
+                                batch.ack,
+                                batch.applied,
+                                batch.persisted,
+                                msg,
+                                true,
+                            );
                         } else {
                             let next_key = next_step.rpc_key.clone();
                             batch.current = next_step;
@@ -610,21 +733,16 @@ where
                             batch.op_id, next_step.sub_index
                         );
                         rpc_registry.remove_control_rpc_local(&next_step.rpc_key);
-                        for rem in batch.remaining {
+                        for rem in &batch.remaining {
                             rpc_registry.remove_control_rpc_local(&rem.rpc_key);
                         }
-                        if batch.applied.is_empty() && !batch.persisted.any() {
-                            batch
-                                .ack
-                                .send(ControlCommandOutcome::Rejected { error: msg });
-                        } else {
-                            batch.ack.send(ControlCommandOutcome::PartialDelivery {
-                                error: msg,
-                                applied: batch.applied,
-                                persisted: batch.persisted,
-                                transport_failure: false,
-                            });
-                        }
+                        send_batch_error_outcome(
+                            batch.ack,
+                            batch.applied,
+                            batch.persisted,
+                            msg,
+                            false,
+                        );
                         return OnlineControlBatchOutcome {
                             settled_ok: true,
                             completed_local_only: None,
@@ -636,7 +754,7 @@ where
                             .settle_control_op_item(&next_step.rpc_key, "write_failed", &msg, None)
                             .await;
                         rpc_registry.remove_control_rpc_local(&next_step.rpc_key);
-                        for rem in batch.remaining {
+                        for rem in &batch.remaining {
                             rpc_registry.remove_control_rpc_local(&rem.rpc_key);
                         }
                         let _ = evt_tx
@@ -648,18 +766,13 @@ where
                                 ),
                             })
                             .await;
-                        if batch.applied.is_empty() && !batch.persisted.any() {
-                            batch
-                                .ack
-                                .send(ControlCommandOutcome::Rejected { error: msg });
-                        } else {
-                            batch.ack.send(ControlCommandOutcome::PartialDelivery {
-                                error: msg,
-                                applied: batch.applied,
-                                persisted: batch.persisted,
-                                transport_failure: false,
-                            });
-                        }
+                        send_batch_error_outcome(
+                            batch.ack,
+                            batch.applied,
+                            batch.persisted,
+                            msg,
+                            false,
+                        );
                         return OnlineControlBatchOutcome {
                             settled_ok: true,
                             completed_local_only: None,
@@ -678,18 +791,7 @@ where
                 }
             } else {
                 let msg = batch.superseded_errors.join("; ");
-                if batch.applied.is_empty() && !batch.persisted.any() {
-                    batch
-                        .ack
-                        .send(ControlCommandOutcome::Rejected { error: msg });
-                } else {
-                    batch.ack.send(ControlCommandOutcome::PartialDelivery {
-                        error: msg,
-                        applied: batch.applied,
-                        persisted: batch.persisted,
-                        transport_failure: false,
-                    });
-                }
+                send_batch_error_outcome(batch.ack, batch.applied, batch.persisted, msg, false);
                 OnlineControlBatchOutcome {
                     settled_ok: true,
                     completed_local_only: None,
@@ -760,53 +862,26 @@ where
         .await
     {
         Err(settle_err) => {
-            *pending_frame_boundary = None;
-            let handoff = ControlSettlementHandoff {
-                op_id: cached_meta.op_id.clone(),
-                sub_index: cached_meta.sub_index,
-                rpc_key: key.to_string(),
-                frame_seq: frame_seq.unwrap_or(0),
-                target_field: cached_meta.target_field.clone(),
-                target_value: cached_meta.target_value.clone(),
-                status: status.to_string(),
-                error_message: err_msg.clone(),
-            };
-            rpc_registry
-                .persist_control_settlement_handoff(handoff)
-                .await;
-            let is_first = record_failed_control_settlement(
+            persist_and_record_failed_settlement(
+                evt_tx,
+                rpc_registry,
                 failed_control_settlements,
-                FailedControlSettlement {
-                    op_id: cached_meta.op_id.clone(),
-                    sub_index: cached_meta.sub_index,
-                    rpc_key: key.to_string(),
-                    target_field: cached_meta.target_field,
-                    target_value: cached_meta.target_value,
-                    status: status.to_string(),
-                    error_message: err_msg,
-                    frame_seq,
-                },
-            );
-            if is_first {
-                let _ = evt_tx
-                    .send(DriverEvent::ControlSettlementFailed {
-                        op_id: cached_meta.op_id,
-                        rpc_key: key.to_string(),
-                        frame_seq: frame_seq.unwrap_or(0),
-                        error: settle_err,
-                    })
-                    .await;
-            }
+                pending_frame_boundary,
+                cached_meta.op_id,
+                cached_meta.sub_index,
+                key.to_string(),
+                cached_meta.target_field,
+                cached_meta.target_value,
+                status,
+                err_msg,
+                frame_seq,
+                settle_err,
+            )
+            .await;
             (false, false)
         }
         Ok(Some(outcome)) => {
-            let keys = [key.to_string()];
-            if let Ok(true) = shim
-                .ack_control_responses_confirmed(&keys, std::time::Duration::from_secs(1))
-                .await
-            {
-                rpc_registry.mark_control_responses_reclaimed(&keys).await;
-            }
+            ack_and_reclaim_control_response(shim, rpc_registry, key).await;
             rpc_registry.remove_control_rpc_local(key);
             let mut resume_needs_retry = false;
             if status == "applied" {
@@ -834,13 +909,7 @@ where
             (true, resume_needs_retry)
         }
         Ok(None) => {
-            let keys = [key.to_string()];
-            if let Ok(true) = shim
-                .ack_control_responses_confirmed(&keys, std::time::Duration::from_secs(1))
-                .await
-            {
-                rpc_registry.mark_control_responses_reclaimed(&keys).await;
-            }
+            ack_and_reclaim_control_response(shim, rpc_registry, key).await;
             let _ = rpc_registry.consume_control_rpc(key, frame_seq).await;
             (true, false)
         }
@@ -884,17 +953,7 @@ pub async fn retry_failed_control_settlements<FApplyField>(
             }
             Ok(outcome_opt) => {
                 cleared_any = true;
-                if let Ok(true) = shim
-                    .ack_control_responses_confirmed(
-                        std::slice::from_ref(&entry.rpc_key),
-                        std::time::Duration::from_secs(1),
-                    )
-                    .await
-                {
-                    rpc_registry
-                        .mark_control_responses_reclaimed(std::slice::from_ref(&entry.rpc_key))
-                        .await;
-                }
+                ack_and_reclaim_control_response(shim, rpc_registry, &entry.rpc_key).await;
                 if outcome_opt.is_some() {
                     rpc_registry.remove_control_rpc_local(&entry.rpc_key);
                 } else {
@@ -1349,21 +1408,10 @@ pub async fn fail_control_ops_on_exit<E>(
                 .await;
         }
         rpc_registry.remove_control_rpc_local(&batch.current.rpc_key);
-        for rem in batch.remaining {
+        for rem in &batch.remaining {
             rpc_registry.remove_control_rpc_local(&rem.rpc_key);
         }
-        if batch.applied.is_empty() && !batch.persisted.any() {
-            batch
-                .ack
-                .send(ControlCommandOutcome::Rejected { error: err_msg });
-        } else {
-            batch.ack.send(ControlCommandOutcome::PartialDelivery {
-                error: err_msg,
-                applied: batch.applied,
-                persisted: batch.persisted,
-                transport_failure: true,
-            });
-        }
+        send_batch_error_outcome(batch.ack, batch.applied, batch.persisted, err_msg, true);
     }
     let exit_msg = format!(
         "driver exited before acknowledging pending control operation (exit_code={code:?})"

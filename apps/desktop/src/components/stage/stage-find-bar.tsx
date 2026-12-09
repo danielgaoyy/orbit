@@ -4,7 +4,7 @@ import { IconButton } from "@/components/ui/icon-button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 
 export interface StageFindBarProps {
   open: boolean;
@@ -60,10 +60,7 @@ export const StageFindBar = memo(function StageFindBar({
       return;
     }
     if (!rendered) return;
-    const prefersReducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    if (prefersReducedMotion) {
+    if (prefersReducedMotion()) {
       setRendered(false);
       setExiting(false);
       return;

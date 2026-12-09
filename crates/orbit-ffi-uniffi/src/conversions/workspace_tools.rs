@@ -13,238 +13,48 @@ use orbit_protocol::{
     WorktreeHandoffOutcome, WorktreeHandoffPreview,
 };
 
+use super::ffi_vec;
 use crate::*;
 
-impl From<RewindAgentResultView> for FfiRewindAgentResult {
-    fn from(v: RewindAgentResultView) -> Self {
-        Self {
-            agent: v.agent.into(),
-            restored_files: v.restored_files,
-            restored_prompt: v.restored_prompt,
-            notice: v.notice,
-        }
-    }
-}
-
-impl From<ForkAgentResultView> for FfiForkAgentResult {
-    fn from(v: ForkAgentResultView) -> Self {
-        Self {
-            agent: v.agent.into(),
-            workspace: v.workspace.map(Into::into),
-        }
-    }
-}
-
-impl From<FfiWorktreeHandoffDirection> for WorktreeHandoffDirection {
-    fn from(v: FfiWorktreeHandoffDirection) -> Self {
-        match v {
-            FfiWorktreeHandoffDirection::WorktreeToLocal => Self::WorktreeToLocal,
-            FfiWorktreeHandoffDirection::LocalToWorktree => Self::LocalToWorktree,
-        }
-    }
-}
-
-impl From<WorktreeHandoffDirection> for FfiWorktreeHandoffDirection {
-    fn from(v: WorktreeHandoffDirection) -> Self {
-        match v {
-            WorktreeHandoffDirection::WorktreeToLocal => Self::WorktreeToLocal,
-            WorktreeHandoffDirection::LocalToWorktree => Self::LocalToWorktree,
-        }
-    }
-}
-
-impl From<FfiWorktreeHandoffMode> for WorktreeHandoffMode {
-    fn from(v: FfiWorktreeHandoffMode) -> Self {
-        match v {
-            FfiWorktreeHandoffMode::Apply => Self::Apply,
-            FfiWorktreeHandoffMode::Move => Self::Move,
-        }
-    }
-}
-
-impl From<WorktreeHandoffMode> for FfiWorktreeHandoffMode {
-    fn from(v: WorktreeHandoffMode) -> Self {
-        match v {
-            WorktreeHandoffMode::Apply => Self::Apply,
-            WorktreeHandoffMode::Move => Self::Move,
-        }
-    }
-}
-
-impl From<HandoffFileChange> for FfiHandoffFileChange {
-    fn from(v: HandoffFileChange) -> Self {
-        Self {
-            path: v.path,
-            status: v.status,
-            insertions: v.insertions,
-            deletions: v.deletions,
-            is_untracked: v.is_untracked,
-            has_conflict: v.has_conflict,
-        }
-    }
-}
-
-impl From<WorktreeHandoffPreview> for FfiWorktreeHandoffPreview {
-    fn from(v: WorktreeHandoffPreview) -> Self {
-        Self {
-            direction: v.direction.into(),
-            source_cwd: v.source_cwd,
-            target_cwd: v.target_cwd,
-            source_branch: v.source_branch,
-            target_branch: v.target_branch,
-            commit_count: v.commit_count,
-            files: v.files.into_iter().map(Into::into).collect(),
-            total_insertions: v.total_insertions,
-            total_deletions: v.total_deletions,
-            target_dirty: v.target_dirty,
-            conflicts: v.conflicts,
-            can_apply_cleanly: v.can_apply_cleanly,
-            warning: v.warning,
-        }
-    }
-}
-
-impl From<WorktreeHandoffOutcome> for FfiWorktreeHandoffOutcome {
-    fn from(v: WorktreeHandoffOutcome) -> Self {
-        Self {
-            direction: v.direction.into(),
-            mode: v.mode.into(),
-            applied_files: v.applied_files,
-            backup_ref: v.backup_ref,
-            target_workspace: v.target_workspace.map(Into::into),
-            target_cwd: v.target_cwd,
-            had_conflicts: v.had_conflicts,
-            conflict_files: v.conflict_files,
-            summary: v.summary,
-        }
-    }
-}
-
-impl From<WorkspaceFileView> for FfiWorkspaceFile {
-    fn from(v: WorkspaceFileView) -> Self {
-        Self {
-            host_id: v.host_id,
-            cwd: v.cwd,
-            path: v.path,
-            resolved_path: v.resolved_path,
-            language: v.language,
-            content_kind: v.content_kind,
-            mime_type: v.mime_type,
-            content: v.content,
-            size_bytes: v.size_bytes,
-            truncated: v.truncated,
-            etag: v.etag,
-            mtime_unix_ms: v.mtime_unix_ms,
-            writable: v.writable,
-            line_ending: v.line_ending,
-            highlighted_lines: v.highlighted_lines.into_iter().map(Into::into).collect(),
-            markdown_blocks: v.markdown_blocks.into_iter().map(Into::into).collect(),
-            offset_bytes: v.offset_bytes,
-            next_offset_bytes: v.next_offset_bytes,
-            etag_mismatch: v.etag_mismatch,
-            highlight_truncated: v.highlight_truncated,
-        }
-    }
-}
-
-impl From<WorkspaceFileConflict> for FfiWorkspaceFileConflict {
-    fn from(v: WorkspaceFileConflict) -> Self {
-        Self {
-            current_etag: v.current_etag,
-            current_content: v.current_content,
-            current_size_bytes: v.current_size_bytes,
-            current_mtime_unix_ms: v.current_mtime_unix_ms,
-        }
-    }
-}
-
-impl From<WorkspaceFileWriteResultView> for FfiWorkspaceFileWriteResult {
-    fn from(v: WorkspaceFileWriteResultView) -> Self {
-        Self {
-            host_id: v.host_id,
-            cwd: v.cwd,
-            path: v.path,
-            etag: v.etag,
-            size_bytes: v.size_bytes,
-            mtime_unix_ms: v.mtime_unix_ms,
-            conflict: v.conflict.map(Into::into),
-        }
-    }
-}
-
-impl From<WorkspaceEntryMutationResultView> for FfiWorkspaceEntryMutationResult {
-    fn from(v: WorkspaceEntryMutationResultView) -> Self {
-        Self {
-            host_id: v.host_id,
-            cwd: v.cwd,
-            path: v.path,
-            new_path: v.new_path,
-            action: v.action,
-        }
-    }
-}
-
-impl From<DiagramKind> for FfiDiagramKind {
-    fn from(v: DiagramKind) -> Self {
-        match v {
-            DiagramKind::Mermaid => Self::Mermaid,
-            DiagramKind::Svg => Self::Svg,
-            DiagramKind::Graphviz => Self::Graphviz,
-        }
-    }
-}
-
-impl From<FfiDiagramKind> for DiagramKind {
-    fn from(v: FfiDiagramKind) -> Self {
-        match v {
-            FfiDiagramKind::Mermaid => Self::Mermaid,
-            FfiDiagramKind::Svg => Self::Svg,
-            FfiDiagramKind::Graphviz => Self::Graphviz,
-        }
-    }
-}
-
-impl From<DiagramTheme> for FfiDiagramTheme {
-    fn from(v: DiagramTheme) -> Self {
-        match v {
-            DiagramTheme::Light => Self::Light,
-            DiagramTheme::Dark => Self::Dark,
-        }
-    }
-}
-
-impl From<FfiDiagramTheme> for DiagramTheme {
-    fn from(v: FfiDiagramTheme) -> Self {
-        match v {
-            FfiDiagramTheme::Light => Self::Light,
-            FfiDiagramTheme::Dark => Self::Dark,
-        }
-    }
-}
-
-impl From<FfiRenderDiagramRequest> for RenderDiagramRequest {
-    fn from(v: FfiRenderDiagramRequest) -> Self {
-        Self {
-            kind: v.kind.into(),
-            source: v.source,
-            theme: v.theme.into(),
-        }
-    }
-}
-
-impl From<RenderDiagramView> for FfiRenderDiagramView {
-    fn from(v: RenderDiagramView) -> Self {
-        Self {
-            kind: v.kind.into(),
-            theme: v.theme.into(),
-            svg: v.svg,
-            width: v.width,
-            height: v.height,
-            error: v.error,
-            diagram_type_label: v.diagram_type_label,
-        }
-    }
-}
+ffi_from_struct!(RewindAgentResultView => FfiRewindAgentResult {
+    agent, restored_files, restored_prompt, notice
+});
+ffi_from_struct!(ForkAgentResultView => FfiForkAgentResult { agent, opt workspace });
+ffi_bi_enum!(WorktreeHandoffDirection <=> FfiWorktreeHandoffDirection {
+    WorktreeToLocal, LocalToWorktree
+});
+ffi_bi_enum!(WorktreeHandoffMode <=> FfiWorktreeHandoffMode { Apply, Move });
+ffi_from_struct!(HandoffFileChange => FfiHandoffFileChange {
+    path, status, insertions, deletions, is_untracked, has_conflict
+});
+ffi_from_struct!(WorktreeHandoffPreview => FfiWorktreeHandoffPreview {
+    direction, source_cwd, target_cwd, source_branch, target_branch, commit_count, vec files,
+    total_insertions, total_deletions, target_dirty, conflicts, can_apply_cleanly, warning
+});
+ffi_from_struct!(WorktreeHandoffOutcome => FfiWorktreeHandoffOutcome {
+    direction, mode, applied_files, backup_ref, opt target_workspace, target_cwd,
+    had_conflicts, conflict_files, summary
+});
+ffi_from_struct!(WorkspaceFileView => FfiWorkspaceFile {
+    host_id, cwd, path, resolved_path, language, content_kind, mime_type, content, size_bytes,
+    truncated, etag, mtime_unix_ms, writable, line_ending, vec highlighted_lines,
+    vec markdown_blocks, offset_bytes, next_offset_bytes, etag_mismatch, highlight_truncated
+});
+ffi_from_struct!(WorkspaceFileConflict => FfiWorkspaceFileConflict {
+    current_etag, current_content, current_size_bytes, current_mtime_unix_ms
+});
+ffi_from_struct!(WorkspaceFileWriteResultView => FfiWorkspaceFileWriteResult {
+    host_id, cwd, path, etag, size_bytes, mtime_unix_ms, opt conflict
+});
+ffi_from_struct!(WorkspaceEntryMutationResultView => FfiWorkspaceEntryMutationResult {
+    host_id, cwd, path, new_path, action
+});
+ffi_bi_enum!(DiagramKind <=> FfiDiagramKind { Mermaid, Svg, Graphviz });
+ffi_bi_enum!(DiagramTheme <=> FfiDiagramTheme { Light, Dark });
+ffi_from_struct!(FfiRenderDiagramRequest => RenderDiagramRequest { kind, source, theme });
+ffi_from_struct!(RenderDiagramView => FfiRenderDiagramView {
+    kind, theme, svg, width, height, error, diagram_type_label
+});
 
 impl From<SideQuestionStreamEvent> for FfiSideQuestionEvent {
     fn from(v: SideQuestionStreamEvent) -> Self {
@@ -275,8 +85,8 @@ impl From<SideQuestionStreamEvent> for FfiSideQuestionEvent {
                     | SideQuestionStreamEvent::StepStarted { request_id, .. }
                     | SideQuestionStreamEvent::StepUpdated { request_id, .. }
                     | SideQuestionStreamEvent::WriteBlocked { request_id, .. }
-                    | SideQuestionStreamEvent::Blocks { request_id, .. } => request_id.clone(),
-                    SideQuestionStreamEvent::Delta { request_id, .. }
+                    | SideQuestionStreamEvent::Blocks { request_id, .. }
+                    | SideQuestionStreamEvent::Delta { request_id, .. }
                     | SideQuestionStreamEvent::Done { request_id, .. } => request_id.clone(),
                 };
                 let event_json = serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string());
@@ -323,7 +133,7 @@ impl From<GitReviewView> for FfiGitReview {
             status_reverify_pending: v.status_reverify_pending,
             raw_diff: v.raw_diff,
             changed_files,
-            diff_files: v.diff_files.into_iter().map(Into::into).collect(),
+            diff_files: ffi_vec(v.diff_files),
             staged: v.staged,
             diff_revision: v.diff_revision,
             diff_in_flight: v.diff_in_flight,
@@ -336,47 +146,11 @@ impl From<GitReviewView> for FfiGitReview {
     }
 }
 
-impl From<TerminalSpanView> for FfiTerminalSpan {
-    fn from(s: TerminalSpanView) -> Self {
-        Self {
-            text: s.text,
-            fg_hex: s.fg_hex,
-            bg_hex: s.bg_hex,
-            bold: s.bold,
-            underline: s.underline,
-            inverse: s.inverse,
-        }
-    }
-}
-
-impl From<TerminalRowView> for FfiTerminalRow {
-    fn from(r: TerminalRowView) -> Self {
-        Self {
-            row_index: r.row_index,
-            spans: r.spans.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<TerminalScreenView> for FfiTerminalScreen {
-    fn from(v: TerminalScreenView) -> Self {
-        Self {
-            cols: v.cols,
-            rows: v.rows,
-            cursor_row: v.cursor_row,
-            cursor_col: v.cursor_col,
-            rows_data: v.rows_data.into_iter().map(Into::into).collect(),
-            scrollback_lines: v.scrollback_lines,
-        }
-    }
-}
-
-impl From<StagedAttachmentView> for FfiStagedAttachment {
-    fn from(v: StagedAttachmentView) -> Self {
-        Self {
-            path: v.path,
-            filename: v.filename,
-            size_bytes: v.size_bytes,
-        }
-    }
-}
+ffi_from_struct!(TerminalSpanView => FfiTerminalSpan {
+    text, fg_hex, bg_hex, bold, underline, inverse
+});
+ffi_from_struct!(TerminalRowView => FfiTerminalRow { row_index, vec spans });
+ffi_from_struct!(TerminalScreenView => FfiTerminalScreen {
+    cols, rows, cursor_row, cursor_col, vec rows_data, scrollback_lines
+});
+ffi_from_struct!(StagedAttachmentView => FfiStagedAttachment { path, filename, size_bytes });

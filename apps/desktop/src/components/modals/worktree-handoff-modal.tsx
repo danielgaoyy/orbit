@@ -28,7 +28,7 @@ import {
   orbitActions,
   useOrbitSelector,
 } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { basenameOfPath, cn, errorMessage } from "@/lib/utils";
 
 const MODE_OPTIONS: ReadonlyArray<{ id: WorktreeHandoffMode; label: string }> = [
   { id: "apply", label: "Apply" },
@@ -42,11 +42,6 @@ function statusToneClass(status: string, hasConflict: boolean): string {
   if (s === "D") return "text-rose-600 dark:text-rose-400";
   if (s === "M" || s === "R") return "text-amber-600 dark:text-amber-400";
   return "text-muted-foreground";
-}
-
-function shortBackupLabel(backupRef: string): string {
-  const parts = backupRef.split("/");
-  return parts[parts.length - 1] || backupRef;
 }
 
 function targetIdentityKey(target: WorktreeHandoffDialogTarget): string {
@@ -169,7 +164,7 @@ function WorktreeHandoffModalBody({
       .catch((err) => {
         if (!mountedRef.current || previewSeqRef.current !== seq) return;
         setPreview(null);
-        setError(err instanceof Error ? err.message : String(err));
+        setError(errorMessage(err));
       })
       .finally(() => {
         if (mountedRef.current && previewSeqRef.current === seq) {
@@ -211,6 +206,8 @@ function WorktreeHandoffModalBody({
     if (!canSubmit) return;
     const mySeq = ++execSeqRef.current;
     const myIdentity = identity;
+    const isCurrentExec = () =>
+      mountedRef.current && execSeqRef.current === mySeq && activeIdentityRef.current === myIdentity;
     setExecuting(true);
     setError(null);
     try {
@@ -232,48 +229,24 @@ function WorktreeHandoffModalBody({
       // Immediately refresh Git status & diff for both source & target checkouts
       const srcCwd = preview?.source_cwd || sourceWorkspace?.cwd || target.sourceCwd || null;
       const refreshes: Array<Promise<void>> = [];
-      if (srcCwd) {
-        refreshes.push(orbitActions.refreshGit(hostId, srcCwd, null, false));
-      }
+      if (srcCwd) refreshes.push(orbitActions.refreshGit(hostId, srcCwd, null, false));
       if (outcome.target_cwd && outcome.target_cwd !== srcCwd) {
         refreshes.push(orbitActions.refreshGit(hostId, outcome.target_cwd, null, false));
       }
-      if (outcome.target_workspace) {
-        refreshes.push(orbitIpc.refreshHost(hostId));
-      }
+      if (outcome.target_workspace) refreshes.push(orbitIpc.refreshHost(hostId));
       void Promise.allSettled(refreshes);
 
-      const backupSuffix = outcome.backup_ref
-        ? ` · backup ${shortBackupLabel(outcome.backup_ref)}`
-        : "";
+      const backupSuffix = outcome.backup_ref ? ` · backup ${basenameOfPath(outcome.backup_ref, outcome.backup_ref)}` : "";
       orbitActions.showToast(`${outcome.summary}${backupSuffix}`);
-      if (
-        mountedRef.current &&
-        execSeqRef.current === mySeq &&
-        activeIdentityRef.current === myIdentity
-      ) {
-        orbitActions.closeWorktreeHandoffDialog();
-      }
+      if (isCurrentExec()) orbitActions.closeWorktreeHandoffDialog();
     } catch (err) {
-      if (
-        mountedRef.current &&
-        execSeqRef.current === mySeq &&
-        activeIdentityRef.current === myIdentity
-      ) {
-        const message = err instanceof Error ? err.message : String(err);
+      if (isCurrentExec()) {
+        const message = errorMessage(err);
         setError(message);
-        if (message.includes("handoff_conflict")) {
-          setPreviewRefreshNonce((n) => n + 1);
-        }
+        if (message.includes("handoff_conflict")) setPreviewRefreshNonce((n) => n + 1);
       }
     } finally {
-      if (
-        mountedRef.current &&
-        execSeqRef.current === mySeq &&
-        activeIdentityRef.current === myIdentity
-      ) {
-        setExecuting(false);
-      }
+      if (isCurrentExec()) setExecuting(false);
     }
   };
 

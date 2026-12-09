@@ -10,26 +10,14 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  AlertTriangle,
-  Check,
-  Copy,
-  FileCode2,
-  ExternalLink,
-  Link2,
-  Loader2,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Save,
-} from "lucide-react";
+import { AlertTriangle, Check, Copy, ExternalLink, FileCode2, Link2, Loader2, Plus, RefreshCw, RotateCcw, Save } from "lucide-react";
 import { createPortal } from "react-dom";
-import { useI18n, type MessageKey } from "@/lib/i18n";
-import { isLocalHostCard } from "@/lib/projects";
+import { useCopyFeedback } from "@/components/settings/settings-primitives";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ShortcutKbd } from "@/components/ui/kbd";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { modSymbol } from "@/lib/keybindings";
 import {
@@ -39,8 +27,9 @@ import {
   isTauriRuntime,
   orbitIpc,
 } from "@/lib/orbit-ipc";
+import { isLocalHostCard } from "@/lib/projects";
+import { cn, estimateTokensApprox } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
 
 const SCOPE_LABELS: Record<InstructionScope, MessageKey> = {
   global_user: "context.scopeGlobal",
@@ -60,88 +49,33 @@ const PROVIDER_LABELS: Record<string, string | MessageKey> = {
   copilot: "Copilot",
 };
 
-function formatProviderLabel(hint: string, tr: (key: MessageKey) => string): string | null {
+const formatProviderHint = (hint: string, tr: (key: MessageKey) => string): string | null => {
   const entry = PROVIDER_LABELS[hint];
-  if (!entry) return null;
-  return entry === "context.providerUniversal" ? tr(entry) : entry;
-}
+  return !entry ? null : entry === "context.providerUniversal" ? tr(entry) : entry;
+};
 
-function estimateTokensClient(text: string): number {
-  if (!text) return 0;
-  let cjk = 0;
-  let other = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (
-      (code >= 0x3040 && code <= 0x30ff) ||
-      (code >= 0x3400 && code <= 0x4dbf) ||
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0xac00 && code <= 0xd7af) ||
-      (code >= 0xf900 && code <= 0xfaff)
-    ) {
-      cjk += 1;
-    } else {
-      other += 1;
-    }
-  }
-  return Math.max(1, Math.ceil((cjk * 5 + other) / 4));
-}
-
-function formatTokensCompact(
+const formatTokensCompact = (
   tokens: number,
   tr: (key: MessageKey, params?: Record<string, string | number>) => string,
-): string {
-  if (tokens >= 1000) {
-    return tr("context.tokensCompactK", { count: (tokens / 1000).toFixed(1) });
-  }
-  return tr("context.tokensCompact", { count: tokens });
-}
+) => (tokens >= 1000 ? tr("context.tokensCompactK", { count: (tokens / 1000).toFixed(1) }) : tr("context.tokensCompact", { count: tokens }));
 
-function starterTemplateForFilename(filename: string): string {
-  switch (filename) {
-    case "AGENTS.md":
-      return [
-        "# AGENTS.md",
-        "",
-        "## Architecture & Conventions",
-        "- Keep changes focused, minimal, and consistent with existing patterns.",
-        "- Add or update tests for behavioral changes.",
-        "",
-        "## Verification",
-        "- Run lint, typecheck, and tests before finishing.",
-        "",
-      ].join("\n");
-    case "CLAUDE.md":
-      return [
-        "# CLAUDE.md",
-        "",
-        "## Project Overview",
-        "- Describe the stack, directory layout, and entrypoints.",
-        "",
-        "## Commands",
-        "- Build: ``",
-        "- Test: ``",
-        "",
-      ].join("\n");
-    case "AGENTS.override.md":
-    case "AGENTS.local.md":
-    case "CLAUDE.local.md":
-      return [
-        "# Local Overrides",
-        "",
-        "<!-- Machine- or user-specific rules (highest precedence). -->",
-        "- Prefer concise diffs and verify locally.",
-        "",
-      ].join("\n");
-    default:
-      return "# Instructions\n\n- Add workspace agent guidelines here.\n";
-  }
-}
+const STARTER_TEMPLATES: Record<string, string> = {
+  "AGENTS.md": "# AGENTS.md\n\n## Architecture & Conventions\n- Keep changes focused, minimal, and consistent with existing patterns.\n- Add or update tests for behavioral changes.\n\n## Verification\n- Run lint, typecheck, and tests before finishing.\n",
+  "CLAUDE.md": "# CLAUDE.md\n\n## Project Overview\n- Describe the stack, directory layout, and entrypoints.\n\n## Commands\n- Build: ``\n- Test: ``\n",
+  "AGENTS.override.md": "# Local Overrides\n\n<!-- Machine- or user-specific rules (highest precedence). -->\n- Prefer concise diffs and verify locally.\n",
+};
+const starterTemplateForFilename = (filename: string) =>
+  STARTER_TEMPLATES[filename] ??
+  (filename === "AGENTS.local.md" || filename === "CLAUDE.local.md"
+    ? STARTER_TEMPLATES["AGENTS.override.md"]
+    : "# Instructions\n\n- Add workspace agent guidelines here.\n");
 
-function isEtagConflictMessage(message: string): boolean {
-  const lower = message.toLowerCase();
-  return lower.includes("etag_conflict") || lower.includes("changed on disk");
-}
+const isEtagConflictMessage = (msg: string) => /etag_conflict|changed on disk/i.test(msg);
+
+const normalizeSnapshot = (raw: InstructionFilesSnapshotView): InstructionFilesSnapshotView => ({
+  ...raw,
+  files: (raw.files ?? []).map((f) => ({ ...f, imports: Array.isArray(f.imports) ? f.imports : [] })),
+});
 
 interface InstructionDraft {
   path: string;
@@ -151,15 +85,12 @@ interface InstructionDraft {
   exists: boolean;
 }
 
-// Renderer-session drafts are scoped to the originating host and workspace. Only
-// restore a path that the daemon still lists for that workspace.
 const draftsByWorkspace = new Map<string, InstructionDraft>();
+const utf8Encoder = new TextEncoder();
 
 export interface InstructionsGuard {
   beforeChange: (action: () => void) => void;
 }
-
-const utf8Encoder = new TextEncoder();
 
 export const InstructionsSection = memo(function InstructionsSection({
   hostId: activeHostId, cwd: activeCwd, headerActions, ref,
@@ -179,9 +110,7 @@ export const InstructionsSection = memo(function InstructionsSection({
   const activeView = useOrbitSelector((s) => s.activeView);
   const commandPaletteOpen = useOrbitSelector((s) => s.commandPaletteOpen);
   const editor = useMemo(() => {
-    const installed = editors.filter(
-      (item) => item.installed && item.kind !== "terminal" && item.kind !== "file_manager",
-    );
+    const installed = editors.filter((item) => item.installed && item.kind !== "terminal" && item.kind !== "file_manager");
     return installed.find((item) => item.kind === preferredEditor) ?? installed[0];
   }, [editors, preferredEditor]);
   const ime = useImeCompositionGuard();
@@ -190,7 +119,6 @@ export const InstructionsSection = memo(function InstructionsSection({
   const [snapshot, setSnapshot] = useState<InstructionFilesSnapshotView | null>(null);
   const [listLoading, setListLoading] = useState(() => Boolean(activeHostId && activeCwd));
   const [listError, setListError] = useState<string | null>(null);
-
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileReady, setFileReady] = useState(false);
@@ -199,11 +127,11 @@ export const InstructionsSection = memo(function InstructionsSection({
   const [loadedLineEnding, setLoadedLineEnding] = useState<"lf" | "crlf">("lf");
   const [loadedEtag, setLoadedEtag] = useState<string | null>(null);
   const [loadedExists, setLoadedExists] = useState(false);
-
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [etagConflict, setEtagConflict] = useState(false);
-  const [copiedMerged, setCopiedMerged] = useState(false);
+  const { copiedKey, copy: copyMergedFeedback } = useCopyFeedback(1600);
+  const copiedMerged = copiedKey !== null;
   const [justSaved, setJustSaved] = useState(false);
   const [discardDialogOpen, setDiscardDialogOpen] = useState(false);
   const pendingDiscardActionRef = useRef<(() => void) | null>(null);
@@ -211,32 +139,29 @@ export const InstructionsSection = memo(function InstructionsSection({
   const listSeqRef = useRef(0);
   const readSeqRef = useRef(0);
   const savedTimerRef = useRef<number | null>(null);
-  const copiedTimerRef = useRef<number | null>(null);
   const focusTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Clean up all timers on unmount
-  useEffect(() => {
-    return () => {
-      listSeqRef.current += 1;
-      readSeqRef.current += 1;
-      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
-    };
+  useEffect(() => () => {
+    listSeqRef.current += 1;
+    readSeqRef.current += 1;
+    if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+  }, []);
+
+  const resetFileState = useCallback(() => {
+    setFileReady(false); setLoadedContent(""); setDraftContent("");
+    setLoadedLineEnding("lf"); setLoadedEtag(null); setLoadedExists(false);
+    setSaveError(null); setEtagConflict(false);
   }, []);
 
   const dirty = draftContent !== loadedContent || (!loadedExists && draftContent.length > 0);
-
   const workspaceKey = JSON.stringify([activeHostId, activeCwd]);
+
   useLayoutEffect(() => {
     if (!fileReady || !selectedPath) return;
     const cached = draftsByWorkspace.get(workspaceKey);
-    if (!dirty) {
-      if (cached?.path === selectedPath) draftsByWorkspace.delete(workspaceKey);
-      return;
-    }
-    // Keep the original revision until the user explicitly resolves a conflict.
+    if (!dirty) { if (cached?.path === selectedPath) draftsByWorkspace.delete(workspaceKey); return; }
     const base = etagConflict && cached?.path === selectedPath ? cached : null;
     draftsByWorkspace.set(workspaceKey, {
       path: selectedPath,
@@ -247,335 +172,144 @@ export const InstructionsSection = memo(function InstructionsSection({
     });
   }, [workspaceKey, selectedPath, fileReady, dirty, draftContent, loadedContent, loadedEtag, loadedExists, etagConflict]);
 
-  const runWithDiscardGuard = useCallback(
-    (action: () => void) => {
-      if (!dirty) {
-        action();
-        return;
-      }
-      pendingDiscardActionRef.current = action;
-      setDiscardDialogOpen(true);
-    },
-    [dirty],
-  );
+  const runWithDiscardGuard = useCallback((action: () => void) => {
+    if (!dirty) return action();
+    pendingDiscardActionRef.current = action;
+    setDiscardDialogOpen(true);
+  }, [dirty]);
 
   useImperativeHandle(ref, () => ({ beforeChange: runWithDiscardGuard }), [runWithDiscardGuard]);
 
-  const selectedEntry: InstructionFileEntry | null = useMemo(() => {
-    if (!snapshot || !selectedPath) return null;
-    return (snapshot.files ?? []).find((f) => f.path === selectedPath) ?? null;
-  }, [snapshot, selectedPath]);
-
-  const loadFile = useCallback(
-    async (
-      hostId: string,
-      cwd: string,
-      entry: InstructionFileEntry,
-      opts?: { prefillTemplate?: boolean; restore?: InstructionDraft },
-    ) => {
-      const seq = ++readSeqRef.current;
-      setSelectedPath(entry.path);
-      setSaving(false);
-      setJustSaved(false);
-      setFileLoading(true);
-      setFileReady(false);
-      setLoadedContent("");
-      setDraftContent("");
-      setLoadedLineEnding("lf");
-      setLoadedEtag(null);
-      setLoadedExists(false);
-      setSaveError(null);
-      setEtagConflict(false);
-      try {
-        const res = await orbitIpc.readInstructionFile(hostId, cwd, entry.path);
-        if (readSeqRef.current !== seq) return;
-        const rawContent = res.content ?? "";
-        const isCrlf = rawContent.includes("\r\n");
-        const normalized = rawContent.replace(/\r\n/g, "\n");
-        setLoadedLineEnding(isCrlf ? "crlf" : "lf");
-        setLoadedExists(Boolean(res.exists));
-        setLoadedEtag(res.etag ?? null);
-        setLoadedContent(normalized);
-        setFileReady(true);
-        if (opts?.restore) {
-          const previous = opts.restore;
-          setDraftContent(previous.text);
-          const changedOnDisk = previous.etag !== (res.etag ?? null) ||
-            previous.exists !== res.exists || previous.original !== normalized;
-          setEtagConflict(previous.text !== normalized && changedOnDisk);
-        } else if (!res.exists && opts?.prefillTemplate) {
-          setDraftContent(starterTemplateForFilename(entry.filename));
-        } else {
-          setDraftContent(normalized);
-        }
-      } catch (err) {
-        if (readSeqRef.current !== seq) return;
-        setSaveError(String(err));
-      } finally {
-        if (readSeqRef.current === seq) {
-          setFileLoading(false);
-        }
-      }
-    },
-    [],
+  const selectedEntry = useMemo(
+    () => (snapshot && selectedPath ? (snapshot.files ?? []).find((f) => f.path === selectedPath) ?? null : null),
+    [snapshot, selectedPath],
   );
 
-  const loadHierarchy = useCallback(
-    async (hostId: string, cwd: string, preferredPath?: string | null) => {
-      const seq = ++listSeqRef.current;
-      setListLoading(true);
-      setListError(null);
-      try {
-        const rawSnap = await orbitIpc.listInstructionFiles(hostId, cwd);
-        if (listSeqRef.current !== seq) return;
-        const files = (rawSnap.files ?? []).map((f) => ({
-          ...f,
-          imports: Array.isArray(f.imports) ? f.imports : [],
-        }));
-        const snap: InstructionFilesSnapshotView = {
-          ...rawSnap,
-          files,
-        };
-        setSnapshot(snap);
+  const loadFile = useCallback(async (
+    hostId: string, cwd: string, entry: InstructionFileEntry,
+    opts?: { prefillTemplate?: boolean; restore?: InstructionDraft },
+  ) => {
+    const seq = ++readSeqRef.current;
+    setSelectedPath(entry.path);
+    setSaving(false); setJustSaved(false); setFileLoading(true);
+    resetFileState();
+    try {
+      const res = await orbitIpc.readInstructionFile(hostId, cwd, entry.path);
+      if (readSeqRef.current !== seq) return;
+      const rawContent = res.content ?? "";
+      const normalized = rawContent.replace(/\r\n/g, "\n");
+      setLoadedLineEnding(rawContent.includes("\r\n") ? "crlf" : "lf");
+      setLoadedExists(Boolean(res.exists));
+      setLoadedEtag(res.etag ?? null);
+      setLoadedContent(normalized);
+      setFileReady(true);
+      if (opts?.restore) {
+        const prev = opts.restore;
+        setDraftContent(prev.text);
+        setEtagConflict(prev.text !== normalized && (prev.etag !== (res.etag ?? null) || prev.exists !== res.exists || prev.original !== normalized));
+      } else {
+        setDraftContent(!res.exists && opts?.prefillTemplate ? starterTemplateForFilename(entry.filename) : normalized);
+      }
+    } catch (err) {
+      if (readSeqRef.current === seq) setSaveError(String(err));
+    } finally {
+      if (readSeqRef.current === seq) setFileLoading(false);
+    }
+  }, [resetFileState]);
 
-        const cached = draftsByWorkspace.get(workspaceKey);
-        const nextPath = preferredPath ?? cached?.path;
-        const nextSelection =
-          (nextPath && files.find((f) => f.path === nextPath)) ||
-          files.find((f) => f.exists) ||
-          files[0] ||
-          null;
-
-        if (nextSelection) {
-          void loadFile(hostId, cwd, nextSelection, { restore: cached?.path === nextSelection.path ? cached : undefined });
-        } else {
-          readSeqRef.current += 1;
-          setSelectedPath(null);
-          setFileLoading(false);
-          setLoadedContent("");
-          setDraftContent("");
-          setLoadedLineEnding("lf");
-          setLoadedEtag(null);
-          setLoadedExists(false);
-        }
-      } catch (err) {
-        if (listSeqRef.current !== seq) return;
+  const loadHierarchy = useCallback(async (hostId: string, cwd: string, preferredPath?: string | null) => {
+    const seq = ++listSeqRef.current;
+    setListLoading(true); setListError(null);
+    try {
+      const snap = normalizeSnapshot(await orbitIpc.listInstructionFiles(hostId, cwd));
+      if (listSeqRef.current !== seq) return;
+      setSnapshot(snap);
+      const cached = draftsByWorkspace.get(workspaceKey);
+      const nextPath = preferredPath ?? cached?.path;
+      const nextSelection = (nextPath && snap.files.find((f) => f.path === nextPath)) || snap.files.find((f) => f.exists) || snap.files[0] || null;
+      if (nextSelection) {
+        void loadFile(hostId, cwd, nextSelection, { restore: cached?.path === nextSelection.path ? cached : undefined });
+      } else {
         readSeqRef.current += 1;
-        setSnapshot(null);
-        setSelectedPath(null);
-        setFileLoading(false);
-        setListError(String(err));
-      } finally {
-        if (listSeqRef.current === seq) {
-          setListLoading(false);
-        }
+        setSelectedPath(null); setFileLoading(false); resetFileState();
       }
-    },
-    [loadFile, workspaceKey],
-  );
+    } catch (err) {
+      if (listSeqRef.current !== seq) return;
+      readSeqRef.current += 1;
+      setSnapshot(null); setSelectedPath(null); setFileLoading(false); setListError(String(err));
+    } finally {
+      if (listSeqRef.current === seq) setListLoading(false);
+    }
+  }, [loadFile, resetFileState, workspaceKey]);
 
   useEffect(() => {
     if (!activeHostId || !activeCwd) {
-      listSeqRef.current += 1;
-      readSeqRef.current += 1;
-      setListLoading(false);
-      setFileLoading(false);
-      setSnapshot(null);
-      setSelectedPath(null);
-      setLoadedContent("");
-      setDraftContent("");
-      setLoadedLineEnding("lf");
-      setLoadedEtag(null);
-      setLoadedExists(false);
-      setSaveError(null);
-      setEtagConflict(false);
+      listSeqRef.current += 1; readSeqRef.current += 1;
+      setListLoading(false); setFileLoading(false); setSnapshot(null); setSelectedPath(null);
+      resetFileState();
       return;
     }
     void loadHierarchy(activeHostId, activeCwd);
-  }, [activeHostId, activeCwd, loadHierarchy]);
+  }, [activeHostId, activeCwd, loadHierarchy, resetFileState]);
 
-  const handleSave = useCallback(
-    async (overwriteAfterConflict = false) => {
-      if (!activeHostId || !activeCwd || !selectedPath || saving || !fileReady || (etagConflict && !overwriteAfterConflict)) return;
-      const saveReadSeq = readSeqRef.current;
-      const saveListSeq = listSeqRef.current;
-      const normalizedDraft = draftContent;
-      const wireContent =
-        loadedLineEnding === "crlf"
-          ? normalizedDraft.replace(/\r?\n/g, "\r\n")
-          : normalizedDraft;
-
-      setSaving(true);
-      setSaveError(null);
-      try {
-        let expectedEtag = loadedEtag;
-        if (overwriteAfterConflict) {
-          const latest = await orbitIpc.readInstructionFile(activeHostId, activeCwd, selectedPath);
-          if (readSeqRef.current !== saveReadSeq) return;
-          expectedEtag = latest.exists ? (latest.etag ?? null) : null;
-        }
-        const saved = await orbitIpc.saveInstructionFile({
-          hostId: activeHostId,
-          cwd: activeCwd,
-          path: selectedPath,
-          content: wireContent,
-          expectedEtag,
-        });
-        if (readSeqRef.current !== saveReadSeq) return;
-        setLoadedContent(normalizedDraft);
-        setLoadedEtag(saved.etag);
-        setLoadedExists(true);
-        setEtagConflict(false);
-        setJustSaved(true);
-        if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
-        savedTimerRef.current = window.setTimeout(() => {
-          savedTimerRef.current = null;
-          setJustSaved(false);
-        }, 1600);
-
-        // Refresh hierarchy metadata (tokens, imports, merged_preview) without clobbering editor
-        const rawSnap = await orbitIpc.listInstructionFiles(activeHostId, activeCwd);
-        if (listSeqRef.current !== saveListSeq) return;
-        setSnapshot({
-          ...rawSnap,
-          files: (rawSnap.files ?? []).map((f) => ({
-            ...f,
-            imports: Array.isArray(f.imports) ? f.imports : [],
-          })),
-        });
-      } catch (err) {
-        if (readSeqRef.current !== saveReadSeq) return;
-        const msg = String(err);
-        if (isEtagConflictMessage(msg)) {
-          setEtagConflict(true);
-          setSaveError(null);
-        } else {
-          setSaveError(msg);
-        }
-      } finally {
-        if (readSeqRef.current === saveReadSeq) {
-          setSaving(false);
-        }
-      }
-    },
-    [
-      activeHostId,
-      activeCwd,
-      selectedPath,
-      saving,
-      fileReady,
-      etagConflict,
-      loadedEtag,
-      loadedLineEnding,
-      draftContent,
-    ],
-  );
-
-  const handleReloadFromDisk = useCallback(() => {
-    if (!activeHostId || !activeCwd || !selectedEntry) return;
-    void loadFile(activeHostId, activeCwd, selectedEntry);
-  }, [activeHostId, activeCwd, selectedEntry, loadFile]);
-
-  const handleCopyMerged = useCallback(async () => {
-    if (!snapshot?.merged_preview) return;
+  const handleSave = useCallback(async (overwriteAfterConflict = false) => {
+    if (!activeHostId || !activeCwd || !selectedPath || saving || !fileReady || (etagConflict && !overwriteAfterConflict)) return;
+    const saveReadSeq = readSeqRef.current;
+    const saveListSeq = listSeqRef.current;
+    const wireContent = loadedLineEnding === "crlf" ? draftContent.replace(/\r?\n/g, "\r\n") : draftContent;
+    setSaving(true); setSaveError(null);
     try {
-      await navigator.clipboard.writeText(snapshot.merged_preview);
-      setCopiedMerged(true);
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => {
-        copiedTimerRef.current = null;
-        setCopiedMerged(false);
-      }, 1600);
-    } catch {
-      orbitActions.showToast(t("common.copyFailed"));
+      let expectedEtag = loadedEtag;
+      if (overwriteAfterConflict) {
+        const latest = await orbitIpc.readInstructionFile(activeHostId, activeCwd, selectedPath);
+        if (readSeqRef.current !== saveReadSeq) return;
+        expectedEtag = latest.exists ? (latest.etag ?? null) : null;
+      }
+      const saved = await orbitIpc.saveInstructionFile({ hostId: activeHostId, cwd: activeCwd, path: selectedPath, content: wireContent, expectedEtag });
+      if (readSeqRef.current !== saveReadSeq) return;
+      setLoadedContent(draftContent); setLoadedEtag(saved.etag); setLoadedExists(true);
+      setEtagConflict(false); setJustSaved(true);
+      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = window.setTimeout(() => { savedTimerRef.current = null; setJustSaved(false); }, 1600);
+      const rawSnap = await orbitIpc.listInstructionFiles(activeHostId, activeCwd);
+      if (listSeqRef.current === saveListSeq) setSnapshot(normalizeSnapshot(rawSnap));
+    } catch (err) {
+      if (readSeqRef.current !== saveReadSeq) return;
+      const msg = String(err);
+      if (isEtagConflictMessage(msg)) { setEtagConflict(true); setSaveError(null); }
+      else setSaveError(msg);
+    } finally {
+      if (readSeqRef.current === saveReadSeq) setSaving(false);
     }
-  }, [snapshot?.merged_preview, t]);
+  }, [activeHostId, activeCwd, selectedPath, saving, fileReady, etagConflict, loadedEtag, loadedLineEnding, draftContent]);
 
-  const handleQuickCreate = useCallback(
-    (entry: InstructionFileEntry) => {
-      if (!activeHostId || !activeCwd) return;
-      const openTemplate = () => {
-        void loadFile(activeHostId, activeCwd, entry, { prefillTemplate: true }).then(() => {
-          if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
-          focusTimerRef.current = window.setTimeout(() => {
-            focusTimerRef.current = null;
-            textareaRef.current?.focus();
-          }, 30);
-        });
-      };
-      runWithDiscardGuard(openTemplate);
-    },
-    [activeHostId, activeCwd, runWithDiscardGuard, loadFile],
-  );
-
-  // Cmd+S / Ctrl+S shortcut strictly scoped to active Settings > Instructions view
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s") {
-        if (
-          e.defaultPrevented ||
-          e.isComposing ||
-          activeView !== "settings" ||
-          commandPaletteOpen ||
-          discardDialogOpen ||
-          !selectedPath ||
-          !fileReady ||
-          etagConflict ||
-          saving ||
-          (!dirty && loadedExists)
-        ) {
-          return;
-        }
+      if (
+        (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s" &&
+        !e.defaultPrevented && !e.isComposing && activeView === "settings" && !commandPaletteOpen &&
+        !discardDialogOpen && selectedPath && fileReady && !etagConflict && !saving && (dirty || !loadedExists)
+      ) {
         e.preventDefault();
         void handleSave(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    activeView,
-    commandPaletteOpen,
-    discardDialogOpen,
-    selectedPath,
-    fileReady,
-    etagConflict,
-    saving,
-    dirty,
-    loadedExists,
-    handleSave,
-  ]);
+  }, [activeView, commandPaletteOpen, discardDialogOpen, selectedPath, fileReady, etagConflict, saving, dirty, loadedExists, handleSave]);
 
-
-  // Prioritize workspace targets (AGENTS.md, CLAUDE.md, AGENTS.override.md) so they are never clipped behind global entries
   const missingCreateTargets = useMemo(() => {
     const missing = (snapshot?.files ?? []).filter(
-      (f) =>
-        !f.exists &&
-        (f.filename === "AGENTS.md" ||
-          f.filename === "CLAUDE.md" ||
-          f.filename === "AGENTS.override.md"),
+      (f) => !f.exists && (f.filename === "AGENTS.md" || f.filename === "CLAUDE.md" || f.filename === "AGENTS.override.md"),
     );
-    const workspaceTargets = missing.filter((f) => f.scope !== "global_user");
-    const globalTargets = missing.filter((f) => f.scope === "global_user");
-    return [...workspaceTargets, ...globalTargets];
+    return [...missing.filter((f) => f.scope !== "global_user"), ...missing.filter((f) => f.scope === "global_user")];
   }, [snapshot]);
 
   const deferredDraftContent = useDeferredValue(draftContent);
-  const liveDraftTokens = useMemo(
-    () => estimateTokensClient(deferredDraftContent),
-    [deferredDraftContent],
-  );
-  const liveLineCount = useMemo(
-    () => (deferredDraftContent.length === 0 ? 0 : deferredDraftContent.split("\n").length),
-    [deferredDraftContent],
-  );
+  const liveDraftTokens = useMemo(() => estimateTokensApprox(deferredDraftContent), [deferredDraftContent]);
+  const liveLineCount = useMemo(() => (deferredDraftContent ? deferredDraftContent.split("\n").length : 0), [deferredDraftContent]);
   const liveByteSize = useMemo(
-    () =>
-      utf8Encoder.encode(
-        loadedLineEnding === "crlf"
-          ? deferredDraftContent.replace(/\r?\n/g, "\r\n")
-          : deferredDraftContent,
-      ).length,
+    () => utf8Encoder.encode(loadedLineEnding === "crlf" ? deferredDraftContent.replace(/\r?\n/g, "\r\n") : deferredDraftContent).length,
     [deferredDraftContent, loadedLineEnding],
   );
 
@@ -584,128 +318,104 @@ export const InstructionsSection = memo(function InstructionsSection({
       {headerActions && createPortal(
         <div className="flex flex-wrap items-center gap-2">
           {isTauriRuntime() && isLocalHost && editor && loadedExists && selectedEntry && (
-            <Button variant="outline" size="sm" className="text-[13px] @max-[640px]:w-[30px] @max-[640px]:px-0"
+            <Button
+              variant="outline" size="sm" className="text-[13px] @max-[640px]:w-[30px] @max-[640px]:px-0"
               aria-label={t("palette.openInEditor", { editor: editor.label })}
               title={t("palette.openInEditor", { editor: editor.label })}
-              onClick={() => {
-                void orbitIpc.openInEditor(editor.kind, selectedEntry.path, null)
-                  .catch((err: unknown) => orbitActions.showToast(String(err)));
-              }}>
+              onClick={() => void orbitIpc.openInEditor(editor.kind, selectedEntry.path, null).catch((err: unknown) => orbitActions.showToast(String(err)))}
+            >
               <ExternalLink data-icon="inline-start" />
               <span className="@max-[640px]:hidden">{t("palette.openInEditor", { editor: editor.label })}</span>
             </Button>
           )}
-          <Button data-setting-id="context.copyMerged" variant="outline" size="sm" className="text-[13px] @max-[640px]:w-[30px] @max-[640px]:px-0"
+          <Button
+            data-setting-id="context.copyMerged" variant="outline" size="sm"
+            className="text-[13px] @max-[640px]:w-[30px] @max-[640px]:px-0"
             aria-label={t("context.copyMerged")} title={t("context.copyMerged")}
-            disabled={!snapshot?.merged_preview} onClick={() => void handleCopyMerged()}>
-            {copiedMerged ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
-            <span className="@max-[640px]:hidden">{copiedMerged ? t("common.copied") : t("context.copyMerged")}</span>
-          </Button>
-          <Button variant="ghost" size="icon" aria-label={t("common.refresh")}
-            disabled={!activeHostId || !activeCwd || listLoading}
-            onClick={() => {
-              if (activeHostId && activeCwd) {
-                runWithDiscardGuard(() => { void loadHierarchy(activeHostId, activeCwd, selectedPath); });
+            disabled={!snapshot?.merged_preview}
+            onClick={async () => {
+              if (snapshot?.merged_preview && !(await copyMergedFeedback(snapshot.merged_preview))) {
+                orbitActions.showToast(t("common.copyFailed"));
               }
-            }}>
+            }}
+          >
+            {copiedMerged ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
+            <span className="@max-[640px]:hidden">{t(copiedMerged ? "common.copied" : "context.copyMerged")}</span>
+          </Button>
+          <Button
+            variant="ghost" size="icon" aria-label={t("common.refresh")}
+            disabled={!activeHostId || !activeCwd || listLoading}
+            onClick={() => { if (activeHostId && activeCwd) runWithDiscardGuard(() => void loadHierarchy(activeHostId, activeCwd, selectedPath)); }}
+          >
             <RefreshCw className={cn("size-[15px]", listLoading && "animate-spin")} />
           </Button>
-        </div>, headerActions)}
+        </div>,
+        headerActions,
+      )}
 
-      {/* Error / Empty Workspace Guard */}
       {!activeHostId || !activeCwd ? (
         <div className="border-border-subtle bg-surface-recessed text-ink-muted flex flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed p-8 text-center">
-          <FileCode2 className="h-6 w-6 opacity-45" />
+          <FileCode2 className="size-6 opacity-45" />
           <p className="text-ink-secondary text-[13px] font-medium">{t("memory.noWorkspaceTitle")}</p>
-          <p className="max-w-[320px] text-[13px]">
-            {t("context.noProjectHint")}
-          </p>
+          <p className="max-w-[320px] text-[13px]">{t("context.noProjectHint")}</p>
         </div>
       ) : listError ? (
-        <div className="flex items-start gap-2 rounded-xl border border-signal-danger-border bg-signal-danger-bg px-4 py-3 text-[13px] text-signal-danger">
-          <AlertTriangle className="mt-1 h-4 w-4 shrink-0" />
+        <div className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex items-start gap-2 rounded-xl border px-4 py-3 text-[13px]">
+          <AlertTriangle className="mt-1 size-4 shrink-0" />
           <div className="min-w-0 flex-1 break-words">{listError}</div>
         </div>
       ) : (
-        /* Main Split Pane: Hierarchy Stack (Left) + Monospace Editor (Right) */
         <div className="border-border-subtle bg-surface-base flex min-h-0 flex-1 overflow-hidden rounded-xl border">
-          {/* Left Pane: Precedence Hierarchy Stack */}
           <div className="border-border-subtle bg-surface-recessed flex w-[clamp(155px,26%,260px)] shrink-0 flex-col border-r">
             <div className="border-border-subtle flex items-center justify-between border-b px-3 py-2">
-              <span className="text-ink-muted text-[11px] font-medium tracking-wide uppercase">
-                {t("context.precedence")}
-              </span>
+              <span className="text-ink-muted text-[11px] font-medium tracking-wide uppercase">{t("context.precedence")}</span>
               <span className="text-ink-faint text-[11px]">{t("context.precedenceOrder")}</span>
             </div>
 
             <ScrollArea className="min-h-0 flex-1" viewportClassName="p-2">
               {listLoading && !snapshot ? (
                 <div className="text-ink-muted flex items-center justify-center gap-2 py-8 text-[13px]">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="size-3.5 animate-spin" />
                   <span>{t("common.loading")}</span>
                 </div>
               ) : (
-                <div className="space-y-1">
+                <div className="flex flex-col gap-1">
                   {(snapshot?.files ?? []).map((entry) => {
                     const isSelected = entry.path === selectedPath;
-                    const isDirtySelected = isSelected && dirty;
                     return (
                       <button
                         key={entry.id}
                         type="button"
                         onClick={() => {
-                          if (!activeHostId || !activeCwd || entry.path === selectedPath) return;
-                          runWithDiscardGuard(() => {
-                            void loadFile(activeHostId, activeCwd, entry, {
-                              prefillTemplate: !entry.exists,
-                            });
-                          });
+                          if (!activeHostId || !activeCwd || isSelected) return;
+                          runWithDiscardGuard(() => void loadFile(activeHostId, activeCwd, entry, { prefillTemplate: !entry.exists }));
                         }}
                         className={cn(
                           "group flex w-full cursor-pointer flex-col gap-1 rounded-lg px-3 py-2 text-left transition-colors",
-                          isSelected
-                            ? "bg-surface-raised text-ink-primary"
-                            : "text-ink-secondary hover:bg-surface-raised",
+                          isSelected ? "bg-surface-raised text-ink-primary" : "text-ink-secondary hover:bg-surface-raised",
                           !entry.exists && !isSelected && "opacity-65 hover:opacity-95",
                         )}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
-                            <span className="text-ink-muted w-3.5 shrink-0 font-mono text-[11px] tabular-nums">
-                              {entry.precedence_order}
-                            </span>
-                            <span className="truncate font-mono text-[13px] font-medium">
-                              {entry.filename}
-                            </span>
-                            {isDirtySelected && (
-                              <span
-                                className="h-1.5 w-1.5 shrink-0 rounded-full bg-signal-warning"
-                                title={t("sidePanel.unsavedChanges")}
-                              />
-                            )}
+                            <span className="text-ink-muted w-3.5 shrink-0 font-mono text-[11px] tabular-nums">{entry.precedence_order}</span>
+                            <span className="truncate font-mono text-[13px] font-medium">{entry.filename}</span>
+                            {isSelected && dirty && <span className="bg-signal-warning size-1.5 shrink-0 rounded-full" title={t("sidePanel.unsavedChanges")} />}
                           </div>
-                          <span
-                            className="border-border-subtle bg-surface-recessed text-ink-muted shrink-0 rounded border px-2 py-px text-[11px] font-medium"
-                          >
+                          <span className="border-border-subtle bg-surface-recessed text-ink-muted shrink-0 rounded border px-2 py-px text-[11px] font-medium">
                             {t(SCOPE_LABELS[entry.scope])}
                           </span>
                         </div>
-
                         <div className="flex items-center justify-between gap-2 pl-5">
-                          <span className="text-ink-muted truncate font-mono text-[11px]">
-                            {entry.relative_path}
-                          </span>
+                          <span className="text-ink-muted truncate font-mono text-[11px]">{entry.relative_path}</span>
                           <span className="text-ink-muted shrink-0 font-mono text-[11px] tabular-nums">
                             {entry.exists ? formatTokensCompact(entry.approx_tokens, t) : t("context.newFile")}
                           </span>
                         </div>
-
                         {(entry.imports?.length ?? 0) > 0 && (
                           <div className="text-ink-muted flex items-center gap-1 pl-5 text-[11px]">
-                            <Link2 className="h-2.5 w-2.5 shrink-0" />
-                            <span>
-                              {t("context.importCount", { count: entry.imports.length })}
-                            </span>
+                            <Link2 className="size-2.5 shrink-0" />
+                            <span>{t("context.importCount", { count: entry.imports.length })}</span>
                           </div>
                         )}
                       </button>
@@ -717,164 +427,110 @@ export const InstructionsSection = memo(function InstructionsSection({
 
             {snapshot && (
               <div className="border-border-subtle text-ink-muted border-t px-3 py-2 text-[11px] tabular-nums">
-                {t("context.activeFiles", { count: snapshot.files.filter((file) => file.exists).length })} · ~{formatTokensCompact(snapshot.total_tokens, t)}
+                {t("context.activeFiles", { count: snapshot.files.filter((f) => f.exists).length })} · ~{formatTokensCompact(snapshot.total_tokens, t)}
               </div>
             )}
-            {/* Quick Create Buttons for Missing Canonical Layers */}
             {missingCreateTargets.length > 0 && (
-              <div className="orbit-native-scroll border-border-subtle max-h-[30%] shrink-0 space-y-1 overflow-y-auto border-t p-2">
-                {missingCreateTargets.map((target) => {
-                  const createLabel =
-                    target.scope === "global_user" ? target.relative_path : target.filename;
-                  return (
-                    <button
-                      key={`create-${target.id}`}
-                      type="button"
-                      onClick={() => handleQuickCreate(target)}
-                      className="text-ink-muted hover:bg-surface-recessed hover:text-ink-primary flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors"
-                    >
-                      <Plus className="h-3 w-3 shrink-0 opacity-75" />
-                      <span className="truncate font-mono">{t("context.createFile", { file: createLabel })}</span>
-                    </button>
-                  );
-                })}
+              <div className="orbit-native-scroll border-border-subtle flex max-h-[30%] shrink-0 flex-col gap-1 overflow-y-auto border-t p-2">
+                {missingCreateTargets.map((target) => (
+                  <button
+                    key={`create-${target.id}`}
+                    type="button"
+                    onClick={() => runWithDiscardGuard(() => {
+                      void loadFile(activeHostId, activeCwd, target, { prefillTemplate: true }).then(() => {
+                        if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+                        focusTimerRef.current = window.setTimeout(() => { focusTimerRef.current = null; textareaRef.current?.focus(); }, 30);
+                      });
+                    })}
+                    className="text-ink-muted hover:bg-surface-recessed hover:text-ink-primary flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors"
+                  >
+                    <Plus className="size-3 shrink-0 opacity-75" />
+                    <span className="truncate font-mono">
+                      {t("context.createFile", { file: target.scope === "global_user" ? target.relative_path : target.filename })}
+                    </span>
+                  </button>
+                ))}
               </div>
             )}
           </div>
 
-          {/* Right Pane: Crisp Monospace Editor */}
           <div className="flex min-w-0 flex-1 flex-col">
             {selectedEntry ? (
               <>
-                {/* Editor Top Toolbar */}
                 <div className="border-border-subtle flex items-center justify-between gap-2 border-b px-4 py-2">
                   <div className="flex min-w-0 items-center gap-2">
-                    <span className="text-ink-primary truncate font-mono text-[13px] font-medium">
-                      {selectedEntry.relative_path}
-                    </span>
-                    <span
-                      className="border-border-subtle bg-surface-recessed text-ink-muted shrink-0 rounded border px-2 py-px text-[11px] font-medium"
-                    >
+                    <span className="text-ink-primary truncate font-mono text-[13px] font-medium">{selectedEntry.relative_path}</span>
+                    <span className="border-border-subtle bg-surface-recessed text-ink-muted shrink-0 rounded border px-2 py-px text-[11px] font-medium">
                       {t(SCOPE_LABELS[selectedEntry.scope])}
                     </span>
-                    {selectedEntry.provider_hint &&
-                      formatProviderLabel(selectedEntry.provider_hint, t) && (
-                        <span className="text-ink-muted hidden text-[11px] sm:inline">
-                          {formatProviderLabel(selectedEntry.provider_hint, t)}
-                        </span>
-                      )}
+                    {selectedEntry.provider_hint && formatProviderHint(selectedEntry.provider_hint, t) && (
+                      <span className="text-ink-muted hidden text-[11px] sm:inline">{formatProviderHint(selectedEntry.provider_hint, t)}</span>
+                    )}
                     {dirty && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-signal-warning">
-                        <span className="h-1.5 w-1.5 rounded-full bg-signal-warning" />
-                        {t("sidePanel.editorStatusUnsaved")}
+                      <span className="text-signal-warning inline-flex items-center gap-1 text-[11px] font-medium">
+                        <span className="bg-signal-warning size-1.5 rounded-full" />{t("sidePanel.editorStatusUnsaved")}
                       </span>
                     )}
                     {!dirty && justSaved && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-signal-success">
-                        <Check className="h-3 w-3" />
-                        {t("sidePanel.editorStatusSaved")}
+                      <span className="text-signal-success inline-flex items-center gap-1 text-[11px] font-medium">
+                        <Check className="size-3" />{t("sidePanel.editorStatusSaved")}
                       </span>
                     )}
                   </div>
-
                   <div className="flex shrink-0 items-center gap-2">
                     {dirty && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setDraftContent(loadedContent);
-                          setEtagConflict(false);
-                          setSaveError(null);
-                        }}
+                        onClick={() => { setDraftContent(loadedContent); setEtagConflict(false); setSaveError(null); }}
                         className="text-ink-muted hover:bg-surface-recessed hover:text-ink-primary inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] transition-colors"
                       >
-                        <RotateCcw className="h-3 w-3" />
-                        <span>{t("context.revert")}</span>
+                        <RotateCcw className="size-3" /><span>{t("context.revert")}</span>
                       </button>
                     )}
-                    <Button
-                      type="button"
-                      size="xs"
-                      disabled={saving || !fileReady || etagConflict || (!dirty && loadedExists)}
-                      onClick={() => void handleSave(false)}
-                      className="gap-2 text-[13px]"
-                    >
-                      {saving ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Save className="h-3 w-3" />
-                      )}
+                    <Button type="button" size="xs" disabled={saving || !fileReady || etagConflict || (!dirty && loadedExists)} onClick={() => void handleSave(false)} className="gap-2 text-[13px]">
+                      {saving ? <Loader2 className="size-3 animate-spin" /> : <Save className="size-3" />}
                       <span>{loadedExists ? t("common.save") : t("approval.create")}</span>
                       <ShortcutKbd keys={`${mod}S`} size="xs" variant="inverted" />
                     </Button>
                   </div>
                 </div>
 
-                {/* Resolved @import Strip */}
                 {(selectedEntry.imports?.length ?? 0) > 0 && (
                   <div className="border-border-subtle bg-surface-recessed flex flex-wrap items-center gap-2 border-b px-4 py-2">
-                    <span className="text-ink-muted inline-flex items-center gap-1 text-[11px]">
-                      <Link2 className="h-3 w-3" />
-                      {t("context.imports")}
-                    </span>
+                    <span className="text-ink-muted inline-flex items-center gap-1 text-[11px]"><Link2 className="size-3" />{t("context.imports")}</span>
                     {(selectedEntry.imports ?? []).map((imp) => (
-                      <span
-                        key={imp}
-                        className="border-border-subtle bg-surface-base text-ink-secondary rounded border px-2 py-1 font-mono text-[11px]"
-                      >
-                        @{imp}
-                      </span>
+                      <span key={imp} className="border-border-subtle bg-surface-base text-ink-secondary rounded border px-2 py-1 font-mono text-[11px]">@{imp}</span>
                     ))}
                   </div>
                 )}
 
-                {/* Optimistic Concurrency Etag Conflict Banner */}
                 {etagConflict && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-signal-warning-border bg-signal-warning-bg px-4 py-2 text-[13px] text-signal-warning">
+                  <div className="border-signal-warning-border bg-signal-warning-bg text-signal-warning flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[13px]">
+                    <div className="flex items-center gap-2"><AlertTriangle className="size-3.5 shrink-0" /><span>{t("sidePanel.editorConflictTitle")}</span></div>
                     <div className="flex items-center gap-2">
-                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                      <span>{t("sidePanel.editorConflictTitle")}</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleReloadFromDisk}
-                        className="bg-surface-base hover:bg-surface-base cursor-pointer rounded-md border border-signal-warning-border px-2 py-1 text-[11px] font-medium transition-colors"
-                      >
+                      <button type="button" onClick={() => void loadFile(activeHostId, activeCwd, selectedEntry)} className="border-signal-warning-border bg-surface-base cursor-pointer rounded-md border px-2 py-1 text-[11px] font-medium transition-colors">
                         {t("sidePanel.editorConflictReload")}
                       </button>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void handleSave(true)}
-                        className="cursor-pointer rounded-md border border-signal-warning-border bg-signal-warning-bg px-2 py-1 text-[13px] font-medium text-signal-warning transition-colors hover:bg-surface-raised disabled:opacity-50"
-                      >
+                      <button type="button" disabled={saving} onClick={() => void handleSave(true)} className="border-signal-warning-border bg-signal-warning-bg text-signal-warning hover:bg-surface-raised cursor-pointer rounded-md border px-2 py-1 text-[13px] font-medium transition-colors disabled:opacity-50">
                         {t("sidePanel.editorConflictOverwrite")}
                       </button>
                     </div>
                   </div>
                 )}
 
-                {/* Generic Save / Read Error Banner */}
                 {saveError && (
-                  <div className="flex items-center justify-between gap-2 border-b border-signal-danger-border bg-signal-danger-bg px-4 py-2 text-[13px] text-signal-danger">
+                  <div className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex items-center justify-between gap-2 border-b px-4 py-2 text-[13px]">
                     <span className="truncate">{saveError}</span>
-                    <button
-                      type="button"
-                      onClick={() => setSaveError(null)}
-                      className="shrink-0 cursor-pointer text-[11px] font-medium text-signal-danger hover:text-signal-danger"
-                    >
+                    <button type="button" onClick={() => setSaveError(null)} className="text-signal-danger shrink-0 cursor-pointer text-[11px] font-medium">
                       {t("sidePanel.editorDismissError")}
                     </button>
                   </div>
                 )}
 
-                {/* Monospace Editor Surface */}
                 <div className="relative min-h-0 flex-1">
                   {fileLoading ? (
                     <div className="text-ink-muted flex h-full items-center justify-center gap-2 text-[13px]">
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>{t("common.loading")}</span>
+                      <Loader2 className="size-4 animate-spin" /><span>{t("common.loading")}</span>
                     </div>
                   ) : (
                     <textarea
@@ -885,29 +541,21 @@ export const InstructionsSection = memo(function InstructionsSection({
                       onChange={(e) => setDraftContent(e.target.value)}
                       {...ime.compositionProps}
                       onKeyDown={(e) => {
-                        if (ime.shouldIgnoreKeyDown(e)) return;
-                        if (e.key === "Tab") {
+                        if (!ime.shouldIgnoreKeyDown(e) && e.key === "Tab") {
                           e.preventDefault();
                           const el = e.currentTarget;
                           const start = el.selectionStart;
-                          const end = el.selectionEnd;
-                          const next =
-                            draftContent.slice(0, start) + "  " + draftContent.slice(end);
-                          setDraftContent(next);
-                          window.requestAnimationFrame(() => {
-                            el.selectionStart = start + 2;
-                            el.selectionEnd = start + 2;
-                          });
+                          setDraftContent(`${draftContent.slice(0, start)}  ${draftContent.slice(el.selectionEnd)}`);
+                          window.requestAnimationFrame(() => { el.selectionStart = el.selectionEnd = start + 2; });
                         }
                       }}
                       aria-label={selectedEntry.filename}
                       placeholder={t("context.editorPlaceholder", { file: selectedEntry.filename })}
-                      className="selectable-text text-ink-primary placeholder:text-ink-muted h-full w-full resize-none bg-transparent p-4 font-mono text-[13px] leading-[1.6] outline-none"
+                      className="selectable-text text-ink-primary placeholder:text-ink-muted size-full resize-none bg-transparent p-4 font-mono text-[13px] leading-[1.6] outline-none"
                     />
                   )}
                 </div>
 
-                {/* Editor Footer Status */}
                 <div className="border-border-subtle bg-surface-recessed text-ink-muted flex items-center justify-between gap-2 border-t px-4 py-2 font-mono text-[11px] tabular-nums">
                   <span className="truncate opacity-75">{selectedEntry.path}</span>
                   <div className="flex shrink-0 items-center gap-2">
@@ -922,9 +570,7 @@ export const InstructionsSection = memo(function InstructionsSection({
                 </div>
               </>
             ) : (
-              <div className="text-ink-muted flex flex-1 items-center justify-center text-[13px]">
-                {t("context.pickLayer")}
-              </div>
+              <div className="text-ink-muted flex flex-1 items-center justify-center text-[13px]">{t("context.pickLayer")}</div>
             )}
           </div>
         </div>
@@ -932,10 +578,7 @@ export const InstructionsSection = memo(function InstructionsSection({
 
       <ConfirmDialog
         open={discardDialogOpen}
-        onOpenChange={(open) => {
-          setDiscardDialogOpen(open);
-          if (!open) pendingDiscardActionRef.current = null;
-        }}
+        onOpenChange={(open) => { setDiscardDialogOpen(open); if (!open) pendingDiscardActionRef.current = null; }}
         title={t("context.discardTitle")}
         description={selectedEntry ? t("context.discardDescription", { file: selectedEntry.filename }) : undefined}
         confirmLabel={t("review.discard")}

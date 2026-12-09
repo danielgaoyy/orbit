@@ -2,6 +2,7 @@
 //! - iOS 16.4+ (`Swift` + `SwiftUI`)
 //! - Android `minSdk 29` / `targetSdk 36` (`Kotlin 2` + `Jetpack Compose`)
 
+#[macro_use]
 mod conversions;
 mod harmony_parity;
 mod mobile;
@@ -39,7 +40,9 @@ use orbit_protocol::{
     ScheduleTarget, TaskRole, TaskRoutingPolicy, ToolCallDetail, WorkspaceIsolation,
 };
 
-use conversions::BridgeSubscriber;
+use conversions::{
+    BridgeSubscriber, ffi_err, ffi_res, ffi_res_vec, ffi_vec, opt_trimmed, parse_provider,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -59,6 +62,46 @@ include!("helpers.rs");
 #[derive(uniffi::Object)]
 pub struct OrbitMobileCore {
     pub(crate) inner: Arc<OrbitAppCore>,
+}
+
+impl OrbitMobileCore {
+    pub(crate) fn rpc<F, T, U>(&self, fut: F) -> Result<U, FfiOrbitError>
+    where
+        F: std::future::Future<Output = Result<T, String>> + Send,
+        T: Send,
+        U: From<T>,
+    {
+        ffi_res(self.inner.run_mobile_rpc(fut))
+    }
+
+    pub(crate) fn rpc_vec<F, T, U>(&self, fut: F) -> Result<Vec<U>, FfiOrbitError>
+    where
+        F: std::future::Future<Output = Result<Vec<T>, String>> + Send,
+        T: Send,
+        U: From<T>,
+    {
+        ffi_res_vec(self.inner.run_mobile_rpc(fut))
+    }
+
+    pub(crate) fn rpc_opt<F, T, U>(&self, fut: F) -> Result<Option<U>, FfiOrbitError>
+    where
+        F: std::future::Future<Output = Result<Option<T>, String>> + Send,
+        T: Send,
+        U: From<T>,
+    {
+        self.inner
+            .run_mobile_rpc(fut)
+            .map(|opt| opt.map(Into::into))
+            .map_err(ffi_err)
+    }
+
+    pub(crate) fn rpc_raw<F, T>(&self, fut: F) -> Result<T, FfiOrbitError>
+    where
+        F: std::future::Future<Output = Result<T, String>> + Send,
+        T: Send,
+    {
+        self.inner.run_mobile_rpc(fut).map_err(ffi_err)
+    }
 }
 
 include!("methods/fleet_stage.rs");

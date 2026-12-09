@@ -54,7 +54,7 @@ import type {
   UnifiedPendingSubagentPermission,
 } from "@/state/selectors/session-selectors";
 import { orbitActions } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 import { selectSafeBatchPermissions } from "./stage-helpers";
 
 type PendingPermissionItem = Extract<TimelineItemView, { item_type: "permission_request" }>;
@@ -259,15 +259,31 @@ function resolveDisplayHeaderTitle(
   return trimmed || target.kindLabel;
 }
 
-function formatDecisionLabel(
-  dec: string,
-  t: (key: MessageKey) => string,
-): string {
-  const norm = dec.trim().toLowerCase();
-  if (norm === "allow" || norm === "allow_once" || norm === "accept") return t("approval.allow");
-  if (norm === "allow_always" || norm === "always") return t("approval.alwaysAllow");
-  if (norm === "deny" || norm === "reject" || norm === "reject_once") return t("approval.deny");
-  if (norm === "decline") return t("approval.decline");
+const DECISION_LABEL_KEYS: Record<string, MessageKey> = {
+  allow: "approval.allow",
+  allow_once: "approval.allow",
+  accept: "approval.allow",
+  allow_always: "approval.alwaysAllow",
+  always: "approval.alwaysAllow",
+  deny: "approval.deny",
+  reject: "approval.deny",
+  reject_once: "approval.deny",
+  decline: "approval.decline",
+};
+
+const GUARDIAN_TIER_LABEL_KEYS: Record<string, MessageKey> = {
+  llm_tier2: "approval.guardianLlmTier2",
+  heuristic_fallback: "approval.guardianHeuristicFallback",
+  ai_rubric: "approval.guardianHeuristicFallback",
+  deterministic_tier1: "approval.guardianRulePolicy",
+  deterministic: "approval.guardianRulePolicy",
+  tier1: "approval.guardianRulePolicy",
+  fail_closed: "approval.guardianFailClosedTier",
+};
+
+function formatDecisionLabel(dec: string, t: (key: MessageKey) => string): string {
+  const key = DECISION_LABEL_KEYS[dec.trim().toLowerCase()];
+  if (key) return t(key);
   const words = dec.replace(/_+/g, " ").trim();
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : dec;
 }
@@ -293,116 +309,99 @@ function describePermissionTarget(
   cwd: string,
   t: (key: MessageKey, params?: Record<string, string | number>) => string,
 ): PermissionTargetPresentation {
+  const base = (
+    overrides: Partial<PermissionTargetPresentation> &
+      Pick<PermissionTargetPresentation, "kindLabel" | "icon" | "preview">,
+  ): PermissionTargetPresentation => ({
+    secondaryMeta: null,
+    diffStats: null,
+    copyText: null,
+    openFilePath: null,
+    isShell: false,
+    expandableContent: null,
+    expandLabel: t("approval.showDetails"),
+    isDiff: false,
+    ...overrides,
+  });
+
   switch (detail.kind) {
     case "shell": {
       const cmd = (detail.command ?? "").trim();
-      const needsExpand = cmd.includes("\n") || cmd.length > 72;
       const cmdCwd = normalizeDirPath(detail.cwd);
       const sessionCwd = normalizeDirPath(cwd);
-      let cwdHint: string | null = null;
-      if (cmdCwd && cmdCwd !== sessionCwd) {
-        const rel = stripWorkspacePrefix(cmdCwd, sessionCwd) || cmdCwd;
-        cwdHint = t("approval.shellCwdLabel", { cwd: rel });
-      }
-      return {
+      const cwdHint =
+        cmdCwd && cmdCwd !== sessionCwd
+          ? t("approval.shellCwdLabel", { cwd: stripWorkspacePrefix(cmdCwd, sessionCwd) || cmdCwd })
+          : null;
+      return base({
         kindLabel: t("approval.shell"),
         icon: Terminal,
         preview: cmd || t("approval.emptyCommand"),
         secondaryMeta: cwdHint,
-        diffStats: null,
         copyText: cmd || null,
-        openFilePath: null,
         isShell: true,
-        expandableContent: needsExpand ? cmd : null,
+        expandableContent: cmd.includes("\n") || cmd.length > 72 ? cmd : null,
         expandLabel: t("approval.showFullCommand"),
-        isDiff: false,
-      };
+      });
     }
     case "file_edit": {
-      const rel = stripWorkspacePrefix(detail.path, cwd) || detail.path;
       const diff = detail.unified_diff?.trim() || null;
-      const isCreate = Boolean(diff && /---\s+\/dev\/null/.test(diff));
       const stats = diff ? countUnifiedDiffChanges(diff) : null;
-      const hasStats = Boolean(stats && (stats.additions > 0 || stats.deletions > 0));
-      return {
-        kindLabel: isCreate ? t("approval.create") : t("approval.edit"),
+      return base({
+        kindLabel: diff && /---\s+\/dev\/null/.test(diff) ? t("approval.create") : t("approval.edit"),
         icon: FilePenLine,
-        preview: rel,
-        secondaryMeta: null,
-        diffStats: hasStats ? stats : null,
+        preview: stripWorkspacePrefix(detail.path, cwd) || detail.path,
+        diffStats: stats && (stats.additions > 0 || stats.deletions > 0) ? stats : null,
         copyText: detail.path || null,
         openFilePath: detail.path || null,
-        isShell: false,
         expandableContent: diff,
         expandLabel: t("approval.viewDiff"),
         isDiff: true,
-      };
+      });
     }
     case "file_read": {
-      const rel = stripWorkspacePrefix(detail.path, cwd) || detail.path;
       const lineRange =
         detail.start_line && detail.end_line
           ? `L${detail.start_line}–L${detail.end_line}`
           : detail.start_line
             ? `L${detail.start_line}+`
             : null;
-      return {
+      return base({
         kindLabel: t("approval.read"),
         icon: FileText,
-        preview: rel,
+        preview: stripWorkspacePrefix(detail.path, cwd) || detail.path,
         secondaryMeta: lineRange,
-        diffStats: null,
         copyText: detail.path || null,
         openFilePath: detail.path || null,
-        isShell: false,
-        expandableContent: null,
-        expandLabel: t("approval.showDetails"),
-        isDiff: false,
-      };
+      });
     }
     case "search": {
       const scopeRel = detail.scope ? stripWorkspacePrefix(detail.scope, cwd) || detail.scope : "";
-      const preview = scopeRel
-        ? t("approval.searchInScope", { query: detail.query, scope: scopeRel })
-        : detail.query;
-      return {
+      return base({
         kindLabel: t("approval.search"),
         icon: Search,
-        preview,
-        secondaryMeta: null,
-        diffStats: null,
+        preview: scopeRel ? t("approval.searchInScope", { query: detail.query, scope: scopeRel }) : detail.query,
         copyText: detail.query || null,
-        openFilePath: null,
-        isShell: false,
-        expandableContent: null,
-        expandLabel: t("approval.showDetails"),
-        isDiff: false,
-      };
+      });
     }
     case "subagent": {
       const cleanPrompt = detail.prompt_preview?.trim() || "";
       const firstLine = cleanPrompt.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() ?? "";
       const roleLabel = detail.role?.trim() || t("approval.subagent");
-      return {
+      return base({
         kindLabel: t("approval.subagent"),
         icon: Bot,
         preview: firstLine ? `${roleLabel} — ${firstLine}` : roleLabel,
-        secondaryMeta: null,
-        diffStats: null,
         copyText: cleanPrompt || roleLabel,
-        openFilePath: null,
-        isShell: false,
         expandableContent: cleanPrompt || null,
         expandLabel: t("approval.showPrompt"),
-        isDiff: false,
-      };
+      });
     }
     case "generic": {
       const parsedTool = parseGenericToolName(detail.tool_name ?? "");
       const rawArgs = (detail.arguments_json ?? "").trim();
       let summary = "";
       let expandableContent: string | null = null;
-
       if (rawArgs && rawArgs !== "{}") {
         try {
           const parsed: unknown = JSON.parse(rawArgs);
@@ -417,20 +416,16 @@ function describePermissionTarget(
               const pickedEntries: Array<[string, unknown]> =
                 preferred.length > 0
                   ? preferred.map((k) => [k, obj[k]])
-                  : entries
-                      .filter(([, v]) => typeof v === "string" || typeof v === "number")
-                      .slice(0, 2);
-              if (pickedEntries.length > 0) {
-                summary = pickedEntries
-                  .map(([k, v]) => {
-                    const valStr = typeof v === "string" ? v : JSON.stringify(v);
-                    const clipped = valStr.length > 60 ? `${valStr.slice(0, 60)}…` : valStr;
-                    return `${k}: ${clipped}`;
-                  })
-                  .join(" · ");
-              } else {
-                summary = entries.map(([k]) => k).join(", ");
-              }
+                  : entries.filter(([, v]) => typeof v === "string" || typeof v === "number").slice(0, 2);
+              summary =
+                pickedEntries.length > 0
+                  ? pickedEntries
+                      .map(([k, v]) => {
+                        const valStr = typeof v === "string" ? v : JSON.stringify(v);
+                        return `${k}: ${valStr.length > 60 ? `${valStr.slice(0, 60)}…` : valStr}`;
+                      })
+                      .join(" · ")
+                  : entries.map(([k]) => k).join(", ");
             }
           } else if (parsed !== null && parsed !== undefined) {
             expandableContent = JSON.stringify(parsed, null, 2);
@@ -441,20 +436,14 @@ function describePermissionTarget(
           summary = rawArgs.slice(0, 80);
         }
       }
-
-      return {
+      return base({
         kindLabel: parsedTool.serverName ?? t("approval.tool"),
         icon: Shield,
         preview: summary ? `${parsedTool.displayLabel} · ${summary}` : parsedTool.displayLabel,
-        secondaryMeta: null,
-        diffStats: null,
         copyText: expandableContent || detail.tool_name,
-        openFilePath: null,
-        isShell: false,
         expandableContent,
         expandLabel: t("approval.showArguments"),
-        isDiff: false,
-      };
+      });
     }
   }
 }
@@ -701,19 +690,10 @@ function PermissionApprovalCard({
     () => resolveDisplayHeaderTitle(title, detail, target),
     [title, detail, target],
   );
-  const guardianTierLabel =
-    guardianAssessment?.classifier_tier === "llm_tier2"
-      ? t("approval.guardianLlmTier2")
-      : guardianAssessment?.classifier_tier === "heuristic_fallback" ||
-          guardianAssessment?.classifier_tier === "ai_rubric"
-        ? t("approval.guardianHeuristicFallback")
-        : guardianAssessment?.classifier_tier === "deterministic_tier1" ||
-            guardianAssessment?.classifier_tier === "deterministic" ||
-            guardianAssessment?.classifier_tier === "tier1"
-          ? t("approval.guardianRulePolicy")
-          : guardianAssessment?.classifier_tier === "fail_closed"
-            ? t("approval.guardianFailClosedTier")
-            : null;
+  const guardianTierKey = guardianAssessment?.classifier_tier
+    ? GUARDIAN_TIER_LABEL_KEYS[guardianAssessment.classifier_tier]
+    : undefined;
+  const guardianTierLabel = guardianTierKey ? t(guardianTierKey) : null;
   const guardianSignals = useMemo(
     () => (guardianAssessment?.signals ?? []).filter(Boolean).slice(0, 3),
     [guardianAssessment?.signals],
@@ -1000,33 +980,25 @@ function PermissionApprovalCard({
             </button>
           );
 
-          if (isMatchedAlways) {
-            return (
-              <SimpleTooltip
-                key={dec}
-                label={t("approval.alwaysAllowProjectTooltip")}
-                shortcut={registerGlobalShortcuts ? `${mod}⇧Y` : undefined}
-                side="top"
-              >
-                {buttonEl}
-              </SimpleTooltip>
-            );
-          }
-
-          if (isMatchedDeny) {
-            return (
-              <SimpleTooltip
-                key={dec}
-                label={label}
-                shortcut={registerGlobalShortcuts ? `${mod}⌫` : undefined}
-                side="top"
-              >
-                {buttonEl}
-              </SimpleTooltip>
-            );
-          }
-
-          return buttonEl;
+          const tooltipLabel = isMatchedAlways
+            ? t("approval.alwaysAllowProjectTooltip")
+            : isMatchedDeny
+              ? label
+              : null;
+          const tooltipShortcut = registerGlobalShortcuts
+            ? isMatchedAlways
+              ? `${mod}⇧Y`
+              : isMatchedDeny
+                ? `${mod}⌫`
+                : undefined
+            : undefined;
+          return tooltipLabel ? (
+            <SimpleTooltip key={dec} label={tooltipLabel} shortcut={tooltipShortcut} side="top">
+              {buttonEl}
+            </SimpleTooltip>
+          ) : (
+            buttonEl
+          );
         })}
         </div>
       </div>
@@ -1696,10 +1668,7 @@ export const DecisionDock = memo(
       if (prevKey === null || prevKey === activeQueueKey) return;
       const el = stepContentRef.current;
       if (!el) return;
-      const reducedMotion =
-        typeof window !== "undefined" &&
-        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-      if (reducedMotion) return;
+      if (prefersReducedMotion()) return;
 
       el.style.transition = "none";
       el.style.opacity = "0";

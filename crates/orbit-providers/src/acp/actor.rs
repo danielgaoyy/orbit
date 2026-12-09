@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use orbit_protocol::{
     ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, ReasoningEffort, SessionMode,
-    ToolCallDetail,
 };
 use orbit_shim::{ShimClient, ShimFrame};
 use serde_json::{Value, json};
@@ -16,22 +15,13 @@ use tracing::{debug, warn};
 
 use crate::attachments::AcpPromptMediaCaps;
 use crate::driver::{
-    ActorDeadline, DeferredPromptPriority, DriverCommand, DriverEvent, DriverReadiness,
-    FailedControlSettlement, NextShimFrameAction, PendingAttributionBuffer, PendingBufferCheck,
-    PendingControlBatch, PersistedOpenSegment, PromptMessageIdDeduper, PromptOrigin,
-    QueuedDriverPrompt, ReattachControlReconcileState, ReattachJournalRingMerger,
-    ReattachReplayRouter, ReattachSegmentGuard, ReplaySpillQueue, ResolvedPermissionTracker, RpcId,
-    SessionLaunchConfig, SessionRpcRegistry, ToolCallCache, UncertainFrameResolution,
-    UncertainPreSendResolution, UncertainPromptDispatch, UncertainPromptTracker,
-    check_reattach_ready_before_rx, drain_pending_attribution_or_fail_closed,
-    drop_all_pending_and_active_prompts, emit_dropped_queued_prompts, emit_prompt_delivery,
-    emit_reattach_merge_failure, emit_shim_frame_begin, emit_shim_frame_boundary,
-    emit_turn_activated, emit_turn_running_dispatched, flush_pending_frame_boundary_if_safe,
-    has_any_queued_prompt, hydrate_persisted_deferred_prompts_with_settlement,
-    pop_next_queued_prompt, push_pending_attribution_or_fail_closed,
-    reconcile_reattach_control_ops, resolve_next_shim_frame, resolve_reattach_replay_bounds,
-    retry_failed_control_settlements, settle_detached_control_rpc, settle_online_control_batch,
-    wait_deadline,
+    ActorRuntimeCore, ConfirmUncertainStep, ControlCommandReceipt, DriverCommand, DriverEvent,
+    DriverReadiness, EofAttributionStep, FrameAttributionStep, FrameUncertainStep,
+    NextShimFrameAction, PendingControlBatch, QueuedDriverPrompt, ReattachSegmentGuard, RpcId,
+    SessionLaunchConfig, SessionRpcRegistry, UncertainPreSendResolution, UncertainPromptDispatch,
+    UncertainWakeStep, deferred_priority_for, emit_prompt_delivery, emit_turn_activated,
+    emit_turn_running_dispatched, handle_query_write_status, resolve_reattach_replay_bounds,
+    settle_detached_control_rpc, settle_online_control_batch, wait_deadline,
 };
 
 use super::handlers::{
@@ -64,7 +54,7 @@ struct AcpActorState {
     cfg: SessionLaunchConfig,
     shim: ShimClient,
     evt_tx: mpsc::Sender<DriverEvent>,
-    rpc_registry: SessionRpcRegistry,
+    core: ActorRuntimeCore,
     next_rpc_id: i64,
     pending_rpcs: HashMap<String, oneshot::Sender<Result<Value, Value>>>,
     session_id: String,
@@ -81,39 +71,17 @@ struct AcpActorState {
     active_turn_id: Option<String>,
     reattached_turn_in_flight: bool,
     active_prompt_rpc_key: Option<String>,
-    active_turn_message_ids: Vec<String>,
-    active_turn_is_historical_recovery: bool,
     last_dispatched_prompt: Option<QueuedDriverPrompt>,
     user_interrupted: bool,
     cancelling_active_turn: bool,
     cancel_deadline: Option<tokio::time::Instant>,
     seg_state: AcpStreamSegmentState,
-    tool_cache: ToolCallCache<ToolCallDetail>,
     pending_perms: HashMap<String, PendingAcpPerm>,
     pending_perm_order: VecDeque<String>,
-    resolved_perms: ResolvedPermissionTracker,
-    historical_open_segments: HashMap<String, Vec<PersistedOpenSegment>>,
-    historical_turn_steps: HashMap<String, u64>,
     suspended_live_turn: Option<SuspendedAcpLiveTurn>,
     pending_plan_mode_switches: HashMap<String, PendingAcpPlanModeSwitch>,
     pending_control_batches: HashMap<String, PendingControlBatch<AcpSettingEffect>>,
-    failed_control_settlements: Vec<FailedControlSettlement>,
-    is_offline_replay: bool,
-    reattach_control_reconcile: ReattachControlReconcileState,
     acp_cb_host: crate::acp_callbacks::AcpCallbackHost,
-    pending_human_steers: VecDeque<QueuedDriverPrompt>,
-    pending_prompts: VecDeque<QueuedDriverPrompt>,
-    pending_interrupt_replacement: Option<QueuedDriverPrompt>,
-    seen_prompt_ids: PromptMessageIdDeduper,
-    uncertain_prompts: UncertainPromptTracker,
-    pending_attribution_frames: PendingAttributionBuffer,
-    ready_replay_frames: ReplaySpillQueue,
-    reattach_merger: ReattachJournalRingMerger,
-    reattach_router: ReattachReplayRouter,
-    boot_seq: u64,
-    last_seen_frame_seq: u64,
-    pending_frame_boundary: Option<u64>,
-    boot_deferred_drain_pending: bool,
 }
 
 impl AcpActorState {
@@ -136,16 +104,67 @@ impl AcpActorState {
     }
 
     async fn drop_all_and_unexpected_exit(&mut self) {
-        drop_all_pending_and_active_prompts(
-            &self.evt_tx,
-            self.active_turn_id.as_deref(),
-            &mut self.active_turn_message_ids,
-            &mut self.pending_human_steers,
-            &mut self.pending_interrupt_replacement,
-            &mut self.pending_prompts,
-        )
-        .await;
+        self.core
+            .drop_all_pending_and_active_prompts(self.active_turn_id.as_deref(), &self.evt_tx)
+            .await;
         self.finalize_and_emit_unexpected_exit().await;
+    }
+
+    async fn send_session_cancel(&self) -> bool {
+        let cancel = json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": self.session_id }
+        })
+        .to_string();
+        self.shim.write_stdin_line(cancel).await.is_ok()
+    }
+
+    async fn start_runtime_settings(
+        &mut self,
+        new_mode: Option<SessionMode>,
+        model: Option<String>,
+        effort: Option<ReasoningEffort>,
+        ack: Option<ControlCommandReceipt>,
+    ) {
+        if ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
+            start_acp_runtime_settings(
+                &self.dialect,
+                &self.shim,
+                &self.evt_tx,
+                &self.session_id,
+                &self.available_modes,
+                &self.config_options,
+                &mut self.next_rpc_id,
+                &mut self.core.rpc_registry,
+                &mut self.mode,
+                &mut self.current_model,
+                &mut self.active_effort,
+                &mut self.pending_control_batches,
+                new_mode,
+                model,
+                effort,
+                ack,
+            )
+            .await;
+        }
+    }
+
+    async fn restore_suspended_live_turn(
+        &mut self,
+        mut suspended: SuspendedAcpLiveTurn,
+        frame_seq: Option<u64>,
+    ) {
+        if frame_seq.is_some() {
+            suspended.seg_state.current_frame_seq = frame_seq;
+        }
+        self.core.active_turn_is_historical_recovery = false;
+        self.reattached_turn_in_flight = suspended.reattached_turn_in_flight;
+        self.active_prompt_rpc_key = suspended.active_prompt_rpc_key;
+        self.active_turn_id = Some(suspended.turn_id.clone());
+        self.core.active_turn_message_ids = suspended.message_ids;
+        self.seg_state = suspended.seg_state;
+        emit_turn_activated(&self.evt_tx, &suspended.turn_id, None).await;
     }
 
     async fn cancel_pending_perms(&mut self) {
@@ -169,20 +188,20 @@ impl AcpActorState {
         cur_frame_seq: Option<u64>,
         resolve_rpc_from_registry: bool,
     ) {
-        self.seen_prompt_ids.record(u.message_id.as_deref());
+        self.core.seen_prompt_ids.record(u.message_id.as_deref());
         self.cancelling_active_turn = false;
         self.cancel_deadline = None;
         self.user_interrupted = false;
         self.active_turn_id = Some(u.turn_id.clone());
         let resolved_rpc_key = if resolve_rpc_from_registry {
             u.rpc_key
-                .or_else(|| self.rpc_registry.prompt_rpc_for_turn(&u.turn_id))
+                .or_else(|| self.core.rpc_registry.prompt_rpc_for_turn(&u.turn_id))
         } else {
             u.rpc_key
         };
         self.reattached_turn_in_flight = resolved_rpc_key.is_none();
         self.active_prompt_rpc_key = resolved_rpc_key;
-        self.active_turn_message_ids = u.message_ids.clone();
+        self.core.active_turn_message_ids = u.message_ids.clone();
         self.last_dispatched_prompt = Some(QueuedDriverPrompt {
             turn_id: u.turn_id.clone(),
             prompt: u.prompt,
@@ -195,7 +214,7 @@ impl AcpActorState {
             &self.evt_tx,
             &u.turn_id,
             u.message_id,
-            &self.active_turn_message_ids,
+            &self.core.active_turn_message_ids,
         )
         .await;
     }
@@ -206,7 +225,7 @@ impl AcpActorState {
         frame_seq: Option<u64>,
     ) {
         self.user_interrupted = false;
-        self.active_turn_is_historical_recovery = false;
+        self.core.active_turn_is_historical_recovery = false;
         if self
             .suspended_live_turn
             .as_ref()
@@ -217,7 +236,7 @@ impl AcpActorState {
             self.reattached_turn_in_flight = suspended.reattached_turn_in_flight;
             self.active_prompt_rpc_key = suspended.active_prompt_rpc_key;
             self.active_turn_id = Some(suspended.turn_id);
-            self.active_turn_message_ids = if !suspended.message_ids.is_empty() {
+            self.core.active_turn_message_ids = if !suspended.message_ids.is_empty() {
                 suspended.message_ids
             } else {
                 already.message_ids
@@ -226,9 +245,11 @@ impl AcpActorState {
         } else {
             self.reattached_turn_in_flight = true;
             self.active_turn_id = Some(already.turn_id.clone());
-            self.active_prompt_rpc_key = self.rpc_registry.prompt_rpc_for_turn(&already.turn_id);
-            self.active_turn_message_ids = already.message_ids;
+            self.active_prompt_rpc_key =
+                self.core.rpc_registry.prompt_rpc_for_turn(&already.turn_id);
+            self.core.active_turn_message_ids = already.message_ids;
             let step_seq = self
+                .core
                 .historical_turn_steps
                 .get(&already.turn_id)
                 .copied()
@@ -238,8 +259,8 @@ impl AcpActorState {
             self.seg_state.hydrate_turn_open_segments(
                 self.dialect.slug(),
                 &already.turn_id,
-                self.boot_seq,
-                &mut self.historical_open_segments,
+                self.core.boot_seq,
+                &mut self.core.historical_open_segments,
             );
             self.seg_state.current_frame_seq = frame_seq;
         }
@@ -247,7 +268,7 @@ impl AcpActorState {
             &self.evt_tx,
             &already.turn_id,
             already.message_id,
-            &self.active_turn_message_ids,
+            &self.core.active_turn_message_ids,
         )
         .await;
     }
@@ -265,7 +286,7 @@ impl AcpActorState {
         } else {
             next_q.prompt
         };
-        self.active_turn_message_ids = next_q.message_ids.clone();
+        self.core.active_turn_message_ids = next_q.message_ids.clone();
         self.last_dispatched_prompt = Some(QueuedDriverPrompt {
             turn_id: next_q.turn_id.clone(),
             prompt: effective_prompt.clone(),
@@ -279,7 +300,7 @@ impl AcpActorState {
             self.cfg.attachments_dir.as_deref(),
             self.prompt_media_caps,
             &mut self.next_rpc_id,
-            &mut self.rpc_registry,
+            &mut self.core.rpc_registry,
             &mut self.active_turn_id,
             &mut self.active_prompt_rpc_key,
             &mut self.seg_state,
@@ -294,10 +315,10 @@ impl AcpActorState {
         )
         .await
         {
-            let dropped = std::mem::take(&mut self.active_turn_message_ids);
+            let dropped = std::mem::take(&mut self.core.active_turn_message_ids);
             self.last_dispatched_prompt = None;
             if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
-                self.uncertain_prompts.push(UncertainPromptDispatch {
+                self.core.uncertain_prompts.push(UncertainPromptDispatch {
                     turn_id: next_q.turn_id,
                     message_id: next_q.message_id,
                     message_ids: next_q.message_ids,
@@ -317,14 +338,7 @@ impl AcpActorState {
                 )
                 .await;
                 if matches!(err, orbit_shim::ShimError::ChannelClosed) {
-                    emit_dropped_queued_prompts(&self.evt_tx, None, &mut self.pending_human_steers)
-                        .await;
-                    emit_dropped_queued_prompts(
-                        &self.evt_tx,
-                        self.pending_interrupt_replacement.take(),
-                        &mut self.pending_prompts,
-                    )
-                    .await;
+                    self.core.drop_queued_prompts(&self.evt_tx).await;
                     self.finalize_and_emit_unexpected_exit().await;
                     return QueuedDispatchOutcome::FatalExit;
                 }
@@ -334,7 +348,7 @@ impl AcpActorState {
         emit_prompt_delivery(
             &self.evt_tx,
             &next_q.turn_id,
-            &self.active_turn_message_ids,
+            &self.core.active_turn_message_ids,
             AgentMessageDeliveryStatus::Dispatched,
             None,
         )
@@ -740,11 +754,23 @@ pub(crate) async fn run_acp_actor_with_readiness(
 
     let mut pending_perms: HashMap<String, PendingAcpPerm> = HashMap::new();
     let mut pending_perm_order: VecDeque<String> = VecDeque::new();
-    let mut resolved_perms = ResolvedPermissionTracker::default();
+    let Some(mut core) = ActorRuntimeCore::init_for_session(
+        dialect.log_id(),
+        &cfg,
+        &shim,
+        is_reattached,
+        rpc_registry,
+        active_turn_id.as_deref(),
+        &evt_tx,
+    )
+    .await
+    else {
+        return;
+    };
     if is_reattached {
         for p in &cfg.persisted_reattach_state.persisted_pending_permissions {
             if p.resolved {
-                resolved_perms.record(
+                core.resolved_perms.record(
                     p.provider_rpc_id_json.clone(),
                     p.source_shim_seq,
                     p.request_id.clone(),
@@ -778,110 +804,12 @@ pub(crate) async fn run_acp_actor_with_readiness(
     acp_cb_host.policy = cfg.sandbox.clone();
     acp_cb_host.proxy = cfg.egress_proxy_url.clone();
 
-    let mut seen_prompt_ids = PromptMessageIdDeduper::default();
-    let mut uncertain_prompts = UncertainPromptTracker::default();
-    let pending_attribution_frames =
-        PendingAttributionBuffer::for_session_config(&cfg, &shim, is_reattached);
-    if is_reattached {
-        for u in &cfg.persisted_reattach_state.in_flight_prompts {
-            uncertain_prompts.push(u.clone());
-        }
-    }
-    let ack_latest_seq = if is_reattached {
-        shim.attach_ack_seq().unwrap_or(0).max(
-            cfg.persisted_reattach_state
-                .persisted_attribution_dedup_through_seq,
-        )
-    } else {
-        0
-    };
-    let (boot_seq, _) = resolve_reattach_replay_bounds(
-        is_reattached,
-        cfg.shim_after_seq,
-        cfg.shim_seq_tracker.load(Ordering::Relaxed),
-        ack_latest_seq,
-    );
-    let reattach_merger = match ReattachJournalRingMerger::from_reattach_state(
-        is_reattached,
-        &cfg.persisted_reattach_state.persisted_attribution_journals,
-        boot_seq,
-        shim.earliest_buffered_seq(),
-        shim.attach_ack_seq().unwrap_or(0),
-    ) {
-        Ok(m) => m.with_required_frame_digests(
-            cfg.persisted_reattach_state.required_frame_digests.clone(),
-        ),
-        Err(err) => {
-            warn!(
-                agent_id = %cfg.agent_id,
-                provider = %dialect.log_id(),
-                error = %err,
-                "ACP persisted attribution journal failed validation at boot (fail-closed)"
-            );
-            emit_reattach_merge_failure(
-                &evt_tx,
-                &err,
-                &cfg.persisted_reattach_state.shim_generation_id,
-                shim.shim_instance_id(),
-                boot_seq.saturating_add(1),
-            )
-            .await;
-            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-            return;
-        }
-    };
-
-    let mut pending_human_steers: VecDeque<QueuedDriverPrompt> = VecDeque::new();
-    let mut pending_prompts: VecDeque<QueuedDriverPrompt> = VecDeque::new();
-    let mut pending_interrupt_replacement: Option<QueuedDriverPrompt> = None;
-    let effective_earliest_seq = crate::driver::effective_reattach_earliest_seq(
-        shim.earliest_buffered_seq(),
-        cfg.persisted_reattach_state
-            .persisted_attribution_earliest_seq,
-    );
-    let reattach_router = if is_reattached {
-        hydrate_persisted_deferred_prompts_with_settlement(
-            &cfg.persisted_deferred_prompts,
-            shim.dispatched_prompts(),
-            &cfg.persisted_reattach_state.extra_dispatched_prompts,
-            &cfg.persisted_settled_turn_ids,
-            &cfg.persisted_reattach_state.settled_within_confirmed_cursor,
-            active_turn_id.as_deref(),
-            boot_seq,
-            effective_earliest_seq,
-            ack_latest_seq,
-            cfg.persisted_reattach_state
-                .persisted_status_settled_at_boot,
-            cfg.persisted_reattach_state.max_settled_shim_seq,
-            &cfg.persisted_reattach_state
-                .active_pending_dispatch_turn_ids,
-            &mut seen_prompt_ids,
-            &mut pending_interrupt_replacement,
-            &mut pending_human_steers,
-            &mut pending_prompts,
-        )
-    } else {
-        ReattachReplayRouter::default()
-    };
-    let boot_deferred_drain_pending = is_reattached && reattach_router.is_replaying(boot_seq);
-    emit_shim_frame_boundary(&evt_tx, boot_seq).await;
-
-    let historical_open_segments = cfg
-        .persisted_reattach_state
-        .persisted_historical_open_segments
-        .clone();
-    let historical_turn_steps = cfg
-        .persisted_reattach_state
-        .persisted_turn_step_seqs
-        .clone();
-    let is_offline_replay = cfg.persisted_reattach_state.offline_replay_shim.is_some();
-
     let mut state = AcpActorState {
         dialect,
         cfg,
         shim,
         evt_tx,
-        rpc_registry,
+        core,
         next_rpc_id,
         pending_rpcs,
         session_id,
@@ -898,39 +826,17 @@ pub(crate) async fn run_acp_actor_with_readiness(
         active_turn_id,
         reattached_turn_in_flight,
         active_prompt_rpc_key,
-        active_turn_message_ids: Vec::new(),
-        active_turn_is_historical_recovery: false,
         last_dispatched_prompt: None,
         user_interrupted: false,
         cancelling_active_turn: false,
         cancel_deadline: None,
         seg_state,
-        tool_cache: ToolCallCache::default(),
         pending_perms,
         pending_perm_order,
-        resolved_perms,
-        historical_open_segments,
-        historical_turn_steps,
         suspended_live_turn: None,
         pending_plan_mode_switches: HashMap::new(),
         pending_control_batches: HashMap::new(),
-        failed_control_settlements: Vec::new(),
-        is_offline_replay,
-        reattach_control_reconcile: ReattachControlReconcileState::new(is_reattached),
         acp_cb_host,
-        pending_human_steers,
-        pending_prompts,
-        pending_interrupt_replacement,
-        seen_prompt_ids,
-        uncertain_prompts,
-        pending_attribution_frames,
-        ready_replay_frames: ReplaySpillQueue::default(),
-        reattach_merger,
-        reattach_router,
-        boot_seq,
-        last_seen_frame_seq: boot_seq,
-        pending_frame_boundary: None,
-        boot_deferred_drain_pending,
     };
 
     // R15-01 / R16-01 / R17-01 / R20-01: Resume any already-dispatched follow-up turn ready at
@@ -941,17 +847,15 @@ pub(crate) async fn run_acp_actor_with_readiness(
         && state.active_turn_id.is_none()
         && state.pending_perms.is_empty()
     {
-        if let Some(already) = state.reattach_router.pop_ready_at_boot(state.boot_seq) {
-            state.activate_already_dispatched_turn(already, None).await;
-        } else if !state
+        if let Some(already) = state
+            .core
             .reattach_router
-            .is_replaying(state.last_seen_frame_seq)
-            && !state.uncertain_prompts.has_new_turn()
-            && let Some(next_q) = pop_next_queued_prompt(
-                &mut state.pending_interrupt_replacement,
-                &mut state.pending_human_steers,
-                &mut state.pending_prompts,
-            )
+            .pop_ready_at_boot(state.core.boot_seq)
+        {
+            state.activate_already_dispatched_turn(already, None).await;
+        } else if !state.core.is_replaying()
+            && !state.core.uncertain_prompts.has_new_turn()
+            && let Some(next_q) = state.core.pop_next_queued_prompt()
             && matches!(
                 state.dispatch_queued_prompt(next_q, true).await,
                 QueuedDispatchOutcome::FatalExit
@@ -965,76 +869,43 @@ pub(crate) async fn run_acp_actor_with_readiness(
         let _ = tx.send(DriverReadiness::Ready);
     }
 
-    // Persisted non-starving actor deadlines (replacing inline `tokio::time::sleep` in `select!`).
-    let mut uncertain_wake_deadline = ActorDeadline::new(Duration::from_millis(250));
-    let mut failed_settlement_deadline = ActorDeadline::new(Duration::from_millis(350));
-
     loop {
-        flush_pending_frame_boundary_if_safe(
-            &mut state.pending_frame_boundary,
-            &state.pending_attribution_frames,
-            &state.failed_control_settlements,
-            &state.cfg.shim_seq_tracker,
-            &state.evt_tx,
-        )
-        .await;
+        state.core.flush_frame_boundary_if_safe(&state.evt_tx).await;
 
-        if !state
-            .reattach_router
-            .is_replaying(state.last_seen_frame_seq)
-        {
-            if state.reattach_control_reconcile.is_due() && state.ready_replay_frames.is_empty() {
-                if state.is_offline_replay {
-                    state.reattach_control_reconcile.completed = true;
-                } else {
-                    let mode_ref = &mut state.mode;
-                    let model_ref = &mut state.current_model;
-                    let effort_ref = &mut state.active_effort;
-                    let outcome = reconcile_reattach_control_ops(
-                        &state.shim,
-                        &state.evt_tx,
-                        &mut state.rpc_registry,
-                        &mut state.failed_control_settlements,
-                        state.pending_frame_boundary,
-                        |tf, tv| apply_settled_acp_field(mode_ref, model_ref, effort_ref, tf, tv),
-                    )
-                    .await;
-                    state.reattach_control_reconcile.record_outcome(outcome);
-                }
-            }
+        if !state.core.is_replaying() {
+            let mode_ref = &mut state.mode;
+            let model_ref = &mut state.current_model;
+            let effort_ref = &mut state.active_effort;
+            state
+                .core
+                .reconcile_reattach_control_if_due(&state.shim, &state.evt_tx, |tf, tv| {
+                    apply_settled_acp_field(mode_ref, model_ref, effort_ref, tf, tv)
+                })
+                .await;
             if state.suspended_live_turn.is_some()
-                && (state.active_turn_id.is_none() || state.active_turn_is_historical_recovery)
+                && (state.active_turn_id.is_none() || state.core.active_turn_is_historical_recovery)
             {
-                if state.active_turn_is_historical_recovery {
+                if state.core.active_turn_is_historical_recovery {
                     if let Some(prev_tid) = state.active_turn_id.as_ref() {
                         state
+                            .core
                             .historical_turn_steps
                             .insert(prev_tid.clone(), state.seg_state.step_seq);
                     }
                     state.seg_state.finalize_all_messages(&state.evt_tx).await;
                 }
                 if let Some(suspended) = state.suspended_live_turn.take() {
-                    state.active_turn_is_historical_recovery = false;
-                    state.reattached_turn_in_flight = suspended.reattached_turn_in_flight;
-                    state.active_prompt_rpc_key = suspended.active_prompt_rpc_key;
-                    state.active_turn_id = Some(suspended.turn_id.clone());
-                    state.active_turn_message_ids = suspended.message_ids;
-                    state.seg_state = suspended.seg_state;
-                    emit_turn_activated(&state.evt_tx, &suspended.turn_id, None).await;
+                    state.restore_suspended_live_turn(suspended, None).await;
                 }
             }
-            if state.boot_deferred_drain_pending {
-                state.boot_deferred_drain_pending = false;
+            if state.core.boot_deferred_drain_pending {
+                state.core.boot_deferred_drain_pending = false;
                 if state.active_turn_id.is_none()
                     && !state.reattached_turn_in_flight
                     && state.pending_perms.is_empty()
-                    && !state.reattach_router.has_pending_turns()
-                    && !state.uncertain_prompts.has_new_turn()
-                    && let Some(next_q) = pop_next_queued_prompt(
-                        &mut state.pending_interrupt_replacement,
-                        &mut state.pending_human_steers,
-                        &mut state.pending_prompts,
-                    )
+                    && !state.core.reattach_router.has_pending_turns()
+                    && !state.core.uncertain_prompts.has_new_turn()
+                    && let Some(next_q) = state.core.pop_next_queued_prompt()
                     && matches!(
                         state.dispatch_queued_prompt(next_q, true).await,
                         QueuedDispatchOutcome::FatalExit
@@ -1045,35 +916,19 @@ pub(crate) async fn run_acp_actor_with_readiness(
             }
         }
 
-        let Some(reattach_ready_before_rx) = check_reattach_ready_before_rx(
-            state.dialect.log_id(),
-            &state.cfg.agent_id,
-            &state.cfg.persisted_reattach_state.shim_generation_id,
-            state.shim.shim_instance_id(),
-            state.last_seen_frame_seq,
-            &mut state.pending_attribution_frames,
-            &mut state.ready_replay_frames,
-            &mut state.reattach_merger,
-            &state.evt_tx,
-        )
-        .await
+        let Some(reattach_ready_before_rx) = state
+            .core
+            .check_reattach_ready_before_rx(&state.shim, &state.evt_tx)
+            .await
         else {
             break;
         };
 
-        let reattach_retry_at = state.reattach_control_reconcile.retry_deadline();
-        let uncertain_wake_active = state.active_turn_id.is_none()
-            && state.active_prompt_rpc_key.is_none()
-            && state.ready_replay_frames.is_empty()
-            && state.uncertain_prompts.has_new_turn()
-            && (has_any_queued_prompt(
-                &state.pending_interrupt_replacement,
-                &state.pending_human_steers,
-                &state.pending_prompts,
-            ) || !state.pending_attribution_frames.is_empty());
-        let uncertain_wake_at = uncertain_wake_deadline.sync(uncertain_wake_active);
-        let settlement_retry_at =
-            failed_settlement_deadline.sync(!state.failed_control_settlements.is_empty());
+        let reattach_retry_at = state.core.reattach_control_reconcile.retry_deadline();
+        let uncertain_wake_at = state.core.sync_uncertain_wake_deadline(
+            state.active_turn_id.is_none() && state.active_prompt_rpc_key.is_none(),
+        );
+        let settlement_retry_at = state.core.sync_settlement_retry_deadline();
         let cancel_at = state.cancel_deadline;
 
         tokio::select! {
@@ -1085,74 +940,36 @@ pub(crate) async fn run_acp_actor_with_readiness(
                 }
             }
             _ = wait_deadline(uncertain_wake_at), if uncertain_wake_at.is_some() => {
-                uncertain_wake_deadline.clear();
-                if !state.pending_attribution_frames.is_empty() {
-                    match crate::driver::check_pending_attribution_buffer(
-                        &mut state.uncertain_prompts,
-                        &state.cfg.shim_socket,
-                        &state.shim,
-                    )
-                    .await
-                    {
-                        PendingBufferCheck::StillUnknownDefer => continue,
-                        PendingBufferCheck::FlushAndReplay { promote_without_seq } => {
-                            if let Some(u) = promote_without_seq {
-                                let cur_seq = state.seg_state.current_frame_seq;
-                                state.promote_uncertain_prompt(u, cur_seq, false).await;
-                            }
-                            if !drain_pending_attribution_or_fail_closed(
-                                state.dialect.log_id(),
-                                &state.cfg.agent_id,
-                                "wake",
-                                &mut state.pending_attribution_frames,
-                                &mut state.ready_replay_frames,
-                                None,
-                                None,
-                                &state.evt_tx,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            continue;
+                match state.core.step_uncertain_wake(&state.shim, &state.evt_tx).await {
+                    UncertainWakeStep::Done => {}
+                    UncertainWakeStep::FatalExit => break,
+                    UncertainWakeStep::Promote { dispatch, drain_after } => {
+                        let cur_seq = state.seg_state.current_frame_seq;
+                        state.promote_uncertain_prompt(dispatch, cur_seq, false).await;
+                        if drain_after
+                            && !state.core.drain_pending_attribution("wake", None, None, &state.evt_tx).await
+                        {
+                            break;
                         }
                     }
-                }
-                match crate::driver::resolve_uncertain_prompt_for_new_send(
-                    &mut state.uncertain_prompts,
-                    &state.cfg.shim_socket,
-                    &state.shim,
-                    state.last_seen_frame_seq,
-                )
-                .await
-                {
-                    UncertainPreSendResolution::PromoteDeliveredAndQueue(u) => {
-                        let cur_seq = state.seg_state.current_frame_seq;
-                        state.promote_uncertain_prompt(u, cur_seq, false).await;
-                    }
-                    UncertainPreSendResolution::Clear => {
-                        if let Some(next_q) = pop_next_queued_prompt(
-                            &mut state.pending_interrupt_replacement,
-                            &mut state.pending_human_steers,
-                            &mut state.pending_prompts,
-                        ) && matches!(
+                    UncertainWakeStep::DispatchQueued(next_q) => {
+                        if matches!(
                             state.dispatch_queued_prompt(next_q, false).await,
                             QueuedDispatchOutcome::FatalExit
                         ) {
                             break;
                         }
                     }
-                    UncertainPreSendResolution::StillInFlightQueueBehind { .. } => {}
                 }
             }
-            maybe_cmd = cmd_rx.recv(), if !state.reattach_router.is_replaying(state.last_seen_frame_seq) && state.ready_replay_frames.is_empty() => {
+            maybe_cmd = cmd_rx.recv(), if state.core.can_accept_commands() => {
                 let Some(cmd) = maybe_cmd else { break; };
                 if !handle_acp_driver_command(&mut state, cmd).await {
                     break;
                 }
             }
             maybe_frame = async {
-                if !state.ready_replay_frames.is_empty() || reattach_ready_before_rx {
+                if !state.core.ready_replay_frames.is_empty() || reattach_ready_before_rx {
                     None
                 } else {
                     state.shim.rx.recv().await
@@ -1169,17 +986,7 @@ pub(crate) async fn run_acp_actor_with_readiness(
                 state.active_prompt_rpc_key = None;
                 state.user_interrupted = false;
                 let timed_out_tid = state.active_turn_id.take();
-                let settled_msg_ids = std::mem::take(&mut state.active_turn_message_ids);
-                if let Some(ref tid) = timed_out_tid {
-                    emit_prompt_delivery(
-                        &state.evt_tx,
-                        tid,
-                        &settled_msg_ids,
-                        AgentMessageDeliveryStatus::Settled,
-                        None,
-                    )
-                    .await;
-                }
+                state.core.emit_settled_active_turn(timed_out_tid.as_deref(), &state.evt_tx).await;
                 state.pending_perms.clear();
                 state.pending_perm_order.clear();
                 state.seg_state.finalize_all_messages(&state.evt_tx).await;
@@ -1190,11 +997,7 @@ pub(crate) async fn run_acp_actor_with_readiness(
                         message: "ACP cancel timed out waiting for turn settlement; resetting active turn state.".into(),
                     })
                     .await;
-                if let Some(next_q) = pop_next_queued_prompt(
-                    &mut state.pending_interrupt_replacement,
-                    &mut state.pending_human_steers,
-                    &mut state.pending_prompts,
-                ) {
+                if let Some(next_q) = state.core.pop_next_queued_prompt() {
                     if matches!(
                         state.dispatch_queued_prompt(next_q, false).await,
                         QueuedDispatchOutcome::FatalExit
@@ -1209,25 +1012,15 @@ pub(crate) async fn run_acp_actor_with_readiness(
                 }
             }
             _ = wait_deadline(settlement_retry_at), if settlement_retry_at.is_some() => {
-                failed_settlement_deadline.clear();
-                let can_resume_now = !state.is_offline_replay
-                    && !state.reattach_router.is_replaying(state.last_seen_frame_seq)
-                    && state.ready_replay_frames.is_empty();
                 let mode_ref = &mut state.mode;
                 let model_ref = &mut state.current_model;
                 let effort_ref = &mut state.active_effort;
-                retry_failed_control_settlements(
-                    &state.shim,
-                    &state.evt_tx,
-                    &mut state.rpc_registry,
-                    &mut state.failed_control_settlements,
-                    &state.cfg.shim_seq_tracker,
-                    state.last_seen_frame_seq,
-                    state.pending_attribution_frames.oldest_seq(),
-                    can_resume_now,
-                    |tf, tv| apply_settled_acp_field(mode_ref, model_ref, effort_ref, tf, tv),
-                )
-                .await;
+                state
+                    .core
+                    .retry_failed_control_settlements(&state.shim, &state.evt_tx, |tf, tv| {
+                        apply_settled_acp_field(mode_ref, model_ref, effort_ref, tf, tv)
+                    })
+                    .await;
             }
         }
     }
@@ -1246,34 +1039,22 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
             message_id,
             delivery_receipt,
         } => {
-            if delivery_receipt
-                .as_ref()
-                .is_some_and(|r| !r.try_begin_dispatch())
+            if !state
+                .core
+                .check_send_prompt_entry(message_id.as_deref(), delivery_receipt.as_ref())
             {
-                return true;
-            }
-            if state.seen_prompt_ids.contains(message_id.as_deref()) {
-                if let Some(ref receipt) = delivery_receipt {
-                    receipt.acknowledge_without_activating(message_id.clone());
-                }
                 return true;
             }
             let mut has_active_turn =
                 state.active_prompt_rpc_key.is_some() || state.active_turn_id.is_some();
             if !has_active_turn
-                && state.uncertain_prompts.has_new_turn()
+                && state.core.uncertain_prompts.has_new_turn()
                 && !state
+                    .core
                     .uncertain_prompts
                     .contains_message_id(message_id.as_deref())
             {
-                match crate::driver::resolve_uncertain_prompt_for_new_send(
-                    &mut state.uncertain_prompts,
-                    &state.cfg.shim_socket,
-                    &state.shim,
-                    state.last_seen_frame_seq,
-                )
-                .await
-                {
+                match state.core.resolve_pre_send_uncertain(&state.shim).await {
                     UncertainPreSendResolution::Clear => {}
                     UncertainPreSendResolution::PromoteDeliveredAndQueue(u) => {
                         let cur_seq = state.seg_state.current_frame_seq;
@@ -1281,75 +1062,35 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                         has_active_turn = true;
                     }
                     UncertainPreSendResolution::StillInFlightQueueBehind { blocking_turn_id } => {
-                        state.seen_prompt_ids.record(message_id.as_deref());
-                        let priority = if matches!(behavior, ActiveTurnBehavior::Interrupt) {
-                            DeferredPromptPriority::InterruptReplacement
-                        } else if origin == PromptOrigin::Human
-                            && matches!(behavior, ActiveTurnBehavior::Steer)
-                        {
-                            DeferredPromptPriority::HumanSteer
-                        } else {
-                            DeferredPromptPriority::Queue
-                        };
-                        if let Some(ref receipt) = delivery_receipt {
-                            receipt.acknowledge_deferred_in_queue(message_id.clone(), priority);
-                        }
-                        emit_prompt_delivery(
-                            &state.evt_tx,
-                            &turn_id,
-                            &message_ids,
-                            AgentMessageDeliveryStatus::Queued,
-                            Some(blocking_turn_id),
-                        )
-                        .await;
-                        let queued = QueuedDriverPrompt {
-                            turn_id,
-                            prompt,
-                            message_ids,
-                            message_id,
-                        };
-                        match priority {
-                            DeferredPromptPriority::InterruptReplacement => {
-                                if let Some(prev_rep) =
-                                    state.pending_interrupt_replacement.replace(queued)
-                                {
-                                    emit_prompt_delivery(
-                                        &state.evt_tx,
-                                        &prev_rep.turn_id,
-                                        &prev_rep.message_ids,
-                                        AgentMessageDeliveryStatus::Dropped,
-                                        None,
-                                    )
-                                    .await;
-                                }
-                            }
-                            DeferredPromptPriority::HumanSteer => {
-                                state.pending_human_steers.push_back(queued);
-                            }
-                            DeferredPromptPriority::Queue => {
-                                state.pending_prompts.push_back(queued);
-                            }
-                        }
+                        let priority = deferred_priority_for(behavior, origin);
+                        state
+                            .core
+                            .enqueue_prompt(
+                                &state.evt_tx,
+                                priority,
+                                QueuedDriverPrompt {
+                                    turn_id,
+                                    prompt,
+                                    message_ids,
+                                    message_id,
+                                },
+                                Some(blocking_turn_id),
+                                delivery_receipt.as_ref(),
+                                true,
+                            )
+                            .await;
                         return true;
                     }
                 }
             }
 
+            let priority = deferred_priority_for(behavior, origin);
             let will_dispatch_immediately = !has_active_turn
                 && (state.pending_perms.is_empty()
                     || matches!(behavior, ActiveTurnBehavior::Interrupt));
             if !will_dispatch_immediately {
-                state.seen_prompt_ids.record(message_id.as_deref());
+                state.core.seen_prompt_ids.record(message_id.as_deref());
                 if let Some(ref receipt) = delivery_receipt {
-                    let priority = if matches!(behavior, ActiveTurnBehavior::Interrupt) {
-                        DeferredPromptPriority::InterruptReplacement
-                    } else if origin == PromptOrigin::Human
-                        && matches!(behavior, ActiveTurnBehavior::Steer)
-                    {
-                        DeferredPromptPriority::HumanSteer
-                    } else {
-                        DeferredPromptPriority::Queue
-                    };
                     receipt.acknowledge_deferred_in_queue(message_id.clone(), priority);
                 }
             }
@@ -1358,20 +1099,12 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                 if matches!(behavior, ActiveTurnBehavior::Interrupt) {
                     state.seg_state.finalize_all_messages(&state.evt_tx).await;
                     state.cancel_pending_perms().await;
-                    if !has_active_turn {
-                        // Orphaned pending permission with no active turn: fall through to dispatch.
-                    } else {
+                    if has_active_turn {
                         state.user_interrupted = true;
                         state.cancelling_active_turn = true;
                         state.cancel_deadline =
                             Some(tokio::time::Instant::now() + Duration::from_secs(10));
-                        let cancel = json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/cancel",
-                            "params": { "sessionId": state.session_id }
-                        })
-                        .to_string();
-                        if state.shim.write_stdin_line(cancel).await.is_err() {
+                        if !state.send_session_cancel().await {
                             emit_prompt_delivery(
                                 &state.evt_tx,
                                 &turn_id,
@@ -1383,56 +1116,44 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                             state.drop_all_and_unexpected_exit().await;
                             return false;
                         }
-                        if let Some(prev_rep) = state.pending_interrupt_replacement.take() {
-                            emit_prompt_delivery(
+                        state
+                            .core
+                            .enqueue_prompt(
                                 &state.evt_tx,
-                                &prev_rep.turn_id,
-                                &prev_rep.message_ids,
-                                AgentMessageDeliveryStatus::Dropped,
+                                priority,
+                                QueuedDriverPrompt {
+                                    turn_id,
+                                    prompt,
+                                    message_ids,
+                                    message_id,
+                                },
+                                blocking_tid,
                                 None,
+                                false,
                             )
                             .await;
-                        }
-                        emit_prompt_delivery(
-                            &state.evt_tx,
-                            &turn_id,
-                            &message_ids,
-                            AgentMessageDeliveryStatus::Queued,
-                            blocking_tid,
-                        )
-                        .await;
-                        state.pending_interrupt_replacement = Some(QueuedDriverPrompt {
-                            turn_id,
-                            prompt,
-                            message_ids,
-                            message_id,
-                        });
                         return true;
                     }
+                    // Orphaned pending permission with no active turn: fall through to dispatch.
                 } else {
                     // ACP servers lack native non-destructive mid-turn steer; degrade `Steer`
                     // safely to non-destructive FIFO queueing (human steers drain ahead of regular).
-                    emit_prompt_delivery(
-                        &state.evt_tx,
-                        &turn_id,
-                        &message_ids,
-                        AgentMessageDeliveryStatus::Queued,
-                        blocking_tid,
-                    )
-                    .await;
-                    let queued = QueuedDriverPrompt {
-                        turn_id,
-                        prompt,
-                        message_ids,
-                        message_id,
-                    };
-                    if origin == PromptOrigin::Human
-                        && matches!(behavior, ActiveTurnBehavior::Steer)
-                    {
-                        state.pending_human_steers.push_back(queued);
-                    } else {
-                        state.pending_prompts.push_back(queued);
-                    }
+                    state
+                        .core
+                        .enqueue_prompt(
+                            &state.evt_tx,
+                            priority,
+                            QueuedDriverPrompt {
+                                turn_id,
+                                prompt,
+                                message_ids,
+                                message_id,
+                            },
+                            blocking_tid,
+                            None,
+                            false,
+                        )
+                        .await;
                     return true;
                 }
             }
@@ -1443,11 +1164,11 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
             let effective_prompt = state.prepare_effective_prompt(prompt);
             let reused_rpc_id = message_id
                 .as_deref()
-                .and_then(|mid| state.uncertain_prompts.take_by_message_id(mid))
+                .and_then(|mid| state.core.uncertain_prompts.take_by_message_id(mid))
                 .and_then(|u| u.rpc_u64)
                 .and_then(|n| i64::try_from(n).ok());
             let mut attempted_rpc_id: Option<i64> = None;
-            state.active_turn_message_ids = message_ids.clone();
+            state.core.active_turn_message_ids = message_ids.clone();
             state.last_dispatched_prompt = Some(QueuedDriverPrompt {
                 turn_id: turn_id.clone(),
                 prompt: effective_prompt.clone(),
@@ -1460,7 +1181,7 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                 state.cfg.attachments_dir.as_deref(),
                 state.prompt_media_caps,
                 &mut state.next_rpc_id,
-                &mut state.rpc_registry,
+                &mut state.core.rpc_registry,
                 &mut state.active_turn_id,
                 &mut state.active_prompt_rpc_key,
                 &mut state.seg_state,
@@ -1475,19 +1196,22 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
             )
             .await
             {
-                let dropped = std::mem::take(&mut state.active_turn_message_ids);
+                let dropped = std::mem::take(&mut state.core.active_turn_message_ids);
                 state.last_dispatched_prompt = None;
                 if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
-                    state.uncertain_prompts.record(UncertainPromptDispatch {
-                        turn_id: turn_id.clone(),
-                        message_id: message_id.clone(),
-                        prompt: effective_prompt,
-                        message_ids: dropped.clone(),
-                        rpc_key: attempted_rpc_id.map(|id| RpcId::Num(id).as_key()),
-                        rpc_u64: attempted_rpc_id.and_then(|id| u64::try_from(id).ok()),
-                        is_mid_turn_inject: false,
-                        codex_next_had_plan_collab: false,
-                    });
+                    state
+                        .core
+                        .uncertain_prompts
+                        .record(UncertainPromptDispatch {
+                            turn_id: turn_id.clone(),
+                            message_id: message_id.clone(),
+                            prompt: effective_prompt,
+                            message_ids: dropped.clone(),
+                            rpc_key: attempted_rpc_id.map(|id| RpcId::Num(id).as_key()),
+                            rpc_u64: attempted_rpc_id.and_then(|id| u64::try_from(id).ok()),
+                            is_mid_turn_inject: false,
+                            codex_next_had_plan_collab: false,
+                        });
                 }
                 if let Some(ref receipt) = delivery_receipt {
                     crate::driver::reject_prompt_receipt_for_shim_err(receipt, &err);
@@ -1501,42 +1225,25 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                         None,
                     )
                     .await;
-                    emit_dropped_queued_prompts(
-                        &state.evt_tx,
-                        None,
-                        &mut state.pending_human_steers,
-                    )
-                    .await;
-                    emit_dropped_queued_prompts(
-                        &state.evt_tx,
-                        state.pending_interrupt_replacement.take(),
-                        &mut state.pending_prompts,
-                    )
-                    .await;
+                    state.core.drop_queued_prompts(&state.evt_tx).await;
                     state.finalize_and_emit_unexpected_exit().await;
                     return false;
                 }
                 return true;
             }
-            state.seen_prompt_ids.record(message_id.as_deref());
+            state.core.seen_prompt_ids.record(message_id.as_deref());
             emit_prompt_delivery(
                 &state.evt_tx,
                 &turn_id,
-                &state.active_turn_message_ids,
+                &state.core.active_turn_message_ids,
                 AgentMessageDeliveryStatus::Dispatched,
                 None,
             )
             .await;
         }
         DriverCommand::Interrupt => {
-            state.uncertain_prompts.clear();
-            emit_dropped_queued_prompts(&state.evt_tx, None, &mut state.pending_human_steers).await;
-            emit_dropped_queued_prompts(
-                &state.evt_tx,
-                state.pending_interrupt_replacement.take(),
-                &mut state.pending_prompts,
-            )
-            .await;
+            state.core.uncertain_prompts.clear();
+            state.core.drop_queued_prompts(&state.evt_tx).await;
             state.seg_state.finalize_all_messages(&state.evt_tx).await;
             let had_active =
                 state.active_prompt_rpc_key.is_some() || state.active_turn_id.is_some();
@@ -1546,15 +1253,9 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                 state.cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(10));
             }
             state.cancel_pending_perms().await;
-            let cancel = json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": state.session_id }
-            })
-            .to_string();
-            if state.shim.write_stdin_line(cancel).await.is_err() {
+            if !state.send_session_cancel().await {
                 if let Some(ref tid) = state.active_turn_id {
-                    let active_ids = std::mem::take(&mut state.active_turn_message_ids);
+                    let active_ids = std::mem::take(&mut state.core.active_turn_message_ids);
                     emit_prompt_delivery(
                         &state.evt_tx,
                         tid,
@@ -1577,24 +1278,16 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                 state.user_interrupted = true;
                 state.cancelling_active_turn = true;
                 state.cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(10));
-                let cancel = json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": { "sessionId": state.session_id }
-                })
-                .to_string();
-                if state.shim.write_stdin_line(cancel).await.is_err() {
+                if !state.send_session_cancel().await {
                     state.drop_all_and_unexpected_exit().await;
                     return false;
                 }
-            } else if let Some(next_q) = pop_next_queued_prompt(
-                &mut state.pending_interrupt_replacement,
-                &mut state.pending_human_steers,
-                &mut state.pending_prompts,
-            ) && matches!(
-                state.dispatch_queued_prompt(next_q, true).await,
-                QueuedDispatchOutcome::FatalExit
-            ) {
+            } else if let Some(next_q) = state.core.pop_next_queued_prompt()
+                && matches!(
+                    state.dispatch_queued_prompt(next_q, true).await,
+                    QueuedDispatchOutcome::FatalExit
+                )
+            {
                 return false;
             }
         }
@@ -1602,27 +1295,9 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
             mode: new_mode,
             ack,
         } => {
-            if ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-                start_acp_runtime_settings(
-                    &state.dialect,
-                    &state.shim,
-                    &state.evt_tx,
-                    &state.session_id,
-                    &state.available_modes,
-                    &state.config_options,
-                    &mut state.next_rpc_id,
-                    &mut state.rpc_registry,
-                    &mut state.mode,
-                    &mut state.current_model,
-                    &mut state.active_effort,
-                    &mut state.pending_control_batches,
-                    Some(new_mode),
-                    None,
-                    None,
-                    ack,
-                )
+            state
+                .start_runtime_settings(Some(new_mode), None, None, ack)
                 .await;
-            }
         }
         DriverCommand::SetConfig {
             model,
@@ -1630,27 +1305,7 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
             fast_mode: _,
             ack,
         } => {
-            if ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-                start_acp_runtime_settings(
-                    &state.dialect,
-                    &state.shim,
-                    &state.evt_tx,
-                    &state.session_id,
-                    &state.available_modes,
-                    &state.config_options,
-                    &mut state.next_rpc_id,
-                    &mut state.rpc_registry,
-                    &mut state.mode,
-                    &mut state.current_model,
-                    &mut state.active_effort,
-                    &mut state.pending_control_batches,
-                    None,
-                    model,
-                    effort,
-                    ack,
-                )
-                .await;
-            }
+            state.start_runtime_settings(None, model, effort, ack).await;
         }
         DriverCommand::UpdateSettings {
             mode: new_mode,
@@ -1659,27 +1314,9 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
             fast_mode: _,
             ack,
         } => {
-            if ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-                start_acp_runtime_settings(
-                    &state.dialect,
-                    &state.shim,
-                    &state.evt_tx,
-                    &state.session_id,
-                    &state.available_modes,
-                    &state.config_options,
-                    &mut state.next_rpc_id,
-                    &mut state.rpc_registry,
-                    &mut state.mode,
-                    &mut state.current_model,
-                    &mut state.active_effort,
-                    &mut state.pending_control_batches,
-                    new_mode,
-                    model,
-                    effort,
-                    ack,
-                )
+            state
+                .start_runtime_settings(new_mode, model, effort, ack)
                 .await;
-            }
         }
         DriverCommand::ResolvePermission {
             request_id,
@@ -1714,9 +1351,11 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                     state.pending_perm_order.retain(|id| id != &request_id);
                     let rpc_id_json =
                         serde_json::to_string(&p.rpc_id).unwrap_or_else(|_| "null".to_string());
-                    state
-                        .resolved_perms
-                        .record(rpc_id_json, p.source_shim_seq, request_id.clone());
+                    state.core.resolved_perms.record(
+                        rpc_id_json,
+                        p.source_shim_seq,
+                        request_id.clone(),
+                    );
                     if let Some(receipt) = delivery_receipt {
                         receipt.confirm_ok();
                     }
@@ -1768,7 +1407,7 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                     let rpc_key = match send_runtime_acp_control_rpc(
                         &state.shim,
                         &mut state.next_rpc_id,
-                        &mut state.rpc_registry,
+                        &mut state.core.rpc_registry,
                         "session/set_mode",
                         json!({
                             "sessionId": state.session_id,
@@ -1910,84 +1549,40 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
             turn_id,
             message_id,
             dispatched_after_seq,
-            mut receipt,
+            receipt,
         } => {
-            let mut promoted = false;
-            match crate::driver::resolve_confirm_uncertain_prompt(
-                &mut state.uncertain_prompts,
-                &state.cfg.shim_socket,
-                &state.shim,
-                &turn_id,
-                &message_id,
-                dispatched_after_seq,
-                state.last_seen_frame_seq,
-            )
-            .await
+            match state
+                .core
+                .begin_confirm_uncertain_prompt(
+                    &state.shim,
+                    &state.evt_tx,
+                    &turn_id,
+                    &message_id,
+                    dispatched_after_seq,
+                    state.active_turn_id.as_deref(),
+                    receipt,
+                )
+                .await
             {
-                crate::driver::ConfirmUncertainOutcome::PromoteNow(u) => {
-                    promoted = true;
-                    state.seen_prompt_ids.record(u.message_id.as_deref());
-                    if u.is_mid_turn_inject {
-                        state
-                            .active_turn_message_ids
-                            .extend(u.message_ids.iter().cloned());
-                        let target_tid = state.active_turn_id.clone().unwrap_or(u.turn_id);
-                        emit_prompt_delivery(
-                            &state.evt_tx,
-                            &target_tid,
-                            &u.message_ids,
-                            AgentMessageDeliveryStatus::Dispatched,
-                            None,
-                        )
+                ConfirmUncertainStep::Done => {}
+                ConfirmUncertainStep::FatalExit => return false,
+                ConfirmUncertainStep::PromoteAndFinish { dispatch, receipt } => {
+                    let cur_seq = state.seg_state.current_frame_seq;
+                    state
+                        .promote_uncertain_prompt(dispatch, cur_seq, false)
                         .await;
-                    } else {
-                        let cur_seq = state.seg_state.current_frame_seq;
-                        state.promote_uncertain_prompt(u, cur_seq, false).await;
-                    }
-                    if !drain_pending_attribution_or_fail_closed(
-                        state.dialect.log_id(),
-                        &state.cfg.agent_id,
-                        "confirm",
-                        &mut state.pending_attribution_frames,
-                        &mut state.ready_replay_frames,
-                        None,
-                        Some(&mut receipt),
-                        &state.evt_tx,
-                    )
-                    .await
+                    if !state
+                        .core
+                        .finish_confirm_uncertain_prompt(receipt, &state.evt_tx)
+                        .await
                     {
                         return false;
                     }
                 }
-                crate::driver::ConfirmUncertainOutcome::DeferUntilAfterSeq(_) => {
-                    if !drain_pending_attribution_or_fail_closed(
-                        state.dialect.log_id(),
-                        &state.cfg.agent_id,
-                        "deferred",
-                        &mut state.pending_attribution_frames,
-                        &mut state.ready_replay_frames,
-                        None,
-                        Some(&mut receipt),
-                        &state.evt_tx,
-                    )
-                    .await
-                    {
-                        return false;
-                    }
-                }
-                crate::driver::ConfirmUncertainOutcome::NotFound => {}
-            }
-            if let Some(r) = receipt {
-                r.resolve(promoted);
             }
         }
         DriverCommand::QueryWriteStatus { keys, receipt } => {
-            let res = state
-                .shim
-                .query_write_status_in_band(&keys, Duration::from_millis(500))
-                .await
-                .ok();
-            receipt.resolve(res);
+            handle_query_write_status(&state.shim, &keys, receipt).await;
         }
         DriverCommand::Shutdown => {
             let _ = state.shim.kill().await;
@@ -2004,20 +1599,15 @@ async fn handle_acp_shim_step(
     raw_maybe_frame: Option<ShimFrame>,
     reattach_ready_before_rx: bool,
 ) -> bool {
-    let maybe_frame = match resolve_next_shim_frame(
-        state.dialect.log_id(),
-        &state.cfg.agent_id,
-        &state.cfg.persisted_reattach_state.shim_generation_id,
-        state.shim.shim_instance_id(),
-        state.last_seen_frame_seq,
-        reattach_ready_before_rx,
-        raw_maybe_frame,
-        &mut state.pending_attribution_frames,
-        &mut state.ready_replay_frames,
-        &mut state.reattach_merger,
-        &state.evt_tx,
-    )
-    .await
+    let maybe_frame = match state
+        .core
+        .resolve_next_shim_frame(
+            &state.shim,
+            reattach_ready_before_rx,
+            raw_maybe_frame,
+            &state.evt_tx,
+        )
+        .await
     {
         NextShimFrameAction::Frame(f) => Some(f),
         NextShimFrameAction::Skip => return true,
@@ -2026,119 +1616,50 @@ async fn handle_acp_shim_step(
     };
 
     let Some(frame) = maybe_frame else {
-        if !state.pending_attribution_frames.is_empty() {
-            match crate::driver::check_pending_attribution_buffer(
-                &mut state.uncertain_prompts,
-                &state.cfg.shim_socket,
-                &state.shim,
-            )
-            .await
-            {
-                PendingBufferCheck::FlushAndReplay {
-                    promote_without_seq,
-                } => {
-                    if let Some(u) = promote_without_seq {
-                        state.promote_uncertain_prompt(u, None, false).await;
-                    }
-                    if state
-                        .pending_attribution_frames
-                        .drain_into_replay(
-                            &mut state.ready_replay_frames,
-                            Some(ShimFrame::Exited { code: None }),
-                        )
-                        .is_ok()
-                    {
-                        return true;
-                    }
-                    state
-                        .pending_attribution_frames
-                        .preserve_on_exit(&state.uncertain_prompts, None);
-                }
-                PendingBufferCheck::StillUnknownDefer => {
-                    state
-                        .pending_attribution_frames
-                        .preserve_on_exit(&state.uncertain_prompts, None);
-                }
-            }
-        }
-        state.ready_replay_frames.clear();
-        state.drop_all_and_unexpected_exit().await;
-        return false;
-    };
-
-    if !state.pending_attribution_frames.is_empty() {
-        let check_outcome = if matches!(frame, ShimFrame::Exited { .. }) {
-            crate::driver::check_pending_attribution_buffer(
-                &mut state.uncertain_prompts,
-                &state.cfg.shim_socket,
-                &state.shim,
-            )
-            .await
-        } else {
-            crate::driver::check_pending_attribution_buffer_throttled(
-                &mut state.uncertain_prompts,
-                &mut state.pending_attribution_frames,
-                &state.cfg.shim_socket,
-                &state.shim,
-            )
-            .await
-        };
-        match check_outcome {
-            PendingBufferCheck::StillUnknownDefer => {
-                if let ShimFrame::Exited { code } = frame {
-                    state
-                        .pending_attribution_frames
-                        .preserve_on_exit(&state.uncertain_prompts, code);
-                } else {
-                    if !push_pending_attribution_or_fail_closed(
-                        state.dialect.log_id(),
-                        &state.cfg.agent_id,
-                        &mut state.pending_attribution_frames,
-                        &mut state.ready_replay_frames,
-                        frame,
-                        &state.evt_tx,
-                    )
-                    .await
-                    {
-                        return false;
-                    }
-                    return true;
-                }
-            }
-            PendingBufferCheck::FlushAndReplay {
-                promote_without_seq,
-            } => {
-                if let Some(u) = promote_without_seq {
-                    let fseq = frame.seq();
-                    state.promote_uncertain_prompt(u, fseq, false).await;
-                }
-                if !drain_pending_attribution_or_fail_closed(
-                    state.dialect.log_id(),
-                    &state.cfg.agent_id,
-                    "frame",
-                    &mut state.pending_attribution_frames,
-                    &mut state.ready_replay_frames,
-                    Some(frame),
-                    None,
-                    &state.evt_tx,
-                )
-                .await
-                {
-                    return false;
+        match state.core.step_eof_pending_attribution(&state.shim).await {
+            EofAttributionStep::ContinueReplay { promote } => {
+                if let Some(u) = promote {
+                    state.promote_uncertain_prompt(u, None, false).await;
                 }
                 return true;
             }
+            EofAttributionStep::ProceedExit {
+                promote_before_drop,
+            } => {
+                if let Some(u) = promote_before_drop {
+                    state.promote_uncertain_prompt(u, None, false).await;
+                }
+                state.drop_all_and_unexpected_exit().await;
+                return false;
+            }
         }
-    }
+    };
+
+    let frame = match state
+        .core
+        .step_frame_pending_attribution(&state.shim, frame, &state.evt_tx)
+        .await
+    {
+        FrameAttributionStep::Proceed(f) => f,
+        FrameAttributionStep::HandledContinue => return true,
+        FrameAttributionStep::FatalExit => return false,
+        FrameAttributionStep::PromoteAndDrain { dispatch, frame } => {
+            let fseq = frame.seq();
+            state.promote_uncertain_prompt(dispatch, fseq, false).await;
+            return state
+                .core
+                .drain_pending_attribution("frame", Some(frame), None, &state.evt_tx)
+                .await;
+        }
+    };
 
     let frame_seq = frame.seq();
     if !matches!(frame, ShimFrame::StdoutLine { .. }) {
-        state.pending_frame_boundary = frame_seq;
-        state.seg_state.current_frame_seq = state.pending_frame_boundary;
-        if let Some(seq) = state.pending_frame_boundary {
-            state.last_seen_frame_seq = state.last_seen_frame_seq.max(seq);
-            emit_shim_frame_begin(&state.evt_tx, seq).await;
-        }
+        state.seg_state.current_frame_seq = frame_seq;
+        state
+            .core
+            .begin_frame_boundary(frame_seq, &state.evt_tx)
+            .await;
     }
 
     match frame {
@@ -2146,21 +1667,16 @@ async fn handle_acp_shim_step(
         ShimFrame::Exited { code } => {
             crate::driver::fail_control_ops_on_exit(
                 code,
-                &mut state.rpc_registry,
+                &mut state.core.rpc_registry,
                 &mut state.pending_control_batches,
-                &state.failed_control_settlements,
-                state.pending_frame_boundary,
+                &state.core.failed_control_settlements,
+                state.core.pending_frame_boundary,
             )
             .await;
-            drop_all_pending_and_active_prompts(
-                &state.evt_tx,
-                state.active_turn_id.as_deref(),
-                &mut state.active_turn_message_ids,
-                &mut state.pending_human_steers,
-                &mut state.pending_interrupt_replacement,
-                &mut state.pending_prompts,
-            )
-            .await;
+            state
+                .core
+                .drop_all_pending_and_active_prompts(state.active_turn_id.as_deref(), &state.evt_tx)
+                .await;
             state.seg_state.finalize_all_messages(&state.evt_tx).await;
             if code != Some(0) {
                 warn!(
@@ -2171,14 +1687,7 @@ async fn handle_acp_shim_step(
                 );
             }
             let _ = state.evt_tx.send(DriverEvent::Exited { code }).await;
-            flush_pending_frame_boundary_if_safe(
-                &mut state.pending_frame_boundary,
-                &state.pending_attribution_frames,
-                &state.failed_control_settlements,
-                &state.cfg.shim_seq_tracker,
-                &state.evt_tx,
-            )
-            .await;
+            state.core.flush_frame_boundary_if_safe(&state.evt_tx).await;
             false
         }
         _ => true,
@@ -2187,13 +1696,13 @@ async fn handle_acp_shim_step(
 
 async fn handle_acp_stdout_line(
     state: &mut AcpActorState,
-    line: String,
+    mut line: String,
     frame_seq: Option<u64>,
 ) -> bool {
     let parsed_pre = serde_json::from_str::<Value>(&line).ok();
     if state.active_turn_id.is_none()
         && state.active_prompt_rpc_key.is_none()
-        && state.uncertain_prompts.has_new_turn()
+        && state.core.uncertain_prompts.has_new_turn()
         && let Some(ref val_pre) = parsed_pre
     {
         let has_id_pre = val_pre.get("id").filter(|v| !v.is_null()).is_some();
@@ -2219,61 +1728,52 @@ async fn handle_acp_stdout_line(
                     || val_pre.get("error").is_some())
                 && serde_json::from_value::<RpcId>(val_pre["id"].clone())
                     .ok()
-                    .is_none_or(|rid| !state.uncertain_prompts.contains_rpc_key(&rid.as_key())));
+                    .is_none_or(|rid| {
+                        !state.core.uncertain_prompts.contains_rpc_key(&rid.as_key())
+                    }));
         if needs_frame_attr {
-            match crate::driver::resolve_uncertain_prompt_for_frame(
-                &mut state.uncertain_prompts,
-                &state.cfg.shim_socket,
-                &state.shim,
-                frame_seq,
-            )
-            .await
+            match state
+                .core
+                .resolve_frame_uncertain_prompt(&state.shim, &state.evt_tx, frame_seq, line)
+                .await
             {
-                UncertainFrameResolution::DeferAttribution => {
-                    if !push_pending_attribution_or_fail_closed(
-                        state.dialect.log_id(),
-                        &state.cfg.agent_id,
-                        &mut state.pending_attribution_frames,
-                        &mut state.ready_replay_frames,
-                        ShimFrame::StdoutLine {
-                            seq: frame_seq,
-                            line,
-                        },
-                        &state.evt_tx,
-                    )
-                    .await
-                    {
-                        return false;
-                    }
-                    return true;
+                FrameUncertainStep::DeferredContinue => return true,
+                FrameUncertainStep::FatalExit => return false,
+                FrameUncertainStep::Promote {
+                    dispatch,
+                    line: restored,
+                } => {
+                    line = restored;
+                    state
+                        .promote_uncertain_prompt(dispatch, frame_seq, false)
+                        .await;
                 }
-                UncertainFrameResolution::Promote(u) => {
-                    state.promote_uncertain_prompt(u, frame_seq, false).await;
+                FrameUncertainStep::Proceed(restored) => {
+                    line = restored;
                 }
-                UncertainFrameResolution::AttributeToPriorTurn => {}
             }
         }
     }
+    let _ = line;
 
-    state.pending_frame_boundary = frame_seq;
-    state.seg_state.current_frame_seq = state.pending_frame_boundary;
-    if let Some(seq) = state.pending_frame_boundary {
-        state.last_seen_frame_seq = state.last_seen_frame_seq.max(seq);
-        emit_shim_frame_begin(&state.evt_tx, seq).await;
-    }
+    state.seg_state.current_frame_seq = frame_seq;
+    state
+        .core
+        .begin_frame_boundary(frame_seq, &state.evt_tx)
+        .await;
 
-    if let Some(switched) = state.reattach_router.take_turn_for_frame(
-        state.pending_frame_boundary,
+    if let Some(switched) = state.core.reattach_router.take_turn_for_frame(
+        state.core.pending_frame_boundary,
         state.active_turn_id.as_deref(),
     ) {
         let already = switched.prompt;
         if switched.historical_recovery {
-            if !state.active_turn_is_historical_recovery
+            if !state.core.active_turn_is_historical_recovery
                 && let Some(live_tid) = state.active_turn_id.take()
             {
                 state.suspended_live_turn = Some(SuspendedAcpLiveTurn {
                     turn_id: live_tid,
-                    message_ids: std::mem::take(&mut state.active_turn_message_ids),
+                    message_ids: std::mem::take(&mut state.core.active_turn_message_ids),
                     reattached_turn_in_flight: state.reattached_turn_in_flight,
                     active_prompt_rpc_key: state.active_prompt_rpc_key.take(),
                     seg_state: std::mem::take(&mut state.seg_state),
@@ -2281,17 +1781,22 @@ async fn handle_acp_stdout_line(
             } else {
                 if let Some(prev_tid) = state.active_turn_id.as_ref() {
                     state
+                        .core
                         .historical_turn_steps
                         .insert(prev_tid.clone(), state.seg_state.step_seq);
                 }
                 state.seg_state.finalize_all_messages(&state.evt_tx).await;
             }
             state.reattached_turn_in_flight = true;
-            state.active_turn_is_historical_recovery = true;
+            state.core.active_turn_is_historical_recovery = true;
             state.active_turn_id = Some(already.turn_id.clone());
-            state.active_prompt_rpc_key = state.rpc_registry.prompt_rpc_for_turn(&already.turn_id);
-            state.active_turn_message_ids = already.message_ids;
+            state.active_prompt_rpc_key = state
+                .core
+                .rpc_registry
+                .prompt_rpc_for_turn(&already.turn_id);
+            state.core.active_turn_message_ids = already.message_ids;
             let step_seq = state
+                .core
                 .historical_turn_steps
                 .get(&already.turn_id)
                 .copied()
@@ -2302,15 +1807,16 @@ async fn handle_acp_stdout_line(
             state.seg_state.hydrate_turn_open_segments(
                 state.dialect.slug(),
                 &already.turn_id,
-                state.boot_seq,
-                &mut state.historical_open_segments,
+                state.core.boot_seq,
+                &mut state.core.historical_open_segments,
             );
-            state.seg_state.current_frame_seq = state.pending_frame_boundary;
+            state.seg_state.current_frame_seq = state.core.pending_frame_boundary;
             emit_turn_activated(&state.evt_tx, &already.turn_id, already.message_id).await;
         } else {
-            if state.active_turn_is_historical_recovery {
+            if state.core.active_turn_is_historical_recovery {
                 if let Some(prev_tid) = state.active_turn_id.as_ref() {
                     state
+                        .core
                         .historical_turn_steps
                         .insert(prev_tid.clone(), state.seg_state.step_seq);
                 }
@@ -2319,7 +1825,7 @@ async fn handle_acp_stdout_line(
                 state.seg_state.finalize_all_messages(&state.evt_tx).await;
             }
             state
-                .activate_already_dispatched_turn(already, state.pending_frame_boundary)
+                .activate_already_dispatched_turn(already, state.core.pending_frame_boundary)
                 .await;
         }
     }
@@ -2345,7 +1851,7 @@ async fn handle_acp_stdout_line(
                 &mut state.mode,
                 &mut state.config_options,
                 &mut state.seg_state,
-                &mut state.tool_cache,
+                &mut state.core.tool_cache,
                 &state.evt_tx,
             )
             .await;
@@ -2361,11 +1867,11 @@ async fn handle_acp_stdout_line(
             &state.cfg.cwd,
             state.cfg.attachments_dir.as_deref(),
             &state.active_turn_id,
-            state.pending_frame_boundary,
+            state.core.pending_frame_boundary,
             &state.shim,
             &mut state.pending_perms,
             &mut state.pending_perm_order,
-            &state.resolved_perms,
+            &state.core.resolved_perms,
             &state.evt_tx,
         )
         .await;
@@ -2414,10 +1920,11 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
     if !has_prompt_stop_reason
         && let Some(pending_switch) = state.pending_plan_mode_switches.remove(&key)
     {
-        state.rpc_registry.remove_control_rpc_local(&key);
+        state.core.rpc_registry.remove_control_rpc_local(&key);
         state
+            .core
             .rpc_registry
-            .mark_rpc_resolved(&key, state.pending_frame_boundary)
+            .mark_rpc_resolved(&key, state.core.pending_frame_boundary)
             .await;
         if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
             let err_msg = err_obj
@@ -2488,10 +1995,10 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
             &provider_label,
             &state.shim,
             &state.evt_tx,
-            &mut state.rpc_registry,
+            &mut state.core.rpc_registry,
             &mut state.pending_control_batches,
-            &mut state.failed_control_settlements,
-            &mut state.pending_frame_boundary,
+            &mut state.core.failed_control_settlements,
+            &mut state.core.pending_frame_boundary,
             batch,
             response_error,
             true,
@@ -2525,25 +2032,21 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
         return true;
     }
 
-    if !has_prompt_stop_reason && state.rpc_registry.has_control_rpc(&key) {
+    if !has_prompt_stop_reason && state.core.rpc_registry.has_control_rpc(&key) {
         let response_error = val
             .get("error")
             .filter(|v| !v.is_null())
             .map(|err_val| crate::driver::format_jsonrpc_control_error("control_rpc", err_val));
-        let can_resume_now = !state.is_offline_replay
-            && !state
-                .reattach_router
-                .is_replaying(state.last_seen_frame_seq)
-            && state.ready_replay_frames.is_empty();
+        let can_resume_now = state.core.can_resume_control_now();
         let mode_ref = &mut state.mode;
         let model_ref = &mut state.current_model;
         let effort_ref = &mut state.active_effort;
         settle_detached_control_rpc(
             &state.shim,
             &state.evt_tx,
-            &mut state.rpc_registry,
-            &mut state.failed_control_settlements,
-            &mut state.pending_frame_boundary,
+            &mut state.core.rpc_registry,
+            &mut state.core.failed_control_settlements,
+            &mut state.core.pending_frame_boundary,
             can_resume_now,
             &key,
             response_error,
@@ -2555,9 +2058,9 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
 
     if state.active_prompt_rpc_key.is_none()
         && state.active_turn_id.is_none()
-        && let Some(u) = state.uncertain_prompts.take_by_rpc_key(&key)
+        && let Some(u) = state.core.uncertain_prompts.take_by_rpc_key(&key)
     {
-        let cur_seq = state.pending_frame_boundary;
+        let cur_seq = state.core.pending_frame_boundary;
         state.promote_uncertain_prompt(u, cur_seq, true).await;
     }
 
@@ -2567,9 +2070,11 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
     let is_target_prompt_completion = (state.active_prompt_rpc_key.is_some()
         || state.reattached_turn_in_flight)
         && matches!(
-            state
-                .rpc_registry
-                .classify_response(val, &key, state.active_prompt_rpc_key.as_deref()),
+            state.core.rpc_registry.classify_response(
+                val,
+                &key,
+                state.active_prompt_rpc_key.as_deref()
+            ),
             crate::driver::AcpRpcResponseMatch::TargetPromptCompletion
         );
     if !is_target_prompt_completion {
@@ -2577,19 +2082,21 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
     }
 
     state
+        .core
         .rpc_registry
-        .mark_rpc_resolved(&key, state.pending_frame_boundary)
+        .mark_rpc_resolved(&key, state.core.pending_frame_boundary)
         .await;
     state.reattached_turn_in_flight = false;
     state.cancelling_active_turn = false;
     state.cancel_deadline = None;
     state.active_prompt_rpc_key = None;
-    if !state.active_turn_is_historical_recovery {
+    if !state.core.active_turn_is_historical_recovery {
         state.pending_perms.clear();
         state.pending_perm_order.clear();
         state.pending_plan_mode_switches.clear();
     } else if let Some(ref tid) = state.active_turn_id {
         state
+            .core
             .historical_turn_steps
             .insert(tid.clone(), state.seg_state.step_seq);
     }
@@ -2609,7 +2116,7 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
                 &state.cfg,
                 &mut state.shim,
                 &mut state.next_rpc_id,
-                &mut state.rpc_registry,
+                &mut state.core.rpc_registry,
                 &mut state.pending_rpcs,
                 None,
                 state.current_model.as_deref(),
@@ -2653,7 +2160,7 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
                     state.cfg.attachments_dir.as_deref(),
                     state.prompt_media_caps,
                     &mut state.next_rpc_id,
-                    &mut state.rpc_registry,
+                    &mut state.core.rpc_registry,
                     &mut state.active_turn_id,
                     &mut state.active_prompt_rpc_key,
                     &mut state.seg_state,
@@ -2666,7 +2173,7 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
                 .await
                 .is_err()
                 {
-                    let dropped = std::mem::take(&mut state.active_turn_message_ids);
+                    let dropped = std::mem::take(&mut state.core.active_turn_message_ids);
                     emit_prompt_delivery(
                         &state.evt_tx,
                         &failed_q.turn_id,
@@ -2675,18 +2182,7 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
                         None,
                     )
                     .await;
-                    emit_dropped_queued_prompts(
-                        &state.evt_tx,
-                        None,
-                        &mut state.pending_human_steers,
-                    )
-                    .await;
-                    emit_dropped_queued_prompts(
-                        &state.evt_tx,
-                        state.pending_interrupt_replacement.take(),
-                        &mut state.pending_prompts,
-                    )
-                    .await;
+                    state.core.drop_queued_prompts(&state.evt_tx).await;
                     state.finalize_and_emit_unexpected_exit().await;
                     return false;
                 }
@@ -2696,51 +2192,31 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
     }
 
     state.last_dispatched_prompt = None;
-    let settled_msg_ids = std::mem::take(&mut state.active_turn_message_ids);
-    if let Some(ref tid) = finished_turn_id {
-        emit_prompt_delivery(
-            &state.evt_tx,
-            tid,
-            &settled_msg_ids,
-            AgentMessageDeliveryStatus::Settled,
-            None,
-        )
+    state
+        .core
+        .emit_settled_active_turn(finished_turn_id.as_deref(), &state.evt_tx)
         .await;
-    }
 
-    let was_historical_recovery = std::mem::take(&mut state.active_turn_is_historical_recovery);
-    let replay_still_pending = state.reattach_router.has_pending_turns()
-        || (was_historical_recovery
-            && state
-                .pending_frame_boundary
-                .is_some_and(|s| s < state.reattach_router.reattach_latest_seq()));
+    let was_historical_recovery =
+        std::mem::take(&mut state.core.active_turn_is_historical_recovery);
+    let replay_still_pending = state.core.is_replay_still_pending(was_historical_recovery);
 
     if let Some(already) = state
+        .core
         .reattach_router
-        .pop_ready_on_turn_end(state.pending_frame_boundary)
+        .pop_ready_on_turn_end(state.core.pending_frame_boundary)
     {
         state
-            .activate_already_dispatched_turn(already, state.pending_frame_boundary)
+            .activate_already_dispatched_turn(already, state.core.pending_frame_boundary)
             .await;
     } else if was_historical_recovery
-        && !state.reattach_router.has_pending_turns()
-        && let Some(mut suspended) = state.suspended_live_turn.take()
+        && !state.core.reattach_router.has_pending_turns()
+        && let Some(suspended) = state.suspended_live_turn.take()
     {
         state.user_interrupted = false;
-        suspended.seg_state.current_frame_seq = state.pending_frame_boundary;
-        state.reattached_turn_in_flight = suspended.reattached_turn_in_flight;
-        state.active_prompt_rpc_key = suspended.active_prompt_rpc_key;
-        state.active_turn_id = Some(suspended.turn_id.clone());
-        state.active_turn_message_ids = suspended.message_ids;
-        state.seg_state = suspended.seg_state;
-        emit_turn_activated(&state.evt_tx, &suspended.turn_id, None).await;
-    } else if !replay_still_pending
-        && let Some(next_q) = pop_next_queued_prompt(
-            &mut state.pending_interrupt_replacement,
-            &mut state.pending_human_steers,
-            &mut state.pending_prompts,
-        )
-    {
+        let fseq = state.core.pending_frame_boundary;
+        state.restore_suspended_live_turn(suspended, fseq).await;
+    } else if !replay_still_pending && let Some(next_q) = state.core.pop_next_queued_prompt() {
         if matches!(
             state.dispatch_queued_prompt(next_q, false).await,
             QueuedDispatchOutcome::FatalExit

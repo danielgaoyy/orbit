@@ -6,7 +6,7 @@ import { useI18n } from "@/lib/i18n";
 import { handleDesktopZoomKeyDown, noteExternalZoomEvent } from "@/lib/keybindings";
 import { isMacDesktop, isTauriRuntime, orbitIpc } from "@/lib/orbit-ipc";
 import { orbitActions } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { cn, shortDir } from "@/lib/utils";
 
 import {
   type DetachedTerminalParams,
@@ -16,14 +16,6 @@ import {
 export { type DetachedTerminalParams, parseDetachedTerminalParams };
 
 const LazyXtermPane = lazy(() => import("@/components/xterm-pane"));
-
-function shortDir(path: string): string {
-  if (!path || path === "~") return "~";
-  if (/^[A-Za-z]:[\\/]*$/.test(path)) return `${path[0].toUpperCase()}:/`;
-  const clean = path.replace(/[\\/]+$/, "");
-  if (!clean) return "/";
-  return clean.split(/[\\/]/).pop() || clean;
-}
 
 /**
  * Minimal chrome-free floating terminal window opened via `open_detached_terminal_window`.

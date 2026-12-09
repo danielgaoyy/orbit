@@ -346,6 +346,222 @@ pub(super) fn upsert_conditional_timer_record(
     });
 }
 
+macro_rules! resolve_rpc_match {
+    (
+        $state:expr, $msg:expr,
+        $( $var:ident { $req_id:ident, $($field:ident),* $(,)? $(..)? } => $val:expr ),* $(,)?
+    ) => {
+        match $msg {
+            $(
+                WireMessage::$var { request_id: $req_id, $($field,)* .. } => {
+                    $state.pending_rpcs.resolve_with($req_id, || $val);
+                    return None;
+                }
+            )*
+            other => Some(other),
+        }
+    };
+}
+
+fn try_resolve_simple_rpc(
+    host_id: &str,
+    state: &mut HostMemoryState,
+    msg: WireMessage,
+) -> Option<WireMessage> {
+    if let WireMessage::WorkspaceFileContentResponse(resp) = msg {
+        let orbit_protocol::WorkspaceFileContentResponsePayload {
+            request_id,
+            resolved_path,
+            content_kind,
+            mime_type,
+            content,
+            size_bytes,
+            truncated,
+            etag,
+            mtime_unix_ms,
+            writable,
+            line_ending,
+            offset_bytes,
+            next_offset_bytes,
+            etag_mismatch,
+            ..
+        } = *resp;
+        state
+            .pending_rpcs
+            .resolve_with(request_id, || RawFileReadResponse {
+                resolved_path,
+                content_kind,
+                mime_type,
+                content,
+                size_bytes,
+                truncated,
+                etag,
+                mtime_unix_ms,
+                writable,
+                line_ending,
+                offset_bytes,
+                next_offset_bytes,
+                etag_mismatch,
+            });
+        return None;
+    }
+    resolve_rpc_match!(
+        state,
+        msg,
+        WorktreeHandoffPreviewResult { request_id, preview } => *preview,
+        AcpAgentProbeResult { request_id, result } => *result,
+        ExternalMcpServersSnapshot { request_id, servers } => servers,
+        ExternalMcpProbeResponse { request_id, result, .. } => *result,
+        McpResourceResponse { request_id, content, .. } => *content,
+        ArtifactMcpToolResponse { request_id, outcome, .. } => outcome,
+        GitCollabResponse { request_id, payload, .. } => *payload,
+        SearchMessagesResult { request_id, hits } => hits,
+        WorkspaceSymbolsResponse { request_id, symbols, truncated, .. } => (symbols, truncated),
+        LspServersSnapshot { request_id, servers, .. } => servers,
+        LspSymbolsResponse { request_id, symbols, .. } => symbols,
+        LspDiagnosticsResponse { request_id, diagnostics, .. } => diagnostics,
+        LspLocationsResponse { request_id, locations, .. } => locations,
+        LspHoverResponse { request_id, hover, .. } => hover,
+        LspReferencesResponse { request_id, references, .. } => references,
+        LspCompletionResponse { request_id, items, .. } => items,
+        LspCodeActionResponse { request_id, actions, .. } => actions,
+        LspWorkspaceEditResponse { request_id, result, .. } => result,
+        UsageInsightsResponse { request_id, snapshot } => *snapshot,
+        TaskRouteResolved { request_id, decision } => *decision,
+        ContextOccupancyResponse { request_id, breakdown } => breakdown,
+        ControlOperationStatus { request_id, status } => status,
+        HookTestResultResponse { request_id, record } => *record,
+        EventTriggerTestResponse { request_id, delivery } => *delivery,
+        FimConfigState { request_id, config } => config,
+        PrPatrolCompleted { request_id, report } => *report,
+        PermissionRulesSnapshot { request_id, rules } => rules,
+        PermissionRuleUpdated { request_id, rule } => rule,
+        PermissionRuleDeleted { request_id, deleted, .. } => deleted,
+        PersonalRouterStatusSnapshot { request_id, status } => *status,
+        RouterCapabilitiesResponse { request_id, capabilities } => *capabilities,
+        FleetRouterHostsSnapshot { request_id, hosts } => hosts,
+        HermesBridgeConfigResponse { request_id, bundle } => *bundle,
+        BrowserSessionUpdated { request_id, session } => *session,
+        PreviewTunnelOpened { request_id, target_port, .. } => target_port,
+        ManagedSkillContentResponse { request_id, skill_id, content, etag } => {
+            ManagedSkillContentView { skill_id, content, etag }
+        },
+        WorkspaceFileWritten { request_id, cwd, path, etag, size_bytes, mtime_unix_ms, conflict } => {
+            WorkspaceFileWriteResultView {
+                host_id: state.profile.host_id.clone(),
+                cwd,
+                path,
+                etag,
+                size_bytes,
+                mtime_unix_ms,
+                conflict: conflict.map(|c| *c),
+            }
+        },
+        WorkspaceEntryMutated { request_id, cwd, path, new_path, action } => {
+            WorkspaceEntryMutationResultView {
+                host_id: state.profile.host_id.clone(),
+                cwd,
+                path,
+                new_path,
+                action,
+            }
+        },
+        InstructionFilesSnapshot { request_id, cwd, files, total_tokens, merged_preview } => {
+            InstructionFilesSnapshotView {
+                host_id: state.profile.host_id.clone(),
+                cwd,
+                files,
+                total_tokens,
+                merged_preview,
+            }
+        },
+        InstructionFileContentResponse { request_id, cwd, path, content, etag, exists } => {
+            InstructionFileContentView {
+                host_id: state.profile.host_id.clone(),
+                cwd,
+                path,
+                content,
+                etag,
+                exists,
+            }
+        },
+        InstructionFileSavedResponse { request_id, cwd, path, etag, size_bytes, approx_tokens } => {
+            InstructionFileSavedView {
+                host_id: state.profile.host_id.clone(),
+                cwd,
+                path,
+                etag,
+                size_bytes,
+                approx_tokens,
+            }
+        },
+        MatchedPathRulesResponse { request_id, cwd, matched, injected_markdown, total_tokens } => {
+            MatchedPathRulesView {
+                host_id: state.profile.host_id.clone(),
+                cwd,
+                matched,
+                injected_markdown,
+                total_tokens,
+            }
+        },
+        LifecycleHooksSnapshot { request_id, hooks, recent_executions, project_hooks_trusted } => {
+            LifecycleHooksSnapshotView { hooks, recent_executions, project_hooks_trusted }
+        },
+        EventTriggersSnapshot { request_id, triggers, recent_deliveries, base_webhook_url } => {
+            EventTriggersSnapshotView { triggers, recent_deliveries, base_webhook_url }
+        },
+        InlineEditPrediction { request_id, completion, latency_ms, source } => {
+            InlineEditResult { request_id, completion, latency_ms, source }
+        },
+        GuardianConfigSnapshot { request_id, config, recent_audits } => {
+            GuardianConfigSnapshotView { config, recent_audits }
+        },
+        PermissionsBatchResolved { request_id, resolved_count, skipped_count, skipped_reasons } => {
+            ResolvePermissionsBatchResult { resolved_count, skipped_count, skipped_reasons }
+        },
+        ImChannelsSnapshot { request_id, channels, bindings, base_webhook_url } => {
+            ImChannelsSnapshotView { channels, bindings, base_webhook_url }
+        },
+        ImChannelTestResponse { request_id, ok, detail } => {
+            ImChannelTestResultView { ok, detail }
+        },
+        PushDevicesSnapshot { request_id, devices, preferences } => {
+            PushDevicesSnapshotView { devices, preferences }
+        },
+        PushTestResponse { request_id, attempted, delivered, detail } => {
+            PushTestResultView { attempted, delivered, detail }
+        },
+        BrowserSessionsSnapshot { request_id, sessions, policy, chrome_binary } => {
+            BrowserSessionsSnapshotView {
+                host_id: host_id.to_string(),
+                sessions,
+                policy,
+                chrome_binary,
+            }
+        },
+        BrowserActionResponse {
+            request_id,
+            session,
+            elements,
+            screenshot_base64,
+            text_excerpt,
+            captcha_detected,
+            picked_element,
+        } => BrowserActionResponseView {
+            host_id: host_id.to_string(),
+            session: *session,
+            elements,
+            screenshot_base64,
+            text_excerpt,
+            captcha_detected,
+            picked_element: picked_element.map(|p| *p),
+        },
+        AttachmentStaged { request_id, completed, path, filename, size_bytes, .. } => {
+            AttachmentStageAck { completed, path, filename, size_bytes }
+        },
+    )
+}
+
 impl OrbitAppCore {
     #[cfg(test)]
     pub(super) fn handle_inbound_wire(self: &Arc<Self>, host_id: &str, msg: WireMessage) {
@@ -437,6 +653,9 @@ impl OrbitAppCore {
             {
                 return;
             }
+            let Some(msg) = try_resolve_simple_rpc(host_id, state, msg) else {
+                return;
+            };
             match msg {
                 WireMessage::Welcome { host } => {
                     if state.profile.hostname != host.hostname {
@@ -842,12 +1061,6 @@ impl OrbitAppCore {
                     notify_host = true;
                     push_notify_timeline(ag_id);
                 }
-                WireMessage::WorktreeHandoffPreviewResult {
-                    request_id,
-                    preview,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || preview);
-                }
                 WireMessage::WorktreeHandoffExecuted {
                     request_id,
                     outcome,
@@ -869,7 +1082,7 @@ impl OrbitAppCore {
                         notify_host = true;
                         notify_fleet = true;
                     }
-                    state.pending_rpcs.resolve_with(request_id, || outcome);
+                    state.pending_rpcs.resolve_with(request_id, || *outcome);
                 }
                 WireMessage::AgentUpdated { mut agent } => {
                     reconcile_pending_queue_ops(state, &mut agent);
@@ -1126,22 +1339,6 @@ impl OrbitAppCore {
                     });
                     notify_host = true;
                 }
-                WireMessage::AcpAgentProbeResult { request_id, result } => {
-                    state.pending_rpcs.resolve_with(request_id, || result);
-                }
-                WireMessage::ExternalMcpServersSnapshot {
-                    request_id,
-                    servers,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || servers);
-                }
-                WireMessage::ExternalMcpProbeResponse {
-                    request_id,
-                    server_id: _,
-                    result,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || result);
-                }
                 WireMessage::ArtifactsSnapshot {
                     request_id,
                     artifacts,
@@ -1189,7 +1386,7 @@ impl OrbitAppCore {
                     {
                         upsert_cached_artifact(&mut state.artifacts, artifact.summary.clone());
                     }
-                    state.pending_rpcs.resolve_with(request_id, || artifact);
+                    state.pending_rpcs.resolve_with(request_id, || *artifact);
                     notify_host = true;
                 }
                 WireMessage::ArtifactUpdated {
@@ -1198,7 +1395,7 @@ impl OrbitAppCore {
                 } => {
                     upsert_cached_artifact(&mut state.artifacts, *artifact.clone());
                     if let Some(rid) = request_id {
-                        state.pending_rpcs.resolve_with(rid, || artifact);
+                        state.pending_rpcs.resolve_with(rid, || *artifact);
                     }
                     notify_host = true;
                 }
@@ -1211,20 +1408,6 @@ impl OrbitAppCore {
                         state.pending_rpcs.resolve_with(rid, || artifact_id);
                     }
                     notify_host = true;
-                }
-                WireMessage::McpResourceResponse {
-                    request_id,
-                    content,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || content);
-                }
-                WireMessage::ArtifactMcpToolResponse {
-                    request_id,
-                    outcome,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || outcome);
                 }
                 WireMessage::SchedulesSnapshot { schedules, .. } => {
                     state.schedules = schedules;
@@ -1313,20 +1496,6 @@ impl OrbitAppCore {
                         state.managed_skills = skills;
                         notify_host = true;
                     }
-                }
-                WireMessage::ManagedSkillContentResponse {
-                    request_id,
-                    skill_id,
-                    content,
-                    etag,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || ManagedSkillContentView {
-                            skill_id,
-                            content,
-                            etag,
-                        });
                 }
                 WireMessage::ProviderSubagentsSnapshot {
                     parent_agent_id,
@@ -3356,158 +3525,9 @@ impl OrbitAppCore {
                         }
                     }
                 }
-                WireMessage::GitCollabResponse {
-                    request_id,
-                    payload,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || payload);
-                }
                 WireMessage::WorkspaceFilesResponse { cwd, files, .. } => {
                     state.workspace_files.insert(cwd.clone(), files);
                     push_notify_git_cwd(cwd);
-                }
-                WireMessage::WorkspaceSymbolsResponse {
-                    request_id,
-                    symbols,
-                    truncated,
-                    ..
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || (symbols, truncated));
-                }
-                WireMessage::SearchMessagesResult { request_id, hits } => {
-                    state.pending_rpcs.resolve_with(request_id, || hits);
-                }
-                WireMessage::WorkspaceFileContentResponse(resp) => {
-                    let orbit_protocol::WorkspaceFileContentResponsePayload {
-                        request_id,
-                        resolved_path,
-                        content_kind,
-                        mime_type,
-                        content,
-                        size_bytes,
-                        truncated,
-                        etag,
-                        mtime_unix_ms,
-                        writable,
-                        line_ending,
-                        offset_bytes,
-                        next_offset_bytes,
-                        etag_mismatch,
-                        ..
-                    } = *resp;
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || RawFileReadResponse {
-                            resolved_path,
-                            content_kind,
-                            mime_type,
-                            content,
-                            size_bytes,
-                            truncated,
-                            etag,
-                            mtime_unix_ms,
-                            writable,
-                            line_ending,
-                            offset_bytes,
-                            next_offset_bytes,
-                            etag_mismatch,
-                        });
-                }
-                WireMessage::WorkspaceFileWritten {
-                    request_id,
-                    cwd,
-                    path,
-                    etag,
-                    size_bytes,
-                    mtime_unix_ms,
-                    conflict,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || WorkspaceFileWriteResultView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            path,
-                            etag,
-                            size_bytes,
-                            mtime_unix_ms,
-                            conflict: conflict.map(|c| *c),
-                        });
-                }
-                WireMessage::WorkspaceEntryMutated {
-                    request_id,
-                    cwd,
-                    path,
-                    new_path,
-                    action,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || {
-                        WorkspaceEntryMutationResultView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            path,
-                            new_path,
-                            action,
-                        }
-                    });
-                }
-                WireMessage::InstructionFilesSnapshot {
-                    request_id,
-                    cwd,
-                    files,
-                    total_tokens,
-                    merged_preview,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || InstructionFilesSnapshotView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            files,
-                            total_tokens,
-                            merged_preview,
-                        });
-                }
-                WireMessage::InstructionFileContentResponse {
-                    request_id,
-                    cwd,
-                    path,
-                    content,
-                    etag,
-                    exists,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || InstructionFileContentView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            path,
-                            content,
-                            etag,
-                            exists,
-                        });
-                }
-                WireMessage::InstructionFileSavedResponse {
-                    request_id,
-                    cwd,
-                    path,
-                    etag,
-                    size_bytes,
-                    approx_tokens,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || InstructionFileSavedView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            path,
-                            etag,
-                            size_bytes,
-                            approx_tokens,
-                        });
                 }
                 WireMessage::PathRulesSnapshot {
                     request_id,
@@ -3533,86 +3553,6 @@ impl OrbitAppCore {
                             token_budget_warning,
                         });
                 }
-                WireMessage::MatchedPathRulesResponse {
-                    request_id,
-                    cwd,
-                    matched,
-                    injected_markdown,
-                    total_tokens,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || MatchedPathRulesView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            matched,
-                            injected_markdown,
-                            total_tokens,
-                        });
-                }
-                WireMessage::LspServersSnapshot {
-                    request_id,
-                    servers,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || servers);
-                }
-                WireMessage::LspSymbolsResponse {
-                    request_id,
-                    symbols,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || symbols);
-                }
-                WireMessage::LspDiagnosticsResponse {
-                    request_id,
-                    diagnostics,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || diagnostics);
-                }
-                WireMessage::LspLocationsResponse {
-                    request_id,
-                    locations,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || locations);
-                }
-                WireMessage::LspHoverResponse {
-                    request_id, hover, ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || hover);
-                }
-                WireMessage::LspReferencesResponse {
-                    request_id,
-                    references,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || references);
-                }
-                WireMessage::LspCompletionResponse {
-                    request_id, items, ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || items);
-                }
-                WireMessage::LspCodeActionResponse {
-                    request_id,
-                    actions,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || actions);
-                }
-                WireMessage::LspWorkspaceEditResponse {
-                    request_id, result, ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || result);
-                }
-                WireMessage::UsageInsightsResponse {
-                    request_id,
-                    snapshot,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || snapshot);
-                }
                 WireMessage::TaskRoutingPolicySnapshot {
                     request_id,
                     policy,
@@ -3634,12 +3574,6 @@ impl OrbitAppCore {
                     notify_host = true;
                     state.pending_rpcs.resolve_with(request_id, || snap);
                 }
-                WireMessage::TaskRouteResolved {
-                    request_id,
-                    decision,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || decision);
-                }
                 WireMessage::QaVerificationSnapshot {
                     request_id,
                     agent_id,
@@ -3652,7 +3586,9 @@ impl OrbitAppCore {
                     }
                     notify_host = true;
                     if let Some(req_id) = request_id {
-                        state.pending_rpcs.resolve_with(req_id, || verdict);
+                        state
+                            .pending_rpcs
+                            .resolve_with(req_id, || verdict.map(|v| *v));
                     }
                 }
                 WireMessage::AccountSlotsSnapshot {
@@ -3738,58 +3674,13 @@ impl OrbitAppCore {
                     }
                     notify_host = true;
                     if let Some(req_id) = request_id {
-                        state.pending_rpcs.resolve_with(req_id, || fstate);
+                        state.pending_rpcs.resolve_with(req_id, || *fstate);
                     }
                 }
-                WireMessage::ContextOccupancyResponse {
-                    request_id,
-                    breakdown,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || breakdown);
-                }
-                WireMessage::ControlOperationStatus { request_id, status } => {
-                    state.pending_rpcs.resolve_with(request_id, || status);
-                }
-                WireMessage::LifecycleHooksSnapshot {
-                    request_id,
-                    hooks,
-                    recent_executions,
-                    project_hooks_trusted,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || LifecycleHooksSnapshotView {
-                            hooks,
-                            recent_executions,
-                            project_hooks_trusted,
-                        });
-                }
-                WireMessage::HookTestResultResponse { request_id, record } => {
-                    state.pending_rpcs.resolve_with(request_id, || record);
-                }
-                WireMessage::EventTriggersSnapshot {
-                    request_id,
-                    triggers,
-                    recent_deliveries,
-                    base_webhook_url,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || EventTriggersSnapshotView {
-                            triggers,
-                            recent_deliveries,
-                            base_webhook_url,
-                        });
-                }
-                WireMessage::EventTriggerTestResponse {
-                    request_id,
-                    delivery,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || delivery);
-                }
-                WireMessage::ConditionalTimerCreated { request_id, timer } => {
+                WireMessage::ConditionalTimerCreated { request_id, timer }
+                | WireMessage::ConditionalTimerUpdated { request_id, timer } => {
                     upsert_conditional_timer_record(&mut state.conditional_timers, *timer.clone());
-                    state.pending_rpcs.resolve_with(request_id, || timer);
+                    state.pending_rpcs.resolve_with(request_id, || *timer);
                     notify_fleet = true;
                     notify_host = true;
                 }
@@ -3801,140 +3692,10 @@ impl OrbitAppCore {
                     }
                     state.pending_rpcs.resolve_with(request_id, || timers);
                 }
-                WireMessage::ConditionalTimerUpdated { request_id, timer } => {
-                    upsert_conditional_timer_record(&mut state.conditional_timers, *timer.clone());
-                    state.pending_rpcs.resolve_with(request_id, || timer);
-                    notify_fleet = true;
-                    notify_host = true;
-                }
                 WireMessage::ConditionalTimerEvent { timer } => {
                     upsert_conditional_timer_record(&mut state.conditional_timers, *timer);
                     notify_fleet = true;
                     notify_host = true;
-                }
-                WireMessage::FimConfigState { request_id, config } => {
-                    state.pending_rpcs.resolve_with(request_id, || config);
-                }
-                WireMessage::InlineEditPrediction {
-                    request_id,
-                    completion,
-                    latency_ms,
-                    source,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || InlineEditResult {
-                            request_id,
-                            completion,
-                            latency_ms,
-                            source,
-                        });
-                }
-                WireMessage::PrPatrolCompleted { request_id, report } => {
-                    state.pending_rpcs.resolve_with(request_id, || report);
-                }
-                WireMessage::GuardianConfigSnapshot {
-                    request_id,
-                    config,
-                    recent_audits,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || GuardianConfigSnapshotView {
-                            config,
-                            recent_audits,
-                        });
-                }
-                WireMessage::PermissionRulesSnapshot { request_id, rules } => {
-                    state.pending_rpcs.resolve_with(request_id, || rules);
-                }
-                WireMessage::PermissionRuleUpdated { request_id, rule } => {
-                    state.pending_rpcs.resolve_with(request_id, || rule);
-                }
-                WireMessage::PermissionRuleDeleted {
-                    request_id,
-                    deleted,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || deleted);
-                }
-                WireMessage::PermissionsBatchResolved {
-                    request_id,
-                    resolved_count,
-                    skipped_count,
-                    skipped_reasons,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || ResolvePermissionsBatchResult {
-                            resolved_count,
-                            skipped_count,
-                            skipped_reasons,
-                        });
-                }
-                WireMessage::ImChannelsSnapshot {
-                    request_id,
-                    channels,
-                    bindings,
-                    base_webhook_url,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || ImChannelsSnapshotView {
-                            channels,
-                            bindings,
-                            base_webhook_url,
-                        });
-                }
-                WireMessage::ImChannelTestResponse {
-                    request_id,
-                    ok,
-                    detail,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || ImChannelTestResultView { ok, detail });
-                }
-                WireMessage::PersonalRouterStatusSnapshot { request_id, status } => {
-                    state.pending_rpcs.resolve_with(request_id, || status);
-                }
-                WireMessage::RouterCapabilitiesResponse {
-                    request_id,
-                    capabilities,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || capabilities);
-                }
-                WireMessage::FleetRouterHostsSnapshot { request_id, hosts } => {
-                    state.pending_rpcs.resolve_with(request_id, || hosts);
-                }
-                WireMessage::HermesBridgeConfigResponse { request_id, bundle } => {
-                    state.pending_rpcs.resolve_with(request_id, || bundle);
-                }
-                WireMessage::PushDevicesSnapshot {
-                    request_id,
-                    devices,
-                    preferences,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || PushDevicesSnapshotView {
-                            devices,
-                            preferences,
-                        });
-                }
-                WireMessage::PushTestResponse {
-                    request_id,
-                    attempted,
-                    delivered,
-                    detail,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || PushTestResultView {
-                            attempted,
-                            delivered,
-                            detail,
-                        });
                 }
                 WireMessage::GoalRunsSnapshot { request_id, goals } => {
                     if !state
@@ -3948,7 +3709,7 @@ impl OrbitAppCore {
                 }
                 WireMessage::GoalRunUpdated { request_id, goal } => {
                     upsert_cached_goal(&mut state.goal_runs, *goal.clone());
-                    state.pending_rpcs.resolve_with(request_id, || goal);
+                    state.pending_rpcs.resolve_with(request_id, || *goal);
                     notify_fleet = true;
                     notify_host = true;
                 }
@@ -3974,61 +3735,12 @@ impl OrbitAppCore {
                     monitor,
                 } => {
                     upsert_cached_monitor(&mut state.monitor_watches, *monitor.clone());
-                    state.pending_rpcs.resolve_with(request_id, || monitor);
+                    state.pending_rpcs.resolve_with(request_id, || *monitor);
                     notify_host = true;
                 }
                 WireMessage::MonitorWatchEvent { monitor } => {
                     upsert_cached_monitor(&mut state.monitor_watches, *monitor);
                     notify_host = true;
-                }
-                WireMessage::BrowserSessionsSnapshot {
-                    request_id,
-                    sessions,
-                    policy,
-                    chrome_binary,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || BrowserSessionsSnapshotView {
-                            host_id: host_id.to_string(),
-                            sessions,
-                            policy,
-                            chrome_binary,
-                        });
-                }
-                WireMessage::BrowserSessionUpdated {
-                    request_id,
-                    session,
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || session);
-                }
-                WireMessage::BrowserActionResponse {
-                    request_id,
-                    session,
-                    elements,
-                    screenshot_base64,
-                    text_excerpt,
-                    captcha_detected,
-                    picked_element,
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || BrowserActionResponseView {
-                            host_id: host_id.to_string(),
-                            session: *session,
-                            elements,
-                            screenshot_base64,
-                            text_excerpt,
-                            captcha_detected,
-                            picked_element: picked_element.map(|p| *p),
-                        });
-                }
-                WireMessage::PreviewTunnelOpened {
-                    request_id,
-                    target_port,
-                    ..
-                } => {
-                    state.pending_rpcs.resolve_with(request_id, || target_port);
                 }
                 WireMessage::PreviewTunnelData {
                     tunnel_id,
@@ -4054,7 +3766,7 @@ impl OrbitAppCore {
                 }
                 WireMessage::WorkflowRunUpdated { request_id, run } => {
                     upsert_cached_workflow_run(&mut state.workflow_runs, *run.clone());
-                    state.pending_rpcs.resolve_with(request_id, || run);
+                    state.pending_rpcs.resolve_with(request_id, || *run);
                     notify_host = true;
                 }
                 WireMessage::WorkflowRunEvent { run } => {
@@ -4068,73 +3780,15 @@ impl OrbitAppCore {
                     entry_id,
                     event,
                 } => {
+                    use orbit_protocol::SideQuestionEventPayload as P;
                     let req_id_str = request_id.to_string();
                     match *event {
-                        orbit_protocol::SideQuestionEventPayload::SessionMeta {
-                            strategy,
-                            synced_parent_seq,
-                            parent_latest_seq,
-                            cache_eligible,
-                            effective_provider,
-                            effective_acp_agent_id,
-                            effective_model,
-                            warm_reused,
-                        } => {
-                            if let Some(st) = state.pending_side_questions.get(&request_id) {
-                                let _ = st.tx.send(SideQuestionStreamEvent::SessionMeta {
-                                    request_id: req_id_str,
-                                    scope_key,
-                                    side_thread_id,
-                                    entry_id,
-                                    strategy,
-                                    synced_parent_seq,
-                                    parent_latest_seq,
-                                    cache_eligible,
-                                    effective_provider,
-                                    effective_acp_agent_id,
-                                    effective_model,
-                                    warm_reused,
-                                });
-                            }
-                        }
-                        orbit_protocol::SideQuestionEventPayload::ThinkingDelta { text_delta } => {
-                            if let Some(st) = state.pending_side_questions.get(&request_id) {
-                                let _ = st.tx.send(SideQuestionStreamEvent::ThinkingDelta {
-                                    request_id: req_id_str,
-                                    text_delta,
-                                });
-                            }
-                        }
-                        orbit_protocol::SideQuestionEventPayload::StepStarted { step } => {
-                            if let Some(st) = state.pending_side_questions.get(&request_id) {
-                                let _ = st.tx.send(SideQuestionStreamEvent::StepStarted {
-                                    request_id: req_id_str,
-                                    step,
-                                });
-                            }
-                        }
-                        orbit_protocol::SideQuestionEventPayload::StepUpdated { step } => {
-                            if let Some(st) = state.pending_side_questions.get(&request_id) {
-                                let _ = st.tx.send(SideQuestionStreamEvent::StepUpdated {
-                                    request_id: req_id_str,
-                                    step,
-                                });
-                            }
-                        }
-                        orbit_protocol::SideQuestionEventPayload::WriteBlocked { notice } => {
-                            if let Some(st) = state.pending_side_questions.get(&request_id) {
-                                let _ = st.tx.send(SideQuestionStreamEvent::WriteBlocked {
-                                    request_id: req_id_str,
-                                    notice,
-                                });
-                            }
-                        }
-                        orbit_protocol::SideQuestionEventPayload::TextDelta { text_delta } => {
+                        P::TextDelta { text_delta } => {
                             if let Some(st) = state.pending_side_questions.get_mut(&request_id) {
                                 st.push_text_delta(&req_id_str, text_delta);
                             }
                         }
-                        orbit_protocol::SideQuestionEventPayload::Done {
+                        P::Done {
                             full_text,
                             error,
                             cancelled,
@@ -4142,6 +3796,61 @@ impl OrbitAppCore {
                         } => {
                             if let Some(st) = state.pending_side_questions.remove(&request_id) {
                                 st.finish(&req_id_str, full_text, error, cancelled, usage);
+                            }
+                        }
+                        other => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let ev = match other {
+                                    P::SessionMeta {
+                                        strategy,
+                                        synced_parent_seq,
+                                        parent_latest_seq,
+                                        cache_eligible,
+                                        effective_provider,
+                                        effective_acp_agent_id,
+                                        effective_model,
+                                        warm_reused,
+                                    } => SideQuestionStreamEvent::SessionMeta {
+                                        request_id: req_id_str,
+                                        scope_key,
+                                        side_thread_id,
+                                        entry_id,
+                                        strategy,
+                                        synced_parent_seq,
+                                        parent_latest_seq,
+                                        cache_eligible,
+                                        effective_provider,
+                                        effective_acp_agent_id,
+                                        effective_model,
+                                        warm_reused,
+                                    },
+                                    P::ThinkingDelta { text_delta } => {
+                                        SideQuestionStreamEvent::ThinkingDelta {
+                                            request_id: req_id_str,
+                                            text_delta,
+                                        }
+                                    }
+                                    P::StepStarted { step } => {
+                                        SideQuestionStreamEvent::StepStarted {
+                                            request_id: req_id_str,
+                                            step,
+                                        }
+                                    }
+                                    P::StepUpdated { step } => {
+                                        SideQuestionStreamEvent::StepUpdated {
+                                            request_id: req_id_str,
+                                            step,
+                                        }
+                                    }
+                                    P::WriteBlocked { notice } => {
+                                        SideQuestionStreamEvent::WriteBlocked {
+                                            request_id: req_id_str,
+                                            notice,
+                                        }
+                                    }
+                                    P::TextDelta { .. } | P::Done { .. } => unreachable!(),
+                                };
+                                let _ = st.tx.send(ev);
                             }
                         }
                     }
@@ -4400,23 +4109,6 @@ impl OrbitAppCore {
                         .retain(|_, g| g.req_id != request_id);
                     clear_pending_queue_op_by_req(state, request_id, false);
                     state.pending_rpcs.resolve::<()>(request_id, ());
-                }
-                WireMessage::AttachmentStaged {
-                    request_id,
-                    completed,
-                    path,
-                    filename,
-                    size_bytes,
-                    ..
-                } => {
-                    state
-                        .pending_rpcs
-                        .resolve_with(request_id, || AttachmentStageAck {
-                            completed,
-                            path,
-                            filename,
-                            size_bytes,
-                        });
                 }
                 WireMessage::RpcError {
                     request_id,
@@ -5145,95 +4837,10 @@ impl OrbitAppCore {
         {
             match frame {
                 TerminalBinaryFrame::Output { slot, data } => {
-                    let slot = slot.max(1);
-                    if state.suppressed_legacy_temp_slots.contains_key(&slot) {
-                        // R4-P0: Legacy daemon continues streaming on its auto-allocated
-                        // temporary slot after we rebound the PTY to `requested_slot`.
-                        // Drop all inbound frames so the unclaimed slot stays completely blank.
-                        return;
-                    }
-                    if state.rebinding_drop_slots.contains_key(&slot) {
-                        return;
-                    }
-                    state.emulator_slot_mut(slot).process(&data);
-                    let resync_fn = || {
-                        state
-                            .terminal_emulators
-                            .get(&slot)
-                            .map(TerminalGridEmulator::render_resync_bytes)
-                            .unwrap_or_else(|| TERMINAL_RESYNC_RESET_SEQ.to_vec())
-                    };
-                    let resolved_tid = state.slot_terminal_ids.get(&slot).cloned();
-                    if let Some(ref tid) = resolved_tid {
-                        let hist = state.terminal_raw_history.entry(tid.clone()).or_default();
-                        append_terminal_history_or_resync(
-                            hist,
-                            &data,
-                            MAX_TERMINAL_RAW_HISTORY_BYTES,
-                            resync_fn,
-                        );
-                    } else {
-                        let hist = state.pending_slot_raw_history.entry(slot).or_default();
-                        append_terminal_history_or_resync(
-                            hist,
-                            &data,
-                            MAX_TERMINAL_RAW_HISTORY_BYTES,
-                            resync_fn,
-                        );
-                    }
-                    self.dispatch_terminal_binary_bytes(
-                        host_id,
-                        slot,
-                        resolved_tid.as_deref(),
-                        &data,
-                        resync_fn,
-                    );
-                    raw_out = Some((slot, data));
+                    raw_out = self.apply_terminal_frame(host_id, state, slot, data, false);
                 }
                 TerminalBinaryFrame::Snapshot { slot, data } => {
-                    let slot = slot.max(1);
-                    if state.suppressed_legacy_temp_slots.contains_key(&slot) {
-                        // R4-P0: Ignore snapshots targeting a suppressed legacy temporary slot.
-                        return;
-                    }
-                    let emu = state.emulator_slot_mut(slot);
-                    emu.clear();
-                    emu.process(&data);
-                    let resync_fn = || {
-                        state
-                            .terminal_emulators
-                            .get(&slot)
-                            .map(TerminalGridEmulator::render_resync_bytes)
-                            .unwrap_or_else(|| TERMINAL_RESYNC_RESET_SEQ.to_vec())
-                    };
-                    let resolved_tid = state.slot_terminal_ids.get(&slot).cloned();
-                    if let Some(ref tid) = resolved_tid {
-                        let hist = state.terminal_raw_history.entry(tid.clone()).or_default();
-                        hist.clear();
-                        append_terminal_history_or_resync(
-                            hist,
-                            &data,
-                            MAX_TERMINAL_RAW_HISTORY_BYTES,
-                            resync_fn,
-                        );
-                    } else {
-                        let hist = state.pending_slot_raw_history.entry(slot).or_default();
-                        hist.clear();
-                        append_terminal_history_or_resync(
-                            hist,
-                            &data,
-                            MAX_TERMINAL_RAW_HISTORY_BYTES,
-                            resync_fn,
-                        );
-                    }
-                    self.dispatch_terminal_binary_bytes(
-                        host_id,
-                        slot,
-                        resolved_tid.as_deref(),
-                        &data,
-                        resync_fn,
-                    );
-                    raw_out = Some((slot, data));
+                    raw_out = self.apply_terminal_frame(host_id, state, slot, data, true);
                 }
                 TerminalBinaryFrame::Resize { slot, cols, rows } => {
                     let slot = slot.max(1);
@@ -5254,5 +4861,51 @@ impl OrbitAppCore {
                 raw_bytes,
             });
         }
+    }
+
+    fn apply_terminal_frame(
+        &self,
+        host_id: &str,
+        state: &mut HostMemoryState,
+        slot: u8,
+        data: Vec<u8>,
+        is_snapshot: bool,
+    ) -> Option<(u8, Vec<u8>)> {
+        let slot = slot.max(1);
+        if state.suppressed_legacy_temp_slots.contains_key(&slot)
+            || (!is_snapshot && state.rebinding_drop_slots.contains_key(&slot))
+        {
+            return None;
+        }
+        let emu = state.emulator_slot_mut(slot);
+        if is_snapshot {
+            emu.clear();
+        }
+        emu.process(&data);
+        let resync_fn = || {
+            state
+                .terminal_emulators
+                .get(&slot)
+                .map(TerminalGridEmulator::render_resync_bytes)
+                .unwrap_or_else(|| TERMINAL_RESYNC_RESET_SEQ.to_vec())
+        };
+        let resolved_tid = state.slot_terminal_ids.get(&slot).cloned();
+        let hist = if let Some(ref tid) = resolved_tid {
+            state.terminal_raw_history.entry(tid.clone()).or_default()
+        } else {
+            state.pending_slot_raw_history.entry(slot).or_default()
+        };
+        if is_snapshot {
+            hist.clear();
+        }
+        append_terminal_history_or_resync(hist, &data, MAX_TERMINAL_RAW_HISTORY_BYTES, resync_fn);
+        self.dispatch_terminal_binary_bytes(
+            host_id,
+            slot,
+            resolved_tid.as_deref(),
+            &data,
+            resync_fn,
+        );
+        Some((slot, data))
     }
 }

@@ -57,21 +57,14 @@ impl OrbitMobileCore {
     ) -> Result<Vec<FfiScheduleRunRecord>, FfiOrbitError> {
         let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
         let schedule_id = harmony_parity::normalize_required_id(&schedule_id, "schedule_id")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .fetch_schedule_runs_confirmed(&host_id, &schedule_id, limit),
-            )
-            .map(|runs| runs.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(
+            self.inner
+                .fetch_schedule_runs_confirmed(&host_id, &schedule_id, limit),
+        )
     }
 
     pub fn schedule_runs(&self, host_id: String, schedule_id: String) -> Vec<FfiScheduleRunRecord> {
-        self.inner
-            .schedule_runs(&host_id, &schedule_id)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.schedule_runs(&host_id, &schedule_id))
     }
 
     // --- Zero-Server E2EE Cloud Sync (GitHub Device Flow + Secret Gist) ---
@@ -88,36 +81,24 @@ impl OrbitMobileCore {
         &self,
         client_id: Option<String>,
     ) -> Result<FfiCloudSyncStatus, FfiOrbitError> {
-        self.inner
-            .cloud_sync_set_github_client_id(client_id)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.cloud_sync_set_github_client_id(client_id))
     }
 
     pub fn cloud_sync_set_auto_sync(
         &self,
         enabled: bool,
     ) -> Result<FfiCloudSyncStatus, FfiOrbitError> {
-        self.inner
-            .cloud_sync_set_auto_sync(enabled)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.cloud_sync_set_auto_sync(enabled))
     }
 
     pub fn cloud_sync_start_github_device_flow(
         &self,
         client_id_override: Option<String>,
     ) -> Result<FfiGitHubDeviceFlowStart, FfiOrbitError> {
-        self.inner
-            .cloud_sync_start_github_device_flow(client_id_override)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(
+            self.inner
+                .cloud_sync_start_github_device_flow(client_id_override),
+        )
     }
 
     pub fn cloud_sync_poll_github_device_flow(
@@ -125,121 +106,80 @@ impl OrbitMobileCore {
         device_code: String,
         client_id_override: Option<String>,
     ) -> Result<FfiCloudSyncDevicePoll, FfiOrbitError> {
-        self.inner
-            .cloud_sync_poll_github_device_flow(&device_code, client_id_override)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(
+            self.inner
+                .cloud_sync_poll_github_device_flow(&device_code, client_id_override),
+        )
     }
 
     pub fn cloud_sync_login_with_token(
         &self,
         token: String,
     ) -> Result<FfiCloudSyncStatus, FfiOrbitError> {
-        self.inner
-            .cloud_sync_login_with_token(&token)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.cloud_sync_login_with_token(&token))
     }
 
     pub fn cloud_sync_unlock_with_passphrase(
         &self,
         passphrase: String,
     ) -> Result<FfiCloudSyncResult, FfiOrbitError> {
-        self.inner
-            .cloud_sync_unlock_with_passphrase(&passphrase)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.cloud_sync_unlock_with_passphrase(&passphrase))
     }
 
     pub fn cloud_sync_now(&self) -> Result<FfiCloudSyncResult, FfiOrbitError> {
-        self.inner
-            .cloud_sync_now()
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.cloud_sync_now())
     }
 
     pub fn cloud_sync_export_device_link_uri(&self) -> Result<String, FfiOrbitError> {
-        self.inner
-            .cloud_sync_export_device_link_uri()
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        self.inner.cloud_sync_export_device_link_uri().map_err(ffi_err)
     }
 
     pub fn cloud_sync_import_device_link_uri(
         &self,
         uri: String,
     ) -> Result<FfiCloudSyncResult, FfiOrbitError> {
-        self.inner
-            .cloud_sync_import_device_link_uri(&uri)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.cloud_sync_import_device_link_uri(&uri))
     }
 
     pub fn cloud_sync_enable_manual_passphrase(
         &self,
         passphrase: String,
     ) -> Result<FfiCloudSyncStatus, FfiOrbitError> {
-        self.inner
-            .cloud_sync_enable_manual_passphrase(&passphrase)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.cloud_sync_enable_manual_passphrase(&passphrase))
     }
 
     pub fn cloud_sync_set_manual_passphrase_mode(
         &self,
         require_manual: bool,
     ) -> Result<FfiCloudSyncStatus, FfiOrbitError> {
-        self.inner
-            .cloud_sync_set_manual_passphrase_mode(require_manual)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(
+            self.inner
+                .cloud_sync_set_manual_passphrase_mode(require_manual),
+        )
     }
 
     pub fn cloud_sync_logout(
         &self,
         clear_local_hosts: bool,
     ) -> Result<FfiCloudSyncStatus, FfiOrbitError> {
-        self.inner
-            .cloud_sync_logout(clear_local_hosts)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(self.inner.cloud_sync_logout(clear_local_hosts))
     }
 
     pub fn cloud_sync_get_preferences_json(&self) -> String {
-        let prefs = self.inner.cloud_sync_get_preferences();
-        serde_json::to_string(&prefs).unwrap_or_else(|_| "{}".to_string())
+        serde_json::to_string(&self.inner.cloud_sync_get_preferences())
+            .unwrap_or_else(|_| "{}".to_string())
     }
 
     pub fn cloud_sync_update_preferences_json(
         &self,
         patch_json: String,
     ) -> Result<(), FfiOrbitError> {
-        let patch: HashMap<String, serde_json::Value> =
-            serde_json::from_str(&patch_json).map_err(|e| FfiOrbitError::Core {
-                detail: format!("invalid preferences patch JSON: {e}"),
-            })?;
-        self.inner
-            .cloud_sync_update_preferences(patch)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        let patch = ffi_from_json!(
+            &patch_json,
+            HashMap<String, serde_json::Value>,
+            "preferences patch JSON"
+        )?;
+        self.inner.cloud_sync_update_preferences(patch).map_err(ffi_err)
     }
 
     // --- Native Mobile Background Push (APNs / FCM / HarmonyOS Push Kit) ---
@@ -249,10 +189,7 @@ impl OrbitMobileCore {
         host_id: String,
         req: FfiRegisterPushDeviceRequest,
     ) -> Result<FfiPushDevicesSnapshot, FfiOrbitError> {
-        self.inner
-            .register_push_device_blocking(&host_id, req.into())
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.register_push_device_blocking(&host_id, req.into()))
     }
 
     pub fn unregister_push_device(
@@ -260,20 +197,17 @@ impl OrbitMobileCore {
         host_id: String,
         device_id: String,
     ) -> Result<FfiPushDevicesSnapshot, FfiOrbitError> {
-        self.inner
-            .unregister_push_device_blocking(&host_id, &device_id)
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(
+            self.inner
+                .unregister_push_device_blocking(&host_id, &device_id),
+        )
     }
 
     pub fn list_push_devices(
         &self,
         host_id: String,
     ) -> Result<FfiPushDevicesSnapshot, FfiOrbitError> {
-        self.inner
-            .list_push_devices_blocking(&host_id)
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.list_push_devices_blocking(&host_id))
     }
 
     // --- Conditional Timers ---
@@ -284,14 +218,11 @@ impl OrbitMobileCore {
         agent_id: Option<String>,
         include_resolved: bool,
     ) -> Result<Vec<FfiConditionalTimerRecord>, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.list_conditional_timers_on_host(
-                &host_id,
-                agent_id,
-                include_resolved,
-            ))
-            .map(|list| list.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(self.inner.list_conditional_timers_on_host(
+            &host_id,
+            agent_id,
+            include_resolved,
+        ))
     }
 
     pub fn cancel_conditional_timer(
@@ -299,13 +230,10 @@ impl OrbitMobileCore {
         host_id: String,
         timer_id: String,
     ) -> Result<FfiConditionalTimerRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .cancel_conditional_timer_on_host(&host_id, &timer_id),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .cancel_conditional_timer_on_host(&host_id, &timer_id),
+        )
     }
 
     pub fn fire_conditional_timer_now(
@@ -313,13 +241,10 @@ impl OrbitMobileCore {
         host_id: String,
         timer_id: String,
     ) -> Result<FfiConditionalTimerRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .fire_conditional_timer_now_on_host(&host_id, &timer_id),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .fire_conditional_timer_now_on_host(&host_id, &timer_id),
+        )
     }
 
     // --- Goals & Monitors ---
@@ -329,10 +254,7 @@ impl OrbitMobileCore {
         host_id: String,
         agent_id: Option<String>,
     ) -> Result<Vec<FfiGoalRunRecord>, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.list_goal_runs_on_host(&host_id, agent_id))
-            .map(|list| list.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(self.inner.list_goal_runs_on_host(&host_id, agent_id))
     }
 
     pub fn control_goal_run(
@@ -341,14 +263,11 @@ impl OrbitMobileCore {
         goal_id: String,
         action: FfiGoalControlAction,
     ) -> Result<FfiGoalRunRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.control_goal_run_on_host(ControlGoalRunRequest {
-                host_id,
-                goal_id,
-                action: action.into(),
-            }))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.control_goal_run_on_host(ControlGoalRunRequest {
+            host_id,
+            goal_id,
+            action: action.into(),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -363,23 +282,20 @@ impl OrbitMobileCore {
         max_iterations: Option<u32>,
         max_duration_secs: Option<u64>,
     ) -> Result<FfiGoalRunRecord, FfiOrbitError> {
-        let verify_patch = if clear_verify_command {
+        let verify_command = if clear_verify_command {
             Some(None)
         } else {
             verify_command.map(Some)
         };
-        self.inner
-            .run_mobile_rpc(self.inner.update_goal_run_on_host(UpdateGoalRunRequest {
-                host_id,
-                goal_id,
-                objective,
-                criteria,
-                verify_command: verify_patch,
-                max_iterations,
-                max_duration_secs,
-            }))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.update_goal_run_on_host(UpdateGoalRunRequest {
+            host_id,
+            goal_id,
+            objective,
+            criteria,
+            verify_command,
+            max_iterations,
+            max_duration_secs,
+        }))
     }
 
     pub fn list_monitor_watches(
@@ -387,10 +303,7 @@ impl OrbitMobileCore {
         host_id: String,
         agent_id: Option<String>,
     ) -> Result<Vec<FfiMonitorWatchRecord>, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.list_monitor_watches_on_host(&host_id, agent_id))
-            .map(|list| list.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(self.inner.list_monitor_watches_on_host(&host_id, agent_id))
     }
 
     pub fn stop_monitor_watch(
@@ -398,16 +311,13 @@ impl OrbitMobileCore {
         host_id: String,
         monitor_id: String,
     ) -> Result<FfiMonitorWatchRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .stop_monitor_watch_on_host(StopMonitorWatchRequest {
-                        host_id,
-                        monitor_id,
-                    }),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .stop_monitor_watch_on_host(StopMonitorWatchRequest {
+                    host_id,
+                    monitor_id,
+                }),
+        )
     }
 
     // --- Workflows (Batch CSV, DAG, Best-of-N) ---
@@ -417,13 +327,10 @@ impl OrbitMobileCore {
         host_id: String,
         include_completed: bool,
     ) -> Result<Vec<FfiWorkflowRunRecord>, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .list_workflow_runs_on_host(&host_id, include_completed),
-            )
-            .map(|list| list.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(
+            self.inner
+                .list_workflow_runs_on_host(&host_id, include_completed),
+        )
     }
 
     pub fn cancel_workflow_run(
@@ -431,13 +338,10 @@ impl OrbitMobileCore {
         host_id: String,
         run_id: String,
     ) -> Result<FfiWorkflowRunRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .cancel_workflow_run_on_host(CancelWorkflowRunRequest { host_id, run_id }),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .cancel_workflow_run_on_host(CancelWorkflowRunRequest { host_id, run_id }),
+        )
     }
 
     // --- Usage Insights & Live Context Occupancy ---
@@ -448,14 +352,10 @@ impl OrbitMobileCore {
         days: u32,
     ) -> Result<FfiUsageInsightsSnapshot, FfiOrbitError> {
         let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
-        let clamped_days = days.clamp(1, 90);
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .get_usage_insights_on_host(&host_id, clamped_days),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .get_usage_insights_on_host(&host_id, days.clamp(1, 90)),
+        )
     }
 
     pub fn get_context_occupancy(
@@ -465,13 +365,10 @@ impl OrbitMobileCore {
     ) -> Result<FfiContextOccupancyBreakdown, FfiOrbitError> {
         let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
         let agent_id = harmony_parity::normalize_required_id(&agent_id, "agent_id")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .get_context_occupancy_on_host(&host_id, &agent_id),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .get_context_occupancy_on_host(&host_id, &agent_id),
+        )
     }
 
     // --- Mobile Push Token Registration Bridge ---
@@ -481,16 +378,11 @@ impl OrbitMobileCore {
         platform: String,
         token: String,
     ) -> Result<FfiPushRegistrationStatus, FfiOrbitError> {
-        self.inner
-            .register_push_token(platform, token)
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.register_push_token(platform, token))
     }
 
     pub fn unregister_push_token(&self, platform: String) -> Result<(), FfiOrbitError> {
-        self.inner
-            .unregister_push_token(platform)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.inner.unregister_push_token(platform).map_err(ffi_err)
     }
 
     pub fn push_registration_status(&self) -> FfiPushRegistrationStatus {

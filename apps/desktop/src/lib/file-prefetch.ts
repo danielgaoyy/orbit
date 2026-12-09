@@ -68,3 +68,30 @@ export function scheduleHoverPrefetch(
     callback();
   }, delayMs);
 }
+
+/** Builds hover + primary-button pointer-down prefetch handlers (returns empty object when `prefetch` is null). */
+export function makePrefetchTriggerProps(
+  prefetch: ((intent: FilePrefetchIntent) => void) | null | undefined,
+): {
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
+  onPointerDown?: (event: {
+    button: number;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+  }) => void;
+} {
+  if (!prefetch) return {};
+  return {
+    onMouseEnter: () => scheduleHoverPrefetch(() => prefetch("hover")),
+    onMouseLeave: cancelHoverPrefetch,
+    onPointerDown: (e) => {
+      if (shouldPrefetchOnPointerDown(e)) {
+        cancelHoverPrefetch();
+        prefetch("press");
+      }
+    },
+  };
+}

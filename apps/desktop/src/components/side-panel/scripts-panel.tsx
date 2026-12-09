@@ -9,6 +9,7 @@ import {
   Server,
   Square,
 } from "lucide-react";
+import { useTransientCopied } from "@/components/side-panel/side-panel-primitives";
 import {
   Popover,
   PopoverContent,
@@ -147,9 +148,8 @@ const WorkspaceScriptRow = memo(function WorkspaceScriptRow({
     return Boolean(h && !h.is_local);
   });
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copyText } = useTransientCopied(1_500);
   const [tunneledUrl, setTunneledUrl] = useState<string | null>(null);
-  const copiedTimerRef = useRef<number | null>(null);
   const busyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -166,7 +166,6 @@ const WorkspaceScriptRow = memo(function WorkspaceScriptRow({
 
   useEffect(() => {
     return () => {
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
       if (busyTimerRef.current !== null) window.clearTimeout(busyTimerRef.current);
     };
   }, []);
@@ -245,13 +244,11 @@ const WorkspaceScriptRow = memo(function WorkspaceScriptRow({
     void (async () => {
       try {
         const targetUrl = (await resolveEffectivePreviewUrl()) ?? rawUrl;
-        await navigator.clipboard.writeText(targetUrl);
-        setCopied(true);
-        if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1_500);
-        orbitActions.showToast(
-          t("sidePanel.scriptCopiedUrl", { url: formatCompactScriptUrl(targetUrl) }),
-        );
+        if (await copyText(targetUrl, t("common.actionFailed"))) {
+          orbitActions.showToast(
+            t("sidePanel.scriptCopiedUrl", { url: formatCompactScriptUrl(targetUrl) }),
+          );
+        }
       } catch {
         orbitActions.showToast(t("common.actionFailed"));
       }

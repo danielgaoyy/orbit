@@ -1,6 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertCircle,
   ArrowLeftRight,
   ArrowUp,
   Check,
@@ -19,12 +18,10 @@ import {
   RefreshCw,
   RotateCcw,
   Rows3,
-  Search,
   Send,
   ShieldCheck,
   Sparkles,
   WrapText,
-  X,
 } from "lucide-react";
 import { DiffFilesViewer, type ReviewCommentDraft } from "@/components/diff-viewer";
 import { PatrolReportPanel } from "@/components/review/patrol-report-panel";
@@ -32,10 +29,17 @@ import { CreatePrDialog } from "@/components/side-panel/create-pr-dialog";
 import { GitConflictResolver } from "@/components/side-panel/git-conflict-resolver";
 import { GitPrStatusBar } from "@/components/side-panel/git-pr-status-bar";
 import { GitStashPopover } from "@/components/side-panel/git-stash-popover";
+import {
+  SidePanelErrorBar,
+  SidePanelHeader,
+  SidePanelIconBtn,
+  SidePanelSearchBar,
+  SidePanelSegmented,
+  createScopeLruCache,
+} from "@/components/side-panel/side-panel-primitives";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { Input } from "@/components/ui/input";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { SimpleTooltip } from "@/components/ui/overlays";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -69,7 +73,7 @@ import {
 } from "@/lib/pr-patrol";
 import { normalizeProjectPath } from "@/lib/projects";
 import { stripWorkspacePrefix } from "@/lib/timeline-coalesce";
-import { cn } from "@/lib/utils";
+import { basenameOfPath, cn, errorMessage } from "@/lib/utils";
 import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const EMPTY_DIFFS: DiffFileView[] = [];
@@ -86,44 +90,20 @@ interface ReviewTabViewStateSnapshot {
   amendCommit: boolean;
 }
 
-const MAX_CACHED_REVIEW_STATES = 24;
-const reviewTabViewStateCache = new Map<string, ReviewTabViewStateSnapshot>();
-
-function writeReviewTabViewState(scopeKey: string, snapshot: ReviewTabViewStateSnapshot): void {
-  if (!scopeKey || scopeKey === "::") return;
-  if (reviewTabViewStateCache.has(scopeKey)) {
-    reviewTabViewStateCache.delete(scopeKey);
-  }
-  reviewTabViewStateCache.set(scopeKey, snapshot);
-  while (reviewTabViewStateCache.size > MAX_CACHED_REVIEW_STATES) {
-    const oldestKey = reviewTabViewStateCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    reviewTabViewStateCache.delete(oldestKey);
-  }
-}
+const reviewTabViewStateCache = createScopeLruCache<ReviewTabViewStateSnapshot>(24);
 
 type PendingDiscardTarget =
   | { kind: "file"; path: string; untracked: boolean }
   | { kind: "hunk"; path: string; hunk: IndexedDiffHunk; hunkKey: string };
 
+const CONFLICT_STATUSES = new Set(["UU", "AA", "DD", "AU", "UA", "DU", "UD"]);
+
 function statusBadgeClass(status: string): string {
   const s = status.trim().toUpperCase();
-  if (s === "UU" || s === "AA" || s === "DD" || s === "AU" || s === "UA" || s === "DU" || s === "UD") {
-    return "text-rose-600 dark:text-rose-400";
-  }
+  if (CONFLICT_STATUSES.has(s) || s === "D") return "text-rose-600 dark:text-rose-400";
   if (s === "A" || s === "??") return "text-emerald-600 dark:text-emerald-400";
-  if (s === "D") return "text-rose-600 dark:text-rose-400";
   if (s === "M" || s === "R" || s === "E") return "text-amber-600 dark:text-amber-400";
   return "text-muted-foreground";
-}
-
-function shortFileName(path: string): string {
-  return path.split(/[\\/]/).pop() || path;
-}
-
-function formatErrorDetail(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return raw.trim() || "Unknown error";
 }
 
 function pathsMatch(a: string, b: string, cwd: string): boolean {
@@ -132,6 +112,13 @@ function pathsMatch(a: string, b: string, cwd: string): boolean {
     stripWorkspacePrefix(a, cwd).replace(/^\.\//, "") ===
     stripWorkspacePrefix(b, cwd).replace(/^\.\//, "")
   );
+}
+
+function updateStringSet(prev: Set<string>, key: string, include: boolean): Set<string> {
+  const next = new Set(prev);
+  if (include) next.add(key);
+  else next.delete(key);
+  return next;
 }
 
 export const ReviewTab = memo(function ReviewTab({
@@ -203,7 +190,7 @@ export const ReviewTab = memo(function ReviewTab({
 
   const reviewStateScopeKey = `${selectedHostId}::${selectedCwd}`;
   const cachedReviewState = useMemo(
-    () => reviewTabViewStateCache.get(reviewStateScopeKey) ?? null,
+    () => reviewTabViewStateCache.read(reviewStateScopeKey) ?? null,
     [reviewStateScopeKey],
   );
   const [wrapLines, setWrapLines] = useState(() => cachedReviewState?.wrapLines ?? false);
@@ -272,7 +259,8 @@ export const ReviewTab = memo(function ReviewTab({
 
   const lastResetScopeRef = useRef(reviewStateScopeKey);
   useEffect(() => {
-    writeReviewTabViewState(reviewStateScopeKey, {
+    if (!reviewStateScopeKey || reviewStateScopeKey === "::") return;
+    reviewTabViewStateCache.write(reviewStateScopeKey, {
       wrapLines,
       fileQuery,
       collapsedPaths: Array.from(collapsedPaths),
@@ -282,22 +270,12 @@ export const ReviewTab = memo(function ReviewTab({
       commitMessage,
       amendCommit,
     });
-  }, [
-    reviewStateScopeKey,
-    wrapLines,
-    fileQuery,
-    collapsedPaths,
-    viewedPaths,
-    draftComments,
-    commitBarExpanded,
-    commitMessage,
-    amendCommit,
-  ]);
+  }, [reviewStateScopeKey, wrapLines, fileQuery, collapsedPaths, viewedPaths, draftComments, commitBarExpanded, commitMessage, amendCommit]);
 
   useEffect(() => {
     if (lastResetScopeRef.current === reviewStateScopeKey) return;
     lastResetScopeRef.current = reviewStateScopeKey;
-    const restored = reviewTabViewStateCache.get(reviewStateScopeKey) ?? null;
+    const restored = reviewTabViewStateCache.read(reviewStateScopeKey) ?? null;
     collabGenRef.current += 1;
     prGenRef.current += 1;
     patrolGenRef.current += 1;
@@ -411,49 +389,23 @@ export const ReviewTab = memo(function ReviewTab({
   const allCollapsed =
     displayedDiffFiles.length > 0 && displayedDiffFiles.every((f) => collapsedPaths.has(f.path));
 
-  const setPathBusy = useCallback((path: string, busy: boolean) => {
-    setBusyPaths((prev) => {
-      const next = new Set(prev);
-      if (busy) next.add(path);
-      else next.delete(path);
-      return next;
-    });
-  }, []);
-
-  const setHunkBusy = useCallback((hunkKey: string, busy: boolean) => {
-    setBusyHunkKeys((prev) => {
-      const next = new Set(prev);
-      if (busy) next.add(hunkKey);
-      else next.delete(hunkKey);
-      return next;
-    });
-  }, []);
-
-  const handleToggleCollapse = useCallback((path: string) => {
-    setCollapsedPaths((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  }, []);
-
+  const setPathBusy = useCallback(
+    (path: string, busy: boolean) => setBusyPaths((prev) => updateStringSet(prev, path, busy)),
+    [],
+  );
+  const setHunkBusy = useCallback(
+    (hunkKey: string, busy: boolean) => setBusyHunkKeys((prev) => updateStringSet(prev, hunkKey, busy)),
+    [],
+  );
+  const handleToggleCollapse = useCallback(
+    (path: string) => setCollapsedPaths((prev) => updateStringSet(prev, path, !prev.has(path))),
+    [],
+  );
   const handleToggleViewed = useCallback(
     (path: string) => {
       const markingViewed = !viewedPaths.has(path);
-      setViewedPaths((prev) => {
-        const next = new Set(prev);
-        if (markingViewed) next.add(path);
-        else next.delete(path);
-        return next;
-      });
-      if (markingViewed) {
-        setCollapsedPaths((cPrev) => {
-          const cNext = new Set(cPrev);
-          cNext.add(path);
-          return cNext;
-        });
-      }
+      setViewedPaths((prev) => updateStringSet(prev, path, markingViewed));
+      if (markingViewed) setCollapsedPaths((prev) => updateStringSet(prev, path, true));
     },
     [viewedPaths],
   );
@@ -647,7 +599,7 @@ export const ReviewTab = memo(function ReviewTab({
       orbitActions.showToast(t("review.commitMessageGeneratedToast"));
     } catch (err) {
       if (!isSameActiveScope(reqHostId, reqCwd)) return;
-      orbitActions.showToast(t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }));
+      orbitActions.showToast(t("review.gitActionFailedToast", { detail: errorMessage(err) }));
     } finally {
       if (isSameActiveScope(reqHostId, reqCwd)) {
         setIsGeneratingCommitMsg(false);
@@ -704,12 +656,12 @@ export const ReviewTab = memo(function ReviewTab({
     [selectedDiffPath, diffStaged, untrackedPaths],
   );
 
-  const handleStageFile = useCallback(
-    async (path: string) => {
+  const runFileStageAction = useCallback(
+    async (path: string, stage: boolean) => {
       if (!isWorkingTreeWritable || !selectedCwd) return;
       setPathBusy(path, true);
       try {
-        await orbitIpc.gitStageFiles({
+        await (stage ? orbitIpc.gitStageFiles : orbitIpc.gitUnstageFiles)({
           hostId: selectedHostId,
           cwd: selectedCwd,
           paths: [path],
@@ -720,89 +672,37 @@ export const ReviewTab = memo(function ReviewTab({
           staged: diffStaged,
           clearSelectedPath: shouldClear,
         });
-        orbitActions.showToast(t("review.stagedFileToast", { name: shortFileName(path) }));
+        orbitActions.showToast(
+          t(stage ? "review.stagedFileToast" : "review.unstagedFileToast", { name: basenameOfPath(path) }),
+        );
       } catch (err) {
-        orbitActions.showToast(t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }));
+        orbitActions.showToast(t("review.gitActionFailedToast", { detail: errorMessage(err) }));
       } finally {
         setPathBusy(path, false);
       }
     },
-    [
-      isWorkingTreeWritable,
-      selectedHostId,
-      selectedCwd,
-      selectedDiffPath,
-      diffStaged,
-      resolveRefreshPath,
-      setPathBusy,
-      t,
-    ],
+    [isWorkingTreeWritable, selectedHostId, selectedCwd, selectedDiffPath, diffStaged, resolveRefreshPath, setPathBusy, t],
   );
 
-  const handleUnstageFile = useCallback(
-    async (path: string) => {
-      if (!isWorkingTreeWritable || !selectedCwd) return;
-      setPathBusy(path, true);
-      try {
-        await orbitIpc.gitUnstageFiles({
-          hostId: selectedHostId,
-          cwd: selectedCwd,
-          paths: [path],
-        });
-        const shouldClear = Boolean(selectedDiffPath && pathsMatch(selectedDiffPath, path, selectedCwd));
-        await orbitActions.refreshGitReview(selectedHostId, selectedCwd, {
-          path: resolveRefreshPath(shouldClear),
-          staged: diffStaged,
-          clearSelectedPath: shouldClear,
-        });
-        orbitActions.showToast(t("review.unstagedFileToast", { name: shortFileName(path) }));
-      } catch (err) {
-        orbitActions.showToast(t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }));
-      } finally {
-        setPathBusy(path, false);
-      }
-    },
-    [
-      isWorkingTreeWritable,
-      selectedHostId,
-      selectedCwd,
-      selectedDiffPath,
-      diffStaged,
-      resolveRefreshPath,
-      setPathBusy,
-      t,
-    ],
-  );
+  const handleStageFile = useCallback((path: string) => runFileStageAction(path, true), [runFileStageAction]);
+  const handleUnstageFile = useCallback((path: string) => runFileStageAction(path, false), [runFileStageAction]);
 
   const handleStageOrUnstageAll = useCallback(async () => {
     if (!isWorkingTreeWritable || !selectedCwd || isBulkStaging) return;
     setIsBulkStaging(true);
     try {
-      if (diffStaged) {
-        await orbitIpc.gitUnstageFiles({
-          hostId: selectedHostId,
-          cwd: selectedCwd,
-          all: true,
-        });
-        await orbitActions.refreshGitReview(selectedHostId, selectedCwd, {
-          staged: true,
-          clearSelectedPath: true,
-        });
-        orbitActions.showToast(t("review.unstagedAllToast"));
-      } else {
-        await orbitIpc.gitStageFiles({
-          hostId: selectedHostId,
-          cwd: selectedCwd,
-          all: true,
-        });
-        await orbitActions.refreshGitReview(selectedHostId, selectedCwd, {
-          staged: false,
-          clearSelectedPath: true,
-        });
-        orbitActions.showToast(t("review.stagedAllToast"));
-      }
+      await (diffStaged ? orbitIpc.gitUnstageFiles : orbitIpc.gitStageFiles)({
+        hostId: selectedHostId,
+        cwd: selectedCwd,
+        all: true,
+      });
+      await orbitActions.refreshGitReview(selectedHostId, selectedCwd, {
+        staged: diffStaged,
+        clearSelectedPath: true,
+      });
+      orbitActions.showToast(t(diffStaged ? "review.unstagedAllToast" : "review.stagedAllToast"));
     } catch (err) {
-      orbitActions.showToast(t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }));
+      orbitActions.showToast(t("review.gitActionFailedToast", { detail: errorMessage(err) }));
     } finally {
       setIsBulkStaging(false);
     }
@@ -811,42 +711,32 @@ export const ReviewTab = memo(function ReviewTab({
   const handleRequestDiscardFile = useCallback(
     (path: string) => {
       if (!isWorkingTreeWritable) return;
-      setPendingDiscard({
-        kind: "file",
-        path,
-        untracked: untrackedPaths.has(path),
-      });
+      setPendingDiscard({ kind: "file", path, untracked: untrackedPaths.has(path) });
     },
     [isWorkingTreeWritable, untrackedPaths],
   );
 
   const shouldClearSelectedAfterHunk = useCallback(
     (path: string) => {
-      if (!selectedDiffPath || !pathsMatch(selectedDiffPath, path, selectedCwd)) {
-        return false;
-      }
-      const matchFile = (gitReview?.diff_files ?? EMPTY_DIFFS).find((f) =>
-        pathsMatch(f.path, path, selectedCwd),
-      );
-      if (!matchFile) return false;
-      return extractFileHunks(matchFile).length <= 1;
+      if (!selectedDiffPath || !pathsMatch(selectedDiffPath, path, selectedCwd)) return false;
+      const matchFile = (gitReview?.diff_files ?? EMPTY_DIFFS).find((f) => pathsMatch(f.path, path, selectedCwd));
+      return matchFile ? extractFileHunks(matchFile).length <= 1 : false;
     },
     [selectedDiffPath, selectedCwd, gitReview],
   );
 
-  const handleStageHunk = useCallback(
-    async (path: string, hunk: IndexedDiffHunk) => {
+  const runHunkStageAction = useCallback(
+    async (path: string, hunk: IndexedDiffHunk, reverse: boolean) => {
       if (!isWorkingTreeWritable || !selectedCwd) return;
       const hunkKey = `${path}::${hunk.headerLineIndex}`;
       setHunkBusy(hunkKey, true);
       try {
-        const patch = buildSingleHunkPatch(path, hunk);
         await orbitIpc.gitApplyHunk({
           hostId: selectedHostId,
           cwd: selectedCwd,
-          patch,
+          patch: buildSingleHunkPatch(path, hunk),
           cached: true,
-          reverse: false,
+          reverse,
         });
         const shouldClear = shouldClearSelectedAfterHunk(path);
         await orbitActions.refreshGitReview(selectedHostId, selectedCwd, {
@@ -854,73 +744,31 @@ export const ReviewTab = memo(function ReviewTab({
           staged: diffStaged,
           clearSelectedPath: shouldClear,
         });
-        orbitActions.showToast(t("review.stagedHunkToast", { name: shortFileName(path) }));
+        orbitActions.showToast(
+          t(reverse ? "review.unstagedHunkToast" : "review.stagedHunkToast", { name: basenameOfPath(path) }),
+        );
       } catch (err) {
-        orbitActions.showToast(t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }));
+        orbitActions.showToast(t("review.gitActionFailedToast", { detail: errorMessage(err) }));
       } finally {
         setHunkBusy(hunkKey, false);
       }
     },
-    [
-      isWorkingTreeWritable,
-      selectedHostId,
-      selectedCwd,
-      diffStaged,
-      resolveRefreshPath,
-      setHunkBusy,
-      shouldClearSelectedAfterHunk,
-      t,
-    ],
+    [isWorkingTreeWritable, selectedHostId, selectedCwd, diffStaged, resolveRefreshPath, setHunkBusy, shouldClearSelectedAfterHunk, t],
   );
 
+  const handleStageHunk = useCallback(
+    (path: string, hunk: IndexedDiffHunk) => runHunkStageAction(path, hunk, false),
+    [runHunkStageAction],
+  );
   const handleUnstageHunk = useCallback(
-    async (path: string, hunk: IndexedDiffHunk) => {
-      if (!isWorkingTreeWritable || !selectedCwd) return;
-      const hunkKey = `${path}::${hunk.headerLineIndex}`;
-      setHunkBusy(hunkKey, true);
-      try {
-        const patch = buildSingleHunkPatch(path, hunk);
-        await orbitIpc.gitApplyHunk({
-          hostId: selectedHostId,
-          cwd: selectedCwd,
-          patch,
-          cached: true,
-          reverse: true,
-        });
-        const shouldClear = shouldClearSelectedAfterHunk(path);
-        await orbitActions.refreshGitReview(selectedHostId, selectedCwd, {
-          path: resolveRefreshPath(shouldClear),
-          staged: diffStaged,
-          clearSelectedPath: shouldClear,
-        });
-        orbitActions.showToast(t("review.unstagedHunkToast", { name: shortFileName(path) }));
-      } catch (err) {
-        orbitActions.showToast(t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }));
-      } finally {
-        setHunkBusy(hunkKey, false);
-      }
-    },
-    [
-      isWorkingTreeWritable,
-      selectedHostId,
-      selectedCwd,
-      diffStaged,
-      resolveRefreshPath,
-      setHunkBusy,
-      shouldClearSelectedAfterHunk,
-      t,
-    ],
+    (path: string, hunk: IndexedDiffHunk) => runHunkStageAction(path, hunk, true),
+    [runHunkStageAction],
   );
 
   const handleRequestDiscardHunk = useCallback(
     (path: string, hunk: IndexedDiffHunk) => {
       if (!isWorkingTreeWritable) return;
-      setPendingDiscard({
-        kind: "hunk",
-        path,
-        hunk,
-        hunkKey: `${path}::${hunk.headerLineIndex}`,
-      });
+      setPendingDiscard({ kind: "hunk", path, hunk, hunkKey: `${path}::${hunk.headerLineIndex}` });
     },
     [isWorkingTreeWritable],
   );
@@ -931,19 +779,14 @@ export const ReviewTab = memo(function ReviewTab({
       const { path, untracked } = pendingDiscard;
       setPathBusy(path, true);
       try {
-        await orbitIpc.gitDiscardFiles({
-          hostId: selectedHostId,
-          cwd: selectedCwd,
-          paths: [path],
-          includeUntracked: untracked,
-        });
+        await orbitIpc.gitDiscardFiles({ hostId: selectedHostId, cwd: selectedCwd, paths: [path], includeUntracked: untracked });
         const shouldClear = Boolean(selectedDiffPath && pathsMatch(selectedDiffPath, path, selectedCwd));
         await orbitActions.refreshGitReview(selectedHostId, selectedCwd, {
           path: resolveRefreshPath(shouldClear),
           staged: diffStaged,
           clearSelectedPath: shouldClear,
         });
-        orbitActions.showToast(t("review.discardedFileToast", { name: shortFileName(path) }));
+        orbitActions.showToast(t("review.discardedFileToast", { name: basenameOfPath(path) }));
       } finally {
         setPathBusy(path, false);
       }
@@ -953,11 +796,10 @@ export const ReviewTab = memo(function ReviewTab({
     const { path, hunk, hunkKey } = pendingDiscard;
     setHunkBusy(hunkKey, true);
     try {
-      const patch = buildSingleHunkPatch(path, hunk);
       await orbitIpc.gitApplyHunk({
         hostId: selectedHostId,
         cwd: selectedCwd,
-        patch,
+        patch: buildSingleHunkPatch(path, hunk),
         cached: false,
         reverse: true,
       });
@@ -967,22 +809,11 @@ export const ReviewTab = memo(function ReviewTab({
         staged: diffStaged,
         clearSelectedPath: shouldClear,
       });
-      orbitActions.showToast(t("review.discardedHunkToast", { name: shortFileName(path) }));
+      orbitActions.showToast(t("review.discardedHunkToast", { name: basenameOfPath(path) }));
     } finally {
       setHunkBusy(hunkKey, false);
     }
-  }, [
-    pendingDiscard,
-    selectedHostId,
-    selectedCwd,
-    selectedDiffPath,
-    diffStaged,
-    resolveRefreshPath,
-    setPathBusy,
-    setHunkBusy,
-    shouldClearSelectedAfterHunk,
-    t,
-  ]);
+  }, [pendingDiscard, selectedHostId, selectedCwd, selectedDiffPath, diffStaged, resolveRefreshPath, setPathBusy, setHunkBusy, shouldClearSelectedAfterHunk, t]);
 
   const canCommit =
     isWorkingTreeWritable &&
@@ -1022,20 +853,11 @@ export const ReviewTab = memo(function ReviewTab({
           : t("review.committedToast", { sha: result.short_sha }),
       );
     } catch (err) {
-      orbitActions.showToast(t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }));
+      orbitActions.showToast(t("review.gitActionFailedToast", { detail: errorMessage(err) }));
     } finally {
       setIsCommitting(false);
     }
-  }, [
-    canCommit,
-    selectedHostId,
-    selectedCwd,
-    commitMessage,
-    amendCommit,
-    diffStaged,
-    resolveRefreshPath,
-    t,
-  ]);
+  }, [canCommit, selectedHostId, selectedCwd, commitMessage, amendCommit, diffStaged, resolveRefreshPath, t]);
 
   const handlePush = useCallback(async () => {
     if (!isWorkingTreeWritable || !selectedCwd || isPushing) return;
@@ -1051,27 +873,13 @@ export const ReviewTab = memo(function ReviewTab({
         staged: diffStaged,
       });
       void refreshPrStatus();
-      orbitActions.showToast(
-        t("review.pushedToast", {
-          branch: result.branch,
-          remote: result.remote,
-        }),
-      );
+      orbitActions.showToast(t("review.pushedToast", { branch: result.branch, remote: result.remote }));
     } catch (err) {
-      orbitActions.showToast(t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }));
+      orbitActions.showToast(t("review.gitActionFailedToast", { detail: errorMessage(err) }));
     } finally {
       setIsPushing(false);
     }
-  }, [
-    isWorkingTreeWritable,
-    selectedHostId,
-    selectedCwd,
-    isPushing,
-    diffStaged,
-    resolveRefreshPath,
-    refreshPrStatus,
-    t,
-  ]);
+  }, [isWorkingTreeWritable, selectedHostId, selectedCwd, isPushing, diffStaged, resolveRefreshPath, refreshPrStatus, t]);
 
   const handlePrCreated = useCallback(
     (result: GitCreatePrResult) => {
@@ -1115,7 +923,7 @@ export const ReviewTab = memo(function ReviewTab({
       setPatrolReport(report);
     } catch (err) {
       if (patrolGenRef.current !== gen || !isSameActiveScope(reqHostId, reqCwd)) return;
-      const detail = formatErrorDetail(err);
+      const detail = errorMessage(err);
       setPatrolError(detail);
       orbitActions.showToast(t("review.patrolFailedToast", { detail }));
     } finally {
@@ -1214,43 +1022,15 @@ export const ReviewTab = memo(function ReviewTab({
       )}
     >
       {/* Compact Scope & View Sub-Bar */}
-      <div className="border-border flex h-[36px] shrink-0 items-center justify-between gap-2 border-b px-3">
-        <div className="bg-muted inline-flex h-[26px] items-center rounded-lg p-0.5 text-[11.5px]">
-          <button
-            type="button"
-            onClick={() =>
-              orbitActions.setReviewScope("working_tree", {
-                hostId: selectedHostId,
-                cwd: selectedCwd,
-              })
-            }
-            className={cn(
-              "inline-flex h-[22px] cursor-pointer items-center rounded-md px-2 font-medium transition-colors",
-              reviewScope === "working_tree"
-                ? "bg-background text-foreground shadow-2xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {t("sidePanel.workingTree")}
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              orbitActions.setReviewScope("session_turns", {
-                hostId: selectedHostId,
-                cwd: selectedCwd,
-              })
-            }
-            className={cn(
-              "inline-flex h-[22px] cursor-pointer items-center rounded-md px-2 font-medium transition-colors",
-              reviewScope === "session_turns"
-                ? "bg-background text-foreground shadow-2xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {t("sidePanel.sessionCount", { count: sessionTurnDiffs.length })}
-          </button>
-        </div>
+      <SidePanelHeader>
+        <SidePanelSegmented
+          value={reviewScope}
+          onChange={(scope) => orbitActions.setReviewScope(scope, { hostId: selectedHostId, cwd: selectedCwd })}
+          options={[
+            { value: "working_tree", label: t("sidePanel.workingTree") },
+            { value: "session_turns", label: t("sidePanel.sessionCount", { count: sessionTurnDiffs.length }) },
+          ]}
+        />
 
         <div className="flex items-center gap-1">
           <SimpleTooltip label={patrolButtonTooltip}>
@@ -1264,14 +1044,8 @@ export const ReviewTab = memo(function ReviewTab({
                   isRunningPatrol && "text-ink-primary",
                 )}
               >
-                {isRunningPatrol ? (
-                  <OrbitSpinner size={11} />
-                ) : (
-                  <ShieldCheck className="size-[12px] shrink-0" />
-                )}
-                <span>
-                  {isRunningPatrol ? t("review.patrolRunning") : t("review.runPatrol")}
-                </span>
+                {isRunningPatrol ? <OrbitSpinner size={11} /> : <ShieldCheck className="size-[12px] shrink-0" />}
+                <span>{isRunningPatrol ? t("review.patrolRunning") : t("review.runPatrol")}</span>
               </button>
             </span>
           </SimpleTooltip>
@@ -1283,80 +1057,49 @@ export const ReviewTab = memo(function ReviewTab({
               title={t("sidePanel.sendReviewCommentsTitle")}
               className="bg-foreground text-background inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-opacity hover:opacity-90"
             >
-              <Send className="h-[11px] w-[11px]" />
+              <Send className="size-[11px]" />
               <span>{t("sidePanel.reviewCount", { count: draftComments.length })}</span>
             </button>
           )}
 
           {displayedDiffFiles.length > 0 && (
-            <button
-              type="button"
+            <SidePanelIconBtn
+              size="md"
               title={t("sideQuestion.askAboutDiff")}
               aria-label={t("sideQuestion.askAboutDiff")}
               onClick={handleAskSideQuestionAboutDiff}
-              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-lg transition-colors"
             >
-              <MessageCircleQuestion className="h-[13.5px] w-[13.5px]" />
-            </button>
+              <MessageCircleQuestion className="size-[13.5px]" />
+            </SidePanelIconBtn>
           )}
 
-          <button
-            type="button"
+          <SidePanelIconBtn
+            size="md"
+            active={wrapLines}
             title={wrapLines ? t("sidePanel.disableWrap") : t("sidePanel.wrapLines")}
             onClick={() => setWrapLines((v) => !v)}
-            className={cn(
-              "inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-lg transition-colors",
-              wrapLines
-                ? "bg-accent text-foreground"
-                : "text-muted-foreground hover:text-foreground hover:bg-accent",
-            )}
           >
-            <WrapText className="h-[13px] w-[13px]" />
-          </button>
+            <WrapText className="size-[13px]" />
+          </SidePanelIconBtn>
 
           {displayedDiffFiles.length > 1 && (
-            <button
-              type="button"
+            <SidePanelIconBtn
+              size="md"
               title={allCollapsed ? t("sidePanel.expandAllFiles") : t("sidePanel.collapseAllFiles")}
               onClick={handleToggleAllCollapse}
-              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-lg transition-colors"
             >
-              {allCollapsed ? (
-                <ChevronsUpDown className="h-[13.5px] w-[13.5px]" />
-              ) : (
-                <ChevronsDownUp className="h-[13.5px] w-[13.5px]" />
-              )}
-            </button>
+              {allCollapsed ? <ChevronsUpDown className="size-[13.5px]" /> : <ChevronsDownUp className="size-[13.5px]" />}
+            </SidePanelIconBtn>
           )}
 
-          <div className="bg-muted inline-flex h-[26px] items-center rounded-lg p-0.5">
-            <button
-              type="button"
-              title={t("review.unifiedDiffTitle")}
-              onClick={() => orbitActions.setDiffLayout("unified")}
-              className={cn(
-                "inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md",
-                diffLayout === "unified"
-                  ? "bg-background text-foreground shadow-2xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <Rows3 className="h-[13px] w-[13px]" />
-            </button>
-            <button
-              type="button"
-              title={t("review.splitDiffTitle")}
-              onClick={() => orbitActions.setDiffLayout("split")}
-              className={cn(
-                "inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md",
-                diffLayout === "split"
-                  ? "bg-background text-foreground shadow-2xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <Columns2 className="h-[13px] w-[13px]" />
-            </button>
-          </div>
+          <SidePanelSegmented
+            value={diffLayout}
+            onChange={(layout) => orbitActions.setDiffLayout(layout)}
+            options={[
+              { value: "unified", title: t("review.unifiedDiffTitle"), icon: <Rows3 className="size-[13px]" /> },
+              { value: "split", title: t("review.splitDiffTitle"), icon: <Columns2 className="size-[13px]" /> },
+            ]}
+          />
 
           {reviewScope === "working_tree" && isWorkingTreeWritable && selectedCwd && (
             <GitStashPopover
@@ -1371,17 +1114,12 @@ export const ReviewTab = memo(function ReviewTab({
           )}
 
           {reviewScope === "working_tree" && (
-            <button
-              type="button"
-              title={t("review.refreshGitTitle")}
-              onClick={() => void handleRefresh()}
-              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-lg transition-colors"
-            >
-              <RefreshCw className={cn("h-[13.5px] w-[13.5px]", isRefreshing && "animate-spin")} />
-            </button>
+            <SidePanelIconBtn size="md" title={t("review.refreshGitTitle")} onClick={() => void handleRefresh()}>
+              <RefreshCw className={cn("size-[13.5px]", isRefreshing && "animate-spin")} />
+            </SidePanelIconBtn>
           )}
         </div>
-      </div>
+      </SidePanelHeader>
 
       {/* Branch + Unstaged/Staged + Bulk Stage + File Filter Strip */}
       {(reviewScope === "working_tree" || fileSelectorItems.length > 0 || fileQuery.length > 0) && (
@@ -1490,16 +1228,11 @@ export const ReviewTab = memo(function ReviewTab({
           )}
 
           {(fileSelectorItems.length > 3 || fileQuery.length > 0) && (
-            <div className="relative">
-              <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 h-[12px] w-[12px] -translate-y-1/2" />
-              <Input
-                type="text"
-                value={fileQuery}
-                onChange={(e) => setFileQuery(e.target.value)}
-                placeholder={t("review.filterFilesPlaceholder")}
-                className="h-[26px] rounded-[6px] pl-7 text-[11.5px]"
-              />
-            </div>
+            <SidePanelSearchBar
+              value={fileQuery}
+              onChange={setFileQuery}
+              placeholder={t("review.filterFilesPlaceholder")}
+            />
           )}
 
           {fileSelectorItems.length > 0 && (
@@ -1523,7 +1256,7 @@ export const ReviewTab = memo(function ReviewTab({
                   {t("review.allFilesCount", { count: fileSelectorItems.length })}
                 </button>
                 {fileSelectorItems.map((f) => {
-                  const name = shortFileName(f.path);
+                  const name = basenameOfPath(f.path);
                   const stats = diffStatsByPath.get(f.path);
                   const isViewed = viewedPaths.has(f.path);
                   const isBusy = busyPaths.has(f.path);
@@ -1651,20 +1384,11 @@ export const ReviewTab = memo(function ReviewTab({
 
       {/* Orbit Patrol Error Banner (M8.2) */}
       {patrolError && (
-        <div className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[11.5px]">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <AlertCircle className="size-[12.5px] shrink-0" />
-            <span className="truncate">{patrolError}</span>
-          </div>
-          <button
-            type="button"
-            aria-label={t("common.close")}
-            onClick={() => setPatrolError(null)}
-            className="hover:bg-signal-danger/15 inline-flex size-[20px] shrink-0 cursor-pointer items-center justify-center rounded"
-          >
-            <X className="size-[12px]" />
-          </button>
-        </div>
+        <SidePanelErrorBar
+          message={patrolError}
+          onDismiss={() => setPatrolError(null)}
+          dismissLabel={t("common.close")}
+        />
       )}
 
       {/* Orbit Patrol Two-Stage Verified Findings Report (M8.2) */}
@@ -1905,9 +1629,9 @@ export const ReviewTab = memo(function ReviewTab({
         defaultAction="cancel"
         title={
           pendingDiscard?.kind === "hunk"
-            ? t("review.discardHunkConfirmTitle", { name: shortFileName(pendingDiscard.path) })
+            ? t("review.discardHunkConfirmTitle", { name: basenameOfPath(pendingDiscard.path) })
             : pendingDiscard
-              ? t("review.discardFileConfirmTitle", { name: shortFileName(pendingDiscard.path) })
+              ? t("review.discardFileConfirmTitle", { name: basenameOfPath(pendingDiscard.path) })
               : ""
         }
         description={

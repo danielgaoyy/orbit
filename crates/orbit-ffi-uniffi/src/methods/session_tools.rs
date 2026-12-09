@@ -47,7 +47,7 @@ impl OrbitMobileCore {
             mode: mode.into(),
             initial_prompt: &initial_prompt,
             initial_display_prompt,
-            initial_badges: initial_badges.into_iter().map(Into::into).collect(),
+            initial_badges: ffi_vec(initial_badges),
             worktree_branch: worktree_branch.as_deref(),
             workspace_id: None,
             handle: None,
@@ -75,11 +75,7 @@ impl OrbitMobileCore {
         agent_id: String,
         seq: u64,
     ) -> Vec<FfiDiffFile> {
-        self.inner
-            .get_tool_call_diff(&host_id, &agent_id, seq)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.get_tool_call_diff(&host_id, &agent_id, seq))
     }
 
     pub fn send_prompt(&self, host_id: String, agent_id: String, prompt: String) {
@@ -104,7 +100,7 @@ impl OrbitMobileCore {
             &agent_id,
             &prompt,
             display_prompt,
-            badges.into_iter().map(Into::into).collect(),
+            ffi_vec(badges),
         );
     }
 
@@ -122,7 +118,7 @@ impl OrbitMobileCore {
             &agent_id,
             &prompt,
             display_prompt,
-            badges.into_iter().map(Into::into).collect(),
+            ffi_vec(badges),
             queue_id,
         )
     }
@@ -154,7 +150,7 @@ impl OrbitMobileCore {
     ) -> Result<String, FfiOrbitError> {
         self.inner
             .upgrade_host_daemon_over_wire_blocking(&host_id, target_version)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(ffi_err)
     }
 
     pub fn interrupt_agent(&self, host_id: String, agent_id: String) {
@@ -226,11 +222,7 @@ impl OrbitMobileCore {
     }
 
     pub fn list_synced_composer_drafts(&self, host_id: String) -> Vec<FfiComposerDraftState> {
-        self.inner
-            .list_synced_composer_drafts(&host_id)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(self.inner.list_synced_composer_drafts(&host_id))
     }
 
     pub fn set_agent_fast_mode(&self, host_id: String, agent_id: String, fast_mode: bool) {
@@ -307,12 +299,10 @@ impl OrbitMobileCore {
         mime_type: Option<String>,
         bytes: Vec<u8>,
     ) -> Result<FfiStagedAttachment, FfiOrbitError> {
-        self.inner
-            .stage_attachment(&host_id, &filename, mime_type.as_deref(), bytes)
-            .map(Into::into)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+        ffi_res(
+            self.inner
+                .stage_attachment(&host_id, &filename, mime_type.as_deref(), bytes),
+        )
     }
 
     pub fn start_terminal(&self, host_id: String, cwd: String, cols: u16, rows: u16) {
@@ -355,10 +345,12 @@ impl OrbitMobileCore {
         to_before_seq: u64,
         restore_files: bool,
     ) -> Result<FfiRewindAgentResult, FfiOrbitError> {
-        self.inner
-            .rewind_agent_blocking(&host_id, &agent_id, to_before_seq, restore_files)
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.rewind_agent_blocking(
+            &host_id,
+            &agent_id,
+            to_before_seq,
+            restore_files,
+        ))
     }
 
     pub fn read_workspace_file(
@@ -367,50 +359,35 @@ impl OrbitMobileCore {
         cwd: String,
         path: String,
     ) -> Result<FfiWorkspaceFile, FfiOrbitError> {
-        self.inner
-            .read_workspace_file_blocking(&host_id, &cwd, &path)
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.read_workspace_file_blocking(&host_id, &cwd, &path))
     }
 
     pub fn write_workspace_file(
         &self,
         req: FfiWriteWorkspaceFileRequest,
     ) -> Result<FfiWorkspaceFileWriteResult, FfiOrbitError> {
-        self.inner
-            .write_workspace_file_blocking(req.into())
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.write_workspace_file_blocking(req.into()))
     }
 
     pub fn create_workspace_entry(
         &self,
         req: FfiCreateWorkspaceEntryRequest,
     ) -> Result<FfiWorkspaceEntryMutationResult, FfiOrbitError> {
-        self.inner
-            .create_workspace_entry_blocking(req.into())
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.create_workspace_entry_blocking(req.into()))
     }
 
     pub fn rename_workspace_entry(
         &self,
         req: FfiRenameWorkspaceEntryRequest,
     ) -> Result<FfiWorkspaceEntryMutationResult, FfiOrbitError> {
-        self.inner
-            .rename_workspace_entry_blocking(req.into())
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.rename_workspace_entry_blocking(req.into()))
     }
 
     pub fn delete_workspace_entry(
         &self,
         req: FfiDeleteWorkspaceEntryRequest,
     ) -> Result<FfiWorkspaceEntryMutationResult, FfiOrbitError> {
-        self.inner
-            .delete_workspace_entry_blocking(req.into())
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        ffi_res(self.inner.delete_workspace_entry_blocking(req.into()))
     }
 
     pub fn build_side_question_context(
@@ -457,11 +434,9 @@ impl OrbitMobileCore {
                     force_fresh_fork: req.force_fresh_fork,
                     entry_id: req.entry_id,
                 },
-                move |ev| {
-                    listener.on_side_question_event(ev.into());
-                },
+                move |ev| listener.on_side_question_event(ev.into()),
             )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(ffi_err)
     }
 
     pub fn cancel_side_question(
@@ -471,21 +446,13 @@ impl OrbitMobileCore {
     ) -> Result<(), FfiOrbitError> {
         self.inner
             .cancel_side_question_blocking(&host_id, &request_id)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(ffi_err)
     }
 
     pub fn warm_side_session_json(&self, req_json: String) -> Result<String, FfiOrbitError> {
-        let req: orbit_client_core::app_core::WarmSideSessionRequest =
-            serde_json::from_str(&req_json).map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })?;
-        let res = self
-            .inner
-            .warm_side_session_blocking(req)
-            .map_err(|detail| FfiOrbitError::Core { detail })?;
-        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core {
-            detail: e.to_string(),
-        })
+        let req = ffi_from_json!(&req_json, orbit_client_core::app_core::WarmSideSessionRequest)?;
+        let res = self.inner.warm_side_session_blocking(req).map_err(ffi_err)?;
+        ffi_to_json!(res)
     }
 
     pub fn get_side_question_thread_json(
@@ -494,16 +461,11 @@ impl OrbitMobileCore {
         agent_id: Option<String>,
         cwd: String,
     ) -> Result<Option<String>, FfiOrbitError> {
-        let res = self
-            .inner
+        self.inner
             .get_side_question_thread_blocking(&host_id, agent_id, cwd)
-            .map_err(|detail| FfiOrbitError::Core { detail })?;
-        res.map(|t| {
-            serde_json::to_string(&t).map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
-        })
-        .transpose()
+            .map_err(ffi_err)?
+            .map(|t| ffi_to_json!(t))
+            .transpose()
     }
 
     pub fn reset_side_question_thread(
@@ -515,24 +477,22 @@ impl OrbitMobileCore {
     ) -> Result<(), FfiOrbitError> {
         self.inner
             .reset_side_question_thread_blocking(&host_id, agent_id, cwd, clear_history)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(ffi_err)
     }
 
     pub fn promote_side_question_to_session_json(
         &self,
         req_json: String,
     ) -> Result<String, FfiOrbitError> {
-        let req: orbit_client_core::app_core::PromoteSideQuestionRequest =
-            serde_json::from_str(&req_json).map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })?;
+        let req = ffi_from_json!(
+            &req_json,
+            orbit_client_core::app_core::PromoteSideQuestionRequest
+        )?;
         let res = self
             .inner
             .promote_side_question_to_session_blocking(req)
-            .map_err(|detail| FfiOrbitError::Core { detail })?;
-        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core {
-            detail: e.to_string(),
-        })
+            .map_err(ffi_err)?;
+        ffi_to_json!(res)
     }
 
     pub fn on_app_foreground(&self) {

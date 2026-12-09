@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { AlertCircle, Check, ChevronDown, ChevronRight } from "lucide-react";
+import { useTransientCopied } from "@/components/side-panel/side-panel-primitives";
 import { Button } from "@/components/ui/button";
 import {
   Field,
@@ -24,7 +25,7 @@ import {
 import { useI18n } from "@/lib/i18n";
 import { modSymbol } from "@/lib/keybindings";
 import type { FimConfig, FimMode } from "@/lib/orbit-ipc";
-import { cn } from "@/lib/utils";
+import { cn, errorMessage as formatError } from "@/lib/utils";
 
 export interface FimSettingsPopoverProps {
   config: FimConfig;
@@ -97,18 +98,9 @@ export const FimSettingsPopover = memo(function FimSettingsPopover({
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<FimConfigDraft>(() => configToDraft(config));
   const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState(false);
+  const { copied: savedNotice, triggerCopied: triggerSavedNotice } = useTransientCopied(1400);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const savedTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (savedTimerRef.current !== null) {
-        window.clearTimeout(savedTimerRef.current);
-      }
-    };
-  }, []);
 
   useEffect(() => {
     setDraft(configToDraft(config));
@@ -121,7 +113,6 @@ export const FimSettingsPopover = memo(function FimSettingsPopover({
       if (nextOpen) {
         setDraft(configToDraft(config));
         setErrorMessage(null);
-        setSavedNotice(false);
       } else {
         onReturnFocusToEditor?.();
       }
@@ -133,9 +124,7 @@ export const FimSettingsPopover = memo(function FimSettingsPopover({
     async (candidate: FimConfigDraft) => {
       const checked = validateFimConfigDraft(candidate);
       if (!checked.valid || !checked.normalized) {
-        if (checked.errorCode) {
-          setErrorMessage(t(validationErrorKey(checked.errorCode)));
-        }
+        if (checked.errorCode) setErrorMessage(t(validationErrorKey(checked.errorCode)));
         return false;
       }
 
@@ -144,23 +133,16 @@ export const FimSettingsPopover = memo(function FimSettingsPopover({
       try {
         const saved = await onSaveConfig(checked.normalized);
         setDraft(configToDraft(saved));
-        setSavedNotice(true);
-        if (savedTimerRef.current !== null) {
-          window.clearTimeout(savedTimerRef.current);
-        }
-        savedTimerRef.current = window.setTimeout(() => {
-          savedTimerRef.current = null;
-          setSavedNotice(false);
-        }, 1400);
+        triggerSavedNotice();
         return true;
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        setErrorMessage(formatError(err));
         return false;
       } finally {
         setSaving(false);
       }
     },
-    [onSaveConfig, t],
+    [onSaveConfig, t, triggerSavedNotice],
   );
 
   const handleModeSelect = useCallback(

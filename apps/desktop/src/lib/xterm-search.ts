@@ -1,3 +1,5 @@
+import { escapeRegExp } from "./utils.ts";
+
 export interface XtermBufferLineLike {
   readonly isWrapped?: boolean;
   translateToString(trimRight?: boolean, startColumn?: number, endColumn?: number): string;
@@ -60,10 +62,6 @@ export interface XtermSearchShortcutContext {
 }
 
 const DEFAULT_MAX_MATCHES = 2000;
-
-function escapeRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 /**
  * Pure, zero-dependency xterm buffer search engine.

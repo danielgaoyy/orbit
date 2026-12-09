@@ -28,7 +28,7 @@ import {
   type GitConflictResolution,
   type GitRebaseStatus,
 } from "@/lib/orbit-ipc";
-import { cn } from "@/lib/utils";
+import { cn, errorMessage } from "@/lib/utils";
 import { orbitActions } from "@/state/orbit-store";
 
 interface GitConflictResolverProps {
@@ -40,10 +40,10 @@ interface GitConflictResolverProps {
   onStateChanged: () => Promise<void>;
 }
 
-function formatErrorDetail(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return raw.trim() || "Unknown error";
-}
+const CONFLICT_BTN_BASE =
+  "border-border inline-flex h-[20px] cursor-pointer items-center gap-1 rounded border px-1.5 text-[10.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45";
+const CONFLICT_BTN_OURS = `${CONFLICT_BTN_BASE} text-muted-foreground hover:border-emerald-500/35 hover:bg-emerald-500/[0.10] hover:text-emerald-700 dark:hover:text-emerald-300`;
+const CONFLICT_BTN_THEIRS = `${CONFLICT_BTN_BASE} text-muted-foreground hover:border-sky-500/35 hover:bg-sky-500/[0.10] hover:text-sky-700 dark:hover:text-sky-300`;
 
 export const GitConflictResolver = memo(function GitConflictResolver({
   hostId,
@@ -123,9 +123,7 @@ export const GitConflictResolver = memo(function GitConflictResolver({
             : t("review.conflictBlockResolvedToast", { remaining: res.remaining_blocks }),
         );
       } catch (err) {
-        orbitActions.showToast(
-          t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }),
-        );
+        orbitActions.showToast(t("review.gitActionFailedToast", { detail: errorMessage(err) }));
       } finally {
         setBusyKey(null);
       }
@@ -142,7 +140,7 @@ export const GitConflictResolver = memo(function GitConflictResolver({
       orbitActions.showToast(res.summary);
     } catch (err) {
       orbitActions.showToast(
-        t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }),
+        t("review.gitActionFailedToast", { detail: errorMessage(err) }),
       );
     } finally {
       setRebaseBusy(null);
@@ -201,10 +199,8 @@ export const GitConflictResolver = memo(function GitConflictResolver({
             <button
               type="button"
               disabled={Boolean(busyKey)}
-              onClick={() =>
-                void handleResolve(file, block.index, { strategy: "ours" }, blockKey)
-              }
-              className="border-border text-muted-foreground hover:border-emerald-500/35 hover:bg-emerald-500/[0.10] hover:text-emerald-700 dark:hover:text-emerald-300 inline-flex h-[20px] cursor-pointer items-center gap-1 rounded border px-1.5 text-[10.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
+              onClick={() => void handleResolve(file, block.index, { strategy: "ours" }, blockKey)}
+              className={CONFLICT_BTN_OURS}
             >
               {blockBusy && <Loader2 className="size-[10px] animate-spin" />}
               <span>{t("review.acceptOurs")}</span>
@@ -212,20 +208,16 @@ export const GitConflictResolver = memo(function GitConflictResolver({
             <button
               type="button"
               disabled={Boolean(busyKey)}
-              onClick={() =>
-                void handleResolve(file, block.index, { strategy: "theirs" }, blockKey)
-              }
-              className="border-border text-muted-foreground hover:border-sky-500/35 hover:bg-sky-500/[0.10] hover:text-sky-700 dark:hover:text-sky-300 inline-flex h-[20px] cursor-pointer items-center rounded border px-1.5 text-[10.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
+              onClick={() => void handleResolve(file, block.index, { strategy: "theirs" }, blockKey)}
+              className={CONFLICT_BTN_THEIRS}
             >
               {t("review.acceptTheirs")}
             </button>
             <button
               type="button"
               disabled={Boolean(busyKey)}
-              onClick={() =>
-                void handleResolve(file, block.index, { strategy: "both" }, blockKey)
-              }
-              className="border-border text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[20px] cursor-pointer items-center rounded border px-1.5 text-[10.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
+              onClick={() => void handleResolve(file, block.index, { strategy: "both" }, blockKey)}
+              className={cn(CONFLICT_BTN_BASE, "text-muted-foreground hover:bg-accent hover:text-foreground")}
             >
               {t("review.acceptBoth")}
             </button>
@@ -236,19 +228,12 @@ export const GitConflictResolver = memo(function GitConflictResolver({
                 setEditingBlock(
                   isEditing
                     ? null
-                    : {
-                        key: blockKey,
-                        path: file.path,
-                        blockIndex: block.index,
-                        draft: defaultManualResolutionText(block),
-                      },
+                    : { key: blockKey, path: file.path, blockIndex: block.index, draft: defaultManualResolutionText(block) },
                 )
               }
               className={cn(
-                "border-border inline-flex h-[20px] cursor-pointer items-center gap-1 rounded border px-1.5 text-[10.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45",
-                isEditing
-                  ? "bg-accent text-foreground"
-                  : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                CONFLICT_BTN_BASE,
+                isEditing ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
               )}
             >
               <Edit3 className="size-[10px]" />
@@ -500,10 +485,8 @@ export const GitConflictResolver = memo(function GitConflictResolver({
                     <button
                       type="button"
                       disabled={Boolean(busyKey)}
-                      onClick={() =>
-                        void handleResolve(file, null, { strategy: "ours" }, file.path)
-                      }
-                      className="border-border text-muted-foreground hover:border-emerald-500/35 hover:bg-emerald-500/[0.10] hover:text-emerald-700 dark:hover:text-emerald-300 inline-flex h-[20px] cursor-pointer items-center gap-1 rounded border px-1.5 text-[10.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
+                      onClick={() => void handleResolve(file, null, { strategy: "ours" }, file.path)}
+                      className={CONFLICT_BTN_OURS}
                     >
                       {fileBusy && <Loader2 className="size-[10px] animate-spin" />}
                       <span>{t("review.acceptAllOurs")}</span>
@@ -511,10 +494,8 @@ export const GitConflictResolver = memo(function GitConflictResolver({
                     <button
                       type="button"
                       disabled={Boolean(busyKey)}
-                      onClick={() =>
-                        void handleResolve(file, null, { strategy: "theirs" }, file.path)
-                      }
-                      className="border-border text-muted-foreground hover:border-sky-500/35 hover:bg-sky-500/[0.10] hover:text-sky-700 dark:hover:text-sky-300 inline-flex h-[20px] cursor-pointer items-center rounded border px-1.5 text-[10.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
+                      onClick={() => void handleResolve(file, null, { strategy: "theirs" }, file.path)}
+                      className={CONFLICT_BTN_THEIRS}
                     >
                       {t("review.acceptAllTheirs")}
                     </button>
@@ -522,10 +503,8 @@ export const GitConflictResolver = memo(function GitConflictResolver({
                       <button
                         type="button"
                         disabled={Boolean(busyKey)}
-                        onClick={() =>
-                          void handleResolve(file, null, { strategy: "both" }, file.path)
-                        }
-                        className="border-emerald-500/35 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300 inline-flex h-[20px] cursor-pointer items-center gap-1 rounded border px-1.5 text-[10.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
+                        onClick={() => void handleResolve(file, null, { strategy: "both" }, file.path)}
+                        className={cn(CONFLICT_BTN_BASE, "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300")}
                       >
                         <Check className="size-[10.5px]" />
                         <span>{t("review.markResolved")}</span>

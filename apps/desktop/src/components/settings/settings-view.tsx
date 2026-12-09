@@ -71,59 +71,28 @@ import {
 import { modSymbol } from "@/lib/keybindings";
 import { isMacDesktop, isWebRuntime } from "@/lib/orbit-ipc";
 import { isLocalHostCard } from "@/lib/projects";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
-const GeneralSection = lazy(() =>
-  import("./general-section").then((m) => ({ default: m.GeneralSection })),
-);
-const AppearanceSection = lazy(() =>
-  import("./appearance-section").then((m) => ({ default: m.AppearanceSection })),
-);
-const GitWorktreesSection = lazy(() =>
-  import("./git-worktrees-section").then((m) => ({ default: m.GitWorktreesSection })),
-);
-const ShortcutsSection = lazy(() =>
-  import("./shortcuts-section").then((m) => ({ default: m.ShortcutsSection })),
-);
-const NotificationsSection = lazy(() =>
-  import("./notifications-section").then((m) => ({ default: m.NotificationsSection })),
-);
-const CloudSyncSection = lazy(() =>
-  import("./cloud-sync-section").then((m) => ({ default: m.CloudSyncSection })),
-);
-const HostsFleetSection = lazy(() =>
-  import("./hosts-fleet-section").then((m) => ({ default: m.HostsFleetSection })),
-);
-const HostAgentsSection = lazy(() =>
-  import("./host-agents-section").then((m) => ({ default: m.HostAgentsSection })),
-);
-const HostGuardianSection = lazy(() =>
-  import("./host-guardian-section").then((m) => ({ default: m.HostGuardianSection })),
-);
-const InstructionsMemorySection = lazy(() =>
-  import("./instructions-memory-section").then((m) => ({
-    default: m.InstructionsMemorySection,
-  })),
-);
-const HostVoiceSection = lazy(() =>
-  import("./host-voice-section").then((m) => ({ default: m.HostVoiceSection })),
-);
-const HostUsageSection = lazy(() =>
-  import("./host-usage-section").then((m) => ({ default: m.HostUsageSection })),
-);
-const McpSection = lazy(() =>
-  import("./mcp-tools-section").then((m) => ({ default: m.McpSection })),
-);
-const HooksSection = lazy(() =>
-  import("./mcp-tools-section").then((m) => ({ default: m.HooksSection })),
-);
-const SkillsPluginsSection = lazy(() =>
-  import("./skills-plugins-section").then((m) => ({ default: m.SkillsPluginsSection })),
-);
-const HostImChannelsSection = lazy(() =>
-  import("./host-im-channels-section").then((m) => ({ default: m.HostImChannelsSection })),
-);
+const lazySection = <T extends React.ComponentType<any>>(load: () => Promise<T>) =>
+  lazy(() => load().then((c) => ({ default: c })));
+
+const GeneralSection = lazySection(() => import("./general-section").then((m) => m.GeneralSection));
+const AppearanceSection = lazySection(() => import("./appearance-section").then((m) => m.AppearanceSection));
+const GitWorktreesSection = lazySection(() => import("./git-worktrees-section").then((m) => m.GitWorktreesSection));
+const ShortcutsSection = lazySection(() => import("./shortcuts-section").then((m) => m.ShortcutsSection));
+const NotificationsSection = lazySection(() => import("./notifications-section").then((m) => m.NotificationsSection));
+const CloudSyncSection = lazySection(() => import("./cloud-sync-section").then((m) => m.CloudSyncSection));
+const HostsFleetSection = lazySection(() => import("./hosts-fleet-section").then((m) => m.HostsFleetSection));
+const HostAgentsSection = lazySection(() => import("./host-agents-section").then((m) => m.HostAgentsSection));
+const HostGuardianSection = lazySection(() => import("./host-guardian-section").then((m) => m.HostGuardianSection));
+const InstructionsMemorySection = lazySection(() => import("./instructions-memory-section").then((m) => m.InstructionsMemorySection));
+const HostVoiceSection = lazySection(() => import("./host-voice-section").then((m) => m.HostVoiceSection));
+const HostUsageSection = lazySection(() => import("./host-usage-section").then((m) => m.HostUsageSection));
+const McpSection = lazySection(() => import("./mcp-tools-section").then((m) => m.McpSection));
+const HooksSection = lazySection(() => import("./mcp-tools-section").then((m) => m.HooksSection));
+const SkillsPluginsSection = lazySection(() => import("./skills-plugins-section").then((m) => m.SkillsPluginsSection));
+const HostImChannelsSection = lazySection(() => import("./host-im-channels-section").then((m) => m.HostImChannelsSection));
 
 function SettingsSectionFallback() {
   return (
@@ -605,7 +574,7 @@ function revealSetting(canvas: HTMLElement, id: string) {
     frame = window.requestAnimationFrame(() => {
       if (!target.isConnected) return;
       target.scrollIntoView({
-        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+        behavior: prefersReducedMotion() ? "instant" : "smooth",
         block: "center",
       });
       highlighted = target;

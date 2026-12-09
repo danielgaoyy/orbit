@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowLeftRight,
@@ -41,10 +41,13 @@ import {
 } from "@/lib/workspace-navigation";
 import { buildRunningParentThreadKeys } from "@/components/sidebar/sidebar-model";
 import { useWorkspaceMotion } from "@/components/layout/workspace-motion";
-import {
-  DirectorySignalGlyph,
-  WorkspaceSessionDirectoryContent,
-} from "@/components/layout/workspace-session-directory";
+import { DirectorySignalGlyph } from "@/components/layout/directory-signal-glyph";
+
+const LazyWorkspaceSessionDirectoryContent = lazy(() =>
+  import("@/components/layout/workspace-session-directory").then((m) => ({
+    default: m.WorkspaceSessionDirectoryContent,
+  })),
+);
 import { usePersonalAgentBriefing } from "@/components/personal-agent/use-personal-agent-briefing";
 import {
   isDefaultPersonalAgentTitle,
@@ -922,11 +925,15 @@ export const TopBar = memo(function TopBar() {
                 collisionPadding={12}
                 className="floating-surface border-border-default w-[360px] overflow-hidden rounded-xl border p-0"
               >
-                <WorkspaceSessionDirectoryContent
-                  model={directoryModel}
-                  open={directoryOpen}
-                  onClose={() => setDirectoryOpen(false)}
-                />
+                {directoryOpen && (
+                  <Suspense fallback={null}>
+                    <LazyWorkspaceSessionDirectoryContent
+                      model={directoryModel}
+                      open={directoryOpen}
+                      onClose={() => setDirectoryOpen(false)}
+                    />
+                  </Suspense>
+                )}
               </PopoverContent>
             </Popover>
 

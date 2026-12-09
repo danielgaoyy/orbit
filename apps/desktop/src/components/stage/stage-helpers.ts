@@ -1,6 +1,11 @@
 import { useSyncExternalStore } from "react";
+import {
+  createSingletonClock,
+  recentRelativeClock,
+  slowRelativeClock,
+} from "../../lib/live-clock.ts";
 import { DEFAULT_LOCALE, translate, type OrbitLocale } from "../../lib/i18n/index.ts";
-import { extractInlineArtifactDirectives } from "../artifacts/mcp-app-bridge.ts";
+import { extractInlineArtifactDirectives } from "../artifacts/inline-artifact-directives.ts";
 import type {
   ArtifactSummary,
   DiffFileView,
@@ -12,6 +17,7 @@ import type {
   SessionInsightsView,
   StageTurnView,
   TimelineItemView,
+  ToolCallDetail,
   WorkSummaryResultView,
 } from "@/lib/orbit-ipc";
 import {
@@ -582,51 +588,9 @@ function stageDateFormatter(locale: OrbitLocale, style: keyof typeof dateStyles)
 
 // Shared singleton relative-time clocks (15s for recent < 1h, 60s for older >= 1h)
 const RECENT_CLOCK_THRESHOLD_MS = 3_600_000;
-export function createRelativeClock(intervalMs: number) {
-  const listeners = new Set<() => void>();
-  let now = Date.now();
-  let interval: number | null = null;
+export const createRelativeClock = createSingletonClock;
 
-  function tick() {
-    if (typeof document !== "undefined" && document.hidden) return;
-    now = Date.now();
-    for (const listener of listeners) listener();
-  }
-
-  function stop() {
-    if (interval !== null) window.clearInterval(interval);
-    interval = null;
-  }
-
-  function syncVisibility() {
-    if (typeof document !== "undefined" && document.hidden) {
-      stop();
-    } else if (interval === null) {
-      interval = window.setInterval(tick, intervalMs);
-      tick();
-    }
-  }
-
-  function subscribe(listener: () => void) {
-    listeners.add(listener);
-    if (listeners.size === 1 && typeof window !== "undefined") {
-      if (typeof document !== "undefined") document.addEventListener("visibilitychange", syncVisibility);
-      syncVisibility();
-    }
-    return () => {
-      listeners.delete(listener);
-      if (listeners.size === 0) {
-        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", syncVisibility);
-        stop();
-      }
-    };
-  }
-
-  return { subscribe, getSnapshot: () => now };
-}
-
-const relativeClock = createRelativeClock(15_000);
-const slowRelativeClock = createRelativeClock(60_000);
+const relativeClock = recentRelativeClock;
 
 export function useSharedRelativeNow(timestampMs: number): number {
   const clock = Date.now() - timestampMs < RECENT_CLOCK_THRESHOLD_MS ? relativeClock : slowRelativeClock;
@@ -1468,8 +1432,8 @@ export const SCROLL_FAST_LEADING_PX = 1800;
 export const SCROLL_TRAILING_PX = 1200;
 export const FAST_FLICK_PX_PER_SEC = 2200;
 export const MAX_OVERSCAN_ITEMS_PER_SIDE = 6;
-export const WARM_RESTING_CAP = 10;
-export const WARM_SCROLLING_CAP = 14;
+export const WARM_RESTING_CAP = 4;
+export const WARM_SCROLLING_CAP = 8;
 export const IDLE_PREWARM_BATCH = 2;
 
 function spanCharLen(spans: InlineSpanView[]): number {
@@ -1616,8 +1580,12 @@ export type SafeBatchDecisionCandidate =
       readonly targetHostId?: string;
       readonly targetAgentId?: string;
       readonly requestId?: string;
+      readonly title?: string;
+      readonly detail?: ToolCallDetail | null;
       readonly allowedDecisions?: readonly string[];
       readonly guardianAssessment?: GuardianAssessment | null;
+      readonly humanOnly?: boolean;
+      readonly batchEligible?: boolean;
       readonly isPlanApproval?: boolean;
       readonly planApproval?: unknown;
     }
@@ -1627,6 +1595,66 @@ export type SafeBatchDecisionCandidate =
       readonly targetAgentId?: string;
       readonly requestId?: string;
     };
+
+const FAIL_CLOSED_GUARDIAN_SIGNALS = new Set([
+  "fail_closed",
+  "pre_tool_use_hook_blocked",
+  "read_only_disabled",
+  "workspace_tests_disabled",
+  "llm_timeout",
+  "llm_malformed_json",
+  "llm_unavailable",
+  "llm_error",
+  "llm_provider_unavailable",
+  "llm_provider_unsupported",
+  "invalid_classifier_response",
+]);
+
+const DESTRUCTIVE_TOOL_OR_COMMAND_RE =
+  /\b(rm\b|rmdir\b|sudo\b|su\b|mkfs|dd\b|chmod\b|chown\b|killall\b|pkill\b|shutdown\b|reboot\b|git\s+(?:push\s+(?:--force|-f)|reset\s+--hard|clean\s+-[a-z]*f)|drop\s+(?:table|database)|truncate\s+table|delete\s+from|bash|sh\b|zsh\b|shell|exec|terminal|command)\b/i;
+
+/**
+ * Mirrors Rust `orbit_protocol::assessment_requires_human_only`: returns `true` whenever a
+ * Guardian assessment is High/Critical or represents a fail-closed / hook-blocked / fallback verdict.
+ */
+export function assessmentRequiresHumanOnly(
+  assessment: GuardianAssessment | null | undefined,
+): boolean {
+  if (!assessment) return false;
+  if (assessment.risk_level === "high" || assessment.risk_level === "critical") {
+    return true;
+  }
+  if (assessment.classifier_tier === "fail_closed") {
+    return true;
+  }
+  if (
+    assessment.classifier_tier === "heuristic_fallback" &&
+    assessment.decision === "require_human" &&
+    assessment.confidence <= 0
+  ) {
+    return true;
+  }
+  return (assessment.signals ?? []).some((s) => FAIL_CLOSED_GUARDIAN_SIGNALS.has(s));
+}
+
+function isUnassessedShellOrDestructivePermission(
+  item: Extract<SafeBatchDecisionCandidate, { kind: "permission" }>,
+): boolean {
+  const detail = item.detail;
+  if (detail?.kind === "shell") {
+    return true;
+  }
+  if (detail?.kind === "generic") {
+    const toolText = `${detail.tool_name ?? ""} ${detail.arguments_json ?? ""}`;
+    if (DESTRUCTIVE_TOOL_OR_COMMAND_RE.test(toolText)) {
+      return true;
+    }
+  }
+  if (item.title && DESTRUCTIVE_TOOL_OR_COMMAND_RE.test(item.title)) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Returns `true` strictly when a permission request explicitly permits a single-shot `"allow"`
@@ -1641,9 +1669,10 @@ export function permitsAllowDecision(allowedDecisions: readonly string[] | undef
 }
 
 /**
- * Pure selector returning strictly non-plan, non-question, non-`High`/non-`Critical` pending
- * permissions that explicitly permit `"allow"`. Mirrors daemon-side `ResolvePermissionsBatch`
- * safety invariants.
+ * Pure selector returning strictly non-plan, non-question, non-`human_only`, non-`High`/non-`Critical`,
+ * non-fail-closed pending permissions that explicitly permit `"allow"` and are never unassessed
+ * shell/destructive command gates. Mirrors Rust core's `batch_eligible` / `human_only` and
+ * daemon-side `ResolvePermissionsBatch` safety invariants.
  */
 export function selectSafeBatchPermissions<T extends SafeBatchDecisionCandidate>(
   queue: readonly T[],
@@ -1652,8 +1681,11 @@ export function selectSafeBatchPermissions<T extends SafeBatchDecisionCandidate>
   for (const item of queue) {
     if (item.kind !== "permission") continue;
     if (item.isPlanApproval || item.planApproval != null) continue;
-    const risk = item.guardianAssessment?.risk_level;
-    if (risk === "high" || risk === "critical") continue;
+    if (item.humanOnly === true || item.batchEligible === false) continue;
+    if (assessmentRequiresHumanOnly(item.guardianAssessment)) continue;
+    if (item.guardianAssessment == null && isUnassessedShellOrDestructivePermission(item)) {
+      continue;
+    }
     if (!permitsAllowDecision(item.allowedDecisions)) continue;
     out.push(item as Extract<T, { kind: "permission" }>);
   }

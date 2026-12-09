@@ -282,7 +282,7 @@ fn map_im_binding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImThreadBindi
 
 impl OrbitStore {
     pub fn list_im_channels(&self) -> Result<Vec<StoredImChannel>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {IM_CHANNEL_SELECT_COLS} FROM im_channels ORDER BY created_at_ms ASC, channel_id ASC"
         );
@@ -296,7 +296,7 @@ impl OrbitStore {
     }
 
     pub fn get_im_channel(&self, channel_id: &str) -> Result<Option<StoredImChannel>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!("SELECT {IM_CHANNEL_SELECT_COLS} FROM im_channels WHERE channel_id = ?1");
         conn.query_row(&sql, params![channel_id], map_im_channel_row)
             .optional()
@@ -454,7 +454,7 @@ impl OrbitStore {
         &self,
         channel_id: Option<&str>,
     ) -> Result<Vec<ImThreadBinding>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut out = Vec::new();
         if let Some(cid) = channel_id {
             let mut stmt = conn.prepare(
@@ -491,7 +491,7 @@ impl OrbitStore {
         external_chat_id: &str,
         external_thread_id: &str,
     ) -> Result<Option<ImThreadBinding>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "
             SELECT channel_id, external_chat_id, external_thread_id, agent_id, updated_at_ms
@@ -509,7 +509,7 @@ impl OrbitStore {
         &self,
         agent_id: &str,
     ) -> Result<Vec<ImThreadBinding>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "
             SELECT channel_id, external_chat_id, external_thread_id, agent_id, updated_at_ms

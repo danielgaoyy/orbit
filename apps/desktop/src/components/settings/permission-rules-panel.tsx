@@ -18,7 +18,7 @@ import {
   formatRelativeTimeLabel,
   useSharedRelativeNow,
 } from "@/components/stage/stage-helpers";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, type MessageKey } from "@/lib/i18n";
 import type {
   PermissionRuleDecision,
   PermissionRulePatternKind,
@@ -40,6 +40,27 @@ import {
   type PermissionRuleDraft,
   type PermissionRuleFilterTab,
 } from "./permission-rules-model";
+
+const TOOL_KIND_KEYS: Record<PermissionRuleToolKind, MessageKey> = {
+  shell: "permissionRules.toolShell",
+  file_write: "permissionRules.toolFileWrite",
+  file_read: "permissionRules.toolFileRead",
+  mcp_tool: "permissionRules.toolMcpTool",
+  network: "permissionRules.toolNetwork",
+  any: "permissionRules.toolAny",
+};
+const PATTERN_KIND_KEYS: Record<PermissionRulePatternKind, MessageKey> = {
+  command_prefix: "permissionRules.patternCommandPrefix",
+  exact_command: "permissionRules.patternExactCommand",
+  path_glob: "permissionRules.patternPathGlob",
+  tool_name: "permissionRules.patternToolName",
+};
+const PATTERN_PLACEHOLDER_KEYS: Record<PermissionRulePatternKind, MessageKey> = {
+  command_prefix: "permissionRules.patternPlaceholderCommand",
+  exact_command: "permissionRules.patternPlaceholderExact",
+  path_glob: "permissionRules.patternPlaceholderGlob",
+  tool_name: "permissionRules.patternPlaceholderTool",
+};
 
 const EMPTY_HOST_WORKSPACES: readonly { cwd: string; title: string }[] = Object.freeze([]);
 
@@ -142,24 +163,12 @@ export function PermissionRulesPanel({
   );
 
   const toolOptions = useMemo<SettingSelectOption<PermissionRuleToolKind>[]>(
-    () => [
-      { value: "shell", label: t("permissionRules.toolShell") },
-      { value: "file_write", label: t("permissionRules.toolFileWrite") },
-      { value: "file_read", label: t("permissionRules.toolFileRead") },
-      { value: "mcp_tool", label: t("permissionRules.toolMcpTool") },
-      { value: "network", label: t("permissionRules.toolNetwork") },
-      { value: "any", label: t("permissionRules.toolAny") },
-    ],
+    () => (Object.keys(TOOL_KIND_KEYS) as PermissionRuleToolKind[]).map((value) => ({ value, label: t(TOOL_KIND_KEYS[value]) })),
     [t],
   );
 
   const patternKindOptions = useMemo<SettingSelectOption<PermissionRulePatternKind>[]>(
-    () => [
-      { value: "command_prefix", label: t("permissionRules.patternCommandPrefix") },
-      { value: "exact_command", label: t("permissionRules.patternExactCommand") },
-      { value: "path_glob", label: t("permissionRules.patternPathGlob") },
-      { value: "tool_name", label: t("permissionRules.patternToolName") },
-    ],
+    () => (Object.keys(PATTERN_KIND_KEYS) as PermissionRulePatternKind[]).map((value) => ({ value, label: t(PATTERN_KIND_KEYS[value]) })),
     [t],
   );
 
@@ -178,48 +187,9 @@ export function PermissionRulesPanel({
     [t],
   );
 
-  const toolKindLabel = (kind: PermissionRuleToolKind): string => {
-    switch (kind) {
-      case "shell":
-        return t("permissionRules.toolShell");
-      case "file_write":
-        return t("permissionRules.toolFileWrite");
-      case "file_read":
-        return t("permissionRules.toolFileRead");
-      case "mcp_tool":
-        return t("permissionRules.toolMcpTool");
-      case "network":
-        return t("permissionRules.toolNetwork");
-      case "any":
-        return t("permissionRules.toolAny");
-    }
-  };
-
-  const patternKindLabel = (kind: PermissionRulePatternKind): string => {
-    switch (kind) {
-      case "command_prefix":
-        return t("permissionRules.patternCommandPrefix");
-      case "exact_command":
-        return t("permissionRules.patternExactCommand");
-      case "path_glob":
-        return t("permissionRules.patternPathGlob");
-      case "tool_name":
-        return t("permissionRules.patternToolName");
-    }
-  };
-
-  const patternPlaceholder = (): string => {
-    switch (draft.patternKind) {
-      case "command_prefix":
-        return t("permissionRules.patternPlaceholderCommand");
-      case "exact_command":
-        return t("permissionRules.patternPlaceholderExact");
-      case "path_glob":
-        return t("permissionRules.patternPlaceholderGlob");
-      case "tool_name":
-        return t("permissionRules.patternPlaceholderTool");
-    }
-  };
+  const toolKindLabel = (kind: PermissionRuleToolKind) => t(TOOL_KIND_KEYS[kind]);
+  const patternKindLabel = (kind: PermissionRulePatternKind) => t(PATTERN_KIND_KEYS[kind]);
+  const patternPlaceholder = () => t(PATTERN_PLACEHOLDER_KEYS[draft.patternKind]);
 
   const formatMatchCount = (count: number): string => {
     if (count <= 0) return t("permissionRules.matchCountZero");

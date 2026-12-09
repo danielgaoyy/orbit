@@ -1,0 +1,2508 @@
+//! Host in-memory state, timeline/stage caches, pending RPC maps, and cache bounds.
+
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CachedMeshToken {
+    pub(super) token_id: String,
+    pub(super) secret: String,
+    pub(super) updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingTerminalSlotBind {
+    pub(super) request_id: Uuid,
+    pub(super) bind_gen: u64,
+    /// True when the caller explicitly pinned the slot via `start_terminal_slot`.
+    /// If a legacy daemon replies with `attached_slot != expected_slot`, we keep the barrier
+    /// active on `expected_slot`, suppress the daemon's auto-allocated temporary slot, and
+    /// immediately rebind the new `terminal_id` onto `expected_slot` via `AttachTerminal`
+    /// before releasing buffered input.
+    pub(super) explicit_slot: bool,
+    /// Expected `terminal_id` once a legacy-daemon slot-mismatch rebind `AttachTerminal` is in flight.
+    pub(super) expected_terminal_id: Option<String>,
+    /// Bounded rebind retry counter (max 1 attempt to prevent infinite loops).
+    pub(super) rebind_attempts: u8,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingTerminalSlotAttach {
+    pub(super) request_id: Uuid,
+    pub(super) attach_gen: u64,
+    pub(super) terminal_id: String,
+    pub(super) silent: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct StoredGitDiff {
+    pub(super) raw_cwd: String,
+    pub(super) unified_diff: String,
+    pub(super) diff_revision: u64,
+    pub(super) source_req_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingGitDiffRequest {
+    pub(super) norm_cwd: String,
+    pub(super) raw_cwd: String,
+    pub(super) path: Option<String>,
+    pub(super) staged: bool,
+    pub(super) req_seq: u64,
+    pub(super) status_seq_at_dispatch: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RemainingGitStatusPath {
+    pub(super) norm_path: String,
+    pub(super) staged: bool,
+    pub(super) is_dir_summary: bool,
+}
+
+pub(super) const COMPOSER_DRAFT_SYNC_INTERVAL_MS: u64 = 80;
+pub(super) const COMPOSER_DRAFT_LARGE_PASTE_BYTES: usize = 4_096;
+pub(super) const COMPOSER_DRAFT_LARGE_INTERVAL_MS: u64 = 250;
+pub(super) const PENDING_CONFIG_GUARD_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingComposerDraftSend {
+    pub(super) scope_key: String,
+    pub(super) text: String,
+    pub(super) config: Option<orbit_protocol::ComposerDraftConfig>,
+    pub(super) updated_at_ms: i64,
+    pub(super) due_at: std::time::Instant,
+}
+
+#[derive(Default)]
+pub(super) struct ComposerDraftCoalescer {
+    pub(super) pending: Mutex<HashMap<(String, String), PendingComposerDraftSend>>,
+    pub(super) notify: tokio::sync::Notify,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AgentConfigFieldsSnapshot {
+    pub(super) provider: ProviderKind,
+    pub(super) acp_agent_id: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<ReasoningEffort>,
+    pub(super) fast_mode: bool,
+    pub(super) mode: SessionMode,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingAgentConfigGuard {
+    pub(super) req_id: Uuid,
+    pub(super) set_at: std::time::Instant,
+    pub(super) prev: AgentConfigFieldsSnapshot,
+    pub(super) provider: Option<ProviderKind>,
+    pub(super) acp_agent_id: Option<Option<String>>,
+    pub(super) model: Option<Option<String>>,
+    pub(super) effort: Option<Option<ReasoningEffort>>,
+    pub(super) fast_mode: Option<bool>,
+    pub(super) mode: Option<SessionMode>,
+}
+
+impl PendingAgentConfigGuard {
+    pub(super) fn matches_agent(&self, ag: &AgentSummary) -> bool {
+        if let Some(p) = self.provider
+            && ag.provider != p
+        {
+            return false;
+        }
+        if let Some(ref acp) = self.acp_agent_id
+            && &ag.acp_agent_id != acp
+        {
+            return false;
+        }
+        if let Some(ref m) = self.model
+            && &ag.model != m
+        {
+            return false;
+        }
+        if let Some(e) = self.effort
+            && ag.effort != e
+        {
+            return false;
+        }
+        if let Some(fm) = self.fast_mode
+            && ag.fast_mode != fm
+        {
+            return false;
+        }
+        if let Some(ref md) = self.mode
+            && &ag.mode != md
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn apply_overlay(&self, ag: &mut AgentSummary) {
+        if let Some(p) = self.provider {
+            ag.provider = p;
+        }
+        if let Some(ref acp) = self.acp_agent_id {
+            ag.acp_agent_id = acp.clone();
+        }
+        if let Some(ref m) = self.model {
+            ag.model = m.clone();
+        }
+        if let Some(e) = self.effort {
+            ag.effort = e;
+        }
+        if let Some(fm) = self.fast_mode {
+            ag.fast_mode = fm;
+        }
+        if let Some(ref md) = self.mode {
+            ag.mode = md.clone();
+        }
+    }
+
+    pub(super) fn restore_prev(&self, ag: &mut AgentSummary) {
+        ag.provider = self.prev.provider;
+        ag.acp_agent_id = self.prev.acp_agent_id.clone();
+        ag.model = self.prev.model.clone();
+        ag.effort = self.prev.effort;
+        ag.fast_mode = self.prev.fast_mode;
+        ag.mode = self.prev.mode.clone();
+    }
+
+    pub(super) fn merge_with(&mut self, next: PendingAgentConfigGuard) {
+        self.req_id = next.req_id;
+        self.set_at = next.set_at;
+        if let Some(p) = next.provider {
+            if self.provider.is_none() {
+                self.prev.provider = next.prev.provider;
+            }
+            self.provider = Some(p);
+        }
+        if let Some(acp) = next.acp_agent_id {
+            if self.acp_agent_id.is_none() {
+                self.prev.acp_agent_id = next.prev.acp_agent_id;
+            }
+            self.acp_agent_id = Some(acp);
+        }
+        if let Some(m) = next.model {
+            if self.model.is_none() {
+                self.prev.model = next.prev.model;
+            }
+            self.model = Some(m);
+        }
+        if let Some(e) = next.effort {
+            if self.effort.is_none() {
+                self.prev.effort = next.prev.effort;
+            }
+            self.effort = Some(e);
+        }
+        if let Some(fm) = next.fast_mode {
+            if self.fast_mode.is_none() {
+                self.prev.fast_mode = next.prev.fast_mode;
+            }
+            self.fast_mode = Some(fm);
+        }
+        if let Some(md) = next.mode {
+            if self.mode.is_none() {
+                self.prev.mode = next.prev.mode;
+            }
+            self.mode = Some(md);
+        }
+    }
+}
+
+pub(super) fn upsert_pending_config_guard(
+    guards: &mut HashMap<String, PendingAgentConfigGuard>,
+    agent_id: &str,
+    next: PendingAgentConfigGuard,
+) {
+    if let Some(existing) = guards.get_mut(agent_id)
+        && existing.set_at.elapsed() < PENDING_CONFIG_GUARD_TTL
+    {
+        existing.merge_with(next);
+    } else {
+        guards.insert(agent_id.to_string(), next);
+    }
+}
+
+pub(super) fn reset_host_composer_draft_session_state(h: &mut HostMemoryState) {
+    h.composer_draft_sync_supported = false;
+    h.supports_rich_side_sessions = false;
+    h.last_sent_composer_draft.clear();
+    // Reset cached revision watermarks while keeping scopes in `synced_composer_drafts` so the
+    // reconnect `ComposerDraftsSnapshot` still diffs removed scopes AND post-restart daemon
+    // revisions starting from 1 are never rejected as stale.
+    for draft in h.synced_composer_drafts.values_mut() {
+        draft.revision = 0;
+    }
+}
+
+pub(super) struct PendingSideQuestionStream {
+    pub(super) tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>,
+    pub(super) accumulated: String,
+    pub(super) last_blocks_at: Option<Instant>,
+}
+
+impl PendingSideQuestionStream {
+    pub(super) fn new(tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>) -> Self {
+        Self {
+            tx,
+            accumulated: String::new(),
+            last_blocks_at: None,
+        }
+    }
+
+    pub(super) fn push_text_delta(&mut self, request_id: &str, text_delta: String) {
+        self.accumulated.push_str(&text_delta);
+        let _ = self.tx.send(SideQuestionStreamEvent::Delta {
+            request_id: request_id.to_string(),
+            text_delta,
+        });
+        let should_parse = self
+            .last_blocks_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(85));
+        if should_parse && !self.accumulated.trim().is_empty() {
+            self.last_blocks_at = Some(Instant::now());
+            let blocks = parse_markdown_blocks(&self.accumulated, true);
+            if !blocks.is_empty() {
+                let _ = self.tx.send(SideQuestionStreamEvent::Blocks {
+                    request_id: request_id.to_string(),
+                    blocks,
+                });
+            }
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        request_id: &str,
+        full_text: String,
+        error: Option<String>,
+        cancelled: bool,
+        usage: Option<orbit_protocol::SideQuestionUsage>,
+    ) {
+        let effective_text = if full_text.is_empty() {
+            self.accumulated
+        } else {
+            full_text
+        };
+        let blocks = if effective_text.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_markdown_blocks(&effective_text, false)
+        };
+        let _ = self.tx.send(SideQuestionStreamEvent::Done {
+            request_id: request_id.to_string(),
+            full_text: effective_text,
+            error,
+            cancelled,
+            usage,
+            blocks,
+        });
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RawFileReadResponse {
+    pub(super) resolved_path: String,
+    pub(super) content_kind: String,
+    pub(super) mime_type: Option<String>,
+    pub(super) content: String,
+    pub(super) size_bytes: u64,
+    pub(super) truncated: bool,
+    pub(super) etag: Option<String>,
+    pub(super) mtime_unix_ms: Option<i64>,
+    pub(super) writable: bool,
+    pub(super) line_ending: Option<String>,
+    pub(super) offset_bytes: u64,
+    pub(super) next_offset_bytes: u64,
+    pub(super) etag_mismatch: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AttachmentStageAck {
+    pub(super) completed: bool,
+    pub(super) path: Option<String>,
+    pub(super) filename: Option<String>,
+    pub(super) size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct StageDirtyState {
+    pub(super) dirty_from_event_idx: Option<usize>,
+    pub(super) force_full: bool,
+    pub(super) meta_dirty: bool,
+    pub(super) aux_dirty: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedAgentStage {
+    pub(super) rendered_by_event: Vec<Option<Arc<TimelineItemView>>>,
+    /// Immutable reuse fingerprints `(seq, payload_kind_tag, payload_len)` parallel to `rendered_by_event`.
+    /// Entries with `seq == 0` are never reused across full rebuilds.
+    pub(super) event_reuse_keys: Vec<(u64, u8, usize)>,
+    pub(super) items: Vec<Arc<TimelineItemView>>,
+    pub(super) event_to_item_idx: Vec<usize>,
+    pub(super) turns: Vec<Arc<StageTurnView>>,
+    pub(super) turn_item_starts: Vec<usize>,
+    pub(super) pending_permissions: Arc<Vec<TimelineItemView>>,
+    pub(super) pending_questions: Arc<Vec<TimelineItemView>>,
+    pub(super) pending_plan_approval: Arc<Option<crate::stage::PendingPlanApprovalView>>,
+    pub(super) session_turn_diffs: Arc<Vec<DiffFileView>>,
+    pub(super) insights: Arc<SessionInsightsView>,
+    pub(super) stage_revision: u64,
+    pub(super) aux_revision: u64,
+    pub(super) last_reset_revision: u64,
+    pub(super) history_floor_revision: u64,
+    pub(super) tail_content_revision: u64,
+    pub(super) delta_history: VecDeque<(u64, usize)>,
+    pub(super) latest_seq: u64,
+    /// Snapshot `stage_input_epoch` from which this stage was projected.
+    /// Used to guarantee monotonic forward progress under concurrent streaming deltas.
+    pub(super) built_epoch: u64,
+}
+
+#[derive(Default)]
+pub(super) struct StageMarkdownCaches {
+    pub(super) settled: crate::viewmodel::SettledMarkdownCache,
+    pub(super) streaming: crate::viewmodel::StreamingMarkdownCache,
+}
+
+pub(super) type PendingArtifactListEntry = (
+    bool,
+    tokio::sync::oneshot::Sender<Result<Vec<ArtifactSummary>, String>>,
+);
+
+pub(super) type PendingManagedSkillsListEntry = (
+    Option<String>,
+    tokio::sync::oneshot::Sender<Result<Vec<ManagedSkillRecord>, String>>,
+);
+
+pub(super) const MAX_PREVIEW_TUNNEL_QUEUED_FRAMES: usize = 64;
+pub(super) const MAX_PREVIEW_TUNNEL_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PREVIEW_TUNNEL_INBOUND_FRAME_BYTES: usize = 512 * 1024;
+pub(super) const PREVIEW_TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) struct AbortPreviewTaskOnDrop(pub(super) tokio::task::AbortHandle);
+
+impl Drop for AbortPreviewTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) struct ClientQueuedPreviewBytes {
+    pub(super) data: Vec<u8>,
+    pub(super) len: usize,
+    pub(super) queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for ClientQueuedPreviewBytes {
+    fn drop(&mut self) {
+        let mut cur = self.queued_bytes.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(self.len);
+            match self.queued_bytes.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+pub(super) struct PreviewTunnelSink {
+    pub(super) tx: tokio::sync::mpsc::Sender<ClientQueuedPreviewBytes>,
+    pub(super) queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+pub(super) struct TrackedPreviewConnection {
+    pub(super) request_id: Uuid,
+    pub(super) abort_handle: tokio::task::AbortHandle,
+}
+
+#[derive(Default)]
+pub(super) struct PreviewListenerConnections {
+    pub(super) closed: bool,
+    pub(super) conns: HashMap<Uuid, TrackedPreviewConnection>,
+}
+
+pub(super) struct ActivePreviewListener {
+    pub(super) session_gen: u64,
+    pub(super) target_port: u16,
+    pub(super) proxy_host: Option<String>,
+    pub(super) local_port: u16,
+    pub(super) local_url: String,
+    pub(super) session: HostSessionHandle,
+    pub(super) runtime: tokio::runtime::Handle,
+    pub(super) connections: Arc<std::sync::Mutex<PreviewListenerConnections>>,
+    pub(super) task: tokio::task::AbortHandle,
+}
+
+impl ActivePreviewListener {
+    pub(super) fn shutdown_connections(&self) -> Vec<(Uuid, Uuid)> {
+        self.task.abort();
+        let mut closed = Vec::new();
+        if let Ok(mut guard) = self.connections.lock() {
+            guard.closed = true;
+            for (tunnel_id, entry) in guard.conns.drain() {
+                entry.abort_handle.abort();
+                closed.push((entry.request_id, tunnel_id));
+            }
+        }
+        closed
+    }
+
+    pub(super) fn notify_remote_close(&self, tunnel_ids: Vec<Uuid>, reason: &'static str) {
+        if tunnel_ids.is_empty() {
+            return;
+        }
+        let session = self.session.clone();
+        self.runtime.spawn(async move {
+            for tunnel_id in tunnel_ids {
+                let _ = session
+                    .send_wire(WireMessage::PreviewTunnelClose {
+                        tunnel_id,
+                        reason: Some(reason.to_string()),
+                    })
+                    .await;
+            }
+        });
+    }
+}
+
+impl Drop for ActivePreviewListener {
+    fn drop(&mut self) {
+        let closed = self.shutdown_connections();
+        let tunnel_ids: Vec<Uuid> = closed.into_iter().map(|(_, tid)| tid).collect();
+        self.notify_remote_close(tunnel_ids, "listener_closed");
+    }
+}
+
+pub(super) struct GitMutationAck {
+    pub(super) outcome: GitMutationOutcome,
+    pub(super) status_refreshed: bool,
+    pub(super) origin_cwd_rebound: bool,
+    pub(super) reverify_pending: bool,
+}
+
+pub(super) struct PendingGitMutation {
+    pub(super) tx: tokio::sync::oneshot::Sender<Result<GitMutationAck, String>>,
+    pub(super) origin_norm_cwd: String,
+    pub(super) origin_repo_root: Option<String>,
+    pub(super) origin_identity_epoch: u64,
+    pub(super) dispatch_seq: u64,
+    pub(super) accepted_overlapping_status_cwds: HashMap<String, String>,
+}
+
+pub(super) type PendingQueueRemovalEntry = (Uuid, String, Option<(usize, QueuedPromptView)>);
+
+#[derive(Default)]
+pub(super) struct CachedTimeline {
+    pub(super) events: Vec<Arc<TimelineEvent>>,
+    // In-place coalescing can move the largest sequence ahead of smaller ones. Track the
+    // exact maximum of the cached events, including after replacements and history rebuilds.
+    pub(super) max_seq: u64,
+}
+
+impl From<Vec<TimelineEvent>> for CachedTimeline {
+    fn from(events: Vec<TimelineEvent>) -> Self {
+        let mut max_seq = 0u64;
+        let wrapped = events
+            .into_iter()
+            .map(|event| {
+                max_seq = max_seq.max(event.seq);
+                Arc::new(event)
+            })
+            .collect();
+        Self {
+            events: wrapped,
+            max_seq,
+        }
+    }
+}
+
+impl From<Vec<Arc<TimelineEvent>>> for CachedTimeline {
+    fn from(events: Vec<Arc<TimelineEvent>>) -> Self {
+        let max_seq = events.iter().map(|event| event.seq).max().unwrap_or(0);
+        Self { events, max_seq }
+    }
+}
+
+impl std::ops::Deref for CachedTimeline {
+    type Target = [Arc<TimelineEvent>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
+
+impl CachedTimeline {
+    pub(super) fn into_owned_events(self) -> Vec<TimelineEvent> {
+        self.events.into_iter().map(Arc::unwrap_or_clone).collect()
+    }
+
+    pub(super) fn coalesce(&mut self, event: TimelineEvent) -> usize {
+        let len = self.events.len();
+        let incoming_seq = event.seq;
+        let index = coalesce_or_push_timeline_arc(&mut self.events, event);
+        let seq = self.events[index].seq;
+        if seq >= self.max_seq {
+            self.max_seq = seq;
+        } else if self.events.len() == len && seq == incoming_seq {
+            // A lower sequence may have replaced the maximum in place. Payload-only folds
+            // preserve the slot's sequence, while inserts and appends preserve every old slot.
+            self.max_seq = self.events.iter().map(|event| event.seq).max().unwrap_or(0);
+        }
+        index
+    }
+
+    pub(super) fn push(&mut self, event: TimelineEvent) {
+        self.max_seq = self.max_seq.max(event.seq);
+        self.events.push(Arc::new(event));
+    }
+
+    pub(super) fn remove(&mut self, index: usize) {
+        let removed = self.events.remove(index);
+        if removed.seq > 0 && removed.seq == self.max_seq {
+            self.max_seq = self.events.iter().map(|event| event.seq).max().unwrap_or(0);
+        }
+    }
+
+    pub(super) fn retain_local(&mut self, mut keep: impl FnMut(&TimelineEvent) -> bool) {
+        self.events.retain(|event| event.seq > 0 || keep(event));
+    }
+}
+
+pub(super) struct HostMemoryState {
+    pub(super) profile: SavedHostProfile,
+    pub(super) is_local: bool,
+    pub(super) bridge_host_ids: Vec<String>,
+    pub(super) last_error: Option<String>,
+    pub(super) via_ssh_tunnel: bool,
+    pub(super) last_ping_ms: Option<u32>,
+    pub(super) daemon_version: Option<String>,
+    pub(super) daemon_protocol_version: Option<u32>,
+    pub(super) supports_safe_queue_flush: bool,
+    pub(super) composer_draft_sync_supported: bool,
+    pub(super) supports_rich_side_sessions: bool,
+    pub(super) synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
+    pub(super) composer_draft_client_seq: HashMap<String, u64>,
+    pub(super) last_sent_composer_draft:
+        HashMap<String, (String, Option<orbit_protocol::ComposerDraftConfig>)>,
+    pub(super) pending_config_guards: HashMap<String, PendingAgentConfigGuard>,
+    pub(super) os_arch: Option<String>,
+    pub(super) reconnect_attempt: u32,
+    pub(super) ssh_heal_attempted: bool,
+    pub(super) pending_relay_override: bool,
+    pub(super) connecting_in_flight: bool,
+    pub(super) connect_attempt_gen: u64,
+    pub(super) connect_started_at: Option<std::time::Instant>,
+    pub(super) connect_abort: Option<tokio::task::AbortHandle>,
+    pub(super) reconnect_scheduled: bool,
+    pub(super) session_gen: u64,
+    /// Watch channel broadcasting every `session_gen` / transport replacement so in-flight
+    /// capacity waits (e.g. protective flush awaiting `reserve_wire_permit`) cancel immediately (R5-02).
+    pub(super) session_gen_tx: tokio::sync::watch::Sender<u64>,
+    pub(super) available_providers: Vec<ProviderKind>,
+    pub(super) session: Option<HostSessionHandle>,
+    pub(super) transient_requests: Vec<WireMessage>,
+    pub(super) outbox_writer: Arc<tokio::sync::Mutex<()>>,
+    pub(super) pending_queue_adds: HashMap<String, Vec<(Uuid, QueuedPromptView)>>,
+    /// Queue IDs added optimistically on this client that have NEVER been confirmed by daemon
+    /// `Ack` or an authoritative `HostStateSnapshot`/`AgentUpdated`. Survives disconnect so a
+    /// retained unconfirmed row is NEVER misrepresented as `is_optimistic: false` (R6-03).
+    pub(super) optimistic_queue_add_ids: HashMap<String, HashSet<String>>,
+    /// Queue IDs whose optimistic `EnqueuePrompt` was explicitly rejected by daemon `RpcError`
+    /// (or lost across disconnect and absent from the next authoritative snapshot) so UI clients
+    /// transition them to `failed_retryable` instead of assuming consumption (R5-05 / R6-03).
+    pub(super) rejected_queue_add_ids: HashMap<String, Vec<String>>,
+    /// Optimistic server-side queue removals awaiting `Ack` or `AgentUpdated` confirmation.
+    /// Stores `(request_id, queue_id, Option<(original_index, removed_item)>)` so async callers
+    /// can restore the removed entry if the daemon rejects or disconnects.
+    pub(super) pending_queue_removals: HashMap<String, Vec<PendingQueueRemovalEntry>>,
+    pub(super) pending_queue_reorders: HashMap<String, (Uuid, Vec<String>, Vec<QueuedPromptView>)>,
+    pub(super) pending_rpcs: PendingRpcTable,
+    pub(super) pending_side_questions: HashMap<Uuid, PendingSideQuestionStream>,
+    pub(super) pending_git_mutations: HashMap<Uuid, PendingGitMutation>,
+    pub(super) pending_artifact_lists: HashMap<Uuid, PendingArtifactListEntry>,
+    pub(super) unsolicited_unfiltered_artifact_reqs: HashSet<Uuid>,
+    pub(super) pending_managed_skills_lists: HashMap<Uuid, PendingManagedSkillsListEntry>,
+    pub(super) background_managed_skills_reqs: HashSet<Uuid>,
+    pub(super) active_managed_skills_cwd: Option<String>,
+    pub(super) path_rules_by_cwd: HashMap<String, Vec<PathScopedRule>>,
+    pub(super) background_routing_account_reqs: HashSet<Uuid>,
+    pub(super) background_timer_list_reqs: HashSet<Uuid>,
+    pub(super) active_preview_tunnels: HashMap<Uuid, PreviewTunnelSink>,
+    pub(super) active_preview_listeners: HashMap<(u16, Option<String>), ActivePreviewListener>,
+    pub(super) rewound_agents: std::collections::HashSet<String>,
+    pub(super) caught_up_agents: std::collections::HashSet<String>,
+    pub(super) timeline_has_older: HashMap<String, bool>,
+    pub(super) timeline_reached_origin: HashSet<String>,
+    pub(super) timeline_loading_older: HashSet<String>,
+    pub(super) pending_timeline_before_requests: HashMap<Uuid, String>,
+    pub(super) pending_tail_catchups: HashSet<String>,
+    pub(super) subscribed_timelines: HashSet<String>,
+    pub(super) active_timeline_agent_id: Option<String>,
+    pub(super) pending_gap_resubscribe: HashSet<String>,
+    pub(super) optimistic_by_req_id: HashMap<Uuid, String>,
+    pub(super) cancelled_optimistic_req_ids: HashSet<Uuid>,
+    pub(super) cancelled_optimistic_agents: HashSet<String>,
+    pub(super) agent_req_by_req_id: HashMap<Uuid, String>,
+    pub(super) replaced_optimistic_agents: HashMap<String, String>,
+    pub(super) last_created_agent_id: Option<String>,
+    pub(super) initial_agents_hydrated: bool,
+    pub(super) host_sync_supported: bool,
+    pub(super) host_sync_state: HostSyncState,
+    pub(super) discovered_projects: Vec<DiscoveredProject>,
+    pub(super) directory_listing: Option<DirectoryListingView>,
+    pub(super) models_by_provider: HashMap<ProviderKind, Vec<ModelOption>>,
+    pub(super) workspaces: Vec<WorkspaceSummary>,
+    pub(super) agents: HashMap<String, AgentSummary>,
+    pub(super) timelines: HashMap<String, CachedTimeline>,
+    pub(super) full_outline_prompts: HashMap<String, Vec<TimelineOutlinePrompt>>,
+    pub(super) pending_epoch_outline_fallback: HashMap<String, Vec<TimelineOutlinePrompt>>,
+    pub(super) stage_cache: HashMap<String, Arc<CachedAgentStage>>,
+    pub(super) stage_access_order: VecDeque<String>,
+    pub(super) stage_dirty: HashMap<String, StageDirtyState>,
+    pub(super) stage_input_epoch: HashMap<String, u64>,
+    pub(super) markdown_caches: Arc<Mutex<StageMarkdownCaches>>,
+    pub(super) quotas: Vec<ProviderQuotaSnapshot>,
+    pub(super) last_quota_refresh_sent_at: Option<std::time::Instant>,
+    pub(super) provider_catalogs: Vec<ProviderModelCatalog>,
+    pub(super) terminals: Vec<TerminalSummary>,
+    pub(super) active_terminal_id: Option<String>,
+    pub(super) active_terminal_slot: u8,
+    pub(super) slot_terminal_ids: HashMap<u8, String>,
+    pub(super) slot_attach_dispatched_gen: HashMap<u8, u64>,
+    pub(super) slot_confirmed_gen: HashMap<u8, u64>,
+    pub(super) pending_slot_frames: HashMap<u8, VecDeque<TerminalBinaryFrame>>,
+    pub(super) next_terminal_slot_bind_gen: u64,
+    pub(super) pending_slot_create_by_slot: HashMap<u8, PendingTerminalSlotBind>,
+    pub(super) pending_slot_create_by_req: HashMap<Uuid, (u8, u64)>,
+    pub(super) pending_slot_attach_by_slot: HashMap<u8, PendingTerminalSlotAttach>,
+    pub(super) pending_slot_attach_by_req: HashMap<Uuid, (u8, u64)>,
+    pub(super) rebinding_drop_slots: HashMap<u8, Uuid>,
+    /// Legacy-daemon temporary slots auto-allocated during an explicit-slot mismatch rebind (`R4-P0`).
+    /// While present, inbound output/snapshot/resize frames for that slot are dropped and outbound
+    /// slot input/resize frames are rejected until the user explicitly binds that slot.
+    pub(super) suppressed_legacy_temp_slots: HashMap<u8, String>,
+    pub(super) blocked_terminal_slots: HashSet<u8>,
+    pub(super) board_cas_supported: bool,
+    pub(super) terminal_emulators: HashMap<u8, TerminalGridEmulator>,
+    pub(super) terminal_raw_history: HashMap<String, Vec<u8>>,
+    pub(super) pending_slot_raw_history: HashMap<u8, Vec<u8>>,
+    pub(super) authoritative_home_dir: Option<String>,
+    pub(super) git_statuses: HashMap<String, GitStatusSnapshot>,
+    pub(super) git_status_seq_by_cwd: HashMap<String, u64>,
+    pub(super) next_git_status_req_seq: u64,
+    pub(super) pending_git_status_requests: HashMap<Uuid, (String, String, u64, u64)>,
+    pub(super) git_status_revision_counter: u64,
+    pub(super) git_status_revision_by_cwd: HashMap<String, u64>,
+    pub(super) git_status_identity_epoch_by_cwd: HashMap<String, u64>,
+    pub(super) git_cwd_identity_epoch: HashMap<String, u64>,
+    pub(super) git_cwd_identity_status_watermark: HashMap<String, u64>,
+    pub(super) git_cwd_identity_established_status_seq: HashMap<String, u64>,
+    pub(super) git_pending_mutation_reverify_by_cwd: HashMap<String, u64>,
+    pub(super) git_diff_error_revision_counter: u64,
+    pub(super) last_git_diff_error_revision: HashMap<(String, Option<String>, bool), (u64, u64)>,
+    pub(super) git_repo_root_by_cwd: HashMap<String, String>,
+    pub(super) git_repo_prefix_by_cwd: HashMap<String, String>,
+    pub(super) git_cwd_identity_watermark: HashMap<String, u64>,
+    pub(super) git_cwd_root_set_seq: HashMap<String, u64>,
+    pub(super) latest_mutation_watermark_by_repo_root: HashMap<String, u64>,
+    pub(super) latest_git_status_by_repo_root: HashMap<String, (u64, GitStatusSnapshot)>,
+    pub(super) git_diffs: HashMap<(String, Option<String>, bool), StoredGitDiff>,
+    pub(super) pending_git_diff_requests: HashMap<Uuid, PendingGitDiffRequest>,
+    pub(super) latest_dispatched_git_diff_req_seq: HashMap<(String, Option<String>, bool), u64>,
+    pub(super) next_git_diff_req_seq: u64,
+    pub(super) git_diff_revision_counter: u64,
+    pub(super) last_git_diff_staged: HashMap<String, bool>,
+    pub(super) git_repos_by_cwd: HashMap<String, GitReposInspectionView>,
+    pub(super) workspace_files: HashMap<String, Vec<String>>,
+    pub(super) workspace_boards: HashMap<String, WorkspaceBoardSnapshot>,
+    pub(super) workspace_events: HashMap<String, Vec<WorkspaceEventRecord>>,
+    pub(super) workspace_organize_status: HashMap<String, WorkspaceOrganizeEvent>,
+    pub(super) profiles: Vec<AgentProfile>,
+    pub(super) schedules: Vec<ScheduleSpec>,
+    pub(super) conditional_timers: Vec<ConditionalTimerRecord>,
+    pub(super) schedule_runs: HashMap<String, Vec<ScheduleRunRecord>>,
+    pub(super) connected_hosts: Vec<ConnectedHostSummary>,
+    /// Transient friendly alias inferred from authenticated peer `connected_hosts` in the
+    /// same `mesh_id` (used only when both `custom_name` and `ssh_alias` are unset).
+    pub(super) mesh_label: Option<String>,
+    pub(super) orchestration_config: OrchestrationConfig,
+    pub(super) orchestration_skills: Vec<OrchestrationSkillInfo>,
+    pub(super) managed_skills: Vec<ManagedSkillRecord>,
+    pub(super) keep_awake_status: Option<KeepAwakeStatus>,
+    pub(super) workspace_scripts: HashMap<String, Vec<WorkspaceScriptInfo>>,
+    pub(super) next_workspace_scripts_ver: u64,
+    pub(super) workspace_scripts_snapshot_versions: HashMap<String, u64>,
+    pub(super) pending_workspace_scripts_requests: HashMap<Uuid, u64>,
+    pub(super) applied_workspace_scripts_request_ids: HashSet<Uuid>,
+    pub(super) workspace_script_live_versions: HashMap<(String, String), u64>,
+    pub(super) pending_permissions: Vec<PendingPermissionSummary>,
+    pub(super) provider_subagents: HashMap<String, Vec<ProviderSubagentDescriptor>>,
+    pub(super) provider_subagent_timelines: HashMap<(String, String), Vec<ProviderSubagentEvent>>,
+    pub(super) provider_subagent_access_order: VecDeque<(String, String)>,
+    pub(super) active_provider_subagent: Option<(String, String)>,
+    pub(super) subscribed_provider_subagents: HashSet<(String, String)>,
+    pub(super) acp_agents: Vec<AcpAgentAvailability>,
+    pub(super) artifacts: Vec<ArtifactSummary>,
+    pub(super) goal_runs: Vec<GoalRunRecord>,
+    pub(super) monitor_watches: Vec<MonitorWatchRecord>,
+    pub(super) workflow_runs: Vec<WorkflowRunRecord>,
+    pub(super) task_routing_policy: Option<TaskRoutingPolicy>,
+    pub(super) effective_task_routes: Vec<EffectiveTaskRouteView>,
+    pub(super) routing_ready_provider_count: usize,
+    pub(super) routing_distinct_family_count: usize,
+    pub(super) account_slots: Vec<ProviderAccountSlot>,
+    pub(super) account_capabilities: Vec<ProviderMultiAccountCapability>,
+    pub(super) account_failover_policy: AccountFailoverPolicy,
+    pub(super) active_failovers: Vec<ConversationFailoverState>,
+    pub(super) qa_verdicts_by_agent: HashMap<String, QaVerdictRecord>,
+}
+
+/// Recompute transient `mesh_label` fallbacks across all paired hosts using only `connected_hosts`
+/// snapshots already scoped to this client's own authenticated `mesh_id`.
+///
+/// Matching requires exact non-empty `daemon_pubkey_b64` equality (plus matching `host_id` whenever
+/// the summary carries one) and excludes blank labels, raw OS hostnames, and synthetic `host_id`s.
+/// Among multiple valid peer reports, picks the newest `updated_at` (tie-broken by `peer_id`).
+/// Returns the sorted list of `host_id`s whose `effective_display_name()` changed.
+pub(super) fn recompute_mesh_labels(hosts: &mut HashMap<String, HostMemoryState>) -> Vec<String> {
+    let mut best_by_target: HashMap<String, (chrono::DateTime<Utc>, String, String)> =
+        HashMap::new();
+    for (target_id, target) in hosts.iter() {
+        let target_pk = target.profile.daemon_pubkey_b64.trim();
+        if target_pk.is_empty() {
+            continue;
+        }
+        let target_hostname = target.profile.hostname.trim();
+        let target_hid = target.profile.host_id.trim();
+        for (peer_id, peer) in hosts.iter() {
+            if peer_id == target_id {
+                continue;
+            }
+            for ch in &peer.connected_hosts {
+                if !ch.enabled || ch.daemon_pubkey_b64.trim() != target_pk {
+                    continue;
+                }
+                if let Some(ref ch_hid) = ch.host_id
+                    && !ch_hid.trim().is_empty()
+                    && ch_hid.trim() != target_hid
+                {
+                    continue;
+                }
+                let lbl = ch.label.trim();
+                if lbl.is_empty() || lbl.eq_ignore_ascii_case(target_hostname) || lbl == target_hid
+                {
+                    continue;
+                }
+                if let Some(ref ch_hostname) = ch.hostname {
+                    let clean_ch_host = ch_hostname.trim();
+                    if !clean_ch_host.is_empty() && lbl.eq_ignore_ascii_case(clean_ch_host) {
+                        continue;
+                    }
+                }
+                let replace = match best_by_target.get(target_id) {
+                    None => true,
+                    Some((best_ts, best_peer, _)) => {
+                        ch.updated_at > *best_ts
+                            || (ch.updated_at == *best_ts && peer_id < best_peer)
+                    }
+                };
+                if replace {
+                    best_by_target.insert(
+                        target_id.clone(),
+                        (ch.updated_at, peer_id.clone(), lbl.to_string()),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut changed: Vec<String> = Vec::new();
+    for (hid, state) in hosts.iter_mut() {
+        let prev_effective = state.effective_display_name();
+        let next_label = best_by_target.remove(hid).map(|(_, _, lbl)| lbl);
+        state.mesh_label = next_label;
+        if state.effective_display_name() != prev_effective {
+            changed.push(hid.clone());
+        }
+    }
+    changed.sort();
+    changed
+}
+
+impl HostMemoryState {
+    pub(super) fn commit_workspace_scripts_snapshot(
+        &mut self,
+        workspace_id: String,
+        scripts: Vec<WorkspaceScriptInfo>,
+    ) {
+        self.next_workspace_scripts_ver = self.next_workspace_scripts_ver.saturating_add(1);
+        self.workspace_scripts_snapshot_versions
+            .insert(workspace_id.clone(), self.next_workspace_scripts_ver);
+        self.workspace_scripts.insert(workspace_id, scripts);
+    }
+
+    pub(super) fn commit_workspace_scripts_reply(
+        &mut self,
+        request_id: Option<Uuid>,
+        workspace_id: String,
+        mut scripts: Vec<WorkspaceScriptInfo>,
+        allow_untracked: bool,
+    ) -> (bool, Vec<WorkspaceScriptInfo>) {
+        if let Some(request_id) = request_id {
+            if let Some(prev_ver) = self.pending_workspace_scripts_requests.remove(&request_id) {
+                self.applied_workspace_scripts_request_ids
+                    .insert(request_id);
+                let snapshot_ver = self
+                    .workspace_scripts_snapshot_versions
+                    .get(&workspace_id)
+                    .copied()
+                    .unwrap_or(0);
+                if snapshot_ver > prev_ver {
+                    return (
+                        false,
+                        self.workspace_scripts
+                            .get(&workspace_id)
+                            .cloned()
+                            .unwrap_or(scripts),
+                    );
+                }
+                // Live updates can create a partial list while the full snapshot is in flight.
+                for script in self
+                    .workspace_scripts
+                    .get(&workspace_id)
+                    .into_iter()
+                    .flatten()
+                {
+                    let key = (workspace_id.clone(), script.name.clone());
+                    if self
+                        .workspace_script_live_versions
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(0)
+                        > prev_ver
+                    {
+                        if let Some(existing) =
+                            scripts.iter_mut().find(|item| item.name == script.name)
+                        {
+                            *existing = script.clone();
+                        } else {
+                            scripts.push(script.clone());
+                        }
+                    }
+                }
+                // Keep the versions of the overlaid entries for other requests still in flight.
+                self.workspace_script_live_versions
+                    .retain(|(id, _), ver| id != &workspace_id || *ver > prev_ver);
+                self.commit_workspace_scripts_snapshot(workspace_id, scripts.clone());
+                return (true, scripts);
+            }
+            if self
+                .applied_workspace_scripts_request_ids
+                .remove(&request_id)
+            {
+                return (
+                    false,
+                    self.workspace_scripts
+                        .get(&workspace_id)
+                        .cloned()
+                        .unwrap_or(scripts),
+                );
+            }
+        }
+        if !allow_untracked {
+            return (
+                false,
+                self.workspace_scripts
+                    .get(&workspace_id)
+                    .cloned()
+                    .unwrap_or(scripts),
+            );
+        }
+        self.workspace_script_live_versions
+            .retain(|(id, _), _| id != &workspace_id);
+        self.commit_workspace_scripts_snapshot(workspace_id, scripts.clone());
+        (true, scripts)
+    }
+
+    pub(super) fn new(profile: SavedHostProfile) -> Self {
+        let mut terminal_emulators = HashMap::new();
+        terminal_emulators.insert(1, TerminalGridEmulator::new(100, 30));
+        Self {
+            profile,
+            is_local: false,
+            bridge_host_ids: Vec::new(),
+            last_error: None,
+            via_ssh_tunnel: false,
+            last_ping_ms: None,
+            daemon_version: None,
+            daemon_protocol_version: None,
+            supports_safe_queue_flush: false,
+            composer_draft_sync_supported: false,
+            supports_rich_side_sessions: false,
+            synced_composer_drafts: HashMap::new(),
+            composer_draft_client_seq: HashMap::new(),
+            last_sent_composer_draft: HashMap::new(),
+            pending_config_guards: HashMap::new(),
+            os_arch: None,
+            reconnect_attempt: 0,
+            ssh_heal_attempted: false,
+            pending_relay_override: false,
+            connecting_in_flight: false,
+            connect_attempt_gen: 0,
+            connect_started_at: None,
+            connect_abort: None,
+            reconnect_scheduled: false,
+            session_gen: 0,
+            session_gen_tx: tokio::sync::watch::channel(0u64).0,
+            available_providers: vec![
+                ProviderKind::Antigravity,
+                ProviderKind::Codex,
+                ProviderKind::ClaudeCode,
+            ],
+            session: None,
+            transient_requests: Vec::new(),
+            outbox_writer: Arc::default(),
+            pending_queue_adds: HashMap::new(),
+            optimistic_queue_add_ids: HashMap::new(),
+            rejected_queue_add_ids: HashMap::new(),
+            pending_queue_removals: HashMap::new(),
+            pending_queue_reorders: HashMap::new(),
+            pending_rpcs: PendingRpcTable::new(),
+            pending_side_questions: HashMap::new(),
+            pending_git_mutations: HashMap::new(),
+            pending_artifact_lists: HashMap::new(),
+            unsolicited_unfiltered_artifact_reqs: HashSet::new(),
+            pending_managed_skills_lists: HashMap::new(),
+            background_managed_skills_reqs: HashSet::new(),
+            active_managed_skills_cwd: None,
+            path_rules_by_cwd: HashMap::new(),
+            background_routing_account_reqs: HashSet::new(),
+            background_timer_list_reqs: HashSet::new(),
+            active_preview_tunnels: HashMap::new(),
+            active_preview_listeners: HashMap::new(),
+            rewound_agents: std::collections::HashSet::new(),
+            caught_up_agents: std::collections::HashSet::new(),
+            timeline_has_older: HashMap::new(),
+            timeline_reached_origin: HashSet::new(),
+            timeline_loading_older: HashSet::new(),
+            pending_timeline_before_requests: HashMap::new(),
+            pending_tail_catchups: HashSet::new(),
+            subscribed_timelines: HashSet::new(),
+            active_timeline_agent_id: None,
+            pending_gap_resubscribe: HashSet::new(),
+            optimistic_by_req_id: HashMap::new(),
+            cancelled_optimistic_req_ids: HashSet::new(),
+            cancelled_optimistic_agents: HashSet::new(),
+            agent_req_by_req_id: HashMap::new(),
+            replaced_optimistic_agents: HashMap::new(),
+            last_created_agent_id: None,
+            initial_agents_hydrated: false,
+            host_sync_supported: false,
+            host_sync_state: HostSyncState::default(),
+            discovered_projects: Vec::new(),
+            directory_listing: None,
+            models_by_provider: default_client_models_map(),
+            workspaces: Vec::new(),
+            agents: HashMap::new(),
+            timelines: HashMap::new(),
+            full_outline_prompts: HashMap::new(),
+            pending_epoch_outline_fallback: HashMap::new(),
+            stage_cache: HashMap::new(),
+            stage_access_order: VecDeque::new(),
+            stage_dirty: HashMap::new(),
+            stage_input_epoch: HashMap::new(),
+            markdown_caches: Arc::new(Mutex::new(StageMarkdownCaches::default())),
+            quotas: Vec::new(),
+            last_quota_refresh_sent_at: None,
+            provider_catalogs: Vec::new(),
+            terminals: Vec::new(),
+            active_terminal_id: None,
+            active_terminal_slot: 1,
+            slot_terminal_ids: HashMap::new(),
+            slot_attach_dispatched_gen: HashMap::new(),
+            slot_confirmed_gen: HashMap::new(),
+            pending_slot_frames: HashMap::new(),
+            next_terminal_slot_bind_gen: 0,
+            pending_slot_create_by_slot: HashMap::new(),
+            pending_slot_create_by_req: HashMap::new(),
+            pending_slot_attach_by_slot: HashMap::new(),
+            pending_slot_attach_by_req: HashMap::new(),
+            rebinding_drop_slots: HashMap::new(),
+            suppressed_legacy_temp_slots: HashMap::new(),
+            blocked_terminal_slots: HashSet::new(),
+            board_cas_supported: false,
+            terminal_emulators,
+            terminal_raw_history: HashMap::new(),
+            pending_slot_raw_history: HashMap::new(),
+            authoritative_home_dir: None,
+            git_statuses: HashMap::new(),
+            git_status_seq_by_cwd: HashMap::new(),
+            next_git_status_req_seq: 0,
+            pending_git_status_requests: HashMap::new(),
+            git_status_revision_counter: 0,
+            git_status_revision_by_cwd: HashMap::new(),
+            git_status_identity_epoch_by_cwd: HashMap::new(),
+            git_cwd_identity_epoch: HashMap::new(),
+            git_cwd_identity_status_watermark: HashMap::new(),
+            git_cwd_identity_established_status_seq: HashMap::new(),
+            git_pending_mutation_reverify_by_cwd: HashMap::new(),
+            git_diff_error_revision_counter: 0,
+            last_git_diff_error_revision: HashMap::new(),
+            git_repo_root_by_cwd: HashMap::new(),
+            git_repo_prefix_by_cwd: HashMap::new(),
+            git_cwd_identity_watermark: HashMap::new(),
+            git_cwd_root_set_seq: HashMap::new(),
+            latest_mutation_watermark_by_repo_root: HashMap::new(),
+            latest_git_status_by_repo_root: HashMap::new(),
+            git_diffs: HashMap::new(),
+            pending_git_diff_requests: HashMap::new(),
+            latest_dispatched_git_diff_req_seq: HashMap::new(),
+            next_git_diff_req_seq: 0,
+            git_diff_revision_counter: 0,
+            last_git_diff_staged: HashMap::new(),
+            git_repos_by_cwd: HashMap::new(),
+            workspace_files: HashMap::new(),
+            workspace_boards: HashMap::new(),
+            workspace_events: HashMap::new(),
+            workspace_organize_status: HashMap::new(),
+            profiles: Vec::new(),
+            schedules: Vec::new(),
+            conditional_timers: Vec::new(),
+            schedule_runs: HashMap::new(),
+            connected_hosts: Vec::new(),
+            mesh_label: None,
+            orchestration_config: OrchestrationConfig::default(),
+            orchestration_skills: Vec::new(),
+            managed_skills: Vec::new(),
+            keep_awake_status: None,
+            workspace_scripts: HashMap::new(),
+            next_workspace_scripts_ver: 0,
+            workspace_scripts_snapshot_versions: HashMap::new(),
+            pending_workspace_scripts_requests: HashMap::new(),
+            applied_workspace_scripts_request_ids: HashSet::new(),
+            workspace_script_live_versions: HashMap::new(),
+            pending_permissions: Vec::new(),
+            provider_subagents: HashMap::new(),
+            provider_subagent_timelines: HashMap::new(),
+            provider_subagent_access_order: VecDeque::new(),
+            active_provider_subagent: None,
+            subscribed_provider_subagents: HashSet::new(),
+            acp_agents: Vec::new(),
+            artifacts: Vec::new(),
+            goal_runs: Vec::new(),
+            monitor_watches: Vec::new(),
+            workflow_runs: Vec::new(),
+            task_routing_policy: None,
+            effective_task_routes: Vec::new(),
+            routing_ready_provider_count: 0,
+            routing_distinct_family_count: 0,
+            account_slots: Vec::new(),
+            account_capabilities: Vec::new(),
+            account_failover_policy: AccountFailoverPolicy::default(),
+            active_failovers: Vec::new(),
+            qa_verdicts_by_agent: HashMap::new(),
+        }
+    }
+
+    pub(super) fn authoritative_home_dir(&self) -> Option<String> {
+        if let Some(ref home) = self.authoritative_home_dir {
+            return Some(home.clone());
+        }
+        if self.is_local {
+            return crate::desktop_ops::resolve_user_home()
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+        None
+    }
+
+    pub(super) fn git_path_flavor(&self, home: Option<&str>) -> crate::viewmodel::GitPathFlavor {
+        if let Some(h) = home {
+            let bytes = h.as_bytes();
+            let is_win_drive = bytes.len() >= 2
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/');
+            if h.starts_with(r"\\") || is_win_drive {
+                return crate::viewmodel::GitPathFlavor::Windows;
+            }
+            if h.starts_with('/') && !(h.starts_with("//") && !h.starts_with("///")) {
+                return crate::viewmodel::GitPathFlavor::Posix;
+            }
+        }
+        if self.is_local {
+            if cfg!(windows) {
+                return crate::viewmodel::GitPathFlavor::Windows;
+            }
+            return crate::viewmodel::GitPathFlavor::Posix;
+        }
+        crate::viewmodel::GitPathFlavor::Unknown
+    }
+
+    pub(super) fn canonical_git_cwd(&self, raw_cwd: &str) -> String {
+        let home = self.authoritative_home_dir();
+        let flavor = self.git_path_flavor(home.as_deref());
+        crate::viewmodel::canonical_git_cwd_key_for_flavor(raw_cwd, home.as_deref(), flavor)
+    }
+
+    /// Returns `true` when `pending_git_diff_requests` holds at least one non-stale in-flight
+    /// request matching `slot_key` (`req_seq >= latest_dispatched_git_diff_req_seq[slot_key]`).
+    pub(super) fn has_live_git_diff_in_flight(
+        &self,
+        slot_key: &(String, Option<String>, bool),
+    ) -> bool {
+        let latest_dispatched = self
+            .latest_dispatched_git_diff_req_seq
+            .get(slot_key)
+            .copied()
+            .unwrap_or(0);
+        let cwd_identity_wm = self
+            .git_cwd_identity_watermark
+            .get(&slot_key.0)
+            .copied()
+            .unwrap_or(0);
+        let min_live_seq = latest_dispatched.max(cwd_identity_wm);
+        self.pending_git_diff_requests.values().any(|req| {
+            req.norm_cwd == slot_key.0
+                && req.path == slot_key.1
+                && req.staged == slot_key.2
+                && req.req_seq >= min_live_seq
+        })
+    }
+
+    pub(super) fn bump_git_status_revision(&mut self, norm_cwd: &str) -> u64 {
+        self.git_status_revision_counter = self.git_status_revision_counter.saturating_add(1);
+        let rev = self.git_status_revision_counter;
+        let cur_epoch = self
+            .git_cwd_identity_epoch
+            .get(norm_cwd)
+            .copied()
+            .unwrap_or(0);
+        self.git_status_revision_by_cwd
+            .insert(norm_cwd.to_string(), rev);
+        self.git_status_identity_epoch_by_cwd
+            .insert(norm_cwd.to_string(), cur_epoch);
+        rev
+    }
+
+    pub(super) fn bump_git_cwd_identity_epoch(&mut self, norm_cwd: &str) -> u64 {
+        let epoch = self
+            .git_cwd_identity_epoch
+            .entry(norm_cwd.to_string())
+            .or_insert(0);
+        *epoch = epoch.saturating_add(1);
+        *epoch
+    }
+
+    pub(super) fn observe_outline_prompt(&mut self, event: &TimelineEvent) -> bool {
+        if event.seq == 0 {
+            return false;
+        }
+        let next_prompt = match &event.payload {
+            TimelinePayload::UserPrompt { text, badges, .. } => {
+                TimelineOutlinePrompt::from_user_prompt(event.seq, text, badges)
+            }
+            TimelinePayload::AgentMessage {
+                kind,
+                text,
+                permission_context,
+                ..
+            } => TimelineOutlinePrompt::from_agent_message(
+                event.seq,
+                *kind,
+                text,
+                permission_context.is_some(),
+            ),
+            _ => return false,
+        };
+        let prompts = self
+            .full_outline_prompts
+            .entry(event.agent_id.clone())
+            .or_default();
+        let position = prompts.binary_search_by_key(&event.seq, |prompt| prompt.seq);
+        match (position, next_prompt) {
+            (Ok(i), Some(prompt)) => {
+                if prompts[i] != prompt {
+                    prompts[i] = prompt;
+                    true
+                } else {
+                    false
+                }
+            }
+            (Err(i), Some(prompt)) => {
+                prompts.insert(i, prompt);
+                true
+            }
+            (Ok(i), None) => {
+                prompts.remove(i);
+                true
+            }
+            (Err(_), None) => false,
+        }
+    }
+
+    pub(super) fn merge_outline_prompts(
+        &mut self,
+        agent_id: &str,
+        incoming: &[TimelineOutlinePrompt],
+    ) -> bool {
+        if incoming.is_empty() {
+            return false;
+        }
+        let prompts = self
+            .full_outline_prompts
+            .entry(agent_id.to_string())
+            .or_default();
+        let mut changed = false;
+        for prompt in incoming {
+            if prompt.seq == 0 {
+                continue;
+            }
+            match prompts.binary_search_by_key(&prompt.seq, |p| p.seq) {
+                Ok(i) => {
+                    if prompts[i] != *prompt {
+                        prompts[i] = prompt.clone();
+                        changed = true;
+                    }
+                }
+                Err(i) => {
+                    prompts.insert(i, prompt.clone());
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub(super) fn stash_epoch_outline_fallback(&mut self, agent_id: &str, max_seq: u64) {
+        let mut combined = self
+            .pending_epoch_outline_fallback
+            .remove(agent_id)
+            .unwrap_or_default();
+        if let Some(existing) = self.full_outline_prompts.remove(agent_id) {
+            combined.extend(existing);
+        }
+        if let Some(events) = self.timelines.get(agent_id) {
+            for ev in events.iter() {
+                if ev.seq == 0 {
+                    continue;
+                }
+                let maybe_prompt = match &ev.payload {
+                    TimelinePayload::UserPrompt { text, badges, .. } => {
+                        TimelineOutlinePrompt::from_user_prompt(ev.seq, text, badges)
+                    }
+                    TimelinePayload::AgentMessage {
+                        kind,
+                        text,
+                        permission_context,
+                        ..
+                    } => TimelineOutlinePrompt::from_agent_message(
+                        ev.seq,
+                        *kind,
+                        text,
+                        permission_context.is_some(),
+                    ),
+                    _ => None,
+                };
+                if let Some(prompt) = maybe_prompt {
+                    combined.push(prompt);
+                }
+            }
+        }
+        combined.retain(|p| p.seq > 0 && p.seq <= max_seq);
+        combined.sort_by_key(|p| p.seq);
+        combined.dedup_by_key(|p| p.seq);
+        if !combined.is_empty() {
+            self.pending_epoch_outline_fallback
+                .insert(agent_id.to_string(), combined);
+        }
+    }
+
+    pub(super) fn mark_stage_dirty(&mut self, agent_id: &str, event_idx: usize, force_full: bool) {
+        self.mark_stage_dirty_with_aux(agent_id, event_idx, force_full, true);
+    }
+
+    pub(super) fn mark_stage_dirty_with_aux(
+        &mut self,
+        agent_id: &str,
+        event_idx: usize,
+        force_full: bool,
+        aux_dirty: bool,
+    ) {
+        let ep = self
+            .stage_input_epoch
+            .entry(agent_id.to_string())
+            .or_insert(0);
+        *ep = ep.saturating_add(1);
+        let entry = self.stage_dirty.entry(agent_id.to_string()).or_default();
+        entry.force_full |= force_full;
+        entry.aux_dirty |= force_full || aux_dirty;
+        entry.dirty_from_event_idx = Some(match entry.dirty_from_event_idx {
+            Some(prev) => prev.min(event_idx),
+            None => event_idx,
+        });
+    }
+
+    pub(super) fn mark_stage_meta_dirty(&mut self, agent_id: &str) {
+        let ep = self
+            .stage_input_epoch
+            .entry(agent_id.to_string())
+            .or_insert(0);
+        *ep = ep.saturating_add(1);
+        self.stage_dirty
+            .entry(agent_id.to_string())
+            .or_default()
+            .meta_dirty = true;
+    }
+
+    pub(super) fn touch_stage_lru(&mut self, agent_id: &str) {
+        if let Some(pos) = self.stage_access_order.iter().position(|id| id == agent_id) {
+            self.stage_access_order.remove(pos);
+        }
+        self.stage_access_order.push_back(agent_id.to_string());
+    }
+
+    pub(super) fn is_agent_active_for_cache(&self, agent_id: &str) -> bool {
+        self.agents.get(agent_id).is_some_and(|a| {
+            matches!(
+                a.status,
+                AgentStatus::Initializing
+                    | AgentStatus::Running { .. }
+                    | AgentStatus::AutonomousWakeup { .. }
+                    | AgentStatus::AwaitingPermission { .. }
+            )
+        })
+    }
+
+    pub(super) fn touch_provider_subagent_lru(&mut self, key: &(String, String)) {
+        if let Some(pos) = self
+            .provider_subagent_access_order
+            .iter()
+            .position(|k| k == key)
+        {
+            self.provider_subagent_access_order.remove(pos);
+        }
+        self.provider_subagent_access_order.push_back(key.clone());
+    }
+
+    pub(super) fn is_provider_subagent_running(
+        &self,
+        parent_agent_id: &str,
+        subagent_id: &str,
+    ) -> bool {
+        self.provider_subagents
+            .get(parent_agent_id)
+            .is_some_and(|list| {
+                list.iter().any(|ps| {
+                    ps.subagent_id == subagent_id
+                        && ps.status == orbit_protocol::ProviderSubagentStatus::Running
+                })
+            })
+    }
+
+    pub(super) fn enforce_provider_subagent_timeline_bounds(
+        &mut self,
+        keep_key: Option<&(String, String)>,
+    ) {
+        const MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST: usize = 8;
+
+        // Drop stale access-order entries no longer present in the map.
+        self.provider_subagent_access_order
+            .retain(|k| self.provider_subagent_timelines.contains_key(k));
+
+        if self.provider_subagent_timelines.len() <= MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST {
+            return;
+        }
+
+        // First evict oldest finished entries tracked in LRU order.
+        let mut idx = 0;
+        while self.provider_subagent_timelines.len() > MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST
+            && idx < self.provider_subagent_access_order.len()
+        {
+            let candidate = self.provider_subagent_access_order[idx].clone();
+            let is_pinned = keep_key.is_some_and(|k| k == &candidate)
+                || self
+                    .active_provider_subagent
+                    .as_ref()
+                    .is_some_and(|active| active == &candidate);
+            if is_pinned || self.is_provider_subagent_running(&candidate.0, &candidate.1) {
+                idx += 1;
+                continue;
+            }
+            self.provider_subagent_access_order.remove(idx);
+            self.provider_subagent_timelines.remove(&candidate);
+            self.subscribed_provider_subagents.remove(&candidate);
+        }
+
+        // Fallback: evict any untracked finished keys (e.g. inserted directly without LRU touch).
+        if self.provider_subagent_timelines.len() > MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST {
+            let extra: Vec<(String, String)> = self
+                .provider_subagent_timelines
+                .keys()
+                .filter(|k| {
+                    !keep_key.is_some_and(|keep| keep == *k)
+                        && !self
+                            .active_provider_subagent
+                            .as_ref()
+                            .is_some_and(|active| active == *k)
+                        && !self.is_provider_subagent_running(&k.0, &k.1)
+                        && !self.provider_subagent_access_order.contains(*k)
+                })
+                .cloned()
+                .collect();
+            let mut to_remove = self
+                .provider_subagent_timelines
+                .len()
+                .saturating_sub(MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST);
+            for k in extra {
+                if to_remove == 0 {
+                    break;
+                }
+                self.provider_subagent_timelines.remove(&k);
+                self.subscribed_provider_subagents.remove(&k);
+                to_remove -= 1;
+            }
+        }
+    }
+
+    pub(super) fn enforce_memory_cache_bounds(&mut self, keep_agent_id: &str) {
+        const MAX_CACHED_STAGES_PER_HOST: usize = 12;
+        const MAX_CACHED_TIMELINES_PER_HOST: usize = 16;
+        const MAX_GIT_DIFFS_PER_HOST: usize = 64;
+        const MAX_GIT_STATUSES_PER_HOST: usize = 64;
+        const MAX_WORKSPACE_FILES_PER_HOST: usize = 32;
+        const MAX_FULL_OUTLINE_PROMPTS_PER_HOST: usize = 128;
+        const MAX_WORKSPACE_BOARDS_PER_HOST: usize = 64;
+        const MAX_WORKSPACE_EVENTS_WORKSPACES: usize = 64;
+        const MAX_WORKSPACE_EVENTS_PER_WORKSPACE: usize = 200;
+        const MAX_WORKSPACE_SCRIPTS_PER_HOST: usize = 64;
+        const MAX_SCHEDULE_RUNS_PER_HOST: usize = 64;
+        const MAX_SCHEDULE_RUNS_PER_SCHEDULE: usize = 100;
+        const MAX_REPLACED_OPTIMISTIC_AGENTS: usize = 256;
+        const MAX_CANCELLED_OPTIMISTIC_REQS: usize = 256;
+        const MAX_SYNCED_COMPOSER_DRAFTS: usize = 128;
+        const MAX_QA_VERDICTS_PER_HOST: usize = 128;
+
+        if self.stage_cache.len() > MAX_CACHED_STAGES_PER_HOST {
+            let mut idx = 0;
+            while self.stage_cache.len() > MAX_CACHED_STAGES_PER_HOST
+                && idx < self.stage_access_order.len()
+            {
+                let candidate = self.stage_access_order[idx].clone();
+                if candidate == keep_agent_id
+                    || self.active_timeline_agent_id.as_deref() == Some(candidate.as_str())
+                    || self.is_agent_active_for_cache(&candidate)
+                {
+                    idx += 1;
+                    continue;
+                }
+                self.stage_access_order.remove(idx);
+                self.stage_cache.remove(&candidate);
+                self.stage_dirty.remove(&candidate);
+            }
+        }
+
+        if self.timelines.len() > MAX_CACHED_TIMELINES_PER_HOST {
+            let evict_candidates: Vec<String> = self
+                .timelines
+                .keys()
+                .filter(|id| {
+                    id.as_str() != keep_agent_id
+                        && self.active_timeline_agent_id.as_deref() != Some(id.as_str())
+                        && !id.starts_with("opt_")
+                        && !self.stage_cache.contains_key(id.as_str())
+                        && !self.is_agent_active_for_cache(id.as_str())
+                })
+                .cloned()
+                .collect();
+            let mut to_remove = self
+                .timelines
+                .len()
+                .saturating_sub(MAX_CACHED_TIMELINES_PER_HOST);
+            for id in evict_candidates {
+                if to_remove == 0 {
+                    break;
+                }
+                self.timelines.remove(&id);
+                self.timeline_has_older.remove(&id);
+                self.timeline_reached_origin.remove(&id);
+                self.timeline_loading_older.remove(&id);
+                to_remove -= 1;
+            }
+        }
+
+        // Bound `git_diffs` by evicting the oldest `diff_revision` entries first.
+        if self.git_diffs.len() > MAX_GIT_DIFFS_PER_HOST {
+            type GitDiffKey = (String, Option<String>, bool);
+            let excess = self.git_diffs.len() - MAX_GIT_DIFFS_PER_HOST;
+            let mut by_rev: Vec<(GitDiffKey, u64)> = self
+                .git_diffs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.diff_revision))
+                .collect();
+            by_rev.sort_by_key(|(_, rev)| *rev);
+            for (k, _) in by_rev.into_iter().take(excess) {
+                self.git_diffs.remove(&k);
+            }
+        }
+
+        // Bound `git_statuses` by evicting lowest `git_status_revision_by_cwd` entries first.
+        if self.git_statuses.len() > MAX_GIT_STATUSES_PER_HOST {
+            let excess = self.git_statuses.len() - MAX_GIT_STATUSES_PER_HOST;
+            let mut by_rev: Vec<(String, u64)> = self
+                .git_statuses
+                .keys()
+                .map(|cwd| {
+                    let rev = self
+                        .git_status_revision_by_cwd
+                        .get(cwd)
+                        .copied()
+                        .unwrap_or(0);
+                    (cwd.clone(), rev)
+                })
+                .collect();
+            by_rev.sort_by_key(|(_, rev)| *rev);
+            for (cwd, _) in by_rev.into_iter().take(excess) {
+                self.git_statuses.remove(&cwd);
+                self.git_status_seq_by_cwd.remove(&cwd);
+                self.git_status_revision_by_cwd.remove(&cwd);
+                self.git_status_identity_epoch_by_cwd.remove(&cwd);
+            }
+        }
+
+        // Bound `workspace_files`.
+        if self.workspace_files.len() > MAX_WORKSPACE_FILES_PER_HOST {
+            let excess = self.workspace_files.len() - MAX_WORKSPACE_FILES_PER_HOST;
+            let keys: Vec<String> = self.workspace_files.keys().take(excess).cloned().collect();
+            for k in keys {
+                self.workspace_files.remove(&k);
+            }
+        }
+
+        // Bound `full_outline_prompts`, retaining active / cached / known agents first.
+        if self.full_outline_prompts.len() > MAX_FULL_OUTLINE_PROMPTS_PER_HOST {
+            let mut to_remove = self.full_outline_prompts.len() - MAX_FULL_OUTLINE_PROMPTS_PER_HOST;
+            let mut evict: Vec<String> = self
+                .full_outline_prompts
+                .keys()
+                .filter(|id| {
+                    id.as_str() != keep_agent_id
+                        && self.active_timeline_agent_id.as_deref() != Some(id.as_str())
+                        && !self.stage_cache.contains_key(id.as_str())
+                        && !self.timelines.contains_key(id.as_str())
+                        && !self.agents.contains_key(id.as_str())
+                })
+                .cloned()
+                .collect();
+            for id in evict.drain(..) {
+                if to_remove == 0 {
+                    break;
+                }
+                self.full_outline_prompts.remove(&id);
+                to_remove -= 1;
+            }
+            if to_remove > 0 {
+                let fallback: Vec<String> = self
+                    .full_outline_prompts
+                    .keys()
+                    .filter(|id| {
+                        id.as_str() != keep_agent_id
+                            && self.active_timeline_agent_id.as_deref() != Some(id.as_str())
+                            && !self.stage_cache.contains_key(id.as_str())
+                    })
+                    .take(to_remove)
+                    .cloned()
+                    .collect();
+                for id in fallback {
+                    self.full_outline_prompts.remove(&id);
+                }
+            }
+        }
+
+        // Bound workspace-keyed maps, preferring workspaces still present in `self.workspaces`.
+        let known_workspaces: HashSet<&str> = self
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect();
+        let trim_workspace_map = |keys: Vec<String>, limit: usize| -> Vec<String> {
+            if keys.len() <= limit {
+                return Vec::new();
+            }
+            let mut to_remove = keys.len() - limit;
+            let mut victims = Vec::with_capacity(to_remove);
+            for k in &keys {
+                if to_remove == 0 {
+                    break;
+                }
+                if !known_workspaces.contains(k.as_str()) {
+                    victims.push(k.clone());
+                    to_remove -= 1;
+                }
+            }
+            if to_remove > 0 {
+                for k in &keys {
+                    if to_remove == 0 {
+                        break;
+                    }
+                    if known_workspaces.contains(k.as_str()) {
+                        victims.push(k.clone());
+                        to_remove -= 1;
+                    }
+                }
+            }
+            victims
+        };
+
+        if self.workspace_boards.len() > MAX_WORKSPACE_BOARDS_PER_HOST {
+            let keys: Vec<String> = self.workspace_boards.keys().cloned().collect();
+            for k in trim_workspace_map(keys, MAX_WORKSPACE_BOARDS_PER_HOST) {
+                self.workspace_boards.remove(&k);
+            }
+        }
+
+        if self.workspace_events.len() > MAX_WORKSPACE_EVENTS_WORKSPACES {
+            let keys: Vec<String> = self.workspace_events.keys().cloned().collect();
+            for k in trim_workspace_map(keys, MAX_WORKSPACE_EVENTS_WORKSPACES) {
+                self.workspace_events.remove(&k);
+            }
+        }
+        for evs in self.workspace_events.values_mut() {
+            if evs.len() > MAX_WORKSPACE_EVENTS_PER_WORKSPACE {
+                let excess = evs.len() - MAX_WORKSPACE_EVENTS_PER_WORKSPACE;
+                evs.drain(..excess);
+            }
+        }
+
+        if self.workspace_scripts.len() > MAX_WORKSPACE_SCRIPTS_PER_HOST {
+            let keys: Vec<String> = self.workspace_scripts.keys().cloned().collect();
+            for k in trim_workspace_map(keys, MAX_WORKSPACE_SCRIPTS_PER_HOST) {
+                self.workspace_scripts.remove(&k);
+            }
+        }
+
+        if self.schedule_runs.len() > MAX_SCHEDULE_RUNS_PER_HOST {
+            let known_schedules: HashSet<&str> = self
+                .schedules
+                .iter()
+                .map(|s| s.schedule_id.as_str())
+                .collect();
+            let mut to_remove = self.schedule_runs.len() - MAX_SCHEDULE_RUNS_PER_HOST;
+            let keys: Vec<String> = self.schedule_runs.keys().cloned().collect();
+            for k in &keys {
+                if to_remove == 0 {
+                    break;
+                }
+                if !known_schedules.contains(k.as_str()) {
+                    self.schedule_runs.remove(k);
+                    to_remove -= 1;
+                }
+            }
+            if to_remove > 0 {
+                for k in keys {
+                    if to_remove == 0 {
+                        break;
+                    }
+                    if self.schedule_runs.remove(&k).is_some() {
+                        to_remove -= 1;
+                    }
+                }
+            }
+        }
+        for runs in self.schedule_runs.values_mut() {
+            if runs.len() > MAX_SCHEDULE_RUNS_PER_SCHEDULE {
+                runs.truncate(MAX_SCHEDULE_RUNS_PER_SCHEDULE);
+            }
+        }
+
+        if self.replaced_optimistic_agents.len() > MAX_REPLACED_OPTIMISTIC_AGENTS {
+            let excess = self.replaced_optimistic_agents.len() - MAX_REPLACED_OPTIMISTIC_AGENTS;
+            let victims: Vec<String> = self
+                .replaced_optimistic_agents
+                .keys()
+                .take(excess)
+                .cloned()
+                .collect();
+            for k in victims {
+                self.replaced_optimistic_agents.remove(&k);
+            }
+        }
+
+        if self.cancelled_optimistic_req_ids.len() > MAX_CANCELLED_OPTIMISTIC_REQS {
+            let excess = self.cancelled_optimistic_req_ids.len() - MAX_CANCELLED_OPTIMISTIC_REQS;
+            let victims: Vec<Uuid> = self
+                .cancelled_optimistic_req_ids
+                .iter()
+                .take(excess)
+                .copied()
+                .collect();
+            for id in victims {
+                self.cancelled_optimistic_req_ids.remove(&id);
+            }
+        }
+
+        if self.synced_composer_drafts.len() > MAX_SYNCED_COMPOSER_DRAFTS {
+            let excess = self.synced_composer_drafts.len() - MAX_SYNCED_COMPOSER_DRAFTS;
+            let mut by_updated: Vec<(String, i64)> = self
+                .synced_composer_drafts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.updated_at_ms))
+                .collect();
+            by_updated.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in by_updated.into_iter().take(excess) {
+                self.synced_composer_drafts.remove(&k);
+                self.composer_draft_client_seq.remove(&k);
+                self.last_sent_composer_draft.remove(&k);
+            }
+        }
+
+        if self.qa_verdicts_by_agent.len() > MAX_QA_VERDICTS_PER_HOST {
+            let mut to_remove = self.qa_verdicts_by_agent.len() - MAX_QA_VERDICTS_PER_HOST;
+            let mut victims: Vec<String> = self
+                .qa_verdicts_by_agent
+                .keys()
+                .filter(|id| {
+                    id.as_str() != keep_agent_id
+                        && self.active_timeline_agent_id.as_deref() != Some(id.as_str())
+                        && !self.agents.contains_key(id.as_str())
+                })
+                .cloned()
+                .collect();
+            for k in victims.drain(..) {
+                if to_remove == 0 {
+                    break;
+                }
+                self.qa_verdicts_by_agent.remove(&k);
+                to_remove -= 1;
+            }
+            if to_remove > 0 {
+                let fallback: Vec<String> = self
+                    .qa_verdicts_by_agent
+                    .keys()
+                    .filter(|id| id.as_str() != keep_agent_id)
+                    .take(to_remove)
+                    .cloned()
+                    .collect();
+                for k in fallback {
+                    self.qa_verdicts_by_agent.remove(&k);
+                }
+            }
+        }
+
+        // SettledMarkdownCache & StreamingMarkdownCache enforce bounded oldest-half eviction
+        // internally on insert (no full `.clear()` cache-cliff).
+        self.enforce_provider_subagent_timeline_bounds(None);
+    }
+
+    pub(super) fn is_timeline_subscribed(&self, agent_id: &str) -> bool {
+        !agent_id.starts_with("opt_")
+            && (self.active_timeline_agent_id.as_deref() == Some(agent_id)
+                || self.subscribed_timelines.contains(agent_id))
+    }
+
+    pub(super) fn outline_proves_older(&self, agent_id: &str, oldest_seq: u64) -> bool {
+        oldest_seq > 1
+            && self
+                .full_outline_prompts
+                .get(agent_id)
+                .and_then(|prompts| prompts.first())
+                .is_some_and(|first| first.seq > 0 && first.seq < oldest_seq)
+    }
+
+    pub(super) fn effective_timeline_has_older(&self, agent_id: &str, oldest_seq: u64) -> bool {
+        if self
+            .timeline_has_older
+            .get(agent_id)
+            .copied()
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if self.timeline_reached_origin.contains(agent_id) {
+            return false;
+        }
+        self.outline_proves_older(agent_id, oldest_seq)
+    }
+
+    pub(super) fn emulator_slot_mut(&mut self, slot: u8) -> &mut TerminalGridEmulator {
+        self.terminal_emulators
+            .entry(slot)
+            .or_insert_with(|| TerminalGridEmulator::new(100, 30))
+    }
+
+    pub(super) fn to_stored_host(&self) -> StoredHostProfile {
+        StoredHostProfile {
+            host_id: self.profile.host_id.clone(),
+            display_name: self.profile.hostname.clone(),
+            daemon_pubkey_b64: self.profile.daemon_pubkey_b64.clone(),
+            direct_endpoints: self.profile.direct_endpoints.clone(),
+            relay_url: self.profile.relay_url.clone(),
+            pairing_secret: self.profile.pairing_secret.clone(),
+            mesh_participate: self.profile.mesh_participate,
+            meta: StoredHostMeta {
+                custom_name: self.profile.custom_name.clone(),
+                ssh_alias: self.profile.ssh_alias.clone(),
+                route_mode: Some(self.profile.route_mode.as_str().to_string()),
+                remote_daemon_port: Some(self.profile.remote_daemon_port),
+                custom_direct_endpoint: self.profile.custom_direct_endpoint.clone(),
+                pairing_secret_updated_at_ms: self.profile.pairing_secret_updated_at_ms,
+                bridge_host_ids: self.bridge_host_ids.clone(),
+            },
+        }
+    }
+
+    pub(super) fn effective_display_name(&self) -> String {
+        self.profile
+            .effective_display_name_with_fallback(self.mesh_label.as_deref())
+    }
+
+    pub(super) fn to_card(&self) -> HostCardView {
+        let pending_approval_count = self
+            .agents
+            .values()
+            .filter(|a| {
+                a.archived_at.is_none()
+                    && matches!(a.status, AgentStatus::AwaitingPermission { .. })
+            })
+            .count() as u32;
+        let active_workspace_count = self
+            .workspaces
+            .iter()
+            .filter(|w| w.archived_at.is_none() && !w.background)
+            .count() as u32;
+        let active_agent_count = self
+            .agents
+            .values()
+            .filter(|a| a.archived_at.is_none() && !a.background && !a.is_subagent())
+            .count() as u32;
+        HostCardView {
+            host_id: self.profile.host_id.clone(),
+            display_name: self.effective_display_name(),
+            hostname: self.profile.hostname.clone(),
+            custom_name: self.profile.custom_name.clone(),
+            ssh_alias: self.profile.ssh_alias.clone(),
+            route_mode: self.profile.route_mode,
+            remote_daemon_port: self.profile.remote_daemon_port,
+            custom_direct_endpoint: self.profile.custom_direct_endpoint.clone(),
+            via_ssh_tunnel: self.via_ssh_tunnel,
+            last_ping_ms: self.last_ping_ms,
+            daemon_version: self.daemon_version.clone(),
+            daemon_protocol_version: self.daemon_protocol_version,
+            client_protocol_version: orbit_protocol::PROTOCOL_VERSION,
+            os_arch: self.os_arch.clone(),
+            daemon_pubkey_b64: self.profile.daemon_pubkey_b64.clone(),
+            direct_endpoints: self.profile.direct_endpoints.clone(),
+            relay_url: self.profile.relay_url.clone(),
+            connection_state: self.profile.state,
+            last_error: self.last_error.clone(),
+            available_providers: self.available_providers.clone(),
+            workspace_count: active_workspace_count,
+            agent_count: active_agent_count,
+            pending_approval_count,
+            supports_server_queue: self.daemon_protocol_version.is_some_and(|pv| pv >= 4),
+            supports_safe_queue_flush: self.supports_safe_queue_flush,
+            board_cas_supported: self.board_cas_supported,
+            composer_draft_sync_supported: self.composer_draft_sync_supported,
+            supports_rich_side_sessions: self.supports_rich_side_sessions,
+            is_local: self.is_local,
+            mesh_participate: self.profile.mesh_participate,
+        }
+    }
+
+    /// Begin a new pending `CreateTerminal` bind generation on `slot`, immediately severing
+    /// direct passthrough to any previously bound PTY and discarding stale queued frames from
+    /// any earlier superseded create so early input can NEVER leak into the old PTY.
+    pub(super) fn begin_pending_slot_create(
+        &mut self,
+        slot: u8,
+        request_id: Uuid,
+        explicit_slot: bool,
+    ) -> u64 {
+        self.next_terminal_slot_bind_gen = self.next_terminal_slot_bind_gen.saturating_add(1);
+        let bind_gen = self.next_terminal_slot_bind_gen;
+        let entry = PendingTerminalSlotBind {
+            request_id,
+            bind_gen,
+            explicit_slot,
+            expected_terminal_id: None,
+            rebind_attempts: 0,
+        };
+        if let Some(old) = self.pending_slot_create_by_slot.insert(slot, entry) {
+            self.pending_slot_create_by_req.remove(&old.request_id);
+        }
+        if let Some(old_attach) = self.pending_slot_attach_by_slot.remove(&slot) {
+            self.pending_slot_attach_by_req
+                .remove(&old_attach.request_id);
+        }
+        self.pending_slot_create_by_req
+            .insert(request_id, (slot, bind_gen));
+        self.rebinding_drop_slots.remove(&slot);
+        self.suppressed_legacy_temp_slots.remove(&slot);
+        self.slot_confirmed_gen.remove(&slot);
+        self.slot_terminal_ids.remove(&slot);
+        self.slot_attach_dispatched_gen.remove(&slot);
+        self.pending_slot_frames.remove(&slot);
+        self.pending_slot_raw_history.remove(&slot);
+        self.blocked_terminal_slots.remove(&slot);
+        bind_gen
+    }
+
+    /// Begin a tracked in-flight `AttachTerminal` request on `slot` with positive `request_id`
+    /// correlation (`R4-P1-1`), releasing any prior legacy temporary-slot suppression (`R4-P0`).
+    pub(super) fn begin_pending_slot_attach(
+        &mut self,
+        slot: u8,
+        request_id: Uuid,
+        terminal_id: String,
+        silent: bool,
+    ) -> u64 {
+        self.next_terminal_slot_bind_gen = self.next_terminal_slot_bind_gen.saturating_add(1);
+        let attach_gen = self.next_terminal_slot_bind_gen;
+        let previous_id = self.slot_terminal_ids.get(&slot);
+        if previous_id.is_some_and(|id| id != &terminal_id)
+            || self.rebinding_drop_slots.contains_key(&slot)
+        {
+            // A superseding attach must keep dropping output until its own confirmation.
+            self.rebinding_drop_slots.insert(slot, request_id);
+        }
+        if let Some(old_create) = self.pending_slot_create_by_slot.remove(&slot) {
+            self.pending_slot_create_by_req
+                .remove(&old_create.request_id);
+        }
+        if let Some(old_attach) = self.pending_slot_attach_by_slot.insert(
+            slot,
+            PendingTerminalSlotAttach {
+                request_id,
+                attach_gen,
+                terminal_id,
+                silent,
+            },
+        ) {
+            self.pending_slot_attach_by_req
+                .remove(&old_attach.request_id);
+        }
+        self.pending_slot_attach_by_req
+            .insert(request_id, (slot, attach_gen));
+        self.suppressed_legacy_temp_slots.remove(&slot);
+        self.blocked_terminal_slots.remove(&slot);
+        attach_gen
+    }
+
+    pub(super) fn cancel_pending_slot_create(&mut self, slot: u8) {
+        if let Some(old) = self.pending_slot_create_by_slot.remove(&slot) {
+            self.pending_slot_create_by_req.remove(&old.request_id);
+        }
+        if let Some(old_attach) = self.pending_slot_attach_by_slot.remove(&slot) {
+            self.pending_slot_attach_by_req
+                .remove(&old_attach.request_id);
+        }
+        self.rebinding_drop_slots.remove(&slot);
+        self.pending_slot_frames.remove(&slot);
+        self.blocked_terminal_slots.remove(&slot);
+    }
+}
+
+pub(super) const THREAD_SYNC_PREFIX: &str = "orbit.thread_pref.v1/";
+pub(super) fn thread_sync_key(pref: &ClientThreadPref) -> String {
+    // A length prefix keeps arbitrary host and agent identifiers unambiguous.
+    format!(
+        "{THREAD_SYNC_PREFIX}{}:{}{}",
+        pref.host_id.len(),
+        pref.host_id,
+        pref.agent_id
+    )
+}
+
+pub(super) fn mask_push_token(token: &str) -> String {
+    let chars: Vec<char> = token.trim().chars().collect();
+    if chars.len() <= 12 {
+        return "••••".to_string();
+    }
+    let prefix: String = chars.iter().take(6).collect();
+    let suffix: String = chars[chars.len().saturating_sub(4)..].iter().collect();
+    format!("{prefix}…{suffix}")
+}
+
+pub(super) fn host_agent_has_unresolved_questions(h: &HostMemoryState, agent_id: &str) -> bool {
+    let Some(events) = h.timelines.get(agent_id) else {
+        return false;
+    };
+    let mut resolved: HashSet<&str> = HashSet::new();
+    for ev in events.iter() {
+        if let TimelinePayload::QuestionResolved { request_id, .. } = &ev.payload {
+            resolved.insert(request_id.as_str());
+        }
+    }
+    events.iter().any(|ev| {
+        matches!(
+            &ev.payload,
+            TimelinePayload::QuestionRequest { request_id, .. }
+                if !resolved.contains(request_id.as_str())
+        )
+    })
+}
+
+pub(super) fn reconcile_pending_queue_ops(state: &mut HostMemoryState, agent: &mut AgentSummary) {
+    let ag_id = agent.agent_id.as_str();
+    if let Some(rejs) = state.rejected_queue_add_ids.get_mut(ag_id) {
+        rejs.retain(|rid| !agent.queued_prompts.iter().any(|q| &q.queue_id == rid));
+        if rejs.is_empty() {
+            state.rejected_queue_add_ids.remove(ag_id);
+        }
+    }
+    if let Some(opt_ids) = state.optimistic_queue_add_ids.get_mut(ag_id) {
+        let mut lost_after_disconnect = Vec::new();
+        opt_ids.retain(|qid| {
+            // Daemon authoritative snapshot confirms this row -> no longer optimistic.
+            if agent.queued_prompts.iter().any(|q| &q.queue_id == qid) {
+                return false;
+            }
+            // Still awaiting confirmation on an active in-flight EnqueuePrompt -> stay optimistic.
+            let still_pending = state
+                .pending_queue_adds
+                .get(ag_id)
+                .is_some_and(|adds| adds.iter().any(|(_, pq)| &pq.queue_id == qid));
+            if still_pending {
+                return true;
+            }
+            // Disconnected before daemon confirmed AND absent from the new authoritative snapshot:
+            // mark rejected unless authoritative timeline already recorded `u_q_<qid>` (R6-03).
+            let expected_msg_id = format!("u_q_{qid}");
+            let already_on_timeline = state.timelines.get(ag_id).is_some_and(|evs| {
+                evs.iter().any(|ev| {
+                    ev.seq > 0
+                        && matches!(
+                            &ev.payload,
+                            TimelinePayload::UserPrompt { message_id, .. }
+                                if message_id == &expected_msg_id
+                        )
+                })
+            });
+            if !already_on_timeline {
+                lost_after_disconnect.push(qid.clone());
+            }
+            false
+        });
+        if opt_ids.is_empty() {
+            state.optimistic_queue_add_ids.remove(ag_id);
+        }
+        if !lost_after_disconnect.is_empty() {
+            let rejs = state
+                .rejected_queue_add_ids
+                .entry(ag_id.to_string())
+                .or_default();
+            for qid in lost_after_disconnect {
+                if !rejs.iter().any(|existing| existing == &qid) {
+                    rejs.push(qid);
+                }
+            }
+        }
+    }
+    if let Some(adds) = state.pending_queue_adds.get_mut(ag_id) {
+        adds.retain(|(_, qv)| {
+            !agent
+                .queued_prompts
+                .iter()
+                .any(|q| q.queue_id == qv.queue_id)
+        });
+        for (_, qv) in adds.iter() {
+            agent.queued_prompts.push(qv.clone());
+        }
+        if adds.is_empty() {
+            state.pending_queue_adds.remove(ag_id);
+        }
+    }
+    if let Some(removals) = state.pending_queue_removals.get_mut(ag_id) {
+        removals.retain(|(_, qid, _)| agent.queued_prompts.iter().any(|q| q.queue_id == *qid));
+        for (_, qid, _) in removals.iter() {
+            agent.queued_prompts.retain(|q| q.queue_id != *qid);
+        }
+        if removals.is_empty() {
+            state.pending_queue_removals.remove(ag_id);
+        }
+    }
+    if let Some((_, desired_ids, _)) = state.pending_queue_reorders.get(ag_id) {
+        let matches_desired = {
+            let mut desired_iter = desired_ids
+                .iter()
+                .filter(|id| agent.queued_prompts.iter().any(|q| q.queue_id == **id));
+            agent
+                .queued_prompts
+                .iter()
+                .all(|q| desired_iter.next().is_none_or(|want| q.queue_id == *want))
+        };
+        if matches_desired {
+            state.pending_queue_reorders.remove(ag_id);
+        } else if agent.queued_prompts.len() >= 2 {
+            let desired = desired_ids.clone();
+            let mut by_id: HashMap<String, QueuedPromptView> = agent
+                .queued_prompts
+                .drain(..)
+                .map(|q| (q.queue_id.clone(), q))
+                .collect();
+            let mut reordered = Vec::with_capacity(by_id.len());
+            for qid in &desired {
+                if let Some(item) = by_id.remove(qid) {
+                    reordered.push(item);
+                }
+            }
+            let mut remaining: Vec<_> = by_id.into_values().collect();
+            remaining.sort_by_key(|q| q.created_at);
+            reordered.extend(remaining);
+            agent.queued_prompts = reordered;
+        }
+    }
+}
+
+pub(super) fn clear_pending_queue_op_by_req(
+    state: &mut HostMemoryState,
+    req_id: Uuid,
+    rollback_failed_op: bool,
+) -> bool {
+    let mut changed = false;
+    let mut empty_add_keys = Vec::new();
+    let mut dirty_add_agents = Vec::new();
+    for (ag_id, list) in state.pending_queue_adds.iter_mut() {
+        let mut acked_qids = Vec::new();
+        let mut rolled_back_qids = Vec::new();
+        list.retain(|(rid, qv)| {
+            if *rid == req_id {
+                if rollback_failed_op {
+                    rolled_back_qids.push(qv.queue_id.clone());
+                } else {
+                    acked_qids.push(qv.queue_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if !acked_qids.is_empty()
+            && let Some(opt_ids) = state.optimistic_queue_add_ids.get_mut(ag_id)
+        {
+            for qid in &acked_qids {
+                opt_ids.remove(qid);
+            }
+            if opt_ids.is_empty() {
+                state.optimistic_queue_add_ids.remove(ag_id);
+            }
+        }
+        if !rolled_back_qids.is_empty() {
+            if let Some(opt_ids) = state.optimistic_queue_add_ids.get_mut(ag_id) {
+                for qid in &rolled_back_qids {
+                    opt_ids.remove(qid);
+                }
+                if opt_ids.is_empty() {
+                    state.optimistic_queue_add_ids.remove(ag_id);
+                }
+            }
+            if let Some(ag) = state.agents.get_mut(ag_id) {
+                ag.queued_prompts
+                    .retain(|q| !rolled_back_qids.iter().any(|id| id == &q.queue_id));
+                let rejs = state
+                    .rejected_queue_add_ids
+                    .entry(ag_id.clone())
+                    .or_default();
+                for qid in &rolled_back_qids {
+                    if !rejs.iter().any(|existing| existing == qid) {
+                        rejs.push(qid.clone());
+                    }
+                }
+                dirty_add_agents.push(ag_id.clone());
+                changed = true;
+            }
+        }
+        if list.is_empty() {
+            empty_add_keys.push(ag_id.clone());
+        }
+    }
+    for k in empty_add_keys {
+        state.pending_queue_adds.remove(&k);
+    }
+    for ag_id in dirty_add_agents {
+        state.mark_stage_meta_dirty(&ag_id);
+    }
+
+    let mut empty_rem_keys = Vec::new();
+    let mut dirty_rem_agents = Vec::new();
+    for (ag_id, list) in state.pending_queue_removals.iter_mut() {
+        let mut restored_items: Vec<(usize, QueuedPromptView)> = Vec::new();
+        list.retain(|(rid, _, backup)| {
+            if *rid == req_id {
+                if rollback_failed_op && let Some(item) = backup.clone() {
+                    restored_items.push(item);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if !restored_items.is_empty()
+            && let Some(ag) = state.agents.get_mut(ag_id)
+        {
+            for (orig_idx, qv) in restored_items {
+                if !ag.queued_prompts.iter().any(|q| q.queue_id == qv.queue_id) {
+                    let insert_at = orig_idx.min(ag.queued_prompts.len());
+                    ag.queued_prompts.insert(insert_at, qv);
+                    changed = true;
+                }
+            }
+            dirty_rem_agents.push(ag_id.clone());
+        }
+        if list.is_empty() {
+            empty_rem_keys.push(ag_id.clone());
+        }
+    }
+    for k in empty_rem_keys {
+        state.pending_queue_removals.remove(&k);
+    }
+    for ag_id in dirty_rem_agents {
+        state.mark_stage_meta_dirty(&ag_id);
+    }
+    let reorder_agents: Vec<String> = state
+        .pending_queue_reorders
+        .iter()
+        .filter(|(_, (rid, _, _))| *rid == req_id)
+        .map(|(ag_id, _)| ag_id.clone())
+        .collect();
+    for ag_id in reorder_agents {
+        if let Some((_, _, previous_order)) = state.pending_queue_reorders.remove(&ag_id)
+            && rollback_failed_op
+            && let Some(ag) = state.agents.get_mut(&ag_id)
+        {
+            // Restore only the relative ordering of still-present items from `previous_order`
+            // while preserving any concurrently enqueued items (e.g. item C) at the tail (R3-06).
+            let mut current_by_id: HashMap<String, QueuedPromptView> = HashMap::new();
+            let mut current_order_ids: Vec<String> = Vec::with_capacity(ag.queued_prompts.len());
+            for q in ag.queued_prompts.drain(..) {
+                current_order_ids.push(q.queue_id.clone());
+                current_by_id.insert(q.queue_id.clone(), q);
+            }
+            let mut restored = Vec::with_capacity(current_by_id.len());
+            for prev in &previous_order {
+                if let Some(item) = current_by_id.remove(&prev.queue_id) {
+                    restored.push(item);
+                }
+            }
+            for qid in current_order_ids {
+                if let Some(item) = current_by_id.remove(&qid) {
+                    restored.push(item);
+                }
+            }
+            ag.queued_prompts = restored;
+            state.mark_stage_meta_dirty(&ag_id);
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(super) fn upsert_cached_artifact(list: &mut Vec<ArtifactSummary>, artifact: ArtifactSummary) {
+    if let Some(slot) = list
+        .iter_mut()
+        .find(|existing| existing.artifact_id == artifact.artifact_id)
+    {
+        *slot = artifact;
+    } else {
+        list.insert(0, artifact);
+    }
+    list.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+    });
+}
+
+pub(super) fn upsert_cached_goal(list: &mut Vec<GoalRunRecord>, goal: GoalRunRecord) {
+    if let Some(slot) = list
+        .iter_mut()
+        .find(|existing| existing.goal_id == goal.goal_id)
+    {
+        *slot = goal;
+    } else {
+        list.insert(0, goal);
+    }
+    list.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| b.goal_id.cmp(&a.goal_id))
+    });
+}
+
+pub(super) fn upsert_cached_monitor(
+    list: &mut Vec<MonitorWatchRecord>,
+    monitor: MonitorWatchRecord,
+) {
+    if let Some(slot) = list
+        .iter_mut()
+        .find(|existing| existing.monitor_id == monitor.monitor_id)
+    {
+        *slot = monitor;
+    } else {
+        list.insert(0, monitor);
+    }
+    list.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.monitor_id.cmp(&a.monitor_id))
+    });
+}
+
+pub(super) fn upsert_cached_workflow_run(
+    list: &mut Vec<WorkflowRunRecord>,
+    run: WorkflowRunRecord,
+) {
+    if let Some(slot) = list
+        .iter_mut()
+        .find(|existing| existing.run_id == run.run_id)
+    {
+        *slot = run;
+    } else {
+        list.insert(0, run);
+    }
+    list.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| b.run_id.cmp(&a.run_id))
+    });
+    list.truncate(100);
+}
+
+pub(super) fn prune_pending_git_diff_requests_not_queued(h: &mut HostMemoryState) {
+    let queued_git_diff_ids: HashSet<Uuid> = h
+        .transient_requests
+        .iter()
+        .filter_map(|msg| match msg {
+            WireMessage::GetGitDiff { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    h.pending_git_diff_requests
+        .retain(|req_id, _| queued_git_diff_ids.contains(req_id));
+    let queued_git_status_ids: HashSet<Uuid> = h
+        .transient_requests
+        .iter()
+        .filter_map(|msg| match msg {
+            WireMessage::GetGitStatus { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    h.pending_git_status_requests
+        .retain(|req_id, _| queued_git_status_ids.contains(req_id));
+    h.git_pending_mutation_reverify_by_cwd
+        .retain(|norm_cwd, reverify_wm| {
+            h.pending_git_status_requests
+                .values()
+                .any(|(req_cwd, _, req_seq, _)| req_cwd == norm_cwd && *req_seq > *reverify_wm)
+        });
+}
+
+pub(super) fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) {
+    prune_pending_git_diff_requests_not_queued(h);
+    h.pending_rpcs.fail_all(reason);
+    if let Some(ref session) = h.session {
+        session.fail_pending_rpcs(reason);
+    }
+
+    for (_, pending) in h.pending_git_mutations.drain() {
+        let _ = pending.tx.send(Err(reason.to_string()));
+    }
+    for (_, (_, tx)) in h.pending_artifact_lists.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    h.unsolicited_unfiltered_artifact_reqs.clear();
+    for (_, (_, tx)) in h.pending_managed_skills_lists.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    h.background_managed_skills_reqs.clear();
+    h.path_rules_by_cwd.clear();
+    h.background_routing_account_reqs.clear();
+    h.background_timer_list_reqs.clear();
+    h.active_preview_tunnels.clear();
+    for (_, listener) in h.active_preview_listeners.drain() {
+        let _ = listener.shutdown_connections();
+    }
+    for (req_id, st) in h.pending_side_questions.drain() {
+        st.finish(
+            &req_id.to_string(),
+            String::new(),
+            Some(reason.to_string()),
+            false,
+            None,
+        );
+    }
+
+    // Clean up stateful per-session maps for requests not queued in `transient_requests`
+    // so disconnects never leak stale guards, queue removals, slot bindings, or permissions.
+    let queued_terminal_req_ids: HashSet<Uuid> = h
+        .transient_requests
+        .iter()
+        .filter_map(|m| match m {
+            WireMessage::CreateTerminal { request_id, .. }
+            | WireMessage::AttachTerminal { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    h.pending_slot_create_by_slot.retain(|slot, entry| {
+        let keep = queued_terminal_req_ids.contains(&entry.request_id);
+        if !keep {
+            h.pending_slot_frames.remove(slot);
+        }
+        keep
+    });
+    h.pending_slot_create_by_req
+        .retain(|req_id, _| queued_terminal_req_ids.contains(req_id));
+    h.pending_slot_attach_by_slot.retain(|slot, entry| {
+        let keep = queued_terminal_req_ids.contains(&entry.request_id);
+        if !keep {
+            h.pending_slot_frames.remove(slot);
+        }
+        keep
+    });
+    h.pending_slot_attach_by_req
+        .retain(|req_id, _| queued_terminal_req_ids.contains(req_id));
+    h.rebinding_drop_slots
+        .retain(|_, req_id| queued_terminal_req_ids.contains(req_id));
+
+    let queued_config_req_ids: HashSet<Uuid> = h
+        .transient_requests
+        .iter()
+        .filter_map(|m| match m {
+            WireMessage::SetAgentConfig { request_id, .. }
+            | WireMessage::SetSessionMode { request_id, .. }
+            | WireMessage::SetAgentModel { request_id, .. }
+            | WireMessage::SwitchAgentProvider { request_id, .. } => Some(*request_id),
+            WireMessage::UpdateAgent(req) => Some(req.request_id),
+            _ => None,
+        })
+        .collect();
+    h.pending_config_guards.retain(|_, guard| {
+        (queued_config_req_ids.contains(&guard.req_id)
+            || h.agent_req_by_req_id.contains_key(&guard.req_id))
+            && guard.set_at.elapsed() < PENDING_CONFIG_GUARD_TTL
+    });
+
+    let queued_queue_removal_req_ids: HashSet<Uuid> = h
+        .transient_requests
+        .iter()
+        .filter_map(|m| match m {
+            WireMessage::RemoveQueuedPrompt { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    h.pending_queue_removals.retain(|_, list| {
+        list.retain(|(req_id, _, _)| {
+            queued_queue_removal_req_ids.contains(req_id)
+                || h.agent_req_by_req_id.contains_key(req_id)
+        });
+        !list.is_empty()
+    });
+    h.pending_permissions.clear();
+}

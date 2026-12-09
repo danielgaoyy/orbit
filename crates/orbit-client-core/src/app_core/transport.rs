@@ -1,0 +1,2169 @@
+//! Multi-host connection lifecycle, reconnect backoff, wire outbox, and sync state.
+
+use super::*;
+
+pub(super) fn has_usable_direct_endpoints(profile: &SavedHostProfile) -> bool {
+    profile
+        .custom_direct_endpoint
+        .as_deref()
+        .is_some_and(|ep| !ep.trim().is_empty())
+        || profile
+            .direct_endpoints
+            .iter()
+            .any(|ep| !ep.trim().is_empty() && !orbit_crypto::is_tun_benchmark_endpoint(ep))
+}
+
+pub(super) fn initial_connecting_state(profile: &SavedHostProfile) -> HostConnectionState {
+    if matches!(profile.route_mode, HostRouteMode::RelayOnly)
+        || (!has_usable_direct_endpoints(profile)
+            && profile
+                .ssh_alias
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty()))
+    {
+        HostConnectionState::ConnectingRelay
+    } else {
+        HostConnectionState::ConnectingDirect
+    }
+}
+
+pub(super) fn reconcile_welcome_direct_endpoints(
+    current: &[String],
+    welcome_endpoints: &[String],
+    is_local: bool,
+    connected_direct: bool,
+) -> Vec<String> {
+    let normalized_welcome: Vec<String> = welcome_endpoints
+        .iter()
+        .map(|ep| orbit_crypto::normalize_ws_endpoint(ep))
+        .filter(|ep| !ep.is_empty() && !orbit_crypto::is_tun_benchmark_endpoint(ep))
+        .collect();
+    let fresh_shareable = filter_shareable_endpoints(&normalized_welcome);
+
+    let keep_loopback = is_local || connected_direct;
+    let mut updated = Vec::new();
+    if !fresh_shareable.is_empty() {
+        if keep_loopback {
+            for ep in current {
+                if is_loopback_endpoint(ep) && !updated.contains(ep) {
+                    updated.push(ep.clone());
+                }
+            }
+        }
+        for ep in fresh_shareable {
+            if !updated.contains(&ep) {
+                updated.push(ep);
+            }
+        }
+        for ep in filter_shareable_endpoints(current) {
+            if !updated.contains(&ep) {
+                updated.push(ep);
+            }
+        }
+    } else if !normalized_welcome.is_empty()
+        && normalized_welcome.iter().all(|ep| is_loopback_endpoint(ep))
+    {
+        if is_local {
+            for ep in normalized_welcome {
+                if !updated.contains(&ep) {
+                    updated.push(ep);
+                }
+            }
+        } else if connected_direct {
+            for ep in current {
+                if is_loopback_endpoint(ep) && !updated.contains(ep) {
+                    updated.push(ep.clone());
+                }
+            }
+        }
+    } else {
+        for ep in current {
+            if !orbit_crypto::is_tun_benchmark_endpoint(ep) && !updated.contains(ep) {
+                updated.push(ep.clone());
+            }
+        }
+    }
+    updated
+}
+
+pub(super) struct ConnectAttemptGuard {
+    pub(super) core: Arc<OrbitAppCore>,
+    pub(super) host_id: String,
+    pub(super) attempt_gen: u64,
+    pub(super) dial_gen: u64,
+    pub(super) active: bool,
+}
+
+impl ConnectAttemptGuard {
+    pub(super) fn defuse(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ConnectAttemptGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut guard) = self.core.hosts.write()
+            && let Some(h) = guard.get_mut(&self.host_id)
+            && h.connect_attempt_gen == self.attempt_gen
+            && h.session_gen == self.dial_gen
+        {
+            h.connecting_in_flight = false;
+            h.connect_started_at = None;
+            h.connect_abort = None;
+            if h.session.is_none() {
+                h.profile.state = HostConnectionState::Disconnected;
+            }
+        }
+    }
+}
+
+pub(super) fn should_strip_remote_loopback(
+    is_local: bool,
+    ssh_alias: Option<&str>,
+    route_mode: HostRouteMode,
+    relay_url: Option<&str>,
+    direct_endpoints: &[String],
+) -> bool {
+    !is_local
+        && (ssh_alias.is_some_and(|s| !s.trim().is_empty())
+            || matches!(
+                route_mode,
+                HostRouteMode::SshTunnel | HostRouteMode::RelayOnly
+            )
+            || relay_url.is_some_and(|r| !r.trim().is_empty())
+            || direct_endpoints.iter().any(|ep| {
+                !is_loopback_endpoint(ep) && !crate::cloud_sync::is_tun_benchmark_endpoint(ep)
+            }))
+}
+
+pub(super) fn read_local_host_identity_pair_in(orbit_dir: &Path) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(orbit_dir.join("host-keypair.json")).ok()?;
+    let kp: orbit_crypto::HostIdentityKeypair = serde_json::from_str(&raw).ok()?;
+    let host_id = kp.host_id().ok()?;
+    Some((host_id, kp.public_key_b64))
+}
+
+pub(super) fn read_local_host_identity_and_secret() -> (Option<(String, String)>, Option<String>) {
+    let Some(orbit_dir) = crate::desktop_ops::resolve_orbit_home_dir() else {
+        return (None, None);
+    };
+    let identity = read_local_host_identity_pair_in(&orbit_dir);
+    let secret = crate::desktop_ops::read_local_daemon_pairing_secret_in(&orbit_dir);
+    (identity, secret)
+}
+
+pub(super) fn should_adopt_daemon_relay(
+    current: Option<&str>,
+    daemon_relay: &str,
+    is_local: bool,
+    has_pending_override: bool,
+) -> bool {
+    let daemon_trimmed = daemon_relay.trim();
+    if daemon_trimmed.is_empty() || has_pending_override {
+        return false;
+    }
+    let Some(cur) = current.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if cur == daemon_trimmed {
+        return false;
+    }
+    if is_legacy_ssh_relay_without_ft(cur) && !is_legacy_ssh_relay_without_ft(daemon_trimmed) {
+        return true;
+    }
+    is_local && !is_legacy_ssh_relay_without_ft(daemon_trimmed)
+}
+
+impl OrbitAppCore {
+    pub fn connect_all_hosts(self: &Arc<Self>) {
+        let ids: Vec<String> = self
+            .hosts
+            .read()
+            .map(|g| {
+                g.iter()
+                    .filter(|(_, h)| {
+                        !(h.session.is_some()
+                            && h.profile.state != HostConnectionState::Disconnected)
+                            && !h.connecting_in_flight
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in ids {
+            self.connect_host_async(id);
+        }
+        self.schedule_cloud_auto_sync(true);
+    }
+
+    pub fn connect_host_async(self: &Arc<Self>, host_id: String) {
+        self.connect_host_async_with_options(host_id, false);
+    }
+
+    pub fn reconnect_host_async(self: &Arc<Self>, host_id: String) {
+        self.connect_host_async_with_options(host_id, true);
+    }
+
+    pub(super) fn connect_host_async_with_options(
+        self: &Arc<Self>,
+        host_id: String,
+        force_preempt: bool,
+    ) {
+        let started = {
+            let Ok(mut guard) = self.hosts.write() else {
+                return;
+            };
+            let Some(h) = guard.get_mut(&host_id) else {
+                return;
+            };
+            if h.connecting_in_flight {
+                let stale = h
+                    .connect_started_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(35));
+                if !force_preempt && !stale {
+                    return;
+                }
+                if let Some(abort) = h.connect_abort.take() {
+                    abort.abort();
+                }
+                h.connecting_in_flight = false;
+                h.connect_started_at = None;
+            }
+            h.connect_attempt_gen = h.connect_attempt_gen.wrapping_add(1);
+            let attempt_gen = h.connect_attempt_gen;
+            h.connecting_in_flight = true;
+            h.connect_started_at = Some(std::time::Instant::now());
+            h.reconnect_scheduled = false;
+            h.profile.state = initial_connecting_state(&h.profile);
+            h.last_error = None;
+            h.session = None;
+            h.supports_safe_queue_flush = false;
+            h.board_cas_supported = false;
+            reset_host_composer_draft_session_state(h);
+            h.session_gen = h.session_gen.wrapping_add(1);
+            let dial_gen = h.session_gen;
+            let _ = h.session_gen_tx.send(dial_gen);
+            let core = Arc::clone(self);
+            let owned_id = host_id.clone();
+            let join = self.runtime.spawn(async move {
+                core.connect_host_task(&owned_id, attempt_gen, dial_gen)
+                    .await;
+            });
+            h.connect_abort = Some(join.abort_handle());
+            true
+        };
+        if started {
+            self.emit(|revision| CoreNotification::FleetChanged { revision });
+            self.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: host_id.clone(),
+            });
+        }
+    }
+
+    pub(super) async fn connect_host_task(
+        self: &Arc<Self>,
+        host_id: &str,
+        attempt_gen: u64,
+        dial_gen: u64,
+    ) {
+        let mut attempt_guard = ConnectAttemptGuard {
+            core: Arc::clone(self),
+            host_id: host_id.to_string(),
+            attempt_gen,
+            dial_gen,
+            active: true,
+        };
+        let (profile, is_local_host, has_online_bridge) = {
+            let Ok(mut guard) = self.hosts.write() else {
+                return;
+            };
+            let online_bridge = guard
+                .iter()
+                .any(|(hid, h)| hid.as_str() != host_id && h.session.is_some());
+            let Some(h) = guard.get_mut(host_id) else {
+                attempt_guard.defuse();
+                return;
+            };
+            if h.connect_attempt_gen != attempt_gen || h.session_gen != dial_gen {
+                attempt_guard.defuse();
+                return;
+            }
+            h.supports_safe_queue_flush = false;
+            h.board_cas_supported = false;
+            reset_host_composer_draft_session_state(h);
+            h.caught_up_agents.clear();
+            h.timeline_loading_older.clear();
+            h.pending_timeline_before_requests.clear();
+            h.pending_tail_catchups.clear();
+            h.slot_attach_dispatched_gen.clear();
+            h.slot_confirmed_gen.clear();
+            h.pending_slot_frames.clear();
+            h.pending_slot_create_by_slot.clear();
+            h.pending_slot_create_by_req.clear();
+            h.pending_slot_attach_by_slot.clear();
+            h.pending_slot_attach_by_req.clear();
+            h.rebinding_drop_slots.clear();
+            h.pending_workspace_scripts_requests.clear();
+            h.applied_workspace_scripts_request_ids.clear();
+            h.suppressed_legacy_temp_slots.clear();
+            h.blocked_terminal_slots.clear();
+            if h.transient_requests.is_empty()
+                && self
+                    .store
+                    .has_pending_outbox(host_id)
+                    .is_ok_and(|pending| !pending)
+            {
+                h.agent_req_by_req_id.clear();
+            }
+            fail_pending_host_requests(h, "Host reconnecting before request completed");
+            (h.profile.clone(), h.is_local, online_bridge)
+        };
+
+        let fallback_relays: Vec<String> =
+            if !is_local_host && profile.route_mode != HostRouteMode::DirectOnly {
+                load_fleet_network_from_store(&self.store)
+                    .map(|net| {
+                        let mut list = Vec::new();
+                        if let Some(primary) = net.primary_relay_url
+                            && !is_legacy_ssh_relay_without_ft(&primary)
+                        {
+                            list.push(primary);
+                        }
+                        for u in net.relay_urls {
+                            if !is_legacy_ssh_relay_without_ft(&u) && !list.contains(&u) {
+                                list.push(u);
+                            }
+                        }
+                        list
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+        let phase_core = Arc::clone(self);
+        let phase_host_id = host_id.to_string();
+        let on_phase = move |next_state: HostConnectionState| {
+            let changed = if let Ok(mut guard) = phase_core.hosts.write()
+                && let Some(h) = guard.get_mut(&phase_host_id)
+                && h.connect_attempt_gen == attempt_gen
+                && h.session_gen == dial_gen
+                && h.connecting_in_flight
+                && h.profile.state != next_state
+            {
+                h.profile.state = next_state;
+                true
+            } else {
+                false
+            };
+            if changed {
+                phase_core.emit(|revision| CoreNotification::FleetChanged { revision });
+                phase_core.emit(|revision| CoreNotification::HostChanged {
+                    revision,
+                    host_id: phase_host_id.clone(),
+                });
+            }
+        };
+
+        let active_mesh = self.active_mesh_id();
+        let connect_fut = async {
+            if !is_local_host
+                && profile.route_mode != HostRouteMode::DirectOnly
+                && has_online_bridge
+            {
+                let smart_fut = connect_smart_with_mesh_and_progress(
+                    &profile,
+                    &fallback_relays,
+                    None,
+                    Some(&active_mesh),
+                    &on_phase,
+                );
+                tokio::pin!(smart_fut);
+                let mut smart_err_early = None;
+                let race_winner = tokio::select! {
+                    res = &mut smart_fut => match res {
+                        Ok(handle) => Some(Ok(handle)),
+                        Err(err) => {
+                            smart_err_early = Some(err);
+                            None
+                        }
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(600)) => None,
+                };
+                if let Some(winner) = race_winner {
+                    winner
+                } else if let Some(early_err) = smart_err_early {
+                    if early_err.is_auth_error() {
+                        Err(early_err)
+                    } else if let Some(bridged) = self
+                        .try_connect_host_via_peer_bridges(host_id, &profile)
+                        .await
+                    {
+                        Ok(bridged)
+                    } else {
+                        Err(early_err)
+                    }
+                } else {
+                    let bridge_fut = self.try_connect_host_via_peer_bridges(host_id, &profile);
+                    tokio::pin!(bridge_fut);
+                    tokio::select! {
+                        res = &mut smart_fut => match res {
+                            Ok(handle) => Ok(handle),
+                            Err(err) if !err.is_auth_error() => {
+                                if let Some(bridged) = bridge_fut.await {
+                                    Ok(bridged)
+                                } else {
+                                    Err(err)
+                                }
+                            }
+                            Err(err) => Err(err),
+                        },
+                        maybe_bridged = &mut bridge_fut => {
+                            if let Some(bridged) = maybe_bridged {
+                                Ok(bridged)
+                            } else {
+                                smart_fut.await
+                            }
+                        }
+                    }
+                }
+            } else {
+                match connect_smart_with_mesh_and_progress(
+                    &profile,
+                    &fallback_relays,
+                    None,
+                    Some(&active_mesh),
+                    &on_phase,
+                )
+                .await
+                {
+                    Ok(handle) => Ok(handle),
+                    Err(smart_err)
+                        if !smart_err.is_auth_error()
+                            && profile.route_mode != HostRouteMode::DirectOnly =>
+                    {
+                        if let Some(bridged) = self
+                            .try_connect_host_via_peer_bridges(host_id, &profile)
+                            .await
+                        {
+                            Ok(bridged)
+                        } else {
+                            Err(smart_err)
+                        }
+                    }
+                    Err(smart_err) => Err(smart_err),
+                }
+            }
+        };
+
+        let connect_res = tokio::time::timeout(Duration::from_secs(30), connect_fut)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ClientCoreError::Handshake(
+                    "host connection attempt timed out".into(),
+                ))
+            });
+
+        match connect_res {
+            Ok(handle) => {
+                let mut wire_rx = handle.subscribe_wire();
+                let mut term_rx = handle.subscribe_terminal();
+                let welcome_host = handle.welcome_host.clone();
+                let (
+                    queued_outbox,
+                    resub_timelines,
+                    resync_provider_subagent_parents,
+                    resub_provider_subagents,
+                    resub_terminals,
+                    conn_gen,
+                ) = {
+                    let Ok(mut guard) = self.hosts.write() else {
+                        return;
+                    };
+                    let Some(h) = guard.get_mut(host_id) else {
+                        attempt_guard.defuse();
+                        return;
+                    };
+                    if h.session_gen != dial_gen || h.connect_attempt_gen != attempt_gen {
+                        attempt_guard.defuse();
+                        return;
+                    }
+                    attempt_guard.defuse();
+                    h.connecting_in_flight = false;
+                    h.connect_started_at = None;
+                    h.connect_abort = None;
+                    h.reconnect_scheduled = false;
+                    h.reconnect_attempt = 0;
+                    h.ssh_heal_attempted = false;
+                    h.profile.state = handle.mode;
+                    h.via_ssh_tunnel = handle.via_ssh_tunnel;
+                    h.last_error = None;
+                    h.session_gen = h.session_gen.wrapping_add(1);
+                    let conn_gen = h.session_gen;
+                    let _ = h.session_gen_tx.send(conn_gen);
+                    // Bind `supports_safe_queue_flush` strictly to this new connection generation:
+                    // reset to `false` until this generation's `Welcome` explicitly advertises it
+                    // (or adopt it atomically under the same lock when already bundled with handle).
+                    h.supports_safe_queue_flush = welcome_host
+                        .as_ref()
+                        .is_some_and(|host_info| host_info.supports_safe_queue_flush);
+                    h.composer_draft_sync_supported = welcome_host
+                        .as_ref()
+                        .is_some_and(|host_info| host_info.composer_draft_sync_supported);
+                    h.supports_rich_side_sessions = welcome_host
+                        .as_ref()
+                        .is_some_and(|host_info| host_info.supports_rich_side_sessions);
+                    h.last_sent_composer_draft.clear();
+                    for draft in h.synced_composer_drafts.values_mut() {
+                        draft.revision = 0;
+                    }
+                    fail_pending_host_requests(h, "Host session replaced before request completed");
+                    h.session = Some(handle.clone());
+                    h.board_cas_supported = false;
+                    h.caught_up_agents.clear();
+                    h.slot_attach_dispatched_gen.clear();
+                    h.slot_confirmed_gen.clear();
+                    h.suppressed_legacy_temp_slots.clear();
+                    h.blocked_terminal_slots.clear();
+                    prune_pending_git_diff_requests_not_queued(h);
+
+                    let outbox = std::mem::take(&mut h.transient_requests);
+                    let queued_create_ids: HashSet<Uuid> = outbox
+                        .iter()
+                        .filter_map(|m| match m {
+                            WireMessage::CreateTerminal { request_id, .. }
+                            | WireMessage::AttachTerminal { request_id, .. } => Some(*request_id),
+                            _ => None,
+                        })
+                        .collect();
+                    h.pending_slot_create_by_slot.retain(|slot, entry| {
+                        let keep = queued_create_ids.contains(&entry.request_id);
+                        if !keep {
+                            h.pending_slot_frames.remove(slot);
+                        }
+                        keep
+                    });
+                    h.pending_slot_create_by_req
+                        .retain(|req_id, _| queued_create_ids.contains(req_id));
+                    h.pending_slot_attach_by_slot.retain(|slot, entry| {
+                        let keep = queued_create_ids.contains(&entry.request_id);
+                        if !keep {
+                            h.pending_slot_frames.remove(slot);
+                        }
+                        keep
+                    });
+                    h.pending_slot_attach_by_req
+                        .retain(|req_id, _| queued_create_ids.contains(req_id));
+                    h.rebinding_drop_slots
+                        .retain(|_, req_id| queued_create_ids.contains(req_id));
+                    let resubs = self.collect_timeline_resubscriptions(h);
+                    for (aid, since_seq) in &resubs {
+                        if *since_seq == 0 {
+                            h.pending_tail_catchups.insert(aid.clone());
+                        }
+                    }
+                    let resync_subagent_parents = collect_running_provider_subagent_parents(h);
+                    let resub_subagents = collect_provider_subagent_resubscriptions(h);
+                    let resub_terms =
+                        self.collect_reconnect_terminal_attaches(host_id, h, conn_gen, &outbox);
+                    (
+                        outbox,
+                        resubs,
+                        resync_subagent_parents,
+                        resub_subagents,
+                        resub_terms,
+                        conn_gen,
+                    )
+                };
+                if let Some(host_info) = welcome_host {
+                    self.handle_inbound_wire_for_gen(
+                        host_id,
+                        Some(conn_gen),
+                        WireMessage::Welcome {
+                            host: Box::new(host_info),
+                        },
+                    );
+                } else {
+                    self.emit(|revision| CoreNotification::FleetChanged { revision });
+                    self.emit(|revision| CoreNotification::HostChanged {
+                        revision,
+                        host_id: host_id.to_string(),
+                    });
+                }
+
+                // Spawn isolated binary PTY terminal listener so PTY bursts never contend with
+                // or lag the control `WireMessage` stream.
+                let term_core = Arc::clone(self);
+                let term_host_id = host_id.to_string();
+                tokio::spawn(async move {
+                    loop {
+                        match term_rx.recv().await {
+                            Ok(frame) => {
+                                let is_current_gen = term_core
+                                    .hosts
+                                    .read()
+                                    .ok()
+                                    .and_then(|g| {
+                                        g.get(&term_host_id).map(|h| h.session_gen == conn_gen)
+                                    })
+                                    .unwrap_or(false);
+                                if !is_current_gen {
+                                    break;
+                                }
+                                term_core.handle_inbound_terminal(&term_host_id, frame);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    host_id = %term_host_id,
+                                    conn_gen,
+                                    skipped,
+                                    "Host inbound PTY channel lagged; continuing without disrupting control stream"
+                                );
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                // Spawn control wire listener BEFORE sending initial bootstrap RPCs so replies drain immediately.
+                let loop_core = Arc::clone(self);
+                let loop_handle = handle.clone();
+                let owned_host_id = host_id.to_string();
+                tokio::spawn(async move {
+                    loop {
+                        match wire_rx.recv().await {
+                            Ok(ev) => {
+                                let is_current_gen = loop_core
+                                    .hosts
+                                    .read()
+                                    .ok()
+                                    .and_then(|g| {
+                                        g.get(&owned_host_id).map(|h| h.session_gen == conn_gen)
+                                    })
+                                    .unwrap_or(false);
+                                if !is_current_gen {
+                                    break;
+                                }
+                                match ev {
+                                    ClientInboundEvent::Wire(wire) => {
+                                        loop_core.handle_inbound_wire_for_gen(
+                                            &owned_host_id,
+                                            Some(conn_gen),
+                                            wire,
+                                        );
+                                    }
+                                    ClientInboundEvent::Terminal(term) => {
+                                        loop_core.handle_inbound_terminal(&owned_host_id, term);
+                                    }
+                                    ClientInboundEvent::Disconnected => {
+                                        loop_core.handle_unexpected_disconnect(
+                                            &owned_host_id,
+                                            Some(conn_gen),
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    host_id = %owned_host_id,
+                                    conn_gen,
+                                    skipped,
+                                    "Host inbound event channel lagged; requesting in-place authoritative resync without dropping connection"
+                                );
+                                let _ = loop_handle
+                                    .send_wire(WireMessage::GetHostSyncState {
+                                        request_id: Uuid::new_v4(),
+                                    })
+                                    .await;
+                                let _ = loop_handle
+                                    .send_wire(WireMessage::ListWorkspaces {
+                                        request_id: Uuid::new_v4(),
+                                        include_archived: true,
+                                        include_background: false,
+                                    })
+                                    .await;
+                                let _ = loop_handle
+                                    .send_wire(WireMessage::ListAgents {
+                                        request_id: Uuid::new_v4(),
+                                        workspace_id: None,
+                                        include_archived: true,
+                                        include_background: false,
+                                        parent_agent_id: None,
+                                    })
+                                    .await;
+                                let _ = loop_handle
+                                    .send_wire(WireMessage::ListPendingPermissions {
+                                        request_id: Uuid::new_v4(),
+                                        agent_id: None,
+                                    })
+                                    .await;
+                                let (draft_sync_ok, lagged_subagent_parents, lagged_resubs) =
+                                    loop_core
+                                        .hosts
+                                        .write()
+                                        .ok()
+                                        .and_then(|mut g| {
+                                            g.get_mut(&owned_host_id).map(|h| {
+                                                let resubs =
+                                                    loop_core.collect_timeline_resubscriptions(h);
+                                                for (aid, since_seq) in &resubs {
+                                                    h.caught_up_agents.remove(aid);
+                                                    if *since_seq == 0 {
+                                                        h.pending_tail_catchups.insert(aid.clone());
+                                                    }
+                                                }
+                                                (
+                                                    h.composer_draft_sync_supported,
+                                                    collect_running_provider_subagent_parents(h),
+                                                    resubs,
+                                                )
+                                            })
+                                        })
+                                        .unwrap_or((false, Vec::new(), Vec::new()));
+                                for (agent_id, since_seq) in lagged_resubs {
+                                    let _ = loop_handle
+                                        .send_wire(WireMessage::SubscribeTimeline {
+                                            request_id: Uuid::new_v4(),
+                                            agent_id,
+                                            since_seq,
+                                            tail_limit: Some(300),
+                                        })
+                                        .await;
+                                }
+                                for parent_agent_id in lagged_subagent_parents {
+                                    let _ = loop_handle
+                                        .send_wire(WireMessage::ListProviderSubagents {
+                                            request_id: Uuid::new_v4(),
+                                            parent_agent_id,
+                                        })
+                                        .await;
+                                }
+                                if draft_sync_ok {
+                                    let _ = loop_handle
+                                        .send_wire(WireMessage::ListComposerDrafts)
+                                        .await;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                loop_core
+                                    .handle_unexpected_disconnect(&owned_host_id, Some(conn_gen));
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                // Fast SQLite state (`< 2ms`) FIRST so sidebar sessions appear immediately,
+                // followed by orchestration state, filesystem project discovery & background quota probes!
+                let _ = handle
+                    .send_wire(WireMessage::GetHostSyncState {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListWorkspaces {
+                        request_id: Uuid::new_v4(),
+                        include_archived: true,
+                        include_background: false,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListAgents {
+                        request_id: Uuid::new_v4(),
+                        workspace_id: None,
+                        include_archived: true,
+                        include_background: false,
+                        parent_agent_id: None,
+                    })
+                    .await;
+                let draft_sync_ok = self
+                    .hosts
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(host_id).map(|h| h.composer_draft_sync_supported))
+                    .unwrap_or(false);
+                if draft_sync_ok {
+                    let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
+                }
+                let _ = handle
+                    .send_wire(WireMessage::ListModels {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListTerminals {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListProfiles {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListAcpAgents {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let slots_req = Uuid::new_v4();
+                let routing_req = Uuid::new_v4();
+                if let Ok(mut hosts) = self.hosts.write()
+                    && let Some(h) = hosts.get_mut(host_id)
+                {
+                    if h.background_routing_account_reqs.len() >= 64 {
+                        h.background_routing_account_reqs.clear();
+                    }
+                    h.background_routing_account_reqs.insert(slots_req);
+                    h.background_routing_account_reqs.insert(routing_req);
+                }
+                let _ = handle
+                    .send_wire(WireMessage::ListAccountSlots {
+                        request_id: slots_req,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::GetTaskRoutingPolicy {
+                        request_id: routing_req,
+                    })
+                    .await;
+                let list_artifacts_req_id = Uuid::new_v4();
+                if let Ok(mut hosts) = self.hosts.write()
+                    && let Some(h) = hosts.get_mut(host_id)
+                {
+                    if h.unsolicited_unfiltered_artifact_reqs.len() >= 64 {
+                        h.unsolicited_unfiltered_artifact_reqs.clear();
+                    }
+                    h.unsolicited_unfiltered_artifact_reqs
+                        .insert(list_artifacts_req_id);
+                }
+                let _ = handle
+                    .send_wire(WireMessage::ListArtifacts {
+                        request_id: list_artifacts_req_id,
+                        workspace_id: None,
+                        agent_id: None,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListSchedules {
+                        request_id: Uuid::new_v4(),
+                        include_completed: true,
+                    })
+                    .await;
+                let list_timers_req_id = Uuid::new_v4();
+                if let Ok(mut hosts) = self.hosts.write()
+                    && let Some(h) = hosts.get_mut(host_id)
+                {
+                    if h.background_timer_list_reqs.len() >= 64 {
+                        h.background_timer_list_reqs.clear();
+                    }
+                    h.background_timer_list_reqs.insert(list_timers_req_id);
+                }
+                let _ = handle
+                    .send_wire(WireMessage::ListConditionalTimers {
+                        request_id: list_timers_req_id,
+                        agent_id: None,
+                        include_resolved: true,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListGoalRuns {
+                        request_id: Uuid::new_v4(),
+                        agent_id: None,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListMonitorWatches {
+                        request_id: Uuid::new_v4(),
+                        agent_id: None,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListWorkflowRuns {
+                        request_id: Uuid::new_v4(),
+                        include_completed: true,
+                    })
+                    .await;
+                let active_mesh_id = Some(self.active_mesh_id());
+                let _ = handle
+                    .send_wire(WireMessage::ListConnectedHosts {
+                        request_id: Uuid::new_v4(),
+                        mesh_id: active_mesh_id,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::GetOrchestrationConfig {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::GetKeepAwakeStatus {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListOrchestrationSkills {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let bg_skills_req_id = Uuid::new_v4();
+                let mut send_quota_refresh = true;
+                if let Ok(mut hosts) = self.hosts.write()
+                    && let Some(h) = hosts.get_mut(host_id)
+                {
+                    if h.background_managed_skills_reqs.len() >= 64 {
+                        h.background_managed_skills_reqs.clear();
+                    }
+                    h.background_managed_skills_reqs.insert(bg_skills_req_id);
+                    send_quota_refresh = should_send_quota_refresh(
+                        &mut h.last_quota_refresh_sent_at,
+                        std::time::Instant::now(),
+                        CONNECT_QUOTA_REFRESH_COOLDOWN,
+                    );
+                }
+                let _ = handle
+                    .send_wire(WireMessage::ListManagedSkills {
+                        request_id: bg_skills_req_id,
+                        cwd: None,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListPendingPermissions {
+                        request_id: Uuid::new_v4(),
+                        agent_id: None,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListProviderModels {
+                        request_id: Uuid::new_v4(),
+                        force_refresh: false,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::DiscoverProjects {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                if send_quota_refresh {
+                    let _ = handle
+                        .send_wire(WireMessage::RefreshQuotas {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                }
+
+                for (agent_id, since_seq) in resub_timelines {
+                    let _ = handle
+                        .send_wire(WireMessage::SubscribeTimeline {
+                            request_id: Uuid::new_v4(),
+                            agent_id,
+                            since_seq,
+                            tail_limit: Some(300),
+                        })
+                        .await;
+                }
+                for parent_agent_id in resync_provider_subagent_parents {
+                    let _ = handle
+                        .send_wire(WireMessage::ListProviderSubagents {
+                            request_id: Uuid::new_v4(),
+                            parent_agent_id,
+                        })
+                        .await;
+                }
+                for (parent_agent_id, subagent_id, since_seq) in resub_provider_subagents {
+                    let _ = handle
+                        .send_wire(WireMessage::SubscribeProviderSubagent {
+                            request_id: Uuid::new_v4(),
+                            parent_agent_id,
+                            subagent_id,
+                            since_seq,
+                        })
+                        .await;
+                }
+
+                for (request_id, slot, terminal_id) in resub_terminals {
+                    let _ = handle
+                        .send_wire(WireMessage::AttachTerminal {
+                            request_id,
+                            terminal_id,
+                            slot,
+                        })
+                        .await;
+                }
+
+                // Flush any prompts / agent launches queued while reconnecting!
+                for queued_msg in queued_outbox {
+                    let _ = handle.send_wire(queued_msg).await;
+                }
+
+                self.flush_host_outbox(host_id);
+                self.schedule_cloud_auto_sync(true);
+
+                // Wake any disconnected/LAN-isolated peers that can now bridge through this host,
+                // and ensure the account-wide zero-config fleet relay/mesh fabric is converging.
+                self.kick_pending_host_reconnects_excluding(host_id);
+                if !self.is_ephemeral_memory {
+                    self.spawn_on_host_connected_fabric(host_id.to_string());
+                }
+            }
+            Err(err) => {
+                attempt_guard.defuse();
+                self.handle_connect_host_error_with_attempt(
+                    host_id,
+                    dial_gen,
+                    Some(attempt_gen),
+                    err,
+                );
+            }
+        }
+    }
+
+    /// Handles a failed host connection dial for `dial_gen`. Verifies under `self.hosts.write()`
+    /// that `dial_gen == h.session_gen && h.session.is_none()` BEFORE clearing any SQLite replica
+    /// or in-memory caches so a stale failed dial (including `HostIdentityMismatch`) can NEVER
+    /// wipe a newer active connection's local replica (R4-01).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn handle_connect_host_error(
+        self: &Arc<Self>,
+        host_id: &str,
+        dial_gen: u64,
+        err: ClientCoreError,
+    ) {
+        self.handle_connect_host_error_with_attempt(host_id, dial_gen, None, err);
+    }
+
+    pub(super) fn handle_connect_host_error_with_attempt(
+        self: &Arc<Self>,
+        host_id: &str,
+        dial_gen: u64,
+        expected_attempt_gen: Option<u64>,
+        err: ClientCoreError,
+    ) {
+        tracing::warn!(host_id = %host_id, error = %err, "Host connection attempt failed");
+        let is_identity_mismatch = matches!(err, ClientCoreError::HostIdentityMismatch { .. });
+        let mut ssh_self_heal_alias: Option<String> = None;
+        let mut backoff_ms = None;
+        let mut stale_dial = false;
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            if h.session_gen != dial_gen
+                || h.session.is_some()
+                || expected_attempt_gen.is_some_and(|ag| h.connect_attempt_gen != ag)
+            {
+                stale_dial = true;
+            } else {
+                h.connecting_in_flight = false;
+                h.connect_started_at = None;
+                h.connect_abort = None;
+                h.profile.state = HostConnectionState::Disconnected;
+                h.via_ssh_tunnel = false;
+                h.supports_safe_queue_flush = false;
+                h.board_cas_supported = false;
+                reset_host_composer_draft_session_state(h);
+                h.last_error = Some(err.to_string());
+                h.reconnect_attempt = h.reconnect_attempt.saturating_add(1);
+
+                if is_identity_mismatch {
+                    h.workspaces.clear();
+                    h.agents.clear();
+                    h.discovered_projects.clear();
+                    h.timelines.clear();
+                    h.full_outline_prompts.clear();
+                    h.pending_epoch_outline_fallback.clear();
+                    h.timeline_has_older.clear();
+                    h.timeline_loading_older.clear();
+                    h.pending_timeline_before_requests.clear();
+                    h.pending_tail_catchups.clear();
+                    h.subscribed_timelines.clear();
+                    h.active_timeline_agent_id = None;
+                    h.pending_gap_resubscribe.clear();
+                    h.stage_cache.clear();
+                    h.stage_dirty.clear();
+                    h.pending_git_diff_requests.clear();
+                    h.pending_git_status_requests.clear();
+                    h.latest_dispatched_git_diff_req_seq.clear();
+                    h.git_diffs.clear();
+                    h.git_status_seq_by_cwd.clear();
+                    h.git_status_revision_by_cwd.clear();
+                    h.git_status_identity_epoch_by_cwd.clear();
+                    h.git_cwd_identity_epoch.clear();
+                    h.git_cwd_identity_status_watermark.clear();
+                    h.git_cwd_identity_established_status_seq.clear();
+                    h.git_pending_mutation_reverify_by_cwd.clear();
+                    h.last_git_diff_error_revision.clear();
+                    h.git_repo_root_by_cwd.clear();
+                    h.git_repo_prefix_by_cwd.clear();
+                    h.git_cwd_identity_watermark.clear();
+                    h.git_cwd_root_set_seq.clear();
+                    h.latest_mutation_watermark_by_repo_root.clear();
+                    h.latest_git_status_by_repo_root.clear();
+                }
+
+                if cfg!(any(target_os = "macos", target_os = "linux"))
+                    && !h.ssh_heal_attempted
+                    && let Some(ref alias) = h.profile.ssh_alias
+                    && !alias.trim().is_empty()
+                    && (is_identity_mismatch || h.reconnect_attempt == 1)
+                {
+                    h.ssh_heal_attempted = true;
+                    ssh_self_heal_alias = Some(alias.trim().to_string());
+                } else {
+                    backoff_ms = Some(match h.reconnect_attempt {
+                        1 => 2000,
+                        2 => 4000,
+                        3 => 7000,
+                        _ => 12000,
+                    });
+                }
+            }
+        } else {
+            return;
+        }
+        if stale_dial {
+            return;
+        }
+        if is_identity_mismatch {
+            self.replica_writer
+                .enqueue(ReplicaWriteOp::ClearHostReplica {
+                    host_id: host_id.to_string(),
+                });
+        }
+        self.emit(|revision| CoreNotification::FleetChanged { revision });
+        self.emit(|revision| CoreNotification::HostChanged {
+            revision,
+            host_id: host_id.to_string(),
+        });
+
+        // Zero-touch Multi-User SSH Self-Healing:
+        // Automatically upgrades remote CLI/Daemon, isolates onto a conflict-free per-user port,
+        // updates local port & endpoint metadata, and reconnects immediately!
+        if let Some(alias) = ssh_self_heal_alias {
+            let heal_core = Arc::clone(self);
+            let owned_id = host_id.to_string();
+            tokio::spawn(async move {
+                let healed =
+                    tokio::task::spawn_blocking(move || bootstrap_ssh_host_and_pair(&alias, None))
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+
+                if let Some(uri) = healed
+                    && let Ok(offer) = PairingOffer::from_qr_uri(&uri)
+                    && offer.host_id == owned_id
+                {
+                    let new_port = extract_ws_port(&offer.direct_endpoints).unwrap_or(6868);
+                    let mut maybe_stored = None;
+                    if let Ok(mut guard) = heal_core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_id)
+                    {
+                        h.profile.remote_daemon_port = new_port;
+                        h.profile.direct_endpoints = offer
+                            .direct_endpoints
+                            .into_iter()
+                            .filter(|ep| !orbit_crypto::is_tun_benchmark_endpoint(ep))
+                            .collect();
+                        h.profile.daemon_pubkey_b64 = offer.daemon_pubkey_b64;
+                        if !offer.pairing_secret.trim().is_empty()
+                            && h.profile.pairing_secret != offer.pairing_secret
+                        {
+                            h.profile.pairing_secret = offer.pairing_secret;
+                            h.profile.pairing_secret_updated_at_ms = now_unix_ms();
+                        }
+                        maybe_stored = Some(h.to_stored_host());
+                    }
+                    if let Some(stored) = maybe_stored {
+                        let _ = heal_core.store.upsert_client_host(&stored);
+                        heal_core.emit(|revision| CoreNotification::FleetChanged { revision });
+                        heal_core.emit(|revision| CoreNotification::HostChanged {
+                            revision,
+                            host_id: owned_id.clone(),
+                        });
+                    }
+                    heal_core.connect_host_async(owned_id);
+                } else {
+                    heal_core.schedule_reconnect(owned_id, 3000);
+                }
+            });
+        } else if let Some(delay) = backoff_ms {
+            self.schedule_reconnect(host_id.to_string(), delay);
+        }
+    }
+
+    pub(super) fn handle_unexpected_disconnect(
+        self: &Arc<Self>,
+        host_id: &str,
+        expected_gen: Option<u64>,
+    ) {
+        let mut should_reconnect = false;
+        let mut did_disconnect = false;
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            if h.session.is_none() {
+                return;
+            }
+            if let Some(gen_id) = expected_gen
+                && h.session_gen != gen_id
+            {
+                return;
+            }
+            did_disconnect = true;
+            // Non-destructive disconnect: keep ALL workspaces, agents & timelines intact!
+            h.profile.state = HostConnectionState::Disconnected;
+            h.via_ssh_tunnel = false;
+            h.supports_safe_queue_flush = false;
+            h.board_cas_supported = false;
+            reset_host_composer_draft_session_state(h);
+            h.session = None;
+            let _ = h.session_gen_tx.send(h.session_gen);
+            h.caught_up_agents.clear();
+            h.timeline_loading_older.clear();
+            h.pending_timeline_before_requests.clear();
+            h.pending_tail_catchups.clear();
+            h.slot_attach_dispatched_gen.clear();
+            h.slot_confirmed_gen.clear();
+            h.pending_slot_frames.clear();
+            h.pending_slot_create_by_slot.clear();
+            h.pending_slot_create_by_req.clear();
+            h.pending_slot_attach_by_slot.clear();
+            h.pending_slot_attach_by_req.clear();
+            h.rebinding_drop_slots.clear();
+            h.pending_workspace_scripts_requests.clear();
+            h.applied_workspace_scripts_request_ids.clear();
+            h.suppressed_legacy_temp_slots.clear();
+            h.blocked_terminal_slots.clear();
+            if h.transient_requests.is_empty()
+                && self
+                    .store
+                    .has_pending_outbox(host_id)
+                    .is_ok_and(|pending| !pending)
+            {
+                h.agent_req_by_req_id.clear();
+                h.pending_queue_adds.clear();
+                h.rejected_queue_add_ids.clear();
+                h.pending_queue_removals.clear();
+                h.pending_queue_reorders.clear();
+            }
+            fail_pending_host_requests(h, "Host disconnected before request completed");
+            should_reconnect = true;
+        }
+        if !did_disconnect {
+            return;
+        }
+        self.cancel_pending_composer_drafts_for_host(host_id);
+        tracing::warn!(host_id = %host_id, "Host session disconnected unexpectedly; scheduling reconnect");
+        self.emit(|revision| CoreNotification::FleetChanged { revision });
+        self.emit(|revision| CoreNotification::HostChanged {
+            revision,
+            host_id: host_id.to_string(),
+        });
+        if should_reconnect {
+            self.schedule_reconnect(host_id.to_string(), 1500);
+        }
+    }
+
+    pub(super) fn schedule_reconnect(self: &Arc<Self>, host_id: String, delay_ms: u64) {
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(&host_id)
+        {
+            if h.reconnect_scheduled || h.connecting_in_flight {
+                return;
+            }
+            h.reconnect_scheduled = true;
+        }
+        let core = Arc::clone(self);
+        self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let still_disconnected = core
+                .hosts
+                .write()
+                .ok()
+                .and_then(|mut g| {
+                    let h = g.get_mut(&host_id)?;
+                    h.reconnect_scheduled = false;
+                    Some(
+                        h.profile.state == HostConnectionState::Disconnected
+                            && h.session.is_none()
+                            && !h.connecting_in_flight,
+                    )
+                })
+                .unwrap_or(false);
+            if still_disconnected {
+                core.connect_host_async_with_options(host_id, false);
+            }
+        });
+    }
+
+    pub(super) fn reconcile_host_sync_state(
+        self: &Arc<Self>,
+        host_id: &str,
+        sync_state: HostSyncState,
+        is_live_update: bool,
+    ) {
+        let now_ms = unix_ms_now() as i64;
+        // 1. Reconcile saved projects for this host.
+        let mut to_seed_to_daemon: Vec<HostProjectEntry> = Vec::new();
+        if let Ok(mut projs) = self.projects.write() {
+            if !is_live_update && sync_state.projects.is_empty() && sync_state.updated_at_ms == 0 {
+                // First connect to a freshly upgraded daemon: seed existing client-local projects upward
+                // so upgrading users never lose their saved Desktop sidebar projects.
+                for p in projs.values().filter(|p| p.host_id == host_id) {
+                    to_seed_to_daemon.push(HostProjectEntry {
+                        project_id: p.project_id.clone(),
+                        name: p.name.clone(),
+                        directories: p.directories.clone(),
+                        sort_order: 0,
+                        hidden: false,
+                        updated_at_ms: p.updated_at_ms,
+                    });
+                }
+            } else {
+                let incoming_ids: HashSet<&str> = sync_state
+                    .projects
+                    .iter()
+                    .map(|p| p.project_id.as_str())
+                    .collect();
+                let mut stale_ids: Vec<String> = Vec::new();
+                for (id, p) in projs.iter() {
+                    if p.host_id == host_id && !incoming_ids.contains(p.project_id.as_str()) {
+                        // On initial connect, protect newer locally synced/created projects from
+                        // being wiped by a stale daemon snapshot; seed them upward instead.
+                        if !is_live_update && p.updated_at_ms > sync_state.updated_at_ms {
+                            to_seed_to_daemon.push(HostProjectEntry {
+                                project_id: p.project_id.clone(),
+                                name: p.name.clone(),
+                                directories: p.directories.clone(),
+                                sort_order: 0,
+                                hidden: false,
+                                updated_at_ms: p.updated_at_ms,
+                            });
+                        } else {
+                            stale_ids.push(id.clone());
+                        }
+                    }
+                }
+                for stale_id in stale_ids {
+                    projs.remove(&stale_id);
+                    let _ = self.store.delete_client_project(&stale_id);
+                }
+                for entry in &sync_state.projects {
+                    let stored = StoredClientProject {
+                        project_id: entry.project_id.clone(),
+                        host_id: host_id.to_string(),
+                        name: entry.name.clone(),
+                        directories: entry.directories.clone(),
+                        updated_at_ms: entry.updated_at_ms.max(now_ms.min(1)),
+                    };
+                    let _ = self.store.upsert_client_project(&stored);
+                    projs.insert(
+                        entry.project_id.clone(),
+                        ClientProjectView {
+                            project_id: stored.project_id,
+                            host_id: stored.host_id,
+                            name: stored.name,
+                            directories: stored.directories,
+                            updated_at_ms: stored.updated_at_ms,
+                        },
+                    );
+                }
+            }
+        }
+        for seed in to_seed_to_daemon {
+            self.dispatch_wire_or_queue(
+                host_id,
+                WireMessage::UpsertHostProject {
+                    request_id: Uuid::new_v4(),
+                    project: seed,
+                },
+            );
+        }
+
+        // 2. Reconcile manual project order for this host.
+        if is_live_update || !sync_state.project_order.is_empty() {
+            let host_project_ids: HashSet<String> = self
+                .projects
+                .read()
+                .ok()
+                .map(|g| {
+                    g.values()
+                        .filter(|p| p.host_id == host_id)
+                        .map(|p| p.project_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let host_prefix = format!("{host_id}::");
+            let belongs_to_host = |key: &str| -> bool {
+                host_project_ids.contains(key) || key.starts_with(&host_prefix)
+            };
+            if let Ok(mut order) = self.project_order.write() {
+                let first_pos = order.iter().position(|k| belongs_to_host(k));
+                let mut others: Vec<String> = order
+                    .iter()
+                    .filter(|k| !belongs_to_host(k))
+                    .cloned()
+                    .collect();
+                let insert_at = first_pos.unwrap_or(others.len()).min(others.len());
+                let mut merged = Vec::with_capacity(others.len() + sync_state.project_order.len());
+                merged.extend(others.drain(..insert_at));
+                for k in sync_state.project_order {
+                    if !merged.contains(&k) {
+                        merged.push(k);
+                    }
+                }
+                for k in others {
+                    if !merged.contains(&k) {
+                        merged.push(k);
+                    }
+                }
+                if *order != merged {
+                    *order = merged;
+                    if let Ok(json) = serde_json::to_string(&*order) {
+                        let _ = self.store.set_client_kv("project_order", &json, now_ms);
+                    }
+                }
+            }
+        }
+
+        // 3. Reconcile strongly-typed cross-device UI preferences (Channel 1: Daemon Realtime Sync).
+        let daemon_prefs = sync_state.client_ui_prefs.unwrap_or_default();
+        let (ui_mask, merged_snapshot, needs_daemon_catchup, default_mode_sync) = {
+            if let Ok(mut guard) = self.ui_prefs.write() {
+                let mask = if daemon_prefs.is_empty() {
+                    orbit_protocol::UiPrefsChangeMask::default()
+                } else {
+                    guard.merge_from(&daemon_prefs)
+                };
+                if mask.any_changed
+                    && let Ok(raw) = serde_json::to_string(&*guard)
+                {
+                    let ts = guard.max_updated_at_ms().max(now_ms);
+                    let _ =
+                        self.store
+                            .set_client_kv(orbit_protocol::KV_CLIENT_UI_PREFS_V2, &raw, ts);
+                }
+                let catchup =
+                    !is_live_update && !guard.is_empty() && guard.has_newer_than(&daemon_prefs);
+                let mode_sync = if mask.default_mode_changed {
+                    guard.default_session_mode.as_ref().and_then(|v| {
+                        parse_session_mode_str(&v.value).map(|m| (m, v.updated_at_ms))
+                    })
+                } else {
+                    None
+                };
+                (mask, guard.clone(), catchup, mode_sync)
+            } else {
+                (
+                    orbit_protocol::UiPrefsChangeMask::default(),
+                    orbit_protocol::ClientUiPrefsState::default(),
+                    false,
+                    None,
+                )
+            }
+        };
+
+        if let Some((mode, ts)) = default_mode_sync {
+            self.set_account_default_mode(mode, ts);
+        }
+        if needs_daemon_catchup {
+            self.dispatch_wire(
+                host_id,
+                WireMessage::MergeHostClientUiPrefs {
+                    request_id: Uuid::new_v4(),
+                    prefs: Box::new(merged_snapshot.clone()),
+                },
+            );
+        }
+        if ui_mask.any_changed {
+            // Relay merged preferences to any other online fleet hosts so multi-host setups converge.
+            self.broadcast_ui_prefs_to_online_hosts(&merged_snapshot, Some(host_id));
+            self.schedule_cloud_auto_sync(false);
+            self.emit(|revision| CoreNotification::UiPreferencesChanged { revision });
+            if ui_mask.sidebar_changed {
+                self.emit(|revision| CoreNotification::FleetChanged { revision });
+            }
+        }
+    }
+
+    pub(super) fn dispatch_wire(&self, host_id: &str, msg: WireMessage) {
+        let session = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).and_then(|h| h.session.clone()));
+        if let Some(handle) = session {
+            self.runtime.spawn(async move {
+                let _ = handle.send_wire(msg).await;
+            });
+        }
+    }
+
+    pub(super) fn flush_host_outbox(&self, host_id: &str) {
+        const OUTBOX_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+        const MAX_OUTBOX_ATTEMPTS: u32 = 8;
+        let Some(writer) = self.hosts.read().ok().and_then(|hosts| {
+            let h = hosts.get(host_id)?;
+            h.session.as_ref()?;
+            Some(h.outbox_writer.clone())
+        }) else {
+            return;
+        };
+        let hosts = Arc::clone(&self.hosts);
+        let store = Arc::clone(&self.store);
+        let host_id = host_id.to_owned();
+        self.runtime.spawn(async move {
+            let _guard = writer.lock().await;
+            let Some(handle) = hosts.read().ok().and_then(|hosts| {
+                let h = hosts.get(&host_id)?;
+                if Arc::ptr_eq(&writer, &h.outbox_writer) {
+                    h.session.clone()
+                } else {
+                    None
+                }
+            }) else {
+                return;
+            };
+            let list_store = Arc::clone(&store);
+            let list_host = host_id.clone();
+            let rows = match tokio::task::spawn_blocking(move || {
+                let _ = list_store.prune_stale_outbox(OUTBOX_MAX_AGE_MS);
+                list_store.list_pending_outbox(&list_host)
+            })
+            .await
+            {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(error)) => {
+                    tracing::warn!(%host_id, %error, "outbox load deferred");
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%host_id, %error, "outbox load worker failed");
+                    return;
+                }
+            };
+            for row in rows {
+                if row.attempts >= MAX_OUTBOX_ATTEMPTS {
+                    tracing::warn!(
+                        %host_id,
+                        outbox_id = row.id,
+                        attempts = row.attempts,
+                        "evicting poison-pill outbox entry after max retries"
+                    );
+                    let rm_store = Arc::clone(&store);
+                    let row_id = row.id;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        rm_store.remove_pending_outbox(row_id)
+                    })
+                    .await;
+                    continue;
+                }
+                let msg: WireMessage = match serde_json::from_str(&row.payload_json) {
+                    Ok(msg) => msg,
+                    Err(error) => {
+                        tracing::warn!(
+                            %host_id,
+                            outbox_id = row.id,
+                            %error,
+                            "evicting unparseable stored outbox frame"
+                        );
+                        let rm_store = Arc::clone(&store);
+                        let row_id = row.id;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            rm_store.remove_pending_outbox(row_id)
+                        })
+                        .await;
+                        continue;
+                    }
+                };
+                match handle.send_wire_confirmed(msg).await {
+                    Ok(()) => {
+                        let rm_store = Arc::clone(&store);
+                        let row_id = row.id;
+                        if let Ok(Err(error)) = tokio::task::spawn_blocking(move || {
+                            rm_store.remove_pending_outbox(row_id)
+                        })
+                        .await
+                        {
+                            tracing::warn!(%host_id, outbox_id = row_id, %error, "outbox remove failed");
+                        }
+                    }
+                    Err(crate::OutboxSendError::EncodeFailed) => {
+                        tracing::warn!(
+                            %host_id,
+                            outbox_id = row.id,
+                            "evicting non-encodable outbox frame"
+                        );
+                        let rm_store = Arc::clone(&store);
+                        let row_id = row.id;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            rm_store.remove_pending_outbox(row_id)
+                        })
+                        .await;
+                    }
+                    Err(crate::OutboxSendError::TransportFailed) => {
+                        let mark_store = Arc::clone(&store);
+                        let row_id = row.id;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            mark_store.mark_outbox_attempt(row_id, "transport write failed")
+                        })
+                        .await;
+                        tracing::warn!(%host_id, outbox_id = row_id, "outbox delivery deferred");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn dispatch_wire_or_queue(&self, host_id: &str, msg: WireMessage) {
+        if matches!(msg, WireMessage::Ping { .. } | WireMessage::Pong { .. }) {
+            self.dispatch_wire(host_id, msg);
+            return;
+        }
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(h) = hosts.get_mut(host_id)
+        {
+            if matches!(
+                msg,
+                WireMessage::AttachTerminal { .. }
+                    | WireMessage::SubscribeTimeline { .. }
+                    | WireMessage::SubscribeProviderSubagent { .. }
+                    | WireMessage::GetGitDiff { .. }
+                    | WireMessage::GetGitStatus { .. }
+                    | WireMessage::GetWorkspaceBoard { .. }
+                    | WireMessage::InspectGitRepos { .. }
+                    | WireMessage::ListAcpAgents { .. }
+                    | WireMessage::ListDirectory { .. }
+                    | WireMessage::ListPendingPermissions { .. }
+                    | WireMessage::ListProviderModels { .. }
+                    | WireMessage::ListProviderSubagents { .. }
+                    | WireMessage::ListScheduleRuns { .. }
+                    | WireMessage::ListWorkspaceEvents { .. }
+                    | WireMessage::ListWorkspaceFiles { .. }
+                    | WireMessage::ListWorkspaceScripts { .. }
+                    | WireMessage::RefreshQuotas { .. }
+                    | WireMessage::GetTaskRoutingPolicy { .. }
+                    | WireMessage::ResolveTaskRoute { .. }
+                    | WireMessage::GetQaVerification { .. }
+                    | WireMessage::ListAccountSlots { .. }
+            ) {
+                if let Some(handle) = h.session.clone() {
+                    self.runtime.spawn(async move {
+                        let _ = handle.send_wire(msg).await;
+                    });
+                } else {
+                    h.transient_requests.push(msg);
+                }
+                return;
+            }
+            let result = serde_json::to_string(&msg)
+                .map_err(orbit_store::StoreError::from)
+                .and_then(|json| self.store.enqueue_pending_outbox(host_id, &json));
+            if let Err(error) = result {
+                h.last_error = Some(error.to_string());
+                drop(hosts);
+                tracing::warn!(%host_id,%error,"could not queue host request");
+                self.emit(|revision| CoreNotification::HostChanged {
+                    revision,
+                    host_id: host_id.to_owned(),
+                });
+                return;
+            }
+        }
+        self.flush_host_outbox(host_id);
+    }
+
+    pub(super) fn dispatch_wire_queued(self: &Arc<Self>, host_id: &str, msg: WireMessage) {
+        self.dispatch_wire_or_queue(host_id, msg);
+        if self.hosts.read().ok().and_then(|hosts| {
+            hosts
+                .get(host_id)
+                .map(|h| h.session.is_none() && !h.connecting_in_flight)
+        }) == Some(true)
+        {
+            self.connect_host_async(host_id.to_owned());
+        }
+    }
+
+    pub fn refresh_host(&self, host_id: &str) {
+        self.dispatch_wire(
+            host_id,
+            WireMessage::GetHostSyncState {
+                request_id: Uuid::new_v4(),
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::DiscoverProjects {
+                request_id: Uuid::new_v4(),
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListModels {
+                request_id: Uuid::new_v4(),
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListWorkspaces {
+                request_id: Uuid::new_v4(),
+                include_archived: true,
+                include_background: false,
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListAgents {
+                request_id: Uuid::new_v4(),
+                workspace_id: None,
+                include_archived: true,
+                include_background: false,
+                parent_agent_id: None,
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListTerminals {
+                request_id: Uuid::new_v4(),
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListProfiles {
+                request_id: Uuid::new_v4(),
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListAcpAgents {
+                request_id: Uuid::new_v4(),
+            },
+        );
+        let list_artifacts_req_id = Uuid::new_v4();
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(h) = hosts.get_mut(host_id)
+        {
+            if h.unsolicited_unfiltered_artifact_reqs.len() >= 64 {
+                h.unsolicited_unfiltered_artifact_reqs.clear();
+            }
+            h.unsolicited_unfiltered_artifact_reqs
+                .insert(list_artifacts_req_id);
+        }
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListArtifacts {
+                request_id: list_artifacts_req_id,
+                workspace_id: None,
+                agent_id: None,
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListSchedules {
+                request_id: Uuid::new_v4(),
+                include_completed: true,
+            },
+        );
+        let active_mesh_id = Some(self.active_mesh_id());
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListConnectedHosts {
+                request_id: Uuid::new_v4(),
+                mesh_id: active_mesh_id,
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::GetOrchestrationConfig {
+                request_id: Uuid::new_v4(),
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::GetKeepAwakeStatus {
+                request_id: Uuid::new_v4(),
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListOrchestrationSkills {
+                request_id: Uuid::new_v4(),
+            },
+        );
+        let bg_skills_req_id = Uuid::new_v4();
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            if h.background_managed_skills_reqs.len() >= 64 {
+                h.background_managed_skills_reqs.clear();
+            }
+            h.background_managed_skills_reqs.insert(bg_skills_req_id);
+        }
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListManagedSkills {
+                request_id: bg_skills_req_id,
+                cwd: None,
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListPendingPermissions {
+                request_id: Uuid::new_v4(),
+                agent_id: None,
+            },
+        );
+        self.dispatch_wire(
+            host_id,
+            WireMessage::ListProviderModels {
+                request_id: Uuid::new_v4(),
+                force_refresh: false,
+            },
+        );
+    }
+
+    pub fn refresh_provider_models(self: &Arc<Self>, host_id: &str, force_refresh: bool) {
+        self.dispatch_wire_queued(
+            host_id,
+            WireMessage::ListProviderModels {
+                request_id: Uuid::new_v4(),
+                force_refresh,
+            },
+        );
+    }
+
+    pub fn refresh_quotas(self: &Arc<Self>, host_id: &str) {
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(h) = hosts.get_mut(host_id)
+            && !should_send_quota_refresh(
+                &mut h.last_quota_refresh_sent_at,
+                std::time::Instant::now(),
+                EXPLICIT_QUOTA_REFRESH_DEBOUNCE,
+            )
+        {
+            return;
+        }
+        self.dispatch_wire_queued(
+            host_id,
+            WireMessage::RefreshQuotas {
+                request_id: Uuid::new_v4(),
+            },
+        );
+    }
+
+    pub(super) async fn try_connect_host_via_peer_bridges(
+        self: &Arc<Self>,
+        target_host_id: &str,
+        target_profile: &SavedHostProfile,
+    ) -> Option<HostSessionHandle> {
+        let active_mesh = self.active_mesh_id();
+        let mut candidates: Vec<(String, HostSessionHandle)> = Vec::new();
+        {
+            let Ok(guard) = self.hosts.read() else {
+                return None;
+            };
+            let preferred_ids = guard
+                .get(target_host_id)
+                .map(|h| h.bridge_host_ids.clone())
+                .unwrap_or_default();
+            for bridge_id in preferred_ids {
+                if bridge_id != target_host_id
+                    && let Some(bridge) = guard.get(&bridge_id)
+                    && let Some(ref session) = bridge.session
+                {
+                    candidates.push((bridge_id, session.clone()));
+                }
+            }
+            for (hid, h) in guard.iter() {
+                if hid != target_host_id
+                    && !candidates.iter().any(|(existing, _)| existing == hid)
+                    && let Some(ref session) = h.session
+                {
+                    candidates.push((hid.clone(), session.clone()));
+                }
+            }
+        }
+
+        for (bridge_host_id, bridge_session) in candidates {
+            match connect_via_peer_bridge_with_mesh(
+                &bridge_session,
+                target_host_id,
+                &target_profile.daemon_pubkey_b64,
+                &target_profile.pairing_secret,
+                None,
+                Some(&active_mesh),
+            )
+            .await
+            {
+                Ok(handle) => {
+                    let stored_to_persist = if let Ok(mut guard) = self.hosts.write()
+                        && let Some(h) = guard.get_mut(target_host_id)
+                    {
+                        if !h.bridge_host_ids.iter().any(|id| id == &bridge_host_id) {
+                            h.bridge_host_ids.insert(0, bridge_host_id);
+                            h.bridge_host_ids.truncate(16);
+                            Some(h.to_stored_host())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(stored) = stored_to_persist {
+                        let _ = self.store.upsert_client_host(&stored);
+                        let now_ms = now_unix_ms();
+                        self.record_cloud_meta_mutation(|meta| {
+                            meta.record_host_mutated(target_host_id, now_ms);
+                        });
+                    }
+                    return Some(handle);
+                }
+                Err(err) if err.is_auth_error() => return None,
+                Err(_) => continue,
+            }
+        }
+        None
+    }
+
+    // --- Mobile App & Network Lifecycle Hooks (iOS / Android / HarmonyOS) ---
+
+    pub(super) async fn wait_inbound_liveness(
+        rx: &mut tokio::sync::broadcast::Receiver<ClientInboundEvent>,
+        timeout: Duration,
+    ) -> bool {
+        matches!(
+            tokio::time::timeout(timeout, rx.recv()).await,
+            Ok(
+                Ok(ClientInboundEvent::Wire(_) | ClientInboundEvent::Terminal(_))
+                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+            )
+        )
+    }
+
+    /// Invoked when a mobile client returns to foreground:
+    /// - Resets `reconnect_attempt = 0` and immediately reconnects disconnected hosts (preempting stalled dials).
+    /// - Sends a fresh `Ping` + `ListWorkspaces` + `ListAgents` (plus active timeline catch-ups)
+    ///   on connected hosts and verifies remote inbound liveness within 4s so suspended mobile
+    ///   sockets immediately detect staleness or catch up.
+    pub fn on_app_foreground(self: &Arc<Self>) {
+        type ConnectedRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
+
+        let mut reconnect_ids: Vec<(String, bool)> = Vec::new();
+        let mut connected: Vec<ConnectedRefresh> = Vec::new();
+
+        if let Ok(mut guard) = self.hosts.write() {
+            for (host_id, h) in guard.iter_mut() {
+                if let Some(ref handle) = h.session
+                    && h.profile.state != HostConnectionState::Disconnected
+                {
+                    let resubs = self.collect_timeline_resubscriptions(h);
+                    for (aid, since_seq) in &resubs {
+                        h.caught_up_agents.remove(aid);
+                        if *since_seq == 0 {
+                            h.pending_tail_catchups.insert(aid.clone());
+                        }
+                    }
+                    connected.push((
+                        host_id.clone(),
+                        handle.clone(),
+                        h.session_gen,
+                        h.is_local,
+                        resubs,
+                    ));
+                } else {
+                    h.reconnect_attempt = 0;
+                    h.ssh_heal_attempted = false;
+                    if !h.connecting_in_flight {
+                        reconnect_ids.push((host_id.clone(), false));
+                    } else if h
+                        .connect_started_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+                    {
+                        reconnect_ids.push((host_id.clone(), true));
+                    }
+                }
+            }
+        }
+
+        for (host_id, force_preempt) in reconnect_ids {
+            self.connect_host_async_with_options(host_id, force_preempt);
+        }
+
+        for (host_id, handle, conn_gen, is_local, resubs) in connected {
+            self.flush_host_outbox(&host_id);
+            let core = Arc::clone(self);
+            self.runtime.spawn(async move {
+                let mut rx = handle.subscribe_wire();
+                let ping_res = handle
+                    .send_wire(WireMessage::Ping {
+                        ts_ms: unix_ms_now(),
+                    })
+                    .await;
+                if ping_res.is_err() {
+                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
+                    return;
+                }
+                let _ = handle
+                    .send_wire(WireMessage::GetHostSyncState {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListWorkspaces {
+                        request_id: Uuid::new_v4(),
+                        include_archived: true,
+                        include_background: false,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::ListAgents {
+                        request_id: Uuid::new_v4(),
+                        workspace_id: None,
+                        include_archived: true,
+                        include_background: false,
+                        parent_agent_id: None,
+                    })
+                    .await;
+                let draft_sync_ok = core
+                    .hosts
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&host_id).map(|h| h.composer_draft_sync_supported))
+                    .unwrap_or(false);
+                if draft_sync_ok {
+                    let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
+                }
+                for (agent_id, since_seq) in resubs {
+                    let _ = handle
+                        .send_wire(WireMessage::SubscribeTimeline {
+                            request_id: Uuid::new_v4(),
+                            agent_id,
+                            since_seq,
+                            tail_limit: Some(300),
+                        })
+                        .await;
+                }
+                if !is_local && !Self::wait_inbound_liveness(&mut rx, Duration::from_secs(4)).await
+                {
+                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
+                }
+            });
+        }
+        self.schedule_cloud_auto_sync(true);
+    }
+
+    /// Invoked when a mobile client enters background: flushes queued replica writes and
+    /// performs a passive SQLite WAL checkpoint without dropping active WebSocket / Noise E2EE sessions.
+    pub fn on_app_background(&self) {
+        self.replica_writer.flush_sync();
+        let _ = self.store.checkpoint_passive();
+    }
+
+    /// Invoked when mobile network reachability changes (e.g. Wi-Fi <-> Cellular):
+    /// - Resets `reconnect_attempt = 0` across all hosts.
+    /// - Preempts any stalled in-flight connection attempts and reconnects disconnected hosts.
+    /// - Verifies connected non-local hosts with a `Ping` + 4s inbound liveness check so
+    ///   half-open LAN/TUN sockets flip to E2EE Relay promptly.
+    pub fn on_network_changed(self: &Arc<Self>) {
+        type ConnectedNetRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
+
+        let mut reconnect_ids: Vec<String> = Vec::new();
+        let mut connected: Vec<ConnectedNetRefresh> = Vec::new();
+
+        if let Ok(mut guard) = self.hosts.write() {
+            for (host_id, h) in guard.iter_mut() {
+                h.reconnect_attempt = 0;
+                h.ssh_heal_attempted = false;
+                if let Some(ref handle) = h.session
+                    && h.profile.state != HostConnectionState::Disconnected
+                {
+                    let resubs = self.collect_timeline_resubscriptions(h);
+                    for (aid, since_seq) in &resubs {
+                        h.caught_up_agents.remove(aid);
+                        if *since_seq == 0 {
+                            h.pending_tail_catchups.insert(aid.clone());
+                        }
+                    }
+                    connected.push((
+                        host_id.clone(),
+                        handle.clone(),
+                        h.session_gen,
+                        h.is_local,
+                        resubs,
+                    ));
+                } else {
+                    reconnect_ids.push(host_id.clone());
+                }
+            }
+        }
+
+        for host_id in reconnect_ids {
+            self.connect_host_async_with_options(host_id, true);
+        }
+
+        for (host_id, handle, conn_gen, is_local, resubs) in connected {
+            let core = Arc::clone(self);
+            self.runtime.spawn(async move {
+                let mut rx = handle.subscribe_wire();
+                if handle
+                    .send_wire(WireMessage::Ping {
+                        ts_ms: unix_ms_now(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
+                    return;
+                }
+                let _ = handle
+                    .send_wire(WireMessage::ListAgents {
+                        request_id: Uuid::new_v4(),
+                        workspace_id: None,
+                        include_archived: true,
+                        include_background: false,
+                        parent_agent_id: None,
+                    })
+                    .await;
+                for (agent_id, since_seq) in resubs {
+                    let _ = handle
+                        .send_wire(WireMessage::SubscribeTimeline {
+                            request_id: Uuid::new_v4(),
+                            agent_id,
+                            since_seq,
+                            tail_limit: Some(300),
+                        })
+                        .await;
+                }
+                if is_local {
+                    return;
+                }
+                if !Self::wait_inbound_liveness(&mut rx, Duration::from_secs(4)).await {
+                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
+                }
+            });
+        }
+    }
+
+    pub(super) fn require_online_session(
+        &self,
+        host_id: &str,
+    ) -> Result<HostSessionHandle, String> {
+        let guard = self
+            .hosts
+            .read()
+            .map_err(|_| "host state lock poisoned".to_string())?;
+        let h = guard
+            .get(host_id)
+            .ok_or_else(|| format!("host `{host_id}` not found"))?;
+        h.session
+            .clone()
+            .ok_or_else(|| format!("host `{host_id}` is currently offline"))
+    }
+}

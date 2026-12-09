@@ -6,6 +6,8 @@
 //!
 //! Remote storage providers (e.g. GitHub Secret Gist) only ever store opaque ciphertext.
 
+use std::fmt;
+
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -130,6 +132,16 @@ pub struct DerivedVaultKey {
     pub kdf_params: VaultKdfParams,
 }
 
+impl fmt::Debug for DerivedVaultKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DerivedVaultKey")
+            .field("key", &"<redacted>")
+            .field("salt_b64", &self.salt_b64)
+            .field("kdf_params", &self.kdf_params)
+            .finish()
+    }
+}
+
 impl DerivedVaultKey {
     pub fn from_raw(
         key_bytes: [u8; KEY_LEN],
@@ -150,8 +162,8 @@ impl DerivedVaultKey {
         salt_b64: String,
         kdf_params: VaultKdfParams,
     ) -> Result<Self, VaultCryptoError> {
-        let key_bytes = decode_fixed::<KEY_LEN>(key_b64, "key")?;
-        Self::from_raw(key_bytes, salt_b64, kdf_params)
+        let key_bytes = Zeroizing::new(decode_fixed::<KEY_LEN>(key_b64, "key")?);
+        Self::from_raw(*key_bytes, salt_b64, kdf_params)
     }
 
     pub fn key_b64(&self) -> Zeroizing<String> {
@@ -173,35 +185,30 @@ pub fn generate_vault_salt_b64() -> String {
 /// Generate a fresh random 256-bit master vault key directly (zero KDF wait).
 /// Used for zero-passphrase Dual-Gist Instant Unlock vaults.
 pub fn generate_random_vault_key() -> DerivedVaultKey {
-    let mut raw = [0u8; KEY_LEN];
-    rand::rng().fill_bytes(&mut raw);
-    let key = DerivedVaultKey {
-        key: Zeroizing::new(raw),
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    rand::rng().fill_bytes(&mut *key);
+    DerivedVaultKey {
+        key,
         salt_b64: generate_vault_salt_b64(),
         kdf_params: VaultKdfParams::default(),
-    };
-    raw.fill(0);
-    key
+    }
 }
 
-/// Generate a human-readable high-entropy Recovery Key (`orbit-XXXX-XXXX-XXXX-XXXX-XXXX`, 100+ bits).
+/// Generate a human-readable high-entropy Recovery Key (`orbit-XXXX-XXXX-XXXX-XXXX-XXXX`, 100 bits).
 pub fn generate_recovery_passphrase() -> String {
-    // Crockford-inspired unambiguous uppercase alphabet (no 0/O/1/I/L)
-    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
-    let mut raw = [0u8; 20];
-    rand::rng().fill_bytes(&mut raw);
-    let chars: Vec<char> = raw
-        .iter()
-        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
-        .collect();
-    format!(
-        "orbit-{}-{}-{}-{}-{}",
-        chars[0..4].iter().collect::<String>(),
-        chars[4..8].iter().collect::<String>(),
-        chars[8..12].iter().collect::<String>(),
-        chars[12..16].iter().collect::<String>(),
-        chars[16..20].iter().collect::<String>(),
-    )
+    // Standard 32-character Crockford Base32 alphabet (no I, L, O, U); power-of-2 size eliminates modulo bias.
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut raw = Zeroizing::new([0u8; 20]);
+    rand::rng().fill_bytes(&mut *raw);
+    let mut out = String::with_capacity(30);
+    out.push_str("orbit");
+    for chunk in raw.as_chunks::<4>().0 {
+        out.push('-');
+        for &b in chunk {
+            out.push(ALPHABET[(b & 31) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Derive a 256-bit master key from `passphrase`, `salt_b64`, and Argon2id parameters.
@@ -252,11 +259,15 @@ pub fn encrypt_vault_bytes(
         return Err(VaultCryptoError::PayloadTooLarge);
     }
     #[cfg(not(all(feature = "zstd-compression", not(target_arch = "wasm32"))))]
-    let compressed =
-        ruzstd::encoding::compress_to_vec(plaintext, ruzstd::encoding::CompressionLevel::Fastest);
+    let compressed = Zeroizing::new(ruzstd::encoding::compress_to_vec(
+        plaintext,
+        ruzstd::encoding::CompressionLevel::Fastest,
+    ));
     #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
-    let compressed = zstd::bulk::compress(plaintext, 3)
-        .map_err(|e| VaultCryptoError::Compression(e.to_string()))?;
+    let compressed = Zeroizing::new(
+        zstd::bulk::compress(plaintext, 3)
+            .map_err(|e| VaultCryptoError::Compression(e.to_string()))?,
+    );
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
 
@@ -267,7 +278,7 @@ pub fn encrypt_vault_bytes(
         .encrypt(
             Nonce::from_slice(&nonce_bytes),
             Payload {
-                msg: &compressed,
+                msg: compressed.as_slice(),
                 aad: aad.as_bytes(),
             },
         )
@@ -297,15 +308,17 @@ pub fn decrypt_vault_bytes(
     let cipher = Aes256Gcm::new_from_slice(key.key.as_ref())
         .map_err(|_| VaultCryptoError::DecryptionFailed)?;
     let aad = build_aad(&envelope.format, &envelope.salt_b64, envelope.kdf_params);
-    let compressed = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &ciphertext,
-                aad: aad.as_bytes(),
-            },
-        )
-        .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+    let compressed = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &ciphertext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| VaultCryptoError::DecryptionFailed)?,
+    );
 
     #[cfg(not(all(feature = "zstd-compression", not(target_arch = "wasm32"))))]
     let plaintext = {
@@ -334,7 +347,7 @@ pub fn encrypt_vault_json<T: Serialize>(
     value: &T,
     updated_at_ms: i64,
 ) -> Result<EncryptedVaultEnvelope, VaultCryptoError> {
-    let raw = serde_json::to_vec(value)?;
+    let raw = Zeroizing::new(serde_json::to_vec(value)?);
     encrypt_vault_bytes(key, &raw, updated_at_ms)
 }
 
@@ -343,7 +356,7 @@ pub fn decrypt_vault_json<T: for<'de> Deserialize<'de>>(
     key: &DerivedVaultKey,
     envelope: &EncryptedVaultEnvelope,
 ) -> Result<T, VaultCryptoError> {
-    let raw = decrypt_vault_bytes(key, envelope)?;
+    let raw = Zeroizing::new(decrypt_vault_bytes(key, envelope)?);
     Ok(serde_json::from_slice(&raw)?)
 }
 
@@ -378,14 +391,18 @@ fn decode_fixed<const N: usize>(
     b64: &str,
     field: &'static str,
 ) -> Result<[u8; N], VaultCryptoError> {
-    let raw = URL_SAFE_NO_PAD.decode(b64.trim())?;
+    let raw = Zeroizing::new(URL_SAFE_NO_PAD.decode(b64.trim())?);
     let actual = raw.len();
-    raw.try_into()
-        .map_err(|_| VaultCryptoError::InvalidFieldLength {
+    if actual != N {
+        return Err(VaultCryptoError::InvalidFieldLength {
             field,
             expected: N,
             actual,
-        })
+        });
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&raw);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -485,5 +502,42 @@ mod tests {
         assert!(rec1.starts_with("orbit-"));
         assert_eq!(rec1.split('-').count(), 6);
         assert_ne!(rec1, rec2);
+    }
+
+    #[test]
+    fn recovery_passphrase_uses_unbiased_crockford_base32_and_preserves_legacy_compatibility() {
+        const CROCKFORD_32: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        assert_eq!(CROCKFORD_32.len(), 32);
+
+        for _ in 0..64 {
+            let rec = generate_recovery_passphrase();
+            let parts: Vec<&str> = rec.split('-').collect();
+            assert_eq!(parts.len(), 6);
+            assert_eq!(parts[0], "orbit");
+            for group in &parts[1..] {
+                assert_eq!(group.len(), 4);
+                assert!(
+                    group.chars().all(|c| CROCKFORD_32.contains(c)),
+                    "unexpected non-Crockford char in {rec}"
+                );
+            }
+        }
+
+        // Legacy recovery passphrases (including 'U' from the previous 31-char alphabet) still round-trip cleanly
+        let legacy_pass = "orbit-UUUU-2345-6789-ABCD-EFGH";
+        let key = derive_new_vault_key(legacy_pass).expect("derive legacy");
+        let env = encrypt_vault_bytes(&key, b"legacy-vault-ok", 99).expect("encrypt");
+        let rederived =
+            derive_vault_key(legacy_pass, &env.salt_b64, env.kdf_params).expect("rederive legacy");
+        assert_eq!(
+            decrypt_vault_bytes(&rederived, &env).expect("decrypt legacy"),
+            b"legacy-vault-ok"
+        );
+
+        // DerivedVaultKey Debug never leaks key material
+        let key_b64 = key.key_b64();
+        let dbg = format!("{key:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains(key_b64.as_str()));
     }
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import "@xterm/xterm/css/xterm.css";
 import { type ILink, Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
@@ -21,6 +22,7 @@ import {
   matchDesktopZoomAction,
   resolveTypography,
 } from "@/lib/typography";
+import { useTypography } from "@/lib/use-typography";
 import {
   type Osc133CommandBlock,
   type Osc133Tracker,
@@ -84,19 +86,17 @@ export function XtermPane({
   const mod = modSymbol();
   const isFocusedPane = focused ?? active;
   const resolvedTheme = useOrbitSelector((s) => s.resolvedTheme);
-  const codeFontSize = useOrbitSelector((s) => s.codeFontSize);
-  const codeFontId = useOrbitSelector((s) => s.codeFontId);
-  const codeFontCustom = useOrbitSelector((s) => s.codeFontCustom);
+  const { terminal: baseTerminalTypography } = useTypography();
   const terminalCursorStyle = useOrbitSelector((s) => s.terminalCursorStyle);
   const terminalScrollback = useOrbitSelector((s) => s.terminalScrollback);
   const terminalThemeMode = useOrbitSelector((s) => s.terminalThemeMode);
-  const terminalTypography = useMemo(() => {
-    const base = resolveTypography({ codeFontSize, codeFontId, codeFontCustom }).terminal;
-    return {
-      ...base,
-      fontFamily: resolveEffectiveTerminalFontFamily(base.fontFamily),
-    };
-  }, [codeFontSize, codeFontId, codeFontCustom]);
+  const terminalTypography = useMemo(
+    () => ({
+      ...baseTerminalTypography,
+      fontFamily: resolveEffectiveTerminalFontFamily(baseTerminalTypography.fontFamily),
+    }),
+    [baseTerminalTypography],
+  );
 
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);

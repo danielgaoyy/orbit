@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { before, test } from "node:test";
 import { Virtualizer } from "@tanstack/react-virtual";
+import { ensureAllLocalesLoaded } from "../../lib/i18n/index.ts";
+
+before(async () => {
+  await ensureAllLocalesLoaded();
+});
 import type {
   AgentCardView, HostCardView, HostDetailView, StageTurnView, TimelineItemView, ToolCallDetail,
 } from "../../lib/orbit-ipc.ts";

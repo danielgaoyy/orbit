@@ -300,15 +300,21 @@ it("preserves unsaved WorkspaceBoardTab drafts across Preview toggles and backgr
   assert.match(visibleHtml, /Persisted note/);
 });
 
-it("keeps ReviewTab and WorkspaceBoardTab mounted-hidden in WorkspaceSidePanel while another tab is active", async () => {
+it("unmounts inactive ReviewTab and WorkspaceBoardTab in WorkspaceSidePanel while preserving board draft across remount", async () => {
   const { WorkspaceSidePanel } = await server.ssrLoadModule(
     "/src/components/side-panel/workspace-side-panel.tsx",
   );
+  const {
+    WorkspaceBoardTab,
+    clearBoardTabViewStateCache,
+    writeBoardTabViewState,
+  } = await server.ssrLoadModule("/src/components/side-panel/workspace-board-tab.tsx");
   const { WorkspaceMotionProvider } = await server.ssrLoadModule(
     "/src/components/layout/workspace-motion.tsx",
   );
   const { getOrbitState } = await server.ssrLoadModule("/src/state/orbit-store.ts");
 
+  clearBoardTabViewStateCache();
   Object.assign(getOrbitState(), {
     selectedHostId: "local",
     selectedAgentId: "agent-1",
@@ -339,10 +345,30 @@ it("keeps ReviewTab and WorkspaceBoardTab mounted-hidden in WorkspaceSidePanel w
   const html = renderToStaticMarkup(
     createElement(WorkspaceMotionProvider, null, createElement(WorkspaceSidePanel)),
   );
-  // Both ReviewTab and WorkspaceBoardTab stay mounted (with exact `hidden` token) while the FileViewerTab is active
-  assert.match(html, /class="[^"]*\borbit-stage-enter\b[^"]*\shidden(?:\s|")/);
-  assert.match(html, /Working Tree/);
-  assert.match(html, /Keep alive board/);
+  // Inactive ReviewTab and WorkspaceBoardTab are unmounted to prevent hidden DOM bloat while FileViewerTab is active
+  assert.doesNotMatch(html, /Working Tree/);
+  assert.doesNotMatch(html, /Keep alive board/);
+
+  // Unsaved board draft survives unmount/remount when switching back to WorkspaceBoardTab
+  writeBoardTabViewState("local::ws-1", {
+    editingBoard: true,
+    boardDraft: "## Tasks\n- Unsaved draft survives tab switch",
+    baseServerContent: "## Tasks\n- Keep alive board",
+    editingGoal: false,
+    goalDraft: "",
+    editingTitle: false,
+    titleDraft: "Mission Board",
+    activityExpanded: false,
+    scrollTop: 120,
+  });
+  const remountHtml = renderToStaticMarkup(
+    createElement(WorkspaceBoardTab, {
+      tab: { id: "tab:board:local::ws-1", kind: "board", title: "Notes", hostId: "local", workspaceId: "ws-1" },
+      visible: true,
+    }),
+  );
+  assert.match(remountHtml, /Unsaved draft survives tab switch/);
+  clearBoardTabViewStateCache();
 });
 
 it("mounts actionable DecisionDock in SubagentTab and PeerSplitTab and recovers PeerSplitTab draft on send error", async () => {

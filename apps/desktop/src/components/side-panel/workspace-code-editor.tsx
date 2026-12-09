@@ -99,8 +99,8 @@ import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { modSymbol } from "@/lib/keybindings";
 import { formatFileSizeCompact } from "@/lib/session-insights";
-import { resolveTypography } from "@/lib/typography";
-import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+import { useTypography } from "@/lib/use-typography";
+import { orbitActions } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
 
 export interface WorkspaceCodeEditorProps {
@@ -223,13 +223,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
   const mod = modSymbol();
   const imeAi = useImeCompositionGuard();
   const imeRename = useImeCompositionGuard();
-  const codeFontSize = useOrbitSelector((s) => s.codeFontSize);
-  const codeFontId = useOrbitSelector((s) => s.codeFontId);
-  const codeFontCustom = useOrbitSelector((s) => s.codeFontCustom);
-  const codeMetrics = useMemo(
-    () => resolveTypography({ codeFontSize, codeFontId, codeFontCustom }).codeMetrics,
-    [codeFontSize, codeFontId, codeFontCustom],
-  );
+  const { codeMetrics } = useTypography();
   const codeMetricsRef = useRef(codeMetrics);
   codeMetricsRef.current = codeMetrics;
 

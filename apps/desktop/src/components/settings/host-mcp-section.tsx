@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Download,
   Globe,
@@ -14,12 +14,22 @@ import {
   X,
 } from "lucide-react";
 import {
+  NameConflictBanner,
   SettingCard,
   SettingDrawer,
+  SettingDrawerFooter,
+  SettingErrorBanner,
   SettingGroupLabel,
   SettingResourceRow,
   SettingSelect,
+  SettingStatusCard,
   ToggleSwitch,
+  errorMessage,
+  formatArgsLine,
+  parseArgsLine,
+  useHostIsOnline,
+  useHostScopedResource,
+  useSerializedMutation,
 } from "@/components/settings/settings-primitives";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
@@ -36,7 +46,7 @@ import {
 } from "@/lib/orbit-ipc";
 import { t } from "@/lib/i18n";
 import { isAlreadyExistsError, suggestAvailableName } from "@/lib/name-conflict";
-import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+import { orbitActions } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
 
 interface KvDraftRow {
@@ -53,50 +63,6 @@ const BLOCKED_ENV_RE =
 
 function isSecretKey(key: string): boolean {
   return SECRET_KEY_RE.test(key.trim());
-}
-
-function parseArgsLine(raw: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
-        cur += raw[i + 1];
-        i += 1;
-      } else {
-        cur += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (cur.length > 0) {
-        out.push(cur);
-        cur = "";
-      }
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.length > 0) out.push(cur);
-  return out;
-}
-
-function formatArgsLine(args: string[]): string {
-  return args
-    .map((a) =>
-      /[\s"'\\]/.test(a)
-        ? `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
-        : a,
-    )
-    .join(" ");
 }
 
 function scopeBadgeLabel(scope: McpServerScope): string {
@@ -418,7 +384,7 @@ function McpServerDrawer({
         setConflict({ name: cleanName, suggestion: suggestAvailableName(cleanName, takenNames) });
         nameInputRef.current?.focus();
       } else {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(errorMessage(err));
       }
     } finally {
       setSaving(false);
@@ -501,59 +467,42 @@ function McpServerDrawer({
               className="font-mono"
             />
             {conflict && (
-              <div className="border-border-subtle bg-surface-raised mt-1 flex flex-col gap-2 rounded-md border p-3">
-                <span className="text-ink-primary text-[13px] font-medium">
-                  {t("devTools.conflictTitle")}
-                </span>
-                <span className="text-ink-muted text-[11px]">
-                  {t("devTools.conflictExists", { name: conflict.name })}
-                </span>
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={saving}
-                    onClick={() => {
-                      setName(conflict.suggestion);
-                      setConflict(null);
-                      nameInputRef.current?.focus();
-                    }}
-                  >
-                    {t("devTools.conflictRename", { name: conflict.suggestion })}
-                  </Button>
-                  {precheckable &&
-                    existingServers.some(
-                      (sv) => sv.scope === targetScopeId && sv.name === conflict.name,
-                    ) && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={saving}
-                        onClick={() => {
-                          const existing = existingServers.find(
-                            (sv) => sv.scope === targetScopeId && sv.name === conflict.name,
-                          );
-                          setConflict(null);
-                          if (existing) onOpenExisting(existing);
-                        }}
-                      >
-                        {t("devTools.conflictOpen")}
-                      </Button>
-                    )}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    disabled={saving}
-                    className="text-signal-danger"
-                    onClick={() => setReplaceOpen(true)}
-                  >
-                    {t("devTools.conflictReplace")}
-                  </Button>
-                </div>
-              </div>
+              <NameConflictBanner
+                className="mt-1"
+                title={t("devTools.conflictTitle")}
+                description={t("devTools.conflictExists", { name: conflict.name })}
+                renameLabel={t("devTools.conflictRename", { name: conflict.suggestion })}
+                openLabel={
+                  precheckable &&
+                  existingServers.some((sv) => sv.scope === targetScopeId && sv.name === conflict.name)
+                    ? t("devTools.conflictOpen")
+                    : undefined
+                }
+                replaceLabel={t("devTools.conflictReplace")}
+                busy={saving}
+                onRename={() => {
+                  setName(conflict.suggestion);
+                  setConflict(null);
+                  nameInputRef.current?.focus();
+                }}
+                onOpenExisting={() => {
+                  const existing = existingServers.find(
+                    (sv) => sv.scope === targetScopeId && sv.name === conflict.name,
+                  );
+                  setConflict(null);
+                  if (existing) onOpenExisting(existing);
+                }}
+                onReplace={() => setReplaceOpen(true)}
+                replaceOpen={replaceOpen}
+                onReplaceOpenChange={setReplaceOpen}
+                replaceTitle={t("devTools.conflictReplaceTitle", { name: conflict.name })}
+                replaceBody={t("devTools.conflictReplaceBody", { name: conflict.name })}
+                onConfirmReplace={async () => {
+                  setReplaceOpen(false);
+                  setConflict(null);
+                  await submit(true);
+                }}
+              />
             )}
           </Field>
 
@@ -639,48 +588,22 @@ function McpServerDrawer({
             />
           </Field>
 
-          {error && (
-            <div className="rounded-lg border border-signal-danger-border bg-signal-danger-bg px-3 py-2 text-[13px] text-signal-danger">
-              {error}
-            </div>
-          )}
+          <SettingErrorBanner message={error} />
 
-          <div className="flex justify-end gap-2 pt-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={saving}
-              onClick={onClose}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button type="submit" size="sm" disabled={saving || !canSubmit}>
-              {saving && <Loader2 className="h-[13px] w-[13px] animate-spin" />}
-              <span>
-                {isEdit
-                  ? t("common.save")
-                  : importingFrom
-                    ? t("devTools.importServer")
-                    : t("devTools.addServer")}
-              </span>
-            </Button>
-          </div>
+          <SettingDrawerFooter
+            saving={saving}
+            canSubmit={canSubmit}
+            submitLabel={
+              isEdit
+                ? t("common.save")
+                : importingFrom
+                  ? t("devTools.importServer")
+                  : t("devTools.addServer")
+            }
+            onCancel={onClose}
+          />
         </FieldGroup>
       </form>
-      <ConfirmDialog
-        open={replaceOpen}
-        onOpenChange={setReplaceOpen}
-        tone="danger"
-        title={t("devTools.conflictReplaceTitle", { name: conflict?.name ?? name.trim() })}
-        description={t("devTools.conflictReplaceBody", { name: conflict?.name ?? name.trim() })}
-        confirmLabel={t("devTools.conflictReplace")}
-        onConfirm={async () => {
-          setReplaceOpen(false);
-          setConflict(null);
-          await submit(true);
-        }}
-      />
     </SettingDrawer>
   );
 }
@@ -700,24 +623,24 @@ export function HostMcpSection({
   }[];
   onSelectDestination?: (cwd: string) => void;
 }) {
-  const online = useOrbitSelector((s) => {
-    const state = s.fleet.hosts.find(
-      (h) => h.host_id === hostId,
-    )?.connection_state;
-    return state === "online_direct" || state === "online_relay";
+  const online = useHostIsOnline(hostId);
+  const {
+    data: servers,
+    setData: setServers,
+    loading,
+    error: loadError,
+    reload: refreshServers,
+  } = useHostScopedResource<readonly ExternalMcpServerRecord[]>({
+    scopeKey: `${hostId}::${workspaceCwd ?? ""}`,
+    enabled: online,
+    initialData: EMPTY_SERVERS,
+    fetcher: () => orbitActions.refreshExternalMcpServers(hostId, workspaceCwd),
+    onSuccess: () => setLocalProbes({}),
   });
-  const [servers, setServers] =
-    useState<readonly ExternalMcpServerRecord[]>(EMPTY_SERVERS);
-  const [loading, setLoading] = useState(() => online);
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [probingIds, setProbingIds] = useState<Record<string, boolean>>({});
-  const [localProbes, setLocalProbes] = useState<
-    Record<string, McpProbeResult>
-  >({});
-  const [removing, setRemoving] = useState<ExternalMcpServerRecord | null>(
-    null,
-  );
+  const [localProbes, setLocalProbes] = useState<Record<string, McpProbeResult>>({});
+  const [removing, setRemoving] = useState<ExternalMcpServerRecord | null>(null);
   const [editor, setEditor] = useState<{
     open: boolean;
     editing: ExternalMcpServerRecord | null;
@@ -726,65 +649,16 @@ export function HostMcpSection({
 
   const mountedRef = useRef(true);
   const activeHostRef = useRef(hostId);
-  const fetchSeqRef = useRef(0);
   const probeSeqRef = useRef<Record<string, number>>({});
-  const toggleSeqRef = useRef(0);
-  const toggleChainRef = useRef<Promise<void>>(Promise.resolve());
-
-  const refreshServers = useCallback(async (options?: { silent?: boolean }) => {
-    if (!mountedRef.current) return;
-    if (!online) {
-      setLoading(false);
-      return;
-    }
-    const reqHost = hostId;
-    const seq = ++fetchSeqRef.current;
-    if (!options?.silent) {
-      setLoading(true);
-    }
-    setLoadError(null);
-    try {
-      const snapshot = await orbitActions.refreshExternalMcpServers(
-        reqHost,
-        workspaceCwd,
-      );
-      if (
-        mountedRef.current &&
-        activeHostRef.current === reqHost &&
-        fetchSeqRef.current === seq
-      ) {
-        setServers(snapshot);
-        setLocalProbes({});
-      }
-    } catch (err) {
-      if (
-        !mountedRef.current ||
-        activeHostRef.current !== reqHost ||
-        fetchSeqRef.current !== seq
-      ) {
-        return;
-      }
-      setLoadError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (
-        !options?.silent &&
-        mountedRef.current &&
-        activeHostRef.current === reqHost &&
-        fetchSeqRef.current === seq
-      ) {
-        setLoading(false);
-      }
-    }
-  }, [hostId, workspaceCwd, online]);
+  const toggleMutation = useSerializedMutation();
 
   useEffect(() => {
     mountedRef.current = true;
     activeHostRef.current = hostId;
-    void refreshServers();
     return () => {
       mountedRef.current = false;
     };
-  }, [hostId, refreshServers]);
+  }, [hostId]);
 
   const filteredServers = useMemo(
     () =>
@@ -850,42 +724,19 @@ export function HostMcpSection({
     }
   };
 
-  const handleToggle = (
-    server: ExternalMcpServerRecord,
-    nextEnabled: boolean,
-  ) => {
+  const handleToggle = (server: ExternalMcpServerRecord, nextEnabled: boolean) => {
     const reqHost = hostId;
-    const seq = ++toggleSeqRef.current;
-    setServers((prev) =>
-      prev.map((item) =>
-        item.id === server.id ? { ...item, enabled: nextEnabled } : item,
-      ),
-    );
-    toggleChainRef.current = toggleChainRef.current.then(async () => {
+    setServers((prev) => prev.map((item) => (item.id === server.id ? { ...item, enabled: nextEnabled } : item)));
+    toggleMutation.enqueue(async (isLatest) => {
       try {
-        await orbitActions.toggleExternalMcpServer(
-          reqHost,
-          server.id,
-          nextEnabled,
-          workspaceCwd,
-        );
-        if (
-          mountedRef.current &&
-          activeHostRef.current === reqHost &&
-          toggleSeqRef.current === seq
-        ) {
+        await orbitActions.toggleExternalMcpServer(reqHost, server.id, nextEnabled, workspaceCwd);
+        if (mountedRef.current && activeHostRef.current === reqHost && isLatest()) {
           await refreshServers({ silent: true });
         }
       } catch (err) {
         if (mountedRef.current && activeHostRef.current === reqHost) {
-          setServers((prev) =>
-            prev.map((item) =>
-              item.id === server.id ? { ...item, enabled: !nextEnabled } : item,
-            ),
-          );
-          orbitActions.showToast(
-            err instanceof Error ? err.message : t("common.actionFailed"),
-          );
+          setServers((prev) => prev.map((item) => (item.id === server.id ? { ...item, enabled: !nextEnabled } : item)));
+          orbitActions.showToast(err instanceof Error ? err.message : t("common.actionFailed"));
         }
       }
     });
@@ -939,23 +790,20 @@ export function HostMcpSection({
       >
         {t("devTools.servers")}
       </SettingGroupLabel>
-      {loadError && (
-        <div className="rounded-lg border border-signal-danger-border bg-signal-danger-bg px-3 py-2 text-[13px] text-signal-danger">
-          {loadError}
-        </div>
-      )}
+      <SettingErrorBanner message={loadError} />
 
       {/* Server List */}
       {!online || filteredServers.length === 0 ? (
-        <SettingCard>
-          <div className="text-ink-muted px-4 py-8 text-center text-[13px]">
-            {!online
+        <SettingStatusCard
+          className="py-8"
+          message={
+            !online
               ? t("devTools.offline")
               : loading
                 ? t("common.loading")
-                : t("devTools.emptyServers")}
-          </div>
-        </SettingCard>
+                : t("devTools.emptyServers")
+          }
+        />
       ) : (
         <SettingCard>
           {filteredServers.map((server) => {

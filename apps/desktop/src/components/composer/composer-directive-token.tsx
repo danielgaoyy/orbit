@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { resolveSlashCommandIcon } from "@/components/composer/slash-menu";
+import { resolveSlashCommandIcon } from "@/lib/slash-command-icon";
 import { SimpleTooltip } from "@/components/ui/overlays";
 import { useI18n } from "@/lib/i18n";
 import {

@@ -1,0 +1,2027 @@
+//! Pure-Rust 120Hz client rendering pipeline:
+//! - Streaming CommonMark/GFM parser (`pulldown-cmark`) with unclosed-fence healing
+//! - Zero-C-dependency syntax highlighting (`syntect` pure-Rust `default-fancy`)
+//! - Unified & inline Git diff structural model (`similar`)
+//! - Run-length coalesced VT100/ANSI terminal grid (`vt100`) for native mobile/desktop canvases
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use serde::{Deserialize, Serialize};
+use syntect::highlighting::{
+    FontStyle, HighlightIterator, HighlightState, Highlighter, Style, Theme, ThemeSet,
+};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
+use syntect::util::LinesWithEndings;
+
+mod diff;
+mod terminal;
+#[cfg(test)]
+mod tests;
+
+pub use diff::*;
+pub use terminal::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineSpanView {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub strikethrough: bool,
+    pub inline_code: bool,
+    pub link_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub math_ml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub math_unicode: Option<String>,
+    #[serde(default)]
+    pub math_complex: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableAlignmentView {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableCellView {
+    pub spans: Vec<InlineSpanView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRowView {
+    pub cells: Vec<TableCellView>,
+}
+
+pub const DARK_PLAIN_FG_HEX: &str = "#E2E8F0";
+pub const LIGHT_PLAIN_FG_HEX: &str = "#24292F";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyntaxThemeKind {
+    Dark,
+    Light,
+}
+
+fn default_light_fg_hex_string() -> String {
+    LIGHT_PLAIN_FG_HEX.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighlightedTokenView {
+    pub text: String,
+    pub fg_hex: String,
+    #[serde(default = "default_light_fg_hex_string")]
+    pub light_fg_hex: String,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighlightedLineView {
+    pub line_number: u32,
+    pub tokens: Vec<HighlightedTokenView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RichBlockView {
+    Heading {
+        level: u8,
+        spans: Vec<InlineSpanView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
+    },
+    Paragraph {
+        spans: Vec<InlineSpanView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
+    },
+    CodeBlock {
+        language: String,
+        raw_code: String,
+        lines: Vec<HighlightedLineView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagram_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
+    },
+    ListItem {
+        ordered: bool,
+        index: u32,
+        checked: Option<bool>,
+        #[serde(default)]
+        depth: u8,
+        spans: Vec<InlineSpanView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
+    },
+    BlockQuote {
+        spans: Vec<InlineSpanView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
+    },
+    Table {
+        alignments: Vec<TableAlignmentView>,
+        headers: Vec<TableCellView>,
+        rows: Vec<TableRowView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
+    },
+    MathBlock {
+        tex: String,
+        math_ml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unicode_fallback: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
+    },
+    HorizontalRule,
+}
+
+fn syntax_set() -> &'static SyntaxSet {
+    static PS: OnceLock<SyntaxSet> = OnceLock::new();
+    PS.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+fn bundled_theme_set() -> &'static ThemeSet {
+    static TS: OnceLock<ThemeSet> = OnceLock::new();
+    TS.get_or_init(ThemeSet::load_defaults)
+}
+
+fn default_dark_theme() -> Option<&'static Theme> {
+    let ts = bundled_theme_set();
+    ts.themes
+        .get("base16-ocean.dark")
+        .or_else(|| ts.themes.values().next())
+}
+
+fn default_light_theme() -> Option<&'static Theme> {
+    let ts = bundled_theme_set();
+    ts.themes
+        .get("InspiredGitHub")
+        .or_else(|| ts.themes.get("Solarized (light)"))
+        .or_else(|| ts.themes.values().next())
+}
+
+/// Resolve the bundled `syntect` theme for the given appearance mode.
+pub fn syntax_theme(kind: SyntaxThemeKind) -> Option<&'static Theme> {
+    match kind {
+        SyntaxThemeKind::Dark => default_dark_theme(),
+        SyntaxThemeKind::Light => default_light_theme(),
+    }
+}
+
+/// Default plain-text token foreground color for the given appearance mode.
+pub fn default_plain_fg_hex(kind: SyntaxThemeKind) -> &'static str {
+    match kind {
+        SyntaxThemeKind::Dark => DARK_PLAIN_FG_HEX,
+        SyntaxThemeKind::Light => LIGHT_PLAIN_FG_HEX,
+    }
+}
+
+/// Heal an unclosed fenced code block or trailing unclosed display math block (`$$` / `\[`)
+/// while assistant tokens are still streaming so the UI never flickers.
+/// Returns `(healed_markdown, had_unclosed_code_fence)`.
+fn heal_streaming_fences(markdown: &str) -> (String, bool) {
+    let mut open_fence: Option<&str> = None;
+    let mut open_dollar_block = false;
+    let mut open_bracket_block = false;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        let fence_marker = if trimmed.starts_with("````") {
+            Some("````")
+        } else if trimmed.starts_with("```") {
+            Some("```")
+        } else if trimmed.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+
+        if let Some(marker) = fence_marker {
+            match open_fence {
+                None => open_fence = Some(marker),
+                Some(active) if active == marker && trimmed.trim() == active => {
+                    open_fence = None;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if open_fence.is_some() {
+            continue;
+        }
+
+        let clean = trimmed.trim();
+        if open_dollar_block {
+            if clean == "$$" || clean.ends_with("$$") {
+                open_dollar_block = false;
+            }
+        } else if open_bracket_block {
+            if clean.contains("\\]") {
+                open_bracket_block = false;
+            }
+        } else if clean == "$$" {
+            open_dollar_block = true;
+        } else if let Some(rest) = clean.strip_prefix("$$") {
+            if !rest.contains("$$") {
+                open_dollar_block = true;
+            }
+        } else if let Some(rest) = clean.strip_prefix("\\[")
+            && !rest.contains("\\]")
+        {
+            open_bracket_block = true;
+        }
+    }
+
+    if let Some(unclosed) = open_fence {
+        (format!("{markdown}\n{unclosed}"), true)
+    } else if open_dollar_block {
+        (format!("{markdown}\n$$"), false)
+    } else if open_bracket_block {
+        (format!("{markdown}\n\\]"), false)
+    } else {
+        (markdown.to_string(), false)
+    }
+}
+
+/// Fast plain-token code line builder used for actively streaming unclosed code blocks
+/// so incremental token chunks never invoke `syntect` or pollute the global LRU highlight cache.
+fn plain_code_lines(code: &str) -> Vec<HighlightedLineView> {
+    let mut out: Vec<HighlightedLineView> = LinesWithEndings::from(code)
+        .enumerate()
+        .map(|(idx, line)| HighlightedLineView {
+            line_number: (idx + 1) as u32,
+            tokens: vec![HighlightedTokenView {
+                text: line.trim_end_matches(&['\r', '\n'][..]).to_string(),
+                fg_hex: DARK_PLAIN_FG_HEX.to_string(),
+                light_fg_hex: LIGHT_PLAIN_FG_HEX.to_string(),
+                bold: false,
+                italic: false,
+            }],
+        })
+        .collect();
+    if out.is_empty() && !code.is_empty() {
+        out.push(HighlightedLineView {
+            line_number: 1,
+            tokens: vec![HighlightedTokenView {
+                text: code.to_string(),
+                fg_hex: DARK_PLAIN_FG_HEX.to_string(),
+                light_fg_hex: LIGHT_PLAIN_FG_HEX.to_string(),
+                bold: false,
+                italic: false,
+            }],
+        });
+    }
+    out
+}
+
+/// Map a file path or filename to a canonical syntax highlighting token for `syntect`.
+pub fn detect_language_for_path(path: &str) -> &'static str {
+    let norm = path.replace('\\', "/");
+    let basename = norm.rsplit('/').next().unwrap_or(norm.as_str());
+    let lower_base = basename.to_ascii_lowercase();
+    match lower_base.as_str() {
+        "dockerfile" => return "dockerfile",
+        "makefile" | "gnumakefile" => return "makefile",
+        "cargo.toml" | "pyproject.toml" => return "toml",
+        "cargo.lock" => return "toml",
+        ".gitignore" | ".env" | ".env.local" | ".env.example" => return "sh",
+        _ => {}
+    }
+    let Some((_, ext)) = basename.rsplit_once('.') else {
+        return "text";
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => "rs",
+        "ts" | "mts" | "cts" => "ts",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" => "js",
+        "jsx" => "jsx",
+        "json" | "jsonc" | "json5" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "mdx" | "markdown" => "markdown",
+        "py" | "pyi" => "py",
+        "go" => "go",
+        "swift" => "swift",
+        "kt" | "kts" => "kotlin",
+        "java" => "java",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "cpp",
+        "cs" => "cs",
+        "rb" => "rb",
+        "php" => "php",
+        "sh" | "bash" | "zsh" => "sh",
+        "fish" => "sh",
+        "css" => "css",
+        "scss" | "sass" => "scss",
+        "svg" => "svg",
+        "html" | "htm" | "xml" => "html",
+        "sql" => "sql",
+        "graphql" | "gql" => "graphql",
+        "lua" => "lua",
+        "zig" => "zig",
+        "ets" => "ts",
+        "diff" | "patch" => "diff",
+        "ini" | "conf" | "cfg" => "ini",
+        _ => "text",
+    }
+}
+
+/// Highlight a code snippet into 24-bit `#RRGGBB` styled token lines in pure Rust.
+pub fn highlight_code_lines(language: &str, code: &str) -> Vec<HighlightedLineView> {
+    highlight_code_lines_capped(language, code, usize::MAX)
+}
+
+const CODE_HIGHLIGHT_CACHE_CAP: usize = 512;
+const CODE_HIGHLIGHT_MAX_CACHE_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CodeHighlightCacheKey {
+    lang_token: String,
+    content_hash: u64,
+    content_len: usize,
+    max_highlighted_lines: usize,
+}
+
+struct CodeHighlightBucketEntry {
+    id: u64,
+    last_used_gen: u64,
+    raw_code: Arc<str>,
+    lines: Arc<Vec<HighlightedLineView>>,
+}
+
+/// True LRU cache for dual-theme syntax-highlighted code blocks.
+///
+/// Tracks recency via monotonic `gen` stamps in a `VecDeque` with lazy stale-skipping
+/// and bounded compaction so `get()` promotes hits to MRU in amortized O(1) time
+/// and returns `Arc<Vec<HighlightedLineView>>` with zero deep cloning.
+struct CodeHighlightLruCache {
+    order: VecDeque<(CodeHighlightCacheKey, u64, u64)>,
+    entries: HashMap<CodeHighlightCacheKey, Vec<CodeHighlightBucketEntry>>,
+    total_entries: usize,
+    next_id: u64,
+    gen_counter: u64,
+    capacity: usize,
+}
+
+impl CodeHighlightLruCache {
+    fn new() -> Self {
+        Self::with_capacity(CODE_HIGHLIGHT_CACHE_CAP)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            total_entries: 0,
+            next_id: 1,
+            gen_counter: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn next_gen(&mut self) -> u64 {
+        self.gen_counter = self.gen_counter.wrapping_add(1);
+        self.gen_counter
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        if self.order.len() <= self.capacity.saturating_mul(4) {
+            return;
+        }
+        let entries = &self.entries;
+        self.order.retain(|(k, id, stamp)| {
+            entries.get(k).is_some_and(|bucket| {
+                bucket
+                    .iter()
+                    .any(|e| e.id == *id && e.last_used_gen == *stamp)
+            })
+        });
+    }
+
+    fn get(
+        &mut self,
+        key: &CodeHighlightCacheKey,
+        code: &str,
+    ) -> Option<Arc<Vec<HighlightedLineView>>> {
+        let new_gen = self.next_gen();
+        let (entry_id, lines) = {
+            let bucket = self.entries.get_mut(key)?;
+            let hit = bucket
+                .iter_mut()
+                .find(|entry| entry.raw_code.as_ref() == code)?;
+            hit.last_used_gen = new_gen;
+            (hit.id, Arc::clone(&hit.lines))
+        };
+        self.order.push_back((key.clone(), entry_id, new_gen));
+        self.compact_order_if_needed();
+        Some(lines)
+    }
+
+    fn insert(
+        &mut self,
+        key: CodeHighlightCacheKey,
+        code: &str,
+        lines: Arc<Vec<HighlightedLineView>>,
+    ) {
+        let new_gen = self.next_gen();
+        if let Some(bucket) = self.entries.get_mut(&key) {
+            if let Some(existing) = bucket.iter_mut().find(|e| e.raw_code.as_ref() == code) {
+                existing.lines = lines;
+                existing.last_used_gen = new_gen;
+                let entry_id = existing.id;
+                self.order.push_back((key, entry_id, new_gen));
+                self.compact_order_if_needed();
+                return;
+            }
+            let entry_id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1);
+            bucket.push(CodeHighlightBucketEntry {
+                id: entry_id,
+                last_used_gen: new_gen,
+                raw_code: Arc::from(code),
+                lines,
+            });
+            self.order.push_back((key, entry_id, new_gen));
+            self.total_entries += 1;
+        } else {
+            let entry_id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1);
+            self.entries.insert(
+                key.clone(),
+                vec![CodeHighlightBucketEntry {
+                    id: entry_id,
+                    last_used_gen: new_gen,
+                    raw_code: Arc::from(code),
+                    lines,
+                }],
+            );
+            self.order.push_back((key, entry_id, new_gen));
+            self.total_entries += 1;
+        }
+
+        while self.total_entries > self.capacity {
+            let Some((old_key, old_id, old_gen)) = self.order.pop_front() else {
+                break;
+            };
+            let mut remove_bucket = false;
+            if let Some(bucket) = self.entries.get_mut(&old_key)
+                && let Some(pos) = bucket
+                    .iter()
+                    .position(|e| e.id == old_id && e.last_used_gen == old_gen)
+            {
+                bucket.swap_remove(pos);
+                self.total_entries = self.total_entries.saturating_sub(1);
+                remove_bucket = bucket.is_empty();
+            }
+            if remove_bucket {
+                self.entries.remove(&old_key);
+            }
+        }
+        self.compact_order_if_needed();
+    }
+}
+
+struct Fnv1a64Hasher(u64);
+
+impl Fnv1a64Hasher {
+    const fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+
+    #[inline]
+    fn sep(&mut self) {
+        self.write_bytes(&[0x1f]);
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.write_bytes(s.as_bytes());
+        self.sep();
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.write_bytes(&n.to_le_bytes());
+        self.sep();
+    }
+
+    fn write_spans(&mut self, spans: &[InlineSpanView]) {
+        self.write_u64(spans.len() as u64);
+        for sp in spans {
+            self.write_str(&sp.text);
+            let flags = (u8::from(sp.bold))
+                | (u8::from(sp.italic) << 1)
+                | (u8::from(sp.strikethrough) << 2)
+                | (u8::from(sp.inline_code) << 3)
+                | (u8::from(sp.math_complex) << 4);
+            self.write_bytes(&[flags]);
+            if let Some(url) = sp.link_url.as_deref() {
+                self.write_str(url);
+            } else {
+                self.sep();
+            }
+            if let Some(uni) = sp.math_unicode.as_deref() {
+                self.write_str(uni);
+            } else {
+                self.sep();
+            }
+            if let Some(ml) = sp.math_ml.as_deref() {
+                self.write_str(ml);
+            } else {
+                self.sep();
+            }
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+/// Compute a deterministic 64-bit hex content signature for a `RichBlockView` so native clients
+/// can diff streaming blocks in O(1) without hashing tokens in JS/Swift/Kotlin.
+pub fn compute_rich_block_content_hash(block: &RichBlockView) -> String {
+    let mut h = Fnv1a64Hasher::new();
+    match block {
+        RichBlockView::Heading { level, spans, .. } => {
+            h.write_str("heading");
+            h.write_u64(u64::from(*level));
+            h.write_spans(spans);
+        }
+        RichBlockView::Paragraph { spans, .. } => {
+            h.write_str("paragraph");
+            h.write_spans(spans);
+        }
+        RichBlockView::CodeBlock {
+            language,
+            raw_code,
+            lines,
+            diagram_kind,
+            ..
+        } => {
+            h.write_str("code_block");
+            h.write_str(language);
+            h.write_str(raw_code);
+            if let Some(dk) = diagram_kind.as_deref() {
+                h.write_str(dk);
+            } else {
+                h.sep();
+            }
+            h.write_u64(lines.len() as u64);
+            for line in lines {
+                h.write_u64(u64::from(line.line_number));
+                h.write_u64(line.tokens.len() as u64);
+                for tok in &line.tokens {
+                    h.write_str(&tok.fg_hex);
+                    h.write_bytes(&[(u8::from(tok.bold)) | (u8::from(tok.italic) << 1)]);
+                }
+            }
+        }
+        RichBlockView::ListItem {
+            ordered,
+            index,
+            checked,
+            depth,
+            spans,
+            ..
+        } => {
+            h.write_str("list_item");
+            let chk_byte = match checked {
+                Some(true) => 2u8,
+                Some(false) => 1u8,
+                None => 0u8,
+            };
+            h.write_bytes(&[u8::from(*ordered), chk_byte, *depth]);
+            h.write_u64(u64::from(*index));
+            h.write_spans(spans);
+        }
+        RichBlockView::BlockQuote { spans, .. } => {
+            h.write_str("block_quote");
+            h.write_spans(spans);
+        }
+        RichBlockView::Table {
+            alignments,
+            headers,
+            rows,
+            ..
+        } => {
+            h.write_str("table");
+            h.write_u64(alignments.len() as u64);
+            for a in alignments {
+                let code = match a {
+                    TableAlignmentView::None => 0u8,
+                    TableAlignmentView::Left => 1u8,
+                    TableAlignmentView::Center => 2u8,
+                    TableAlignmentView::Right => 3u8,
+                };
+                h.write_bytes(&[code]);
+            }
+            h.write_u64(headers.len() as u64);
+            for cell in headers {
+                h.write_spans(&cell.spans);
+            }
+            h.write_u64(rows.len() as u64);
+            for row in rows {
+                h.write_u64(row.cells.len() as u64);
+                for cell in &row.cells {
+                    h.write_spans(&cell.spans);
+                }
+            }
+        }
+        RichBlockView::MathBlock {
+            tex,
+            math_ml,
+            unicode_fallback,
+            ..
+        } => {
+            h.write_str("math_block");
+            h.write_str(tex);
+            h.write_str(math_ml);
+            if let Some(uni) = unicode_fallback.as_deref() {
+                h.write_str(uni);
+            }
+        }
+        RichBlockView::HorizontalRule => {
+            h.write_str("horizontal_rule");
+        }
+    }
+    h.finish_hex()
+}
+
+fn populate_rich_block_hashes(blocks: &mut [RichBlockView]) {
+    for block in blocks.iter_mut() {
+        let hash = compute_rich_block_content_hash(block);
+        match block {
+            RichBlockView::Heading { content_hash, .. }
+            | RichBlockView::Paragraph { content_hash, .. }
+            | RichBlockView::CodeBlock { content_hash, .. }
+            | RichBlockView::ListItem { content_hash, .. }
+            | RichBlockView::BlockQuote { content_hash, .. }
+            | RichBlockView::Table { content_hash, .. }
+            | RichBlockView::MathBlock { content_hash, .. } => {
+                *content_hash = hash;
+            }
+            RichBlockView::HorizontalRule => {}
+        }
+    }
+}
+
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn code_highlight_cache() -> &'static Mutex<CodeHighlightLruCache> {
+    static CACHE: OnceLock<Mutex<CodeHighlightLruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CodeHighlightLruCache::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn code_highlight_cache_len() -> usize {
+    code_highlight_cache()
+        .lock()
+        .map(|g| g.total_entries)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn code_highlight_cache_contains(lang: &str, code: &str) -> bool {
+    let key = CodeHighlightCacheKey {
+        lang_token: lang.trim().to_string(),
+        content_hash: fnv1a_64(code.as_bytes()),
+        content_len: code.len(),
+        max_highlighted_lines: usize::MAX,
+    };
+    code_highlight_cache().lock().ok().is_some_and(|g| {
+        g.entries
+            .get(&key)
+            .is_some_and(|bucket| bucket.iter().any(|e| e.raw_code.as_ref() == code))
+    })
+}
+
+/// Hard upper bound for workspace file preview syntax highlighting on mobile/HarmonyOS clients.
+pub const MAX_WORKSPACE_HIGHLIGHT_LINES: usize = 250;
+/// Maximum byte length of a single line passed to `syntect` regex grammar parsing.
+/// Longer lines (e.g. minified JS/JSON bundles) gracefully fall back to a plain-text span in O(1) time.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 4_096;
+/// Strict per-line regex budget for `syntect` inside bounded preview highlighting so 4 KiB
+/// minified/long-identifier lines never trigger 10–100 ms regex backtracking.
+pub const MAX_SYNTECT_REGEX_LINE_BYTES: usize = 1_024;
+/// Maximum cumulative source bytes passed through `syntect` per highlight call.
+pub const MAX_HIGHLIGHT_TOTAL_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 bytes materialized per line in `highlight_workspace_code_capped` so huge
+/// single-line minified inputs never explode synchronous FFI JSON serialization size.
+pub const MAX_WORKSPACE_HIGHLIGHT_LINE_PREVIEW_BYTES: usize = 4_096;
+
+/// UTF-8 safe prefix truncation returning `(slice, was_truncated)` with byte length `<= max_bytes`.
+fn truncate_utf8_floor(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text.get(..end).unwrap_or(""), true)
+}
+
+/// Fast safe SWAR byte-level newline counter (`0x0A`) — 8 bytes per step, zero `unsafe`.
+fn count_newlines(bytes: &[u8]) -> usize {
+    const LF_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut total = 0usize;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let xored = word ^ LF_MASK;
+        let has_lf = xored.wrapping_sub(LO_BITS) & !xored & HI_BITS;
+        total += has_lf.count_ones() as usize;
+    }
+    for &b in rem {
+        if b == b'\n' {
+            total += 1;
+        }
+    }
+    total
+}
+
+/// Fast safe SWAR index of the first `\n` (`0x0A`) in `bytes`.
+fn find_newline(bytes: &[u8]) -> Option<usize> {
+    const LF_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut offset = 0usize;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let xored = word ^ LF_MASK;
+        let has_lf = xored.wrapping_sub(LO_BITS) & !xored & HI_BITS;
+        if has_lf != 0 {
+            for (i, &b) in chunk.iter().enumerate() {
+                if b == b'\n' {
+                    return Some(offset + i);
+                }
+            }
+        }
+        offset += 8;
+    }
+    for (i, &b) in rem.iter().enumerate() {
+        if b == b'\n' {
+            return Some(offset + i);
+        }
+    }
+    None
+}
+
+/// Fast byte-level line count matching `LinesWithEndings::from(code).count()` for non-empty inputs.
+fn fast_count_lines(code: &str) -> usize {
+    if code.is_empty() {
+        return 0;
+    }
+    let newlines = count_newlines(code.as_bytes());
+    if code.ends_with('\n') {
+        newlines
+    } else {
+        newlines.saturating_add(1)
+    }
+}
+
+fn default_total_lines_exact() -> bool {
+    true
+}
+
+/// Highlighted workspace file preview with hard line-cap truncation metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighlightedCodeView {
+    pub language: String,
+    pub lines: Vec<HighlightedLineView>,
+    pub total_lines: u32,
+    /// `true` when `total_lines` reflects the exact line count of the source buffer;
+    /// `false` when a synchronous bounded scan hit its prefix window and `total_lines`
+    /// is only a lower bound (`R4-P1-2`).
+    #[serde(default = "default_total_lines_exact")]
+    pub total_lines_exact: bool,
+    pub truncated: bool,
+}
+
+/// Highlight up to `max_lines` (capped at [`MAX_WORKSPACE_HIGHLIGHT_LINES`] = 250) lines while
+/// enforcing per-line (`MAX_WORKSPACE_HIGHLIGHT_LINE_PREVIEW_BYTES` = 4 KiB) and total syntax
+/// parse (`MAX_HIGHLIGHT_TOTAL_BYTES` = 64 KiB) budgets BEFORE allocating line strings.
+/// Returns `(lines, was_truncated_by_lines_or_bytes)` so both sync `highlight_workspace_code_json`
+/// and async `read_workspace_file_json` share the exact same bounded preview budget.
+const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+
+#[inline]
+fn rgb_to_hex(r: u8, g: u8, b: u8, fallback: &str) -> String {
+    let bytes = [
+        b'#',
+        HEX_DIGITS[(r >> 4) as usize],
+        HEX_DIGITS[(r & 0x0F) as usize],
+        HEX_DIGITS[(g >> 4) as usize],
+        HEX_DIGITS[(g & 0x0F) as usize],
+        HEX_DIGITS[(b >> 4) as usize],
+        HEX_DIGITS[(b & 0x0F) as usize],
+    ];
+    String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| fallback.to_string())
+}
+
+#[inline]
+fn plain_line_tokens(trimmed_line: &str) -> Vec<HighlightedTokenView> {
+    vec![HighlightedTokenView {
+        text: trimmed_line.to_string(),
+        fg_hex: DARK_PLAIN_FG_HEX.to_string(),
+        light_fg_hex: LIGHT_PLAIN_FG_HEX.to_string(),
+        bold: false,
+        italic: false,
+    }]
+}
+
+fn resolve_syntax_for_lang<'a>(
+    ps: &'a SyntaxSet,
+    lang_token: &str,
+) -> &'a syntect::parsing::SyntaxReference {
+    if lang_token.is_empty() {
+        ps.find_syntax_plain_text()
+    } else {
+        ps.find_syntax_by_token(lang_token)
+            .or_else(|| match lang_token {
+                "ts" | "tsx" => ps.find_syntax_by_token("js"),
+                "toml" => ps.find_syntax_by_token("ini"),
+                _ => None,
+            })
+            .unwrap_or_else(|| ps.find_syntax_plain_text())
+    }
+}
+
+type DualThemeStyleKey = ((u8, u8, u8), (u8, u8, u8), bool, bool);
+
+/// Merge dual-theme `syntect` token runs into coalesced [`HighlightedTokenView`] spans.
+/// Compares `(dark_rgb, light_rgb, bold, italic)` tuples BEFORE formatting hex strings so
+/// adjacent identical-style runs perform zero heap allocations for color strings.
+fn merge_dual_theme_spans(
+    dark_ranges: &[(Style, &str)],
+    light_ranges: &[(Style, &str)],
+) -> Vec<HighlightedTokenView> {
+    let mut coalesced: Vec<HighlightedTokenView> =
+        Vec::with_capacity(dark_ranges.len().max(light_ranges.len()));
+    let mut prev_style: Option<DualThemeStyleKey> = None;
+    let mut di = 0usize;
+    let mut doff = 0usize;
+    let mut li = 0usize;
+    let mut loff = 0usize;
+
+    while di < dark_ranges.len() && li < light_ranges.len() {
+        let (d_style, d_str) = dark_ranges[di];
+        let (l_style, l_str) = light_ranges[li];
+        let d_rem = d_str.get(doff..).unwrap_or("");
+        let l_rem = l_str.get(loff..).unwrap_or("");
+
+        if d_rem.is_empty() {
+            di += 1;
+            doff = 0;
+            continue;
+        }
+        if l_rem.is_empty() {
+            li += 1;
+            loff = 0;
+            continue;
+        }
+
+        let take = d_rem.len().min(l_rem.len());
+        if let Some(piece) = d_rem.get(..take) {
+            let clean = piece.trim_end_matches(&['\r', '\n'][..]);
+            if !clean.is_empty() {
+                let d_rgb = (
+                    d_style.foreground.r,
+                    d_style.foreground.g,
+                    d_style.foreground.b,
+                );
+                let l_rgb = (
+                    l_style.foreground.r,
+                    l_style.foreground.g,
+                    l_style.foreground.b,
+                );
+                let bold = d_style.font_style.contains(FontStyle::BOLD);
+                let italic = d_style.font_style.contains(FontStyle::ITALIC);
+                let style_key = (d_rgb, l_rgb, bold, italic);
+
+                if prev_style == Some(style_key)
+                    && let Some(prev) = coalesced.last_mut()
+                {
+                    prev.text.push_str(clean);
+                } else {
+                    prev_style = Some(style_key);
+                    coalesced.push(HighlightedTokenView {
+                        text: clean.to_string(),
+                        fg_hex: rgb_to_hex(d_rgb.0, d_rgb.1, d_rgb.2, DARK_PLAIN_FG_HEX),
+                        light_fg_hex: rgb_to_hex(l_rgb.0, l_rgb.1, l_rgb.2, LIGHT_PLAIN_FG_HEX),
+                        bold,
+                        italic,
+                    });
+                }
+            }
+        }
+
+        doff += take;
+        if doff >= d_str.len() {
+            di += 1;
+            doff = 0;
+        }
+        loff += take;
+        if loff >= l_str.len() {
+            li += 1;
+            loff = 0;
+        }
+    }
+    coalesced
+}
+
+/// Shared single-grammar, dual-theme (`base16-ocean.dark` + `InspiredGitHub`) `syntect` line highlighter.
+struct DualThemeLineHighlighter<'a> {
+    ps: &'a SyntaxSet,
+    parse_state: ParseState,
+    dark_hl: Highlighter<'a>,
+    light_hl: Highlighter<'a>,
+    dark_state: HighlightState,
+    light_state: HighlightState,
+}
+
+impl<'a> DualThemeLineHighlighter<'a> {
+    fn new(lang_token: &str) -> Option<Self> {
+        let (dark_theme, light_theme) = default_dark_theme().zip(default_light_theme())?;
+        let ps = syntax_set();
+        let syntax = resolve_syntax_for_lang(ps, lang_token);
+        let dark_hl = Highlighter::new(dark_theme);
+        let light_hl = Highlighter::new(light_theme);
+        let dark_state = HighlightState::new(&dark_hl, ScopeStack::new());
+        let light_state = HighlightState::new(&light_hl, ScopeStack::new());
+        Some(Self {
+            ps,
+            parse_state: ParseState::new(syntax),
+            dark_hl,
+            light_hl,
+            dark_state,
+            light_state,
+        })
+    }
+
+    fn highlight_line(&mut self, raw_line: &str, trimmed_line: &str) -> Vec<HighlightedTokenView> {
+        match self.parse_state.parse_line(raw_line, self.ps) {
+            Ok(ops) => {
+                let dark_ranges: Vec<(Style, &str)> =
+                    HighlightIterator::new(&mut self.dark_state, &ops, raw_line, &self.dark_hl)
+                        .collect();
+                let light_ranges: Vec<(Style, &str)> =
+                    HighlightIterator::new(&mut self.light_state, &ops, raw_line, &self.light_hl)
+                        .collect();
+                merge_dual_theme_spans(&dark_ranges, &light_ranges)
+            }
+            Err(_) => plain_line_tokens(trimmed_line),
+        }
+    }
+}
+
+/// Highlight up to `max_lines` (capped at [`MAX_WORKSPACE_HIGHLIGHT_LINES`] = 250) lines while
+/// enforcing per-line (`MAX_WORKSPACE_HIGHLIGHT_LINE_PREVIEW_BYTES` = 4 KiB) and total syntax
+/// parse (`MAX_HIGHLIGHT_TOTAL_BYTES` = 64 KiB) budgets BEFORE allocating line strings.
+/// Returns `(lines, was_truncated_by_lines_or_bytes)` so both sync `highlight_workspace_code_json`
+/// and async `read_workspace_file_json` share the exact same bounded preview budget.
+pub fn highlight_code_lines_prefix_bounded(
+    language: &str,
+    code: &str,
+    max_lines: usize,
+) -> (Vec<HighlightedLineView>, bool) {
+    highlight_code_lines_prefix_bounded_with_plain_lines(language, code, max_lines, &[])
+}
+
+/// Bounded prefix highlighter with optional caller-provided 1-based `plain_line_numbers`
+/// (e.g. lines already clipped from >4 KiB source lines on the client before FFI serialization).
+/// Any pre-clipped line or line exceeding [`MAX_SYNTECT_REGEX_LINE_BYTES`] bypasses `syntect`
+/// regex parsing in O(1) time and emits a single bounded plain-text span.
+pub fn highlight_code_lines_prefix_bounded_with_plain_lines(
+    language: &str,
+    code: &str,
+    max_lines: usize,
+    plain_line_numbers: &[u32],
+) -> (Vec<HighlightedLineView>, bool) {
+    let effective_cap = max_lines.min(MAX_WORKSPACE_HIGHLIGHT_LINES);
+    if code.is_empty() {
+        return (Vec::new(), false);
+    }
+    if effective_cap == 0 {
+        return (Vec::new(), true);
+    }
+
+    let lang_token = language.trim();
+    let mut engine = DualThemeLineHighlighter::new(lang_token);
+
+    let mut out = Vec::with_capacity(effective_cap.min(64));
+    let mut cursor = 0usize;
+    let mut highlighted_bytes = 0usize;
+    let mut truncated = false;
+    let bytes = code.as_bytes();
+
+    while cursor < code.len() && out.len() < effective_cap {
+        let rest = &bytes[cursor..];
+        let (line_end, next_cursor) = match find_newline(rest) {
+            Some(rel_nl) => (cursor + rel_nl + 1, cursor + rel_nl + 1),
+            None => (code.len(), code.len()),
+        };
+        let raw_line = code.get(cursor..line_end).unwrap_or("");
+        let trimmed_line = raw_line.trim_end_matches(&['\r', '\n'][..]);
+        let line_number = (out.len() + 1) as u32;
+
+        let is_caller_clipped = plain_line_numbers.contains(&line_number);
+        let line_over_preview =
+            is_caller_clipped || trimmed_line.len() > MAX_WORKSPACE_HIGHLIGHT_LINE_PREVIEW_BYTES;
+        if line_over_preview {
+            truncated = true;
+            let (clipped, _) =
+                truncate_utf8_floor(trimmed_line, MAX_WORKSPACE_HIGHLIGHT_LINE_PREVIEW_BYTES);
+            out.push(HighlightedLineView {
+                line_number,
+                tokens: if clipped.is_empty() {
+                    Vec::new()
+                } else {
+                    plain_line_tokens(clipped)
+                },
+            });
+            cursor = next_cursor;
+            continue;
+        }
+
+        let within_syntax_budget = raw_line.len() <= MAX_SYNTECT_REGEX_LINE_BYTES
+            && raw_line.len() < MAX_HIGHLIGHT_LINE_BYTES
+            && highlighted_bytes.saturating_add(raw_line.len()) <= MAX_HIGHLIGHT_TOTAL_BYTES;
+        let tokens = if within_syntax_budget && let Some(highlighter) = engine.as_mut() {
+            highlighted_bytes = highlighted_bytes.saturating_add(raw_line.len());
+            highlighter.highlight_line(raw_line, trimmed_line)
+        } else {
+            plain_line_tokens(trimmed_line)
+        };
+
+        out.push(HighlightedLineView {
+            line_number,
+            tokens,
+        });
+        cursor = next_cursor;
+    }
+
+    if cursor < code.len() {
+        truncated = true;
+    }
+    (out, truncated)
+}
+
+/// Highlight up to `max_lines` (hard-capped at [`MAX_WORKSPACE_HIGHLIGHT_LINES`] = 250) lines
+/// of workspace code using `syntect` with UTF-8 boundary safety, per-line/total byte budgets,
+/// and graceful plain-text fallback on unknown languages or minified single-line bundles.
+pub fn highlight_workspace_code_capped(
+    language: &str,
+    code: &str,
+    max_lines: usize,
+) -> HighlightedCodeView {
+    highlight_workspace_code_capped_with_plain_lines(language, code, max_lines, &[])
+}
+
+/// Variant of [`highlight_workspace_code_capped`] accepting caller-supplied 1-based line numbers
+/// that were pre-clipped from oversized source lines before FFI transfer (`R3-P1-3`).
+pub fn highlight_workspace_code_capped_with_plain_lines(
+    language: &str,
+    code: &str,
+    max_lines: usize,
+    plain_line_numbers: &[u32],
+) -> HighlightedCodeView {
+    let lang_token = language.trim();
+    let effective_cap = max_lines.min(MAX_WORKSPACE_HIGHLIGHT_LINES);
+    if code.is_empty() {
+        return HighlightedCodeView {
+            language: lang_token.to_string(),
+            lines: Vec::new(),
+            total_lines: 0,
+            total_lines_exact: true,
+            truncated: false,
+        };
+    }
+    let total_lines_usize = fast_count_lines(code);
+    let total_lines = u32::try_from(total_lines_usize).unwrap_or(u32::MAX);
+    let (lines, preview_truncated) = highlight_code_lines_prefix_bounded_with_plain_lines(
+        lang_token,
+        code,
+        effective_cap,
+        plain_line_numbers,
+    );
+    let truncated = preview_truncated || total_lines_usize > effective_cap;
+    HighlightedCodeView {
+        language: lang_token.to_string(),
+        lines,
+        total_lines,
+        total_lines_exact: true,
+        truncated,
+    }
+}
+
+/// Highlight only the first `max_highlighted_lines` lines with `syntect` without materializing
+/// plain fallback wrappers for trailing lines. Ideal for virtualized viewers that render
+/// off-screen lines directly from raw content and lazily highlight deeper chunks on scroll.
+pub fn highlight_code_lines_prefix(
+    language: &str,
+    code: &str,
+    max_highlighted_lines: usize,
+) -> Vec<HighlightedLineView> {
+    if max_highlighted_lines == 0 || code.is_empty() {
+        return Vec::new();
+    }
+    let mut lines_seen = 0usize;
+    let mut end_byte = code.len();
+    for (idx, b) in code.bytes().enumerate() {
+        if b == b'\n' {
+            lines_seen += 1;
+            if lines_seen >= max_highlighted_lines {
+                end_byte = idx + 1;
+                break;
+            }
+        }
+    }
+    let prefix = code.get(..end_byte).unwrap_or(code);
+    highlight_code_lines_capped(language, prefix, max_highlighted_lines)
+}
+
+/// Shared `Arc`-backed variant of [`highlight_code_lines_capped`] that returns a cached
+/// `Arc<Vec<HighlightedLineView>>` directly without deep-cloning on every cache hit.
+pub(crate) fn highlight_code_lines_capped_arc(
+    language: &str,
+    code: &str,
+    max_highlighted_lines: usize,
+) -> Arc<Vec<HighlightedLineView>> {
+    let lang_token = language.trim();
+    let cacheable = code.len() <= CODE_HIGHLIGHT_MAX_CACHE_BYTES;
+    let cache_key = if cacheable {
+        let key = CodeHighlightCacheKey {
+            lang_token: lang_token.to_string(),
+            content_hash: fnv1a_64(code.as_bytes()),
+            content_len: code.len(),
+            max_highlighted_lines,
+        };
+        if let Ok(mut guard) = code_highlight_cache().lock()
+            && let Some(cached) = guard.get(&key, code)
+        {
+            return cached;
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let Some(mut engine) = DualThemeLineHighlighter::new(lang_token) else {
+        let plain: Vec<HighlightedLineView> = code
+            .lines()
+            .enumerate()
+            .map(|(idx, line)| HighlightedLineView {
+                line_number: (idx + 1) as u32,
+                tokens: plain_line_tokens(line),
+            })
+            .collect();
+        return Arc::new(plain);
+    };
+
+    let mut out = Vec::with_capacity(
+        code.bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            .saturating_add(1),
+    );
+
+    let mut highlighted_bytes: usize = 0;
+    for (idx, line) in LinesWithEndings::from(code).enumerate() {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        let within_budget = idx < max_highlighted_lines
+            && line.len() <= MAX_HIGHLIGHT_LINE_BYTES
+            && highlighted_bytes.saturating_add(line.len()) <= MAX_HIGHLIGHT_TOTAL_BYTES;
+        let tokens = if within_budget {
+            highlighted_bytes = highlighted_bytes.saturating_add(line.len());
+            engine.highlight_line(line, trimmed)
+        } else {
+            plain_line_tokens(trimmed)
+        };
+
+        out.push(HighlightedLineView {
+            line_number: (idx + 1) as u32,
+            tokens,
+        });
+    }
+
+    if out.is_empty() && !code.is_empty() {
+        out.push(HighlightedLineView {
+            line_number: 1,
+            tokens: plain_line_tokens(code),
+        });
+    }
+
+    let arc = Arc::new(out);
+    if let Some(key) = cache_key
+        && let Ok(mut guard) = code_highlight_cache().lock()
+    {
+        guard.insert(key, code, Arc::clone(&arc));
+    }
+    arc
+}
+
+/// Highlight up to `max_highlighted_lines` with `syntect`, emitting fast plain-styled lines beyond the cap.
+pub fn highlight_code_lines_capped(
+    language: &str,
+    code: &str,
+    max_highlighted_lines: usize,
+) -> Vec<HighlightedLineView> {
+    let arc = highlight_code_lines_capped_arc(language, code, max_highlighted_lines);
+    Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone())
+}
+
+/// Shared `pulldown_cmark` options used by both stage rich-block parsing and HTML/code export.
+pub(crate) fn markdown_parser_options(enable_math: bool) -> Options {
+    let mut options = Options::empty();
+    options
+        .insert(Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS);
+    if enable_math {
+        options.insert(Options::ENABLE_MATH);
+    }
+    options
+}
+
+/// Extract the primary language identifier from a fenced code block info string (splitting on
+/// whitespace or comma).
+pub(crate) fn parse_fenced_code_lang(info: &str) -> &str {
+    info.trim()
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
+/// Extract all fenced code blocks `(language, code)` from Markdown without invoking `syntect`.
+pub(crate) fn extract_fenced_code_blocks(markdown: &str) -> Vec<(String, String)> {
+    let parser = Parser::new_ext(markdown, markdown_parser_options(false));
+    let mut blocks = Vec::new();
+    let mut active_fenced: Option<(String, String)> = None;
+
+    for event in parser {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let lang_token = parse_fenced_code_lang(&info);
+                let lang = if lang_token.is_empty() {
+                    "text".to_string()
+                } else {
+                    lang_token.to_string()
+                };
+                active_fenced = Some((lang, String::new()));
+            }
+            Event::Text(chunk) => {
+                if let Some((_, ref mut buf)) = active_fenced {
+                    buf.push_str(&chunk);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some((lang, mut code)) = active_fenced.take() {
+                    if code.ends_with('\n') {
+                        code.pop();
+                        if code.ends_with('\r') {
+                            code.pop();
+                        }
+                    }
+                    blocks.push((lang, code));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((lang, mut code)) = active_fenced {
+        if code.ends_with('\n') {
+            code.pop();
+            if code.ends_with('\r') {
+                code.pop();
+            }
+        }
+        blocks.push((lang, code));
+    }
+
+    blocks
+}
+
+fn map_table_alignment(align: Alignment) -> TableAlignmentView {
+    match align {
+        Alignment::None => TableAlignmentView::None,
+        Alignment::Left => TableAlignmentView::Left,
+        Alignment::Center => TableAlignmentView::Center,
+        Alignment::Right => TableAlignmentView::Right,
+    }
+}
+
+fn is_self_closing_html_tag(tag_lower: &str, name: &str) -> bool {
+    let Some(rest) = tag_lower
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+    else {
+        return false;
+    };
+    let rest = rest.trim();
+    if !rest.starts_with(name) {
+        return false;
+    }
+    let after_name = &rest[name.len()..];
+    after_name.is_empty()
+        || after_name
+            .chars()
+            .all(|c| c.is_ascii_whitespace() || c == '/')
+}
+
+fn matches_open_html_tag(tag_lower: &str, name: &str) -> bool {
+    let Some(rest) = tag_lower
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+    else {
+        return false;
+    };
+    let rest = rest.trim();
+    if !rest.starts_with(name) || rest.ends_with('/') {
+        return false;
+    }
+    let after = &rest[name.len()..];
+    after.is_empty() || after.starts_with(|c: char| c.is_ascii_whitespace())
+}
+
+fn matches_close_html_tag(tag_lower: &str, name: &str) -> bool {
+    let Some(rest) = tag_lower
+        .strip_prefix("</")
+        .and_then(|s| s.strip_suffix('>'))
+    else {
+        return false;
+    };
+    rest.trim() == name
+}
+
+fn push_inline_span(
+    spans: &mut Vec<InlineSpanView>,
+    text: &str,
+    bold: bool,
+    italic: bool,
+    strikethrough: bool,
+    inline_code: bool,
+    link_url: &Option<String>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.math_ml.is_none()
+        && last.bold == bold
+        && last.italic == italic
+        && last.strikethrough == strikethrough
+        && last.inline_code == inline_code
+        && &last.link_url == link_url
+    {
+        last.text.push_str(text);
+        return;
+    }
+    spans.push(InlineSpanView {
+        text: text.to_string(),
+        bold,
+        italic,
+        strikethrough,
+        inline_code,
+        link_url: link_url.clone(),
+        math_ml: None,
+        math_unicode: None,
+        math_complex: false,
+    });
+}
+
+fn push_inline_math_span(
+    spans: &mut Vec<InlineSpanView>,
+    tex: &str,
+    display: crate::math::MathDisplay,
+    bold: bool,
+    italic: bool,
+    strikethrough: bool,
+    link_url: &Option<String>,
+) {
+    let trimmed = tex.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let math_ml = crate::math::render_latex_to_mathml(trimmed, display);
+    let fallback = crate::math::latex_to_unicode_fallback(trimmed);
+    spans.push(InlineSpanView {
+        text: trimmed.to_string(),
+        bold,
+        italic,
+        strikethrough,
+        inline_code: false,
+        link_url: link_url.clone(),
+        math_ml: Some(math_ml),
+        math_unicode: Some(fallback.text),
+        math_complex: fallback.complex,
+    });
+}
+
+fn spans_have_visible_content(spans: &[InlineSpanView]) -> bool {
+    spans
+        .iter()
+        .any(|s| s.math_ml.is_some() || !s.text.trim().is_empty())
+}
+
+fn trim_edge_breaks(spans: &mut Vec<InlineSpanView>) {
+    while let Some(first) = spans.first_mut() {
+        if first.math_ml.is_some() || first.inline_code {
+            break;
+        }
+        let trimmed = first.text.trim_start_matches('\n');
+        if trimmed.len() != first.text.len() {
+            first.text = trimmed.to_string();
+        }
+        if first.text.is_empty() {
+            spans.remove(0);
+        } else {
+            break;
+        }
+    }
+    while let Some(last) = spans.last_mut() {
+        if last.math_ml.is_some() || last.inline_code {
+            break;
+        }
+        let trimmed = last.text.trim_end_matches('\n');
+        if trimmed.len() != last.text.len() {
+            last.text = trimmed.to_string();
+        }
+        if last.text.is_empty() {
+            spans.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+fn flush_active_list_item_prefix(
+    blocks: &mut Vec<RichBlockView>,
+    cur_spans: &mut Vec<InlineSpanView>,
+    list_stack: &mut [Option<u64>],
+    list_item_stack: &mut [(Option<bool>, bool)],
+) {
+    if let Some((checked, already_flushed)) = list_item_stack.last_mut()
+        && !*already_flushed
+        && !cur_spans.is_empty()
+    {
+        let (ordered, idx) = match list_stack.last_mut() {
+            Some(Some(counter)) => {
+                let cur = *counter as u32;
+                *counter += 1;
+                (true, cur)
+            }
+            _ => (false, 0),
+        };
+        let depth = u8::try_from(list_stack.len().saturating_sub(1)).unwrap_or(u8::MAX);
+        blocks.push(RichBlockView::ListItem {
+            ordered,
+            index: idx,
+            checked: checked.take(),
+            depth,
+            spans: std::mem::take(cur_spans),
+            content_hash: String::new(),
+        });
+        *already_flushed = true;
+    }
+}
+
+/// Parse streaming or completed Markdown into platform-agnostic native render blocks.
+pub fn parse_markdown_blocks(markdown: &str, streaming: bool) -> Vec<RichBlockView> {
+    parse_markdown_blocks_with_math(markdown, streaming, true)
+}
+
+/// Parse Markdown into native render blocks with explicit control over `$...$` / `$$...$$` math.
+pub fn parse_markdown_blocks_with_math(
+    markdown: &str,
+    streaming: bool,
+    enable_math: bool,
+) -> Vec<RichBlockView> {
+    let (normalized, had_unclosed_fence) = if streaming {
+        heal_streaming_fences(markdown)
+    } else {
+        (markdown.to_string(), false)
+    };
+    let preprocessed = if enable_math {
+        crate::math::preprocess_markdown_math(&normalized)
+    } else {
+        normalized
+    };
+
+    let options = markdown_parser_options(enable_math);
+    let parser = Parser::new_ext(&preprocessed, options).into_offset_iter();
+
+    let mut blocks = Vec::new();
+    let mut cur_spans: Vec<InlineSpanView> = Vec::new();
+    let mut bold_depth: u32 = 0;
+    let mut italic_depth: u32 = 0;
+    let mut strike_depth: u32 = 0;
+    let mut html_code_depth: u32 = 0;
+    let mut current_link: Option<String> = None;
+
+    let mut in_heading: Option<u8> = None;
+    let mut in_blockquote = false;
+    let mut list_stack: Vec<Option<u64>> = Vec::new();
+    let mut list_item_stack: Vec<(Option<bool>, bool)> = Vec::new();
+
+    let mut in_table = false;
+    let mut in_table_head = false;
+    let mut in_table_cell = false;
+    let mut table_alignments: Vec<TableAlignmentView> = Vec::new();
+    let mut table_headers: Vec<TableCellView> = Vec::new();
+    let mut table_rows: Vec<TableRowView> = Vec::new();
+    let mut cur_table_row: Vec<TableCellView> = Vec::new();
+
+    let mut in_code_block: Option<String> = None;
+    let mut code_buf = String::new();
+    let preprocessed_len = preprocessed.len();
+
+    for (event, range) in parser {
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Heading { level, .. } => {
+                    cur_spans.clear();
+                    in_heading = Some(heading_level_u8(level));
+                }
+                Tag::Paragraph => {
+                    if list_item_stack.is_empty() && !in_blockquote && !in_table_cell {
+                        cur_spans.clear();
+                    } else if !cur_spans.is_empty() {
+                        push_inline_span(&mut cur_spans, "\n", false, false, false, false, &None);
+                    }
+                }
+                Tag::CodeBlock(kind) => {
+                    flush_active_list_item_prefix(
+                        &mut blocks,
+                        &mut cur_spans,
+                        &mut list_stack,
+                        &mut list_item_stack,
+                    );
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(info) => info
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    in_code_block = Some(lang);
+                    code_buf.clear();
+                }
+                Tag::List(start_idx) => {
+                    flush_active_list_item_prefix(
+                        &mut blocks,
+                        &mut cur_spans,
+                        &mut list_stack,
+                        &mut list_item_stack,
+                    );
+                    list_stack.push(start_idx);
+                }
+                Tag::Item => {
+                    cur_spans.clear();
+                    list_item_stack.push((None, false));
+                }
+                Tag::BlockQuote(_) => {
+                    flush_active_list_item_prefix(
+                        &mut blocks,
+                        &mut cur_spans,
+                        &mut list_stack,
+                        &mut list_item_stack,
+                    );
+                    cur_spans.clear();
+                    in_blockquote = true;
+                }
+                Tag::Table(aligns) => {
+                    flush_active_list_item_prefix(
+                        &mut blocks,
+                        &mut cur_spans,
+                        &mut list_stack,
+                        &mut list_item_stack,
+                    );
+                    if !cur_spans.is_empty() {
+                        blocks.push(RichBlockView::Paragraph {
+                            spans: std::mem::take(&mut cur_spans),
+                            content_hash: String::new(),
+                        });
+                    }
+                    in_table = true;
+                    in_table_head = false;
+                    in_table_cell = false;
+                    table_alignments = aligns.into_iter().map(map_table_alignment).collect();
+                    table_headers.clear();
+                    table_rows.clear();
+                    cur_table_row.clear();
+                }
+                Tag::TableHead => {
+                    in_table_head = true;
+                    cur_table_row.clear();
+                }
+                Tag::TableRow => {
+                    cur_table_row.clear();
+                }
+                Tag::TableCell => {
+                    in_table_cell = true;
+                    cur_spans.clear();
+                }
+                Tag::Strong => bold_depth += 1,
+                Tag::Emphasis => italic_depth += 1,
+                Tag::Strikethrough => strike_depth += 1,
+                Tag::Link { dest_url, .. } => {
+                    current_link = Some(dest_url.to_string());
+                }
+                _ => {}
+            },
+            Event::End(tag_end) => match tag_end {
+                TagEnd::Heading(_) => {
+                    let level = in_heading.take().unwrap_or(2);
+                    if !cur_spans.is_empty() {
+                        blocks.push(RichBlockView::Heading {
+                            level,
+                            spans: std::mem::take(&mut cur_spans),
+                            content_hash: String::new(),
+                        });
+                    }
+                }
+                TagEnd::Paragraph => {
+                    if list_item_stack.is_empty() && !in_blockquote && !in_table_cell {
+                        trim_edge_breaks(&mut cur_spans);
+                        if spans_have_visible_content(&cur_spans) {
+                            blocks.push(RichBlockView::Paragraph {
+                                spans: std::mem::take(&mut cur_spans),
+                                content_hash: String::new(),
+                            });
+                        } else {
+                            cur_spans.clear();
+                        }
+                    }
+                }
+                TagEnd::CodeBlock => {
+                    let language = in_code_block.take().unwrap_or_default();
+                    let raw_code = code_buf.trim_end_matches('\n').to_string();
+                    let is_streaming_tail = had_unclosed_fence && range.end >= preprocessed_len;
+                    if !is_streaming_tail
+                        && crate::math::is_math_code_fence_lang(&language, &raw_code)
+                        && !raw_code.trim().is_empty()
+                    {
+                        let tex = raw_code.trim().to_string();
+                        let math_ml = crate::math::render_latex_to_mathml(
+                            &tex,
+                            crate::math::MathDisplay::Block,
+                        );
+                        let fallback = crate::math::latex_to_unicode_fallback(&tex);
+                        let unicode_fallback = (!fallback.complex && !fallback.text.is_empty())
+                            .then_some(fallback.text);
+                        blocks.push(RichBlockView::MathBlock {
+                            tex,
+                            math_ml,
+                            unicode_fallback,
+                            content_hash: String::new(),
+                        });
+                    } else {
+                        let lines = if is_streaming_tail {
+                            plain_code_lines(&raw_code)
+                        } else {
+                            highlight_code_lines(&language, &raw_code)
+                        };
+                        let diagram_kind =
+                            crate::diagram::detect_diagram_kind(&language, &raw_code).map(|kind| {
+                                match kind {
+                                    crate::diagram::DiagramKind::Mermaid => "mermaid".to_string(),
+                                    crate::diagram::DiagramKind::Svg => "svg".to_string(),
+                                    crate::diagram::DiagramKind::Graphviz => "graphviz".to_string(),
+                                }
+                            });
+                        blocks.push(RichBlockView::CodeBlock {
+                            language,
+                            raw_code,
+                            lines,
+                            diagram_kind,
+                            content_hash: String::new(),
+                        });
+                    }
+                    code_buf.clear();
+                }
+                TagEnd::Item => {
+                    if let Some((checked, already_flushed)) = list_item_stack.pop() {
+                        if !already_flushed {
+                            let (ordered, idx) = match list_stack.last_mut() {
+                                Some(Some(counter)) => {
+                                    let cur = *counter as u32;
+                                    *counter += 1;
+                                    (true, cur)
+                                }
+                                _ => (false, 0),
+                            };
+                            if !cur_spans.is_empty() {
+                                let depth = u8::try_from(list_stack.len().saturating_sub(1))
+                                    .unwrap_or(u8::MAX);
+                                blocks.push(RichBlockView::ListItem {
+                                    ordered,
+                                    index: idx,
+                                    checked,
+                                    depth,
+                                    spans: std::mem::take(&mut cur_spans),
+                                    content_hash: String::new(),
+                                });
+                            }
+                        } else if !cur_spans.is_empty() {
+                            blocks.push(RichBlockView::Paragraph {
+                                spans: std::mem::take(&mut cur_spans),
+                                content_hash: String::new(),
+                            });
+                        }
+                    }
+                }
+                TagEnd::List(_) => {
+                    list_stack.pop();
+                }
+                TagEnd::BlockQuote(_) => {
+                    in_blockquote = false;
+                    if !cur_spans.is_empty() {
+                        blocks.push(RichBlockView::BlockQuote {
+                            spans: std::mem::take(&mut cur_spans),
+                            content_hash: String::new(),
+                        });
+                    }
+                }
+                TagEnd::Strong => bold_depth = bold_depth.saturating_sub(1),
+                TagEnd::Emphasis => italic_depth = italic_depth.saturating_sub(1),
+                TagEnd::Strikethrough => strike_depth = strike_depth.saturating_sub(1),
+                TagEnd::Link => current_link = None,
+                TagEnd::TableCell => {
+                    in_table_cell = false;
+                    cur_table_row.push(TableCellView {
+                        spans: std::mem::take(&mut cur_spans),
+                    });
+                }
+                TagEnd::TableHead => {
+                    in_table_head = false;
+                    table_headers = std::mem::take(&mut cur_table_row);
+                }
+                TagEnd::TableRow => {
+                    table_rows.push(TableRowView {
+                        cells: std::mem::take(&mut cur_table_row),
+                    });
+                }
+                TagEnd::Table => {
+                    in_table = false;
+                    in_table_head = false;
+                    in_table_cell = false;
+                    if !table_headers.is_empty() || !table_rows.is_empty() {
+                        blocks.push(RichBlockView::Table {
+                            alignments: std::mem::take(&mut table_alignments),
+                            headers: std::mem::take(&mut table_headers),
+                            rows: std::mem::take(&mut table_rows),
+                            content_hash: String::new(),
+                        });
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(text) => {
+                if in_code_block.is_some() {
+                    code_buf.push_str(&text);
+                } else {
+                    push_inline_span(
+                        &mut cur_spans,
+                        &text,
+                        bold_depth > 0,
+                        italic_depth > 0,
+                        strike_depth > 0,
+                        html_code_depth > 0,
+                        &current_link,
+                    );
+                }
+            }
+            Event::Code(code) => {
+                push_inline_span(
+                    &mut cur_spans,
+                    &code,
+                    bold_depth > 0,
+                    italic_depth > 0,
+                    strike_depth > 0,
+                    true,
+                    &current_link,
+                );
+            }
+            Event::InlineHtml(html) | Event::Html(html) => {
+                if in_code_block.is_some() {
+                    code_buf.push_str(&html);
+                } else {
+                    let lower = html.trim().to_ascii_lowercase();
+                    if is_self_closing_html_tag(&lower, "br") {
+                        push_inline_span(&mut cur_spans, "\n", false, false, false, false, &None);
+                    } else if is_self_closing_html_tag(&lower, "hr") {
+                        if in_table_cell {
+                            push_inline_span(
+                                &mut cur_spans,
+                                "\n",
+                                false,
+                                false,
+                                false,
+                                false,
+                                &None,
+                            );
+                        } else {
+                            if !cur_spans.is_empty()
+                                && in_heading.is_none()
+                                && !in_blockquote
+                                && list_item_stack.is_empty()
+                            {
+                                blocks.push(RichBlockView::Paragraph {
+                                    spans: std::mem::take(&mut cur_spans),
+                                    content_hash: String::new(),
+                                });
+                            }
+                            blocks.push(RichBlockView::HorizontalRule);
+                        }
+                    } else if matches_open_html_tag(&lower, "b")
+                        || matches_open_html_tag(&lower, "strong")
+                    {
+                        bold_depth += 1;
+                    } else if matches_close_html_tag(&lower, "b")
+                        || matches_close_html_tag(&lower, "strong")
+                    {
+                        bold_depth = bold_depth.saturating_sub(1);
+                    } else if matches_open_html_tag(&lower, "i")
+                        || matches_open_html_tag(&lower, "em")
+                    {
+                        italic_depth += 1;
+                    } else if matches_close_html_tag(&lower, "i")
+                        || matches_close_html_tag(&lower, "em")
+                    {
+                        italic_depth = italic_depth.saturating_sub(1);
+                    } else if matches_open_html_tag(&lower, "s")
+                        || matches_open_html_tag(&lower, "del")
+                        || matches_open_html_tag(&lower, "strike")
+                    {
+                        strike_depth += 1;
+                    } else if matches_close_html_tag(&lower, "s")
+                        || matches_close_html_tag(&lower, "del")
+                        || matches_close_html_tag(&lower, "strike")
+                    {
+                        strike_depth = strike_depth.saturating_sub(1);
+                    } else if matches_open_html_tag(&lower, "code") {
+                        html_code_depth += 1;
+                    } else if matches_close_html_tag(&lower, "code") {
+                        html_code_depth = html_code_depth.saturating_sub(1);
+                    }
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if in_code_block.is_some() {
+                    code_buf.push('\n');
+                } else {
+                    push_inline_span(&mut cur_spans, "\n", false, false, false, false, &None);
+                }
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some((chk, _)) = list_item_stack.last_mut() {
+                    *chk = Some(checked);
+                }
+            }
+            Event::InlineMath(tex) => {
+                if in_code_block.is_some() {
+                    code_buf.push_str(&tex);
+                } else {
+                    push_inline_math_span(
+                        &mut cur_spans,
+                        &tex,
+                        crate::math::MathDisplay::Inline,
+                        bold_depth > 0,
+                        italic_depth > 0,
+                        strike_depth > 0,
+                        &current_link,
+                    );
+                }
+            }
+            Event::DisplayMath(tex) => {
+                if in_code_block.is_some() {
+                    code_buf.push_str(&tex);
+                } else if in_table_cell || in_heading.is_some() || in_blockquote {
+                    push_inline_math_span(
+                        &mut cur_spans,
+                        &tex,
+                        crate::math::MathDisplay::Block,
+                        bold_depth > 0,
+                        italic_depth > 0,
+                        strike_depth > 0,
+                        &current_link,
+                    );
+                } else {
+                    if !list_item_stack.is_empty() {
+                        flush_active_list_item_prefix(
+                            &mut blocks,
+                            &mut cur_spans,
+                            &mut list_stack,
+                            &mut list_item_stack,
+                        );
+                    }
+                    trim_edge_breaks(&mut cur_spans);
+                    if spans_have_visible_content(&cur_spans) {
+                        blocks.push(RichBlockView::Paragraph {
+                            spans: std::mem::take(&mut cur_spans),
+                            content_hash: String::new(),
+                        });
+                    } else {
+                        cur_spans.clear();
+                    }
+                    let trimmed = tex.trim();
+                    if !trimmed.is_empty() {
+                        let math_ml = crate::math::render_latex_to_mathml(
+                            trimmed,
+                            crate::math::MathDisplay::Block,
+                        );
+                        let fallback = crate::math::latex_to_unicode_fallback(trimmed);
+                        let unicode_fallback = (!fallback.complex && !fallback.text.is_empty())
+                            .then_some(fallback.text);
+                        blocks.push(RichBlockView::MathBlock {
+                            tex: trimmed.to_string(),
+                            math_ml,
+                            unicode_fallback,
+                            content_hash: String::new(),
+                        });
+                    }
+                }
+            }
+            Event::Rule => {
+                blocks.push(RichBlockView::HorizontalRule);
+            }
+            _ => {}
+        }
+    }
+
+    if in_table {
+        if in_table_cell {
+            cur_table_row.push(TableCellView {
+                spans: std::mem::take(&mut cur_spans),
+            });
+        }
+        if !cur_table_row.is_empty() {
+            if in_table_head && table_headers.is_empty() {
+                table_headers = std::mem::take(&mut cur_table_row);
+            } else {
+                table_rows.push(TableRowView {
+                    cells: std::mem::take(&mut cur_table_row),
+                });
+            }
+        }
+        if !table_headers.is_empty() || !table_rows.is_empty() {
+            blocks.push(RichBlockView::Table {
+                alignments: table_alignments,
+                headers: table_headers,
+                rows: table_rows,
+                content_hash: String::new(),
+            });
+        }
+    } else if !cur_spans.is_empty() {
+        blocks.push(RichBlockView::Paragraph {
+            spans: cur_spans,
+            content_hash: String::new(),
+        });
+    }
+
+    populate_rich_block_hashes(&mut blocks);
+    blocks
+}
+
+pub(crate) fn heading_level_u8(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}

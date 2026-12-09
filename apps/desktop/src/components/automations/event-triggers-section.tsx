@@ -40,12 +40,18 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   SettingSelect,
   ToggleSwitch,
+  useCopyFeedback,
   type SettingSelectOption,
 } from "@/components/settings/settings-primitives";
+import {
+  InlineDeleteConfirm,
+  PERMISSION_OPTIONS,
+  RowIconAction,
+  shortWorkspaceName,
+  type SimpleSessionMode,
+} from "@/components/automations/automations-view";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
-
-type SimpleSessionMode = "auto" | "accept_edits" | "full_access" | "plan" | "default";
 
 interface AgentChoice {
   agent_id: string;
@@ -86,14 +92,6 @@ const TARGET_KIND_OPTIONS: SettingSelectOption<"spawn_workspace_agent" | "existi
     label: "Existing agent",
     description: "Queue event prompt into an active session",
   },
-];
-
-const PERMISSION_OPTIONS: SettingSelectOption<SimpleSessionMode>[] = [
-  { value: "auto", label: "Auto", description: "Guardian risk filter" },
-  { value: "accept_edits", label: "Accept Edits", description: "Auto-approve file edits" },
-  { value: "full_access", label: "Full Access", description: "Unattended edits & commands" },
-  { value: "plan", label: "Plan (Read-only)", description: "Inspect without modifying files" },
-  { value: "default", label: "Ask", description: "Prompt before tool calls" },
 ];
 
 const DEFAULT_PROMPT_TEMPLATES: Record<TriggerSourceKind, string> = {
@@ -152,15 +150,6 @@ function deliveryStatusClass(status: string): string {
     default:
       return "bg-muted/80 text-muted-foreground";
   }
-}
-
-function shortWorkspaceName(cwd: string): string {
-  if (!cwd || cwd === "~") return "~";
-  if (/^[A-Za-z]:[\\/]*$/.test(cwd)) return `${cwd[0].toUpperCase()}:/`;
-  const clean = cwd.replace(/[\\/]+$/, "");
-  if (!clean) return "/";
-  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
-  return idx >= 0 ? clean.slice(idx + 1) || "/" : clean;
 }
 
 function formatRelativeTime(ms: number): string {
@@ -265,7 +254,7 @@ export const EventTriggersSection = memo(function EventTriggersSection({
   const hostIdRef = useRef<string | null>(hostId);
   hostIdRef.current = hostId;
 
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copiedKey: copiedId, copy: copyUrlWithFeedback } = useCopyFeedback<string>(1500);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -448,18 +437,10 @@ export const EventTriggersSection = memo(function EventTriggersSection({
   const copyWebhookUrl = useCallback(
     async (trigger: EventTriggerRecord) => {
       const fullUrl = `${baseWebhookUrl.replace(/\/+$/, "")}${trigger.webhook_path}`;
-      try {
-        await navigator.clipboard.writeText(fullUrl);
-        setCopiedId(trigger.trigger_id);
-        orbitActions.showToast("Webhook URL copied");
-        window.setTimeout(() => {
-          setCopiedId((cur) => (cur === trigger.trigger_id ? null : cur));
-        }, 1500);
-      } catch {
-        orbitActions.showToast("Failed to copy webhook URL");
-      }
+      const ok = await copyUrlWithFeedback(fullUrl, trigger.trigger_id);
+      orbitActions.showToast(ok ? "Webhook URL copied" : "Failed to copy webhook URL");
     },
-    [baseWebhookUrl],
+    [baseWebhookUrl, copyUrlWithFeedback],
   );
 
   const handleToggleEnabled = useCallback(
@@ -665,17 +646,13 @@ export const EventTriggersSection = memo(function EventTriggersSection({
         </div>
         <div className="flex items-center gap-1.5">
           {hostId && (
-            <SimpleTooltip label="Refresh triggers">
-              <button
-                type="button"
-                aria-label="Refresh triggers"
-                disabled={loading}
-                onClick={() => void orbitActions.loadEventTriggers(hostId)}
-                className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:opacity-40"
-              >
-                <RefreshCw className={cn("size-3.5 stroke-[1.75]", loading && "animate-spin")} />
-              </button>
-            </SimpleTooltip>
+            <RowIconAction
+              label="Refresh triggers"
+              disabled={loading}
+              onClick={() => void orbitActions.loadEventTriggers(hostId)}
+            >
+              <RefreshCw className={cn("size-3.5 stroke-[1.75]", loading && "animate-spin")} />
+            </RowIconAction>
           )}
           <button
             type="button"
@@ -790,22 +767,10 @@ export const EventTriggersSection = memo(function EventTriggersSection({
                 {hostId && (
                   <div className="flex shrink-0 items-center gap-1.5">
                     {isConfirming ? (
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void handleDelete(trigger.trigger_id)}
-                          className="cursor-pointer rounded-md bg-rose-500/12 px-2 py-1 text-[11.5px] font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-400"
-                        >
-                          Delete
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="text-muted-foreground hover:text-foreground cursor-pointer rounded-md px-1.5 py-1 text-[11.5px]"
-                        >
-                          Cancel
-                        </button>
-                      </div>
+                      <InlineDeleteConfirm
+                        onConfirm={() => void handleDelete(trigger.trigger_id)}
+                        onCancel={() => setConfirmDeleteId(null)}
+                      />
                     ) : (
                       <>
                         <SimpleTooltip label="Send sample test event">
@@ -827,27 +792,13 @@ export const EventTriggersSection = memo(function EventTriggersSection({
                           ariaLabel={`Toggle ${trigger.name}`}
                         />
 
-                        <SimpleTooltip label="Edit trigger">
-                          <button
-                            type="button"
-                            aria-label="Edit trigger"
-                            onClick={() => openEditDialog(trigger)}
-                            className="text-muted-foreground/75 hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors"
-                          >
-                            <Pencil className="size-3.5 stroke-[1.75]" />
-                          </button>
-                        </SimpleTooltip>
+                        <RowIconAction label="Edit trigger" onClick={() => openEditDialog(trigger)}>
+                          <Pencil className="size-3.5 stroke-[1.75]" />
+                        </RowIconAction>
 
-                        <SimpleTooltip label="Delete">
-                          <button
-                            type="button"
-                            aria-label="Delete"
-                            onClick={() => setConfirmDeleteId(trigger.trigger_id)}
-                            className="text-muted-foreground/75 hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors hover:text-rose-500"
-                          >
-                            <Trash2 className="size-3.5 stroke-[1.75]" />
-                          </button>
-                        </SimpleTooltip>
+                        <RowIconAction label="Delete" danger onClick={() => setConfirmDeleteId(trigger.trigger_id)}>
+                          <Trash2 className="size-3.5 stroke-[1.75]" />
+                        </RowIconAction>
                       </>
                     )}
                   </div>

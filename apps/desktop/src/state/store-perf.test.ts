@@ -129,10 +129,20 @@ describe("stabilizeHostDetail structural sharing", () => {
 });
 
 describe("Non-settings bug fix & DOM cleanliness guardrails", () => {
-  it("guards measureTurn against stale/shrunk rows and wires observeOffsetWithBottomSeed in SidePanelTurnList", () => {
-    const src = readFileSync(path.join(desktopSrcDir, "components/stage/side-turn-list.tsx"), "utf8");
-    assert.match(src, /const row = rows\[instance\.indexFromElement\(el\)\];\s*if \(!row\) return 0;/);
-    assert.match(src, /observeElementOffset:\s*observeOffsetWithBottomSeed/);
+  it("guards measureTurn against stale/shrunk rows and wires observeOffsetWithBottomSeed across unified turn list virtualizers", () => {
+    const sharedSrc = readFileSync(
+      path.join(desktopSrcDir, "components/stage/use-turn-list-virtualizer.ts"),
+      "utf8",
+    );
+    const sideSrc = readFileSync(path.join(desktopSrcDir, "components/stage/side-turn-list.tsx"), "utf8");
+    const mainSrc = readFileSync(
+      path.join(desktopSrcDir, "components/stage/virtualized-turn-list.tsx"),
+      "utf8",
+    );
+    assert.match(sharedSrc, /const row = rowsRef\.current\[instance\.indexFromElement\(el\)\];\s*if \(!row\) return 0;/);
+    assert.match(sharedSrc, /observeElementOffset:\s*observeOffsetWithBottomSeed/);
+    assert.match(sideSrc, /\buseTurnListVirtualizer\(/);
+    assert.match(mainSrc, /\buseTurnListVirtualizer\(/);
   });
 
   it("uses a native non-passive wheel listener in ImageLightbox", () => {

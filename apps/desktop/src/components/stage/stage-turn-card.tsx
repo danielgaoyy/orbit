@@ -466,6 +466,8 @@ export const TurnStageSection = memo(function TurnStageSection({
   isTurnActive,
   isLastTurn,
   agentStatusLabel = null,
+  agentForegroundStartedAtMs,
+  agentParentSource,
   hasLiveBackgroundTasks = false,
   hasPlanSteps = false,
   isNetworkOffline: _isNetworkOffline,
@@ -497,6 +499,8 @@ export const TurnStageSection = memo(function TurnStageSection({
   isTurnActive: boolean;
   isLastTurn?: boolean;
   agentStatusLabel?: string | null;
+  agentForegroundStartedAtMs?: number | null;
+  agentParentSource?: PromptSourceMeta | null;
   hasLiveBackgroundTasks?: boolean;
   hasPlanSteps?: boolean;
   isNetworkOffline: boolean;
@@ -666,15 +670,21 @@ export const TurnStageSection = memo(function TurnStageSection({
       turn.agent_message.kind !== "heartbeat");
   const hasBodyContent = segments.length > 0 || needsTrailingActivity ||
     turnToolArtifactRefs.length > 0 || turn.turn_diffs.length > 0;
-  const agentForegroundStartedAtMs = useOrbitSelector((s) =>
-    isTurnActive
-      ? (s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId)
-          ?.foreground_started_at_ms ?? null)
-      : null,
+  // When passed from VirtualizedTurnList / SidePanelTurnList, these fallback selectors touch
+  // zero store fields (0 topic subscriptions); standalone SSR tests still resolve from store.
+  const fallbackAgentForegroundStartedAtMs = useOrbitSelector((s) =>
+    agentForegroundStartedAtMs !== undefined || !isTurnActive
+      ? null
+      : (s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId)
+          ?.foreground_started_at_ms ?? null),
   );
+  const resolvedAgentForegroundStartedAtMs =
+    agentForegroundStartedAtMs !== undefined
+      ? agentForegroundStartedAtMs
+      : fallbackAgentForegroundStartedAtMs;
   const liveStartedAtMs = timing?.startedAtMs ?? turn.started_at_ms ?? null;
   const liveTrailingStartedAtMs =
-    agentForegroundStartedAtMs ??
+    resolvedAgentForegroundStartedAtMs ??
     turn.trailing_activity_started_at_ms ??
     timing?.startedAtMs ??
     (turn.user_prompt || turn.agent_message ? turn.started_at_ms : turn.latest_activity_ms) ??
@@ -685,29 +695,29 @@ export const TurnStageSection = memo(function TurnStageSection({
     turn.turn_index === 0 &&
     promptItem !== null &&
     (!promptItem.badges || promptItem.badges.length === 0);
-  const historicalParentAgentId = useOrbitSelector((s) =>
-    needsHistoricalParentSource
-      ? (s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId)?.parent_agent_id ?? null)
-      : null,
-  );
-  const historicalParentHostId = useOrbitSelector((s) =>
-    needsHistoricalParentSource
-      ? (s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId)?.parent_host_id ?? null)
-      : null,
-  );
-  const historicalParentSource = useMemo<PromptSourceMeta | null>(
-    () =>
-      historicalParentAgentId
-        ? { agentId: historicalParentAgentId, hostId: historicalParentHostId ?? hostId }
-        : null,
-    [historicalParentAgentId, historicalParentHostId, hostId],
-  );
+  const fallbackPackedParentSource = useOrbitSelector((s) => {
+    if (agentParentSource !== undefined || !needsHistoricalParentSource) return null;
+    const ag = s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId);
+    if (!ag?.parent_agent_id) return null;
+    return `${ag.parent_host_id ?? hostId}\0${ag.parent_agent_id}`;
+  });
+  const historicalParentSource = useMemo<PromptSourceMeta | null>(() => {
+    if (!needsHistoricalParentSource) return null;
+    if (agentParentSource !== undefined) return agentParentSource;
+    if (!fallbackPackedParentSource) return null;
+    const sep = fallbackPackedParentSource.indexOf("\0");
+    if (sep <= 0) return null;
+    return {
+      hostId: fallbackPackedParentSource.slice(0, sep),
+      agentId: fallbackPackedParentSource.slice(sep + 1),
+    };
+  }, [needsHistoricalParentSource, agentParentSource, fallbackPackedParentSource]);
   const renderPromptAsDirective =
     promptItem !== null &&
     shouldRenderUserPromptAsDelegatedDirective({
       isProviderSubagent,
       turnIndex: turn.turn_index,
-      hasParentAgent: Boolean(historicalParentAgentId),
+      hasParentAgent: Boolean(historicalParentSource),
       badgeCount: promptItem.badges?.length ?? 0,
     });
   const delegatedPromptDirectiveItem = useMemo(() => {

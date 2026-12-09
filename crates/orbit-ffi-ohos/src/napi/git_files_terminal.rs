@@ -2,12 +2,6 @@ use super::core::OrbitHarmonyCore;
 use super::{MobileRpcTask, run_mobile_job};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
-mod tasks;
-use tasks::{
-    CreateWorkspaceEntryTask, DeleteArtifactTask, DeleteWorkspaceEntryTask, GetArtifactTask,
-    ListArtifactsTask, ReadWorkspaceFileTask, RenameWorkspaceEntryTask, StageAttachmentTask,
-    UpsertArtifactTask, WriteWorkspaceFileTask,
-};
 
 #[napi]
 impl OrbitHarmonyCore {
@@ -73,13 +67,10 @@ impl OrbitHarmonyCore {
         filename: String,
         mime_type: Option<String>,
         bytes: Uint8Array,
-    ) -> AsyncTask<StageAttachmentTask> {
-        AsyncTask::new(StageAttachmentTask {
-            facade: self.facade.clone(),
-            host_id,
-            filename,
-            mime_type,
-            bytes: bytes.to_vec(),
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        let bytes = bytes.to_vec();
+        run_mobile_job(&self.facade, move |facade| {
+            facade.stage_attachment_json(&host_id, &filename, mime_type.as_deref(), bytes)
         })
     }
 
@@ -129,20 +120,16 @@ impl OrbitHarmonyCore {
         host_id: String,
         cwd: String,
         path: String,
-    ) -> AsyncTask<ReadWorkspaceFileTask> {
-        AsyncTask::new(ReadWorkspaceFileTask {
-            facade: self.facade.clone(),
-            host_id,
-            cwd,
-            path,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.read_workspace_file_json(&host_id, &cwd, &path)
         })
     }
 
     #[napi]
-    pub fn write_workspace_file_json(&self, req_json: String) -> AsyncTask<WriteWorkspaceFileTask> {
-        AsyncTask::new(WriteWorkspaceFileTask {
-            facade: self.facade.clone(),
-            req_json,
+    pub fn write_workspace_file_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.write_workspace_file_json(&req_json)
         })
     }
 
@@ -150,10 +137,9 @@ impl OrbitHarmonyCore {
     pub fn create_workspace_entry_json(
         &self,
         req_json: String,
-    ) -> AsyncTask<CreateWorkspaceEntryTask> {
-        AsyncTask::new(CreateWorkspaceEntryTask {
-            facade: self.facade.clone(),
-            req_json,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.create_workspace_entry_json(&req_json)
         })
     }
 
@@ -161,10 +147,9 @@ impl OrbitHarmonyCore {
     pub fn rename_workspace_entry_json(
         &self,
         req_json: String,
-    ) -> AsyncTask<RenameWorkspaceEntryTask> {
-        AsyncTask::new(RenameWorkspaceEntryTask {
-            facade: self.facade.clone(),
-            req_json,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.rename_workspace_entry_json(&req_json)
         })
     }
 
@@ -172,10 +157,9 @@ impl OrbitHarmonyCore {
     pub fn delete_workspace_entry_json(
         &self,
         req_json: String,
-    ) -> AsyncTask<DeleteWorkspaceEntryTask> {
-        AsyncTask::new(DeleteWorkspaceEntryTask {
-            facade: self.facade.clone(),
-            req_json,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.delete_workspace_entry_json(&req_json)
         })
     }
 
@@ -185,12 +169,9 @@ impl OrbitHarmonyCore {
         host_id: String,
         workspace_id: Option<String>,
         agent_id: Option<String>,
-    ) -> AsyncTask<ListArtifactsTask> {
-        AsyncTask::new(ListArtifactsTask {
-            facade: self.facade.clone(),
-            host_id,
-            workspace_id,
-            agent_id,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.list_artifacts_json(&host_id, workspace_id, agent_id)
         })
     }
 
@@ -200,20 +181,16 @@ impl OrbitHarmonyCore {
         host_id: String,
         artifact_id: String,
         version: Option<u32>,
-    ) -> AsyncTask<GetArtifactTask> {
-        AsyncTask::new(GetArtifactTask {
-            facade: self.facade.clone(),
-            host_id,
-            artifact_id,
-            version,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.get_artifact_json(&host_id, &artifact_id, version)
         })
     }
 
     #[napi]
-    pub fn upsert_artifact_json(&self, req_json: String) -> AsyncTask<UpsertArtifactTask> {
-        AsyncTask::new(UpsertArtifactTask {
-            facade: self.facade.clone(),
-            req_json,
+    pub fn upsert_artifact_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.upsert_artifact_json(&req_json)
         })
     }
 
@@ -222,11 +199,9 @@ impl OrbitHarmonyCore {
         &self,
         host_id: String,
         artifact_id: String,
-    ) -> AsyncTask<DeleteArtifactTask> {
-        AsyncTask::new(DeleteArtifactTask {
-            facade: self.facade.clone(),
-            host_id,
-            artifact_id,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.delete_artifact(&host_id, &artifact_id)
         })
     }
 

@@ -1,6 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlarmClock,
   AlertTriangle,
   Archive,
   AtSign,
@@ -31,7 +30,6 @@ import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { normalizeProjectPath } from "@/lib/projects";
 import {
-  type SessionSignalKind,
   type WorkspaceDirectoryMember,
   type WorkspaceDirectoryModel,
   buildSessionTooltip,
@@ -46,12 +44,14 @@ import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { SimpleTooltip } from "@/components/ui/overlays";
-import { ProviderIcon } from "@/components/ui/provider-icons";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, type SelectOption } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+import { DirectorySignalGlyph } from "@/components/layout/directory-signal-glyph";
 import { cn } from "@/lib/utils";
+
+export { DirectorySignalGlyph };
 
 type PresetSessionMode = "auto" | "accept_edits" | "plan" | "full_access" | "default";
 
@@ -71,33 +71,6 @@ function pickAlternateProvider(current: ProviderKind, available: ProviderKind[])
   if (current !== "acp") return current;
   return direct[0] ?? "claude_code";
 }
-
-export const DirectorySignalGlyph = memo(function DirectorySignalGlyph({
-  signal,
-  provider,
-  isSelected,
-}: {
-  signal: SessionSignalKind;
-  provider: ProviderKind;
-  isSelected: boolean;
-}) {
-  if (signal === "awaiting_permission") {
-    return <span className="bg-signal-warning size-[6.5px] shrink-0 rounded-full" />;
-  }
-  if (signal === "error") {
-    return <span className="bg-signal-danger size-[6.5px] shrink-0 rounded-full" />;
-  }
-  if (signal === "running") {
-    return <OrbitSpinner size={12} className="text-ink-secondary shrink-0" />;
-  }
-  if ((signal === "manual_unread" || signal === "unread") && !isSelected) {
-    return <span className="bg-signal-info size-[6.5px] shrink-0 rounded-full" />;
-  }
-  if (signal === "timer") {
-    return <AlarmClock className="text-ink-muted size-[12px] shrink-0 stroke-[1.7]" />;
-  }
-  return <ProviderIcon provider={provider} className="size-[12.5px] shrink-0 opacity-80" />;
-});
 
 function HighlightedTitle({
   text,

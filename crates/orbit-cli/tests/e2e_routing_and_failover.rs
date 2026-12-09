@@ -215,7 +215,7 @@ async fn create_codex_agent(
     );
     let resp = client
         .request(
-            WireMessage::CreateAgent {
+            WireMessage::CreateAgent(Box::new(orbit_protocol::CreateAgentRequest {
                 request_id: req_id,
                 cwd: cwd.to_string(),
                 extra_dirs: Vec::new(),
@@ -246,14 +246,14 @@ async fn create_codex_agent(
                 acp_agent_id: None,
                 labels,
                 mesh_scope: None,
-            },
+            })),
             Duration::from_secs(20),
             |w| matches!(w, WireMessage::AgentCreated { request_id, .. } if *request_id == req_id),
         )
         .await
         .expect("create_agent");
     match resp {
-        WireMessage::AgentCreated { agent, .. } => agent,
+        WireMessage::AgentCreated { agent, .. } => *agent,
         other => panic!("unexpected create_agent resp: {other:?}"),
     }
 }
@@ -347,7 +347,7 @@ async fn e2e_task_routing_and_qa_gate_over_websocket() {
     let req_ws = Uuid::new_v4();
     client
         .request(
-            WireMessage::CreateWorkspace {
+            WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
                 request_id: req_ws,
                 source_cwd: repo.0.to_string_lossy().to_string(),
                 title: Some("QA E2E Repo".into()),
@@ -362,7 +362,7 @@ async fn e2e_task_routing_and_qa_gate_over_websocket() {
                 is_curated: Some(true),
                 mission_goal: None,
                 project_root: None,
-            },
+            })),
             Duration::from_secs(10),
             |w| matches!(w, WireMessage::WorkspaceCreated { request_id, .. } if *request_id == req_ws),
         )

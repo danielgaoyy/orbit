@@ -549,7 +549,7 @@ async fn create_agent_rpc(
     let req_id = Uuid::new_v4();
     let resp = client
         .request(
-            WireMessage::CreateAgent {
+            WireMessage::CreateAgent(Box::new(orbit_protocol::CreateAgentRequest {
                 request_id: req_id,
                 cwd: cwd.to_string(),
                 extra_dirs: Vec::new(),
@@ -580,14 +580,14 @@ async fn create_agent_rpc(
                 acp_agent_id: None,
                 labels: std::collections::HashMap::new(),
                 mesh_scope: None,
-            },
+            })),
             Duration::from_secs(20),
             |w| matches!(w, WireMessage::AgentCreated { request_id, .. } if *request_id == req_id),
         )
         .await
         .expect("create_agent rpc");
     match resp {
-        WireMessage::AgentCreated { agent, .. } => agent,
+        WireMessage::AgentCreated { agent, .. } => *agent,
         other => panic!("unexpected create_agent resp: {other:?}"),
     }
 }
@@ -1571,7 +1571,7 @@ async fn scenario_09_cross_host_fleet_mesh_delegation_and_idempotency() {
     let idem_req1 = Uuid::new_v4();
     let ws1 = client_a
         .request(
-            WireMessage::CreateWorkspace {
+            WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
                 request_id: idem_req1,
                 source_cwd: repo_a.to_string_lossy().to_string(),
                 title: Some("Idem WS".into()),
@@ -1586,7 +1586,7 @@ async fn scenario_09_cross_host_fleet_mesh_delegation_and_idempotency() {
                 is_curated: None,
                 mission_goal: None,
                 project_root: None,
-            },
+            })),
             Duration::from_secs(10),
             |w| matches!(w, WireMessage::WorkspaceCreated { request_id, .. } if *request_id == idem_req1),
         )
@@ -1600,7 +1600,7 @@ async fn scenario_09_cross_host_fleet_mesh_delegation_and_idempotency() {
     let idem_req2 = Uuid::new_v4();
     let ws2 = client_a
         .request(
-            WireMessage::CreateWorkspace {
+            WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
                 request_id: idem_req2,
                 source_cwd: repo_a.to_string_lossy().to_string(),
                 title: Some("Idem WS".into()),
@@ -1615,7 +1615,7 @@ async fn scenario_09_cross_host_fleet_mesh_delegation_and_idempotency() {
                 is_curated: None,
                 mission_goal: None,
                 project_root: None,
-            },
+            })),
             Duration::from_secs(10),
             |w| matches!(w, WireMessage::WorkspaceCreated { request_id, .. } if *request_id == idem_req2),
         )
@@ -1634,7 +1634,7 @@ async fn scenario_09_cross_host_fleet_mesh_delegation_and_idempotency() {
     let conflict_req = Uuid::new_v4();
     let conflict_resp = client_a
         .request(
-            WireMessage::CreateWorkspace {
+            WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
                 request_id: conflict_req,
                 source_cwd: repo_a.to_string_lossy().to_string(),
                 title: Some("DIFFERENT TITLE".into()),
@@ -1649,7 +1649,7 @@ async fn scenario_09_cross_host_fleet_mesh_delegation_and_idempotency() {
                 is_curated: None,
                 mission_goal: None,
                 project_root: None,
-            },
+            })),
             Duration::from_secs(10),
             |w| matches!(w, WireMessage::RpcError { request_id: Some(r), .. } if *r == conflict_req),
         )
@@ -2635,7 +2635,7 @@ async fn scenario_13_scoped_mesh_cross_host_delegation_on_shared_devbox() {
         let req_id = Uuid::new_v4();
         let cwd = repo_dev.to_string_lossy().to_string();
         let scope = orbit_protocol::MeshScope::new(mesh_id, allowed);
-        WireMessage::CreateAgent {
+        WireMessage::CreateAgent(Box::new(orbit_protocol::CreateAgentRequest {
             request_id: req_id,
             cwd,
             extra_dirs: Vec::new(),
@@ -2666,7 +2666,7 @@ async fn scenario_13_scoped_mesh_cross_host_delegation_on_shared_devbox() {
             acp_agent_id: None,
             labels: std::collections::HashMap::new(),
             mesh_scope: scope,
-        }
+        }))
     };
 
     let msg_a = create_scoped(
@@ -2675,7 +2675,7 @@ async fn scenario_13_scoped_mesh_cross_host_delegation_on_shared_devbox() {
         "Alice Coordinator",
     );
     let req_a = match &msg_a {
-        WireMessage::CreateAgent { request_id, .. } => *request_id,
+        WireMessage::CreateAgent(req) => req.request_id,
         _ => unreachable!(),
     };
     let alice_ag = match master
@@ -2697,7 +2697,7 @@ async fn scenario_13_scoped_mesh_cross_host_delegation_on_shared_devbox() {
         "Bob Coordinator",
     );
     let req_b = match &msg_b {
-        WireMessage::CreateAgent { request_id, .. } => *request_id,
+        WireMessage::CreateAgent(req) => req.request_id,
         _ => unreachable!(),
     };
     let bob_ag = match master

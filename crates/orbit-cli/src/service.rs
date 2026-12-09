@@ -96,12 +96,9 @@ pub async fn preflight_probe_relay(relay_base: &str, pubkey: &str) -> RelayProbe
                 clean_base
             };
             let url = format!("{}{}", http_base.trim_end_matches('/'), path_and_query);
-            match reqwest::Client::builder()
-                .timeout(Duration::from_secs(6))
-                .build()
-            {
+            match crate::cli::connection::http_client() {
                 Ok(client) => {
-                    let mut req = client.get(&url);
+                    let mut req = client.get(&url).timeout(Duration::from_secs(6));
                     if let Some(tok) = fleet_token.as_deref() {
                         req = req.bearer_auth(tok);
                     }
@@ -151,12 +148,13 @@ pub async fn preflight_probe_relay(relay_base: &str, pubkey: &str) -> RelayProbe
 
 /// Best-effort public IPv4 auto-detection for `orbit relay up` onboarding hints.
 pub async fn detect_public_ipv4() -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1800))
-        .build()
-        .ok()?;
+    let client = crate::cli::connection::http_client().ok()?;
     for url in ["https://checkip.amazonaws.com", "https://api.ipify.org"] {
-        if let Ok(resp) = client.get(url).send().await
+        if let Ok(resp) = client
+            .get(url)
+            .timeout(Duration::from_millis(1800))
+            .send()
+            .await
             && resp.status().is_success()
             && let Ok(txt) = resp.text().await
         {
@@ -176,16 +174,9 @@ pub enum PortOwnership {
     OccupiedByOther,
 }
 
-/// Check whether local HTTP `/healthz` responds `200 OK` on the given port (used for Relay).
-pub async fn check_local_health(port: u16) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(400))
-        .build()
-    else {
-        return false;
-    };
-    let url = format!("http://127.0.0.1:{port}/healthz");
-    matches!(client.get(url).send().await, Ok(r) if r.status().is_success())
+/// Check whether local HTTP `/healthz` responds `200 OK` on the configured bind socket address.
+pub async fn check_local_health_addr(addr: SocketAddr) -> bool {
+    check_local_health_ip(connectable_ip_for_bind(addr.ip()), addr.port()).await
 }
 
 pub(crate) fn connectable_ip_for_bind(ip: std::net::IpAddr) -> std::net::IpAddr {
@@ -203,14 +194,15 @@ pub(crate) fn connectable_ip_for_bind(ip: std::net::IpAddr) -> std::net::IpAddr 
 /// Verify whether `{ip}:{port}` is free, owned by `expected_host_id` (`Mine`), or held by another process (`OccupiedByOther`).
 pub async fn probe_daemon_addr(addr: SocketAddr, expected_host_id: &str) -> PortOwnership {
     let probe_ip = connectable_ip_for_bind(addr.ip());
-    if let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(350))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+    if let Ok(client) = crate::cli::connection::loopback_http_client() {
         let probe_sock = SocketAddr::new(probe_ip, addr.port());
         let url = format!("http://{probe_sock}/healthz");
-        if let Ok(resp) = client.get(url).send().await {
+        if let Ok(resp) = client
+            .get(url)
+            .timeout(Duration::from_millis(350))
+            .send()
+            .await
+        {
             if resp.status().is_success()
                 && let Ok(body) = resp.text().await
                 && let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
@@ -353,15 +345,19 @@ pub async fn wait_until_healthy_for_host_addr(
 }
 
 async fn check_local_health_ip(ip: std::net::IpAddr, port: u16) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(400))
-        .build()
-    else {
+    let Ok(client) = crate::cli::connection::loopback_http_client() else {
         return false;
     };
     let sock = SocketAddr::new(ip, port);
     let url = format!("http://{sock}/healthz");
-    matches!(client.get(url).send().await, Ok(r) if r.status().is_success())
+    matches!(
+        client
+            .get(url)
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await,
+        Ok(r) if r.status().is_success()
+    )
 }
 
 fn resolve_user_home() -> Option<PathBuf> {
@@ -371,7 +367,7 @@ fn resolve_user_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn is_default_orbit_home(home_dir: &Path) -> bool {
+pub(crate) fn is_default_orbit_home(home_dir: &Path) -> bool {
     let Some(h) = resolve_user_home() else {
         return false;
     };
@@ -428,7 +424,11 @@ pub async fn install_supervised(
             .map(|a| SocketAddr::new(a.ip(), expected_port))
             .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, expected_port)))
     } else {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, expected_port))
+        orbit_relay::RelayPersistedConfig::load_strict(home_dir)
+            .ok()
+            .flatten()
+            .map(|c| SocketAddr::new(c.listen_addr.ip(), expected_port))
+            .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, expected_port)))
     };
 
     let health_timeout = if cfg!(windows) {
@@ -930,12 +930,143 @@ fn start_detached_pid_service(
     Ok(())
 }
 
+/// Check whether a process command line (space- or NUL-separated) matches all expected needles
+/// (e.g. `["orbit"]` or `["cloudflared"]`), guarding against OS PID-reuse hazards.
+pub(crate) fn cmdline_matches_process(raw_cmdline: &str, expected_needles: &[&str]) -> bool {
+    let normalized = raw_cmdline.replace('\0', " ");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    expected_needles
+        .iter()
+        .all(|needle| lower.contains(&needle.to_ascii_lowercase()))
+}
+
+/// Inspect the OS command line for `pid` and return `true` ONLY when `pid > 1`, `pid != self`,
+/// and the live process command line matches `expected_needles`.
+pub(crate) fn pid_matches_command(pid: u32, expected_needles: &[&str]) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let raw = String::from_utf8_lossy(&bytes);
+        cmdline_matches_process(&raw, expected_needles)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(out) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        cmdline_matches_process(&raw, expected_needles)
+    }
+    #[cfg(windows)]
+    {
+        let _ = expected_needles;
+        true
+    }
+}
+
+/// Attempt a zero-drop live reload of a running `orbit relay` process via Unix `SIGHUP`.
+/// Returns `Some(description)` if `SIGHUP` was delivered to a verified `orbit` relay process.
+pub(crate) fn reload_relay_live_sighup(home_dir: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        // 1. Direct PID-file managed relay (isolated `--home` or fallback background mode)
+        let pid_file = ServiceRole::Relay.pid_file(home_dir);
+        if let Ok(raw) = fs::read_to_string(&pid_file)
+            && let Ok(pid_num) = raw.trim().parse::<u32>()
+            && pid_matches_command(pid_num, &["orbit"])
+        {
+            let ok = Command::new("kill")
+                .args(["-s", "HUP", "--", &pid_num.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return Some(format!("SIGHUP (pid {pid_num})"));
+            }
+        }
+
+        // 2. Default home supervised by systemd --user on Linux
+        if is_default_orbit_home(home_dir) && cfg!(target_os = "linux") && has_user_systemd() {
+            let unit = format!("{}.service", ServiceRole::Relay.unit_name());
+            let is_active = Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", &unit])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if is_active {
+                let ok = Command::new("systemctl")
+                    .args(["--user", "kill", "-s", "HUP", &unit])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    return Some(format!("SIGHUP (systemd --user {unit})"));
+                }
+            }
+        }
+
+        // 3. Default home supervised by launchd on macOS
+        if is_default_orbit_home(home_dir)
+            && cfg!(target_os = "macos")
+            && has_launchctl()
+            && let Ok(out) = Command::new("launchctl")
+                .args(["list", ServiceRole::Relay.launchd_label()])
+                .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some((_, rhs)) = line.split_once("\"PID\"")
+                    && let Some(pid_str) = rhs.split('=').nth(1)
+                    && let Ok(pid_num) = pid_str.trim().trim_end_matches(';').trim().parse::<u32>()
+                    && pid_matches_command(pid_num, &["orbit"])
+                {
+                    let ok = Command::new("kill")
+                        .args(["-s", "HUP", "--", &pid_num.to_string()])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if ok {
+                        return Some(format!("SIGHUP (launchd pid {pid_num})"));
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home_dir;
+        None
+    }
+}
+
 pub(crate) fn stop_pid_file_process(pid_file: &Path) {
     if let Ok(raw) = fs::read_to_string(pid_file) {
         let pid = raw.trim();
         if let Ok(pid_num) = pid.parse::<u32>()
             && pid_num > 1
             && pid_num != std::process::id()
+            && pid_matches_command(pid_num, &["orbit"])
         {
             #[cfg(unix)]
             {
@@ -961,7 +1092,7 @@ pub(crate) fn stop_pid_file_process(pid_file: &Path) {
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                if alive {
+                if alive && pid_matches_command(pid_num, &["orbit"]) {
                     let _ = Command::new("kill")
                         .args(["-s", "KILL", "--", &pid_str])
                         .stdout(Stdio::null())
@@ -1058,18 +1189,14 @@ fn extract_tag_from_release_url(url: &str) -> Option<String> {
     Some(tag.to_string())
 }
 
-async fn resolve_latest_release_tag(current_ver: &str) -> anyhow::Result<String> {
+async fn resolve_latest_release_tag() -> anyhow::Result<String> {
     let repo = orbit_protocol::configured_github_repo();
     let latest_web_url = format!("https://github.com/{repo}/releases/latest");
     let latest_api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
 
     // 1. Primary: lightweight no-redirect web HEAD/GET -> 302 Location (`/releases/tag/vX.Y.Z`).
     //    Never consumes `api.github.com` unauthenticated 60 req/hr quota.
-    let no_redirect = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(format!("orbit-cli/{current_ver}"))
-        .build()?;
+    let no_redirect = crate::cli::connection::http_client_no_redirect()?;
 
     let mut web_err: Option<String> = None;
     for use_head in [true, false] {
@@ -1077,7 +1204,8 @@ async fn resolve_latest_release_tag(current_ver: &str) -> anyhow::Result<String>
             no_redirect.head(&latest_web_url)
         } else {
             no_redirect.get(&latest_web_url)
-        };
+        }
+        .timeout(Duration::from_secs(15));
         match req.send().await {
             Ok(resp) => {
                 if resp.status().is_redirection()
@@ -1107,12 +1235,10 @@ async fn resolve_latest_release_tag(current_ver: &str) -> anyhow::Result<String>
     }
 
     // 2. Fallback: GitHub REST API (automatically authenticated if token env var is present).
-    let api_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent(format!("orbit-cli/{current_ver}"))
-        .build()?;
+    let api_client = crate::cli::connection::http_client()?;
     let mut req = api_client
         .get(&latest_api_url)
+        .timeout(Duration::from_secs(20))
         .header("Accept", "application/vnd.github+json");
     if let Some(token) = resolve_github_token() {
         req = req.bearer_auth(token);
@@ -1149,6 +1275,7 @@ async fn download_and_verify_release_asset(
 
     let sums_resp = client
         .get(&sums_url)
+        .timeout(Duration::from_secs(60))
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("failed to fetch release checksums {sums_url}: {e}"))?;
@@ -1166,6 +1293,7 @@ async fn download_and_verify_release_asset(
 
     let bytes = client
         .get(&download_url)
+        .timeout(Duration::from_secs(60))
         .send()
         .await?
         .error_for_status()?
@@ -1186,7 +1314,7 @@ pub async fn self_upgrade_cli(
     mesh_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let current_ver = env!("CARGO_PKG_VERSION");
-    let tag = resolve_latest_release_tag(current_ver).await?;
+    let tag = resolve_latest_release_tag().await?;
     let latest_ver = tag.trim_start_matches(['v', 'V']);
 
     if upgrade_all_hosts && let Ok(rt) = orbit_daemon::DaemonRuntime::bootstrap(home_dir).await {
@@ -1256,10 +1384,7 @@ pub async fn self_upgrade_cli(
         return Ok(());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .user_agent(format!("orbit-cli/{current_ver}"))
-        .build()?;
+    let client = crate::cli::connection::http_client()?;
 
     let asset_name = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "orbit-cli-linux-x64",
@@ -1273,7 +1398,7 @@ pub async fn self_upgrade_cli(
     let release_base_url = format!("https://github.com/{repo}/releases/download/{tag}");
     println!("Downloading & verifying Orbit {tag} ({asset_name}) from GitHub Releases...");
     let (bytes, verified_sha256) =
-        download_and_verify_release_asset(&client, &release_base_url, asset_name).await?;
+        download_and_verify_release_asset(client, &release_base_url, asset_name).await?;
     println!("[✓] Verified SHA-256 checksum for {asset_name} ({verified_sha256})");
 
     let target_exe = fs::canonicalize(std::env::current_exe()?)?;
@@ -1318,8 +1443,9 @@ pub async fn self_upgrade_cli(
         }
     }
 
-    let r_cfg = orbit_relay::RelayPersistedConfig::load(home_dir);
-    if check_local_health(r_cfg.listen_addr.port()).await {
+    if let Ok(Some(r_cfg)) = orbit_relay::RelayPersistedConfig::load_strict(home_dir)
+        && check_local_health_addr(r_cfg.listen_addr).await
+    {
         let mgr =
             install_and_start_service(ServiceRole::Relay, home_dir, r_cfg.listen_addr.port(), None)
                 .await?;
@@ -1707,5 +1833,25 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn pid_cmdline_verification_guards_against_pid_reuse() {
+        assert!(cmdline_matches_process(
+            "/usr/local/bin/orbit\0--home\0/tmp/h\0daemon",
+            &["orbit"]
+        ));
+        assert!(cmdline_matches_process(
+            "/home/u/.local/bin/cloudflared tunnel --url http://127.0.0.1:7878",
+            &["cloudflared"]
+        ));
+        assert!(!cmdline_matches_process(
+            "/usr/bin/python3 app.py",
+            &["orbit"]
+        ));
+        assert!(!cmdline_matches_process("", &["orbit"]));
+        assert!(!pid_matches_command(0, &["orbit"]));
+        assert!(!pid_matches_command(1, &["orbit"]));
+        assert!(!pid_matches_command(std::process::id(), &["orbit"]));
     }
 }

@@ -156,7 +156,7 @@ impl OrbitStore {
         &self,
         timer_id: &str,
     ) -> Result<Option<ConditionalTimerRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!("SELECT {TIMER_SELECT_COLS} FROM conditional_timers WHERE timer_id = ?1");
         conn.query_row(&sql, params![timer_id], map_conditional_timer_row)
             .optional()
@@ -173,7 +173,7 @@ impl OrbitStore {
         agent_id: Option<&str>,
         include_resolved: bool,
     ) -> Result<Vec<ConditionalTimerRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut results = Vec::new();
 
         // 1. Armed timers ordered by soonest fire time

@@ -226,7 +226,7 @@ mod tests {
             WireMessage::UpsertLifecycleHook {
                 request_id: req_id,
                 cwd: Some("/repo".into()),
-                hook: cmd_rule,
+                hook: Box::new(cmd_rule),
             },
             WireMessage::DeleteLifecycleHook {
                 request_id: req_id,
@@ -247,7 +247,7 @@ mod tests {
             },
             WireMessage::HookTestResultResponse {
                 request_id: req_id,
-                record,
+                record: Box::new(record),
             },
         ];
 

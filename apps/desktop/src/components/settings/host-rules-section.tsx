@@ -10,11 +10,14 @@ import {
 } from "lucide-react";
 import {
   SettingCard,
+  SettingDrawerFooter,
+  SettingErrorBanner,
   SettingGroupLabel,
   SettingSectionHeader,
   SettingSelect,
   type SettingSelectOption,
   ToggleSwitch,
+  errorMessage,
 } from "@/components/settings/settings-primitives";
 import { t, type MessageKey } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
@@ -222,7 +225,7 @@ function RuleEditorModal({
       });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -236,7 +239,7 @@ function RuleEditorModal({
       await onDelete(editing);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
       setConfirmDelete(false);
     } finally {
       setDeleting(false);
@@ -396,85 +399,51 @@ function RuleEditorModal({
             />
           </Field>
 
-          {error && (
-            <div className="rounded-[8px] border border-signal-danger-border bg-signal-danger-bg px-3 py-2 text-[13px] text-signal-danger">
-              {error}
-            </div>
-          )}
+          <SettingErrorBanner message={error} />
 
           {confirmDiscard && (
             <div className="flex items-center justify-between gap-2 rounded-[8px] border border-signal-warning-border bg-signal-warning-bg px-3 py-2 text-[13px]">
               <span className="text-signal-warning">{t("context.discardTitle")}</span>
               <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setConfirmDiscard(false)}
-                >
+                <Button type="button" variant="ghost" size="xs" onClick={() => setConfirmDiscard(false)}>
                   {t("context.keepEditing")}
                 </Button>
-                <Button
-                  type="button"
-                  size="xs"
-                  onClick={onClose}
-                  className="border-signal-warning-border bg-signal-warning-bg text-signal-warning border hover:bg-surface-raised"
-                >
+                <Button type="button" size="xs" onClick={onClose} className="border-signal-warning-border bg-signal-warning-bg text-signal-warning border hover:bg-surface-raised">
                   {t("review.discard")}
                 </Button>
               </div>
             </div>
           )}
 
-          <div className="border-border-subtle mt-1 flex items-center justify-between gap-2 border-t pt-3">
-            <div>
-              {editing && !confirmDelete && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => setConfirmDelete(true)}
-                  className="text-ink-muted hover:text-signal-danger"
-                >
-                  <Trash2 className="h-[14px] w-[14px]" />
-                  {t("common.delete")}
-                </Button>
-              )}
-              {editing && confirmDelete && (
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => void handleDelete()}
-                  >
-                    {deleting && <Loader2 className="h-3 w-3 animate-spin" />}
-                    {t("common.delete")}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => setConfirmDelete(false)}
-                  >
-                    {t("common.cancel")}
-                  </Button>
+          <div className="border-border-subtle mt-1 border-t pt-3">
+            <SettingDrawerFooter
+              saving={saving}
+              busy={busy}
+              canSubmit={canSubmit}
+              submitLabel={t("permissionRules.saveRule")}
+              onCancel={requestClose}
+              left={
+                <div>
+                  {editing && !confirmDelete && (
+                    <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setConfirmDelete(true)} className="text-ink-muted hover:text-signal-danger">
+                      <Trash2 className="h-[14px] w-[14px]" />
+                      {t("common.delete")}
+                    </Button>
+                  )}
+                  {editing && confirmDelete && (
+                    <div className="flex items-center gap-2">
+                      <Button type="button" variant="destructive" size="sm" disabled={busy} onClick={() => void handleDelete()}>
+                        {deleting && <Loader2 className="h-3 w-3 animate-spin" />}
+                        {t("common.delete")}
+                      </Button>
+                      <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setConfirmDelete(false)}>
+                        {t("common.cancel")}
+                      </Button>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <Button type="button" variant="outline" size="sm" disabled={busy} onClick={requestClose}>
-                {t("common.cancel")}
-              </Button>
-              <Button type="submit" size="sm" disabled={busy || !canSubmit}>
-                {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {t("permissionRules.saveRule")}
-              </Button>
-            </div>
+              }
+            />
           </div>
         </form>
       </DialogContent>
@@ -551,7 +520,7 @@ export const HostRulesSection = memo(function HostRulesSection({
         expectedEtag: rule.etag,
       });
     } catch (err) {
-      orbitActions.showToast(err instanceof Error ? err.message : String(err));
+      orbitActions.showToast(errorMessage(err));
     } finally {
       setTogglingIds((prev) => {
         const next = new Set(prev);

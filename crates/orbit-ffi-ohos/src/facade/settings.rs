@@ -1,6 +1,4 @@
-use super::{
-    OhosCoreFacade, block_on_core_rpc, parse_effort_opt, parse_mode_str, parse_provider_str,
-};
+use super::{OhosCoreFacade, parse_effort_opt, parse_mode_str, parse_provider_str};
 use orbit_client_core::HostRouteMode;
 use orbit_client_core::contract::UpdateHostConfigRequest;
 use orbit_protocol::AcpAgentSpec;
@@ -144,7 +142,7 @@ impl OhosCoreFacade {
     ) -> Result<(), String> {
         let answers: Vec<Vec<String>> =
             serde_json::from_str(answers_json).map_err(|e| e.to_string())?;
-        block_on_core_rpc(self.inner.answer_question_async(
+        self.inner.run_mobile_rpc(self.inner.answer_question_async(
             host_id,
             agent_id,
             question_request_id,

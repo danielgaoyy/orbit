@@ -1086,13 +1086,68 @@ pub(crate) fn coalesce_timeline_slice(events: &[TimelineEvent]) -> Vec<TimelineE
     coalesced
 }
 
+pub(crate) trait TimelineEventSlot: Sized {
+    fn as_event(&self) -> &TimelineEvent;
+    fn as_event_mut(&mut self) -> &mut TimelineEvent;
+    fn from_event(ev: TimelineEvent) -> Self;
+}
+
+impl TimelineEventSlot for TimelineEvent {
+    #[inline]
+    fn as_event(&self) -> &TimelineEvent {
+        self
+    }
+
+    #[inline]
+    fn as_event_mut(&mut self) -> &mut TimelineEvent {
+        self
+    }
+
+    #[inline]
+    fn from_event(ev: TimelineEvent) -> Self {
+        ev
+    }
+}
+
+impl TimelineEventSlot for std::sync::Arc<TimelineEvent> {
+    #[inline]
+    fn as_event(&self) -> &TimelineEvent {
+        self
+    }
+
+    #[inline]
+    fn as_event_mut(&mut self) -> &mut TimelineEvent {
+        std::sync::Arc::make_mut(self)
+    }
+
+    #[inline]
+    fn from_event(ev: TimelineEvent) -> Self {
+        std::sync::Arc::new(ev)
+    }
+}
+
 pub(crate) fn coalesce_or_push_timeline(
     list: &mut Vec<TimelineEvent>,
+    incoming: TimelineEvent,
+) -> usize {
+    coalesce_or_push_timeline_slot(list, incoming)
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn coalesce_or_push_timeline_arc(
+    list: &mut Vec<std::sync::Arc<TimelineEvent>>,
+    incoming: TimelineEvent,
+) -> usize {
+    coalesce_or_push_timeline_slot(list, incoming)
+}
+
+fn coalesce_or_push_timeline_slot<T: TimelineEventSlot>(
+    list: &mut Vec<T>,
     mut incoming: TimelineEvent,
 ) -> usize {
     let active_end = list
         .iter()
-        .position(is_pending_optimistic_prompt)
+        .position(|ev| is_pending_optimistic_prompt(ev.as_event()))
         .unwrap_or(list.len());
     let precedes_incoming =
         |ev: &TimelineEvent| -> bool { ev.seq > 0 && (incoming.seq == 0 || ev.seq < incoming.seq) };
@@ -1100,6 +1155,7 @@ pub(crate) fn coalesce_or_push_timeline(
     let turn_start_idx = list[..active_end]
         .iter()
         .rposition(|ev| {
+            let ev = ev.as_event();
             precedes_incoming(ev)
                 && matches!(
                     ev.payload,
@@ -1112,6 +1168,7 @@ pub(crate) fn coalesce_or_push_timeline(
     let seg_start_idx = list[..active_end]
         .iter()
         .rposition(|ev| {
+            let ev = ev.as_event();
             precedes_incoming(ev)
                 && matches!(
                     ev.payload,
@@ -1124,7 +1181,7 @@ pub(crate) fn coalesce_or_push_timeline(
         .unwrap_or(0);
 
     let seg_boundary_seq = if seg_start_idx > 0 {
-        list[seg_start_idx - 1].seq
+        list[seg_start_idx - 1].as_event().seq
     } else {
         0
     };
@@ -1139,6 +1196,7 @@ pub(crate) fn coalesce_or_push_timeline(
                 // Replace optimistic `seq == 0` UserPrompt with matching message_id first, then text
                 if !inc_mid.is_empty()
                     && let Some((idx, opt_slot)) = list.iter_mut().enumerate().find(|(_, ev)| {
+                        let ev = ev.as_event();
                         ev.seq == 0
                             && matches!(
                                 &ev.payload,
@@ -1146,29 +1204,30 @@ pub(crate) fn coalesce_or_push_timeline(
                             )
                     })
                 {
-                    *opt_slot = incoming;
+                    *opt_slot = T::from_event(incoming);
                     return idx;
                 }
                 if let Some((idx, opt_slot)) = list.iter_mut().enumerate().find(|(_, ev)| {
+                    let ev = ev.as_event();
                     ev.seq == 0
                         && matches!(
                             &ev.payload,
                             TimelinePayload::UserPrompt { text, .. } if text.trim() == inc_text.trim()
                         )
                 }) {
-                    *opt_slot = incoming;
+                    *opt_slot = T::from_event(incoming);
                     return idx;
                 }
             }
             if !inc_mid.is_empty()
                 && let Some((idx, dup_slot)) = list.iter_mut().enumerate().find(|(_, ev)| {
                     matches!(
-                        &ev.payload,
+                        &ev.as_event().payload,
                         TimelinePayload::UserPrompt { message_id, .. } if message_id == inc_mid
                     )
                 })
             {
-                *dup_slot = incoming;
+                *dup_slot = T::from_event(incoming);
                 return idx;
             }
         }
@@ -1188,13 +1247,13 @@ pub(crate) fn coalesce_or_push_timeline(
                     .rev()
                     .find(|(_, prev_ev)| {
                         matches!(
-                            &prev_ev.payload,
+                            &prev_ev.as_event().payload,
                             TimelinePayload::AssistantMessage { item_id: existing_id, .. }
                                 if existing_id == &effective_id
                         )
                     })
                 {
-                    *prev = incoming;
+                    *prev = T::from_event(incoming);
                     return seg_start_idx + rel_idx;
                 }
             } else {
@@ -1206,31 +1265,35 @@ pub(crate) fn coalesce_or_push_timeline(
                         .rev()
                         .find(|(_, prev_ev)| {
                             matches!(
-                                &prev_ev.payload,
+                                &prev_ev.as_event().payload,
                                 TimelinePayload::AssistantMessage { item_id: existing_id, .. }
                                     if strip_segment_scope(existing_id) == raw_id
                             )
                         })
                 {
                     if idx >= seg_start_idx {
-                        *prev = incoming;
-                    } else if let TimelinePayload::AssistantMessage {
-                        text: prev_text,
-                        streaming: prev_streaming,
-                        ..
-                    } = &mut prev.payload
-                    {
-                        // Cross-segment / cross-turn in-place update: preserve original slot
-                        // before any later UserPrompt/ToolCall and settle streaming cleanly.
-                        if incoming.seq == 0 || prev.seq == 0 || incoming.seq >= prev.seq {
-                            if !text.is_empty() || prev_text.is_empty() {
-                                *prev_text = std::mem::take(text);
+                        *prev = T::from_event(incoming);
+                    } else {
+                        let prev_seq = prev.as_event().seq;
+                        if incoming.seq == 0 || prev_seq == 0 || incoming.seq >= prev_seq {
+                            let prev_ev = prev.as_event_mut();
+                            if let TimelinePayload::AssistantMessage {
+                                text: prev_text,
+                                streaming: prev_streaming,
+                                ..
+                            } = &mut prev_ev.payload
+                            {
+                                // Cross-segment / cross-turn in-place update: preserve original slot
+                                // before any later UserPrompt/ToolCall and settle streaming cleanly.
+                                if !text.is_empty() || prev_text.is_empty() {
+                                    *prev_text = std::mem::take(text);
+                                }
+                                *prev_streaming = if idx < turn_start_idx {
+                                    false
+                                } else {
+                                    *streaming
+                                };
                             }
-                            *prev_streaming = if idx < turn_start_idx {
-                                false
-                            } else {
-                                *streaming
-                            };
                         }
                     }
                     return idx;
@@ -1249,13 +1312,13 @@ pub(crate) fn coalesce_or_push_timeline(
                     .rev()
                     .find(|(_, prev_ev)| {
                         matches!(
-                            &prev_ev.payload,
+                            &prev_ev.as_event().payload,
                             TimelinePayload::AssistantThinking { item_id: existing_id, .. }
                                 if existing_id == &effective_id
                         )
                     })
                 {
-                    *prev = incoming;
+                    *prev = T::from_event(incoming);
                     return seg_start_idx + rel_idx;
                 }
             } else {
@@ -1267,21 +1330,26 @@ pub(crate) fn coalesce_or_push_timeline(
                         .rev()
                         .find(|(_, prev_ev)| {
                             matches!(
-                                &prev_ev.payload,
+                                &prev_ev.as_event().payload,
                                 TimelinePayload::AssistantThinking { item_id: existing_id, .. }
                                     if strip_segment_scope(existing_id) == raw_id
                             )
                         })
                 {
                     if idx >= seg_start_idx {
-                        *prev = incoming;
-                    } else if let TimelinePayload::AssistantThinking {
-                        text: prev_text, ..
-                    } = &mut prev.payload
-                        && (incoming.seq == 0 || prev.seq == 0 || incoming.seq >= prev.seq)
-                        && (!text.is_empty() || prev_text.is_empty())
-                    {
-                        *prev_text = std::mem::take(text);
+                        *prev = T::from_event(incoming);
+                    } else {
+                        let prev_seq = prev.as_event().seq;
+                        if incoming.seq == 0 || prev_seq == 0 || incoming.seq >= prev_seq {
+                            let prev_ev = prev.as_event_mut();
+                            if let TimelinePayload::AssistantThinking {
+                                text: prev_text, ..
+                            } = &mut prev_ev.payload
+                                && (!text.is_empty() || prev_text.is_empty())
+                            {
+                                *prev_text = std::mem::take(text);
+                            }
+                        }
                     }
                     return idx;
                 }
@@ -1295,21 +1363,24 @@ pub(crate) fn coalesce_or_push_timeline(
                 .rev()
                 .find(|(_, prev_ev)| {
                     matches!(
-                        &prev_ev.payload,
+                        &prev_ev.as_event().payload,
                         TimelinePayload::ToolCall { call_id: existing_id, .. }
                             if existing_id == &target_call_id
                     )
                 })
             {
-                let preserved_ts = if prev.timestamp <= incoming.timestamp {
-                    prev.timestamp
+                let prev_ev = prev.as_event();
+                let preserved_ts = if prev_ev.timestamp <= incoming.timestamp {
+                    prev_ev.timestamp
                 } else {
                     incoming.timestamp
                 };
-                incoming.payload =
-                    orbit_protocol::merge_tool_call_payload(prev.payload.clone(), incoming.payload);
+                incoming.payload = orbit_protocol::merge_tool_call_payload(
+                    prev_ev.payload.clone(),
+                    incoming.payload,
+                );
                 incoming.timestamp = preserved_ts;
-                *prev = incoming;
+                *prev = T::from_event(incoming);
                 return turn_start_idx + rel_idx;
             }
         }
@@ -1320,17 +1391,20 @@ pub(crate) fn coalesce_or_push_timeline(
         if let Some((idx, same_seq)) = list
             .iter_mut()
             .enumerate()
-            .find(|(_, e)| e.seq == incoming.seq)
+            .find(|(_, e)| e.as_event().seq == incoming.seq)
         {
-            *same_seq = incoming;
+            *same_seq = T::from_event(incoming);
             return idx;
         }
-        if let Some(first_opt_idx) = list.iter().position(is_pending_optimistic_prompt) {
-            list.insert(first_opt_idx, incoming);
+        if let Some(first_opt_idx) = list
+            .iter()
+            .position(|ev| is_pending_optimistic_prompt(ev.as_event()))
+        {
+            list.insert(first_opt_idx, T::from_event(incoming));
             return first_opt_idx;
         }
     }
-    list.push(incoming);
+    list.push(T::from_event(incoming));
     list.len() - 1
 }
 
@@ -1353,11 +1427,12 @@ pub(crate) fn delivery_status_rank(status: AgentMessageDeliveryStatus) -> u8 {
     }
 }
 
-pub(crate) fn collect_delivery_updates(
-    events: &[TimelineEvent],
+pub(crate) fn collect_delivery_updates<E: std::borrow::Borrow<TimelineEvent>>(
+    events: &[E],
 ) -> HashMap<String, AgentMessageDeliveryFold> {
     let mut map: HashMap<String, AgentMessageDeliveryFold> = HashMap::new();
     for ev in events {
+        let ev = ev.borrow();
         match &ev.payload {
             TimelinePayload::AgentMessage {
                 message_id,
@@ -1457,10 +1532,13 @@ pub(crate) fn collect_delivery_updates(
 
 pub(crate) type ResolvedGatesMap = (HashMap<String, String>, HashMap<String, Vec<Vec<String>>>);
 
-pub(crate) fn collect_resolved_gates(events: &[TimelineEvent]) -> ResolvedGatesMap {
+pub(crate) fn collect_resolved_gates<E: std::borrow::Borrow<TimelineEvent>>(
+    events: &[E],
+) -> ResolvedGatesMap {
     let mut all_resolved_perms: HashMap<String, String> = HashMap::new();
     let mut all_resolved_questions: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     for ev in events {
+        let ev = ev.borrow();
         match &ev.payload {
             TimelinePayload::PermissionResolved {
                 request_id,
@@ -1480,6 +1558,434 @@ pub(crate) fn collect_resolved_gates(events: &[TimelineEvent]) -> ResolvedGatesM
     (all_resolved_perms, all_resolved_questions)
 }
 
+pub(crate) type SettledMarkdownKey = (String, u64, usize, u64);
+
+const SETTLED_MARKDOWN_CACHE_CAP: usize = 2048;
+const STREAMING_MARKDOWN_CACHE_CAP: usize = 64;
+
+/// Bounded LRU-evicting cache for settled (non-streaming) Markdown blocks.
+/// Keys include `(agent_id, seq, byte_len, fnv1a_64_content_hash)` so same-length in-place
+/// edits never collide with stale cached AST blocks, and overflow evicts the oldest half
+/// instead of suffering a full `.clear()` cache-cliff.
+#[derive(Default)]
+pub(crate) struct SettledMarkdownCache {
+    entries: HashMap<SettledMarkdownKey, (u64, Vec<RichBlockView>)>,
+    tick: u64,
+}
+
+impl SettledMarkdownCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn get_or_insert_with(
+        &mut self,
+        agent_id: &str,
+        seq: u64,
+        text: &str,
+        build: impl FnOnce() -> Vec<RichBlockView>,
+    ) -> Vec<RichBlockView> {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        let key = (
+            agent_id.to_string(),
+            seq,
+            text.len(),
+            crate::render::fnv1a_64(text.as_bytes()),
+        );
+        if let Some((last_used, blocks)) = self.entries.get_mut(&key) {
+            *last_used = now_tick;
+            return blocks.clone();
+        }
+        if self.entries.len() >= SETTLED_MARKDOWN_CACHE_CAP {
+            self.evict_oldest_half();
+        }
+        let blocks = build();
+        self.entries.insert(key, (now_tick, blocks.clone()));
+        blocks
+    }
+
+    fn evict_oldest_half(&mut self) {
+        let target_drop = self.entries.len() / 2;
+        if target_drop == 0 {
+            return;
+        }
+        let mut ticks: Vec<u64> = self.entries.values().map(|(t, _)| *t).collect();
+        ticks.sort_unstable();
+        if let Some(&cutoff) = ticks.get(target_drop) {
+            self.entries.retain(|_, (t, _)| *t >= cutoff);
+            // If duplicate ticks caused fewer evictions, drop arbitrarily down to cap / 2.
+            let target_keep = SETTLED_MARKDOWN_CACHE_CAP / 2;
+            while self.entries.len() > target_keep {
+                let Some(k) = self.entries.keys().next().cloned() else {
+                    break;
+                };
+                self.entries.remove(&k);
+            }
+        }
+    }
+}
+
+struct StreamingMarkdownCacheEntry {
+    full_len: usize,
+    full_hash: u64,
+    settled_len: usize,
+    settled_hash: u64,
+    settled_blocks: Vec<RichBlockView>,
+    tail_blocks: Vec<RichBlockView>,
+    last_used: u64,
+}
+
+/// Incremental streaming Markdown cache that freezes settled leading blocks (split on blank-line
+/// boundaries outside fenced code blocks, display math blocks, and multi-line HTML blocks) so
+/// each token delta only re-parses and re-highlights the active tail block in O(tail) instead of
+/// O(K²) over the full accumulated assistant reply.
+#[derive(Default)]
+pub(crate) struct StreamingMarkdownCache {
+    entries: HashMap<(String, String), StreamingMarkdownCacheEntry>,
+    tick: u64,
+    #[cfg(test)]
+    pub(crate) full_parses: usize,
+    #[cfg(test)]
+    pub(crate) incremental_tail_parses: usize,
+}
+
+impl StreamingMarkdownCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn remove(&mut self, key: &(String, String)) {
+        self.entries.remove(key);
+    }
+
+    pub(crate) fn parse_or_update(
+        &mut self,
+        key: (String, String),
+        text: &str,
+    ) -> Vec<RichBlockView> {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        let full_hash = crate::render::fnv1a_64(text.as_bytes());
+
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.last_used = now_tick;
+            if existing.full_len == text.len() && existing.full_hash == full_hash {
+                let mut out =
+                    Vec::with_capacity(existing.settled_blocks.len() + existing.tail_blocks.len());
+                out.extend(existing.settled_blocks.iter().cloned());
+                out.extend(existing.tail_blocks.iter().cloned());
+                return out;
+            }
+        }
+
+        let split = find_settled_streaming_split(text);
+        if let Some(existing) = self.entries.get_mut(&key)
+            && split > 0
+            && existing.settled_len > 0
+            && split >= existing.settled_len
+            && text.is_char_boundary(existing.settled_len)
+            && crate::render::fnv1a_64(&text.as_bytes()[..existing.settled_len])
+                == existing.settled_hash
+        {
+            if split > existing.settled_len {
+                let newly_settled = &text[existing.settled_len..split];
+                existing
+                    .settled_blocks
+                    .extend(parse_markdown_blocks(newly_settled, false));
+                existing.settled_len = split;
+                existing.settled_hash = crate::render::fnv1a_64(&text.as_bytes()[..split]);
+            }
+            let tail = &text[split..];
+            existing.tail_blocks = parse_markdown_blocks(tail, true);
+            existing.full_len = text.len();
+            existing.full_hash = full_hash;
+            existing.last_used = now_tick;
+            #[cfg(test)]
+            {
+                self.incremental_tail_parses += 1;
+            }
+            let mut out =
+                Vec::with_capacity(existing.settled_blocks.len() + existing.tail_blocks.len());
+            out.extend(existing.settled_blocks.iter().cloned());
+            out.extend(existing.tail_blocks.iter().cloned());
+            return out;
+        }
+
+        let (settled_len, settled_hash, settled_blocks, tail_blocks) = if split > 0 {
+            let prefix = &text[..split];
+            let tail = &text[split..];
+            (
+                split,
+                crate::render::fnv1a_64(prefix.as_bytes()),
+                parse_markdown_blocks(prefix, false),
+                parse_markdown_blocks(tail, true),
+            )
+        } else {
+            (0, 0, Vec::new(), parse_markdown_blocks(text, true))
+        };
+
+        #[cfg(test)]
+        {
+            self.full_parses += 1;
+        }
+
+        let mut out = Vec::with_capacity(settled_blocks.len() + tail_blocks.len());
+        out.extend(settled_blocks.iter().cloned());
+        out.extend(tail_blocks.iter().cloned());
+
+        if !self.entries.contains_key(&key) && self.entries.len() >= STREAMING_MARKDOWN_CACHE_CAP {
+            self.evict_oldest_half();
+        }
+        self.entries.insert(
+            key,
+            StreamingMarkdownCacheEntry {
+                full_len: text.len(),
+                full_hash,
+                settled_len,
+                settled_hash,
+                settled_blocks,
+                tail_blocks,
+                last_used: now_tick,
+            },
+        );
+        out
+    }
+
+    fn evict_oldest_half(&mut self) {
+        let target_drop = self.entries.len() / 2;
+        if target_drop == 0 {
+            return;
+        }
+        let mut ticks: Vec<u64> = self.entries.values().map(|e| e.last_used).collect();
+        ticks.sort_unstable();
+        if let Some(&cutoff) = ticks.get(target_drop) {
+            self.entries.retain(|_, e| e.last_used >= cutoff);
+            let target_keep = STREAMING_MARKDOWN_CACHE_CAP / 2;
+            while self.entries.len() > target_keep {
+                let Some(k) = self.entries.keys().next().cloned() else {
+                    break;
+                };
+                self.entries.remove(&k);
+            }
+        }
+    }
+}
+
+fn starts_with_markdown_list_marker(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'*' | b'+')
+        && matches!(bytes[1], b' ' | b'\t')
+    {
+        return true;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() && i < 9 && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0
+        && i + 1 < bytes.len()
+        && matches!(bytes[i], b'.' | b')')
+        && matches!(bytes[i + 1], b' ' | b'\t')
+}
+
+fn line_has_link_ref_definition(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('[') {
+        return false;
+    }
+    if let Some(close) = trimmed.find("]:") {
+        close > 1
+    } else {
+        false
+    }
+}
+
+/// Find the furthest byte offset in `markdown` where all preceding Markdown blocks are strictly
+/// settled (closed code fences, closed math blocks, closed raw HTML blocks, separated by a blank
+/// line from a new top-level non-continuation block). Returns `0` when no safe settled prefix exists.
+pub(crate) fn find_settled_streaming_split(markdown: &str) -> usize {
+    let mut open_fence: Option<(u8, usize)> = None;
+    let mut open_dollar_block = false;
+    let mut open_bracket_block = false;
+    let mut open_html_end: Option<&'static str> = None;
+
+    let mut prev_blank = false;
+    let mut candidate_split: usize = 0;
+    let mut last_safe_split: usize = 0;
+
+    let bytes = markdown.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_start = pos;
+        let line_end = match bytes[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => pos + rel + 1,
+            None => bytes.len(),
+        };
+        let raw_line = &markdown[line_start..line_end];
+        let line = raw_line.trim_end_matches(&['\r', '\n'][..]);
+        let trimmed = line.trim();
+
+        // If any link reference definition appears anywhere in the document, fall back to full
+        // parse so earlier reference links `[foo]` resolve against trailing `[foo]: url`.
+        if open_fence.is_none() && line_has_link_ref_definition(line) {
+            return 0;
+        }
+
+        if open_fence.is_none()
+            && !open_dollar_block
+            && !open_bracket_block
+            && open_html_end.is_none()
+            && prev_blank
+            && !trimmed.is_empty()
+        {
+            let starts_indented = line.starts_with(' ') || line.starts_with('\t');
+            let starts_continuation = starts_indented
+                || line.starts_with('>')
+                || line.starts_with('|')
+                || line.starts_with('[')
+                || starts_with_markdown_list_marker(line);
+            if !starts_continuation && candidate_split > 0 {
+                last_safe_split = candidate_split;
+            }
+        }
+
+        if let Some(end_tag) = open_html_end {
+            if line.to_ascii_lowercase().contains(end_tag) {
+                open_html_end = None;
+            }
+            prev_blank = false;
+            pos = line_end;
+            continue;
+        }
+
+        // Fence open / close tracking (supports ``` / ```` / ~~~ with up to 3 leading spaces)
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let after_indent = if indent <= 3 { &line[indent..] } else { "" };
+        if let Some(first_b) = after_indent.as_bytes().first().copied()
+            && (first_b == b'`' || first_b == b'~')
+        {
+            let run_len = after_indent.bytes().take_while(|&b| b == first_b).count();
+            if run_len >= 3 {
+                let rest = &after_indent[run_len..];
+                match open_fence {
+                    None => {
+                        // CommonMark: backtick fence info string cannot contain backticks
+                        if first_b == b'~' || !rest.contains('`') {
+                            open_fence = Some((first_b, run_len));
+                            prev_blank = false;
+                            pos = line_end;
+                            continue;
+                        }
+                    }
+                    Some((ch, open_len))
+                        if ch == first_b && run_len >= open_len && rest.trim().is_empty() =>
+                    {
+                        open_fence = None;
+                        prev_blank = false;
+                        pos = line_end;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if open_fence.is_some() {
+            prev_blank = false;
+            pos = line_end;
+            continue;
+        }
+
+        // Display math tracking (`$$` / `\[...\]`) matching `render::heal_streaming_fences`
+        if open_dollar_block {
+            if trimmed == "$$" || trimmed.ends_with("$$") {
+                open_dollar_block = false;
+            }
+            prev_blank = false;
+            pos = line_end;
+            continue;
+        }
+        if open_bracket_block {
+            if trimmed.contains("\\]") {
+                open_bracket_block = false;
+            }
+            prev_blank = false;
+            pos = line_end;
+            continue;
+        }
+
+        if trimmed == "$$" {
+            open_dollar_block = true;
+            prev_blank = false;
+            pos = line_end;
+            continue;
+        } else if let Some(rest) = trimmed.strip_prefix("$$")
+            && !rest.contains("$$")
+        {
+            open_dollar_block = true;
+            prev_blank = false;
+            pos = line_end;
+            continue;
+        } else if let Some(rest) = trimmed.strip_prefix("\\[")
+            && !rest.contains("\\]")
+        {
+            open_bracket_block = true;
+            prev_blank = false;
+            pos = line_end;
+            continue;
+        }
+
+        // Multi-line HTML block types 1 & 2 that can span blank lines
+        if trimmed.starts_with('<') {
+            let lower = trimmed.to_ascii_lowercase();
+            let end_marker = if lower.starts_with("<!--") {
+                Some("-->")
+            } else if lower.starts_with("<pre") {
+                Some("</pre>")
+            } else if lower.starts_with("<script") {
+                Some("</script>")
+            } else if lower.starts_with("<style") {
+                Some("</style>")
+            } else if lower.starts_with("<textarea") {
+                Some("</textarea>")
+            } else {
+                None
+            };
+            if let Some(end_tag) = end_marker
+                && !lower.contains(end_tag)
+            {
+                open_html_end = Some(end_tag);
+                prev_blank = false;
+                pos = line_end;
+                continue;
+            }
+        }
+
+        if trimmed.is_empty() {
+            prev_blank = true;
+            candidate_split = line_end;
+        } else {
+            prev_blank = false;
+        }
+
+        pos = line_end;
+    }
+
+    last_safe_split
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_timeline_event_view(
     agent_id: &str,
@@ -1489,8 +1995,8 @@ pub(crate) fn render_timeline_event_view(
     all_resolved_questions: &HashMap<String, Vec<Vec<String>>>,
     delivery_updates: &HashMap<String, AgentMessageDeliveryFold>,
     highlight_diff: bool,
-    markdown_cache: &mut HashMap<(String, u64, usize), Vec<RichBlockView>>,
-    streaming_markdown_cache: &mut HashMap<(String, String), (usize, Vec<RichBlockView>)>,
+    markdown_cache: &mut SettledMarkdownCache,
+    streaming_markdown_cache: &mut StreamingMarkdownCache,
 ) -> Option<TimelineItemView> {
     let ts_ms = Some(ev.timestamp.timestamp_millis());
     let turn_id = ev
@@ -1517,16 +2023,9 @@ pub(crate) fn render_timeline_event_view(
             let (display_text, slash_directive, inferred_badges) =
                 crate::stage::clean_user_prompt_presentation_with_badges(text, badges);
             let parse_src = cleaned_for_blocks.as_deref().unwrap_or(text.as_str());
-            let key = (agent_id.to_string(), ev.seq, parse_src.len());
-            if markdown_cache.len() > 2048 {
-                markdown_cache.clear();
-            }
-            let blocks = markdown_cache
-                .entry(key)
-                .or_insert_with(|| {
-                    crate::render::parse_markdown_blocks_with_math(parse_src, false, false)
-                })
-                .clone();
+            let blocks = markdown_cache.get_or_insert_with(agent_id, ev.seq, parse_src, || {
+                crate::render::parse_markdown_blocks_with_math(parse_src, false, false)
+            });
             Some(TimelineItemView::UserPrompt {
                 seq: ev.seq,
                 turn_id,
@@ -1571,19 +2070,7 @@ pub(crate) fn render_timeline_event_view(
                         item_id.clone()
                     },
                 );
-                let blocks = match streaming_markdown_cache.get(&slot_key) {
-                    Some((cached_len, cached_blocks)) if *cached_len == text.len() => {
-                        cached_blocks.clone()
-                    }
-                    _ => {
-                        let parsed = parse_markdown_blocks(text, true);
-                        if streaming_markdown_cache.len() > 64 {
-                            streaming_markdown_cache.clear();
-                        }
-                        streaming_markdown_cache.insert(slot_key, (text.len(), parsed.clone()));
-                        parsed
-                    }
-                };
+                let blocks = streaming_markdown_cache.parse_or_update(slot_key, text);
                 Some(TimelineItemView::AssistantMessage {
                     seq: ev.seq,
                     turn_id,
@@ -1597,14 +2084,9 @@ pub(crate) fn render_timeline_event_view(
                 if !item_id.is_empty() {
                     streaming_markdown_cache.remove(&(agent_id.to_string(), item_id.clone()));
                 }
-                let key = (agent_id.to_string(), ev.seq, text.len());
-                if markdown_cache.len() > 2048 {
-                    markdown_cache.clear();
-                }
-                let blocks = markdown_cache
-                    .entry(key)
-                    .or_insert_with(|| parse_markdown_blocks(text, false))
-                    .clone();
+                let blocks = markdown_cache.get_or_insert_with(agent_id, ev.seq, text, || {
+                    parse_markdown_blocks(text, false)
+                });
                 Some(TimelineItemView::AssistantMessage {
                     seq: ev.seq,
                     turn_id,
@@ -1708,16 +2190,9 @@ pub(crate) fn render_timeline_event_view(
                 None
             };
             let parse_src = cleaned_for_blocks.as_deref().unwrap_or(text.as_str());
-            let key = (agent_id.to_string(), ev.seq, parse_src.len());
-            if markdown_cache.len() > 2048 {
-                markdown_cache.clear();
-            }
-            let blocks = markdown_cache
-                .entry(key)
-                .or_insert_with(|| {
-                    crate::render::parse_markdown_blocks_with_math(parse_src, false, false)
-                })
-                .clone();
+            let blocks = markdown_cache.get_or_insert_with(agent_id, ev.seq, parse_src, || {
+                crate::render::parse_markdown_blocks_with_math(parse_src, false, false)
+            });
             let folded = delivery_updates.get(message_id);
             let resolved_status = match (delivery_status, folded.and_then(|f| f.delivery_status)) {
                 (Some(a), Some(b)) => {
@@ -2208,8 +2683,8 @@ pub fn project_timeline_items(
     let events = coalesce_timeline_slice(events);
     let (permissions, questions) = collect_resolved_gates(&events);
     let delivery = collect_delivery_updates(&events);
-    let mut markdown = HashMap::new();
-    let mut streaming = HashMap::new();
+    let mut markdown = SettledMarkdownCache::new();
+    let mut streaming = StreamingMarkdownCache::new();
     events
         .iter()
         .filter_map(|ev| {
@@ -2902,5 +3377,86 @@ mod tests {
                 goals: 0,
             })
         );
+    }
+
+    #[test]
+    fn settled_markdown_cache_content_hash_prevents_same_length_collision_and_evicts_half() {
+        let mut cache = SettledMarkdownCache::new();
+        let blocks_a = cache.get_or_insert_with("ag_1", 7, "hello world", || {
+            crate::render::parse_markdown_blocks("hello world", false)
+        });
+        // Same `(agent_id, seq, len)` with mutated text MUST NOT collide and serve stale AST!
+        let blocks_b = cache.get_or_insert_with("ag_1", 7, "HELLO_WORLD", || {
+            crate::render::parse_markdown_blocks("HELLO_WORLD", false)
+        });
+        assert_ne!(
+            blocks_a, blocks_b,
+            "same-length in-place edit at same (agent_id, seq) must not hit stale markdown cache"
+        );
+        assert_eq!(
+            blocks_b,
+            crate::render::parse_markdown_blocks("HELLO_WORLD", false)
+        );
+
+        // Overflowing SETTLED_MARKDOWN_CACHE_CAP must evict oldest half, NEVER `.clear()` to 0.
+        for i in 0..(SETTLED_MARKDOWN_CACHE_CAP + 50) {
+            let text = format!("settled paragraph #{i}");
+            let _ = cache.get_or_insert_with("ag_cap", i as u64, &text, || {
+                crate::render::parse_markdown_blocks(&text, false)
+            });
+        }
+        assert!(
+            cache.len() <= SETTLED_MARKDOWN_CACHE_CAP,
+            "settled cache exceeded cap: {}",
+            cache.len()
+        );
+        assert!(
+            cache.len() >= SETTLED_MARKDOWN_CACHE_CAP / 2,
+            "settled cache should evict half rather than clearing all entries (len={})",
+            cache.len()
+        );
+    }
+
+    #[test]
+    fn streaming_markdown_cache_incremental_prefix_matches_full_parse_and_bounds_cap() {
+        let mut cache = StreamingMarkdownCache::new();
+        let full_doc = concat!(
+            "# Streaming Heading\n\n",
+            "First settled paragraph with `inline_code` and **bold**.\n\n",
+            "```rust\nfn demo(x: i32) -> i32 {\n    x + 1\n}\n```\n\n",
+            "$$\nE = mc^2\n$$\n\n",
+            "- bullet one\n- bullet two\n\n",
+            "Final streaming tail paragraph still growing..."
+        );
+
+        // Feed incremental token slices across paragraph, fence, math, and list boundaries.
+        let mut prefix = String::new();
+        let stream_key = ("ag_stream".to_string(), "msg_42".to_string());
+        for chunk in full_doc.as_bytes().chunks(13) {
+            let piece = std::str::from_utf8(chunk).expect("ascii test doc");
+            prefix.push_str(piece);
+            let cached_blocks = cache.parse_or_update(stream_key.clone(), &prefix);
+            let fresh_blocks = crate::render::parse_markdown_blocks(&prefix, true);
+            assert_eq!(
+                cached_blocks,
+                fresh_blocks,
+                "incremental streaming parse diverged from full parse at prefix len {}",
+                prefix.len()
+            );
+        }
+        assert!(
+            cache.incremental_tail_parses > 0,
+            "multi-block streaming must hit incremental tail parse fast path"
+        );
+
+        // Verify bounded eviction above STREAMING_MARKDOWN_CACHE_CAP without clearing to 0.
+        for i in 0..(STREAMING_MARKDOWN_CACHE_CAP + 20) {
+            let _ = cache.parse_or_update(
+                (format!("ag_{i}"), format!("msg_{i}")),
+                &format!("para {i}\n\ntail {i}"),
+            );
+        }
+        assert!(cache.len() <= STREAMING_MARKDOWN_CACHE_CAP);
+        assert!(cache.len() >= STREAMING_MARKDOWN_CACHE_CAP / 2);
     }
 }

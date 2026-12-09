@@ -1,6 +1,4 @@
-use super::{
-    OhosCoreFacade, block_on_core_rpc, parse_effort_opt, parse_mode_str, parse_provider_str,
-};
+use super::{OhosCoreFacade, parse_effort_opt, parse_mode_str, parse_provider_str};
 use crate::dto::{OhosCreateSchedulePayload, OhosUpdateSchedulePayload};
 use orbit_client_core::contract::{
     CancelWorkflowRunRequest, ControlGoalRunRequest, StopMonitorWatchRequest, UpdateGoalRunRequest,
@@ -99,11 +97,13 @@ impl OhosCoreFacade {
         agent_id: Option<String>,
         include_resolved: bool,
     ) -> Result<String, String> {
-        let timers = block_on_core_rpc(self.inner.list_conditional_timers_on_host(
-            host_id,
-            agent_id,
-            include_resolved,
-        ))?;
+        let timers = self
+            .inner
+            .run_mobile_rpc(self.inner.list_conditional_timers_on_host(
+                host_id,
+                agent_id,
+                include_resolved,
+            ))?;
         serde_json::to_string(&timers).map_err(|e| e.to_string())
     }
 
@@ -112,7 +112,7 @@ impl OhosCoreFacade {
         host_id: &str,
         timer_id: &str,
     ) -> Result<String, String> {
-        let record = block_on_core_rpc(
+        let record = self.inner.run_mobile_rpc(
             self.inner
                 .cancel_conditional_timer_on_host(host_id, timer_id),
         )?;
@@ -124,7 +124,7 @@ impl OhosCoreFacade {
         host_id: &str,
         timer_id: &str,
     ) -> Result<String, String> {
-        let record = block_on_core_rpc(
+        let record = self.inner.run_mobile_rpc(
             self.inner
                 .fire_conditional_timer_now_on_host(host_id, timer_id),
         )?;
@@ -136,21 +136,27 @@ impl OhosCoreFacade {
         host_id: &str,
         agent_id: Option<String>,
     ) -> Result<String, String> {
-        let goals = block_on_core_rpc(self.inner.list_goal_runs_on_host(host_id, agent_id))?;
+        let goals = self
+            .inner
+            .run_mobile_rpc(self.inner.list_goal_runs_on_host(host_id, agent_id))?;
         serde_json::to_string(&goals).map_err(|e| e.to_string())
     }
 
     pub fn control_goal_run_json(&self, req_json: &str) -> Result<String, String> {
         let req: ControlGoalRunRequest = serde_json::from_str(req_json)
             .map_err(|e| format!("invalid ControlGoalRunRequest: {e}"))?;
-        let record = block_on_core_rpc(self.inner.control_goal_run_on_host(req))?;
+        let record = self
+            .inner
+            .run_mobile_rpc(self.inner.control_goal_run_on_host(req))?;
         serde_json::to_string(&record).map_err(|e| e.to_string())
     }
 
     pub fn update_goal_run_json(&self, req_json: &str) -> Result<String, String> {
         let req: UpdateGoalRunRequest = serde_json::from_str(req_json)
             .map_err(|e| format!("invalid UpdateGoalRunRequest: {e}"))?;
-        let record = block_on_core_rpc(self.inner.update_goal_run_on_host(req))?;
+        let record = self
+            .inner
+            .run_mobile_rpc(self.inner.update_goal_run_on_host(req))?;
         serde_json::to_string(&record).map_err(|e| e.to_string())
     }
 
@@ -159,15 +165,18 @@ impl OhosCoreFacade {
         host_id: &str,
         agent_id: Option<String>,
     ) -> Result<String, String> {
-        let monitors =
-            block_on_core_rpc(self.inner.list_monitor_watches_on_host(host_id, agent_id))?;
+        let monitors = self
+            .inner
+            .run_mobile_rpc(self.inner.list_monitor_watches_on_host(host_id, agent_id))?;
         serde_json::to_string(&monitors).map_err(|e| e.to_string())
     }
 
     pub fn stop_monitor_watch_json(&self, req_json: &str) -> Result<String, String> {
         let req: StopMonitorWatchRequest = serde_json::from_str(req_json)
             .map_err(|e| format!("invalid StopMonitorWatchRequest: {e}"))?;
-        let record = block_on_core_rpc(self.inner.stop_monitor_watch_on_host(req))?;
+        let record = self
+            .inner
+            .run_mobile_rpc(self.inner.stop_monitor_watch_on_host(req))?;
         serde_json::to_string(&record).map_err(|e| e.to_string())
     }
 
@@ -176,7 +185,7 @@ impl OhosCoreFacade {
         host_id: &str,
         include_completed: bool,
     ) -> Result<String, String> {
-        let runs = block_on_core_rpc(
+        let runs = self.inner.run_mobile_rpc(
             self.inner
                 .list_workflow_runs_on_host(host_id, include_completed),
         )?;
@@ -186,7 +195,9 @@ impl OhosCoreFacade {
     pub fn cancel_workflow_run_json(&self, req_json: &str) -> Result<String, String> {
         let req: CancelWorkflowRunRequest = serde_json::from_str(req_json)
             .map_err(|e| format!("invalid CancelWorkflowRunRequest: {e}"))?;
-        let run = block_on_core_rpc(self.inner.cancel_workflow_run_on_host(req))?;
+        let run = self
+            .inner
+            .run_mobile_rpc(self.inner.cancel_workflow_run_on_host(req))?;
         serde_json::to_string(&run).map_err(|e| e.to_string())
     }
 

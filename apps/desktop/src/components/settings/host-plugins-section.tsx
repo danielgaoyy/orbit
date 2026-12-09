@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -14,12 +14,14 @@ import {
 import { PluginSlotCard } from "@/components/plugins/plugin-ui-renderer";
 import {
   SettingCard,
-  SettingGroupLabel,
-  SettingRow,
   SettingDrawer,
+  SettingGroupLabel,
   SettingResourceRow,
+  SettingRow,
   ToggleSwitch,
+  errorMessage,
   useHostIsOnline,
+  useHostScopedResource,
 } from "@/components/settings/settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -74,7 +76,7 @@ const InstallPluginDrawer = memo(function InstallPluginDrawer({
       await onInstalled(installed.manifest.id);
       notifyPluginsChanged(hostId);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       onError(msg);
       orbitActions.showToast(msg);
     } finally {
@@ -147,9 +149,19 @@ export const HostPluginsSection = memo(function HostPluginsSection({
   );
   const effectiveCwd = selectedCwd && selectedCwd !== "~" ? selectedCwd : null;
 
-  const [plugins, setPlugins] = useState<InstalledPluginView[]>([]);
-  const [loading, setLoading] = useState(() => isOnline);
-  const [error, setError] = useState<string | null>(null);
+  const {
+    data: plugins,
+    setData: setPlugins,
+    loading,
+    error,
+    setError,
+    reload: loadPlugins,
+  } = useHostScopedResource<InstalledPluginView[]>({
+    scopeKey: hostId,
+    enabled: isOnline,
+    initialData: [],
+    fetcher: () => orbitIpc.listPlugins(hostId),
+  });
   const [installOpen, setInstallOpen] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -157,27 +169,6 @@ export const HostPluginsSection = memo(function HostPluginsSection({
   const [previewPluginIds, setPreviewPluginIds] = useState<Record<string, boolean>>({});
   const [opOutputByKey, setOpOutputByKey] = useState<Record<string, string>>({});
   const [runningOpKey, setRunningOpKey] = useState<string | null>(null);
-
-  const loadPlugins = useCallback(async () => {
-    if (!isOnline) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      const list = await orbitIpc.listPlugins(hostId);
-      setPlugins(list);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [hostId, isOnline]);
-
-  useEffect(() => {
-    void loadPlugins();
-  }, [loadPlugins]);
 
   const handleInstalled = useCallback(
     async (pluginId: string) => {
@@ -203,7 +194,7 @@ export const HostPluginsSection = memo(function HostPluginsSection({
         setPlugins((prev) =>
           prev.map((p) => (p.manifest.id === id ? { ...p, enabled: prevEnabled } : p)),
         );
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorMessage(err);
         setError(msg);
         orbitActions.showToast(msg);
       }
@@ -234,7 +225,7 @@ export const HostPluginsSection = memo(function HostPluginsSection({
           [key]: typeof res === "string" ? res : JSON.stringify(res, null, 2),
         }));
       } catch (err) {
-        orbitActions.showToast(err instanceof Error ? err.message : String(err));
+        orbitActions.showToast(errorMessage(err));
       } finally {
         setRunningOpKey(null);
       }

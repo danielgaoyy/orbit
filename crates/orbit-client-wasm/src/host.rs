@@ -1,4 +1,7 @@
 //! One host's in-memory replica. JS owns the socket and encrypted IndexedDB transactions.
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use orbit_client_core::{catalog, contract, personal_agent, stage, subagents, viewmodel::*};
@@ -34,6 +37,12 @@ impl Timeline {
     }
 }
 
+struct CachedStage {
+    revision: u64,
+    stage: stage::AgentStageView,
+    active_turn_key: Option<String>,
+}
+
 #[wasm_bindgen]
 pub struct WasmHost {
     detail: HostDetailView,
@@ -41,6 +50,9 @@ pub struct WasmHost {
     git_statuses: HashMap<String, orbit_protocol::GitStatusSnapshot>,
     git_diffs: HashMap<(String, Option<String>), String>,
     synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
+    stage_cache: RefCell<HashMap<String, CachedStage>>,
+    #[cfg(test)]
+    projection_count: Cell<usize>,
 }
 
 #[wasm_bindgen]
@@ -69,6 +81,9 @@ impl WasmHost {
             git_statuses: HashMap::new(),
             git_diffs: HashMap::new(),
             synced_composer_drafts: HashMap::new(),
+            stage_cache: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            projection_count: Cell::new(0),
         })
     }
 
@@ -112,15 +127,66 @@ impl WasmHost {
 
     /// Returns the affected conversation, an empty string for host metadata, or null for a pure RPC response.
     pub fn receive(&mut self, json: &str) -> Result<Option<String>, JsError> {
+        self.receive_wire(json).map_err(error)
+    }
+
+    pub fn cursor(&self, agent: &str) -> f64 {
+        self.timelines
+            .get(agent)
+            .and_then(|t| t.events.last_key_value())
+            .map_or(0., |(seq, _)| *seq as f64)
+    }
+    pub fn events(&self, agent: &str) -> Result<JsValue, JsError> {
+        js(&self.event_list(agent))
+    }
+    pub fn stage(&self, agent_id: &str) -> Result<JsValue, JsError> {
+        self.ensure_cached_stage(agent_id);
+        let cache = self.stage_cache.borrow();
+        if let Some(entry) = cache.get(agent_id) {
+            js(&entry.stage)
+        } else {
+            drop(cache);
+            js(&self.project_stage(agent_id))
+        }
+    }
+
+    pub fn stage_delta(
+        &self,
+        agent: &str,
+        since_revision: f64,
+        tail_limit: Option<u32>,
+    ) -> Result<JsValue, JsError> {
+        js(&self.compute_stage_delta(agent, since_revision, tail_limit))
+    }
+
+    pub fn timeline(&self, agent_id: &str) -> Result<JsValue, JsError> {
+        let agent = self.detail.agents.iter().find(|a| a.agent_id == agent_id);
+        let items =
+            project_timeline_items(&self.event_list(agent_id), agent.map(|a| a.cwd.as_str()));
+        js(
+            &serde_json::json!({"host_id":self.detail.host.host_id,"agent":agent,"items":items,"revision":self.detail.revision}),
+        )
+    }
+    pub fn oldest(&self, agent: &str) -> f64 {
+        self.timelines
+            .get(agent)
+            .filter(|t| t.older)
+            .and_then(|t| t.events.first_key_value())
+            .map_or(0., |(seq, _)| *seq as f64)
+    }
+}
+
+impl WasmHost {
+    fn receive_wire(&mut self, json: &str) -> Result<Option<String>, String> {
         use WireMessage::*;
-        let wire = serde_json::from_str(json).map_err(error)?;
+        let wire = serde_json::from_str(json).map_err(|e| e.to_string())?;
         let h = &mut self.detail;
         let mut changed = String::new();
         match wire {
             Welcome { host } => {
                 if host.host_id != h.host.host_id || host.public_key_b64 != h.host.daemon_pubkey_b64
                 {
-                    return Err(error("paired host identity mismatch"));
+                    return Err("paired host identity mismatch".to_string());
                 }
                 h.host.daemon_version = Some(host.daemon_version);
                 h.host.daemon_protocol_version = Some(host.protocol_version);
@@ -159,17 +225,22 @@ impl WasmHost {
                 h.agents.retain(|a| a.agent_id != agent_id);
                 h.provider_subagents.remove(&agent_id);
                 h.conditional_timers.retain(|t| t.agent_id != agent_id);
+                h.pending_permissions.retain(|p| p.agent_id != agent_id);
+                h.goal_runs.retain(|g| g.agent_id != agent_id);
+                h.qa_verdicts_by_agent.remove(&agent_id);
+                h.active_failovers.retain(|f| f.agent_id != agent_id);
                 self.timelines.remove(&agent_id);
+                self.stage_cache.borrow_mut().remove(&agent_id);
             }
             WorkspacesSnapshot { workspaces, .. } => h.workspaces = workspaces,
             WorkspaceCreated { workspace, .. } | WorkspaceUpdated { workspace } => {
                 h.workspaces
                     .retain(|w| w.workspace_id != workspace.workspace_id);
-                h.workspaces.push(workspace);
+                h.workspaces.push(*workspace);
             }
             DiscoveredProjectsSnapshot { projects, .. } => h.discovered_projects = projects,
             GitStatusResponse { status, .. } => {
-                self.git_statuses.insert(status.cwd.clone(), status);
+                self.git_statuses.insert(status.cwd.clone(), *status);
                 return Ok(None);
             }
             GitDiffResponse {
@@ -195,7 +266,7 @@ impl WasmHost {
                     if draft.text.is_empty() && draft.config.is_none() {
                         self.synced_composer_drafts.remove(&scope);
                     } else {
-                        self.synced_composer_drafts.insert(scope.clone(), draft);
+                        self.synced_composer_drafts.insert(scope.clone(), *draft);
                     }
                     return Ok(Some(format!("draft:{scope}")));
                 }
@@ -216,9 +287,9 @@ impl WasmHost {
                     .iter_mut()
                     .find(|existing| existing.timer_id == timer.timer_id)
                 {
-                    *slot = timer;
+                    *slot = *timer;
                 } else {
-                    h.conditional_timers.insert(0, timer);
+                    h.conditional_timers.insert(0, *timer);
                 }
             }
             ProviderSubagentsSnapshot {
@@ -237,9 +308,9 @@ impl WasmHost {
                     .iter_mut()
                     .find(|existing| existing.subagent_id == subagent.subagent_id)
                 {
-                    *slot = subagent;
+                    *slot = *subagent;
                 } else {
-                    list.push(subagent);
+                    list.push(*subagent);
                 }
             }
             GoalRunsSnapshot { goals, .. } => h.goal_runs = goals,
@@ -249,9 +320,9 @@ impl WasmHost {
                     .iter_mut()
                     .find(|existing| existing.goal_id == goal.goal_id)
                 {
-                    *slot = goal;
+                    *slot = *goal;
                 } else {
-                    h.goal_runs.insert(0, goal);
+                    h.goal_runs.insert(0, *goal);
                 }
             }
             TaskRoutingPolicySnapshot {
@@ -270,7 +341,7 @@ impl WasmHost {
                 agent_id, verdict, ..
             } => {
                 if let Some(v) = verdict {
-                    h.qa_verdicts_by_agent.insert(agent_id, v);
+                    h.qa_verdicts_by_agent.insert(agent_id, *v);
                 } else {
                     h.qa_verdicts_by_agent.remove(&agent_id);
                 }
@@ -290,13 +361,13 @@ impl WasmHost {
             AccountSlotCreated { slot, .. } => {
                 h.account_slots
                     .retain(|s| !(s.provider == slot.provider && s.slot_id == slot.slot_id));
-                h.account_slots.push(slot);
+                h.account_slots.push(*slot);
             }
             ConversationAccountSwitched { state: fstate, .. }
             | ConversationFailoverUpdated { state: fstate, .. } => {
                 h.active_failovers.retain(|f| f.agent_id != fstate.agent_id);
                 if fstate.status != orbit_protocol::ConversationFailoverStatus::Idle {
-                    h.active_failovers.push(fstate);
+                    h.active_failovers.push(*fstate);
                 }
             }
             DirectoryEntriesResponse {
@@ -321,7 +392,7 @@ impl WasmHost {
                 self.timelines
                     .entry(changed.clone())
                     .or_default()
-                    .insert(event);
+                    .insert(*event);
             }
             TimelineCatchup {
                 agent_id,
@@ -331,13 +402,31 @@ impl WasmHost {
                 ..
             } => {
                 let timeline = self.timelines.entry(agent_id.clone()).or_default();
+                let prev_epoch = timeline.epoch;
+                let prev_first_seq = timeline.events.first_key_value().map(|(seq, _)| *seq);
+                let mut min_incoming_seq: Option<u64> = None;
                 for event in events {
+                    let event_seq = event.seq;
+                    let event_epoch = event.epoch;
+                    if event_epoch > timeline.epoch {
+                        min_incoming_seq = None;
+                    }
                     timeline.insert(event);
+                    if event_epoch >= timeline.epoch && event_seq > 0 {
+                        min_incoming_seq =
+                            Some(min_incoming_seq.map_or(event_seq, |min_s| min_s.min(event_seq)));
+                    }
                 }
                 if !outline_prompts.is_empty() {
                     timeline.outline = outline_prompts;
                 }
-                timeline.older |= has_older_history;
+                let epoch_reset = timeline.epoch != prev_epoch;
+                let covers_oldest_or_empty = prev_first_seq.is_none()
+                    || min_incoming_seq
+                        .is_some_and(|min_seq| prev_first_seq.is_none_or(|first| min_seq <= first));
+                if has_older_history || epoch_reset || covers_oldest_or_empty {
+                    timeline.older = has_older_history;
+                }
                 changed = agent_id;
             }
             TimelineHistoryPage {
@@ -374,87 +463,168 @@ impl WasmHost {
         Ok(Some(changed))
     }
 
-    pub fn cursor(&self, agent: &str) -> f64 {
-        self.timelines
-            .get(agent)
-            .and_then(|t| t.events.last_key_value())
-            .map_or(0., |(seq, _)| *seq as f64)
-    }
-    pub fn events(&self, agent: &str) -> Result<JsValue, JsError> {
-        js(&self.event_list(agent))
-    }
-    pub fn stage(&self, agent_id: &str) -> Result<JsValue, JsError> {
-        js(&self.project_stage(agent_id))
-    }
-
-    pub fn stage_delta(
-        &self,
-        agent: &str,
-        since_revision: f64,
-        tail_limit: Option<u32>,
-    ) -> Result<JsValue, JsError> {
-        let stage = self.project_stage(agent);
-        let count = stage.turns.len() as u32;
-        let current = since_revision == stage.revision as f64 && since_revision != 0.0;
-        let start = if current {
-            count
-        } else {
-            count.saturating_sub(tail_limit.filter(|n| *n > 0).unwrap_or(count))
-        };
-        let oldest = self
-            .timelines
-            .get(agent)
-            .and_then(|t| t.events.first_key_value())
-            .map_or(0, |(seq, _)| *seq);
+    fn ensure_cached_stage(&self, agent_id: &str) {
+        let rev = self.detail.revision;
+        if self
+            .stage_cache
+            .borrow()
+            .get(agent_id)
+            .is_some_and(|entry| entry.revision == rev)
+        {
+            return;
+        }
+        let stage = self.project_stage(agent_id);
         let active_turn_key = stage::resolve_active_turn_key(
             &stage.turns,
             stage.agent.as_ref(),
             &stage.pending_permissions,
             &stage.pending_questions,
         );
-        js(&stage::AgentStageDeltaView {
-            revision: stage.revision,
-            host_id: stage.host_id,
-            agent: stage.agent,
-            replace_from_turn_index: start,
-            window_start_turn_index: start,
-            changed_turns: stage.turns.into_iter().skip(start as usize).collect(),
-            total_turn_count: count,
-            pending_permissions: stage.pending_permissions,
-            pending_questions: stage.pending_questions,
-            pending_plan_approval: stage.pending_plan_approval,
-            session_turn_diffs: stage.session_turn_diffs,
-            insights: stage.insights,
-            latest_seq: stage.latest_seq,
-            reset: !current,
-            aux_revision: stage.revision,
-            aux_unchanged: false,
-            has_older_turns: start > 0 && !current,
-            has_older_history: self.oldest(agent) > 0.,
-            oldest_loaded_seq: oldest,
-            active_turn_key,
-        })
+        let mut cache = self.stage_cache.borrow_mut();
+        if cache.len() >= 32 && !cache.contains_key(agent_id) {
+            cache.retain(|_, entry| entry.revision == rev);
+        }
+        cache.insert(
+            agent_id.to_string(),
+            CachedStage {
+                revision: rev,
+                stage,
+                active_turn_key,
+            },
+        );
     }
 
-    pub fn timeline(&self, agent_id: &str) -> Result<JsValue, JsError> {
-        let agent = self.detail.agents.iter().find(|a| a.agent_id == agent_id);
-        let items =
-            project_timeline_items(&self.event_list(agent_id), agent.map(|a| a.cwd.as_str()));
-        js(
-            &serde_json::json!({"host_id":self.detail.host.host_id,"agent":agent,"items":items,"revision":self.detail.revision}),
-        )
-    }
-    pub fn oldest(&self, agent: &str) -> f64 {
-        self.timelines
+    fn compute_stage_delta(
+        &self,
+        agent: &str,
+        since_revision: f64,
+        tail_limit: Option<u32>,
+    ) -> stage::AgentStageDeltaView {
+        let rev = self.detail.revision;
+        let oldest = self
+            .timelines
             .get(agent)
-            .filter(|t| t.older)
             .and_then(|t| t.events.first_key_value())
-            .map_or(0., |(seq, _)| *seq as f64)
-    }
-}
+            .map_or(0, |(seq, _)| *seq);
+        let current = since_revision == rev as f64 && since_revision != 0.0;
+        if current {
+            let cached_meta = self.stage_cache.borrow().get(agent).and_then(|entry| {
+                (entry.revision == rev).then(|| {
+                    (
+                        entry.stage.turns.len() as u32,
+                        entry.stage.latest_seq,
+                        entry.active_turn_key.clone(),
+                    )
+                })
+            });
+            let (count, latest_seq, active_turn_key) = if let Some(meta) = cached_meta {
+                meta
+            } else if self
+                .timelines
+                .get(agent)
+                .is_none_or(|timeline| timeline.events.is_empty())
+            {
+                (0, 0, None)
+            } else {
+                self.ensure_cached_stage(agent);
+                self.stage_cache
+                    .borrow()
+                    .get(agent)
+                    .map(|entry| {
+                        (
+                            entry.stage.turns.len() as u32,
+                            entry.stage.latest_seq,
+                            entry.active_turn_key.clone(),
+                        )
+                    })
+                    .unwrap_or((0, self.cursor(agent) as u64, None))
+            };
+            return stage::AgentStageDeltaView {
+                revision: rev,
+                host_id: self.detail.host.host_id.clone(),
+                agent: self
+                    .detail
+                    .agents
+                    .iter()
+                    .find(|a| a.agent_id == agent)
+                    .cloned(),
+                replace_from_turn_index: count,
+                window_start_turn_index: count,
+                changed_turns: Vec::new(),
+                total_turn_count: count,
+                pending_permissions: Vec::new(),
+                pending_questions: Vec::new(),
+                pending_plan_approval: None,
+                session_turn_diffs: Vec::new(),
+                insights: Default::default(),
+                latest_seq,
+                reset: false,
+                aux_revision: rev,
+                aux_unchanged: true,
+                has_older_turns: false,
+                has_older_history: self.oldest(agent) > 0.,
+                oldest_loaded_seq: oldest,
+                active_turn_key,
+            };
+        }
 
-impl WasmHost {
+        self.ensure_cached_stage(agent);
+        let cache = self.stage_cache.borrow();
+        if let Some(entry) = cache.get(agent) {
+            let stage = &entry.stage;
+            let count = stage.turns.len() as u32;
+            let start = count.saturating_sub(tail_limit.filter(|n| *n > 0).unwrap_or(count));
+            stage::AgentStageDeltaView {
+                revision: stage.revision,
+                host_id: stage.host_id.clone(),
+                agent: stage.agent.clone(),
+                replace_from_turn_index: start,
+                window_start_turn_index: start,
+                changed_turns: stage.turns[start as usize..].to_vec(),
+                total_turn_count: count,
+                pending_permissions: stage.pending_permissions.clone(),
+                pending_questions: stage.pending_questions.clone(),
+                pending_plan_approval: stage.pending_plan_approval.clone(),
+                session_turn_diffs: stage.session_turn_diffs.clone(),
+                insights: stage.insights.clone(),
+                latest_seq: stage.latest_seq,
+                reset: true,
+                aux_revision: stage.revision,
+                aux_unchanged: false,
+                has_older_turns: start > 0,
+                has_older_history: self.oldest(agent) > 0.,
+                oldest_loaded_seq: oldest,
+                active_turn_key: entry.active_turn_key.clone(),
+            }
+        } else {
+            stage::AgentStageDeltaView {
+                revision: rev,
+                host_id: self.detail.host.host_id.clone(),
+                agent: None,
+                replace_from_turn_index: 0,
+                window_start_turn_index: 0,
+                changed_turns: Vec::new(),
+                total_turn_count: 0,
+                pending_permissions: Vec::new(),
+                pending_questions: Vec::new(),
+                pending_plan_approval: None,
+                session_turn_diffs: Vec::new(),
+                insights: Default::default(),
+                latest_seq: 0,
+                reset: true,
+                aux_revision: rev,
+                aux_unchanged: false,
+                has_older_turns: false,
+                has_older_history: false,
+                oldest_loaded_seq: oldest,
+                active_turn_key: None,
+            }
+        }
+    }
+
     fn project_stage(&self, agent_id: &str) -> stage::AgentStageView {
+        #[cfg(test)]
+        self.projection_count.set(self.projection_count.get() + 1);
         let agent = self.detail.agents.iter().find(|a| a.agent_id == agent_id);
         let cwd = agent.map(|a| a.cwd.as_str());
         let items = project_timeline_items(&self.event_list(agent_id), cwd);
@@ -737,4 +907,335 @@ pub fn get_personal_agent_briefing(
         primary_router_host_id.as_deref(),
         now,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_host() -> WasmHost {
+        let mut detail = HostDetailView::default();
+        detail.host.host_id = "host_1".into();
+        detail.host.display_name = "dev".into();
+        detail.host.hostname = "dev".into();
+        WasmHost {
+            detail,
+            timelines: HashMap::new(),
+            git_statuses: HashMap::new(),
+            git_diffs: HashMap::new(),
+            synced_composer_drafts: HashMap::new(),
+            stage_cache: RefCell::new(HashMap::new()),
+            projection_count: Cell::new(0),
+        }
+    }
+
+    fn send(host: &mut WasmHost, value: serde_json::Value) -> Option<String> {
+        let raw = serde_json::to_string(&value).expect("serialize wire json");
+        host.receive_wire(&raw).expect("receive wire message")
+    }
+
+    fn user_prompt_event(agent_id: &str, seq: u64, epoch: u32, text: &str) -> serde_json::Value {
+        json!({
+            "seq": seq,
+            "epoch": epoch,
+            "agent_id": agent_id,
+            "timestamp": "2026-12-09T09:00:00Z",
+            "payload": {
+                "type": "user_prompt",
+                "message_id": format!("msg_{seq}"),
+                "text": text
+            }
+        })
+    }
+
+    #[test]
+    fn agent_deleted_cleans_all_per_agent_maps_and_pending_approval_count() {
+        let mut host = test_host();
+
+        send(
+            &mut host,
+            json!({
+                "op": "pending_permissions_snapshot",
+                "request_id": "00000000-0000-0000-0000-000000000001",
+                "permissions": [
+                    {
+                        "agent_id": "ag_del",
+                        "agent_title": "To Delete",
+                        "workspace_id": "ws_1",
+                        "request_id": "perm_1",
+                        "title": "Run shell",
+                        "detail": { "kind": "shell", "command": "ls", "cwd": null, "exit_code": null, "output_preview": null },
+                        "allowed_decisions": ["allow", "deny"],
+                        "created_at": "2026-12-09T09:00:00Z"
+                    },
+                    {
+                        "agent_id": "ag_keep",
+                        "agent_title": "To Keep",
+                        "workspace_id": "ws_1",
+                        "request_id": "perm_2",
+                        "title": "Run tests",
+                        "detail": { "kind": "shell", "command": "cargo test", "cwd": null, "exit_code": null, "output_preview": null },
+                        "allowed_decisions": ["allow", "deny"],
+                        "created_at": "2026-12-09T09:00:00Z"
+                    }
+                ]
+            }),
+        );
+        send(
+            &mut host,
+            json!({
+                "op": "goal_runs_snapshot",
+                "request_id": "00000000-0000-0000-0000-000000000002",
+                "goals": [
+                    {
+                        "goal_id": "goal_del",
+                        "agent_id": "ag_del",
+                        "workspace_id": "ws_1",
+                        "objective": "Ship",
+                        "criteria": [],
+                        "verify_command": null,
+                        "max_iterations": 3,
+                        "current_iteration": 0,
+                        "max_duration_secs": 300,
+                        "status": "running",
+                        "last_verify_exit_code": null,
+                        "last_verify_output": null,
+                        "consecutive_identical_failures": 0,
+                        "pause_reason": null,
+                        "paused_by_user": false,
+                        "active_duration_secs": 0,
+                        "started_at_ms": 1,
+                        "updated_at_ms": 1,
+                        "finished_at_ms": null
+                    },
+                    {
+                        "goal_id": "goal_keep",
+                        "agent_id": "ag_keep",
+                        "workspace_id": "ws_1",
+                        "objective": "Verify",
+                        "criteria": [],
+                        "verify_command": null,
+                        "max_iterations": 3,
+                        "current_iteration": 0,
+                        "max_duration_secs": 300,
+                        "status": "running",
+                        "last_verify_exit_code": null,
+                        "last_verify_output": null,
+                        "consecutive_identical_failures": 0,
+                        "pause_reason": null,
+                        "paused_by_user": false,
+                        "active_duration_secs": 0,
+                        "started_at_ms": 1,
+                        "updated_at_ms": 1,
+                        "finished_at_ms": null
+                    }
+                ]
+            }),
+        );
+        send(
+            &mut host,
+            json!({
+                "op": "qa_verification_snapshot",
+                "request_id": "00000000-0000-0000-0000-000000000003",
+                "agent_id": "ag_del",
+                "verdict": {
+                    "verification_id": "qa_1",
+                    "agent_id": "ag_del",
+                    "workspace_cwd": "/tmp/repo",
+                    "revision": "abc123",
+                    "status": "pass",
+                    "phase": "completed",
+                    "authoritative_mode": "distinct_family",
+                    "created_at": "2026-12-09T09:00:00Z",
+                    "updated_at": "2026-12-09T09:00:01Z"
+                }
+            }),
+        );
+        send(
+            &mut host,
+            json!({
+                "op": "conversation_failover_updated",
+                "state": {
+                    "agent_id": "ag_del",
+                    "provider": "claude_code",
+                    "status": "switching",
+                    "updated_at": "2026-12-09T09:00:00Z"
+                }
+            }),
+        );
+        send(
+            &mut host,
+            json!({
+                "op": "timeline_catchup",
+                "request_id": "00000000-0000-0000-0000-000000000004",
+                "agent_id": "ag_del",
+                "events": [user_prompt_event("ag_del", 1, 0, "hello")],
+                "has_more": false,
+                "has_older_history": false
+            }),
+        );
+        // Populate stage cache before deletion.
+        let _ = host.compute_stage_delta("ag_del", 0.0, None);
+        assert!(host.stage_cache.borrow().contains_key("ag_del"));
+        assert_eq!(host.detail.host.pending_approval_count, 2);
+
+        send(
+            &mut host,
+            json!({
+                "op": "agent_deleted",
+                "agent_id": "ag_del"
+            }),
+        );
+
+        assert_eq!(host.detail.pending_permissions.len(), 1);
+        assert_eq!(host.detail.pending_permissions[0].agent_id, "ag_keep");
+        assert_eq!(host.detail.host.pending_approval_count, 1);
+        assert_eq!(host.detail.goal_runs.len(), 1);
+        assert_eq!(host.detail.goal_runs[0].agent_id, "ag_keep");
+        assert!(!host.detail.qa_verdicts_by_agent.contains_key("ag_del"));
+        assert!(host.detail.active_failovers.is_empty());
+        assert!(!host.timelines.contains_key("ag_del"));
+        assert!(!host.stage_cache.borrow().contains_key("ag_del"));
+    }
+
+    #[test]
+    fn timeline_catchup_transitions_older_accurately() {
+        let mut host = test_host();
+
+        // Tail catchup sets `older = true`.
+        send(
+            &mut host,
+            json!({
+                "op": "timeline_catchup",
+                "request_id": "00000000-0000-0000-0000-000000000010",
+                "agent_id": "ag_1",
+                "events": [user_prompt_event("ag_1", 10, 0, "tail")],
+                "has_more": false,
+                "has_older_history": true
+            }),
+        );
+        assert_eq!(host.oldest("ag_1"), 10.0);
+
+        // Pure forward incremental catchup (newer seq > 10) preserves `older = true`.
+        send(
+            &mut host,
+            json!({
+                "op": "timeline_catchup",
+                "request_id": "00000000-0000-0000-0000-000000000011",
+                "agent_id": "ag_1",
+                "events": [user_prompt_event("ag_1", 11, 0, "incremental")],
+                "has_more": false,
+                "has_older_history": false
+            }),
+        );
+        assert_eq!(host.oldest("ag_1"), 10.0);
+
+        // Full / prepend catchup covering <= earliest loaded seq transitions `older` back to false.
+        send(
+            &mut host,
+            json!({
+                "op": "timeline_catchup",
+                "request_id": "00000000-0000-0000-0000-000000000012",
+                "agent_id": "ag_1",
+                "events": [
+                    user_prompt_event("ag_1", 1, 0, "first"),
+                    user_prompt_event("ag_1", 10, 0, "tail")
+                ],
+                "has_more": false,
+                "has_older_history": false
+            }),
+        );
+        assert_eq!(host.oldest("ag_1"), 0.0);
+
+        // Re-latch `older = true`, then verify epoch bump with `has_older_history = false` clears it.
+        send(
+            &mut host,
+            json!({
+                "op": "timeline_catchup",
+                "request_id": "00000000-0000-0000-0000-000000000013",
+                "agent_id": "ag_1",
+                "events": [user_prompt_event("ag_1", 20, 0, "tail2")],
+                "has_more": false,
+                "has_older_history": true
+            }),
+        );
+        assert!(host.oldest("ag_1") > 0.0);
+        send(
+            &mut host,
+            json!({
+                "op": "timeline_catchup",
+                "request_id": "00000000-0000-0000-0000-000000000014",
+                "agent_id": "ag_1",
+                "events": [user_prompt_event("ag_1", 5, 1, "new epoch")],
+                "has_more": false,
+                "has_older_history": false
+            }),
+        );
+        assert_eq!(host.oldest("ag_1"), 0.0);
+    }
+
+    #[test]
+    fn stage_delta_fast_path_skips_reprojection_when_revision_unchanged() {
+        let mut host = test_host();
+        send(
+            &mut host,
+            json!({
+                "op": "timeline_catchup",
+                "request_id": "00000000-0000-0000-0000-000000000020",
+                "agent_id": "ag_1",
+                "events": [user_prompt_event("ag_1", 1, 0, "First prompt")],
+                "has_more": false,
+                "has_older_history": false
+            }),
+        );
+        let rev1 = host.detail.revision;
+        assert_eq!(host.projection_count.get(), 0);
+
+        // Initial pull projects once and caches.
+        let initial = host.compute_stage_delta("ag_1", 0.0, None);
+        assert_eq!(host.projection_count.get(), 1);
+        assert!(initial.reset);
+        assert!(!initial.aux_unchanged);
+        assert_eq!(initial.total_turn_count, 1);
+        assert_eq!(initial.changed_turns.len(), 1);
+
+        // Repeated pulls at the same revision hit the fast path with zero reprojection.
+        let noop = host.compute_stage_delta("ag_1", rev1 as f64, None);
+        assert_eq!(host.projection_count.get(), 1);
+        assert!(!noop.reset);
+        assert!(noop.aux_unchanged);
+        assert!(noop.changed_turns.is_empty());
+        assert_eq!(noop.total_turn_count, 1);
+        assert_eq!(noop.replace_from_turn_index, 1);
+        assert_eq!(noop.window_start_turn_index, 1);
+
+        // Even an explicit full pull at the same revision reuses the cached projection.
+        let cached_reset = host.compute_stage_delta("ag_1", 0.0, None);
+        assert_eq!(host.projection_count.get(), 1);
+        assert_eq!(cached_reset.changed_turns.len(), 1);
+
+        // Advancing revision invalidates cache and recomputes once.
+        send(
+            &mut host,
+            json!({
+                "op": "timeline_live",
+                "event": user_prompt_event("ag_1", 2, 0, "Second prompt")
+            }),
+        );
+        let rev2 = host.detail.revision;
+        assert!(rev2 > rev1);
+        let updated = host.compute_stage_delta("ag_1", rev1 as f64, None);
+        assert_eq!(host.projection_count.get(), 2);
+        assert!(updated.reset);
+        assert!(!updated.aux_unchanged);
+        assert_eq!(updated.total_turn_count, 2);
+
+        let noop2 = host.compute_stage_delta("ag_1", rev2 as f64, None);
+        assert_eq!(host.projection_count.get(), 2);
+        assert!(!noop2.reset);
+        assert!(noop2.aux_unchanged);
+        assert!(noop2.changed_turns.is_empty());
+        assert_eq!(noop2.total_turn_count, 2);
+    }
 }

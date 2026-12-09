@@ -7,6 +7,7 @@ import {
   SettingRow,
   SettingSelect,
   ToggleSwitch,
+  useHostScopedResource,
 } from "@/components/settings/settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -219,8 +220,6 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
   const [rangeDays, setRangeDays] = useState<RangeDays>(7);
   const [breakdownView, setBreakdownView] = useState<BreakdownView>("provider");
   const [breakdownExpanded, setBreakdownExpanded] = useState(false);
-  const [insights, setInsights] = useState<UsageInsightsSnapshot | null>(null);
-  const [slotsView, setSlotsView] = useState<AccountSlotsSnapshotView | null>(null);
   const [newProvider, setNewProvider] = useState<ProviderKind>("codex");
   const [newLabel, setNewLabel] = useState("");
   const [newIsolation, setNewIsolation] = useState<AccountIsolationKind>("gcp_adc");
@@ -228,75 +227,43 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
   const [loginPrompt, setLoginPrompt] = useState<{ command: string | null; hint: string } | null>(
     null,
   );
-  const [loadingInsights, setLoadingInsights] = useState(true);
-  const [insightsError, setInsightsError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(() => quotas.length === 0);
   const autoFetchedHostRef = useRef<string | null>(null);
-  const reqSeqRef = useRef(0);
   const activeHostRef = useRef(hostId);
-  const prevHostIdRef = useRef(hostId);
   activeHostRef.current = hostId;
 
-  const rangeRef = useRef(rangeDays);
-  rangeRef.current = rangeDays;
+  const {
+    data: insights,
+    loading: loadingInsights,
+    error: insightsError,
+    reload: reloadInsights,
+  } = useHostScopedResource<UsageInsightsSnapshot | null>({
+    scopeKey: `${hostId}::${rangeDays}`,
+    initialData: null,
+    fetcher: () => orbitActions.getUsageInsights(hostId, rangeDays),
+    formatError: String,
+  });
 
-  const fetchInsights = useCallback(
-    async (targetHostId: string, days: RangeDays) => {
-      const seq = ++reqSeqRef.current;
-      setLoadingInsights(true);
-      setInsightsError(null);
+  const {
+    data: slotsView,
+    setData: setSlotsView,
+    reload: reloadSlots,
+  } = useHostScopedResource<AccountSlotsSnapshotView | null>({
+    scopeKey: hostId,
+    initialData: null,
+    fetcher: async () => {
       try {
-        const snap = await orbitActions.getUsageInsights(targetHostId, days);
-        if (reqSeqRef.current !== seq || activeHostRef.current !== targetHostId) {
-          return;
-        }
-        setInsights(snap);
-      } catch (err) {
-        if (reqSeqRef.current !== seq || activeHostRef.current !== targetHostId) {
-          return;
-        }
-        setInsightsError(String(err));
-      } finally {
-        if (reqSeqRef.current === seq) {
-          setLoadingInsights(false);
-        }
+        return await orbitIpc.listAccountSlots(hostId);
+      } catch {
+        return null;
       }
     },
-    [],
-  );
+  });
 
-  // Immediately clear stale host telemetry when switching hosts.
   useEffect(() => {
-    if (prevHostIdRef.current === hostId) return;
-    prevHostIdRef.current = hostId;
-    reqSeqRef.current += 1;
-    setInsights(null);
-    setInsightsError(null);
-    setLoadingInsights(true);
     setRefreshing(false);
-  }, [hostId]);
-
-  useEffect(() => {
-    setInsights(null);
-    void fetchInsights(hostId, rangeDays);
-  }, [fetchInsights, hostId, rangeDays]);
-
-  const fetchAccountSlots = useCallback(async (targetHostId: string) => {
-    try {
-      const snap = await orbitIpc.listAccountSlots(targetHostId);
-      if (activeHostRef.current === targetHostId) {
-        setSlotsView(snap);
-      }
-    } catch {
-      // Account slots endpoint omitted on legacy daemons.
-    }
-  }, []);
-
-  useEffect(() => {
-    setSlotsView(null);
     setLoginPrompt(null);
-    void fetchAccountSlots(hostId);
-  }, [fetchAccountSlots, hostId]);
+  }, [hostId]);
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -306,13 +273,10 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
       // The historical ledger is available even when a live quota probe fails.
     }
     if (activeHostRef.current === hostId) {
-      await Promise.all([
-        fetchInsights(hostId, rangeRef.current),
-        fetchAccountSlots(hostId),
-      ]);
+      await Promise.all([reloadInsights(), reloadSlots()]);
       if (activeHostRef.current === hostId) setRefreshing(false);
     }
-  }, [fetchAccountSlots, fetchInsights, hostId]);
+  }, [hostId, reloadInsights, reloadSlots]);
 
   const handleAddAccountSlot = useCallback(async () => {
     const trimmed = newLabel.trim();
@@ -325,13 +289,13 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
         setLoginPrompt({ command: created.login_command, hint: created.login_hint });
         setNewLabel("");
       }
-      await fetchAccountSlots(hostId);
+      await reloadSlots();
     } catch (err) {
       orbitActions.showToast(String(err));
     } finally {
       setSlotBusy(false);
     }
-  }, [fetchAccountSlots, hostId, newIsolation, newLabel, newProvider, slotBusy]);
+  }, [hostId, newIsolation, newLabel, newProvider, reloadSlots, slotBusy]);
 
   const handleSetDefaultSlot = useCallback(
     async (provider: ProviderKind, slotId: string) => {

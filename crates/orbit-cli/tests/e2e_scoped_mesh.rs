@@ -211,7 +211,7 @@ async fn register_host_project(
     let req_id = Uuid::new_v4();
     let reply = client
         .request(
-            WireMessage::CreateWorkspace {
+            WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
                 request_id: req_id,
                 source_cwd: repo.to_string_lossy().to_string(),
                 title: Some(name.to_string()),
@@ -226,7 +226,7 @@ async fn register_host_project(
                 is_curated: Some(false),
                 mission_goal: None,
                 project_root: None,
-            },
+            })),
             Duration::from_secs(5),
             |w| matches!(w, WireMessage::WorkspaceCreated { request_id, .. } if *request_id == req_id),
         )
@@ -405,7 +405,7 @@ async fn create_scoped_agent_via_wire(
     let req_id = Uuid::new_v4();
     let reply = client
         .request(
-            WireMessage::CreateAgent {
+            WireMessage::CreateAgent(Box::new(orbit_protocol::CreateAgentRequest {
                 request_id: req_id,
                 cwd: cwd.to_string_lossy().to_string(),
                 extra_dirs: Vec::new(),
@@ -436,7 +436,7 @@ async fn create_scoped_agent_via_wire(
                 acp_agent_id: None,
                 labels: HashMap::new(),
                 mesh_scope,
-            },
+            })),
             Duration::from_secs(10),
             |w| {
                 matches!(
@@ -451,7 +451,7 @@ async fn create_scoped_agent_via_wire(
         .expect("CreateAgent wire request");
 
     match reply {
-        WireMessage::AgentCreated { agent, .. } => Ok(agent),
+        WireMessage::AgentCreated { agent, .. } => Ok(*agent),
         WireMessage::RpcError { code, message, .. } => Err((code, message)),
         other => panic!("unexpected reply to CreateAgent: {other:?}"),
     }
@@ -574,29 +574,10 @@ fn inject_request_id(msg: WireMessage, req_id: Uuid) -> WireMessage {
             request_id: req_id,
             relay_url,
         },
-        WireMessage::CreateSchedule {
-            name,
-            cron_expr,
-            timezone,
-            prompt,
-            target,
-            max_runs,
-            expires_at,
-            created_by_agent,
-            mesh_scope,
-            ..
-        } => WireMessage::CreateSchedule {
-            request_id: req_id,
-            name,
-            cron_expr,
-            timezone,
-            prompt,
-            target,
-            max_runs,
-            expires_at,
-            created_by_agent,
-            mesh_scope,
-        },
+        WireMessage::CreateSchedule(mut req) => {
+            req.request_id = req_id;
+            WireMessage::CreateSchedule(req)
+        }
         other => other,
     }
 }
@@ -1213,7 +1194,7 @@ async fn scoped_mesh_multihop_inheritance_narrowing_and_immutable_labels() {
     let upd_req = Uuid::new_v4();
     let upd_reply = client
         .request(
-            WireMessage::UpdateAgent {
+            WireMessage::UpdateAgent(Box::new(orbit_protocol::UpdateAgentRequest {
                 request_id: upd_req,
                 agent_id: grandchild.agent_id.clone(),
                 title: Some("Updated Safely".to_string()),
@@ -1224,7 +1205,7 @@ async fn scoped_mesh_multihop_inheritance_narrowing_and_immutable_labels() {
                 handle: None,
                 task_summary: None,
                 fast_mode: None,
-            },
+            })),
             Duration::from_secs(5),
             |w| {
                 matches!(
@@ -2051,7 +2032,7 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
     // Alice trying to attach a schedule to Bob's ExistingAgent MUST be blocked!
     let cross_sched_msg = expect_rpc_err(
         &alice_master,
-        WireMessage::CreateSchedule {
+        WireMessage::CreateSchedule(Box::new(orbit_protocol::CreateScheduleRequest {
             request_id: Uuid::new_v4(),
             name: "Cross-Mesh ExistingAgent".into(),
             cron_expr: "0 * * * *".into(),
@@ -2064,7 +2045,7 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
             expires_at: None,
             created_by_agent: None,
             mesh_scope: MeshScope::new("mesh_alice", Vec::<String>::new()),
-        },
+        })),
         "create_schedule_failed",
     )
     .await;
@@ -2077,7 +2058,7 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
     let sched_req = Uuid::new_v4();
     let sched = match alice_master
         .request(
-            WireMessage::CreateSchedule {
+            WireMessage::CreateSchedule(Box::new(orbit_protocol::CreateScheduleRequest {
                 request_id: sched_req,
                 name: "Scoped NewAgent Job".into(),
                 cron_expr: "0 * * * *".into(),
@@ -2103,7 +2084,7 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
                 expires_at: None,
                 created_by_agent: None,
                 mesh_scope: MeshScope::new("mesh_alice", vec![ma_rt.host_info.host_id.clone()]),
-            },
+            })),
             Duration::from_secs(5),
             |w| matches!(w, WireMessage::ScheduleCreated { request_id, .. } if *request_id == sched_req),
         )
@@ -2792,7 +2773,7 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
     let req_empty = Uuid::new_v4();
     let ack_empty = empty_mesh_client
         .request(
-            WireMessage::SendPrompt {
+            WireMessage::SendPrompt(Box::new(orbit_protocol::SendPromptRequest {
                 request_id: req_empty,
                 agent_id: adopt_ag.agent_id.clone(),
                 prompt: "[MOCK:QUICK]".into(),
@@ -2804,7 +2785,7 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
                 caller_host_id: None,
                 caller_title: None,
                 notify_on_finish: None,
-            },
+            })),
             Duration::from_secs(5),
             |w| matches!(w, WireMessage::Ack { request_id } if *request_id == req_empty),
         )
@@ -2826,7 +2807,7 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
     let req_alice = Uuid::new_v4();
     let ack_alice = alice_client
         .request(
-            WireMessage::SendPrompt {
+            WireMessage::SendPrompt(Box::new(orbit_protocol::SendPromptRequest {
                 request_id: req_alice,
                 agent_id: adopt_ag.agent_id.clone(),
                 prompt: "[MOCK:QUICK]".into(),
@@ -2838,7 +2819,7 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
                 caller_host_id: None,
                 caller_title: None,
                 notify_on_finish: None,
-            },
+            })),
             Duration::from_secs(5),
             |w| matches!(w, WireMessage::Ack { request_id } if *request_id == req_alice),
         )

@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -22,25 +24,37 @@ import {
   normalizePermissionMode,
 } from "@/components/composer/composer-constants";
 import { ComposerDirectiveToken } from "@/components/composer/composer-directive-token";
-import { isComposerInlineDirective, resolveComposerSubmission } from "@/lib/slash-commands";
-import { ComposerHeroHeader } from "@/components/composer/composer-hero-header";
+import {
+  isComposerInlineDirective,
+  resolveComposerSubmission,
+  filterSlashCommands,
+  isSlashCommandSessionRequired,
+} from "@/lib/slash-commands";
+const LazyComposerHeroHeader = lazy(() =>
+  import("@/components/composer/composer-hero-header").then((m) => ({
+    default: m.ComposerHeroHeader,
+  })),
+);
+const LazyMentionMenu = lazy(() =>
+  import("@/components/composer/mention-menu").then((m) => ({
+    default: m.MentionMenu,
+  })),
+);
+const LazySlashCommandMenu = lazy(() =>
+  import("@/components/composer/slash-menu").then((m) => ({
+    default: m.SlashCommandMenu,
+  })),
+);
+const MENTION_MENU_LISTBOX_ID = "orbit-composer-mention-menu";
+const SLASH_MENU_LISTBOX_ID = "orbit-composer-slash-menu";
+const mentionOptionId = (index: number) => `orbit-mention-opt-${index}`;
+const slashOptionId = (index: number) => `orbit-slash-opt-${index}`;
 import { ComposerModePicker } from "@/components/composer/composer-mode-picker";
 import { ComposerModelPicker } from "@/components/composer/composer-model-picker";
 import { ComposerQueueStrip } from "@/components/composer/composer-queue-strip";
 import { ContextOccupancyPill } from "@/components/composer/context-occupancy-pill";
 import { ContextTray } from "@/components/composer/context-tray";
-import {
-  MENTION_MENU_LISTBOX_ID,
-  MentionMenu,
-  mentionOptionId,
-} from "@/components/composer/mention-menu";
-import {
-  SLASH_MENU_LISTBOX_ID,
-  SlashCommandMenu,
-  filterSlashCommands,
-  isSlashCommandSessionRequired,
-  slashOptionId,
-} from "@/components/composer/slash-menu";
+import { useElementWidthObserver } from "@/components/composer/use-composer-helpers";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import {
   DropdownMenu,
@@ -56,6 +70,7 @@ import {
 } from "@/lib/composer-input";
 import { useFileDrop } from "@/lib/drag/use-file-drop";
 import { translate, useI18n, useLocale } from "@/lib/i18n";
+import { scheduleIdleTask } from "@/lib/idle-schedule";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { modSymbol } from "@/lib/keybindings";
 import {
@@ -79,11 +94,7 @@ import {
   orbitIpc,
   parseVoiceRpcError,
 } from "@/lib/orbit-ipc";
-import {
-  VoiceRecorderSession,
-  captureBrowserSpeechFallback,
-  speakVoiceText,
-} from "@/lib/voice-recorder";
+import type { VoiceRecorderSession } from "@/lib/voice-recorder";
 import {
   buildFolderTreeSummary,
   findInlineMentionSpans,
@@ -112,7 +123,7 @@ import {
   useOrbitSelector,
 } from "@/state/orbit-store";
 import { selectIsSelectedAgentPersonalAgent } from "@/state/selectors/personal-agent-selectors";
-import { resolveTypography } from "@/lib/typography";
+import { useTypography } from "@/lib/use-typography";
 import { cn } from "@/lib/utils";
 
 // Module-level frozen empty arrays for React 19 `useSyncExternalStore` snapshot stability
@@ -390,11 +401,17 @@ export const OmniComposer = memo(function OmniComposer({
   );
   const ime = useImeCompositionGuard();
 
-  // Keep host/project managed skills hydrated for slash command discovery
+  // Keep host/project managed skills hydrated for slash command discovery (deferred until idle or `/` trigger)
+  const hydratedSkillsKeyRef = useRef<string>("");
   useEffect(() => {
     if (!selectedHostId) return;
     const scopedCwd = selectedCwd && selectedCwd !== "~" ? selectedCwd : null;
-    void orbitIpc.listManagedSkills(selectedHostId, scopedCwd).catch(() => {});
+    const scopeKey = `${selectedHostId}::${scopedCwd ?? ""}`;
+    if (hydratedSkillsKeyRef.current === scopeKey) return;
+    return scheduleIdleTask(() => {
+      hydratedSkillsKeyRef.current = scopeKey;
+      void orbitIpc.listManagedSkills(selectedHostId, scopedCwd).catch(() => {});
+    }, 2500);
   }, [selectedHostId, selectedCwd]);
 
   const effectiveSlashCommands = useMemo<SlashCommandView[]>(() => {
@@ -588,22 +605,7 @@ export const OmniComposer = memo(function OmniComposer({
   const mentionReqSeqRef = useRef<number>(0);
   const symbolReqSeqRef = useRef<number>(0);
 
-  const conversationFontSize = useOrbitSelector((s) => s.conversationFontSize);
-  const uiFontId = useOrbitSelector((s) => s.uiFontId);
-  const contentFontId = useOrbitSelector((s) => s.contentFontId);
-  const uiFontCustom = useOrbitSelector((s) => s.uiFontCustom);
-  const contentFontCustom = useOrbitSelector((s) => s.contentFontCustom);
-  const { typographyKey, readScale } = useMemo(
-    () =>
-      resolveTypography({
-        conversationFontSize,
-        uiFontId,
-        contentFontId,
-        uiFontCustom,
-        contentFontCustom,
-      }),
-    [conversationFontSize, uiFontId, contentFontId, uiFontCustom, contentFontCustom],
-  );
+  const { typographyKey, readScale } = useTypography();
 
   useLayoutEffect(() => {
     const overlay = tokenOverlayRef.current;
@@ -630,41 +632,26 @@ export const OmniComposer = memo(function OmniComposer({
     !isDraft && activeAgentMode ? activeAgentMode : draftMode,
   );
 
-  // Warm path-scoped rules lazily.
+  // Warm path-scoped rules lazily after cold boot settles.
   useEffect(() => {
     if (!selectedHostId) return;
     const effectiveCwd = selectedCwd || "~";
-    const timer = window.setTimeout(() => {
+    return scheduleIdleTask(() => {
       void orbitActions.refreshPathRules(selectedHostId, effectiveCwd);
-    }, 180);
-    return () => window.clearTimeout(timer);
+    }, 2500);
   }, [selectedHostId, selectedCwd]);
 
   const minTextareaHeight = Math.max(40, Math.round(22 * readScale) + 18);
   const maxTextareaHeight = Math.round(200 * readScale);
 
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    let lastW = 0;
-    let rafId: number | null = null;
-    const ro = new ResizeObserver(([entry]) => {
-      const nextW = Math.round(entry.borderBoxSize[0]?.inlineSize ?? entry.contentRect.width);
-      if (nextW === lastW) return;
-      lastW = nextW;
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        setComposerWidthPx(nextW);
-        setIsCompactBar(nextW < 440);
-      });
-    });
-    ro.observe(el, { box: "border-box" });
-    return () => {
-      ro.disconnect();
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-    };
-  }, [selectedHostId]);
+  useElementWidthObserver(
+    textareaRef,
+    (nextW) => {
+      setComposerWidthPx(nextW);
+      setIsCompactBar(nextW < 440);
+    },
+    { box: "border-box", depKey: selectedHostId },
+  );
 
   // Measure full wrapped textarea height from the off-flow `<div>` mirror BEFORE paint (`useLayoutEffect`).
   // The outer `scrollContainerRef` owns vertical scrolling (`max-h-[200px] overflow-y-auto`) while `<textarea>`
@@ -782,6 +769,21 @@ export const OmniComposer = memo(function OmniComposer({
       setCursorOffset(pos, el.value);
     }
   };
+
+  const hasSlashTrigger = triggerKind === "slash";
+  useEffect(() => {
+    if (!hasSlashTrigger) return;
+    if (slashCommands.length === 0) {
+      void orbitActions.ensureSlashCommandsLoaded();
+    }
+    if (!selectedHostId) return;
+    const scopedCwd = selectedCwd && selectedCwd !== "~" ? selectedCwd : null;
+    const scopeKey = `${selectedHostId}::${scopedCwd ?? ""}`;
+    if (hydratedSkillsKeyRef.current !== scopeKey) {
+      hydratedSkillsKeyRef.current = scopeKey;
+      void orbitIpc.listManagedSkills(selectedHostId, scopedCwd).catch(() => {});
+    }
+  }, [hasSlashTrigger, slashCommands.length, selectedHostId, selectedCwd]);
 
   const hasMentionTrigger = Boolean(mentionTrigger);
   useEffect(() => {
@@ -1025,108 +1027,72 @@ export const OmniComposer = memo(function OmniComposer({
     setDismissedToken(null);
     setMenuHighlightIdx(0);
 
-    switch (cmd.id) {
-      case "fork":
-        if (!isDraft && hasCurrentAgent && selectedHostId && selectedAgentId) {
-          const nextText = stripped ? `/fork ${stripped}` : "/fork ";
-          orbitActions.setComposerDraft(nextText);
-          setCursorOffset(nextText.length, nextText);
-        } else {
-          orbitActions.showToast(t("composer.toastSessionRequiredFork"));
-          return;
-        }
-        break;
-      case "goal":
-      case "btw":
-      case "plan":
-      case "review":
-      case "verify":
-      case "orbit":
-      case "orbit-handoff":
-      case "orbit-committee":
-      case "orbit-advisor":
-        orbitActions.setSlashDirective(cmd.id);
-        break;
-      case "supervised":
-        handleSelectMode("default", true);
-        break;
-      case "auto":
-        handleSelectMode("auto", true);
-        break;
-      case "edits":
-        handleSelectMode("accept_edits", true);
-        break;
-      case "full":
-        handleSelectMode("full_access", true);
-        break;
-      case "diff":
-        orbitActions.toggleReviewTab();
-        break;
-      case "files":
-        orbitActions.openFilesExplorerTab();
+    const modeBySlash: Record<string, SessionMode> = {
+      supervised: "default",
+      auto: "auto",
+      edits: "accept_edits",
+      full: "full_access",
+    };
+    const hasSession = !isDraft && hasCurrentAgent && Boolean(selectedHostId) && Boolean(selectedAgentId);
+
+    if (modeBySlash[cmd.id]) {
+      handleSelectMode(modeBySlash[cmd.id], true);
+    } else if (cmd.id === "compact") {
+      if (!isDraft && hasCurrentAgent) orbitActions.setSlashDirective("compact");
+      else orbitActions.showToast(t("composer.toastSessionRequiredCompact"));
+    } else if (isComposerInlineDirective(cmd.id)) {
+      orbitActions.setSlashDirective(cmd.id);
+    } else if (cmd.id === "fork") {
+      if (!hasSession) {
+        orbitActions.showToast(t("composer.toastSessionRequiredFork"));
         return;
-      case "browser":
-        orbitActions.openBrowserTab();
-        return;
-      case "compact":
-        if (!isDraft && hasCurrentAgent) {
-          orbitActions.setSlashDirective("compact");
-        } else {
-          orbitActions.showToast(t("composer.toastSessionRequiredCompact"));
+      }
+      const nextText = stripped ? `/fork ${stripped}` : "/fork ";
+      orbitActions.setComposerDraft(nextText);
+      setCursorOffset(nextText.length, nextText);
+    } else if (cmd.id === "export" || cmd.id === "copy") {
+      if (hasSession && selectedHostId && selectedAgentId) {
+        if (cmd.id === "export") orbitActions.openExportDialog(selectedHostId, selectedAgentId);
+        else void orbitActions.openCopyCodeBlocksModal(selectedHostId, selectedAgentId);
+      } else {
+        orbitActions.showToast(
+          t(cmd.id === "export" ? "composer.toastSessionRequiredExport" : "composer.toastSessionRequiredCopy"),
+        );
+      }
+      return;
+    } else if (cmd.id === "files" || cmd.id === "browser" || cmd.id === "terminal" || cmd.id === "settings") {
+      if (cmd.id === "files") orbitActions.openFilesExplorerTab();
+      else if (cmd.id === "browser") orbitActions.openBrowserTab();
+      else if (cmd.id === "terminal") orbitActions.toggleTerminalTab();
+      else orbitActions.openSettings();
+      return;
+    } else if (cmd.id === "diff") {
+      orbitActions.toggleReviewTab();
+    } else if (cmd.id === "fast") {
+      orbitActions.toggleActiveFastMode();
+    } else if (cmd.id === "new") {
+      orbitActions.startNewThreadDraft();
+    } else if (cmd.id.startsWith("cmd:")) {
+      const nextText = stripped ? `${cmd.command} ${stripped}` : `${cmd.command} `;
+      orbitActions.setComposerDraft(nextText);
+      setCursorOffset(nextText.length, nextText);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextText.length, nextText.length);
         }
-        break;
-      case "export":
-        if (!isDraft && hasCurrentAgent && selectedHostId && selectedAgentId) {
-          orbitActions.openExportDialog(selectedHostId, selectedAgentId);
-          return;
-        }
-        orbitActions.showToast(t("composer.toastSessionRequiredExport"));
-        return;
-      case "copy":
-        if (!isDraft && hasCurrentAgent && selectedHostId && selectedAgentId) {
-          void orbitActions.openCopyCodeBlocksModal(selectedHostId, selectedAgentId);
-          return;
-        }
-        orbitActions.showToast(t("composer.toastSessionRequiredCopy"));
-        return;
-      case "fast":
-        orbitActions.toggleActiveFastMode();
-        break;
-      case "terminal":
-        orbitActions.toggleTerminalTab();
-        return;
-      case "new":
-        orbitActions.startNewThreadDraft();
-        break;
-      case "settings":
-        orbitActions.openSettings();
-        return;
-      default:
-        if (cmd.id.startsWith("cmd:")) {
-          const nextText = stripped ? `${cmd.command} ${stripped}` : `${cmd.command} `;
-          orbitActions.setComposerDraft(nextText);
-          setCursorOffset(nextText.length, nextText);
-          requestAnimationFrame(() => {
-            const el = textareaRef.current;
-            if (el) {
-              el.focus();
-              el.setSelectionRange(nextText.length, nextText.length);
-            }
-          });
-          return;
-        }
-        if (cmd.id.startsWith("skill:")) {
-          const slug = cmd.id.slice("skill:".length);
-          orbitActions.addContextMention({
-            id: `skill_${slug}`,
-            kind: "skill",
-            slug,
-            label: cmd.label,
-            description: cmd.description,
-          });
-          break;
-        }
-        break;
+      });
+      return;
+    } else if (cmd.id.startsWith("skill:")) {
+      const slug = cmd.id.slice("skill:".length);
+      orbitActions.addContextMention({
+        id: `skill_${slug}`,
+        kind: "skill",
+        slug,
+        label: cmd.label,
+        description: cmd.description,
+      });
     }
 
     requestAnimationFrame(() => {
@@ -1336,49 +1302,29 @@ export const OmniComposer = memo(function OmniComposer({
     setMenuHighlightIdx(0);
   };
 
-  const triggerAtMentionFromButton = useCallback(() => {
-    const curDraft = draftTextRef.current;
-    const el = textareaRef.current;
-    const pos = el?.selectionStart ?? curDraft.length;
-    const before = curDraft.slice(0, pos);
-    const after = curDraft.slice(pos);
-    const needsSpace = before.length > 0 && !/\s$/.test(before);
-    const prefix = needsSpace ? " @" : "@";
-    const next = `${before}${prefix}${after}`;
-    const nextPos = before.length + prefix.length;
-    setDismissedToken(null);
-    setMenuHighlightIdx(0);
-    orbitActions.setComposerDraft(next);
-    setCursorOffset(nextPos, next);
-    requestAnimationFrame(() => {
-      if (textareaRef.current) {
-        textareaRef.current.focus();
-        textareaRef.current.setSelectionRange(nextPos, nextPos);
-      }
-    });
-  }, [setCursorOffset]);
-
-  const triggerSlashActionsFromButton = useCallback(() => {
-    const curDraft = draftTextRef.current;
-    const el = textareaRef.current;
-    const pos = el?.selectionStart ?? curDraft.length;
-    const before = curDraft.slice(0, pos);
-    const after = curDraft.slice(pos);
-    const needsSpace = before.length > 0 && !/\s$/.test(before);
-    const prefix = needsSpace ? " /" : "/";
-    const next = `${before}${prefix}${after}`;
-    const nextPos = before.length + prefix.length;
-    setDismissedToken(null);
-    setMenuHighlightIdx(0);
-    orbitActions.setComposerDraft(next);
-    setCursorOffset(nextPos, next);
-    requestAnimationFrame(() => {
-      if (textareaRef.current) {
-        textareaRef.current.focus();
-        textareaRef.current.setSelectionRange(nextPos, nextPos);
-      }
-    });
-  }, [setCursorOffset]);
+  const insertTriggerChar = useCallback(
+    (ch: "@" | "/") => {
+      const curDraft = draftTextRef.current;
+      const pos = textareaRef.current?.selectionStart ?? curDraft.length;
+      const before = curDraft.slice(0, pos);
+      const prefix = before.length > 0 && !/\s$/.test(before) ? ` ${ch}` : ch;
+      const next = `${before}${prefix}${curDraft.slice(pos)}`;
+      const nextPos = before.length + prefix.length;
+      setDismissedToken(null);
+      setMenuHighlightIdx(0);
+      orbitActions.setComposerDraft(next);
+      setCursorOffset(nextPos, next);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.focus();
+          textareaRef.current.setSelectionRange(nextPos, nextPos);
+        }
+      });
+    },
+    [setCursorOffset],
+  );
+  const triggerAtMentionFromButton = useCallback(() => insertTriggerChar("@"), [insertTriggerChar]);
+  const triggerSlashActionsFromButton = useCallback(() => insertTriggerChar("/"), [insertTriggerChar]);
 
   const insertPastedTextAtCursor = useCallback((text: string) => {
     if (!text) return;
@@ -1503,24 +1449,31 @@ export const OmniComposer = memo(function OmniComposer({
       }, 40);
     }
 
-    if (slashTrigger) {
-      const len = slashTrigger.items.length;
+    const handlePopupMenuNav = (
+      len: number,
+      tokenKey: string,
+      onCommit: (idx: number) => void,
+    ): boolean => {
       const safeIdx = Math.min(menuHighlightIdx, len - 1);
-      if (e.key === "ArrowDown") {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
-        setMenuHighlightIdx((safeIdx + 1) % len);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setMenuHighlightIdx((safeIdx - 1 + len) % len);
-        return;
+        setMenuHighlightIdx((safeIdx + (e.key === "ArrowDown" ? 1 : len - 1)) % len);
+        return true;
       }
       if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
-        executeSlashCommand(slashTrigger.items[safeIdx]);
-        return;
+        onCommit(safeIdx);
+        return true;
       }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDismissedToken(tokenKey);
+        return true;
+      }
+      return false;
+    };
+
+    if (slashTrigger) {
       if (
         e.key === " " &&
         !slashDirective &&
@@ -1537,15 +1490,17 @@ export const OmniComposer = memo(function OmniComposer({
           return;
         }
       }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setDismissedToken(slashTrigger.tokenKey);
+      if (
+        handlePopupMenuNav(slashTrigger.items.length, slashTrigger.tokenKey, (idx) =>
+          executeSlashCommand(slashTrigger.items[idx]),
+        )
+      ) {
         return;
       }
     }
 
     if (
-      e.key === "Backspace" &&
+      (e.key === "Backspace" || e.key === "Delete") &&
       !e.metaKey &&
       !e.ctrlKey &&
       !e.altKey &&
@@ -1553,56 +1508,18 @@ export const OmniComposer = memo(function OmniComposer({
       inlineMentions.length > 0 &&
       textareaRef.current
     ) {
-      const atomicBack = resolveAtomicMentionBackspace(
-        draftText,
-        textareaRef.current.selectionStart,
-        textareaRef.current.selectionEnd,
-        inlineMentions,
-      );
-      if (atomicBack) {
+      const atomic = (
+        e.key === "Backspace" ? resolveAtomicMentionBackspace : resolveAtomicMentionDelete
+      )(draftText, textareaRef.current.selectionStart, textareaRef.current.selectionEnd, inlineMentions);
+      if (atomic) {
         e.preventDefault();
-        orbitActions.setComposerDraft(atomicBack.nextText);
-        if (!containsInlineMentionToken(atomicBack.nextText, atomicBack.removedToken)) {
-          orbitActions.unregisterInlineMention(atomicBack.removedToken);
+        orbitActions.setComposerDraft(atomic.nextText);
+        if (!containsInlineMentionToken(atomic.nextText, atomic.removedToken)) {
+          orbitActions.unregisterInlineMention(atomic.removedToken);
         }
-        setCursorOffset(atomicBack.nextCursor, atomicBack.nextText);
+        setCursorOffset(atomic.nextCursor, atomic.nextText);
         requestAnimationFrame(() => {
-          const el = textareaRef.current;
-          if (el) {
-            el.setSelectionRange(atomicBack.nextCursor, atomicBack.nextCursor);
-          }
-        });
-        return;
-      }
-    }
-
-    if (
-      e.key === "Delete" &&
-      !e.metaKey &&
-      !e.ctrlKey &&
-      !e.altKey &&
-      !slashTrigger &&
-      inlineMentions.length > 0 &&
-      textareaRef.current
-    ) {
-      const atomicDel = resolveAtomicMentionDelete(
-        draftText,
-        textareaRef.current.selectionStart,
-        textareaRef.current.selectionEnd,
-        inlineMentions,
-      );
-      if (atomicDel) {
-        e.preventDefault();
-        orbitActions.setComposerDraft(atomicDel.nextText);
-        if (!containsInlineMentionToken(atomicDel.nextText, atomicDel.removedToken)) {
-          orbitActions.unregisterInlineMention(atomicDel.removedToken);
-        }
-        setCursorOffset(atomicDel.nextCursor, atomicDel.nextText);
-        requestAnimationFrame(() => {
-          const el = textareaRef.current;
-          if (el) {
-            el.setSelectionRange(atomicDel.nextCursor, atomicDel.nextCursor);
-          }
+          textareaRef.current?.setSelectionRange(atomic.nextCursor, atomic.nextCursor);
         });
         return;
       }
@@ -1620,26 +1537,11 @@ export const OmniComposer = memo(function OmniComposer({
     }
 
     if (mentionTrigger && combinedMentions.length > 0) {
-      const len = combinedMentions.length;
-      const safeIdx = Math.min(menuHighlightIdx, len - 1);
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setMenuHighlightIdx((safeIdx + 1) % len);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setMenuHighlightIdx((safeIdx - 1 + len) % len);
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        executeMentionSelect(combinedMentions[safeIdx]);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setDismissedToken(mentionTrigger.tokenKey);
+      if (
+        handlePopupMenuNav(combinedMentions.length, mentionTrigger.tokenKey, (idx) =>
+          executeMentionSelect(combinedMentions[idx]),
+        )
+      ) {
         return;
       }
     } else if (mentionTrigger && e.key === "Escape") {
@@ -1778,10 +1680,12 @@ export const OmniComposer = memo(function OmniComposer({
     };
   }, [selectedHostId, stopVoiceTimer]);
 
-  // Hydrate host-scoped voice setting so the bottom-right action reflects Settings immediately
+  // Hydrate host-scoped voice setting after cold boot settles so initial startup stays lean
   useEffect(() => {
     if (!selectedHostId || !isSelectedHostOnline) return;
-    void orbitActions.refreshHostVoiceEnabled(selectedHostId);
+    return scheduleIdleTask(() => {
+      void orbitActions.refreshHostVoiceEnabled(selectedHostId);
+    }, 2500);
   }, [selectedHostId, isSelectedHostOnline]);
 
   // Cancel any active voice recording if Voice is turned off in Settings
@@ -1906,6 +1810,7 @@ export const OmniComposer = memo(function OmniComposer({
             return;
           }
           try {
+            const { speakVoiceText } = await import("@/lib/voice-recorder");
             const spoken = await speakVoiceText(hostId, lastText, { language: voiceLang });
             if (spoken.reason === "disabled") {
               orbitActions.showToast(t("composer.voiceTtsDisabledToast"));
@@ -2020,7 +1925,8 @@ export const OmniComposer = memo(function OmniComposer({
       // Proceed to mic capture and let transcribe report host errors cleanly
     }
 
-    const session = new VoiceRecorderSession();
+    const { VoiceRecorderSession: VoiceRecorderSessionCtor } = await import("@/lib/voice-recorder");
+    const session = new VoiceRecorderSessionCtor();
     try {
       await session.start({
         language: voiceLang,
@@ -2079,6 +1985,7 @@ export const OmniComposer = memo(function OmniComposer({
         },
       );
       if (result.backend_used === "system_client_fallback" && !result.text.trim()) {
+        const { captureBrowserSpeechFallback } = await import("@/lib/voice-recorder");
         const fallbackText =
           payload.browserTranscript || (await captureBrowserSpeechFallback(voiceLang));
         if (fallbackText.trim()) {
@@ -2180,39 +2087,27 @@ export const OmniComposer = memo(function OmniComposer({
           : t(turnPresentation.tooltipKey);
   const submitShortcut = submitBusy ? undefined : enterToSend ? "↵" : `${mod}↵`;
 
-  const dynamicPlaceholder = (() => {
-    switch (slashDirective) {
-      case "btw":
-        return t("composer.placeholderBtw");
-      case "goal":
-        return t("composer.placeholderGoal");
-      case "plan":
-        return t("composer.placeholderPlan");
-      case "review":
-        return t("composer.placeholderReview");
-      case "verify":
-        return t("composer.placeholderVerify");
-      case "compact":
-        return t("composer.placeholderCompact");
-      case "orbit":
-        return t("composer.placeholderOrbit");
-      case "orbit-handoff":
-        return t("composer.placeholderOrbitHandoff");
-      case "orbit-committee":
-        return t("composer.placeholderOrbitCommittee");
-      case "orbit-advisor":
-        return t("composer.placeholderOrbitAdvisor");
-      default:
-        break;
-    }
-    if (isPersonalAgentSession && !isAwaitingPermission) {
-      return t("personalAgent.placeholder");
-    }
-    return turnPresentation.placeholderKey === "composer.placeholderRunningSteer" ||
-      turnPresentation.placeholderKey === "composer.placeholderRunning"
-      ? t(turnPresentation.placeholderKey, { shortcut: alternateSendShortcut })
-      : t(turnPresentation.placeholderKey);
-  })();
+  const directivePlaceholderKeys = {
+    btw: "composer.placeholderBtw",
+    goal: "composer.placeholderGoal",
+    plan: "composer.placeholderPlan",
+    review: "composer.placeholderReview",
+    verify: "composer.placeholderVerify",
+    compact: "composer.placeholderCompact",
+    orbit: "composer.placeholderOrbit",
+    "orbit-handoff": "composer.placeholderOrbitHandoff",
+    "orbit-committee": "composer.placeholderOrbitCommittee",
+    "orbit-advisor": "composer.placeholderOrbitAdvisor",
+  } as const;
+  const dynamicPlaceholder =
+    slashDirective && slashDirective in directivePlaceholderKeys
+      ? t(directivePlaceholderKeys[slashDirective as keyof typeof directivePlaceholderKeys])
+      : isPersonalAgentSession && !isAwaitingPermission
+        ? t("personalAgent.placeholder")
+        : turnPresentation.placeholderKey === "composer.placeholderRunningSteer" ||
+            turnPresentation.placeholderKey === "composer.placeholderRunning"
+          ? t(turnPresentation.placeholderKey, { shortcut: alternateSendShortcut })
+          : t(turnPresentation.placeholderKey);
 
   return (
     <div
@@ -2243,29 +2138,37 @@ export const OmniComposer = memo(function OmniComposer({
         {/* Relative Anchor for Floating `/` & `@` Menus + Single-Rim Tactile Composer Card */}
         <div {...fileDropHandlers} className="relative">
           {slashTrigger && (
-            <SlashCommandMenu
-              items={slashTrigger.items}
-              query={slashTrigger.query}
-              activeIndex={Math.min(menuHighlightIdx, slashTrigger.items.length - 1)}
-              activeMode={activeMode}
-              fastModeActive={fastModeActive}
-              onHoverIndex={setMenuHighlightIdx}
-              onSelect={executeSlashCommand}
-            />
+            <Suspense fallback={null}>
+              <LazySlashCommandMenu
+                items={slashTrigger.items}
+                query={slashTrigger.query}
+                activeIndex={Math.min(menuHighlightIdx, slashTrigger.items.length - 1)}
+                activeMode={activeMode}
+                fastModeActive={fastModeActive}
+                onHoverIndex={setMenuHighlightIdx}
+                onSelect={executeSlashCommand}
+              />
+            </Suspense>
           )}
 
           {showMentionMenu && (
-            <MentionMenu
-              items={combinedMentions}
-              activeIndex={Math.min(menuHighlightIdx, Math.max(0, combinedMentions.length - 1))}
-              loading={isSearchingSymbols}
-              showEmpty={Boolean(parsedSymbolTrigger?.symbolOnly && parsedSymbolTrigger.query.length > 0)}
-              onHoverIndex={setMenuHighlightIdx}
-              onSelect={executeMentionSelect}
-            />
+            <Suspense fallback={null}>
+              <LazyMentionMenu
+                items={combinedMentions}
+                activeIndex={Math.min(menuHighlightIdx, Math.max(0, combinedMentions.length - 1))}
+                loading={isSearchingSymbols}
+                showEmpty={Boolean(parsedSymbolTrigger?.symbolOnly && parsedSymbolTrigger.query.length > 0)}
+                onHoverIndex={setMenuHighlightIdx}
+                onSelect={executeMentionSelect}
+              />
+            </Suspense>
           )}
 
-          {variant === "hero" && <ComposerHeroHeader />}
+          {variant === "hero" && (
+            <Suspense fallback={null}>
+              <LazyComposerHeroHeader />
+            </Suspense>
+          )}
 
           <div
             data-occluding={occluding ? "true" : undefined}

@@ -139,11 +139,11 @@ impl VoiceService {
         let capabilities = tokio::task::spawn_blocking(local::capabilities).await?;
         Ok(WireMessage::VoiceConfigState {
             request_id,
-            state: VoiceConfigState {
+            state: Box::new(VoiceConfigState {
                 config,
                 models,
                 capabilities,
-            },
+            }),
         })
     }
 
@@ -348,7 +348,7 @@ pub(super) async fn handle(
         }
         WireMessage::UpdateVoiceConfig { config, .. } => {
             service.save(&config).await?;
-            service.snapshot(request_id, config).await
+            service.snapshot(request_id, *config).await
         }
         WireMessage::DownloadVoiceModel { model_id, .. } => {
             service.models.download(&model_id).await?;

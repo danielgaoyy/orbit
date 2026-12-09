@@ -14,9 +14,14 @@ import {
 } from "lucide-react";
 import {
   SettingCard,
-  SettingGroup,
   SettingDrawer,
+  SettingDrawerFooter,
+  SettingGroup,
   SettingResourceRow,
+  errorMessage,
+  formatArgsLine,
+  parseArgsLine,
+  useCopyFeedback,
 } from "@/components/settings/settings-primitives";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
@@ -38,46 +43,6 @@ import { cn } from "@/lib/utils";
 type AcpFilter = "installed" | "all" | "custom";
 
 const EMPTY_ACP_AGENTS: readonly AcpAgentAvailability[] = [];
-
-function parseArgsLine(raw: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
-        cur += raw[i + 1];
-        i += 1;
-      } else {
-        cur += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (cur.length > 0) {
-        out.push(cur);
-        cur = "";
-      }
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.length > 0) out.push(cur);
-  return out;
-}
-
-function formatArgsLine(args: string[]): string {
-  return args
-    .map((a) => (/[\s"'\\]/.test(a) ? `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : a))
-    .join(" ");
-}
 
 function parseEnvLines(raw: string): { env: Record<string, string>; error: boolean } {
   const env: Record<string, string> = Object.create(null);
@@ -184,7 +149,7 @@ function CustomAcpAgentDrawer({
       });
       setOpen(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -311,21 +276,12 @@ function CustomAcpAgentDrawer({
             </FieldError>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={saving}
-              onClick={() => setOpen(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button type="submit" size="sm" disabled={saving || !canSubmit}>
-              {saving && <Loader2 className="h-[12.5px] w-[12.5px] animate-spin" />}
-              <span>{t(editing ? "common.save" : "settings.acpAdd")}</span>
-            </Button>
-          </div>
+          <SettingDrawerFooter
+            saving={saving}
+            canSubmit={canSubmit}
+            submitLabel={t(editing ? "common.save" : "settings.acpAdd")}
+            onCancel={() => setOpen(false)}
+          />
         </FieldGroup>
       </form>
     </SettingDrawer>
@@ -351,7 +307,7 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
   const [refreshing, setRefreshing] = useState(false);
   const [probingIds, setProbingIds] = useState<Record<string, boolean>>({});
   const [probeResults, setProbeResults] = useState<Record<string, AcpProbeResult>>({});
-  const [copiedHintId, setCopiedHintId] = useState<string | null>(null);
+  const { copiedKey: copiedHintId, copy: copyInstallHint } = useCopyFeedback<string>(1400);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [modalState, setModalState] = useState<{ open: boolean; editing: AcpAgentSpec | null }>({
     open: false,
@@ -362,7 +318,6 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
   const probeSeqRef = useRef<Record<string, number>>({});
-  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -386,10 +341,6 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
     return () => {
       cancelled = true;
       mountedRef.current = false;
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
     };
   }, [hostId]);
 
@@ -511,25 +462,6 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
       delete next[spec.id];
       return next;
     });
-  };
-
-  const handleCopyInstall = async (agentId: string, hint: string) => {
-    try {
-      await navigator.clipboard.writeText(hint);
-      if (!mountedRef.current) return;
-      setCopiedHintId(agentId);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        copyTimerRef.current = null;
-        if (mountedRef.current) {
-          setCopiedHintId((cur) => (cur === agentId ? null : cur));
-        }
-      }, 1400);
-    } catch {
-      // ignore clipboard errors
-    }
   };
 
   const selected = acpAgents.find((agent) => agent.spec.id === expandedId);
@@ -705,7 +637,7 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
                   variant="ghost"
                   onClick={() => {
                     if (selected.spec.install_hint)
-                      void handleCopyInstall(selected.spec.id, selected.spec.install_hint);
+                      void copyInstallHint(selected.spec.install_hint, selected.spec.id);
                   }}
                 >
                   {copiedHintId === selected.spec.id ? <Check /> : <Copy />}

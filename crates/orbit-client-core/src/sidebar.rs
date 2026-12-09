@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::contract::GitReposInspectionView;
 use crate::viewmodel::{AgentCardView, ClientProjectView, cwd_paths_equivalent};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarProjectSort {
     #[default]
@@ -42,7 +42,7 @@ impl From<SidebarProjectSort> for SidebarSortMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarThreadFilter {
     #[default]

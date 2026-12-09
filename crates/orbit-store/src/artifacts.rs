@@ -346,7 +346,7 @@ impl OrbitStore {
         workspace_id: Option<&str>,
         agent_id: Option<&str>,
     ) -> Result<Vec<ArtifactSummary>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let ws = workspace_id.map(str::trim).filter(|s| !s.is_empty());
         let ag = agent_id.map(str::trim).filter(|s| !s.is_empty());
 
@@ -403,7 +403,7 @@ impl OrbitStore {
         artifact_id: &str,
         version: Option<u32>,
     ) -> Result<Option<ArtifactDetail>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let Some(mut summary) = conn
             .query_row(
                 "SELECT artifact_id, workspace_id, agent_id, title, kind, language,
@@ -474,7 +474,7 @@ impl OrbitStore {
         artifact_id: &str,
         version: u32,
     ) -> Result<Option<ArtifactRevisionContent>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT artifact_id, version, content, created_at
              FROM artifact_revisions
@@ -501,7 +501,7 @@ impl OrbitStore {
         workspace_id: &str,
         resource_uri: &str,
     ) -> Result<Option<ArtifactSummary>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT artifact_id, workspace_id, agent_id, title, kind, language,
                     mime_type, resource_uri, mcp_server_name, version, byte_len, created_at, updated_at
@@ -523,7 +523,7 @@ impl OrbitStore {
         title: &str,
         kind: ArtifactKind,
     ) -> Result<Option<ArtifactSummary>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT artifact_id, workspace_id, agent_id, title, kind, language,
                     mime_type, resource_uri, mcp_server_name, version, byte_len, created_at, updated_at

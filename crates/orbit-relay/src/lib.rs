@@ -5,8 +5,11 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::future::Future;
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -29,7 +32,7 @@ use orbit_crypto::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
 /// Max WebSocket frame & message size across tunnel/client relay endpoints (48 MiB, safely carrying up to
@@ -46,15 +49,24 @@ const DAEMON_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_CONCURRENT_CONTROL_POPS: usize = 64;
 /// Hard cap on simultaneous unauthenticated `/v1/daemon/tunnel` attach handshakes.
 const MAX_CONCURRENT_TUNNEL_ATTACHES: usize = 128;
+/// Default bounded queue depth of pending client upgrades per registered daemon before returning 503.
+const DEFAULT_DAEMON_ACCEPT_QUEUE_CAP: usize = 32;
+/// Bounded outbound control frame queue per daemon (prevents slow control writes from stalling heartbeats).
+const CONTROL_OUTBOUND_QUEUE_CAP: usize = 64;
+/// Upper bound on flushing a single small control frame to a daemon control WebSocket.
+const RELAY_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Shared deadline covering encrypted `open_tunnel` dispatch and daemon `/v1/daemon/tunnel` attachment.
 const TUNNEL_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Body returned by `GET /v1/daemon/probe` on HTTP 200 so clients can confirm an Orbit Relay endpoint.
 pub const RELAY_PROBE_OK_BODY: &str = "orbit-relay-ok";
+/// Sentinel allowlist entry injected by [`RelayPersistedConfig::load`] when an existing `relay.json`
+/// cannot be read or parsed, ensuring legacy callers fail CLOSED instead of opening the relay.
+pub const FAIL_CLOSED_CONFIG_SENTINEL: &str = "!orbit-relay-corrupt-config-fail-closed!";
 const RELAY_CONTROL_PING_INTERVAL: Duration = Duration::from_secs(20);
 const RELAY_CONTROL_DEADLINE: Duration = Duration::from_secs(65);
 const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RelayPersistedConfig {
     pub listen_addr: SocketAddr,
     pub allowed_pubkeys: Vec<String>,
@@ -62,6 +74,19 @@ pub struct RelayPersistedConfig {
     /// to register/connect without pre-registering individual pubkeys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_token: Option<String>,
+}
+
+impl fmt::Debug for RelayPersistedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayPersistedConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("allowed_pubkeys", &self.allowed_pubkeys)
+            .field(
+                "fleet_token",
+                &self.fleet_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for RelayPersistedConfig {
@@ -75,25 +100,104 @@ impl Default for RelayPersistedConfig {
 }
 
 impl RelayPersistedConfig {
-    pub fn load(home_dir: &Path) -> Self {
+    /// Strictly load `relay.json` from `home_dir`.
+    ///
+    /// Returns `Ok(None)` **only** when `relay.json` does not exist. Any I/O or JSON parse error
+    /// returns `Err(...)` so callers fail closed rather than silently starting an open relay.
+    pub fn load_strict(home_dir: &Path) -> anyhow::Result<Option<Self>> {
         let path = home_dir.join("relay.json");
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => Zeroizing::new(s),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("failed to read relay config {}", path.display())));
+            }
+        };
+        let cfg: Self = serde_json::from_str(&raw).map_err(|err| {
+            anyhow::Error::new(err).context(format!(
+                "failed to parse relay config {} (refusing to fail open)",
+                path.display()
+            ))
+        })?;
+        Ok(Some(cfg))
     }
 
+    /// Load `relay.json` from `home_dir`. Prefer [`Self::load_strict`] for explicit error handling.
+    ///
+    /// When `relay.json` does not exist, returns [`Self::default()`]. When `relay.json` exists
+    /// but is corrupt or unreadable, logs an error and returns a **fail-closed** configuration
+    /// that denies all requests and refuses accidental overwrite on [`Self::save`].
+    pub fn load(home_dir: &Path) -> Self {
+        match Self::load_strict(home_dir) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => Self::default(),
+            Err(err) => {
+                error!(
+                    path = %home_dir.join("relay.json").display(),
+                    error = %err,
+                    "Failed to load relay.json; failing CLOSED (denying all requests) instead of falling back to an open relay"
+                );
+                Self {
+                    listen_addr: Self::default().listen_addr,
+                    allowed_pubkeys: vec![FAIL_CLOSED_CONFIG_SENTINEL.to_string()],
+                    fleet_token: None,
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if this configuration was constructed in fail-closed mode after a corrupt read.
+    pub fn is_fail_closed(&self) -> bool {
+        self.allowed_pubkeys
+            .iter()
+            .any(|k| k == FAIL_CLOSED_CONFIG_SENTINEL)
+    }
+
+    /// Atomically persist `relay.json` with `0o600` mode set at temp-file creation time before
+    /// writing any bytes, followed by `sync_all()` and atomic `rename()`.
     pub fn save(&self, home_dir: &Path) -> std::io::Result<()> {
+        if self.is_fail_closed() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "refusing to overwrite corrupt relay.json loaded in fail-closed state",
+            ));
+        }
         std::fs::create_dir_all(home_dir)?;
         let path = home_dir.join("relay.json");
-        let raw = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&path, raw)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let tmp_path = home_dir.join(format!(
+            "relay.json.tmp.{}.{}",
+            std::process::id(),
+            &rand_hex_256()[..16]
+        ));
+        let raw =
+            Zeroizing::new(serde_json::to_string_pretty(self).map_err(std::io::Error::other)?);
+
+        let write_result: std::io::Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(raw.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&tmp_path, &path)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
         }
-        Ok(())
+        write_result
     }
 }
 
@@ -107,16 +211,149 @@ pub struct RelayConfig {
     pub fleet_token: Option<String>,
 }
 
-struct PendingClient {
-    client_to_daemon_rx: mpsc::Receiver<Message>,
-    daemon_to_client_tx: mpsc::Sender<Message>,
+impl fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("allowed_pubkeys_count", &self.allowed_pubkeys.len())
+            .field(
+                "fleet_token",
+                &self.fleet_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Live-reloadable admission policy checked on new daemon/client connections without severing
+/// active E2EE sessions.
+#[derive(Clone)]
+pub struct RelayAuthPolicy {
+    pub allowed_pubkeys: HashSet<String>,
+    pub fleet_token: Option<Zeroizing<String>>,
+    pub fail_closed: bool,
+}
+
+impl fmt::Debug for RelayAuthPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayAuthPolicy")
+            .field("allowed_pubkeys_count", &self.allowed_pubkeys.len())
+            .field(
+                "fleet_token",
+                &self.fleet_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("fail_closed", &self.fail_closed)
+            .finish()
+    }
+}
+
+impl RelayAuthPolicy {
+    pub fn from_parts(allowed_pubkeys: HashSet<String>, fleet_token: Option<String>) -> Self {
+        let fail_closed = allowed_pubkeys.contains(FAIL_CLOSED_CONFIG_SENTINEL);
+        let clean_keys: HashSet<String> = allowed_pubkeys
+            .into_iter()
+            .filter(|k| !k.trim().is_empty() && k != FAIL_CLOSED_CONFIG_SENTINEL)
+            .collect();
+        let clean_token = fleet_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Zeroizing::new);
+        Self {
+            allowed_pubkeys: clean_keys,
+            fleet_token: clean_token,
+            fail_closed,
+        }
+    }
+
+    pub fn from_persisted(cfg: &RelayPersistedConfig) -> Self {
+        Self::from_parts(
+            cfg.allowed_pubkeys.iter().cloned().collect(),
+            cfg.fleet_token.clone(),
+        )
+    }
+
+    pub fn is_authorized(
+        &self,
+        pubkey: &str,
+        headers: &HeaderMap,
+        query_token: Option<&str>,
+    ) -> bool {
+        if self.fail_closed {
+            return false;
+        }
+        if self.allowed_pubkeys.is_empty() && self.fleet_token.is_none() {
+            return true;
+        }
+        if self.allowed_pubkeys.contains(pubkey) {
+            return true;
+        }
+        if let Some(expected) = self.fleet_token.as_deref()
+            && let Some(candidate) = extract_bearer_token(headers).or(query_token)
+        {
+            return orbit_crypto::constant_time_eq(expected.as_bytes(), candidate.as_bytes());
+        }
+        false
+    }
+}
+
+/// Thread-safe handle to the active [`RelayAuthPolicy`], supporting live updates and `SIGHUP` reloads.
+#[derive(Clone)]
+pub struct RelayPolicyHandle {
+    inner: Arc<RwLock<RelayAuthPolicy>>,
+}
+
+impl RelayPolicyHandle {
+    pub fn new(policy: RelayAuthPolicy) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(policy)),
+        }
+    }
+
+    pub fn from_config(config: &RelayConfig) -> Self {
+        Self::new(RelayAuthPolicy::from_parts(
+            (*config.allowed_pubkeys).clone(),
+            config.fleet_token.clone(),
+        ))
+    }
+
+    /// Atomically replace the active auth policy without dropping existing sessions.
+    pub async fn update(&self, policy: RelayAuthPolicy) {
+        *self.inner.write().await = policy;
+    }
+
+    /// Snapshot the currently active auth policy.
+    pub async fn snapshot(&self) -> RelayAuthPolicy {
+        self.inner.read().await.clone()
+    }
+
+    /// Strictly reload `relay.json` from `home_dir` and atomically apply the new policy.
+    ///
+    /// - Returns `Ok(true)` if `relay.json` existed, parsed cleanly, and updated the policy.
+    /// - Returns `Ok(false)` if `relay.json` does not exist (active policy unchanged).
+    /// - Returns `Err(...)` if `relay.json` is corrupt/unreadable, keeping the previous valid
+    ///   in-memory policy intact rather than disrupting active service or failing open.
+    pub async fn reload_from_home(&self, home_dir: &Path) -> anyhow::Result<bool> {
+        let Some(cfg) = RelayPersistedConfig::load_strict(home_dir)? else {
+            return Ok(false);
+        };
+        let next = RelayAuthPolicy::from_persisted(&cfg);
+        let allowlist_count = next.allowed_pubkeys.len();
+        let has_fleet_token = next.fleet_token.is_some();
+        self.update(next).await;
+        info!(
+            allowlist_count,
+            has_fleet_token,
+            path = %home_dir.join("relay.json").display(),
+            "Live-reloaded Orbit Relay auth policy"
+        );
+        Ok(true)
+    }
 }
 
 struct RegisteredHost {
     /// Monotonic connection identifier preventing a stale control loop exit from evicting a newer registration.
     conn_id: u64,
-    /// Channel to ask the connected Daemon to spawn a new E2EE tunnel for an incoming mobile client.
-    accept_tx: mpsc::Sender<PendingClient>,
+    /// Bounded channel transferring upgraded client WebSockets directly to the Daemon control task.
+    accept_tx: mpsc::Sender<WebSocket>,
 }
 
 struct WaitingTunnel {
@@ -131,8 +368,7 @@ struct WaitingTunnel {
 
 #[derive(Clone)]
 struct RelayState {
-    allowed_pubkeys: Arc<HashSet<String>>,
-    fleet_token: Option<String>,
+    policy: RelayPolicyHandle,
     hosts: Arc<RwLock<HashMap<String, RegisteredHost>>>,
     waiting_tunnels: Arc<RwLock<HashMap<String, WaitingTunnel>>>,
     next_conn_id: Arc<AtomicU64>,
@@ -140,21 +376,18 @@ struct RelayState {
     attach_semaphore: Arc<Semaphore>,
     pop_timeout: Duration,
     tunnel_timeout: Duration,
+    accept_queue_cap: usize,
 }
 
 impl RelayState {
     fn new(
-        allowed_pubkeys: Arc<HashSet<String>>,
-        fleet_token: Option<String>,
+        policy: RelayPolicyHandle,
         pop_timeout: Duration,
         max_concurrent_pops: usize,
         tunnel_timeout: Duration,
     ) -> Self {
         Self {
-            allowed_pubkeys,
-            fleet_token: fleet_token
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty()),
+            policy,
             hosts: Arc::new(RwLock::new(HashMap::new())),
             waiting_tunnels: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(0)),
@@ -162,6 +395,85 @@ impl RelayState {
             attach_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNEL_ATTACHES)),
             pop_timeout,
             tunnel_timeout,
+            accept_queue_cap: DEFAULT_DAEMON_ACCEPT_QUEUE_CAP,
+        }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn default_orbit_home() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("ORBIT_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(|h| PathBuf::from(h).join(".orbit"))
+}
+
+#[cfg(unix)]
+fn spawn_sighup_reloader(policy: RelayPolicyHandle, home_dir: PathBuf) -> Option<AbortOnDrop> {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(mut sig) => Some(AbortOnDrop(tokio::spawn(async move {
+            while sig.recv().await.is_some() {
+                if let Err(err) = policy.reload_from_home(&home_dir).await {
+                    warn!(
+                        error = %err,
+                        path = %home_dir.join("relay.json").display(),
+                        "SIGHUP relay policy reload failed; keeping previous active policy"
+                    );
+                }
+            }
+        }))),
+        Err(err) => {
+            warn!(error = %err, "Failed to register SIGHUP reload handler");
+            None
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn spawn_sighup_reloader(_policy: RelayPolicyHandle, _home_dir: PathBuf) -> Option<AbortOnDrop> {
+    None
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            warn!(error = %err, "Failed to install Ctrl+C shutdown handler");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to install SIGTERM shutdown handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            info!("Received SIGINT, initiating graceful shutdown of Orbit Relay");
+        }
+        _ = terminate => {
+            info!("Received SIGTERM, initiating graceful shutdown of Orbit Relay");
         }
     }
 }
@@ -202,13 +514,41 @@ pub async fn run_relay(config: RelayConfig) -> anyhow::Result<()> {
 }
 
 pub async fn run_relay_with_web(config: RelayConfig, web: Option<Router>) -> anyhow::Result<()> {
-    let has_fleet_token = config
-        .fleet_token
-        .as_deref()
-        .is_some_and(|t| !t.trim().is_empty());
+    run_relay_with_options(config, web, default_orbit_home(), shutdown_signal()).await
+}
+
+/// Run the Orbit Relay server with an optional custom reload home directory (used for Unix
+/// `SIGHUP` live policy reloads) and an explicit graceful shutdown trigger.
+pub async fn run_relay_with_options<F>(
+    config: RelayConfig,
+    web: Option<Router>,
+    reload_home_dir: Option<PathBuf>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let policy = RelayPolicyHandle::from_config(&config);
+    let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
+    serve_relay_with_shutdown(listener, policy, web, reload_home_dir, shutdown).await
+}
+
+/// Serve Orbit Relay on an already-bound [`tokio::net::TcpListener`] with a live-reloadable
+/// [`RelayPolicyHandle`] and graceful shutdown future.
+pub async fn serve_relay_with_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    policy: RelayPolicyHandle,
+    web: Option<Router>,
+    reload_home_dir: Option<PathBuf>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let snap = policy.snapshot().await;
+    let _sighup_guard = reload_home_dir.and_then(|dir| spawn_sighup_reloader(policy.clone(), dir));
     let state = RelayState::new(
-        config.allowed_pubkeys.clone(),
-        config.fleet_token,
+        policy,
         DAEMON_POP_TIMEOUT,
         MAX_CONCURRENT_CONTROL_POPS,
         TUNNEL_ATTACH_TIMEOUT,
@@ -219,14 +559,17 @@ pub async fn run_relay_with_web(config: RelayConfig, web: Option<Router>) -> any
         None => app,
     };
 
-    let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
+    let bound_addr = listener.local_addr()?;
     info!(
-        addr = %config.listen_addr,
-        allowlist_count = config.allowed_pubkeys.len(),
-        has_fleet_token,
+        addr = %bound_addr,
+        allowlist_count = snap.allowed_pubkeys.len(),
+        has_fleet_token = snap.fleet_token.is_some(),
+        fail_closed = snap.fail_closed,
         "Orbit Zero-Knowledge Relay listening"
     );
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
     Ok(())
 }
 
@@ -242,24 +585,14 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn is_request_authorized(
+async fn is_request_authorized(
     state: &RelayState,
     pubkey: &str,
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> bool {
-    if state.allowed_pubkeys.is_empty() && state.fleet_token.is_none() {
-        return true;
-    }
-    if state.allowed_pubkeys.contains(pubkey) {
-        return true;
-    }
-    if let Some(expected) = state.fleet_token.as_deref()
-        && let Some(candidate) = extract_bearer_token(headers).or(query_token)
-    {
-        return orbit_crypto::constant_time_eq(expected.as_bytes(), candidate.as_bytes());
-    }
-    false
+    let policy = state.policy.inner.read().await;
+    policy.is_authorized(pubkey, headers, query_token)
 }
 
 /// Pure read-only preflight probe for CLI onboarding (`orbit use-relay`).
@@ -269,7 +602,7 @@ async fn http_daemon_probe(
     Query(q): Query<HostRegisterQuery>,
     State(state): State<RelayState>,
 ) -> impl IntoResponse {
-    if !is_request_authorized(&state, &q.pubkey, &headers, q.token.as_deref()) {
+    if !is_request_authorized(&state, &q.pubkey, &headers, q.token.as_deref()).await {
         return (StatusCode::FORBIDDEN, "forbidden");
     }
     if q.pubkey.trim() != q.pubkey || decode_key_32(&q.pubkey).is_err() {
@@ -284,7 +617,7 @@ async fn ws_daemon_control(
     Query(q): Query<HostRegisterQuery>,
     State(state): State<RelayState>,
 ) -> impl IntoResponse {
-    if !is_request_authorized(&state, &q.pubkey, &headers, q.token.as_deref()) {
+    if !is_request_authorized(&state, &q.pubkey, &headers, q.token.as_deref()).await {
         warn!(pubkey = %q.pubkey, "Rejected unauthorized daemon registration");
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -393,7 +726,7 @@ async fn handle_daemon_control(
         };
 
     let my_conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let (accept_tx, mut accept_rx) = mpsc::channel::<PendingClient>(32);
+    let (accept_tx, mut accept_rx) = mpsc::channel::<WebSocket>(state.accept_queue_cap);
     state.hosts.write().await.insert(
         pubkey.clone(),
         RegisteredHost {
@@ -407,18 +740,30 @@ async fn handle_daemon_control(
         "Host daemon authenticated (PoP) and registered on relay"
     );
 
+    let write_timeout = state.tunnel_timeout.min(RELAY_CONTROL_WRITE_TIMEOUT);
     let registered_ack = serde_json::json!({ "op": "registered" }).to_string();
     let ack_sent = match control_chan.seal_record(registered_ack.as_bytes()) {
-        Ok(ct) => tokio::time::timeout(
-            state.tunnel_timeout,
-            socket.send(Message::Binary(ct.into())),
-        )
-        .await
-        .is_ok_and(|res| res.is_ok()),
+        Ok(ct) => tokio::time::timeout(write_timeout, socket.send(Message::Binary(ct.into())))
+            .await
+            .is_ok_and(|res| res.is_ok()),
         Err(_) => false,
     };
 
     if ack_sent {
+        let (mut ctrl_sink, mut ctrl_stream) = socket.split();
+        let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<Message>(CONTROL_OUTBOUND_QUEUE_CAP);
+        let mut writer_handle = tokio::spawn(async move {
+            while let Some(msg) = ctrl_out_rx.recv().await {
+                if !tokio::time::timeout(write_timeout, ctrl_sink.send(msg))
+                    .await
+                    .is_ok_and(|res| res.is_ok())
+                {
+                    break;
+                }
+            }
+            let _ = tokio::time::timeout(DAEMON_CLOSE_TIMEOUT, ctrl_sink.close()).await;
+        });
+
         let mut ping_interval = tokio::time::interval(RELAY_CONTROL_PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_interval.tick().await;
@@ -426,6 +771,9 @@ async fn handle_daemon_control(
 
         loop {
             tokio::select! {
+                _ = &mut writer_handle => {
+                    break;
+                }
                 _ = ping_interval.tick() => {
                     if last_seen.elapsed() > RELAY_CONTROL_DEADLINE {
                         warn!(
@@ -435,12 +783,48 @@ async fn handle_daemon_control(
                         );
                         break;
                     }
-                    if socket.send(Message::Ping(b"hb".to_vec().into())).await.is_err() {
+                    if matches!(
+                        ctrl_out_tx.try_send(Message::Ping(b"hb".to_vec().into())),
+                        Err(mpsc::error::TrySendError::Closed(_))
+                    ) {
                         break;
                     }
                 }
                 maybe_client = accept_rx.recv() => {
-                    let Some(pending) = maybe_client else { break; };
+                    let Some(mut client_ws) = maybe_client else { break; };
+                    // Reserve outbound control slot BEFORE sealing so a full queue never
+                    // advances the Noise transport nonce without transmitting the frame.
+                    let write_permit = match ctrl_out_tx.try_reserve() {
+                        Ok(permit) => permit,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            warn!(
+                                pubkey = %pubkey,
+                                conn_id = my_conn_id,
+                                "Daemon control outbound queue full; shedding incoming client tunnel"
+                            );
+                            tokio::spawn(async move {
+                                close_socket_bounded(
+                                    &mut client_ws,
+                                    close_code::AGAIN,
+                                    "daemon control queue busy",
+                                )
+                                .await;
+                            });
+                            continue;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            tokio::spawn(async move {
+                                close_socket_bounded(
+                                    &mut client_ws,
+                                    close_code::AWAY,
+                                    "daemon disconnected",
+                                )
+                                .await;
+                            });
+                            break;
+                        }
+                    };
+
                     let tunnel_id = generate_tunnel_id();
                     let mut attach_secret = Zeroizing::new([0u8; 32]);
                     rand::rng().fill_bytes(&mut *attach_secret);
@@ -458,44 +842,57 @@ async fn handle_daemon_control(
                         },
                     );
 
-                    let notify = serde_json::json!({
-                        "op": "open_tunnel",
-                        "tunnel_id": tunnel_id,
-                        "attach_secret": attach_secret_b64,
-                    }).to_string();
+                    let notify = Zeroizing::new(
+                        serde_json::json!({
+                            "op": "open_tunnel",
+                            "tunnel_id": tunnel_id,
+                            "attach_secret": attach_secret_b64,
+                        })
+                        .to_string(),
+                    );
                     let Ok(ct) = control_chan.seal_record(notify.as_bytes()) else {
                         state.waiting_tunnels.write().await.remove(&tunnel_id);
+                        tokio::spawn(async move {
+                            close_socket_bounded(
+                                &mut client_ws,
+                                close_code::ERROR,
+                                "control encryption failure",
+                            )
+                            .await;
+                        });
                         break;
                     };
 
-                    let sent = tokio::time::timeout_at(
-                        deadline,
-                        socket.send(Message::Binary(ct.into())),
-                    )
-                    .await
-                    .is_ok_and(|res| res.is_ok());
-                    if !sent {
-                        state.waiting_tunnels.write().await.remove(&tunnel_id);
-                        break;
-                    }
+                    // Non-blocking send off the control select! loop so slow writes cannot
+                    // stall heartbeats or control frame reads.
+                    write_permit.send(Message::Binary(ct.into()));
 
                     let waiting_tunnels = state.waiting_tunnels.clone();
-                    let tid_cleanup = tunnel_id.clone();
+                    let tid_cleanup = tunnel_id;
                     tokio::spawn(async move {
                         if let Ok(Ok(daemon_ws)) =
                             tokio::time::timeout_at(deadline, tun_rx).await
                         {
-                            bridge_ciphertext_streams(daemon_ws, pending).await;
+                            bridge_ciphertext_streams(client_ws, daemon_ws).await;
                         } else {
                             waiting_tunnels.write().await.remove(&tid_cleanup);
+                            close_socket_bounded(
+                                &mut client_ws,
+                                close_code::NORMAL,
+                                "tunnel attach timeout",
+                            )
+                            .await;
                         }
                     });
                 }
-                msg = socket.recv() => {
+                msg = ctrl_stream.next() => {
                     match msg {
                         Some(Ok(Message::Ping(p))) => {
                             last_seen = tokio::time::Instant::now();
-                            if socket.send(Message::Pong(p)).await.is_err() {
+                            if matches!(
+                                ctrl_out_tx.try_send(Message::Pong(p)),
+                                Err(mpsc::error::TrySendError::Closed(_))
+                            ) {
                                 break;
                             }
                         }
@@ -507,6 +904,7 @@ async fn handle_daemon_control(
                 }
             }
         }
+        drop(ctrl_out_tx);
     }
 
     let removed = {
@@ -584,7 +982,7 @@ async fn ws_daemon_tunnel(
     Query(q): Query<TunnelAttachQuery>,
     State(state): State<RelayState>,
 ) -> impl IntoResponse {
-    if !is_request_authorized(&state, &q.pubkey, &headers, q.token.as_deref()) {
+    if !is_request_authorized(&state, &q.pubkey, &headers, q.token.as_deref()).await {
         return StatusCode::FORBIDDEN.into_response();
     }
     let (attach_secret, deadline) = {
@@ -654,7 +1052,7 @@ async fn ws_client_connect(
     Query(q): Query<ClientConnectQuery>,
     State(state): State<RelayState>,
 ) -> impl IntoResponse {
-    if !is_request_authorized(&state, &pubkey, &headers, q.token.as_deref()) {
+    if !is_request_authorized(&state, &pubkey, &headers, q.token.as_deref()).await {
         return StatusCode::FORBIDDEN.into_response();
     }
     let accept_tx = state
@@ -666,80 +1064,58 @@ async fn ws_client_connect(
     let Some(accept_tx) = accept_tx else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
+    let permit = match accept_tx.try_reserve_owned() {
+        Ok(permit) => permit,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!(
+                pubkey = %pubkey,
+                "Rejected client connect: daemon accept queue full"
+            );
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
 
     ws.max_frame_size(MAX_RELAY_WS_FRAME_BYTES)
         .max_message_size(MAX_RELAY_WS_FRAME_BYTES)
         .on_upgrade(move |client_ws| async move {
-            let (c2d_tx, c2d_rx) = mpsc::channel::<Message>(128);
-            let (d2c_tx, mut d2c_rx) = mpsc::channel::<Message>(128);
-
-            if accept_tx
-                .send(PendingClient {
-                    client_to_daemon_rx: c2d_rx,
-                    daemon_to_client_tx: d2c_tx,
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
-
-            let (mut c_sink, mut c_stream) = client_ws.split();
-            loop {
-                tokio::select! {
-                    maybe_out = d2c_rx.recv() => {
-                        match maybe_out {
-                            Some(msg) => {
-                                if c_sink.send(msg).await.is_err() {
-                                    break;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                    maybe_in = c_stream.next() => {
-                        match maybe_in {
-                            Some(Ok(msg)) => {
-                                if c2d_tx.send(msg).await.is_err() {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                }
-            }
-            let _ = tokio::time::timeout(DAEMON_CLOSE_TIMEOUT, c_sink.close()).await;
+            permit.send(client_ws);
         })
 }
 
-async fn bridge_ciphertext_streams(daemon_ws: WebSocket, mut pending: PendingClient) {
+async fn bridge_ciphertext_streams(client_ws: WebSocket, daemon_ws: WebSocket) {
+    let (mut c_sink, mut c_stream) = client_ws.split();
     let (mut d_sink, mut d_stream) = daemon_ws.split();
-    loop {
+
+    {
+        let c_to_d = async {
+            while let Some(Ok(msg)) = c_stream.next().await {
+                let is_close = matches!(msg, Message::Close(_));
+                if d_sink.send(msg).await.is_err() || is_close {
+                    break;
+                }
+            }
+        };
+        let d_to_c = async {
+            while let Some(Ok(msg)) = d_stream.next().await {
+                let is_close = matches!(msg, Message::Close(_));
+                if c_sink.send(msg).await.is_err() || is_close {
+                    break;
+                }
+            }
+        };
         tokio::select! {
-            maybe_in = pending.client_to_daemon_rx.recv() => {
-                match maybe_in {
-                    Some(msg) => {
-                        if d_sink.send(msg).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-            maybe_out = d_stream.next() => {
-                match maybe_out {
-                    Some(Ok(msg)) => {
-                        if pending.daemon_to_client_tx.send(msg).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
+            _ = c_to_d => {}
+            _ = d_to_c => {}
         }
     }
-    let _ = tokio::time::timeout(DAEMON_CLOSE_TIMEOUT, d_sink.close()).await;
+
+    let _ = tokio::join!(
+        tokio::time::timeout(DAEMON_CLOSE_TIMEOUT, c_sink.close()),
+        tokio::time::timeout(DAEMON_CLOSE_TIMEOUT, d_sink.close()),
+    );
 }
 
 /// Generate a 256-bit CSPRNG tunnel identifier (`tun_<64 lowercase hex chars>`).
@@ -807,13 +1183,9 @@ mod tests {
         max_concurrent_pops: usize,
         tunnel_timeout: Duration,
     ) -> (SocketAddr, RelayState, tokio::task::JoinHandle<()>) {
-        let state = RelayState::new(
-            Arc::new(allowed_pubkeys),
-            fleet_token,
-            pop_timeout,
-            max_concurrent_pops,
-            tunnel_timeout,
-        );
+        let policy =
+            RelayPolicyHandle::new(RelayAuthPolicy::from_parts(allowed_pubkeys, fleet_token));
+        let state = RelayState::new(policy, pop_timeout, max_concurrent_pops, tunnel_timeout);
         let app = build_relay_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1650,5 +2022,288 @@ mod tests {
         assert_eq!(body, RELAY_PROBE_OK_BODY);
 
         server.abort();
+    }
+
+    #[test]
+    fn corrupt_relay_json_fails_closed_and_atomic_save_enforces_0600() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_relay_cfg_test_{}_{}",
+            std::process::id(),
+            &rand_hex_256()[..12]
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. Missing file -> load_strict returns Ok(None), load returns default (open)
+        assert!(
+            RelayPersistedConfig::load_strict(&dir)
+                .expect("missing ok")
+                .is_none()
+        );
+        let missing_cfg = RelayPersistedConfig::load(&dir);
+        assert!(!missing_cfg.is_fail_closed());
+
+        // 2. Corrupt relay.json -> load_strict returns Err, load fails CLOSED, save refuses clobber
+        let cfg_path = dir.join("relay.json");
+        std::fs::write(&cfg_path, "{ not valid json").expect("write corrupt");
+        assert!(
+            RelayPersistedConfig::load_strict(&dir).is_err(),
+            "corrupt relay.json must return Err from load_strict"
+        );
+        let loaded_corrupt = RelayPersistedConfig::load(&dir);
+        assert!(loaded_corrupt.is_fail_closed());
+        let policy = RelayAuthPolicy::from_persisted(&loaded_corrupt);
+        assert!(policy.fail_closed);
+        let empty_headers = HeaderMap::new();
+        assert!(!policy.is_authorized("any_pubkey", &empty_headers, None));
+        assert!(!policy.is_authorized(FAIL_CLOSED_CONFIG_SENTINEL, &empty_headers, None));
+        assert!(
+            loaded_corrupt.save(&dir).is_err(),
+            "save() must refuse to overwrite corrupt relay.json from fail-closed state"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("read corrupt"),
+            "{ not valid json"
+        );
+
+        // 3. Valid atomic save creates 0o600 file with no leftover temp files and redacted Debug
+        let secret = "fleet_tok_super_secret_0600";
+        let valid_cfg = RelayPersistedConfig {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 7879)),
+            allowed_pubkeys: vec!["pk_one".to_string()],
+            fleet_token: Some(secret.to_string()),
+        };
+        valid_cfg.save(&dir).expect("atomic save");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path)
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "relay.json must be strictly 0o600");
+        }
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "no temp files should remain");
+
+        let reloaded = RelayPersistedConfig::load_strict(&dir)
+            .expect("strict reload")
+            .expect("some cfg");
+        assert_eq!(reloaded.listen_addr, valid_cfg.listen_addr);
+        assert_eq!(reloaded.allowed_pubkeys, valid_cfg.allowed_pubkeys);
+        assert_eq!(reloaded.fleet_token.as_deref(), Some(secret));
+
+        let dbg_persisted = format!("{reloaded:?}");
+        assert!(!dbg_persisted.contains(secret));
+        assert!(dbg_persisted.contains("<redacted>"));
+
+        let runtime_cfg = RelayConfig {
+            listen_addr: reloaded.listen_addr,
+            allowed_pubkeys: Arc::new(reloaded.allowed_pubkeys.into_iter().collect()),
+            fleet_token: reloaded.fleet_token,
+        };
+        let dbg_runtime = format!("{runtime_cfg:?}");
+        assert!(!dbg_runtime.contains(secret));
+        assert!(dbg_runtime.contains("<redacted>"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn client_connect_sheds_load_with_503_when_daemon_accept_queue_is_full() {
+        let kp = HostIdentityKeypair::generate().expect("keygen");
+        let mut allowed = HashSet::new();
+        allowed.insert(kp.public_key_b64.clone());
+
+        let (addr, state, server) = spawn_test_relay(allowed, Duration::from_secs(5)).await;
+
+        // Register a host with a capacity-1 accept queue whose receiver does not drain yet.
+        let (accept_tx, mut accept_rx) = mpsc::channel::<WebSocket>(1);
+        state.hosts.write().await.insert(
+            kp.public_key_b64.clone(),
+            RegisteredHost {
+                conn_id: 999,
+                accept_tx,
+            },
+        );
+
+        let client_url = format!("ws://{addr}/v1/client/{}", kp.public_key_b64);
+        // 1st client fills the single accept slot
+        let (mut first_client, _) = connect_async(&client_url).await.expect("first client");
+        // 2nd client MUST be shed before upgrade with HTTP 503 Service Unavailable
+        assert_ws_http_status(&client_url, 503).await;
+
+        // Draining the first WebSocket frees the slot and verifies direct WebSocket delivery
+        let mut received_ws = tokio::time::timeout(Duration::from_secs(2), accept_rx.recv())
+            .await
+            .expect("recv timeout")
+            .expect("received client ws");
+        first_client
+            .send(TungMsg::Binary(b"direct-socket-frame".to_vec().into()))
+            .await
+            .expect("send direct");
+        let frame = tokio::time::timeout(Duration::from_secs(2), received_ws.recv())
+            .await
+            .expect("ws recv timeout")
+            .expect("ws frame")
+            .expect("ws ok");
+        assert_eq!(
+            frame,
+            Message::Binary(b"direct-socket-frame".to_vec().into())
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_policy_reload_admits_new_host_without_severing_active_tunnel() {
+        let daemon_a = HostIdentityKeypair::generate().expect("daemon a");
+        let daemon_b = HostIdentityKeypair::generate().expect("daemon b");
+        let mut allowed = HashSet::new();
+        allowed.insert(daemon_a.public_key_b64.clone());
+
+        let (addr, state, server) = spawn_test_relay(allowed, Duration::from_secs(5)).await;
+        let (mut ctrl_a, mut chan_a) = connect_authenticated_daemon(addr, &daemon_a).await;
+
+        // Establish an active client<->daemon_a bridged tunnel
+        let (mut client_ws, _) = connect_async(&format!(
+            "ws://{addr}/v1/client/{}",
+            daemon_a.public_key_b64
+        ))
+        .await
+        .expect("client connect");
+        let (open_json, _) = recv_encrypted_control_json(&mut ctrl_a, &mut chan_a).await;
+        let tunnel_id = open_json
+            .get("tunnel_id")
+            .and_then(|v| v.as_str())
+            .expect("tunnel_id");
+        let attach_secret = decode_key_32(
+            open_json
+                .get("attach_secret")
+                .and_then(|v| v.as_str())
+                .expect("attach_secret"),
+        )
+        .expect("decode attach_secret");
+        let mut daemon_a_tun =
+            attach_authenticated_tunnel(addr, &daemon_a.public_key_b64, tunnel_id, &attach_secret)
+                .await;
+
+        // Before reload, daemon_b is rejected with 403
+        assert_ws_http_status(
+            &format!(
+                "ws://{addr}/v1/daemon/control?pubkey={}",
+                daemon_b.public_key_b64
+            ),
+            403,
+        )
+        .await;
+
+        // Persist updated relay.json authorizing daemon_b and live-reload
+        let home_dir = std::env::temp_dir().join(format!(
+            "orbit_relay_reload_{}_{}",
+            std::process::id(),
+            &rand_hex_256()[..12]
+        ));
+        let updated = RelayPersistedConfig {
+            listen_addr: addr,
+            allowed_pubkeys: vec![
+                daemon_a.public_key_b64.clone(),
+                daemon_b.public_key_b64.clone(),
+            ],
+            fleet_token: None,
+        };
+        updated.save(&home_dir).expect("save updated relay.json");
+        assert!(
+            state
+                .policy
+                .reload_from_home(&home_dir)
+                .await
+                .expect("reload ok")
+        );
+
+        // After reload, daemon_b authenticates immediately
+        let (_ctrl_b, _chan_b) = connect_authenticated_daemon(addr, &daemon_b).await;
+
+        // And daemon_a's pre-existing bridged tunnel remains completely uninterrupted!
+        client_ws
+            .send(TungMsg::Binary(b"post-reload-c2d".to_vec().into()))
+            .await
+            .expect("c2d send");
+        let got_d = tokio::time::timeout(Duration::from_secs(2), daemon_a_tun.next())
+            .await
+            .expect("d recv timeout")
+            .expect("d frame")
+            .expect("d ok");
+        assert_eq!(got_d, TungMsg::Binary(b"post-reload-c2d".to_vec().into()));
+
+        daemon_a_tun
+            .send(TungMsg::Binary(b"post-reload-d2c".to_vec().into()))
+            .await
+            .expect("d2c send");
+        let got_c = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+            .await
+            .expect("c recv timeout")
+            .expect("c frame")
+            .expect("c ok");
+        assert_eq!(got_c, TungMsg::Binary(b"post-reload-d2c".to_vec().into()));
+
+        // Corrupting relay.json on a subsequent reload fails closed on reload while preserving active policy
+        std::fs::write(home_dir.join("relay.json"), "{{broken").expect("corrupt");
+        assert!(state.policy.reload_from_home(&home_dir).await.is_err());
+        let snap = state.policy.snapshot().await;
+        assert!(snap.allowed_pubkeys.contains(&daemon_b.public_key_b64));
+        assert!(!snap.fail_closed);
+
+        let _ = std::fs::remove_dir_all(&home_dir);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_relay_with_shutdown_exits_cleanly_on_signal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let policy = RelayPolicyHandle::new(RelayAuthPolicy::from_parts(HashSet::new(), None));
+        let (tx, rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(serve_relay_with_shutdown(
+            listener,
+            policy,
+            None,
+            None,
+            async move {
+                let _ = rx.await;
+            },
+        ));
+
+        // Verify server is live
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+        stream
+            .write_all(
+                format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("write");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read");
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+
+        // Trigger graceful shutdown and confirm prompt clean exit
+        let _ = tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("graceful shutdown timed out")
+            .expect("join ok");
+        assert!(res.is_ok(), "relay server should exit cleanly: {res:?}");
     }
 }

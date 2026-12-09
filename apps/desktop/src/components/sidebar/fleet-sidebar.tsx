@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowDownAZ,
@@ -35,19 +35,30 @@ import { normalizeProjectPath } from "@/lib/projects";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { useI18n } from "@/lib/i18n";
 import { SidebarConversationRow } from "@/components/sidebar/sidebar-conversation-row";
-import {
-  type ActiveConversationMenuState,
-  type ActiveProjectMenuState,
-  type ActiveWorkspaceMenuState,
-  type CreateWorkspaceRequest,
-  DeleteConversationDialog,
-  type DeleteConversationTarget,
-  DeleteProjectDialog,
-  type MenuAnchorBox,
-  SharedConversationMenu,
-  SharedProjectMenu,
-  SharedWorkspaceMenu,
+import type {
+  ActiveConversationMenuState,
+  ActiveProjectMenuState,
+  ActiveWorkspaceMenuState,
+  CreateWorkspaceRequest,
+  DeleteConversationTarget,
+  MenuAnchorBox,
 } from "@/components/sidebar/sidebar-menus";
+
+const LazySharedConversationMenu = lazy(() =>
+  import("@/components/sidebar/sidebar-menus").then((m) => ({ default: m.SharedConversationMenu })),
+);
+const LazySharedProjectMenu = lazy(() =>
+  import("@/components/sidebar/sidebar-menus").then((m) => ({ default: m.SharedProjectMenu })),
+);
+const LazySharedWorkspaceMenu = lazy(() =>
+  import("@/components/sidebar/sidebar-menus").then((m) => ({ default: m.SharedWorkspaceMenu })),
+);
+const LazyDeleteConversationDialog = lazy(() =>
+  import("@/components/sidebar/sidebar-menus").then((m) => ({ default: m.DeleteConversationDialog })),
+);
+const LazyDeleteProjectDialog = lazy(() =>
+  import("@/components/sidebar/sidebar-menus").then((m) => ({ default: m.DeleteProjectDialog })),
+);
 import {
   buildRunningParentThreadKeys,
   buildSidebarDisplayModel,
@@ -1307,36 +1318,50 @@ export const FleetSidebar = memo(function FleetSidebar() {
         )}
       </div>
 
-      {/* Shared Single-Instance Context/Options Menus */}
-      <SharedConversationMenu
-        target={convMenu}
-        onClose={handleCloseConvMenu}
-        onStartRename={handleStartRenameThread}
-        onRequestCreateWorkspace={startInlineCreateGroup}
-        onRequestDelete={setDeleteConversationTarget}
-      />
-      <SharedProjectMenu
-        target={projMenu}
-        isMac={isMac}
-        onClose={handleCloseProjMenu}
-        onStartRenameProject={handleStartRenameProject}
-        onRequestDelete={setDeleteProjectTarget}
-        onRequestCreateWorkspace={startInlineCreateGroup}
-      />
-      <SharedWorkspaceMenu
-        target={wsMenu}
-        onClose={handleCloseWsMenu}
-        onStartRenameWorkspace={handleStartRenameWorkspace}
-      />
-      <DeleteConversationDialog
-        target={deleteConversationTarget}
-        onClose={() => setDeleteConversationTarget(null)}
-      />
-      <DeleteProjectDialog
-        project={deleteProjectTarget}
-        archivedThreads={archivedThreads}
-        onClose={() => setDeleteProjectTarget(null)}
-      />
+      {/* Shared Single-Instance Context/Options Menus (lazy-mounted on demand) */}
+      {(convMenu || projMenu || wsMenu || deleteConversationTarget || deleteProjectTarget) && (
+        <Suspense fallback={null}>
+          {convMenu && (
+            <LazySharedConversationMenu
+              target={convMenu}
+              onClose={handleCloseConvMenu}
+              onStartRename={handleStartRenameThread}
+              onRequestCreateWorkspace={startInlineCreateGroup}
+              onRequestDelete={setDeleteConversationTarget}
+            />
+          )}
+          {projMenu && (
+            <LazySharedProjectMenu
+              target={projMenu}
+              isMac={isMac}
+              onClose={handleCloseProjMenu}
+              onStartRenameProject={handleStartRenameProject}
+              onRequestDelete={setDeleteProjectTarget}
+              onRequestCreateWorkspace={startInlineCreateGroup}
+            />
+          )}
+          {wsMenu && (
+            <LazySharedWorkspaceMenu
+              target={wsMenu}
+              onClose={handleCloseWsMenu}
+              onStartRenameWorkspace={handleStartRenameWorkspace}
+            />
+          )}
+          {deleteConversationTarget && (
+            <LazyDeleteConversationDialog
+              target={deleteConversationTarget}
+              onClose={() => setDeleteConversationTarget(null)}
+            />
+          )}
+          {deleteProjectTarget && (
+            <LazyDeleteProjectDialog
+              project={deleteProjectTarget}
+              archivedThreads={archivedThreads}
+              onClose={() => setDeleteProjectTarget(null)}
+            />
+          )}
+        </Suspense>
+      )}
 
       <DragShield active={isAnyDragging} cursor="grabbing" />
 

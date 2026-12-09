@@ -1,8 +1,23 @@
-import { createContext, memo, useContext, useRef, type ReactNode } from "react";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
 import { Dialog } from "@base-ui/react/dialog";
-import { ChevronRight, X } from "lucide-react";
+import { ChevronRight, Loader2, Plus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Input } from "@/components/ui/input";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Select, type SelectOption, type SelectProps } from "@/components/ui/select";
 import { HostStatusIndicator } from "@/components/ui/status-indicator";
 import { Switch } from "@/components/ui/switch";
@@ -416,3 +431,301 @@ export function hostConnectionLabel(state: HostConnectionState): string {
       return t("settings.statusOffline");
   }
 }
+
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function parseArgsLine(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && quote === '"' && i + 1 < raw.length) { cur += raw[++i]; }
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (/\s/.test(ch)) { if (cur) { out.push(cur); cur = ""; } }
+    else cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+export const formatArgsLine = (args: string[]): string =>
+  args.map((a) => (/[\s"'\\]/.test(a) ? `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : a)).join(" ");
+
+export function useCopyFeedback<K extends string = "default">(timeoutMs = 1800) {
+  const [copiedKey, setCopiedKey] = useState<K | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+  const copy = useCallback(async (text: string, key: K = "default" as K): Promise<boolean> => {
+    try {
+      if (!navigator.clipboard?.writeText) return false;
+      await navigator.clipboard.writeText(text);
+      if (!mountedRef.current) return true;
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      setCopiedKey(key);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        if (mountedRef.current) setCopiedKey((cur) => (cur === key ? null : cur));
+      }, timeoutMs);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [timeoutMs]);
+  return { copiedKey, copy };
+}
+
+export function useSerializedMutation() {
+  const seqRef = useRef(0);
+  const chainRef = useRef<Promise<void>>(Promise.resolve());
+  const reset = useCallback(() => { seqRef.current += 1; }, []);
+  const enqueue = useCallback((run: (isLatest: () => boolean) => Promise<void>) => {
+    const seq = ++seqRef.current;
+    chainRef.current = chainRef.current.then(() => run(() => seqRef.current === seq).catch(() => {}));
+  }, []);
+  return useMemo(() => ({ enqueue, reset, seqRef }), [enqueue, reset]);
+}
+
+export function useHostScopedResource<T>(opts: {
+  scopeKey: string;
+  enabled?: boolean;
+  initialData: T;
+  resetOnScopeChange?: boolean;
+  debounceMs?: number;
+  fetcher: () => Promise<T>;
+  onSuccess?: (value: T) => void;
+  onError?: (err: unknown, formatted: string) => void;
+  formatError?: (err: unknown) => string;
+}): {
+  data: T;
+  setData: Dispatch<SetStateAction<T>>;
+  loading: boolean;
+  error: string | null;
+  setError: Dispatch<SetStateAction<string | null>>;
+  reload: (opts?: { silent?: boolean }) => Promise<T | undefined>;
+} {
+  const { scopeKey, enabled = true, initialData, resetOnScopeChange = true, debounceMs = 0 } = opts;
+  const [data, setData] = useState<T>(initialData);
+  const [loading, setLoading] = useState(() => enabled);
+  const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const seqRef = useRef(0);
+  const prevScopeRef = useRef(scopeKey);
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; seqRef.current += 1; };
+  }, []);
+
+  const reload = useCallback(async (runOpts?: { silent?: boolean }): Promise<T | undefined> => {
+    const reqScope = optsRef.current.scopeKey;
+    const seq = ++seqRef.current;
+    if (!enabled) { setLoading(false); return undefined; }
+    const isCurrent = () => mountedRef.current && optsRef.current.scopeKey === reqScope && seqRef.current === seq;
+    if (!runOpts?.silent) setLoading(true);
+    setError(null);
+    try {
+      const result = await optsRef.current.fetcher();
+      if (isCurrent()) { setData(result); optsRef.current.onSuccess?.(result); }
+      return result;
+    } catch (err) {
+      if (isCurrent()) {
+        const msg = (optsRef.current.formatError ?? errorMessage)(err);
+        setError(msg);
+        optsRef.current.onError?.(err, msg);
+      }
+      return undefined;
+    } finally {
+      if (isCurrent()) setLoading(false);
+    }
+  }, [enabled]);
+
+  useEffect(() => {
+    if (prevScopeRef.current !== scopeKey) {
+      prevScopeRef.current = scopeKey;
+      seqRef.current += 1;
+      setError(null);
+      if (resetOnScopeChange) setData(optsRef.current.initialData);
+    }
+    if (!enabled) { setLoading(false); return; }
+    if (debounceMs > 0) {
+      const timer = window.setTimeout(() => void reload(), debounceMs);
+      return () => { seqRef.current += 1; window.clearTimeout(timer); };
+    }
+    void reload();
+    return () => { seqRef.current += 1; };
+  }, [scopeKey, enabled, debounceMs, resetOnScopeChange, reload]);
+
+  return { data, setData, loading, error, setError, reload };
+}
+
+export const SettingErrorBanner = memo(function SettingErrorBanner({
+  message,
+  action,
+  className,
+}: {
+  message: string | null | undefined;
+  action?: ReactNode;
+  className?: string;
+}) {
+  if (!message) return null;
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "border-signal-danger-border bg-signal-danger-bg text-signal-danger rounded-lg border px-3 py-2 text-[13px]",
+        action && "flex flex-wrap items-center justify-between gap-2",
+        className,
+      )}
+    >
+      <span className={action ? "min-w-0 flex-1 break-words" : undefined}>{message}</span>
+      {action}
+    </div>
+  );
+});
+
+export const SettingStatusCard = memo(function SettingStatusCard({
+  loading = false, loadingLabel, message, settingId, fallback = false, className,
+}: {
+  loading?: boolean; loadingLabel?: ReactNode; message?: ReactNode; settingId?: string; fallback?: boolean; className?: string;
+}) {
+  return (
+    <SettingCard>
+      <div
+        data-setting-id={settingId}
+        data-setting-fallback={fallback ? "" : undefined}
+        className={cn("text-ink-muted flex items-center justify-center gap-2 px-4 py-6 text-center text-[13px]", className)}
+      >
+        {loading ? (<><OrbitSpinner size={13} /><span>{loadingLabel ?? t("common.loading")}</span></>) : message}
+      </div>
+    </SettingCard>
+  );
+});
+
+export const SettingDrawerFooter = memo(function SettingDrawerFooter({
+  saving = false, busy = saving, canSubmit = true, submitLabel, cancelLabel, onCancel, left, sticky = false,
+}: {
+  saving?: boolean; busy?: boolean; canSubmit?: boolean; submitLabel: ReactNode; cancelLabel?: ReactNode; onCancel: () => void; left?: ReactNode; sticky?: boolean;
+}) {
+  return (
+    <div className={cn(
+      "flex items-center gap-2",
+      left ? "justify-between" : "justify-end",
+      sticky ? "bg-surface-overlay border-border-subtle sticky -bottom-5 -mx-5 -mb-5 border-t px-5 py-3" : "pt-2",
+    )}>
+      {left}
+      <div className="flex items-center gap-2">
+        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onCancel}>
+          {cancelLabel ?? t("common.cancel")}
+        </Button>
+        <Button type="submit" size="sm" disabled={busy || !canSubmit}>
+          {saving && <Loader2 className="size-[12.5px] animate-spin" />}
+          <span>{submitLabel}</span>
+        </Button>
+      </div>
+    </div>
+  );
+});
+
+export const SettingChipInput = memo(function SettingChipInput({
+  values, draft: controlledDraft, onDraftChange, onChange, placeholder, addLabel,
+  removeAriaLabel, inputAriaLabel, disabled = false, splitPattern, dedupeCaseInsensitive = false, flushOnBlur = false,
+}: {
+  values: string[]; draft?: string; onDraftChange?: (next: string) => void; onChange: (next: string[]) => void;
+  placeholder: string; addLabel: string; removeAriaLabel: (item: string) => string; inputAriaLabel?: string;
+  disabled?: boolean; splitPattern?: RegExp; dedupeCaseInsensitive?: boolean; flushOnBlur?: boolean;
+}) {
+  const [localDraft, setLocalDraft] = useState("");
+  const draft = controlledDraft ?? localDraft;
+  const setDraft = onDraftChange ?? setLocalDraft;
+  const commit = () => {
+    const pieces = (splitPattern ? draft.split(splitPattern) : [draft]).map((s) => s.trim()).filter(Boolean);
+    if (!pieces.length) return;
+    const next = [...values];
+    for (const p of pieces) {
+      if (!(dedupeCaseInsensitive ? next.some((x) => x.toLowerCase() === p.toLowerCase()) : next.includes(p))) next.push(p);
+    }
+    if (next.length !== values.length) onChange(next);
+    if (draft.trim()) setDraft("");
+  };
+  return (
+    <>
+      <div className="flex items-center gap-2">
+        <Input
+          type="text" aria-label={inputAriaLabel} value={draft} disabled={disabled} placeholder={placeholder}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={flushOnBlur ? commit : undefined}
+          onKeyDown={(e) => {
+            if (!e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === "Enter") { e.preventDefault(); commit(); }
+          }}
+          className="h-[30px] flex-1 font-mono text-[13px]"
+        />
+        <Button type="button" variant="outline" size="sm" disabled={disabled || !draft.trim()} onClick={commit} className="text-[13px]">
+          <Plus className="size-[12.5px]" /><span>{addLabel}</span>
+        </Button>
+      </div>
+      {values.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 pt-1">
+          {values.map((item) => (
+            <span key={item} className="border-border-subtle bg-surface-recessed text-ink-primary inline-flex items-center gap-1 rounded-[6px] border px-2 py-1 font-mono text-[11px]">
+              <span className="max-w-[280px] truncate">{item}</span>
+              <button
+                type="button" disabled={disabled} aria-label={removeAriaLabel(item)}
+                onClick={() => onChange(values.filter((x) => x !== item))}
+                className="text-ink-muted hover:text-ink-primary cursor-pointer transition-colors disabled:opacity-45"
+              >
+                <X className="size-[11px]" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+    </>
+  );
+});
+
+export const NameConflictBanner = memo(function NameConflictBanner({
+  title, description, renameLabel, openLabel, replaceLabel, busy = false,
+  onRename, onOpenExisting, onReplace, replaceOpen, onReplaceOpenChange, replaceTitle, replaceBody, onConfirmReplace, className,
+}: {
+  title: string; description: string; renameLabel: string; openLabel?: string; replaceLabel: string; busy?: boolean;
+  onRename: () => void; onOpenExisting?: () => void; onReplace: () => void;
+  replaceOpen: boolean; onReplaceOpenChange: (open: boolean) => void; replaceTitle: string; replaceBody: string;
+  onConfirmReplace: () => Promise<void> | void; className?: string;
+}) {
+  return (
+    <>
+      <div className={cn("border-border-subtle bg-surface-raised flex flex-col gap-2 rounded-md border p-3", className)}>
+        <span className="text-ink-primary text-[13px] font-medium">{title}</span>
+        <span className="text-ink-muted text-[11px]">{description}</span>
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onRename}>{renameLabel}</Button>
+          {openLabel && onOpenExisting && (
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onOpenExisting}>{openLabel}</Button>
+          )}
+          <Button type="button" size="sm" variant="ghost" disabled={busy} className="text-signal-danger" onClick={onReplace}>
+            {replaceLabel}
+          </Button>
+        </div>
+      </div>
+      <ConfirmDialog
+        open={replaceOpen} onOpenChange={onReplaceOpenChange} tone="danger"
+        title={replaceTitle} description={replaceBody} confirmLabel={replaceLabel} onConfirm={onConfirmReplace}
+      />
+    </>
+  );
+});

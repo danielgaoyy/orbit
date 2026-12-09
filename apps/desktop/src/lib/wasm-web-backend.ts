@@ -15,6 +15,9 @@ interface Profile {
   pairing_secret: string;
   direct_endpoints: string[];
   relay_url?: string;
+  custom_name?: string | null;
+  route_mode?: HostCardView["route_mode"];
+  custom_direct_endpoint?: string | null;
 }
 interface Noise {
   write_handshake_e(): Uint8Array;
@@ -96,9 +99,14 @@ interface Host {
 }
 
 function routes(p: Profile) {
+  const mode = p.route_mode ?? "auto";
+  const directList = [
+    ...(p.custom_direct_endpoint ? [p.custom_direct_endpoint] : []),
+    ...p.direct_endpoints,
+  ];
   const entries = [
-    ...p.direct_endpoints.map((raw) => ({ raw, relay: false })),
-    { raw: p.relay_url, relay: true },
+    ...(mode === "relay_only" ? [] : directList.map((raw) => ({ raw, relay: false }))),
+    ...(mode === "direct_only" ? [] : [{ raw: p.relay_url, relay: true }]),
   ];
   return entries.flatMap(({ raw, relay }) => {
     if (!raw) return [];
@@ -192,7 +200,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
     if (previous) this.retire(previous);
     this.hosts.set(p.host_id, h);
     this.notify(h);
-    return h.model.card();
+    return this.hostCard(h);
   }
 
   private cancelPendingDraft(hostId: string, scopeKey: string) {
@@ -225,10 +233,120 @@ export class WasmWebBackend implements OrbitTransportBackend {
     }
   }
 
+  private releaseNoise(h: Host, expected?: Noise) {
+    const noise = h.noise;
+    if (!noise) return;
+    if (expected && noise !== expected) return;
+    h.noise = undefined;
+    noise.free();
+  }
+
+  private hostCard(h: Host): HostCardView {
+    const card = h.model.card();
+    const customName = h.profile.custom_name ?? card.custom_name;
+    const trimmedCustom = customName?.trim() || null;
+    return {
+      ...card,
+      custom_name: trimmedCustom,
+      display_name: trimmedCustom ?? card.display_name,
+      route_mode: h.profile.route_mode ?? card.route_mode,
+      custom_direct_endpoint:
+        h.profile.custom_direct_endpoint !== undefined
+          ? h.profile.custom_direct_endpoint
+          : card.custom_direct_endpoint,
+      relay_url: h.profile.relay_url ?? null,
+    };
+  }
+
+  private hostSnapshot(h: Host): HostDetailView {
+    const snap = h.model.snapshot();
+    return {
+      ...snap,
+      host: this.hostCard(h),
+    };
+  }
+
+  private supportsRichSide(h: Host): boolean {
+    return Boolean(
+      (h.model.card() as HostCardView & { supports_rich_side_sessions?: boolean })
+        .supports_rich_side_sessions,
+    );
+  }
+
+  private emitSideDelta(sink: SideStreamSink, rid: string, delta: string) {
+    sink.accumulated += delta;
+    sink.onEvent({ kind: "delta", request_id: rid, text_delta: delta });
+    const now = performance.now();
+    if (now - sink.lastParseAt >= 85 && sink.accumulated.trim()) {
+      sink.lastParseAt = now;
+      sink.onEvent({
+        kind: "blocks",
+        request_id: rid,
+        blocks: this.wasm.render_markdown_blocks(sink.accumulated, true),
+      });
+    }
+  }
+
+  private emitSideDone(
+    h: Host,
+    sink: SideStreamSink,
+    rid: string,
+    fullText: unknown,
+    error: unknown,
+    cancelled: boolean,
+    usage?: unknown,
+  ) {
+    h.pendingSideStreams.delete(rid);
+    const full = String(fullText ?? "") || sink.accumulated;
+    sink.onEvent({
+      kind: "done",
+      request_id: rid,
+      full_text: full,
+      error: error ?? null,
+      cancelled,
+      ...(usage !== undefined ? { usage: usage ?? null } : {}),
+      blocks: full.trim() ? this.wasm.render_markdown_blocks(full, false) : [],
+    });
+  }
+
+  private pickVoiceConfig(reply: Wire) {
+    return { config: reply.config, models: reply.models, capabilities: reply.capabilities };
+  }
+
+  private pickVoiceTranscript(reply: Wire) {
+    return {
+      text: String(reply.text ?? ""),
+      language: reply.language ?? null,
+      duration_ms: Number(reply.duration_ms ?? 0),
+      backend_used: reply.backend_used,
+      parsed_intent: reply.parsed_intent ?? null,
+      approval_safety: reply.approval_safety ?? null,
+    };
+  }
+
+  private pickTaskRouting(reply: Wire) {
+    return {
+      policy: reply.policy,
+      effective_routes: reply.effective_routes ?? [],
+      ready_provider_count: Number(reply.ready_provider_count ?? 0),
+      distinct_family_count: Number(reply.distinct_family_count ?? 0),
+    };
+  }
+
+  private pickAccountSlots(reply: Wire) {
+    return {
+      slots: reply.slots ?? [],
+      capabilities: reply.capabilities ?? [],
+      policy: reply.policy,
+      active_failovers: reply.active_failovers ?? [],
+    };
+  }
+
   private retire(h: Host) {
     this.cancelPendingDraftsForHost(h.profile.host_id);
     h.active = false;
     clearTimeout(h.saveTimer);
+    this.releaseNoise(h);
     h.socket?.close();
     h.model.free();
   }
@@ -355,15 +473,24 @@ export class WasmWebBackend implements OrbitTransportBackend {
       let phase: "handshake" | "welcome" | "online" = "handshake";
       let noise: Noise | undefined;
       let heartbeat: number | undefined;
+      let awaitingPongSince: number | null = null;
       let finished = false;
       const fail = (err: Error) => {
         if (finished) return;
         finished = true;
         clearTimeout(timeout);
         clearInterval(heartbeat);
+        const ownedNoise = noise;
+        noise = undefined;
+        if (ownedNoise) {
+          if (h.noise === ownedNoise) {
+            this.releaseNoise(h, ownedNoise);
+          } else if (h.active) {
+            ownedNoise.free();
+          }
+        }
         if (h.socket === ws) {
           h.socket = undefined;
-          h.noise = undefined;
           for (const req of h.pending.values()) {
             clearTimeout(req.timer);
             req.reject(err);
@@ -387,7 +514,6 @@ export class WasmWebBackend implements OrbitTransportBackend {
             this.notify(h);
           }
         }
-        noise?.free();
         ws.close();
         reject(err);
       };
@@ -403,6 +529,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
             h.profile.daemon_pubkey_b64,
             h.profile.pairing_secret,
           );
+          h.noise = noise;
           ws.send(new Uint8Array(noise.write_handshake_e()));
         } catch (err) {
           fail(new Error(String(err)));
@@ -411,7 +538,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
       ws.onmessage = ({ data }) => {
         try {
           if (finished) return;
-          if (!h.active || !(data instanceof ArrayBuffer) || !noise)
+          if (!h.active || !(data instanceof ArrayBuffer) || !noise || h.noise !== noise)
             throw new Error("Invalid host stream");
           if (phase === "handshake") {
             noise.read_handshake_ee_es(new Uint8Array(data));
@@ -433,6 +560,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
           }
           const json = noise.decrypt_wire_json(new Uint8Array(data));
           const msg: Wire = JSON.parse(json);
+          awaitingPongSince = null;
           if (phase === "welcome" && msg.op !== "welcome")
             throw new Error("Expected authenticated host welcome");
           const changed = h.model.receive(json);
@@ -442,8 +570,14 @@ export class WasmWebBackend implements OrbitTransportBackend {
             h.model.connection(relay ? "online_relay" : "online_direct");
             clearTimeout(timeout);
             heartbeat = window.setInterval(() => {
+              const now = Date.now();
+              if (awaitingPongSince !== null && now - awaitingPongSince >= 25_000) {
+                fail(new Error("Host heartbeat timed out"));
+                return;
+              }
               try {
-                this.send(h, { op: "ping", ts_ms: Date.now() });
+                if (awaitingPongSince === null) awaitingPongSince = now;
+                this.send(h, { op: "ping", ts_ms: now });
               } catch {
                 fail(new Error("Host disconnected"));
               }
@@ -515,65 +649,24 @@ export class WasmWebBackend implements OrbitTransportBackend {
                     warm_reused: Boolean(ev.warm_reused),
                   });
                 } else if (kind === "thinking_delta") {
-                  sink.onEvent({
-                    kind: "thinking_delta",
-                    request_id: rid,
-                    text_delta: String(ev.text_delta ?? ""),
-                  });
-                } else if (kind === "step_started") {
-                  sink.onEvent({ kind: "step_started", request_id: rid, step: ev.step });
-                } else if (kind === "step_updated") {
-                  sink.onEvent({ kind: "step_updated", request_id: rid, step: ev.step });
+                  sink.onEvent({ kind: "thinking_delta", request_id: rid, text_delta: String(ev.text_delta ?? "") });
+                } else if (kind === "step_started" || kind === "step_updated") {
+                  sink.onEvent({ kind, request_id: rid, step: ev.step });
                 } else if (kind === "write_blocked") {
                   sink.onEvent({ kind: "write_blocked", request_id: rid, notice: ev.notice });
                 } else if (kind === "text_delta") {
-                  const delta = String(ev.text_delta ?? "");
-                  sink.accumulated += delta;
-                  sink.onEvent({ kind: "delta", request_id: rid, text_delta: delta });
-                  const now = performance.now();
-                  if (now - sink.lastParseAt >= 85 && sink.accumulated.trim()) {
-                    sink.lastParseAt = now;
-                    const blocks = this.wasm.render_markdown_blocks(sink.accumulated, true);
-                    sink.onEvent({ kind: "blocks", request_id: rid, blocks });
-                  }
+                  this.emitSideDelta(sink, rid, String(ev.text_delta ?? ""));
                 } else if (kind === "done") {
-                  h.pendingSideStreams.delete(rid);
-                  const full = String(ev.full_text ?? "") || sink.accumulated;
-                  sink.onEvent({
-                    kind: "done",
-                    request_id: rid,
-                    full_text: full,
-                    error: ev.error ?? null,
-                    cancelled: Boolean(ev.cancelled),
-                    usage: ev.usage ?? null,
-                    blocks: full.trim() ? this.wasm.render_markdown_blocks(full, false) : [],
-                  });
+                  this.emitSideDone(h, sink, rid, ev.full_text, ev.error, Boolean(ev.cancelled), ev.usage);
                 }
                 return;
               }
               if (msg.op === "side_question_delta") {
-                const delta = String(msg.text_delta ?? "");
-                sink.accumulated += delta;
-                sink.onEvent({ kind: "delta", request_id: rid, text_delta: delta });
-                const now = performance.now();
-                if (now - sink.lastParseAt >= 85 && sink.accumulated.trim()) {
-                  sink.lastParseAt = now;
-                  const blocks = this.wasm.render_markdown_blocks(sink.accumulated, true);
-                  sink.onEvent({ kind: "blocks", request_id: rid, blocks });
-                }
+                this.emitSideDelta(sink, rid, String(msg.text_delta ?? ""));
                 return;
               }
               if (msg.op === "side_question_done") {
-                h.pendingSideStreams.delete(rid);
-                const full = String(msg.full_text ?? "") || sink.accumulated;
-                sink.onEvent({
-                  kind: "done",
-                  request_id: rid,
-                  full_text: full,
-                  error: msg.error ?? null,
-                  cancelled: false,
-                  blocks: full.trim() ? this.wasm.render_markdown_blocks(full, false) : [],
-                });
+                this.emitSideDone(h, sink, rid, msg.full_text, msg.error, false);
                 return;
               }
               if (msg.op === "rpc_error") {
@@ -717,26 +810,26 @@ export class WasmWebBackend implements OrbitTransportBackend {
       case "get_fleet_overview":
         return this.wasm.fleet_overview(
           this.revision,
-          hosts.map((h) => h.model.card()),
+          hosts.map((h) => this.hostCard(h)),
         );
       case "get_fleet_sidebar":
         return this.wasm.project_fleet_sidebar(
           {
             revision: this.revision,
-            hosts: hosts.map((h) => h.model.snapshot()),
+            hosts: hosts.map((h) => this.hostSnapshot(h)),
           },
           req,
         );
       case "get_personal_agent_briefing":
         return this.wasm.get_personal_agent_briefing(
-          hosts.map((h) => h.model.snapshot()),
+          hosts.map((h) => this.hostSnapshot(h)),
           a.primaryRouterHostId == null ? null : String(a.primaryRouterHostId),
           Date.now(),
         );
       case "pair_host":
         return this.pair(String(a.pairingUri));
       case "get_host_detail":
-        return target?.model.snapshot() ?? null;
+        return target ? this.hostSnapshot(target) : null;
       case "connect_all_hosts":
       case "on_network_changed":
       case "on_app_foreground":
@@ -787,10 +880,66 @@ export class WasmWebBackend implements OrbitTransportBackend {
       case "connect_host":
         return this.connect(h);
       case "update_host_config": {
-        if (a.reconnect) {
-          await this.connect(h);
+        let profileChanged = false;
+        let routeChanged = false;
+        if ("customName" in a) {
+          const nextName =
+            typeof a.customName === "string" && a.customName.trim().length > 0
+              ? a.customName.trim()
+              : null;
+          if (h.profile.custom_name !== nextName) {
+            h.profile.custom_name = nextName;
+            profileChanged = true;
+          }
         }
-        return h.model.card();
+        if ("routeMode" in a && typeof a.routeMode === "string") {
+          const nextMode = a.routeMode as HostCardView["route_mode"];
+          if (h.profile.route_mode !== nextMode) {
+            h.profile.route_mode = nextMode;
+            profileChanged = true;
+            routeChanged = true;
+          }
+        }
+        if ("customDirectEndpoint" in a) {
+          const nextEp =
+            typeof a.customDirectEndpoint === "string" && a.customDirectEndpoint.trim().length > 0
+              ? a.customDirectEndpoint.trim()
+              : null;
+          if (h.profile.custom_direct_endpoint !== nextEp) {
+            h.profile.custom_direct_endpoint = nextEp;
+            profileChanged = true;
+            routeChanged = true;
+          }
+        }
+        if ("relayUrl" in a) {
+          const nextRelay =
+            typeof a.relayUrl === "string" && a.relayUrl.trim().length > 0
+              ? a.relayUrl.trim()
+              : undefined;
+          if (h.profile.relay_url !== nextRelay) {
+            h.profile.relay_url = nextRelay;
+            profileChanged = true;
+            routeChanged = true;
+          }
+        }
+        if (profileChanged) {
+          h.writes = h.writes.then(() =>
+            h.active ? this.db.write("profile/" + h.profile.host_id, h.profile) : undefined,
+          );
+          await h.writes;
+          if (!h.active) throw new Error("Host removed");
+        }
+        if (a.reconnect || routeChanged) {
+          if (routeChanged && h.socket) {
+            h.socket.close();
+          }
+          await this.connect(h);
+          if (!h.active) throw new Error("Host removed");
+        }
+        if (profileChanged) {
+          this.notify(h);
+        }
+        return this.hostCard(h);
       }
       case "refresh_host":
         await this.connect(h);
@@ -911,7 +1060,12 @@ export class WasmWebBackend implements OrbitTransportBackend {
           if (key !== "hostId" && value != null)
             fields[key.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase())] = value;
         }
-        if (cmd === "create_agent") fields.worktree = !!a.worktreeBranch;
+        if (cmd === "create_agent") {
+          fields.worktree = !!a.worktreeBranch;
+          if (typeof a.worktreeBranch === "string" && a.worktreeBranch.trim().length > 0) {
+            fields.branch = a.worktreeBranch;
+          }
+        }
         if (cmd === "enqueue_prompt") fields.queue_id ??= crypto.randomUUID();
         if (cmd === "interrupt_agent_and_continue") fields.preserve_queue = true;
         const wireOp =
@@ -932,7 +1086,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
         return h.model.list_synced_composer_drafts?.() ?? [];
       }
       case "sync_composer_draft": {
-        const card = h.model.card() as HostCardView & { composer_draft_sync_supported?: boolean };
+        const card = h.model.card();
         const scopeKey = String(a.scopeKey ?? "").trim();
         if (!scopeKey || scopeKey.startsWith("opt_")) return;
         const key = `${h.profile.host_id}::${scopeKey}`;
@@ -994,252 +1148,103 @@ export class WasmWebBackend implements OrbitTransportBackend {
         return;
       }
       // --- M3 Security, Audit Chain, Diagnostics, Context Compaction & IDE Migration ---
-      case "get_sandbox_config": {
-        const reply = await this.rpc(h, "get_sandbox_config");
-        return reply.sandbox_policy ?? null;
-      }
-      case "update_sandbox_config": {
-        const reply = await this.rpc(h, "update_sandbox_config", {
-          sandbox_policy: a.sandboxPolicy ?? null,
-        });
-        return reply.sandbox_policy ?? null;
-      }
-      case "get_audit_chain_status": {
-        const reply = await this.rpc(h, "get_audit_chain_status");
-        return reply.verification;
-      }
+      case "get_sandbox_config":
+        return (await this.rpc(h, cmd)).sandbox_policy ?? null;
+      case "update_sandbox_config":
+        return (await this.rpc(h, cmd, { sandbox_policy: a.sandboxPolicy ?? null })).sandbox_policy ?? null;
+      case "get_audit_chain_status":
+        return (await this.rpc(h, cmd)).verification;
       case "export_audit_chain": {
-        const reply = await this.rpc(h, "export_audit_chain", {
-          after_seq: Number(a.afterSeq ?? 0),
-        });
-        return {
-          jsonl: String(reply.jsonl ?? ""),
-          next_after_seq: reply.next_after_seq ?? null,
-        };
+        const reply = await this.rpc(h, cmd, { after_seq: Number(a.afterSeq ?? 0) });
+        return { jsonl: String(reply.jsonl ?? ""), next_after_seq: reply.next_after_seq ?? null };
       }
-      case "export_diagnostic_bundle": {
-        const reply = await this.rpc(h, "export_diagnostic_bundle");
-        return reply.bundle ?? {};
-      }
-      case "compact_agent_context": {
-        await this.rpc(h, "compact_agent_context", { agent_id: agent }, 60000);
+      case "export_diagnostic_bundle":
+        return (await this.rpc(h, cmd)).bundle ?? {};
+      case "compact_agent_context":
+        await this.rpc(h, cmd, { agent_id: agent }, 60000);
         return;
-      }
-      case "inspect_external_ide_migration": {
-        const reply = await this.rpc(h, "inspect_external_ide_migration", {
-          from: a.source ?? null,
-          cwd: a.cwd ?? null,
-          conflict: a.conflict ?? "skip",
-        });
-        return reply.items ?? [];
-      }
+      case "inspect_external_ide_migration":
       case "execute_external_ide_migration": {
         const reply = await this.rpc(
           h,
-          "execute_external_ide_migration",
-          {
-            from: a.source ?? null,
-            cwd: a.cwd ?? null,
-            conflict: a.conflict ?? "skip",
-          },
-          45000,
+          cmd,
+          { from: a.source ?? null, cwd: a.cwd ?? null, conflict: a.conflict ?? "skip" },
+          cmd === "execute_external_ide_migration" ? 45000 : 30000,
         );
         return reply.items ?? [];
       }
       // --- M4 Project Memory ---
-      case "list_project_memories": {
-        const reply = await this.rpc(h, "list_project_memories", {
-          cwd: String(a.cwd ?? ""),
-          status: a.status ?? null,
-          category: a.category ?? null,
-          query: a.query ?? null,
-          limit: a.limit ?? null,
-        });
-        return reply.items ?? [];
-      }
+      case "list_project_memories":
+        return (await this.rpc(h, cmd, {
+          cwd: String(a.cwd ?? ""), status: a.status ?? null, category: a.category ?? null,
+          query: a.query ?? null, limit: a.limit ?? null,
+        })).items ?? [];
       case "upsert_project_memory": {
         const r = (a.req ?? {}) as Args;
-        const reply = await this.rpc(h, "upsert_project_memory", {
-          cwd: String(r.cwd ?? ""),
-          id: r.id ?? null,
-          title: String(r.title ?? ""),
-          content: String(r.content ?? ""),
-          category: r.category,
-          status: r.status ?? null,
-          file_paths: r.file_paths ?? [],
-          tags: r.tags ?? [],
-        });
-        return reply.item;
+        return (await this.rpc(h, cmd, {
+          cwd: String(r.cwd ?? ""), id: r.id ?? null, title: String(r.title ?? ""),
+          content: String(r.content ?? ""), category: r.category, status: r.status ?? null,
+          file_paths: r.file_paths ?? [], tags: r.tags ?? [],
+        })).item;
       }
-      case "confirm_project_memory": {
-        const reply = await this.rpc(h, "confirm_project_memory", {
-          cwd: String(a.cwd ?? ""),
-          id: String(a.memoryId ?? ""),
-        });
-        return reply.item;
-      }
-      case "delete_project_memory": {
-        const reply = await this.rpc(h, "delete_project_memory", {
-          cwd: String(a.cwd ?? ""),
-          id: String(a.memoryId ?? ""),
-        });
-        return Boolean(reply.deleted);
-      }
-      case "recall_project_memory": {
-        const reply = await this.rpc(h, "recall_project_memories", {
-          cwd: String(a.cwd ?? ""),
-          query: String(a.query ?? ""),
-          limit: a.limit ?? null,
-          include_unconfirmed: a.includeUnconfirmed ?? null,
-        });
-        return reply.hits ?? [];
-      }
+      case "confirm_project_memory":
+        return (await this.rpc(h, cmd, { cwd: String(a.cwd ?? ""), id: String(a.memoryId ?? "") })).item;
+      case "delete_project_memory":
+        return Boolean((await this.rpc(h, cmd, { cwd: String(a.cwd ?? ""), id: String(a.memoryId ?? "") })).deleted);
+      case "recall_project_memory":
+        return (await this.rpc(h, "recall_project_memories", {
+          cwd: String(a.cwd ?? ""), query: String(a.query ?? ""),
+          limit: a.limit ?? null, include_unconfirmed: a.includeUnconfirmed ?? null,
+        })).hits ?? [];
       // --- M5 WASM Plugins ---
-      case "list_plugins": {
-        const reply = await this.rpc(h, "list_plugins");
-        return reply.plugins ?? [];
-      }
-      case "install_plugin": {
-        const reply = await this.rpc(
-          h,
-          "install_plugin",
-          {
-            source: String(a.sourcePath ?? ""),
-            enable: Boolean(a.enable),
-          },
-          120000,
-        );
-        return reply.plugin;
-      }
-      case "set_plugin_enabled": {
-        await this.rpc(h, "set_plugin_enabled", {
-          plugin_id: String(a.pluginId ?? ""),
-          enabled: Boolean(a.enabled),
-        });
+      case "list_plugins":
+        return (await this.rpc(h, cmd)).plugins ?? [];
+      case "install_plugin":
+        return (await this.rpc(h, cmd, { source: String(a.sourcePath ?? ""), enable: Boolean(a.enable) }, 120000)).plugin;
+      case "set_plugin_enabled":
+        await this.rpc(h, cmd, { plugin_id: String(a.pluginId ?? ""), enabled: Boolean(a.enabled) });
         return;
-      }
-      case "uninstall_plugin": {
-        await this.rpc(h, "uninstall_plugin", {
-          plugin_id: String(a.pluginId ?? ""),
-        });
+      case "uninstall_plugin":
+        await this.rpc(h, cmd, { plugin_id: String(a.pluginId ?? "") });
         return;
-      }
-      case "invoke_plugin_op": {
-        const reply = await this.rpc(h, "invoke_plugin_op", {
-          plugin_id: String(a.pluginId ?? ""),
-          operation: String(a.op ?? ""),
-          cwd: a.cwd ?? null,
-          input: a.argsJson ?? {},
-        });
-        return reply.result;
-      }
-      case "render_plugin_ui": {
-        const reply = await this.rpc(h, "render_plugin_ui", {
-          plugin_id: String(a.pluginId ?? ""),
-          slot: a.slot,
-          cwd: a.cwd ?? null,
-          action_id: a.actionId ?? null,
-          payload: a.payload ?? null,
-        });
-        return reply.spec;
-      }
+      case "invoke_plugin_op":
+        return (await this.rpc(h, cmd, {
+          plugin_id: String(a.pluginId ?? ""), operation: String(a.op ?? ""),
+          cwd: a.cwd ?? null, input: a.argsJson ?? {},
+        })).result;
+      case "render_plugin_ui":
+        return (await this.rpc(h, cmd, {
+          plugin_id: String(a.pluginId ?? ""), slot: a.slot, cwd: a.cwd ?? null,
+          action_id: a.actionId ?? null, payload: a.payload ?? null,
+        })).spec;
       // --- M6 Voice Control Plane ---
-      case "get_voice_config": {
-        const reply = await this.rpc(h, "get_voice_config");
-        return {
-          config: reply.config,
-          models: reply.models,
-          capabilities: reply.capabilities,
-        };
-      }
-      case "update_voice_config": {
-        const reply = await this.rpc(h, "update_voice_config", {
-          config: a.config,
-        });
-        return {
-          config: reply.config,
-          models: reply.models,
-          capabilities: reply.capabilities,
-        };
-      }
-      case "download_voice_model": {
-        const reply = await this.rpc(
-          h,
-          "download_voice_model",
-          { model_id: String(a.modelId ?? "") },
-          660000,
-        );
-        return {
-          config: reply.config,
-          models: reply.models,
-          capabilities: reply.capabilities,
-        };
-      }
-      case "delete_voice_model": {
-        const reply = await this.rpc(h, "delete_voice_model", {
-          model_id: String(a.modelId ?? ""),
-        });
-        return {
-          config: reply.config,
-          models: reply.models,
-          capabilities: reply.capabilities,
-        };
-      }
-      case "transcribe_voice_audio": {
-        const reply = await this.rpc(
-          h,
-          "transcribe_voice_audio",
-          {
-            pcm16_le_base64: String(a.pcm16LeBase64 ?? ""),
-            sample_rate_hz: Number(a.sampleRateHz ?? 16000),
-            language: a.language ?? null,
-            agent_id: a.agentId ?? null,
-          },
-          270000,
-        );
-        return {
-          text: String(reply.text ?? ""),
-          language: reply.language ?? null,
-          duration_ms: Number(reply.duration_ms ?? 0),
-          backend_used: reply.backend_used,
-          parsed_intent: reply.parsed_intent ?? null,
-          approval_safety: reply.approval_safety ?? null,
-        };
-      }
-      case "parse_voice_transcript": {
-        const reply = await this.rpc(h, "parse_voice_transcript", {
-          text: String(a.text ?? ""),
-          language: a.language ?? null,
-          agent_id: a.agentId ?? null,
-        });
-        return {
-          text: String(reply.text ?? ""),
-          language: reply.language ?? null,
-          duration_ms: Number(reply.duration_ms ?? 0),
-          backend_used: reply.backend_used,
-          parsed_intent: reply.parsed_intent ?? null,
-          approval_safety: reply.approval_safety ?? null,
-        };
-      }
-      case "approve_voice_permission": {
-        const reply = await this.rpc(h, "approve_voice_permission", {
-          agent_id: agent,
-          permission_request_id: String(a.permissionRequestId ?? ""),
+      case "get_voice_config":
+        return this.pickVoiceConfig(await this.rpc(h, cmd));
+      case "update_voice_config":
+        return this.pickVoiceConfig(await this.rpc(h, cmd, { config: a.config }));
+      case "download_voice_model":
+        return this.pickVoiceConfig(await this.rpc(h, cmd, { model_id: String(a.modelId ?? "") }, 660000));
+      case "delete_voice_model":
+        return this.pickVoiceConfig(await this.rpc(h, cmd, { model_id: String(a.modelId ?? "") }));
+      case "transcribe_voice_audio":
+        return this.pickVoiceTranscript(await this.rpc(h, cmd, {
+          pcm16_le_base64: String(a.pcm16LeBase64 ?? ""),
+          sample_rate_hz: Number(a.sampleRateHz ?? 16000),
+          language: a.language ?? null, agent_id: a.agentId ?? null,
+        }, 270000));
+      case "parse_voice_transcript":
+        return this.pickVoiceTranscript(await this.rpc(h, cmd, {
+          text: String(a.text ?? ""), language: a.language ?? null, agent_id: a.agentId ?? null,
+        }));
+      case "approve_voice_permission":
+        return (await this.rpc(h, cmd, {
+          agent_id: agent, permission_request_id: String(a.permissionRequestId ?? ""),
           confirmed: Boolean(a.confirmed),
-        });
-        return reply.safety;
-      }
+        })).safety;
       case "synthesize_voice_speech": {
-        const reply = await this.rpc(
-          h,
-          "synthesize_voice_speech",
-          {
-            text: String(a.text ?? ""),
-            language: a.language ?? null,
-            voice_id: a.voiceId ?? null,
-          },
-          270000,
-        );
+        const reply = await this.rpc(h, cmd, {
+          text: String(a.text ?? ""), language: a.language ?? null, voice_id: a.voiceId ?? null,
+        }, 270000);
         return {
           audio_wav_base64: String(reply.audio_wav_base64 ?? ""),
           mime_type: String(reply.mime_type ?? "audio/wav"),
@@ -1247,336 +1252,141 @@ export class WasmWebBackend implements OrbitTransportBackend {
           backend_used: reply.backend_used,
         };
       }
-      case "get_fim_config": {
-        const reply = await this.rpc(h, "get_fim_config", {}, 10000);
-        return reply.config;
-      }
-      case "update_fim_config": {
-        const reply = await this.rpc(h, "update_fim_config", { config: a.config }, 10000);
-        return reply.config;
-      }
+      case "get_fim_config":
+        return (await this.rpc(h, cmd, {}, 10000)).config;
+      case "update_fim_config":
+        return (await this.rpc(h, cmd, { config: a.config }, 10000)).config;
       case "predict_inline_edit": {
         const input = (a.input ?? {}) as Record<string, unknown>;
-        const reply = await this.rpc(
-          h,
-          "predict_inline_edit",
-          {
-            cwd: String(input.cwd ?? ""),
-            file_path: String(input.file_path ?? ""),
-            language: input.language ?? null,
-            prefix: String(input.prefix ?? ""),
-            suffix: String(input.suffix ?? ""),
-            cursor_line: Number(input.cursor_line ?? 1),
-            cursor_col: Number(input.cursor_col ?? 0),
-          },
-          7000,
-        );
+        const reply = await this.rpc(h, cmd, {
+          cwd: String(input.cwd ?? ""), file_path: String(input.file_path ?? ""),
+          language: input.language ?? null, prefix: String(input.prefix ?? ""),
+          suffix: String(input.suffix ?? ""), cursor_line: Number(input.cursor_line ?? 1),
+          cursor_col: Number(input.cursor_col ?? 0),
+        }, 7000);
         return {
-          request_id: String(reply.request_id ?? ""),
-          completion: String(reply.completion ?? ""),
-          latency_ms: Number(reply.latency_ms ?? 0),
-          source: String(reply.source ?? "off"),
+          request_id: String(reply.request_id ?? ""), completion: String(reply.completion ?? ""),
+          latency_ms: Number(reply.latency_ms ?? 0), source: String(reply.source ?? "off"),
         };
       }
-      case "run_pr_patrol": {
-        const reply = await this.rpc(
-          h,
-          "run_pr_patrol",
-          {
-            cwd: String(a.cwd ?? ""),
-            base_ref: a.baseRef ?? null,
-            head_ref: a.headRef ?? null,
-            pr_number: a.prNumber ?? null,
-            post_github_comments: Boolean(a.postGithubComments),
-          },
-          130000,
-        );
-        return reply.report;
-      }
-      case "start_goal_run": {
-        const reply = await this.rpc(h, "start_goal_run", {
-          agent_id: agent,
-          objective: String(a.objective ?? ""),
-          criteria: a.criteria ?? [],
-          verify_command: a.verifyCommand ?? null,
-          max_iterations: a.maxIterations ?? null,
-          max_duration_secs: a.maxDurationSecs ?? null,
-          replace_existing: Boolean(a.replaceExisting),
-          dispatch_initial_prompt:
-            a.dispatchInitialPrompt === undefined ? null : a.dispatchInitialPrompt,
-        });
-        return reply.goal;
-      }
-      case "update_goal_run": {
-        const reply = await this.rpc(h, "update_goal_run", {
-          goal_id: String(a.goalId ?? ""),
-          objective: a.objective ?? null,
-          criteria: a.criteria ?? null,
-          verify_command: a.verifyCommand === undefined ? null : a.verifyCommand,
-          max_iterations: a.maxIterations ?? null,
-          max_duration_secs: a.maxDurationSecs ?? null,
-        });
-        return reply.goal;
-      }
-      case "list_goal_runs": {
-        const reply = await this.rpc(h, "list_goal_runs", {
-          agent_id: a.agentId ?? null,
-        });
-        return reply.goals ?? [];
-      }
-      case "control_goal_run": {
-        const reply = await this.rpc(h, "control_goal_run", {
-          goal_id: String(a.goalId ?? ""),
-          action: a.action,
-        });
-        return reply.goal;
-      }
-      case "reset_workspace_board": {
-        await this.rpc(h, "reset_workspace_board", {
-          workspace_id: String(a.workspaceId ?? ""),
-          new_goal: a.newGoal ?? null,
-          keep_notes: a.keepNotes ?? null,
+      case "run_pr_patrol":
+        return (await this.rpc(h, cmd, {
+          cwd: String(a.cwd ?? ""), base_ref: a.baseRef ?? null, head_ref: a.headRef ?? null,
+          pr_number: a.prNumber ?? null, post_github_comments: Boolean(a.postGithubComments),
+        }, 130000)).report;
+      case "start_goal_run":
+        return (await this.rpc(h, cmd, {
+          agent_id: agent, objective: String(a.objective ?? ""), criteria: a.criteria ?? [],
+          verify_command: a.verifyCommand ?? null, max_iterations: a.maxIterations ?? null,
+          max_duration_secs: a.maxDurationSecs ?? null, replace_existing: Boolean(a.replaceExisting),
+          dispatch_initial_prompt: a.dispatchInitialPrompt === undefined ? null : a.dispatchInitialPrompt,
+        })).goal;
+      case "update_goal_run":
+        return (await this.rpc(h, cmd, {
+          goal_id: String(a.goalId ?? ""), objective: a.objective ?? null,
+          criteria: a.criteria ?? null, verify_command: a.verifyCommand === undefined ? null : a.verifyCommand,
+          max_iterations: a.maxIterations ?? null, max_duration_secs: a.maxDurationSecs ?? null,
+        })).goal;
+      case "list_goal_runs":
+        return (await this.rpc(h, cmd, { agent_id: a.agentId ?? null })).goals ?? [];
+      case "control_goal_run":
+        return (await this.rpc(h, cmd, { goal_id: String(a.goalId ?? ""), action: a.action })).goal;
+      case "reset_workspace_board":
+        await this.rpc(h, cmd, {
+          workspace_id: String(a.workspaceId ?? ""), new_goal: a.newGoal ?? null, keep_notes: a.keepNotes ?? null,
         });
         return;
-      }
-      case "harvest_conversation": {
-        await this.rpc(h, "harvest_conversation", {
-          agent_id: agent,
-          summary_note: a.summaryNote ?? null,
+      case "harvest_conversation":
+        await this.rpc(h, cmd, {
+          agent_id: agent, summary_note: a.summaryNote ?? null,
           append_to_workspace_board: Boolean(a.appendToWorkspaceBoard),
         });
         return;
-      }
       case "get_usage_insights": {
         const days = Math.min(90, Math.max(1, Math.floor(Number(a.days ?? 7)) || 7));
-        const reply = await this.rpc(h, "get_usage_insights", { days }, 15000);
-        return reply.snapshot;
+        return (await this.rpc(h, cmd, { days }, 15000)).snapshot;
       }
-      case "get_task_routing_policy": {
-        const reply = await this.rpc(h, "get_task_routing_policy", {}, 15000);
-        return {
-          policy: reply.policy,
-          effective_routes: reply.effective_routes ?? [],
-          ready_provider_count: Number(reply.ready_provider_count ?? 0),
-          distinct_family_count: Number(reply.distinct_family_count ?? 0),
-        };
-      }
-      case "update_task_routing_policy": {
-        const reply = await this.rpc(
-          h,
-          "update_task_routing_policy",
-          { policy: a.policy },
-          15000,
-        );
-        return {
-          policy: reply.policy,
-          effective_routes: reply.effective_routes ?? [],
-          ready_provider_count: Number(reply.ready_provider_count ?? 0),
-          distinct_family_count: Number(reply.distinct_family_count ?? 0),
-        };
-      }
-      case "resolve_task_route": {
-        const reply = await this.rpc(
-          h,
-          "resolve_task_route",
-          {
-            prompt: String(a.prompt ?? ""),
-            explicit_role: a.explicitRole ?? null,
-            workspace_cwd: a.workspaceCwd ?? null,
-            parent_provider: a.parentProvider ?? null,
-            parent_model: a.parentModel ?? null,
-            parent_account_slot_id: a.parentAccountSlotId ?? null,
-          },
-          15000,
-        );
-        return reply.decision;
-      }
-      case "run_qa_verification": {
-        const reply = await this.rpc(
-          h,
-          "run_qa_verification",
-          {
-            agent_id: agent,
-            workspace_cwd: String(a.workspaceCwd ?? ""),
-            criteria_override: a.criteriaOverride ?? null,
-            budget_override: a.budgetOverride ?? null,
-            deterministic_only: Boolean(a.deterministicOnly),
-          },
-          120000,
-        );
-        return reply.verdict;
-      }
-      case "get_qa_verification": {
-        const reply = await this.rpc(
-          h,
-          "get_qa_verification",
-          { agent_id: agent },
-          15000,
-        );
-        return reply.verdict ?? null;
-      }
-      case "list_account_slots": {
-        const reply = await this.rpc(h, "list_account_slots", {}, 15000);
-        return {
-          slots: reply.slots ?? [],
-          capabilities: reply.capabilities ?? [],
-          policy: reply.policy,
-          active_failovers: reply.active_failovers ?? [],
-        };
-      }
+      case "get_task_routing_policy":
+        return this.pickTaskRouting(await this.rpc(h, cmd, {}, 15000));
+      case "update_task_routing_policy":
+        return this.pickTaskRouting(await this.rpc(h, cmd, { policy: a.policy }, 15000));
+      case "resolve_task_route":
+        return (await this.rpc(h, cmd, {
+          prompt: String(a.prompt ?? ""), explicit_role: a.explicitRole ?? null,
+          workspace_cwd: a.workspaceCwd ?? null, parent_provider: a.parentProvider ?? null,
+          parent_model: a.parentModel ?? null, parent_account_slot_id: a.parentAccountSlotId ?? null,
+        }, 15000)).decision;
+      case "run_qa_verification":
+        return (await this.rpc(h, cmd, {
+          agent_id: agent, workspace_cwd: String(a.workspaceCwd ?? ""),
+          criteria_override: a.criteriaOverride ?? null, budget_override: a.budgetOverride ?? null,
+          deterministic_only: Boolean(a.deterministicOnly),
+        }, 120000)).verdict;
+      case "get_qa_verification":
+        return (await this.rpc(h, cmd, { agent_id: agent }, 15000)).verdict ?? null;
+      case "list_account_slots":
+        return this.pickAccountSlots(await this.rpc(h, cmd, {}, 15000));
       case "create_account_slot": {
-        const reply = await this.rpc(
-          h,
-          "create_account_slot",
-          {
-            provider: String(a.provider ?? "codex"),
-            label: String(a.label ?? ""),
-            isolation_kind: a.isolationKind ?? null,
-          },
-          15000,
-        );
+        const reply = await this.rpc(h, cmd, {
+          provider: String(a.provider ?? "codex"), label: String(a.label ?? ""),
+          isolation_kind: a.isolationKind ?? null,
+        }, 15000);
         return {
-          slot: reply.slot,
-          login_command: reply.login_command ?? null,
+          slot: reply.slot, login_command: reply.login_command ?? null,
           login_hint: String(reply.login_hint ?? ""),
         };
       }
-      case "delete_account_slot": {
-        const reply = await this.rpc(
-          h,
-          "delete_account_slot",
-          {
-            provider: String(a.provider ?? "codex"),
-            slot_id: String(a.slotId ?? ""),
-          },
-          15000,
-        );
-        return {
-          slots: reply.slots ?? [],
-          capabilities: reply.capabilities ?? [],
-          policy: reply.policy,
-          active_failovers: reply.active_failovers ?? [],
-        };
-      }
-      case "set_default_account_slot": {
-        const reply = await this.rpc(
-          h,
-          "set_default_account_slot",
-          {
-            provider: String(a.provider ?? "codex"),
-            slot_id: String(a.slotId ?? ""),
-          },
-          15000,
-        );
-        return {
-          slots: reply.slots ?? [],
-          capabilities: reply.capabilities ?? [],
-          policy: reply.policy,
-          active_failovers: reply.active_failovers ?? [],
-        };
-      }
-      case "set_account_failover_policy": {
-        const reply = await this.rpc(
-          h,
-          "set_account_failover_policy",
-          { policy: a.policy },
-          15000,
-        );
-        return {
-          slots: reply.slots ?? [],
-          capabilities: reply.capabilities ?? [],
-          policy: reply.policy,
-          active_failovers: reply.active_failovers ?? [],
-        };
-      }
+      case "delete_account_slot":
+      case "set_default_account_slot":
+        return this.pickAccountSlots(await this.rpc(h, cmd, {
+          provider: String(a.provider ?? "codex"), slot_id: String(a.slotId ?? ""),
+        }, 15000));
+      case "set_account_failover_policy":
+        return this.pickAccountSlots(await this.rpc(h, cmd, { policy: a.policy }, 15000));
       case "switch_conversation_account": {
-        const reply = await this.rpc(
-          h,
-          "switch_conversation_account",
-          {
-            agent_id: agent,
-            target_slot_id: a.targetSlotId ?? null,
-            resume_partial_turn: Boolean(a.resumePartialTurn),
-          },
-          45000,
-        );
+        const reply = await this.rpc(h, cmd, {
+          agent_id: agent, target_slot_id: a.targetSlotId ?? null,
+          resume_partial_turn: Boolean(a.resumePartialTurn),
+        }, 45000);
         return {
-          agent_id: String(reply.agent_id ?? agent),
-          from_slot_id: reply.from_slot_id ?? null,
-          to_slot_id: String(reply.to_slot_id ?? ""),
-          generation: Number(reply.generation ?? 0),
-          transfer_tier: String(reply.transfer_tier ?? ""),
-          state: reply.state,
+          agent_id: String(reply.agent_id ?? agent), from_slot_id: reply.from_slot_id ?? null,
+          to_slot_id: String(reply.to_slot_id ?? ""), generation: Number(reply.generation ?? 0),
+          transfer_tier: String(reply.transfer_tier ?? ""), state: reply.state,
         };
       }
-      case "reconcile_conversation_failover": {
-        const reply = await this.rpc(
-          h,
-          "reconcile_conversation_failover",
-          {
-            agent_id: agent,
-            action: String(a.action ?? "check_if_delivered"),
-          },
-          15000,
-        );
-        return reply.state;
-      }
+      case "reconcile_conversation_failover":
+        return (await this.rpc(h, cmd, {
+          agent_id: agent, action: String(a.action ?? "check_if_delivered"),
+        }, 15000)).state;
       case "get_context_occupancy": {
         if (agent.startsWith("opt_")) {
           return {
-            agent_id: agent,
-            model: "",
-            context_window_tokens: 0,
-            total_used_tokens: 0,
-            occupancy_percent: 0,
-            segments: [],
+            agent_id: agent, model: "", context_window_tokens: 0,
+            total_used_tokens: 0, occupancy_percent: 0, segments: [],
           };
         }
-        const reply = await this.rpc(
-          h,
-          "get_context_occupancy",
-          { agent_id: agent },
-          15000,
-        );
-        return reply.breakdown;
+        return (await this.rpc(h, cmd, { agent_id: agent }, 15000)).breakdown;
       }
-      case "list_personal_agent_activity": {
-        const reply = await this.rpc(h, "list_personal_agent_activity", {
-          limit: Number(a.limit ?? 50),
-          since_ms: a.sinceMs ?? null,
-        });
-        return reply.entries ?? [];
-      }
+      case "list_personal_agent_activity":
+        return (await this.rpc(h, cmd, {
+          limit: Number(a.limit ?? 50), since_ms: a.sinceMs ?? null,
+        })).entries ?? [];
       case "ask_side_question": {
         await this.connect(h);
-        const card = h.model.card() as HostCardView & {
-          supports_rich_side_sessions?: boolean;
-        };
+        if (!h.active) throw new Error("Host disconnected");
         const reqId = crypto.randomUUID();
         const ch = a.onEvent as { onmessage?: (ev: Record<string, unknown>) => void } | undefined;
-        h.pendingSideStreams.set(reqId, {
-          onEvent: (ev) => ch?.onmessage?.(ev),
-          accumulated: "",
-          lastParseAt: 0,
-        });
+        h.pendingSideStreams.set(reqId, { onEvent: (ev) => ch?.onmessage?.(ev), accumulated: "", lastParseAt: 0 });
         try {
           this.send(h, {
-            op: "ask_side_question",
-            request_id: reqId,
-            agent_id: a.agentId ?? null,
-            cwd: String(a.cwd ?? "~"),
-            provider: String(a.provider ?? "claude_code"),
-            acp_agent_id: a.acpAgentId ?? null,
-            model: a.model ?? null,
-            effort: a.effort ?? null,
-            fast_mode: a.fastMode ?? null,
-            question: String(a.question ?? ""),
-            context_summary: String(a.contextSummary ?? ""),
+            op: cmd, request_id: reqId, agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"),
+            provider: String(a.provider ?? "claude_code"), acp_agent_id: a.acpAgentId ?? null,
+            model: a.model ?? null, effort: a.effort ?? null, fast_mode: a.fastMode ?? null,
+            question: String(a.question ?? ""), context_summary: String(a.contextSummary ?? ""),
             attachments: Array.isArray(a.attachments) ? a.attachments : [],
             quotes: Array.isArray(a.quotes) ? a.quotes : [],
-            force_fresh_fork: Boolean(a.forceFreshFork),
-            entry_id: a.entryId ?? null,
-            rich_events: Boolean(card.supports_rich_side_sessions),
+            force_fresh_fork: Boolean(a.forceFreshFork), entry_id: a.entryId ?? null,
+            rich_events: this.supportsRichSide(h),
           });
         } catch (err) {
           h.pendingSideStreams.delete(reqId);
@@ -1585,101 +1395,57 @@ export class WasmWebBackend implements OrbitTransportBackend {
         return reqId;
       }
       case "warm_side_session": {
-        const card = h.model.card() as HostCardView & {
-          supports_rich_side_sessions?: boolean;
-        };
-        if (!card.supports_rich_side_sessions) {
+        if (!this.supportsRichSide(h)) {
           return {
             scope_key: a.agentId ? `agent:${String(a.agentId)}` : `draft:${String(a.cwd ?? "~")}`,
-            strategy: "context_snapshot",
-            synced_parent_seq: 0,
-            warm: false,
+            strategy: "context_snapshot", synced_parent_seq: 0, warm: false,
           };
         }
-        const reply = await this.rpc(h, "warm_side_session", {
-          agent_id: a.agentId ?? null,
-          cwd: String(a.cwd ?? "~"),
-          provider: String(a.provider ?? "claude_code"),
-          acp_agent_id: a.acpAgentId ?? null,
-          model: a.model ?? null,
-          effort: a.effort ?? null,
-          fast_mode: a.fastMode ?? null,
+        const reply = await this.rpc(h, cmd, {
+          agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"),
+          provider: String(a.provider ?? "claude_code"), acp_agent_id: a.acpAgentId ?? null,
+          model: a.model ?? null, effort: a.effort ?? null, fast_mode: a.fastMode ?? null,
         });
         return {
-          scope_key: String(reply.scope_key ?? ""),
-          strategy: String(reply.strategy ?? "context_snapshot"),
-          synced_parent_seq: Number(reply.synced_parent_seq ?? 0),
-          warm: Boolean(reply.warm),
+          scope_key: String(reply.scope_key ?? ""), strategy: String(reply.strategy ?? "context_snapshot"),
+          synced_parent_seq: Number(reply.synced_parent_seq ?? 0), warm: Boolean(reply.warm),
         };
       }
       case "cancel_side_question": {
-        const card = h.model.card() as HostCardView & {
-          supports_rich_side_sessions?: boolean;
-        };
         const targetId = String(a.requestId ?? "");
-        if (!card.supports_rich_side_sessions || !targetId) return;
-        await this.rpc(h, "cancel_side_question", {
-          target_request_id: targetId,
-        });
+        if (!this.supportsRichSide(h) || !targetId) return;
+        await this.rpc(h, cmd, { target_request_id: targetId });
         return;
       }
       case "get_side_question_thread": {
-        const card = h.model.card() as HostCardView & {
-          supports_rich_side_sessions?: boolean;
-        };
-        if (!card.supports_rich_side_sessions) return null;
-        const reply = await this.rpc(h, "get_side_question_thread", {
-          agent_id: a.agentId ?? null,
-          cwd: String(a.cwd ?? "~"),
-        });
-        const thread = reply.thread as
-          | (Record<string, unknown> & { entries?: Array<Record<string, unknown>> })
-          | null
-          | undefined;
+        if (!this.supportsRichSide(h)) return null;
+        const reply = await this.rpc(h, cmd, { agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~") });
+        const thread = reply.thread as (Record<string, unknown> & { entries?: Array<Record<string, unknown>> }) | null | undefined;
         if (!thread) return null;
-        const entries = (thread.entries ?? []).map((e) => {
-          const answer = String(e.answer ?? "");
-          return {
-            ...e,
-            blocks: answer.trim()
-              ? this.wasm.render_markdown_blocks(answer, e.status === "streaming")
-              : [],
-          };
-        });
-        return { ...thread, entries };
-      }
-      case "reset_side_question_thread": {
-        const card = h.model.card() as HostCardView & {
-          supports_rich_side_sessions?: boolean;
-        };
-        if (!card.supports_rich_side_sessions) return;
-        await this.rpc(h, "reset_side_question_thread", {
-          agent_id: a.agentId ?? null,
-          cwd: String(a.cwd ?? "~"),
-          clear_history: Boolean(a.clearHistory),
-        });
-        return;
-      }
-      case "promote_side_question_to_session": {
-        const target =
-          a.worktree || a.branch || a.baseRef
-            ? {
-                kind: "new_worktree",
-                branch: a.branch ?? null,
-                base_ref: a.baseRef ?? null,
-              }
-            : { kind: "same_directory" };
-        const reply = await this.rpc(h, "promote_side_question_to_session", {
-          agent_id: a.agentId ?? null,
-          cwd: String(a.cwd ?? "~"),
-          target,
-          title: a.title ?? null,
-          initial_prompt: a.initialPrompt ?? null,
-        });
         return {
-          agent: reply.agent,
-          workspace: reply.workspace ?? null,
+          ...thread,
+          entries: (thread.entries ?? []).map((e) => {
+            const answer = String(e.answer ?? "");
+            return {
+              ...e,
+              blocks: answer.trim() ? this.wasm.render_markdown_blocks(answer, e.status === "streaming") : [],
+            };
+          }),
         };
+      }
+      case "reset_side_question_thread":
+        if (!this.supportsRichSide(h)) return;
+        await this.rpc(h, cmd, { agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"), clear_history: Boolean(a.clearHistory) });
+        return;
+      case "promote_side_question_to_session": {
+        const target = a.worktree || a.branch || a.baseRef
+          ? { kind: "new_worktree", branch: a.branch ?? null, base_ref: a.baseRef ?? null }
+          : { kind: "same_directory" };
+        const reply = await this.rpc(h, cmd, {
+          agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"), target,
+          title: a.title ?? null, initial_prompt: a.initialPrompt ?? null,
+        });
+        return { agent: reply.agent, workspace: reply.workspace ?? null };
       }
     }
     throw new Error("This action is unavailable in Orbit Web (" + cmd + ")");

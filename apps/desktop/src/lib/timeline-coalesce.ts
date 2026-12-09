@@ -195,7 +195,7 @@ export function classifySearchTool(
   return "grep";
 }
 
-function isFileCreateToolCall(
+export function isFileCreateToolCall(
   item: Extract<TimelineItemView, { item_type: "tool_call" }>,
 ): boolean {
   if (item.detail.kind !== "file_edit") return false;

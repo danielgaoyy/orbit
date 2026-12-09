@@ -1237,7 +1237,8 @@ async fn run_pi_actor_with_readiness(
             &cfg.persisted_reattach_state.open_segment_provenance,
         );
     }
-    let mut tool_cache: HashMap<String, ToolCallDetail> = HashMap::new();
+    let mut tool_cache: crate::driver::ToolCallCache<ToolCallDetail> =
+        crate::driver::ToolCallCache::default();
     let mut pending_human_steers: VecDeque<QueuedDriverPrompt> = VecDeque::new();
     let mut pending_prompts: VecDeque<QueuedDriverPrompt> = VecDeque::new();
     let mut pending_interrupt_replacement: Option<QueuedDriverPrompt> = None;
@@ -1476,16 +1477,19 @@ async fn run_pi_actor_with_readiness(
         let _ = tx.send(crate::driver::DriverReadiness::Ready);
     }
 
+    let mut uncertain_wake_deadline = crate::driver::ActorDeadline::new(Duration::from_millis(250));
+    let mut failed_settlement_deadline =
+        crate::driver::ActorDeadline::new(Duration::from_millis(350));
+
     loop {
-        if let Some(seq) = pending_frame_boundary.take()
-            && pending_attribution_frames
-                .oldest_seq()
-                .is_none_or(|min_seq| seq < min_seq)
-            && crate::driver::can_flush_frame_boundary(seq, &failed_control_settlements)
-        {
-            cfg.shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
-            emit_shim_frame_boundary(&evt_tx, seq).await;
-        }
+        crate::driver::flush_pending_frame_boundary_if_safe(
+            &mut pending_frame_boundary,
+            &pending_attribution_frames,
+            &failed_control_settlements,
+            &cfg.shim_seq_tracker,
+            &evt_tx,
+        )
+        .await;
         if !reattach_router.is_replaying(last_seen_frame_seq) {
             if reattach_control_reconcile.is_due() && ready_replay_frames.is_empty() {
                 if is_offline_replay {
@@ -1594,49 +1598,38 @@ async fn run_pi_actor_with_readiness(
                 }
             }
         }
-        let reattach_ready_before_rx = if ready_replay_frames.is_empty() {
-            match reattach_merger.should_pop_before_rx() {
-                Ok(b) => b,
-                Err(err) => {
-                    tracing::warn!(
-                        agent_id = %cfg.agent_id,
-                        error = %err,
-                        "Pi ReattachJournalRingMerger failed (fail-closed)"
-                    );
-                    pending_attribution_frames.clear();
-                    ready_replay_frames.clear();
-                    reattach_merger.clear();
-                    crate::driver::emit_reattach_merge_failure(
-                        &evt_tx,
-                        &err,
-                        &cfg.persisted_reattach_state.shim_generation_id,
-                        shim.shim_instance_id(),
-                        last_seen_frame_seq.saturating_add(1),
-                    )
-                    .await;
-                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                    break;
-                }
-            }
-        } else {
-            false
+        let Some(reattach_ready_before_rx) = crate::driver::check_reattach_ready_before_rx(
+            "Pi",
+            &cfg.agent_id,
+            &cfg.persisted_reattach_state.shim_generation_id,
+            shim.shim_instance_id(),
+            last_seen_frame_seq,
+            &mut pending_attribution_frames,
+            &mut ready_replay_frames,
+            &mut reattach_merger,
+            &evt_tx,
+        )
+        .await
+        else {
+            break;
         };
+        let reattach_retry_at = reattach_control_reconcile.retry_deadline();
+        let uncertain_wake_active = active_turn_id.is_none()
+            && ready_replay_frames.is_empty()
+            && uncertain_prompts.has_new_turn()
+            && (crate::driver::has_any_queued_prompt(
+                &pending_interrupt_replacement,
+                &pending_human_steers,
+                &pending_prompts,
+            ) || !pending_attribution_frames.is_empty());
+        let uncertain_wake_at = uncertain_wake_deadline.sync(uncertain_wake_active);
+        let settlement_retry_at =
+            failed_settlement_deadline.sync(!failed_control_settlements.is_empty());
+
         tokio::select! {
-            _ = async {
-                if let Some(dl) = reattach_control_reconcile.retry_deadline() {
-                    tokio::time::sleep_until(dl).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if reattach_control_reconcile.retry_deadline().is_some() => {}
-            _ = tokio::time::sleep(Duration::from_millis(250)), if active_turn_id.is_none()
-                && ready_replay_frames.is_empty()
-                && uncertain_prompts.has_new_turn()
-                && (!pending_human_steers.is_empty()
-                    || !pending_prompts.is_empty()
-                    || pending_interrupt_replacement.is_some()
-                    || !pending_attribution_frames.is_empty()) =>
-            {
+            _ = crate::driver::wait_deadline(reattach_retry_at), if reattach_retry_at.is_some() => {}
+            _ = crate::driver::wait_deadline(uncertain_wake_at), if uncertain_wake_at.is_some() => {
+                uncertain_wake_deadline.clear();
                 if !pending_attribution_frames.is_empty() {
                     match crate::driver::check_pending_attribution_buffer(
                         &mut uncertain_prompts,
@@ -1656,37 +1649,26 @@ async fn run_pi_actor_with_readiness(
                                 let cur_seq = seg_state.current_frame_seq;
                                 seg_state.reset_for_turn(&u.turn_id);
                                 seg_state.current_frame_seq = cur_seq;
-                                emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: u.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
+                                crate::driver::emit_turn_running_dispatched(
                                     &evt_tx,
                                     &u.turn_id,
+                                    u.message_id,
                                     &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
                                 )
                                 .await;
                             }
-                            if let Err(err) = pending_attribution_frames
-                                .drain_into_replay(&mut ready_replay_frames, None)
+                            if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                "Pi",
+                                &cfg.agent_id,
+                                "wake",
+                                &mut pending_attribution_frames,
+                                &mut ready_replay_frames,
+                                None,
+                                None,
+                                &evt_tx,
+                            )
+                            .await
                             {
-                                tracing::warn!(
-                                    agent_id = %cfg.agent_id,
-                                    error = %err,
-                                    "Pi PendingAttributionBuffer spill handoff failed (fail-closed)"
-                                );
-                                pending_attribution_frames.clear();
-                                ready_replay_frames.clear();
-                                let _ = evt_tx
-                                    .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                        "Pending attribution spill handoff failed (fail-closed): {err}"
-                                    ) })
-                                    .await;
-                                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                 break;
                             }
                             continue;
@@ -2570,7 +2552,7 @@ async fn run_pi_actor_with_readiness(
                         turn_id,
                         message_id,
                         dispatched_after_seq,
-                        receipt,
+                        mut receipt,
                     } => {
                         let mut promoted = false;
                         match crate::driver::resolve_confirm_uncertain_prompt(
@@ -2604,63 +2586,42 @@ async fn run_pi_actor_with_readiness(
                                     let cur_seq = seg_state.current_frame_seq;
                                     seg_state.reset_for_turn(&u.turn_id);
                                     seg_state.current_frame_seq = cur_seq;
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
+                                    crate::driver::emit_turn_running_dispatched(
                                         &evt_tx,
                                         &u.turn_id,
+                                        u.message_id,
                                         &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
                                     )
                                     .await;
                                 }
-                                if let Err(err) = pending_attribution_frames
-                                    .drain_into_replay(&mut ready_replay_frames, None)
+                                if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                    "Pi",
+                                    &cfg.agent_id,
+                                    "confirm",
+                                    &mut pending_attribution_frames,
+                                    &mut ready_replay_frames,
+                                    None,
+                                    Some(&mut receipt),
+                                    &evt_tx,
+                                )
+                                .await
                                 {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Pi PendingAttributionBuffer confirm spill handoff failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    if let Some(r) = receipt {
-                                        r.resolve(false);
-                                    }
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill handoff failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                     break;
                                 }
                             }
                             crate::driver::ConfirmUncertainOutcome::DeferUntilAfterSeq(_) => {
-                                if let Err(err) = pending_attribution_frames
-                                    .drain_into_replay(&mut ready_replay_frames, None)
+                                if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                    "Pi",
+                                    &cfg.agent_id,
+                                    "deferred",
+                                    &mut pending_attribution_frames,
+                                    &mut ready_replay_frames,
+                                    None,
+                                    Some(&mut receipt),
+                                    &evt_tx,
+                                )
+                                .await
                                 {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Pi PendingAttributionBuffer deferred spill handoff failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    if let Some(r) = receipt {
-                                        r.resolve(false);
-                                    }
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill handoff failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                     break;
                                 }
                             }
@@ -2691,105 +2652,25 @@ async fn run_pi_actor_with_readiness(
                     shim.rx.recv().await
                 }
             } => {
-                let maybe_frame = if !ready_replay_frames.is_empty() {
-                    match ready_replay_frames.pop_next() {
-                        Ok(crate::driver::ReplayPopOutcome::Frame(replayed)) => Some(replayed),
-                        Ok(crate::driver::ReplayPopOutcome::Exhausted) => continue,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Pi ReplaySpillQueue read failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            let _ = evt_tx
-                                .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                    "Pending attribution replay read failed (fail-closed): {err}"
-                                ) })
-                                .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else if reattach_ready_before_rx {
-                    match reattach_merger.pop_ready_before_rx() {
-                        Ok(Some(crate::driver::RingFrameAction::Emit(replayed))) => Some(replayed),
-                        Ok(Some(crate::driver::RingFrameAction::SkipDuplicate)) | Ok(None) => {
-                            continue;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Pi ReattachJournalRingMerger local replay failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else if let Some(raw_frame) = maybe_frame {
-                    match reattach_merger.accept_ring_frame(raw_frame) {
-                        Ok(crate::driver::RingFrameAction::Emit(f)) => Some(f),
-                        Ok(crate::driver::RingFrameAction::SkipDuplicate) => continue,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Pi ReattachJournalRingMerger ring conflict detected (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else {
-                    match reattach_merger.on_rx_eof() {
-                        Ok(crate::driver::ReplayPopOutcome::Frame(replayed)) => Some(replayed),
-                        Ok(crate::driver::ReplayPopOutcome::Exhausted) => None,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Pi ReattachJournalRingMerger EOF drain failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
+                let maybe_frame = match crate::driver::resolve_next_shim_frame(
+                    "Pi",
+                    &cfg.agent_id,
+                    &cfg.persisted_reattach_state.shim_generation_id,
+                    shim.shim_instance_id(),
+                    last_seen_frame_seq,
+                    reattach_ready_before_rx,
+                    maybe_frame,
+                    &mut pending_attribution_frames,
+                    &mut ready_replay_frames,
+                    &mut reattach_merger,
+                    &evt_tx,
+                )
+                .await
+                {
+                    crate::driver::NextShimFrameAction::Frame(f) => Some(f),
+                    crate::driver::NextShimFrameAction::Skip => continue,
+                    crate::driver::NextShimFrameAction::Eof => None,
+                    crate::driver::NextShimFrameAction::FatalFailClosed => break,
                 };
                 let Some(frame) = maybe_frame else {
                     if !pending_attribution_frames.is_empty() {
@@ -2808,18 +2689,11 @@ async fn run_pi_actor_with_readiness(
                                     active_turn_id = Some(u.turn_id.clone());
                                     active_turn_message_ids = u.message_ids;
                                     seg_state.reset_for_turn(&u.turn_id);
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
+                                    crate::driver::emit_turn_running_dispatched(
                                         &evt_tx,
                                         &u.turn_id,
+                                        u.message_id,
                                         &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
                                     )
                                     .await;
                                 }
@@ -2840,24 +2714,15 @@ async fn run_pi_actor_with_readiness(
                         }
                     }
                     ready_replay_frames.clear();
-                    emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                    emit_dropped_queued_prompts(
+                    crate::driver::drop_all_pending_and_active_prompts(
                         &evt_tx,
-                        pending_interrupt_replacement.take(),
+                        active_turn_id.as_deref(),
+                        &mut active_turn_message_ids,
+                        &mut pending_human_steers,
+                        &mut pending_interrupt_replacement,
                         &mut pending_prompts,
                     )
                     .await;
-                    if let Some(ref tid) = active_turn_id {
-                        let active_ids = std::mem::take(&mut active_turn_message_ids);
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            tid,
-                            &active_ids,
-                            AgentMessageDeliveryStatus::Dropped,
-                            None,
-                        )
-                        .await;
-                    }
                     finalize_and_emit_unexpected_exit(&mut seg_state, &evt_tx).await;
                     break;
                 };
@@ -2884,20 +2749,16 @@ async fn run_pi_actor_with_readiness(
                             if let ShimFrame::Exited { code } = frame {
                                 pending_attribution_frames.preserve_on_exit(&uncertain_prompts, code);
                             } else {
-                                if let Err(err) = pending_attribution_frames.push_frame(frame) {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Pi PendingAttributionBuffer spill failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
+                                if !crate::driver::push_pending_attribution_or_fail_closed(
+                                    "Pi",
+                                    &cfg.agent_id,
+                                    &mut pending_attribution_frames,
+                                    &mut ready_replay_frames,
+                                    frame,
+                                    &evt_tx,
+                                )
+                                .await
+                                {
                                     break;
                                 }
                                 continue;
@@ -2912,37 +2773,26 @@ async fn run_pi_actor_with_readiness(
                                 active_turn_message_ids = u.message_ids;
                                 seg_state.reset_for_turn(&u.turn_id);
                                 seg_state.current_frame_seq = frame.seq();
-                                emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: u.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
+                                crate::driver::emit_turn_running_dispatched(
                                     &evt_tx,
                                     &u.turn_id,
+                                    u.message_id,
                                     &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
                                 )
                                 .await;
                             }
-                            if let Err(err) = pending_attribution_frames
-                                .drain_into_replay(&mut ready_replay_frames, Some(frame))
+                            if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                "Pi",
+                                &cfg.agent_id,
+                                "frame",
+                                &mut pending_attribution_frames,
+                                &mut ready_replay_frames,
+                                Some(frame),
+                                None,
+                                &evt_tx,
+                            )
+                            .await
                             {
-                                tracing::warn!(
-                                    agent_id = %cfg.agent_id,
-                                    error = %err,
-                                    "Pi PendingAttributionBuffer spill handoff failed (fail-closed)"
-                                );
-                                pending_attribution_frames.clear();
-                                ready_replay_frames.clear();
-                                let _ = evt_tx
-                                    .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                        "Pending attribution spill handoff failed (fail-closed): {err}"
-                                    ) })
-                                    .await;
-                                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                 break;
                             }
                             continue;
@@ -3551,7 +3401,7 @@ async fn run_pi_actor_with_readiness(
                                     .get("isError")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false);
-                                let prev = tool_cache.remove(&call_id);
+                                let prev = tool_cache.complete(&call_id);
                                 let detail = map_pi_tool_detail(
                                     tool_name,
                                     val.get("args"),
@@ -3809,7 +3659,8 @@ async fn run_pi_actor_with_readiness(
                 }
             }
 
-            _ = tokio::time::sleep(std::time::Duration::from_millis(350)), if !failed_control_settlements.is_empty() => {
+            _ = crate::driver::wait_deadline(settlement_retry_at), if settlement_retry_at.is_some() => {
+                failed_settlement_deadline.clear();
                 let can_resume_now = !is_offline_replay
                     && !reattach_router.is_replaying(last_seen_frame_seq)
                     && ready_replay_frames.is_empty();

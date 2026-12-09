@@ -1,0 +1,1413 @@
+//! Daemon runtime state, persisted config, LAN endpoint discovery, detached tool shim runner,
+//! and cached provider model/quota probing.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use orbit_crypto::{HostIdentityKeypair, PairingOffer};
+use orbit_protocol::{
+    AgentMessageKind, HostInfo, OrchestrationConfig, PROTOCOL_VERSION, ProviderKind,
+    ProviderModelCatalog, ProviderQuotaSnapshot, WireMessage,
+};
+use orbit_providers::{
+    discover_installed_providers, probe_all_provider_models, probe_provider_quotas_with_options,
+};
+use orbit_relay_transport::normalize_relay_url;
+use orbit_store::OrbitStore;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast, mpsc};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::attachments::AttachmentStagingManager;
+use crate::browser::BrowserManager;
+use crate::connected_hosts::ConnectedHostsManager;
+use crate::egress_proxy;
+use crate::finish_subscriptions::FinishSubscriptionManager;
+use crate::goals::GoalMonitorEngine;
+use crate::hooks::HooksEngine;
+use crate::idle_cleanup::IdleRuntimeCleanup;
+use crate::im_channels::ImChannelBridge;
+use crate::keep_awake::KeepAwakeManager;
+use crate::lsp::LspManager;
+use crate::manager::{AgentOrchestrator, DaemonBroadcast};
+use crate::memory;
+use crate::messaging::{AgentMessageDelivery, DEFAULT_COALESCE_WINDOW};
+use crate::plugins;
+use crate::push::PushManager;
+use crate::sandbox;
+use crate::scheduler::ScheduleEngine;
+use crate::server::auth::{
+    MeshTokenRevocationEvent, PairingSecretCache, load_or_create_pairing_secret,
+    read_pairing_secret_strict, rotate_pairing_secret, spawn_pairing_secret_watcher,
+};
+use crate::server::catalog_cache::{load_fresh_model_catalog_cache, save_model_catalog_cache};
+use crate::server::relay::outbound_relay_loop;
+use crate::server::session::{SessionContext, SessionFrame, rpc_err};
+use crate::server::upgrade::{authorize_workspace_mutation_cwd, expand_host_path, hostname_string};
+use crate::server::{write_live_addr_files, write_live_relay_file};
+use crate::symbols::WorkspaceSymbolIndex;
+use crate::telemetry;
+use crate::timers::ConditionalTimerEngine;
+use crate::triggers::EventTriggerEngine;
+use crate::voice;
+use crate::workflows::WorkflowEngine;
+use crate::workspace_files::canonicalize_workspace_root;
+use crate::workspace_runtime::WorkspaceScriptRegistry;
+
+// ==================== PERSISTED CONFIG & LAN DISCOVERY ====================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DaemonPersistedConfig {
+    #[serde(default)]
+    pub sandbox_policy: Option<orbit_protocol::SandboxPolicy>,
+    #[serde(default)]
+    pub daily_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub monthly_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub auto_compact_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub telemetry_endpoint: Option<String>,
+    pub listen_addr: Option<SocketAddr>,
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub orchestration: OrchestrationConfig,
+    #[serde(default)]
+    pub memory_embedding: orbit_protocol::MemoryEmbeddingConfig,
+}
+
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    orbit_shim::ensure_private_dir(dir)
+}
+
+impl DaemonPersistedConfig {
+    pub fn load(home_dir: &Path) -> Self {
+        std::fs::read_to_string(home_dir.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Serialize read-modify-write operations across daemon, shim and CLI processes.
+    pub fn update(home: &Path, edit: impl FnOnce(&mut Self)) -> std::io::Result<()> {
+        ensure_private_dir(home)?;
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(home.join("config.lock"))?;
+        lock.lock()?;
+        let mut cfg = match std::fs::read(home.join("config.json")) {
+            Ok(b) => serde_json::from_slice(&b).map_err(std::io::Error::other)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e),
+        };
+        edit(&mut cfg);
+        cfg.save(home)
+    }
+
+    pub fn save(&self, home_dir: &Path) -> std::io::Result<()> {
+        ensure_private_dir(home_dir)?;
+        let raw = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let config_path = home_dir.join("config.json");
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(home_dir)?;
+        temp.write_all(raw.as_bytes())?;
+        temp.persist(config_path)?;
+        Ok(())
+    }
+}
+
+fn is_ignored_lan_iface(iface: &str) -> bool {
+    let clean = iface
+        .trim()
+        .trim_end_matches(':')
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(clean.as_str(), "lo" | "lo0") || clean.contains("clash") || clean.contains("mihomo")
+    {
+        return true;
+    }
+    if let Some(suffix) = clean.strip_prefix("ap")
+        && (suffix.is_empty() || suffix.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    [
+        "docker", "br-", "virbr", "veth", "cni", "flannel", "cali", "kube", "podman", "incusbr",
+        "lxdbr", "mpqemubr", "vmnet", "bridge", "anpi", "awdl", "llw", "gif", "stf",
+    ]
+    .iter()
+    .any(|prefix| clean.starts_with(prefix))
+}
+
+fn is_usable_lan_ipv4(ip: &str) -> bool {
+    let Ok(addr) = ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let octets = addr.octets();
+    let is_tun_fake_ip = octets[0] == 198 && matches!(octets[1], 18 | 19);
+    !addr.is_loopback()
+        && !addr.is_link_local()
+        && !addr.is_unspecified()
+        && !addr.is_multicast()
+        && !addr.is_broadcast()
+        && !is_tun_fake_ip
+}
+
+pub(crate) fn parse_linux_ip_addr_ipv4s(text: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 {
+            let iface = parts[1];
+            if is_ignored_lan_iface(iface) {
+                continue;
+            }
+            if let Some(ip_cidr) = parts.iter().skip(2).find(|p| p.contains('/'))
+                && let Some(ip) = ip_cidr.split('/').next()
+                && is_usable_lan_ipv4(ip)
+                && !ips.iter().any(|existing| existing == ip)
+            {
+                ips.push(ip.to_string());
+            }
+        }
+    }
+    ips
+}
+
+pub(crate) fn parse_macos_ifconfig_ipv4s(text: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    let mut current_iface: Option<&str> = None;
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            current_iface = line.split(':').next().map(str::trim);
+        }
+        let trimmed = line.trim();
+        if current_iface.is_some_and(is_ignored_lan_iface) {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("inet ")
+            && let Some(ip) = rest.split_whitespace().next()
+            && is_usable_lan_ipv4(ip)
+            && !ips.iter().any(|existing| existing == ip)
+        {
+            ips.push(ip.to_string());
+        }
+    }
+    ips
+}
+
+/// Auto-discover non-loopback LAN / Tailscale IPv4 WebSocket endpoints on the current host.
+pub fn discover_lan_ws_endpoints(port: u16) -> Vec<String> {
+    let mut ips = Vec::new();
+
+    // 1. Primary outbound route interface IP via UDP connect trick (no packets sent!)
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("8.8.8.8:80").is_ok()
+        && let Ok(local) = sock.local_addr()
+    {
+        let ip = local.ip().to_string();
+        if is_usable_lan_ipv4(&ip) {
+            ips.push(ip);
+        }
+    }
+
+    // 2. Also scan `ip -4 -o addr show` (Linux) or `ifconfig` (macOS) for Tailscale (`100.x`) / secondary LANs
+    if let Ok(out) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for ip in parse_linux_ip_addr_ipv4s(&text) {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    } else if let Ok(out) = std::process::Command::new("ifconfig").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for ip in parse_macos_ifconfig_ipv4s(&text) {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+
+    if ips.is_empty() {
+        vec![format!("ws://127.0.0.1:{port}/ws")]
+    } else {
+        ips.into_iter()
+            .map(|ip| format!("ws://{ip}:{port}/ws"))
+            .collect()
+    }
+}
+
+/// Compute the direct WebSocket endpoints a daemon listening on `addr` should advertise.
+pub fn advertised_direct_endpoints_for_listen(addr: SocketAddr) -> Vec<String> {
+    let port = addr.port();
+    if addr.ip().is_unspecified() {
+        discover_lan_ws_endpoints(port)
+    } else if addr.ip().is_ipv6() {
+        vec![format!("ws://[{}]:{port}/ws", addr.ip())]
+    } else {
+        vec![format!("ws://{}:{port}/ws", addr.ip())]
+    }
+}
+
+pub struct DaemonConfig {
+    pub home_dir: PathBuf,
+    pub listen_addr: SocketAddr,
+    pub relay_url: Option<String>,
+}
+
+pub(crate) const QUOTA_CACHE_TTL: Duration = Duration::from_secs(60);
+pub(crate) const QUOTA_ERROR_CACHE_TTL: Duration = Duration::from_secs(15);
+pub(crate) const ANTIGRAVITY_ACTIVE_AGENT_QUOTA_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+pub(crate) struct CachedQuotaSnapshots {
+    pub(crate) snapshots: Vec<ProviderQuotaSnapshot>,
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) antigravity_fetched_at: Option<std::time::Instant>,
+    pub(crate) has_error: bool,
+}
+
+// ==================== DAEMON RUNTIME ====================
+
+pub struct DaemonRuntime {
+    pub(crate) exporter: std::sync::OnceLock<Arc<telemetry::Exporter>>,
+    pub(crate) rpc_count: std::sync::atomic::AtomicU64,
+    pub(crate) relay_connected: std::sync::atomic::AtomicBool,
+    pub plugins: Arc<plugins::PluginRuntime>,
+    pub host_info: HostInfo,
+    pub keypair: HostIdentityKeypair,
+    pub store: Arc<OrbitStore>,
+    pub orchestrator: Arc<AgentOrchestrator>,
+    pub attachments: Arc<AttachmentStagingManager>,
+    pub home_dir: PathBuf,
+    pub pairing_secret: String,
+    pub(crate) pairing_secret_cache: PairingSecretCache,
+    pairing_secret_watcher: AsyncMutex<Option<notify::RecommendedWatcher>>,
+    pub pairing_secret_rotated_tx: broadcast::Sender<()>,
+    pub(crate) mesh_token_revoked_tx: broadcast::Sender<MeshTokenRevocationEvent>,
+    pub(crate) mesh_token_revocation_gen: std::sync::atomic::AtomicU64,
+    pub mcp_token: String,
+    pub side_mcp_tokens: crate::mcp::SideMcpTokenRegistry,
+    pub listen_port: Arc<RwLock<u16>>,
+    pub listen_addr: Arc<RwLock<Option<SocketAddr>>>,
+    pub orch_config: Arc<RwLock<OrchestrationConfig>>,
+    pub delivery: Arc<AgentMessageDelivery>,
+    pub finish_subs: Arc<FinishSubscriptionManager>,
+    pub connected_hosts: Arc<ConnectedHostsManager>,
+    pub scheduler: Arc<ScheduleEngine>,
+    pub conditional_timers: Arc<ConditionalTimerEngine>,
+    pub idle_cleanup: Arc<IdleRuntimeCleanup>,
+    pub keep_awake: Arc<KeepAwakeManager>,
+    pub goals: Arc<GoalMonitorEngine>,
+    pub triggers: Arc<EventTriggerEngine>,
+    pub workflows: Arc<WorkflowEngine>,
+    pub symbol_index: Arc<WorkspaceSymbolIndex>,
+    pub workspace_watcher: Arc<crate::workspace_watcher::WorkspaceWatcherManager>,
+    pub lsp: Arc<LspManager>,
+    pub browser: Arc<BrowserManager>,
+    pub side_sessions: Arc<crate::side_session::SideSessionManager>,
+    pub hooks: Arc<HooksEngine>,
+    pub im_channels: Arc<ImChannelBridge>,
+    pub personal_router: Arc<crate::personal_router::PersonalRouterManager>,
+    pub account_slots: Arc<crate::account_slots::AccountSlotsManager>,
+    pub task_router: Arc<crate::task_router::TaskRouterManager>,
+    pub qa_verifier: Arc<crate::qa_verifier::QaVerifierManager>,
+    pub push: Arc<PushManager>,
+    pub(crate) voice: voice::VoiceService,
+    provider_catalogs: Arc<RwLock<Option<Vec<ProviderModelCatalog>>>>,
+    quota_cache: Arc<RwLock<Option<CachedQuotaSnapshots>>>,
+    pub mcp_probe_cache: Arc<RwLock<HashMap<String, orbit_protocol::McpProbeResult>>>,
+    pub mcp_config_lock: Arc<AsyncMutex<()>>,
+    pub relay_url: Arc<RwLock<Option<String>>>,
+    relay_task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
+    catalog_refresh_lock: AsyncMutex<()>,
+    quota_refresh_lock: AsyncMutex<()>,
+    pub(crate) upgrade_lock: AsyncMutex<()>,
+}
+
+fn open_signed_store(
+    home_dir: &Path,
+    keypair: &HostIdentityKeypair,
+) -> anyhow::Result<Arc<OrbitStore>> {
+    let store = Arc::new(OrbitStore::open(home_dir.join("orbit.db"))?);
+    use sha2::Digest as _;
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"orbit/audit-ed25519/v1");
+    digest.update(*zeroize::Zeroizing::new(keypair.private_bytes()?));
+    let key_bytes = zeroize::Zeroizing::new(<[u8; 32]>::from(digest.finalize()));
+    store.set_audit_identity(
+        keypair.host_id()?,
+        ed25519_dalek::SigningKey::from_bytes(&key_bytes),
+    )?;
+    Ok(store)
+}
+
+/// Own the child egress listener in the detached shim so daemon restarts preserve its address and token.
+pub async fn run_tool_shim(
+    socket: &Path,
+    mut spec: orbit_shim::ShimSpawnSpec,
+) -> anyhow::Result<()> {
+    struct CleanupPathsGuard(Vec<PathBuf>);
+    impl Drop for CleanupPathsGuard {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut early_cleanup = CleanupPathsGuard(spec.cleanup_paths.clone());
+    let Some(policy) = spec
+        .sandbox
+        .clone()
+        .filter(|p| p.mode != orbit_protocol::SandboxMode::Off)
+    else {
+        early_cleanup.0.clear();
+        return Ok(orbit_shim::run_shim(socket, spec).await?);
+    };
+    let home = spec
+        .env
+        .get("ORBIT_HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("sandbox host home missing"))?;
+    let store = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let keypair =
+            serde_json::from_reader(std::fs::File::open(home.join("host-keypair.json"))?)?;
+        open_signed_store(&home, &keypair)
+    })
+    .await??;
+    let agent = spec.env.get("ORBIT_AGENT_ID").cloned();
+    let proxy = if policy.allow_network && spec.egress_proxy_url.is_none() {
+        let proxy = egress_proxy::start(policy, store.clone(), agent.clone()).await?;
+        spec.egress_proxy_url = Some(proxy.url.clone());
+        Some(proxy)
+    } else {
+        None
+    };
+    let bridge_socket = proxy
+        .as_ref()
+        .and_then(|p| p.bridge_socket())
+        .map(Path::to_path_buf);
+    let orbit_exe = crate::manager::resolve_orbit_exe();
+    early_cleanup.0.clear();
+    let result = orbit_shim::run_shim_with_bridge(
+        socket,
+        spec,
+        bridge_socket.as_deref(),
+        Some(orbit_exe.as_path()),
+    )
+    .await;
+    if result.is_err() {
+        let store_bg = store.clone();
+        let agent_bg = agent.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store_bg.append_audit_event(
+                "sandbox",
+                "launch",
+                "shim",
+                agent_bg.as_deref(),
+                "block",
+                &serde_json::Value::Null,
+            );
+        })
+        .await;
+    }
+    drop(proxy);
+    Ok(result?)
+}
+
+pub(crate) fn resolve_user_home() -> PathBuf {
+    crate::platform::resolve_user_home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+impl DaemonRuntime {
+    pub(crate) fn spawn_memory_rpc<
+        F: Future<Output = anyhow::Result<WireMessage>> + Send + 'static,
+    >(
+        &self,
+        session: &SessionContext,
+        request_id: Uuid,
+        path: PathBuf,
+        out_tx: &mpsc::Sender<SessionFrame>,
+        zstd: bool,
+        run: impl FnOnce(memory::MemoryEngine, String) -> F + Send + 'static,
+    ) {
+        let store = self.store.clone();
+        let engine = self.orchestrator.memory.clone();
+        let tx = out_tx.clone();
+        session.spawn_tracked(async move {
+            let msg = match authorize_workspace_mutation_cwd(&store, &path).await {
+                Ok(root) => match root.to_str() {
+                    Some(root) => run(engine, root.to_owned())
+                        .await
+                        .unwrap_or_else(|e| rpc_err(request_id, "project_memory_error", e)),
+                    None => rpc_err(
+                        request_id,
+                        "project_memory_error",
+                        "workspace path must be UTF-8",
+                    ),
+                },
+                Err(e) => rpc_err(request_id, "workspace_denied", e),
+            };
+            let _ = tx.send(SessionFrame::Wire { msg, zstd }).await;
+        });
+    }
+
+    /// Lightweight, side-effect-free runtime bootstrap (safe for `orbit pair`, `orbit status`,
+    /// and tests). Call [`DaemonRuntime::activate_server`] after binding the TCP listener to start
+    /// shim recovery, connected hosts, finish subscriptions, scheduler, and idle cleanup.
+    pub async fn bootstrap(home_dir: &Path) -> anyhow::Result<Arc<Self>> {
+        ensure_private_dir(home_dir)?;
+        ensure_private_dir(&home_dir.join("shims"))?;
+        ensure_private_dir(&home_dir.join("runtime"))?;
+        orbit_providers::set_snapshot_orbit_home(home_dir);
+
+        let keypair_path = home_dir.join("host-keypair.json");
+        let keypair = if keypair_path.exists() {
+            let raw = std::fs::read_to_string(&keypair_path)?;
+            #[cfg(unix)]
+            crate::server::auth::enforce_unix_permissions(&keypair_path, 0o600)?;
+            serde_json::from_str::<HostIdentityKeypair>(&raw)?
+        } else {
+            let generated = HostIdentityKeypair::generate()?;
+            let raw = serde_json::to_string_pretty(&generated)?;
+            std::fs::write(&keypair_path, raw)?;
+            #[cfg(unix)]
+            crate::server::auth::enforce_unix_permissions(&keypair_path, 0o600)?;
+            generated
+        };
+
+        let persisted = DaemonPersistedConfig::load(home_dir);
+        let pairing_secret = load_or_create_pairing_secret(home_dir)?;
+        let pairing_secret_cache =
+            PairingSecretCache::new(home_dir.to_path_buf(), pairing_secret.clone());
+        let mcp_token = crate::mcp::load_or_create_mcp_token(home_dir)?;
+        let listen_port = Arc::new(RwLock::new(
+            persisted.listen_addr.map(|a| a.port()).unwrap_or(0),
+        ));
+        let listen_addr = Arc::new(RwLock::new(persisted.listen_addr));
+        let keep_awake_enabled = persisted.orchestration.keep_awake_while_running;
+        let orch_config = Arc::new(RwLock::new(persisted.orchestration));
+
+        let host_id = keypair.host_id()?;
+        let store = open_signed_store(home_dir, &keypair)?;
+        match store.reconcile_failed_launch_provider_subagents() {
+            Ok(healed) if healed > 0 => {
+                tracing::info!(
+                    healed,
+                    "reconciled stale running provider subagents whose launch tool call failed"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to reconcile stale provider subagents on startup"
+                );
+            }
+        }
+        sandbox::register(home_dir, &store);
+        let scripts = WorkspaceScriptRegistry::new();
+        let keep_awake = Arc::new(KeepAwakeManager::new(keep_awake_enabled));
+        let provider_catalogs = Arc::new(RwLock::new(None));
+        let hooks = HooksEngine::new(home_dir.to_path_buf());
+        let _ = hooks.audit_store.set(store.clone());
+        let orchestrator = AgentOrchestrator::new(
+            home_dir.to_path_buf(),
+            host_id.clone(),
+            mcp_token.clone(),
+            listen_port.clone(),
+            orch_config.clone(),
+            store.clone(),
+            scripts,
+            keep_awake.clone(),
+            provider_catalogs.clone(),
+            hooks.clone(),
+        )
+        .await;
+        let ka_bcast_tx = orchestrator.broadcast_tx.clone();
+        keep_awake.set_on_status_change(move |status| {
+            let _ = ka_bcast_tx.send(DaemonBroadcast::KeepAwakeStatusUpdated(status));
+        });
+        let attachments = Arc::new(AttachmentStagingManager::new(home_dir));
+
+        let orch_for_dispatch = orchestrator.clone();
+        let delivery = AgentMessageDelivery::new(
+            DEFAULT_COALESCE_WINDOW,
+            Arc::new(move |batch| {
+                let orch = orch_for_dispatch.clone();
+                Box::pin(async move { orch.dispatch_coalesced_batch(batch).await })
+            }),
+        );
+        orchestrator.set_message_delivery(delivery.clone()).await;
+
+        let connected_hosts = ConnectedHostsManager::new(host_id.clone(), store.clone());
+        let finish_subs = FinishSubscriptionManager::new(
+            host_id.clone(),
+            store.clone(),
+            orchestrator.clone(),
+            delivery.clone(),
+            connected_hosts.clone(),
+        );
+        let scheduler = ScheduleEngine::new(store.clone(), orchestrator.clone(), delivery.clone());
+        let conditional_timers =
+            ConditionalTimerEngine::new(store.clone(), orchestrator.clone(), delivery.clone());
+        orchestrator
+            .set_conditional_timers(conditional_timers.clone())
+            .await;
+        let timers_for_admission = conditional_timers.clone();
+        delivery
+            .set_on_admitted(Arc::new(move |recipient_id, kind, sender_id| {
+                let timers = Arc::clone(&timers_for_admission);
+                Box::pin(async move {
+                    if matches!(
+                        kind,
+                        AgentMessageKind::DirectMessage | AgentMessageKind::FinishNotification
+                    ) {
+                        timers
+                            .notify_agent_message(&recipient_id, sender_id.as_deref())
+                            .await;
+                    }
+                })
+            }))
+            .await;
+        let goals = GoalMonitorEngine::new(
+            store.clone(),
+            &orchestrator,
+            delivery.clone(),
+            keep_awake.clone(),
+        );
+        goals.set_evaluator(Arc::new(crate::goals::HardenedCliGoalEvaluator::new(Some(
+            provider_catalogs.clone(),
+        ))));
+        let triggers = EventTriggerEngine::new(
+            store.clone(),
+            orchestrator.clone(),
+            delivery.clone(),
+            listen_port.clone(),
+            home_dir,
+        );
+        let workflows = WorkflowEngine::new(store.clone(), &orchestrator, keep_awake.clone());
+        let idle_cleanup = IdleRuntimeCleanup::new(
+            store.clone(),
+            orchestrator.clone(),
+            delivery.clone(),
+            finish_subs.clone(),
+            orch_config.clone(),
+        );
+        let lsp = LspManager::new(home_dir.to_path_buf());
+        let browser = BrowserManager::new(home_dir.to_path_buf());
+        let im_channels =
+            ImChannelBridge::new(store.clone(), orchestrator.clone(), listen_port.clone());
+        let host_display_name = hostname_string();
+        let push = PushManager::from_home(
+            store.clone(),
+            orchestrator.clone(),
+            host_id.clone(),
+            host_display_name.clone(),
+            home_dir,
+        )?;
+
+        let home_for_probe = home_dir.to_path_buf();
+        let available_providers = tokio::task::spawn_blocking(move || {
+            let discovered = discover_installed_providers();
+            let mut providers: Vec<orbit_protocol::ProviderKind> =
+                discovered.into_iter().map(|d| d.kind).collect();
+            if orbit_providers::has_any_installed_acp_agent(&home_for_probe) {
+                providers.push(orbit_protocol::ProviderKind::Acp);
+            }
+            providers
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("provider discovery task failed: {e}"))?;
+
+        let persisted_relay = persisted.relay_url.clone();
+        let advertised_listen = persisted
+            .listen_addr
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 6868)));
+        let host_info = HostInfo {
+            host_id,
+            hostname: host_display_name,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            public_key_b64: keypair.public_key_b64.clone(),
+            protocol_version: PROTOCOL_VERSION,
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            available_providers,
+            relay_url: persisted_relay.clone(),
+            direct_endpoints: advertised_direct_endpoints_for_listen(advertised_listen),
+            supports_safe_queue_flush: true,
+            board_cas_supported: true,
+            composer_draft_sync_supported: true,
+            supports_rich_side_sessions: true,
+            supports_exact_create_mode: true,
+        };
+
+        let (pairing_secret_rotated_tx, _) = broadcast::channel(16);
+        let (mesh_token_revoked_tx, _) = broadcast::channel(32);
+        let side_mcp_tokens = crate::mcp::SideMcpTokenRegistry::default();
+        let side_sessions = crate::side_session::SideSessionManager::new(
+            home_dir.to_path_buf(),
+            store.clone(),
+            orchestrator.clone(),
+            listen_port.clone(),
+            side_mcp_tokens.clone(),
+            orch_config.clone(),
+        );
+        let personal_router = crate::personal_router::PersonalRouterManager::new(
+            home_dir.to_path_buf(),
+            host_info.clone(),
+            listen_port.clone(),
+            mcp_token.clone(),
+            store.clone(),
+            orchestrator.clone(),
+            connected_hosts.clone(),
+        );
+        let account_slots = crate::account_slots::AccountSlotsManager::open(home_dir);
+        let task_router = crate::task_router::TaskRouterManager::open(home_dir);
+        let qa_verifier = crate::qa_verifier::QaVerifierManager::with_orbit_home(
+            orchestrator.broadcast_tx.clone(),
+            home_dir.to_path_buf(),
+        );
+        orchestrator
+            .set_personal_router(personal_router.clone())
+            .await;
+        orchestrator.set_account_slots(account_slots.clone()).await;
+        im_channels
+            .set_personal_router(personal_router.clone())
+            .await;
+
+        let symbol_index = Arc::new(WorkspaceSymbolIndex::with_external_provider(Arc::new(
+            crate::lsp::LspExternalSymbolProvider::new(Arc::clone(&lsp)),
+        )));
+        let sym_for_watch = Arc::clone(&symbol_index);
+        let orch_for_watch = Arc::clone(&orchestrator);
+        let bcast_for_watch = orchestrator.broadcast_tx.clone();
+        let workspace_watcher = crate::workspace_watcher::WorkspaceWatcherManager::new(
+            move |batch| {
+                if batch.is_primary_root_event {
+                    sym_for_watch.invalidate(&batch.canonical_root);
+                    let root = batch.canonical_root.clone();
+                    if root.exists() {
+                        let memory = orch_for_watch.memory.clone();
+                        let paths = if batch.revalidation_paths.is_empty() {
+                            batch.changed_paths.clone()
+                        } else {
+                            batch.revalidation_paths
+                        };
+                        tokio::spawn(async move {
+                            if !root.exists() {
+                                tracing::debug!(
+                                    root = %root.display(),
+                                    "skipping project memory watcher reconciliation for deleted workspace"
+                                );
+                                return;
+                            }
+                            if let Some(cwd) = root.to_str()
+                                && let Err(error) = memory.changed(cwd, paths).await
+                            {
+                                tracing::warn!(%error, "project memory watcher reconciliation failed");
+                            }
+                        });
+                    } else {
+                        tracing::debug!(
+                            root = %root.display(),
+                            "skipping project memory watcher reconciliation for deleted workspace"
+                        );
+                    }
+                }
+                if batch.skills_or_rules_changed {
+                    let orch_bg = Arc::clone(&orch_for_watch);
+                    let ws_id = batch.workspace_id.clone();
+                    tokio::spawn(async move {
+                        orch_bg.invalidate_workspace_rules_cache(&ws_id).await;
+                    });
+                }
+                let _ = bcast_for_watch.send(DaemonBroadcast::WorkspaceFilesChanged {
+                    workspace_id: batch.workspace_id,
+                    cwd: batch.cwd,
+                    changed_paths: batch.changed_paths,
+                    git_changed: batch.git_changed,
+                    skills_or_rules_changed: batch.skills_or_rules_changed,
+                });
+            },
+        );
+        orchestrator
+            .set_workspace_watcher(Arc::clone(&workspace_watcher))
+            .await;
+
+        let plugin_home = home_dir.to_owned();
+        let plugins =
+            tokio::task::spawn_blocking(move || plugins::PluginRuntime::open(&plugin_home))
+                .await??;
+        Ok(Arc::new(Self {
+            exporter: Default::default(),
+            rpc_count: Default::default(),
+            relay_connected: Default::default(),
+            plugins,
+            host_info,
+            keypair,
+            store,
+            orchestrator,
+            attachments,
+            home_dir: home_dir.to_path_buf(),
+            pairing_secret,
+            pairing_secret_cache,
+            pairing_secret_watcher: AsyncMutex::new(None),
+            pairing_secret_rotated_tx,
+            mesh_token_revoked_tx,
+            mesh_token_revocation_gen: std::sync::atomic::AtomicU64::new(0),
+            mcp_token,
+            side_mcp_tokens,
+            listen_port,
+            listen_addr,
+            orch_config,
+            delivery,
+            finish_subs,
+            connected_hosts,
+            scheduler,
+            conditional_timers,
+            idle_cleanup,
+            keep_awake,
+            goals,
+            triggers,
+            workflows,
+            symbol_index,
+            workspace_watcher,
+            lsp,
+            browser,
+            side_sessions,
+            hooks,
+            im_channels,
+            personal_router,
+            account_slots,
+            task_router,
+            qa_verifier,
+            push,
+            voice: voice::VoiceService::new(home_dir),
+            provider_catalogs,
+            quota_cache: Arc::new(RwLock::new(None)),
+            mcp_probe_cache: Arc::new(RwLock::new(HashMap::new())),
+            mcp_config_lock: Arc::new(AsyncMutex::new(())),
+            relay_url: Arc::new(RwLock::new(persisted_relay)),
+            relay_task: AsyncMutex::new(None),
+            catalog_refresh_lock: AsyncMutex::new(()),
+            quota_refresh_lock: AsyncMutex::new(()),
+            upgrade_lock: AsyncMutex::new(()),
+        }))
+    }
+
+    /// Record the active bound TCP socket address and activate all background orchestration loops.
+    pub async fn activate_server(self: &Arc<Self>, bound_addr: SocketAddr) {
+        *self.listen_port.write().await = bound_addr.port();
+        *self.listen_addr.write().await = Some(bound_addr);
+        write_live_addr_files(&self.home_dir, bound_addr);
+
+        // 0. Watch `$ORBIT_HOME/pairing-secret` via a single non-recursive OS watcher (0 polling)
+        {
+            let mut slot = self.pairing_secret_watcher.lock().await;
+            if slot.is_none() {
+                *slot = spawn_pairing_secret_watcher(Arc::clone(self));
+            }
+        }
+
+        // 1. Reattach surviving shims now that the MCP server port is known
+        self.orchestrator.activate_runtime().await;
+        // 2. Establish outbound Daemon-to-Daemon mesh connections
+        self.connected_hosts.start_all().await;
+        // 3. Resume any persisted finish subscriptions & armed conditional timers across restarts
+        self.finish_subs.start_recovery().await;
+        self.conditional_timers.start_recovery().await;
+        // 3b. Recover active autonomous Goals, streaming Monitor watches & interrupted Workflows
+        self.goals.start_recovery().await;
+        self.workflows.start_recovery().await;
+        // 3c. Start event-driven GitHub PR/Issue/CI polling fallback loop
+        self.triggers.spawn_background_poller().await;
+        // 3d. Start Bidirectional IM Channels bridge & NAT-friendly pollers
+        self.im_channels.start().await;
+        // 3e. Start Native Mobile Background Push dispatcher (APNs / FCM / HarmonyOS Push Kit)
+        self.push.start().await;
+        // 4. Start event-driven Cron/Heartbeat scheduler, Idle Runtime Cleanup, LSP & Browser Reapers
+        drop(self.scheduler.spawn_background());
+        drop(self.idle_cleanup.spawn_background());
+        drop(self.lsp.spawn_idle_reaper());
+        drop(self.browser.spawn_idle_reaper());
+
+        // 4a. Start OS-native debounced file watching for all active (non-archived) workspace roots
+        if let Ok(active_workspaces) = crate::manager::with_store(&self.store, |s| {
+            s.list_workspaces_filtered(false, true)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|w| (w.workspace_id, PathBuf::from(w.cwd)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
+            self.workspace_watcher
+                .watch_active_workspaces_async(&active_workspaces);
+        }
+
+        // 4b. Incrementally backfill legacy daemon `timeline_events` into `timeline_events_fts`
+        if !self.store.is_daemon_fts_backfill_done() {
+            let store_bg = Arc::clone(&self.store);
+            tokio::spawn(async move {
+                const BACKFILL_BATCH_SIZE: usize = 200;
+                const MAX_CONSECUTIVE_ERRORS: u32 = 5;
+                let mut consecutive_errors: u32 = 0;
+                loop {
+                    let store_step = Arc::clone(&store_bg);
+                    let step = tokio::task::spawn_blocking(move || {
+                        store_step.backfill_daemon_fts_batch(BACKFILL_BATCH_SIZE)
+                    })
+                    .await;
+                    match step {
+                        Ok(Ok(progress)) => {
+                            consecutive_errors = 0;
+                            if progress.done {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                        Ok(Err(err)) => {
+                            consecutive_errors += 1;
+                            warn!(
+                                error = %err,
+                                attempt = consecutive_errors,
+                                "daemon FTS5 backfill batch failed"
+                            );
+                            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                                warn!(
+                                    "aborting daemon FTS5 background backfill after repeated errors"
+                                );
+                                break;
+                            }
+                            let backoff_ms = 50u64
+                                .saturating_mul(1u64 << (consecutive_errors - 1).min(4))
+                                .min(1000);
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        }
+                        Err(join_err) => {
+                            warn!(
+                                error = %join_err,
+                                "daemon FTS5 backfill worker task aborted"
+                            );
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 5. Warm login-shell environment snapshot & TTL-cached provider model catalogs in background
+        orbit_providers::set_snapshot_orbit_home(&self.home_dir);
+        let rt_warm = Arc::clone(self);
+        tokio::spawn(async move {
+            let env_map = orbit_providers::resolve_login_shell_env().await;
+            let stats = orbit_providers::shell_snapshot_stats();
+            tracing::debug!(
+                shell = %stats.shell,
+                var_count = env_map.len(),
+                hits = stats.hits,
+                misses = stats.misses,
+                disk_hits = stats.disk_hits,
+                "Login shell environment snapshot warmed"
+            );
+            let _ = rt_warm.get_or_probe_provider_catalogs(false).await;
+        });
+
+        // 6. Refresh installed bundled orchestration skills if previously enabled
+        let installed_skills = self.orch_config.read().await.installed_skills.clone();
+        if !installed_skills.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                let user_home = resolve_user_home();
+                let _ = crate::skills::sync_orchestration_skills(&user_home, &installed_skills);
+            });
+        }
+    }
+
+    pub async fn get_or_probe_provider_catalogs(
+        &self,
+        force_refresh: bool,
+    ) -> Vec<ProviderModelCatalog> {
+        if !force_refresh && let Some(cached) = self.provider_catalogs.read().await.clone() {
+            return cached;
+        }
+        let _guard = self.catalog_refresh_lock.lock().await;
+        if !force_refresh && let Some(cached) = self.provider_catalogs.read().await.clone() {
+            return cached;
+        }
+        if !force_refresh {
+            let home_for_cache = self.home_dir.clone();
+            if let Ok(Some(disk_cached)) =
+                tokio::task::spawn_blocking(move || load_fresh_model_catalog_cache(&home_for_cache))
+                    .await
+            {
+                *self.provider_catalogs.write().await = Some(disk_cached.clone());
+                return disk_cached;
+            }
+        }
+        let probed = probe_all_provider_models().await;
+        *self.provider_catalogs.write().await = Some(probed.clone());
+        let home_for_save = self.home_dir.clone();
+        let probed_for_save = probed.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            save_model_catalog_cache(&home_for_save, &probed_for_save);
+        })
+        .await;
+        probed
+    }
+
+    pub async fn get_or_probe_provider_quotas(&self) -> (Vec<ProviderQuotaSnapshot>, bool) {
+        self.refresh_provider_quotas_with_spares(false).await
+    }
+
+    pub async fn refresh_provider_quotas_with_spares(
+        &self,
+        force_spares: bool,
+    ) -> (Vec<ProviderQuotaSnapshot>, bool) {
+        let (mut snapshots, freshly_probed) = get_or_probe_provider_quotas_with(
+            &self.quota_cache,
+            &self.quota_refresh_lock,
+            || {
+                self.orchestrator
+                    .has_live_provider_session(ProviderKind::Antigravity)
+            },
+            std::time::Instant::now,
+            probe_provider_quotas_with_options,
+        )
+        .await;
+        let slot_snaps = self
+            .account_slots
+            .probe_configured_slot_quotas(force_spares)
+            .await;
+        if !slot_snaps.is_empty() {
+            snapshots.extend(slot_snaps);
+            self.account_slots.update_cached_quotas(&snapshots).await;
+            return (snapshots, true);
+        }
+        self.account_slots.update_cached_quotas(&snapshots).await;
+        (snapshots, freshly_probed)
+    }
+
+    pub async fn build_task_routing_snapshot(&self, request_id: Uuid) -> WireMessage {
+        let policy = self.task_router.get_policy().await;
+        let readiness =
+            tokio::task::spawn_blocking(orbit_providers::probe_local_provider_readiness)
+                .await
+                .unwrap_or_default();
+        let catalogs = self
+            .provider_catalogs
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default();
+        let quotas = self
+            .quota_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.snapshots.clone())
+            .unwrap_or_default();
+        let slot_avail = self.account_slots.routing_slot_availability(&quotas).await;
+        let (effective_routes, ready_provider_count, distinct_family_count) = self
+            .task_router
+            .effective_route_table(&readiness, &catalogs, &quotas, &slot_avail, None)
+            .await;
+        WireMessage::TaskRoutingPolicySnapshot {
+            request_id,
+            policy,
+            effective_routes,
+            ready_provider_count,
+            distinct_family_count,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_task_route_for_runtime(
+        &self,
+        prompt: &str,
+        explicit_role: Option<orbit_protocol::TaskRole>,
+        workspace_cwd: Option<&str>,
+        explicit_provider: Option<ProviderKind>,
+        explicit_model: Option<&str>,
+        explicit_effort: Option<orbit_protocol::ReasoningEffort>,
+        explicit_mode: Option<orbit_protocol::SessionMode>,
+        parent_provider: Option<ProviderKind>,
+        parent_model: Option<&str>,
+        parent_slot_id: Option<&str>,
+    ) -> orbit_protocol::TaskRouteDecision {
+        let readiness =
+            tokio::task::spawn_blocking(orbit_providers::probe_local_provider_readiness)
+                .await
+                .unwrap_or_default();
+        let catalogs = self
+            .provider_catalogs
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default();
+        let quotas = self
+            .quota_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.snapshots.clone())
+            .unwrap_or_default();
+        let slot_avail = self.account_slots.routing_slot_availability(&quotas).await;
+        self.task_router
+            .resolve_route(&crate::task_router::RoutingResolutionInput {
+                prompt,
+                explicit_role,
+                workspace_cwd,
+                explicit_provider,
+                explicit_model,
+                explicit_effort,
+                explicit_mode,
+                parent_provider,
+                parent_model,
+                parent_slot_id,
+                readiness: &readiness,
+                catalogs: &catalogs,
+                quotas: &quotas,
+                account_slots: &slot_avail,
+            })
+            .await
+    }
+
+    pub async fn build_account_slots_snapshot(&self, request_id: Option<Uuid>) -> WireMessage {
+        WireMessage::AccountSlotsSnapshot {
+            request_id,
+            slots: self.account_slots.list_slots().await,
+            capabilities: self.account_slots.capabilities(),
+            policy: self.account_slots.get_policy().await,
+            active_failovers: self.account_slots.list_active_failovers().await,
+        }
+    }
+
+    pub async fn run_qa_verification_for_agent(
+        &self,
+        agent_id: &str,
+        workspace_cwd: &str,
+        criteria_override: Option<Vec<orbit_protocol::QaCheckCriterion>>,
+        budget_override: Option<orbit_protocol::QaBudget>,
+        deterministic_only: bool,
+    ) -> Result<orbit_protocol::QaVerdictRecord, String> {
+        let resolved_cwd = expand_host_path(workspace_cwd);
+        let authorized_cwd = authorize_workspace_mutation_cwd(&self.store, &resolved_cwd)
+            .await
+            .map_err(|e| format!("unauthorized QA workspace: {e}"))?;
+
+        let policy = self.task_router.get_policy().await;
+        let aid_lookup = agent_id.to_string();
+        let store = self.store.clone();
+        let agent = tokio::task::spawn_blocking(move || store.get_agent(&aid_lookup))
+            .await
+            .map_err(|e| format!("agent lookup failed: {e}"))?
+            .map_err(|e| format!("agent lookup error: {e}"))?;
+        if let Some(ref ag) = agent {
+            let ag_cwd = expand_host_path(&ag.cwd);
+            if let Ok(canon_ag) = canonicalize_workspace_root(&ag_cwd)
+                && authorized_cwd != canon_ag
+                && !authorized_cwd.starts_with(&canon_ag)
+            {
+                return Err(format!(
+                    "QA workspace `{}` is outside agent `{agent_id}` workspace `{}`",
+                    authorized_cwd.display(),
+                    canon_ag.display()
+                ));
+            }
+        }
+        let implementer_provider = agent.as_ref().map(|a| a.provider);
+        let implementer_model = agent.as_ref().and_then(|a| a.model.clone());
+        let authorized_cwd_str = authorized_cwd.to_string_lossy().to_string();
+        let decision = self
+            .resolve_task_route_for_runtime(
+                "verify changes",
+                Some(orbit_protocol::TaskRole::QaVerify),
+                Some(&authorized_cwd_str),
+                None,
+                None,
+                None,
+                None,
+                implementer_provider,
+                implementer_model.as_deref(),
+                None,
+            )
+            .await;
+
+        let authoritative_mode = if deterministic_only {
+            orbit_protocol::QaVerificationMode::DeterministicOnly
+        } else {
+            decision
+                .verification_mode
+                .unwrap_or(orbit_protocol::QaVerificationMode::SelfCheck)
+        };
+        let aid_tail = agent_id.to_string();
+        let store_tail = self.store.clone();
+        let last_user_prompt = tokio::task::spawn_blocking(move || {
+            store_tail
+                .fetch_timeline_tail(&aid_tail, 40)
+                .ok()
+                .and_then(|(events, _)| {
+                    events.into_iter().rev().find_map(|ev| match ev.payload {
+                        orbit_protocol::TimelinePayload::UserPrompt { text, .. } => Some(text),
+                        _ => None,
+                    })
+                })
+        })
+        .await
+        .ok()
+        .flatten();
+        let budget = budget_override.unwrap_or_else(|| policy.qa_budget.clone());
+        let observed_recall = self
+            .qa_verifier
+            .observed_self_recall_score(
+                decision.resolved_provider,
+                decision.resolved_model.as_deref(),
+            )
+            .await;
+        Ok(self
+            .qa_verifier
+            .run_verification(
+                agent_id,
+                &authorized_cwd,
+                criteria_override,
+                budget,
+                authoritative_mode,
+                implementer_provider,
+                decision.resolved_provider,
+                decision.resolved_model,
+                decision.resolved_account_slot_id,
+                last_user_prompt.as_deref(),
+                observed_recall,
+                policy.qa_self_recall_floor,
+            )
+            .await)
+    }
+
+    /// Return the currently active persisted pairing secret using stat-validated in-memory cache.
+    /// Fails closed (`None`) if the file is missing, unreadable, or malformed.
+    pub fn active_pairing_secret(&self) -> Option<String> {
+        let (secret, changed) = self.pairing_secret_cache.refresh_if_disk_changed();
+        if changed {
+            let _ = self.pairing_secret_rotated_tx.send(());
+        }
+        secret
+    }
+
+    /// Notify active scoped mesh sessions of a token revocation event (zero polling).
+    pub(crate) fn notify_mesh_token_revoked(&self, event: MeshTokenRevocationEvent) {
+        self.mesh_token_revocation_gen
+            .fetch_add(1, Ordering::AcqRel);
+        let _ = self.mesh_token_revoked_tx.send(event);
+        let _ = self.pairing_secret_rotated_tx.send(());
+    }
+
+    /// Atomically rotate `$ORBIT_HOME/pairing-secret`, update the in-memory cache, revoke all
+    /// active Scoped Mesh Tokens, and immediately notify active client sessions to terminate.
+    pub fn rotate_pairing_secret(&self) -> anyhow::Result<String> {
+        let rotated = rotate_pairing_secret(&self.home_dir)?;
+        self.pairing_secret_cache.set_rotated(rotated.clone());
+        let _ = self.store.revoke_all_mesh_tokens(chrono::Utc::now());
+        self.notify_mesh_token_revoked(MeshTokenRevocationEvent::All);
+        self.store.append_audit_event(
+            "pairing",
+            "rotate",
+            "host",
+            None,
+            "success",
+            &serde_json::Value::Null,
+        )?;
+        Ok(rotated)
+    }
+
+    pub fn build_pairing_offer(
+        &self,
+        direct_endpoints: Vec<String>,
+        relay_url: Option<String>,
+    ) -> anyhow::Result<PairingOffer> {
+        let pairing_secret = read_pairing_secret_strict(&self.home_dir)?;
+        Ok(PairingOffer {
+            host_id: self.host_info.host_id.clone(),
+            hostname: self.host_info.hostname.clone(),
+            label: None,
+            daemon_pubkey_b64: self.keypair.public_key_b64.clone(),
+            direct_endpoints,
+            relay_url,
+            pairing_secret,
+        })
+    }
+
+    pub async fn effective_host_info(&self) -> HostInfo {
+        let mut info = self.host_info.clone();
+        info.relay_url = self.relay_url.read().await.clone();
+        if let Some(bound) = *self.listen_addr.read().await
+            && bound.port() > 0
+        {
+            info.direct_endpoints = advertised_direct_endpoints_for_listen(bound);
+        } else {
+            let live_port = *self.listen_port.read().await;
+            if live_port > 0 {
+                info.direct_endpoints = advertised_direct_endpoints_for_listen(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    live_port,
+                )));
+            }
+        }
+        info
+    }
+
+    /// Atomically configure or clear the daemon's outbound E2EE Relay registration,
+    /// restarting the background `outbound_relay_loop` without disrupting active agents or clients.
+    pub fn set_outbound_relay<'a>(
+        self: &'a Arc<Self>,
+        raw_relay_url: Option<String>,
+        persist: bool,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async move {
+            let normalized = match raw_relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(normalize_relay_url(raw)?),
+                None => None,
+            };
+
+            if persist {
+                DaemonPersistedConfig::update(&self.home_dir, |cfg| {
+                    cfg.relay_url = normalized.clone()
+                })?;
+            }
+            write_live_relay_file(&self.home_dir, normalized.as_deref());
+
+            let mut task_guard = self.relay_task.lock().await;
+            let current = self.relay_url.read().await.clone();
+            if current == normalized
+                && task_guard
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished())
+            {
+                return Ok(normalized);
+            }
+
+            if let Some(prev) = task_guard.take() {
+                prev.abort();
+                self.relay_connected.store(false, Ordering::Relaxed);
+            }
+            *self.relay_url.write().await = normalized.clone();
+
+            if let Some(ref relay_url) = normalized {
+                let rt_relay = Arc::clone(self);
+                let relay_owned = relay_url.clone();
+                *task_guard = Some(tokio::spawn(async move {
+                    outbound_relay_loop(rt_relay, relay_owned).await;
+                }));
+            }
+
+            Ok(normalized)
+        })
+    }
+
+    pub(crate) async fn shutdown_outbound_relay(&self) {
+        if let Some(handle) = self.relay_task.lock().await.take() {
+            handle.abort();
+        }
+        write_live_relay_file(&self.home_dir, None);
+    }
+}
+
+pub(crate) fn is_quota_cache_fresh(entry: &CachedQuotaSnapshots, now: std::time::Instant) -> bool {
+    let ttl = if entry.has_error {
+        QUOTA_ERROR_CACHE_TTL
+    } else {
+        QUOTA_CACHE_TTL
+    };
+    now.saturating_duration_since(entry.fetched_at) < ttl
+}
+
+pub(crate) async fn get_or_probe_provider_quotas_with<F, Fut, L, LFut>(
+    cache: &RwLock<Option<CachedQuotaSnapshots>>,
+    refresh_lock: &AsyncMutex<()>,
+    has_live_agy_fn: L,
+    now: impl Fn() -> std::time::Instant,
+    probe_fn: F,
+) -> (Vec<ProviderQuotaSnapshot>, bool)
+where
+    L: FnOnce() -> LFut,
+    LFut: Future<Output = bool>,
+    F: FnOnce(bool) -> Fut,
+    Fut: Future<Output = Vec<ProviderQuotaSnapshot>>,
+{
+    if let Some(cached) = cache.read().await.as_ref()
+        && is_quota_cache_fresh(cached, now())
+    {
+        return (cached.snapshots.clone(), false);
+    }
+    let _guard = refresh_lock.lock().await;
+    if let Some(cached) = cache.read().await.as_ref()
+        && is_quota_cache_fresh(cached, now())
+    {
+        return (cached.snapshots.clone(), false);
+    }
+
+    let current_now = now();
+    let live_agy = has_live_agy_fn().await;
+    let preserved_agy = if live_agy {
+        cache.read().await.as_ref().and_then(|cached| {
+            let agy_fetched_at = cached.antigravity_fetched_at?;
+            if current_now.saturating_duration_since(agy_fetched_at)
+                >= ANTIGRAVITY_ACTIVE_AGENT_QUOTA_TTL
+            {
+                return None;
+            }
+            let snap = cached.snapshots.iter().find(|s| {
+                s.provider == ProviderKind::Antigravity
+                    && s.error.is_none()
+                    && !s.windows.is_empty()
+            })?;
+            Some((snap.clone(), agy_fetched_at))
+        })
+    } else {
+        None
+    };
+    let skip_antigravity = preserved_agy.is_some();
+
+    let mut snapshots = probe_fn(skip_antigravity).await;
+    let finish_now = now();
+    let antigravity_fetched_at = if let Some((agy_snap, old_agy_ts)) = preserved_agy {
+        snapshots.retain(|s| s.provider != ProviderKind::Antigravity);
+        snapshots.insert(0, agy_snap);
+        Some(old_agy_ts)
+    } else if snapshots
+        .iter()
+        .any(|s| s.provider == ProviderKind::Antigravity)
+    {
+        Some(finish_now)
+    } else {
+        None
+    };
+    let has_error = snapshots.iter().any(|s| s.error.is_some());
+    *cache.write().await = Some(CachedQuotaSnapshots {
+        snapshots: snapshots.clone(),
+        fetched_at: finish_now,
+        antigravity_fetched_at,
+        has_error,
+    });
+    (snapshots, true)
+}

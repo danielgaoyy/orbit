@@ -75,6 +75,33 @@ import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit
 const EMPTY_DIFFS: DiffFileView[] = [];
 const EMPTY_STATUS_FILES: GitFileEntry[] = [];
 
+interface ReviewTabViewStateSnapshot {
+  wrapLines: boolean;
+  fileQuery: string;
+  collapsedPaths: string[];
+  viewedPaths: string[];
+  draftComments: ReviewCommentDraft[];
+  commitBarExpanded: boolean;
+  commitMessage: string;
+  amendCommit: boolean;
+}
+
+const MAX_CACHED_REVIEW_STATES = 24;
+const reviewTabViewStateCache = new Map<string, ReviewTabViewStateSnapshot>();
+
+function writeReviewTabViewState(scopeKey: string, snapshot: ReviewTabViewStateSnapshot): void {
+  if (!scopeKey || scopeKey === "::") return;
+  if (reviewTabViewStateCache.has(scopeKey)) {
+    reviewTabViewStateCache.delete(scopeKey);
+  }
+  reviewTabViewStateCache.set(scopeKey, snapshot);
+  while (reviewTabViewStateCache.size > MAX_CACHED_REVIEW_STATES) {
+    const oldestKey = reviewTabViewStateCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    reviewTabViewStateCache.delete(oldestKey);
+  }
+}
+
 type PendingDiscardTarget =
   | { kind: "file"; path: string; untracked: boolean }
   | { kind: "hunk"; path: string; hunk: IndexedDiffHunk; hunkKey: string };
@@ -174,21 +201,34 @@ export const ReviewTab = memo(function ReviewTab({
     return s.stages[`${selectedHostId}::${tabAgentId}`]?.session_turn_diffs ?? EMPTY_DIFFS;
   });
 
-  const [wrapLines, setWrapLines] = useState(false);
-  const [fileQuery, setFileQuery] = useState("");
+  const reviewStateScopeKey = `${selectedHostId}::${selectedCwd}`;
+  const cachedReviewState = useMemo(
+    () => reviewTabViewStateCache.get(reviewStateScopeKey) ?? null,
+    [reviewStateScopeKey],
+  );
+  const [wrapLines, setWrapLines] = useState(() => cachedReviewState?.wrapLines ?? false);
+  const [fileQuery, setFileQuery] = useState(() => cachedReviewState?.fileQuery ?? "");
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [collapsedPaths, setCollapsedPaths] = useState<Set<string>>(() => new Set());
-  const [viewedPaths, setViewedPaths] = useState<Set<string>>(() => new Set());
-  const [draftComments, setDraftComments] = useState<ReviewCommentDraft[]>([]);
+  const [collapsedPaths, setCollapsedPaths] = useState<Set<string>>(
+    () => new Set(cachedReviewState?.collapsedPaths ?? []),
+  );
+  const [viewedPaths, setViewedPaths] = useState<Set<string>>(
+    () => new Set(cachedReviewState?.viewedPaths ?? []),
+  );
+  const [draftComments, setDraftComments] = useState<ReviewCommentDraft[]>(
+    () => cachedReviewState?.draftComments ?? [],
+  );
 
   // Git write workflow state (strictly scoped to `working_tree`)
   const [busyPaths, setBusyPaths] = useState<Set<string>>(() => new Set());
   const [busyHunkKeys, setBusyHunkKeys] = useState<Set<string>>(() => new Set());
   const [isBulkStaging, setIsBulkStaging] = useState(false);
   const [pendingDiscard, setPendingDiscard] = useState<PendingDiscardTarget | null>(null);
-  const [commitBarExpanded, setCommitBarExpanded] = useState(true);
-  const [commitMessage, setCommitMessage] = useState("");
-  const [amendCommit, setAmendCommit] = useState(false);
+  const [commitBarExpanded, setCommitBarExpanded] = useState(
+    () => cachedReviewState?.commitBarExpanded ?? true,
+  );
+  const [commitMessage, setCommitMessage] = useState(() => cachedReviewState?.commitMessage ?? "");
+  const [amendCommit, setAmendCommit] = useState(() => cachedReviewState?.amendCommit ?? false);
   const [isCommitting, setIsCommitting] = useState(false);
   const [isPushing, setIsPushing] = useState(false);
   const [prDialogOpen, setPrDialogOpen] = useState(false);
@@ -230,20 +270,49 @@ export const ReviewTab = memo(function ReviewTab({
     };
   }, []);
 
+  const lastResetScopeRef = useRef(reviewStateScopeKey);
   useEffect(() => {
+    writeReviewTabViewState(reviewStateScopeKey, {
+      wrapLines,
+      fileQuery,
+      collapsedPaths: Array.from(collapsedPaths),
+      viewedPaths: Array.from(viewedPaths),
+      draftComments,
+      commitBarExpanded,
+      commitMessage,
+      amendCommit,
+    });
+  }, [
+    reviewStateScopeKey,
+    wrapLines,
+    fileQuery,
+    collapsedPaths,
+    viewedPaths,
+    draftComments,
+    commitBarExpanded,
+    commitMessage,
+    amendCommit,
+  ]);
+
+  useEffect(() => {
+    if (lastResetScopeRef.current === reviewStateScopeKey) return;
+    lastResetScopeRef.current = reviewStateScopeKey;
+    const restored = reviewTabViewStateCache.get(reviewStateScopeKey) ?? null;
     collabGenRef.current += 1;
     prGenRef.current += 1;
     patrolGenRef.current += 1;
-    setCollapsedPaths(new Set());
-    setViewedPaths(new Set());
-    setDraftComments([]);
-    setFileQuery("");
+    setWrapLines(restored?.wrapLines ?? false);
+    setCollapsedPaths(new Set(restored?.collapsedPaths ?? []));
+    setViewedPaths(new Set(restored?.viewedPaths ?? []));
+    setDraftComments(restored?.draftComments ?? []);
+    setFileQuery(restored?.fileQuery ?? "");
     setBusyPaths(new Set());
     setBusyHunkKeys(new Set());
     setIsBulkStaging(false);
     setPendingDiscard(null);
-    setCommitMessage("");
-    setAmendCommit(false);
+    setCommitBarExpanded(restored?.commitBarExpanded ?? true);
+    setCommitMessage(restored?.commitMessage ?? "");
+    setAmendCommit(restored?.amendCommit ?? false);
     setIsCommitting(false);
     setIsPushing(false);
     setPrDialogOpen(false);
@@ -258,7 +327,7 @@ export const ReviewTab = memo(function ReviewTab({
     setIsRunningPatrol(false);
     setPatrolError(null);
     setDiffJumpTarget(null);
-  }, [selectedHostId, selectedCwd]);
+  }, [reviewStateScopeKey]);
 
   const isWorkingTreeWritable =
     reviewScope === "working_tree" &&
@@ -496,13 +565,13 @@ export const ReviewTab = memo(function ReviewTab({
     ]);
     if (collabGenRef.current !== gen || !isSameActiveScope(reqHostId, reqCwd)) return;
     if (stashRes.status === "fulfilled") {
-      setStashes(stashRes.value.entries);
+      setStashes(stashRes.value?.entries ?? []);
     }
     if (rebaseRes.status === "fulfilled") {
-      setRebaseStatus(rebaseRes.value);
+      setRebaseStatus(rebaseRes.value ?? null);
     }
     if (conflictRes.status === "fulfilled") {
-      setConflictFiles(conflictRes.value.files);
+      setConflictFiles(conflictRes.value?.files ?? []);
     }
   }, [isWorkingTreeWritable, selectedHostId, selectedCwd, isSameActiveScope]);
 

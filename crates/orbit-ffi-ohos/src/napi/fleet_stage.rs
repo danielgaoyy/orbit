@@ -2,8 +2,6 @@ use super::core::OrbitHarmonyCore;
 use super::{MobileRpcTask, run_mobile_job};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
-mod tasks;
-use tasks::{ForkAgentTask, RenderDiagramTask, RewindAgentTask};
 
 #[napi]
 impl OrbitHarmonyCore {
@@ -278,21 +276,17 @@ impl OrbitHarmonyCore {
         agent_id: String,
         to_before_seq: i64,
         restore_files: bool,
-    ) -> AsyncTask<RewindAgentTask> {
-        AsyncTask::new(RewindAgentTask {
-            facade: self.facade.clone(),
-            host_id,
-            agent_id,
-            to_before_seq: to_before_seq.max(0) as u64,
-            restore_files,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        let to_before_seq = to_before_seq.max(0) as u64;
+        run_mobile_job(&self.facade, move |facade| {
+            facade.rewind_agent_json(&host_id, &agent_id, to_before_seq, restore_files)
         })
     }
 
     #[napi]
-    pub fn fork_agent_json(&self, req_json: String) -> AsyncTask<ForkAgentTask> {
-        AsyncTask::new(ForkAgentTask {
-            facade: self.facade.clone(),
-            req_json,
+    pub fn fork_agent_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.fork_agent_json(&req_json)
         })
     }
 
@@ -302,10 +296,9 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn render_diagram_json(&self, req_json: String) -> AsyncTask<RenderDiagramTask> {
-        AsyncTask::new(RenderDiagramTask {
-            facade: self.facade.clone(),
-            req_json,
+    pub fn render_diagram_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.render_diagram_json(&req_json)
         })
     }
 

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Brain,
@@ -11,10 +11,14 @@ import {
 } from "lucide-react";
 import {
   SettingCard,
+  SettingDrawerFooter,
+  SettingErrorBanner,
   SettingGroupLabel,
   SettingSectionHeader,
   SettingSelect,
+  errorMessage,
   useHostIsOnline,
+  useHostScopedResource,
 } from "@/components/settings/settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -132,7 +136,7 @@ const MemoryEditorDialog = memo(function MemoryEditorDialog({
       orbitActions.showToast(t("memory.savedToast"));
       await onSaved();
     } catch (err) {
-      orbitActions.showToast(err instanceof Error ? err.message : String(err));
+      orbitActions.showToast(errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -210,25 +214,12 @@ const MemoryEditorDialog = memo(function MemoryEditorDialog({
               />
             </Field>
           </FieldGroup>
-          <div className="flex justify-end gap-2 pt-1">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={saving}
-              onClick={() => onOpenChange(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button
-              type="submit"
-              size="sm"
-              disabled={saving || !draftTitle.trim() || !draftContent.trim()}
-            >
-              {saving && <OrbitSpinner size={12} />}
-              {t("common.save")}
-            </Button>
-          </div>
+          <SettingDrawerFooter
+            saving={saving}
+            canSubmit={Boolean(draftTitle.trim() && draftContent.trim())}
+            submitLabel={t("common.save")}
+            onCancel={() => onOpenChange(false)}
+          />
         </form>
       </DialogContent>
     </Dialog>
@@ -248,30 +239,27 @@ export const HostMemorySection = memo(function HostMemorySection({
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<MemoryStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = useState<MemoryCategory | "all">("all");
-  const [entries, setEntries] = useState<MemoryRowEntry[]>([]);
-  const [loading, setLoading] = useState(() => Boolean(activeCwd));
-  const [error, setError] = useState<string | null>(null);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProjectMemoryItem | null>(null);
-
-  // Create / Edit Dialog target (form keystrokes live isolated inside MemoryEditorDialog)
   const [editorState, setEditorState] = useState<{
     open: boolean;
     item: ProjectMemoryItem | null;
     nonce: number;
   }>({ open: false, item: null, nonce: 0 });
 
-  const request = useRef(0);
-  const loadMemories = useCallback(async () => {
-    const seq = ++request.current;
-    if (!activeCwd) {
-      setEntries([]);
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
+  const {
+    data: entries,
+    setData: setEntries,
+    loading,
+    error,
+    reload: loadMemories,
+  } = useHostScopedResource<MemoryRowEntry[]>({
+    scopeKey: JSON.stringify([hostId, activeCwd, statusFilter, categoryFilter, searchQuery]),
+    enabled: Boolean(activeCwd),
+    initialData: [],
+    resetOnScopeChange: !activeCwd,
+    debounceMs: searchQuery.trim() ? 180 : 0,
+    fetcher: async () => {
       const q = searchQuery.trim();
       if (q) {
         const hits: ProjectMemorySearchHit[] = await orbitIpc.recallProjectMemory(
@@ -280,44 +268,22 @@ export const HostMemorySection = memo(function HostMemorySection({
           q,
           { limit: 50, includeUnconfirmed: true },
         );
-        const filtered = hits
+        return hits
           .filter(
             (h) =>
               (statusFilter === "all" || h.item.status === statusFilter) &&
               (categoryFilter === "all" || h.item.category === categoryFilter),
           )
           .map((h) => ({ item: h.item, score: h.score }));
-        if (request.current === seq) setEntries(filtered);
-      } else {
-        const items = await orbitIpc.listProjectMemories(hostId, activeCwd, {
-          status: statusFilter === "all" ? null : statusFilter,
-          category: categoryFilter === "all" ? null : categoryFilter,
-          limit: 100,
-        });
-        if (request.current === seq) setEntries(items.map((item) => ({ item, score: null })));
       }
-    } catch (err) {
-      if (seq === request.current) setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (seq === request.current) setLoading(false);
-    }
-  }, [activeCwd, categoryFilter, hostId, searchQuery, statusFilter]);
-
-  useEffect(() => {
-    if (!searchQuery.trim()) {
-      void loadMemories();
-      return () => {
-        request.current += 1;
-      };
-    }
-    const timer = window.setTimeout(() => {
-      void loadMemories();
-    }, 180);
-    return () => {
-      request.current += 1;
-      window.clearTimeout(timer);
-    };
-  }, [loadMemories, searchQuery]);
+      const items = await orbitIpc.listProjectMemories(hostId, activeCwd, {
+        status: statusFilter === "all" ? null : statusFilter,
+        category: categoryFilter === "all" ? null : categoryFilter,
+        limit: 100,
+      });
+      return items.map((item) => ({ item, score: null }));
+    },
+  });
 
   const openCreateDialog = useCallback(() => {
     setEditorState((prev) => ({ open: true, item: null, nonce: prev.nonce + 1 }));
@@ -342,7 +308,7 @@ export const HostMemorySection = memo(function HostMemorySection({
         );
         orbitActions.showToast(t("memory.confirmedToast"));
       } catch (err) {
-        orbitActions.showToast(err instanceof Error ? err.message : String(err));
+        orbitActions.showToast(errorMessage(err));
       } finally {
         setConfirmingId(null);
       }
@@ -433,11 +399,7 @@ export const HostMemorySection = memo(function HostMemorySection({
         }
       />
 
-      {error && (
-        <div className="border-signal-danger/30 bg-signal-danger/8 text-signal-danger rounded-[10px] border px-4 py-2 text-[13px]">
-          {error}
-        </div>
-      )}
+      <SettingErrorBanner message={error} className="rounded-[10px] px-4" />
 
       {/* Recall and filters */}
       <SettingCard>
@@ -638,7 +600,7 @@ export const HostMemorySection = memo(function HostMemorySection({
           activeCwd={activeCwd}
           editingItem={editorState.item}
           categoryLabel={categoryLabel}
-          onSaved={loadMemories}
+          onSaved={async () => { await loadMemories(); }}
         />
       )}
 

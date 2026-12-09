@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { Suspense, lazy, memo, useEffect, useState } from "react";
 import {
   Check,
   Copy,
@@ -17,8 +17,12 @@ import {
   SquareTerminal,
   X,
 } from "lucide-react";
-import { resolveSemanticFileIcon } from "@/components/composer/mention-menu";
-import { ImageLightbox, type ImageLightboxItem } from "@/components/viewers/image-lightbox";
+import { resolveSemanticFileIcon } from "@/lib/semantic-file-icon";
+import type { ImageLightboxItem } from "@/components/viewers/image-lightbox";
+
+const LazyImageLightbox = lazy(() =>
+  import("@/components/viewers/image-lightbox").then((m) => ({ default: m.ImageLightbox })),
+);
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -793,58 +797,54 @@ export const ContextTray = memo(function ContextTray({
       </div>
 
       {/* Frameless Claude-style Image Lightbox for attached composer images */}
-      <ImageLightbox
-        open={previewImage !== null}
-        items={
-          previewImage
-            ? (() => {
-                const items: ImageLightboxItem[] = [];
-                for (const img of images) {
+      {previewImage !== null && (
+        <Suspense fallback={null}>
+          <LazyImageLightbox
+            open={true}
+            items={(() => {
+              const items: ImageLightboxItem[] = [];
+              for (const img of images) {
+                const effectiveHostId = img.stagedHostId || selectedHostId || "";
+                const cached =
+                  !img.previewUrl && img.path && effectiveHostId
+                    ? getCachedPromptImage(effectiveHostId, img.path)
+                    : null;
+                const url =
+                  img.previewUrl ||
+                  (cached?.status === "ready" ? cached.url : null);
+                if (url) {
+                  items.push({
+                    url,
+                    label: img.filename,
+                    path: img.path ?? null,
+                    hostId: effectiveHostId || undefined,
+                    cwd: selectedCwd || "~",
+                  });
+                }
+              }
+              if (items.length === 0) {
+                items.push({ url: previewImage.url, label: previewImage.filename });
+              }
+              return items;
+            })()}
+            initialIndex={Math.max(
+              0,
+              images
+                .map((img) => {
                   const effectiveHostId = img.stagedHostId || selectedHostId || "";
                   const cached =
                     !img.previewUrl && img.path && effectiveHostId
                       ? getCachedPromptImage(effectiveHostId, img.path)
                       : null;
-                  const url =
-                    img.previewUrl ||
-                    (cached?.status === "ready" ? cached.url : null);
-                  if (url) {
-                    items.push({
-                      url,
-                      label: img.filename,
-                      path: img.path ?? null,
-                      hostId: effectiveHostId || undefined,
-                      cwd: selectedCwd || "~",
-                    });
-                  }
-                }
-                if (items.length === 0) {
-                  items.push({ url: previewImage.url, label: previewImage.filename });
-                }
-                return items;
-              })()
-            : []
-        }
-        initialIndex={
-          previewImage
-            ? Math.max(
-                0,
-                images
-                  .map((img) => {
-                    const effectiveHostId = img.stagedHostId || selectedHostId || "";
-                    const cached =
-                      !img.previewUrl && img.path && effectiveHostId
-                        ? getCachedPromptImage(effectiveHostId, img.path)
-                        : null;
-                    return img.previewUrl || (cached?.status === "ready" ? cached.url : null);
-                  })
-                  .filter((u): u is string => Boolean(u))
-                  .indexOf(previewImage.url),
-              )
-            : 0
-        }
-        onClose={() => setPreviewImage(null)}
-      />
+                  return img.previewUrl || (cached?.status === "ready" ? cached.url : null);
+                })
+                .filter((u): u is string => Boolean(u))
+                .indexOf(previewImage.url),
+            )}
+            onClose={() => setPreviewImage(null)}
+          />
+        </Suspense>
+      )}
 
       {/* Inline Text Preview Dialog for collapsed pasted snippets & text files */}
       <Dialog open={previewPaste !== null} onOpenChange={(open) => !open && setPreviewPaste(null)}>

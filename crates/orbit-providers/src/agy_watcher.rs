@@ -4,12 +4,21 @@
 //! (`inotify` on Linux, `FSEvents` on macOS, `ReadDirectoryChangesW` on Windows) registered with
 //! `RecursiveMode::NonRecursive` on leaf transcript/message directories only. This eliminates 200ms
 //! idle polling while keeping `fs.inotify.max_user_watches` usage O(active sessions).
+//!
+//! Design invariants:
+//! - Watch health is scoped per handle rather than permanently degrading the whole daemon when a
+//!   single directory fails `watcher.watch()`, with automatic self-recovery on reconcile/unwatch.
+//! - Paths are pre-canonicalized on registration (`orbit-agy-watcher` control thread), and the
+//!   `notify` callback performs zero blocking filesystem syscalls (`std::fs::canonicalize`) and
+//!   routes events via O(path depth) hash-map lookups under `routes` (never nested with
+//!   `watcher.watch`/`unwatch`, eliminating AB-BA deadlocks).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
@@ -17,11 +26,156 @@ use tracing::{debug, warn};
 
 static GLOBAL_WATCHER: OnceLock<Arc<AgyBrainWatcher>> = OnceLock::new();
 
+/// Minimum interval between automatic retry attempts for a handle's previously failed OS watches
+/// when triggered by periodic safety-net reconciliation (dropped handles or target changes retry
+/// immediately).
+const FAILED_WATCH_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+
+trait WatchBackend: Send + 'static {
+    fn watch_dir(&mut self, path: &Path) -> notify::Result<()>;
+    fn unwatch_dir(&mut self, path: &Path) -> notify::Result<()>;
+}
+
+impl WatchBackend for RecommendedWatcher {
+    fn watch_dir(&mut self, path: &Path) -> notify::Result<()> {
+        self.watch(path, RecursiveMode::NonRecursive)
+    }
+
+    fn unwatch_dir(&mut self, path: &Path) -> notify::Result<()> {
+        self.unwatch(path)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HandleRoute {
     target_pairs: Vec<(PathBuf, PathBuf)>,
     effective_dirs: HashSet<PathBuf>,
+    indexed_prefixes: Vec<PathBuf>,
+    indexed_bare_dirs: Vec<PathBuf>,
     tx: mpsc::Sender<()>,
+}
+
+/// Lock-minimal, syscall-free event routing table indexed by pre-canonicalized watched prefixes
+/// and ancestor directories so `notify` callbacks run in O(path depth) with zero filesystem I/O.
+#[derive(Debug, Default)]
+struct RouteTable {
+    handles: HashMap<u64, HandleRoute>,
+    by_prefix: HashMap<PathBuf, HashSet<u64>>,
+    by_bare_dir: HashMap<PathBuf, HashSet<u64>>,
+}
+
+impl RouteTable {
+    fn upsert(&mut self, handle_id: u64, route: HandleRoute) {
+        self.remove(handle_id);
+        for prefix in &route.indexed_prefixes {
+            self.by_prefix
+                .entry(prefix.clone())
+                .or_default()
+                .insert(handle_id);
+        }
+        for dir in &route.indexed_bare_dirs {
+            self.by_bare_dir
+                .entry(dir.clone())
+                .or_default()
+                .insert(handle_id);
+        }
+        self.handles.insert(handle_id, route);
+    }
+
+    fn remove(&mut self, handle_id: u64) {
+        let Some(old) = self.handles.remove(&handle_id) else {
+            return;
+        };
+        for prefix in old.indexed_prefixes {
+            if let Some(set) = self.by_prefix.get_mut(&prefix) {
+                set.remove(&handle_id);
+                if set.is_empty() {
+                    self.by_prefix.remove(&prefix);
+                }
+            }
+        }
+        for dir in old.indexed_bare_dirs {
+            if let Some(set) = self.by_bare_dir.get_mut(&dir) {
+                set.remove(&handle_id);
+                if set.is_empty() {
+                    self.by_bare_dir.remove(&dir);
+                }
+            }
+        }
+    }
+
+    fn collect_matching_senders(&self, event_paths: &[PathBuf]) -> Vec<mpsc::Sender<()>> {
+        if event_paths.is_empty() {
+            return self
+                .handles
+                .values()
+                .filter(|entry| !entry.effective_dirs.is_empty())
+                .map(|entry| entry.tx.clone())
+                .collect();
+        }
+
+        let mut matched_ids: HashSet<u64> = HashSet::new();
+        for ep in event_paths {
+            if let Some(bare_handles) = self.by_bare_dir.get(ep) {
+                for &hid in bare_handles {
+                    matched_ids.insert(hid);
+                }
+            }
+            for anc in ep.ancestors() {
+                if let Some(prefix_handles) = self.by_prefix.get(anc) {
+                    for &hid in prefix_handles {
+                        if !matched_ids.contains(&hid)
+                            && let Some(route) = self.handles.get(&hid)
+                            && handle_matches_event_path(route, ep)
+                        {
+                            matched_ids.insert(hid);
+                        }
+                    }
+                }
+            }
+        }
+
+        matched_ids
+            .into_iter()
+            .filter_map(|hid| self.handles.get(&hid).map(|r| r.tx.clone()))
+            .collect()
+    }
+}
+
+fn build_handle_route(
+    target_pairs: Vec<(PathBuf, PathBuf)>,
+    effective_dirs: HashSet<PathBuf>,
+    tx: mpsc::Sender<()>,
+) -> HandleRoute {
+    let mut prefix_set: HashSet<PathBuf> = HashSet::new();
+    let mut bare_dir_set: HashSet<PathBuf> = HashSet::new();
+    for (leaf, effective) in &target_pairs {
+        if effective == leaf {
+            prefix_set.insert(leaf.clone());
+        } else {
+            bare_dir_set.insert(effective.clone());
+            if let Some(next_step) = first_child_toward_leaf(effective, leaf) {
+                prefix_set.insert(next_step);
+            } else {
+                prefix_set.insert(leaf.clone());
+            }
+        }
+    }
+    HandleRoute {
+        target_pairs,
+        effective_dirs,
+        indexed_prefixes: prefix_set.into_iter().collect(),
+        indexed_bare_dirs: bare_dir_set.into_iter().collect(),
+        tx,
+    }
+}
+
+/// Given an ancestor `effective` and descendant `leaf`, returns `effective/<first_component>`
+/// so sibling directories under `effective` are rejected in O(1) without touching the handle.
+fn first_child_toward_leaf(effective: &Path, leaf: &Path) -> Option<PathBuf> {
+    let rel = leaf.strip_prefix(effective).ok()?;
+    let first = rel.components().next()?;
+    Some(effective.join(first.as_os_str()))
 }
 
 #[derive(Debug)]
@@ -29,8 +183,11 @@ struct ManagerHandleEntry {
     desired_leaves: Vec<PathBuf>,
     target_pairs: Vec<(PathBuf, PathBuf)>,
     effective_dirs: HashSet<PathBuf>,
+    failed_dirs: HashSet<PathBuf>,
+    last_failed_retry_at: Option<Instant>,
     tx: mpsc::Sender<()>,
     reconcile_queued: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
 }
 
 enum WatcherCmd {
@@ -39,6 +196,7 @@ enum WatcherCmd {
         desired_leaves: Vec<PathBuf>,
         tx: mpsc::Sender<()>,
         reconcile_queued: Arc<AtomicBool>,
+        handle_healthy: Arc<AtomicBool>,
     },
     SetTargets {
         handle_id: u64,
@@ -56,26 +214,26 @@ enum WatcherCmd {
     },
 }
 
-struct ManagerState {
-    watcher: Option<RecommendedWatcher>,
+struct ManagerState<W: WatchBackend> {
+    watcher: Option<W>,
     handles: HashMap<u64, ManagerHandleEntry>,
     watched_dir_handles: HashMap<PathBuf, HashSet<u64>>,
-    routes: Arc<Mutex<HashMap<u64, HandleRoute>>>,
-    healthy: Arc<AtomicBool>,
+    routes: Arc<Mutex<RouteTable>>,
+    backend_healthy: Arc<AtomicBool>,
 }
 
-impl ManagerState {
+impl<W: WatchBackend> ManagerState<W> {
     fn new(
-        watcher: Option<RecommendedWatcher>,
-        routes: Arc<Mutex<HashMap<u64, HandleRoute>>>,
-        healthy: Arc<AtomicBool>,
+        watcher: Option<W>,
+        routes: Arc<Mutex<RouteTable>>,
+        backend_healthy: Arc<AtomicBool>,
     ) -> Self {
         Self {
             watcher,
             handles: HashMap::new(),
             watched_dir_handles: HashMap::new(),
             routes,
-            healthy,
+            backend_healthy,
         }
     }
 
@@ -85,6 +243,7 @@ impl ManagerState {
         desired_leaves: Vec<PathBuf>,
         tx: mpsc::Sender<()>,
         reconcile_queued: Arc<AtomicBool>,
+        healthy: Arc<AtomicBool>,
     ) {
         let normalized_leaves = normalize_unique_leaves(desired_leaves);
         self.handles.insert(
@@ -93,11 +252,14 @@ impl ManagerState {
                 desired_leaves: normalized_leaves,
                 target_pairs: Vec::new(),
                 effective_dirs: HashSet::new(),
+                failed_dirs: HashSet::new(),
+                last_failed_retry_at: None,
                 tx,
                 reconcile_queued,
+                healthy,
             },
         );
-        self.reconcile_handle(handle_id);
+        self.reconcile_handle(handle_id, true);
     }
 
     fn apply_handle_targets(&mut self, handle_id: u64, desired_leaves: Vec<PathBuf>) {
@@ -105,10 +267,11 @@ impl ManagerState {
         let Some(entry) = self.handles.get_mut(&handle_id) else {
             return;
         };
-        if entry.desired_leaves != normalized_leaves {
+        let targets_changed = entry.desired_leaves != normalized_leaves;
+        if targets_changed {
             entry.desired_leaves = normalized_leaves;
         }
-        self.reconcile_handle(handle_id);
+        self.reconcile_handle(handle_id, targets_changed);
     }
 
     fn clear_reconcile_queued(&self, handle_id: u64) {
@@ -117,7 +280,7 @@ impl ManagerState {
         }
     }
 
-    fn reconcile_handle(&mut self, handle_id: u64) {
+    fn reconcile_handle(&mut self, handle_id: u64, force_retry_failed: bool) {
         let Some((desired_leaves, tx)) = self
             .handles
             .get(&handle_id)
@@ -142,44 +305,70 @@ impl ManagerState {
                 }
             }
 
-            let old_effective = self
-                .handles
-                .get(&handle_id)
-                .map(|h| h.effective_dirs.clone())
-                .unwrap_or_default();
+            let (old_effective, old_pairs, had_failed_dirs, cooldown_elapsed) =
+                match self.handles.get(&handle_id) {
+                    Some(h) => {
+                        let had_failed = !h.failed_dirs.is_empty();
+                        let elapsed = force_retry_failed
+                            || h.last_failed_retry_at
+                                .is_none_or(|t| t.elapsed() >= FAILED_WATCH_RETRY_COOLDOWN);
+                        (
+                            h.effective_dirs.clone(),
+                            h.target_pairs.clone(),
+                            had_failed,
+                            elapsed,
+                        )
+                    }
+                    None => return,
+                };
+
             let unchanged = candidate_effective == old_effective
-                && self
-                    .handles
-                    .get(&handle_id)
-                    .is_some_and(|h| h.target_pairs == desired_pairs);
+                && old_pairs == desired_pairs
+                && !had_failed_dirs;
             if unchanged {
                 return;
             }
+            // If only failed dirs remain and the retry cooldown hasn't elapsed yet, avoid
+            // hammering `inotify_add_watch` and warning logs on every 500ms fallback tick.
+            if had_failed_dirs
+                && !cooldown_elapsed
+                && old_pairs == desired_pairs
+                && candidate_effective.difference(&old_effective).all(|dir| {
+                    self.handles
+                        .get(&handle_id)
+                        .is_some_and(|h| h.failed_dirs.contains(dir))
+                })
+            {
+                return;
+            }
 
-            // Publish candidate routes before registering OS watches so there is zero blind gap,
-            // and release `routes` immediately before calling `watcher.watch`/`unwatch` so we can
-            // never AB-BA deadlock with `notify`'s event callback thread.
+            // Publish union of old + candidate routes before registering OS watches so there is
+            // zero blind gap, and release `routes` immediately before calling `watch_dir`/`unwatch_dir`
+            // so we can never AB-BA deadlock with `notify`'s event callback thread.
             let pre_effective: HashSet<PathBuf> = old_effective
                 .iter()
                 .chain(candidate_effective.iter())
                 .cloned()
                 .collect();
+            let mut pre_pairs = desired_pairs.clone();
+            for pair in &old_pairs {
+                if !pre_pairs.contains(pair) {
+                    pre_pairs.push(pair.clone());
+                }
+            }
             {
                 let mut routes = match self.routes.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                routes.insert(
+                routes.upsert(
                     handle_id,
-                    HandleRoute {
-                        target_pairs: desired_pairs.clone(),
-                        effective_dirs: pre_effective,
-                        tx: tx.clone(),
-                    },
+                    build_handle_route(pre_pairs, pre_effective, tx.clone()),
                 );
             }
 
             let mut applied_effective = old_effective.clone();
+            let mut failed_dirs: HashSet<PathBuf> = HashSet::new();
             let mut watch_race_retry = false;
             let mut mutated_os_watches = false;
             let mut added_effective_dir = false;
@@ -191,23 +380,39 @@ impl ManagerState {
                 let mut ok = true;
                 if need_os_watch {
                     if let Some(ref mut watcher) = self.watcher {
-                        if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+                        if let Err(err) = watcher.watch_dir(dir) {
+                            ok = false;
                             if !dir.is_dir() {
                                 watch_race_retry = true;
-                                ok = false;
                             } else {
-                                warn!(
-                                    path = %dir.display(),
-                                    error = %err,
-                                    "Failed to register OS watch on Antigravity brain directory; enabling periodic safety-net polling"
-                                );
-                                self.healthy.store(false, Ordering::Release);
+                                let already_failed = self
+                                    .handles
+                                    .get(&handle_id)
+                                    .is_some_and(|h| h.failed_dirs.contains(dir));
+                                if !already_failed {
+                                    warn!(
+                                        handle_id,
+                                        path = %dir.display(),
+                                        error = %err,
+                                        "Failed to register OS watch on Antigravity brain directory; enabling per-handle periodic safety-net polling"
+                                    );
+                                } else {
+                                    debug!(
+                                        handle_id,
+                                        path = %dir.display(),
+                                        error = %err,
+                                        "Retry to register OS watch on Antigravity brain directory still failed"
+                                    );
+                                }
+                                failed_dirs.insert(dir.clone());
                             }
                         } else {
                             mutated_os_watches = true;
                         }
                     } else {
-                        self.healthy.store(false, Ordering::Release);
+                        ok = false;
+                        failed_dirs.insert(dir.clone());
+                        self.backend_healthy.store(false, Ordering::Release);
                     }
                 }
                 if ok {
@@ -225,7 +430,7 @@ impl ManagerState {
                     if dir_handles.is_empty() {
                         self.watched_dir_handles.remove(dir);
                         if let Some(ref mut watcher) = self.watcher
-                            && watcher.unwatch(dir).is_ok()
+                            && watcher.unwatch_dir(dir).is_ok()
                         {
                             mutated_os_watches = true;
                         }
@@ -234,9 +439,18 @@ impl ManagerState {
                 applied_effective.remove(dir);
             }
 
+            let handle_ok = self.watcher.is_some() && failed_dirs.is_empty();
+            let active_pairs: Vec<(PathBuf, PathBuf)> = desired_pairs
+                .iter()
+                .filter(|(_, eff)| applied_effective.contains(eff))
+                .cloned()
+                .collect();
             if let Some(entry) = self.handles.get_mut(&handle_id) {
                 entry.effective_dirs = applied_effective.clone();
-                entry.target_pairs = desired_pairs.clone();
+                entry.target_pairs = desired_pairs;
+                entry.last_failed_retry_at = (!failed_dirs.is_empty()).then(Instant::now);
+                entry.failed_dirs = failed_dirs;
+                entry.healthy.store(handle_ok, Ordering::Release);
             }
             {
                 let mut routes = match self.routes.lock() {
@@ -244,13 +458,9 @@ impl ManagerState {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 if self.handles.contains_key(&handle_id) {
-                    routes.insert(
+                    routes.upsert(
                         handle_id,
-                        HandleRoute {
-                            target_pairs: desired_pairs,
-                            effective_dirs: applied_effective,
-                            tx: tx.clone(),
-                        },
+                        build_handle_route(active_pairs, applied_effective, tx.clone()),
                     );
                 }
             }
@@ -259,7 +469,7 @@ impl ManagerState {
             // Send one coalesced wakeup once a new effective directory watch is active so any
             // file write that landed during the async registration window (before `inotify` /
             // `FSEvents` / `ReadDirectoryChangesW` attached) is caught immediately instead of
-            // waiting for the 5-second safety-net poll.
+            // waiting for the safety-net poll.
             if added_effective_dir {
                 let _ = tx.try_send(());
             }
@@ -309,18 +519,20 @@ impl ManagerState {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            routes.remove(&handle_id);
+            routes.remove(handle_id);
         }
         let mut mutated_os_watches = false;
+        let mut freed_os_watch = false;
         for dir in removed.effective_dirs {
             if let Some(dir_handles) = self.watched_dir_handles.get_mut(&dir) {
                 dir_handles.remove(&handle_id);
                 if dir_handles.is_empty() {
                     self.watched_dir_handles.remove(&dir);
                     if let Some(ref mut watcher) = self.watcher
-                        && watcher.unwatch(&dir).is_ok()
+                        && watcher.unwatch_dir(&dir).is_ok()
                     {
                         mutated_os_watches = true;
+                        freed_os_watch = true;
                     }
                 }
             }
@@ -331,10 +543,26 @@ impl ManagerState {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = mutated_os_watches;
+
+        // If dropping this handle freed OS watch capacity (e.g. after transient `ENOSPC`),
+        // immediately attempt self-recovery on any remaining degraded handles.
+        if freed_os_watch {
+            let degraded_ids: Vec<u64> = self
+                .handles
+                .iter()
+                .filter_map(|(&id, entry)| (!entry.failed_dirs.is_empty()).then_some(id))
+                .collect();
+            for id in degraded_ids {
+                self.reconcile_handle(id, true);
+            }
+        }
     }
 }
 
-fn run_watcher_manager(mut state: ManagerState, cmd_rx: std_mpsc::Receiver<WatcherCmd>) {
+fn run_watcher_manager<W: WatchBackend>(
+    mut state: ManagerState<W>,
+    cmd_rx: std_mpsc::Receiver<WatcherCmd>,
+) {
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WatcherCmd::Subscribe {
@@ -342,8 +570,15 @@ fn run_watcher_manager(mut state: ManagerState, cmd_rx: std_mpsc::Receiver<Watch
                 desired_leaves,
                 tx,
                 reconcile_queued,
+                handle_healthy,
             } => {
-                state.subscribe_handle(handle_id, desired_leaves, tx, reconcile_queued);
+                state.subscribe_handle(
+                    handle_id,
+                    desired_leaves,
+                    tx,
+                    reconcile_queued,
+                    handle_healthy,
+                );
             }
             WatcherCmd::SetTargets {
                 handle_id,
@@ -353,7 +588,7 @@ fn run_watcher_manager(mut state: ManagerState, cmd_rx: std_mpsc::Receiver<Watch
             }
             WatcherCmd::Reconcile { handle_id } => {
                 state.clear_reconcile_queued(handle_id);
-                state.reconcile_handle(handle_id);
+                state.reconcile_handle(handle_id, false);
             }
             WatcherCmd::Remove { handle_id } => {
                 state.remove_handle(handle_id);
@@ -380,7 +615,7 @@ fn run_watcher_manager(mut state: ManagerState, cmd_rx: std_mpsc::Receiver<Watch
 pub(crate) struct AgyBrainWatcher {
     cmd_tx: std_mpsc::Sender<WatcherCmd>,
     next_handle_id: AtomicU64,
-    healthy: Arc<AtomicBool>,
+    backend_healthy: Arc<AtomicBool>,
 }
 
 impl AgyBrainWatcher {
@@ -390,17 +625,12 @@ impl AgyBrainWatcher {
     }
 
     fn new_internal() -> Arc<Self> {
-        let healthy = Arc::new(AtomicBool::new(false));
-        let routes = Arc::new(Mutex::new(HashMap::new()));
+        let routes = Arc::new(Mutex::new(RouteTable::default()));
         let cb_routes = Arc::clone(&routes);
-
         let watcher = match notify::recommended_watcher(move |res| {
             handle_notify_event(&cb_routes, res);
         }) {
-            Ok(watcher) => {
-                healthy.store(true, Ordering::Release);
-                Some(watcher)
-            }
+            Ok(watcher) => Some(watcher),
             Err(err) => {
                 warn!(
                     error = %err,
@@ -409,9 +639,16 @@ impl AgyBrainWatcher {
                 None
             }
         };
+        Self::from_backend(watcher, routes)
+    }
 
+    fn from_backend<W: WatchBackend>(
+        watcher: Option<W>,
+        routes: Arc<Mutex<RouteTable>>,
+    ) -> Arc<Self> {
+        let backend_healthy = Arc::new(AtomicBool::new(watcher.is_some()));
         let (cmd_tx, cmd_rx) = std_mpsc::channel();
-        let manager_state = ManagerState::new(watcher, routes, Arc::clone(&healthy));
+        let manager_state = ManagerState::new(watcher, routes, Arc::clone(&backend_healthy));
         if let Err(err) = std::thread::Builder::new()
             .name("orbit-agy-watcher".to_string())
             .spawn(move || run_watcher_manager(manager_state, cmd_rx))
@@ -420,13 +657,13 @@ impl AgyBrainWatcher {
                 error = %err,
                 "Failed to spawn Antigravity brain watcher thread; falling back to periodic safety-net polling"
             );
-            healthy.store(false, Ordering::Release);
+            backend_healthy.store(false, Ordering::Release);
         }
 
         Arc::new(Self {
             cmd_tx,
             next_handle_id: AtomicU64::new(1),
-            healthy,
+            backend_healthy,
         })
     }
 
@@ -435,6 +672,9 @@ impl AgyBrainWatcher {
         let (tx, rx) = mpsc::channel(1);
         let handle_id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
         let reconcile_queued = Arc::new(AtomicBool::new(false));
+        let handle_healthy = Arc::new(AtomicBool::new(
+            self.backend_healthy.load(Ordering::Acquire),
+        ));
         let last_raw_leaves = desired_leaves.clone();
 
         let _ = self.cmd_tx.send(WatcherCmd::Subscribe {
@@ -442,6 +682,7 @@ impl AgyBrainWatcher {
             desired_leaves,
             tx,
             reconcile_queued: Arc::clone(&reconcile_queued),
+            handle_healthy: Arc::clone(&handle_healthy),
         });
 
         AgyWatchHandle {
@@ -449,13 +690,16 @@ impl AgyBrainWatcher {
             handle_id,
             last_raw_leaves,
             reconcile_queued,
+            healthy: handle_healthy,
             rx,
         }
     }
 
-    /// Whether the underlying OS watch backend initialized and registered watches without error.
+    /// Whether the underlying OS watch backend and manager thread are initialized and healthy.
+    /// Individual handle directory watch errors are scoped per [`AgyWatchHandle`] rather than
+    /// permanently degrading the entire process-wide watcher.
     pub(crate) fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire)
+        self.backend_healthy.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -484,6 +728,7 @@ pub(crate) struct AgyWatchHandle {
     handle_id: u64,
     last_raw_leaves: Vec<PathBuf>,
     reconcile_queued: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
     rx: mpsc::Receiver<()>,
 }
 
@@ -501,7 +746,7 @@ impl AgyWatchHandle {
         });
     }
 
-    /// Re-evaluate ancestor fallbacks or missing-dir downgrades without changing desired leaves.
+    /// Re-evaluate ancestor fallbacks, missing-dir downgrades, or failed watch self-recovery.
     pub(crate) fn reconcile_upgrades(&self) {
         if !self.reconcile_queued.swap(true, Ordering::AcqRel) {
             let _ = self.watcher.cmd_tx.send(WatcherCmd::Reconcile {
@@ -510,8 +755,10 @@ impl AgyWatchHandle {
         }
     }
 
+    /// True iff the shared OS watch backend is healthy AND all effective watches for THIS handle
+    /// are registered cleanly.
     pub(crate) fn is_healthy(&self) -> bool {
-        self.watcher.is_healthy()
+        self.watcher.is_healthy() && self.healthy.load(Ordering::Acquire)
     }
 
     /// Cancel-safe wait for a relevant filesystem notification on any subscribed directory.
@@ -541,10 +788,7 @@ impl Drop for AgyWatchHandle {
     }
 }
 
-fn handle_notify_event(
-    routes_mutex: &Mutex<HashMap<u64, HandleRoute>>,
-    res: notify::Result<notify::Event>,
-) {
+fn handle_notify_event(routes_mutex: &Mutex<RouteTable>, res: notify::Result<notify::Event>) {
     let event = match res {
         Ok(ev) => ev,
         Err(err) => {
@@ -556,10 +800,14 @@ fn handle_notify_event(
         return;
     }
 
-    let normalized_paths: Vec<PathBuf> = event
+    // Pure in-memory normalization (zero `std::fs::canonicalize` / filesystem syscalls!).
+    // All registered watch directories are pre-canonicalized on the control thread, so OS
+    // notifications from `inotify` / `FSEvents` / `ReadDirectoryChangesW` already carry matching
+    // canonical prefixes.
+    let event_paths: Vec<PathBuf> = event
         .paths
         .iter()
-        .map(|p| normalize_watch_path(p))
+        .map(|p| normalize_event_path_in_memory(p))
         .collect();
 
     let to_notify: Vec<mpsc::Sender<()>> = {
@@ -567,18 +815,7 @@ fn handle_notify_event(
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard
-            .values()
-            .filter(|entry| {
-                if normalized_paths.is_empty() {
-                    return !entry.effective_dirs.is_empty();
-                }
-                normalized_paths
-                    .iter()
-                    .any(|ep| handle_matches_event_path(entry, ep))
-            })
-            .map(|entry| entry.tx.clone())
-            .collect()
+        guard.collect_matching_senders(&event_paths)
     };
 
     if !to_notify.is_empty() {
@@ -591,6 +828,11 @@ fn handle_notify_event(
     for tx in to_notify {
         let _ = tx.try_send(());
     }
+}
+
+fn normalize_event_path_in_memory(path: &Path) -> PathBuf {
+    let stripped = strip_verbatim_prefix(path.to_path_buf());
+    clean_path_lexically(&stripped)
 }
 
 fn handle_matches_event_path(entry: &HandleRoute, event_path: &Path) -> bool {
@@ -735,6 +977,7 @@ mod tests {
 
         let mut handle = watcher.subscribe(vec![leaf.clone()]);
         assert_eq!(watcher.active_watch_dir_count(), 1);
+        assert!(handle.is_healthy());
         assert_eq!(
             handle.effective_watch_dirs(),
             vec![normalize_watch_path(&leaf)]
@@ -978,5 +1221,96 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(500), handle.recv())
             .await
             .expect("write racing async subscribe must wake immediately via post-register nudge");
+    }
+
+    struct FaultInjectingWatchBackend {
+        fail_dir: PathBuf,
+        fail_enabled: Arc<AtomicBool>,
+        watched: HashSet<PathBuf>,
+    }
+
+    impl WatchBackend for FaultInjectingWatchBackend {
+        fn watch_dir(&mut self, path: &Path) -> notify::Result<()> {
+            if self.fail_enabled.load(Ordering::Acquire) && path == self.fail_dir {
+                return Err(notify::Error::generic("simulated inotify watch error"));
+            }
+            self.watched.insert(path.to_path_buf());
+            Ok(())
+        }
+
+        fn unwatch_dir(&mut self, path: &Path) -> notify::Result<()> {
+            self.watched.remove(path);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_watcher_isolated_failure_does_not_degrade_other_handles_and_recovers() {
+        let dir = TempTestDir::new("orbit_agy_watch_isolated_fail");
+        let bad_leaf = dir.path().join("brain/sess-bad/.system_generated/logs");
+        let good_leaf = dir.path().join("brain/sess-good/.system_generated/logs");
+        let temp_leaf = dir.path().join("brain/sess-temp/.system_generated/logs");
+        std::fs::create_dir_all(&bad_leaf).expect("mkdir bad");
+        std::fs::create_dir_all(&good_leaf).expect("mkdir good");
+        std::fs::create_dir_all(&temp_leaf).expect("mkdir temp");
+
+        let norm_bad = normalize_watch_path(&bad_leaf);
+        let norm_good = normalize_watch_path(&good_leaf);
+        let fail_enabled = Arc::new(AtomicBool::new(true));
+        let routes = Arc::new(Mutex::new(RouteTable::default()));
+        let backend = FaultInjectingWatchBackend {
+            fail_dir: norm_bad.clone(),
+            fail_enabled: Arc::clone(&fail_enabled),
+            watched: HashSet::new(),
+        };
+        let watcher = AgyBrainWatcher::from_backend(Some(backend), Arc::clone(&routes));
+
+        let mut good_handle = watcher.subscribe(vec![good_leaf.clone()]);
+        let temp_handle = watcher.subscribe(vec![temp_leaf.clone()]);
+        let bad_handle = watcher.subscribe(vec![bad_leaf.clone()]);
+
+        // Sync with manager thread via `inspect()`.
+        assert_eq!(watcher.active_watch_dir_count(), 2);
+        assert!(
+            watcher.is_healthy(),
+            "single directory watch failure must NEVER degrade global watcher health"
+        );
+        assert!(
+            good_handle.is_healthy(),
+            "unrelated healthy session handle must stay healthy"
+        );
+        assert!(
+            !bad_handle.is_healthy(),
+            "failing handle must report unhealthy so only it uses fallback polling"
+        );
+        assert!(
+            bad_handle.effective_watch_dirs().is_empty(),
+            "failed directory must not corrupt effective_watch_dirs or watched refcounts"
+        );
+
+        // Drain initial nudge on `good_handle` and verify pure-in-memory O(1) routing wakes ONLY `good_handle`.
+        while tokio::time::timeout(Duration::from_millis(50), good_handle.recv())
+            .await
+            .is_ok()
+        {}
+        let synthetic_event = notify::Event {
+            kind: EventKind::Modify(notify::event::ModifyKind::Any),
+            paths: vec![norm_good.join("transcript_full.jsonl")],
+            attrs: Default::default(),
+        };
+        handle_notify_event(&routes, Ok(synthetic_event));
+        tokio::time::timeout(Duration::from_millis(200), good_handle.recv())
+            .await
+            .expect("healthy handle must still receive routed events immediately");
+
+        // Clear fault and drop an unrelated handle freeing an OS watch slot -> automatic self-recovery!
+        fail_enabled.store(false, Ordering::Release);
+        drop(temp_handle);
+        assert_eq!(watcher.active_watch_dir_count(), 2);
+        assert!(
+            bad_handle.is_healthy(),
+            "degraded handle must self-recover automatically once OS watch succeeds"
+        );
+        assert_eq!(bad_handle.effective_watch_dirs(), vec![norm_bad]);
     }
 }

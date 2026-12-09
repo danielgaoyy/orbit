@@ -266,6 +266,11 @@ function CommandPaletteDialog() {
   const selectedWorkspaceCwd = useOrbitSelector((s) => s.selectedWorkspaceCwd);
   const isDraftNewSession = useOrbitSelector((s) => s.isDraftNewSession);
   const externalEditors = useOrbitSelector((s) => s.externalEditors);
+  useEffect(() => {
+    if (externalEditors.length === 0) {
+      void orbitActions.refreshExternalEditors();
+    }
+  }, [externalEditors.length]);
   const theme = useOrbitSelector((s) => s.theme);
   const enterToSend = useOrbitSelector((s) => s.enterToSend);
   const threadCustomTitles = useOrbitSelector((s) => s.threadCustomTitles);

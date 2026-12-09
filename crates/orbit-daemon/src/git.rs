@@ -1,6 +1,7 @@
 //! Native Git status, unified diff inspection, workspace file reads, and isolated worktree management.
 
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -14,19 +15,30 @@ fn git_cmd() -> Command {
     crate::platform::headless_tokio_command("git")
 }
 
+/// Timeout for `git status` and `git diff` subprocesses so hung repositories cannot stall workers.
+const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Inspect git repository status using `git status --porcelain=v2 -z --branch`.
 /// NUL-delimited (`-z`) output disables C-quoting so UTF-8 (`说明.txt`), trailing spaces
 /// (`report.txt `), tabs, quotes, and renames/copies (`2 ... path\0origPath\0`) preserve exact
 /// literal paths even when `core.quotePath=true`.
+///
+/// Runs `git status` and `resolve_git_scope` (`git rev-parse --show-toplevel`) concurrently
+/// under bounded timeouts.
 pub async fn inspect_git_status(cwd: &Path) -> GitStatusSnapshot {
     let cwd_str = cwd.to_string_lossy().to_string();
-    let output = git_cmd()
-        .args(["status", "--porcelain=v2", "-z", "--branch"])
-        .current_dir(cwd)
-        .output()
-        .await;
+    let status_fut = tokio::time::timeout(
+        GIT_STATUS_TIMEOUT,
+        git_cmd()
+            .args(["status", "--porcelain=v2", "-z", "--branch"])
+            .current_dir(cwd)
+            .kill_on_drop(true)
+            .output(),
+    );
+    let (status_res, scope_opt) = tokio::join!(status_fut, resolve_git_scope(cwd));
 
-    let Ok(out) = output else {
+    let Ok(Ok(out)) = status_res else {
         return empty_non_git(cwd_str);
     };
     if !out.status.success() {
@@ -139,7 +151,7 @@ pub async fn inspect_git_status(cwd: &Path) -> GitStatusSnapshot {
         }
     }
 
-    let (repo_root, repo_prefix) = match resolve_git_scope(cwd).await {
+    let (repo_root, repo_prefix) = match scope_opt {
         Some((canon_root, subdir_scope)) => (
             Some(canon_root.to_string_lossy().into_owned()),
             Some(subdir_scope.unwrap_or_default()),
@@ -214,11 +226,89 @@ fn normalize_git_rel_path(raw: &str) -> String {
     parts.join("/")
 }
 
+/// Stream a `git diff` subprocess's stdout up to `max_bytes` (+ 1 sentinel byte to detect
+/// truncation) within `timeout`, killing the child immediately once the cap or timeout is hit
+/// so giant diffs never cause multi-hundred-megabyte memory spikes.
+async fn run_git_diff_bounded(
+    cwd: &Path,
+    args: &[&str],
+    max_bytes: usize,
+    timeout: Duration,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let mut child = git_cmd()
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        anyhow::bail!("failed to capture git diff stdout");
+    };
+
+    let limit = (max_bytes as u64).saturating_add(1);
+    let read_fut = async {
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        let mut reader = stdout.take(limit);
+        reader.read_to_end(&mut buf).await?;
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+            let _ = child.kill().await;
+        }
+        let _ = child.wait().await;
+        Ok::<(Vec<u8>, bool), anyhow::Error>((buf, truncated))
+    };
+
+    match tokio::time::timeout(timeout, read_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!("git diff timed out after {}s", timeout.as_secs());
+        }
+    }
+}
+
+/// Format bounded diff bytes into UTF-8 text with truncation marker when `truncated` is true.
+fn format_bounded_diff_bytes(buf: &[u8], truncated: bool) -> String {
+    if truncated {
+        let mut cut = buf.len();
+        while cut > 0 && (buf[cut - 1] & 0b1100_0000) == 0b1000_0000 {
+            cut -= 1;
+        }
+        // If `cut` landed on a multi-byte UTF-8 leading byte whose trailing bytes were truncated,
+        // `from_utf8_lossy` handles it safely; step back only if incomplete sequence at end.
+        if cut > 0 && (buf[cut - 1] & 0b1000_0000) != 0 && std::str::from_utf8(&buf[..cut]).is_err()
+        {
+            cut -= 1;
+        }
+        let mut s = String::from_utf8_lossy(&buf[..cut]).to_string();
+        s.push_str("\n... [diff truncated at 4 MiB] ...\n");
+        s
+    } else {
+        String::from_utf8_lossy(buf).to_string()
+    }
+}
+
 /// Compute unified diff for an entire workspace or a single file (including untracked file preview).
 pub async fn compute_git_diff(
     cwd: &Path,
     rel_path: Option<&str>,
     staged: bool,
+) -> anyhow::Result<String> {
+    compute_git_diff_with_limit(cwd, rel_path, staged, MAX_GIT_DIFF_BYTES, GIT_DIFF_TIMEOUT).await
+}
+
+pub(crate) async fn compute_git_diff_with_limit(
+    cwd: &Path,
+    rel_path: Option<&str>,
+    staged: bool,
+    max_bytes: usize,
+    timeout: Duration,
 ) -> anyhow::Result<String> {
     let normalized_rel = rel_path.map(normalize_git_rel_path);
     let canonical_rel = normalized_rel.as_deref().filter(|p| !p.is_empty());
@@ -232,19 +322,8 @@ pub async fn compute_git_diff(
         args.push(p);
     }
 
-    let out = git_cmd().args(&args).current_dir(cwd).output().await?;
-
-    let diff_text = if out.stdout.len() > MAX_GIT_DIFF_BYTES {
-        let mut cut = MAX_GIT_DIFF_BYTES;
-        while cut > 0 && (out.stdout[cut] & 0b1100_0000) == 0b1000_0000 {
-            cut -= 1;
-        }
-        let mut s = String::from_utf8_lossy(&out.stdout[..cut]).to_string();
-        s.push_str("\n... [diff truncated at 4 MiB] ...\n");
-        s
-    } else {
-        String::from_utf8_lossy(&out.stdout).to_string()
-    };
+    let (stdout_bytes, truncated) = run_git_diff_bounded(cwd, &args, max_bytes, timeout).await?;
+    let diff_text = format_bounded_diff_bytes(&stdout_bytes, truncated);
     if !diff_text.trim().is_empty() || staged {
         return Ok(diff_text);
     }
@@ -3903,5 +3982,63 @@ mod tests {
         assert_eq!(chunk1.next_offset_bytes, chunk0.next_offset_bytes);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn compute_git_diff_with_limit_streams_and_truncates_large_diffs() {
+        let dir = std::env::temp_dir().join(format!("orbit_bounded_diff_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@orbit.local"]);
+        run_git(&["config", "user.name", "Orbit Test"]);
+
+        std::fs::write(dir.join("big.txt"), "initial line\n").expect("write initial");
+        run_git(&["add", "--", "big.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Write ~200 KiB of diff lines and verify streaming cap at 4 KiB truncates cleanly.
+        let mut big_body = String::with_capacity(200 * 1024);
+        for i in 0..4000 {
+            big_body.push_str(&format!(
+                "line_{i:04}_abcdefghijklmnopqrstuvwxyz_0123456789\n"
+            ));
+        }
+        std::fs::write(dir.join("big.txt"), &big_body).expect("write big update");
+
+        let diff = compute_git_diff_with_limit(
+            &dir,
+            Some("big.txt"),
+            false,
+            4096,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("bounded diff");
+
+        assert!(
+            diff.contains("[diff truncated"),
+            "expected truncation marker in bounded diff"
+        );
+        assert!(
+            diff.len() <= 4096 + 128,
+            "bounded diff exceeded limit + marker: {} bytes",
+            diff.len()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

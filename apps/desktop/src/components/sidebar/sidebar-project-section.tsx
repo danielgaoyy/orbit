@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlarmClock,
   AlertTriangle,
@@ -29,7 +29,11 @@ import {
   resolveEffectiveSessionTitle,
   resolveWorkspaceDirectoryModel,
 } from "@/lib/workspace-navigation";
-import { WorkspaceSessionDirectoryContent } from "@/components/layout/workspace-session-directory";
+const LazyWorkspaceSessionDirectoryContent = lazy(() =>
+  import("@/components/layout/workspace-session-directory").then((m) => ({
+    default: m.WorkspaceSessionDirectoryContent,
+  })),
+);
 import { SidebarConversationRow } from "@/components/sidebar/sidebar-conversation-row";
 import {
   MAX_VISIBLE_CONVERSATIONS_PER_PROJECT,
@@ -513,15 +517,19 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
                   onPointerLeave={scheduleHoverClose}
                   className="floating-surface border-border-default w-[336px] overflow-hidden rounded-xl border p-0"
                 >
-                  <WorkspaceSessionDirectoryContent
-                    model={directoryModel}
-                    compact
-                    open={peekOpen}
-                    onClose={() => {
-                      clearHoverTimers();
-                      setPeekOpen(false);
-                    }}
-                  />
+                  {peekOpen && (
+                    <Suspense fallback={null}>
+                      <LazyWorkspaceSessionDirectoryContent
+                        model={directoryModel}
+                        compact
+                        open={peekOpen}
+                        onClose={() => {
+                          clearHoverTimers();
+                          setPeekOpen(false);
+                        }}
+                      />
+                    </Suspense>
+                  )}
                 </PopoverContent>
               </Popover>
             )}

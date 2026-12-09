@@ -1,9 +1,10 @@
-import { memo, useSyncExternalStore } from "react";
+import { memo } from "react";
 import { AlarmClock, FolderPlus, GitBranch } from "lucide-react";
 import {
   type AgentCardView,
   type HostCardView,
 } from "@/lib/orbit-ipc";
+import { useSidebarRelativeClock } from "@/lib/live-clock";
 import { resolveSessionSignal } from "@/lib/workspace-navigation";
 import { useI18n } from "@/lib/i18n";
 import { isLocalHostCard } from "@/lib/projects";
@@ -18,6 +19,8 @@ import {
 } from "@/components/ui/overlays";
 import { HostStatusIndicator } from "@/components/ui/status-indicator";
 import { orbitActions } from "@/state/orbit-store";
+
+export { useSidebarRelativeClock };
 
 export function formatCompactRelativeTime(rfc3339: string, nowMs: number): string {
   const ts = Date.parse(rfc3339);
@@ -36,64 +39,6 @@ export function formatCompactRelativeTime(rfc3339: string, nowMs: number): strin
   if (days < 365) return `${Math.max(1, months)}mo`;
   const years = Math.max(1, Math.floor(days / 365));
   return `${years}y`;
-}
-
-// Shared singleton 30s relative clock so individual timestamp spans update without
-// triggering full-sidebar React reconciliation every 30 seconds.
-let sharedClockNowMs = Date.now();
-const clockListeners = new Set<() => void>();
-let clockIntervalId: number | null = null;
-let clockVisibilityAttached = false;
-
-function tickRelativeClock(): void {
-  if (typeof document !== "undefined" && document.hidden) return;
-  sharedClockNowMs = Date.now();
-  for (const listener of clockListeners) {
-    listener();
-  }
-}
-
-function handleVisibilityChange(): void {
-  if (typeof document !== "undefined" && !document.hidden) {
-    tickRelativeClock();
-  }
-}
-
-function subscribeRelativeClock(listener: () => void): () => void {
-  clockListeners.add(listener);
-  if (clockIntervalId === null && typeof window !== "undefined") {
-    sharedClockNowMs = Date.now();
-    clockIntervalId = window.setInterval(tickRelativeClock, 30_000);
-    if (!clockVisibilityAttached && typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", handleVisibilityChange);
-      clockVisibilityAttached = true;
-    }
-  }
-  return () => {
-    clockListeners.delete(listener);
-    if (clockListeners.size === 0 && clockIntervalId !== null && typeof window !== "undefined") {
-      window.clearInterval(clockIntervalId);
-      clockIntervalId = null;
-      if (clockVisibilityAttached && typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", handleVisibilityChange);
-        clockVisibilityAttached = false;
-      }
-    }
-  };
-}
-
-function getRelativeClockSnapshot(): number {
-  return sharedClockNowMs;
-}
-
-const noopSubscribe = () => () => {};
-
-export function useSidebarRelativeClock(enabled: boolean): number {
-  return useSyncExternalStore(
-    enabled ? subscribeRelativeClock : noopSubscribe,
-    getRelativeClockSnapshot,
-    getRelativeClockSnapshot,
-  );
 }
 
 export const SidebarRelativeTime = memo(function SidebarRelativeTime({

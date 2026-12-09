@@ -14,12 +14,16 @@ import {
 } from "lucide-react";
 import {
   SettingCard,
-  SettingGroupLabel,
   SettingDrawer,
+  SettingDrawerFooter,
+  SettingErrorBanner,
+  SettingGroupLabel,
   SettingResourceRow,
   SettingSelect,
+  SettingStatusCard,
   type SettingSelectOption,
   ToggleSwitch,
+  errorMessage,
   useHostIsOnline,
 } from "@/components/settings/settings-primitives";
 import { Button } from "@/components/ui/button";
@@ -621,69 +625,44 @@ function HookEditorDrawer({
           />
         </Field>
 
-        {error && (
-          <div className="rounded-lg border border-signal-danger-border bg-signal-danger-bg px-3 py-2 text-[13px] text-signal-danger">
-            {error}
-          </div>
-        )}
+        <SettingErrorBanner message={error} />
 
-        <div className="border-border-subtle/70 mt-1 flex items-center justify-between gap-2 border-t pt-3">
-          <div>
-            {editing && !confirmDelete && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={busy}
-                onClick={() => setConfirmDelete(true)}
-                className="text-ink-muted hover:text-signal-danger"
-              >
-                <Trash2 className="h-[13px] w-[13px]" />
-                {t("common.delete")}
-              </Button>
-            )}
-            {editing && confirmDelete && (
-              <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="xs"
-                  disabled={busy}
-                  onClick={() => void handleDelete()}
-                >
-                  {deleting && (
-                    <Loader2 className="h-[12px] w-[12px] animate-spin" />
-                  )}
-                  {t("common.delete")}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={busy}
-                  onClick={() => setConfirmDelete(false)}
-                >
-                  {t("common.cancel")}
-                </Button>
+        <div className="border-border-subtle/70 mt-1 border-t pt-3">
+          <SettingDrawerFooter
+            saving={saving}
+            busy={busy}
+            canSubmit={canSubmit}
+            submitLabel={editing ? t("common.save") : t("hooks.addHook")}
+            onCancel={onClose}
+            left={
+              <div>
+                {editing && !confirmDelete && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => setConfirmDelete(true)}
+                    className="text-ink-muted hover:text-signal-danger"
+                  >
+                    <Trash2 className="h-[13px] w-[13px]" />
+                    {t("common.delete")}
+                  </Button>
+                )}
+                {editing && confirmDelete && (
+                  <div className="flex items-center gap-2">
+                    <Button type="button" variant="destructive" size="xs" disabled={busy} onClick={() => void handleDelete()}>
+                      {deleting && <Loader2 className="h-[12px] w-[12px] animate-spin" />}
+                      {t("common.delete")}
+                    </Button>
+                    <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => setConfirmDelete(false)}>
+                      {t("common.cancel")}
+                    </Button>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              onClick={onClose}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button type="submit" size="sm" disabled={busy || !canSubmit}>
-              {saving && <Loader2 className="h-[12px] w-[12px] animate-spin" />}
-              {editing ? t("common.save") : t("hooks.addHook")}
-            </Button>
-          </div>
+            }
+          />
         </div>
       </form>
     </SettingDrawer>
@@ -775,7 +754,7 @@ export const HostHooksSection = memo(function HostHooksSection({
         enabled: next,
       });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setActionError(errorMessage(err));
     } finally {
       setTogglingId(null);
     }
@@ -796,7 +775,7 @@ export const HostHooksSection = memo(function HostHooksSection({
       );
       setRunsExpanded(true);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setActionError(errorMessage(err));
     } finally {
       setTestingId(null);
     }
@@ -809,7 +788,7 @@ export const HostHooksSection = memo(function HostHooksSection({
     try {
       await orbitActions.setProjectHooksTrust(hostId, effectiveCwd, trusted);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setActionError(errorMessage(err));
     } finally {
       setTrustBusy(false);
     }
@@ -846,11 +825,7 @@ export const HostHooksSection = memo(function HostHooksSection({
       </SettingGroupLabel>
 
       {!isOnline ? (
-        <SettingCard>
-          <div className="text-ink-muted px-4 py-6 text-center text-[13px]">
-            {t("hooks.offline")}
-          </div>
-        </SettingCard>
+        <SettingStatusCard message={t("hooks.offline")} />
       ) : (
         <>
           {/* Project Trust Banner */}
@@ -900,26 +875,13 @@ export const HostHooksSection = memo(function HostHooksSection({
               </div>
             )}
 
-          {(actionError || (entry?.status === "error" && entry.error)) && (
-            <div className="rounded-lg border border-signal-danger-border bg-signal-danger-bg px-3 py-2 text-[13px] text-signal-danger">
-              {actionError ?? entry?.error}
-            </div>
-          )}
+          <SettingErrorBanner message={actionError ?? (entry?.status === "error" ? entry.error : null)} />
 
           {/* Event-Grouped Hook List */}
           {isLoading && hooks.length === 0 ? (
-            <SettingCard>
-              <div className="text-ink-muted flex items-center justify-center gap-2 px-4 py-8 text-[13px]">
-                <Loader2 className="h-[14px] w-[14px] animate-spin" />
-                <span>{t("hooks.loading")}</span>
-              </div>
-            </SettingCard>
+            <SettingStatusCard loading loadingLabel={t("hooks.loading")} className="py-8" />
           ) : groupedByEvent.length === 0 ? (
-            <SettingCard>
-              <div className="flex flex-col items-center gap-2 px-4 py-8 text-center">
-                <p className="text-ink-muted text-[13px]">{t("hooks.empty")}</p>
-              </div>
-            </SettingCard>
+            <SettingStatusCard message={t("hooks.empty")} className="py-8" />
           ) : (
             <div className="space-y-6">
               {groupedByEvent.map(({ event, rules }) => (

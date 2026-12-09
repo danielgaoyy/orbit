@@ -1,4 +1,4 @@
-use super::{OhosCoreFacade, block_on_core_rpc, parse_effort_opt, parse_mode_str};
+use super::{OhosCoreFacade, parse_effort_opt, parse_mode_str};
 use crate::dto::OhosUpdateAgentPayload;
 use orbit_client_core::app_core::TimelineItemView;
 use orbit_client_core::contract::{
@@ -434,7 +434,8 @@ impl OhosCoreFacade {
     }
 
     pub fn compact_agent_context_json(&self, host_id: &str, agent_id: &str) -> Result<(), String> {
-        block_on_core_rpc(self.inner.compact_agent_context(host_id, agent_id))
+        self.inner
+            .run_mobile_rpc(self.inner.compact_agent_context(host_id, agent_id))
     }
 
     pub fn get_context_occupancy_json(
@@ -442,8 +443,9 @@ impl OhosCoreFacade {
         host_id: &str,
         agent_id: &str,
     ) -> Result<String, String> {
-        let breakdown =
-            block_on_core_rpc(self.inner.get_context_occupancy_on_host(host_id, agent_id))?;
+        let breakdown = self
+            .inner
+            .run_mobile_rpc(self.inner.get_context_occupancy_on_host(host_id, agent_id))?;
         serde_json::to_string(&breakdown).map_err(|e| e.to_string())
     }
 
@@ -453,7 +455,7 @@ impl OhosCoreFacade {
         agent_id: &str,
         to_seq: u64,
     ) -> Result<String, String> {
-        let preview = block_on_core_rpc(
+        let preview = self.inner.run_mobile_rpc(
             self.inner
                 .preview_rewind_agent_on_host(host_id, agent_id, to_seq),
         )?;

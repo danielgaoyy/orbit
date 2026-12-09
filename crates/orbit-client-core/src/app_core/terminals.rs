@@ -1,0 +1,551 @@
+//! Multi-slot VT100 terminal screen views, binary streams, input, resize, and attach lifecycle.
+
+use super::*;
+
+impl OrbitAppCore {
+    pub fn terminal_screen(&self, host_id: &str) -> Option<TerminalScreenView> {
+        let guard = self.hosts.read().ok()?;
+        let state = guard.get(host_id)?;
+        if state.terminals.is_empty() && state.active_terminal_id.is_none() {
+            return None;
+        }
+        let slot = state.active_terminal_slot;
+        Some(
+            state
+                .terminal_emulators
+                .get(&slot)
+                .map(TerminalGridEmulator::snapshot)
+                .unwrap_or_else(|| TerminalGridEmulator::new(100, 30).snapshot()),
+        )
+    }
+
+    pub fn terminal_scrollback(&self, host_id: &str) -> Vec<String> {
+        let Ok(guard) = self.hosts.read() else {
+            return Vec::new();
+        };
+        let Some(state) = guard.get(host_id) else {
+            return Vec::new();
+        };
+        if state.terminals.is_empty() && state.active_terminal_id.is_none() {
+            return Vec::new();
+        }
+        let slot = state.active_terminal_slot;
+        state
+            .terminal_emulators
+            .get(&slot)
+            .map(|emu| emu.scrollback_lines().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn terminal_screen_slot(&self, host_id: &str, slot: u8) -> Option<TerminalScreenView> {
+        let guard = self.hosts.read().ok()?;
+        let state = guard.get(host_id)?;
+        Some(
+            state
+                .terminal_emulators
+                .get(&slot.max(1))
+                .map(TerminalGridEmulator::snapshot)
+                .unwrap_or_else(|| TerminalGridEmulator::new(100, 30).snapshot()),
+        )
+    }
+
+    pub fn terminal_screen_delta_slot(
+        &self,
+        host_id: &str,
+        slot: u8,
+        since_revision: u64,
+    ) -> Option<TerminalScreenDeltaView> {
+        let mut guard = self.hosts.write().ok()?;
+        let state = guard.get_mut(host_id)?;
+        let normalized_slot = slot.max(1);
+        let emu = state.emulator_slot_mut(normalized_slot);
+        Some(emu.snapshot_with_delta_for_slot(normalized_slot, since_revision))
+    }
+
+    pub fn start_terminal(self: &Arc<Self>, host_id: &str, cwd: &str, cols: u16, rows: u16) {
+        let request_id = Uuid::new_v4();
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            let slot = h.active_terminal_slot.max(1);
+            let emu = h.emulator_slot_mut(slot);
+            emu.clear();
+            emu.resize(cols, rows);
+            h.begin_pending_slot_create(slot, request_id, false);
+        }
+        self.dispatch_wire_queued(
+            host_id,
+            WireMessage::CreateTerminal {
+                request_id,
+                cwd: cwd.to_string(),
+                title: Some("Orbit PTY".to_string()),
+                cols,
+                rows,
+                slot: None,
+            },
+        );
+    }
+
+    /// Start a new PTY terminal explicitly bound to `slot` (`1..=250`), without mutating or
+    /// depending on host-global `active_terminal_slot`.
+    pub fn start_terminal_slot(
+        self: &Arc<Self>,
+        host_id: &str,
+        cwd: &str,
+        cols: u16,
+        rows: u16,
+        slot: u8,
+    ) {
+        let normalized_slot = slot.clamp(1, 250);
+        let request_id = Uuid::new_v4();
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            let emu = h.emulator_slot_mut(normalized_slot);
+            emu.clear();
+            emu.resize(cols, rows);
+            h.begin_pending_slot_create(normalized_slot, request_id, true);
+        }
+        self.dispatch_wire_queued(
+            host_id,
+            WireMessage::CreateTerminal {
+                request_id,
+                cwd: cwd.to_string(),
+                title: Some("Orbit PTY".to_string()),
+                cols,
+                rows,
+                slot: Some(normalized_slot),
+            },
+        );
+    }
+
+    pub fn attach_terminal(self: &Arc<Self>, host_id: &str, terminal_id: &str, slot: u8) {
+        let slot = slot.max(1);
+        let request_id = Uuid::new_v4();
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            let prev_id = h.slot_terminal_ids.get(&slot).map(String::as_str);
+            if prev_id != Some(terminal_id) {
+                h.emulator_slot_mut(slot).clear();
+                h.pending_slot_frames.remove(&slot);
+            }
+            h.begin_pending_slot_attach(slot, request_id, terminal_id.to_string(), false);
+            h.slot_terminal_ids.insert(slot, terminal_id.to_string());
+            h.slot_confirmed_gen.remove(&slot);
+            if h.session.is_some() {
+                h.slot_attach_dispatched_gen.insert(slot, h.session_gen);
+            }
+            h.active_terminal_id = Some(terminal_id.to_string());
+            h.active_terminal_slot = slot;
+        }
+        self.dispatch_wire_queued(
+            host_id,
+            WireMessage::AttachTerminal {
+                request_id,
+                terminal_id: terminal_id.to_string(),
+                slot,
+            },
+        );
+    }
+
+    /// Subscribe to a dedicated low-latency binary PTY byte stream for `(host_id, terminal_id)`.
+    pub fn subscribe_terminal_binary(
+        &self,
+        host_id: &str,
+        terminal_id: &str,
+    ) -> TerminalBinaryReceiver {
+        self.subscribe_terminal_binary_with_slot(host_id, terminal_id, None)
+    }
+
+    /// Subscribe to a dedicated binary PTY stream with an optional fallback wire slot when
+    /// `terminal_id` is empty. Atomically seeds any buffered raw scrollback history before live
+    /// bytes so late mounts and detached windows never miss output or observe duplicates.
+    pub fn subscribe_terminal_binary_with_slot(
+        &self,
+        host_id: &str,
+        terminal_id: &str,
+        slot_fallback: Option<u8>,
+    ) -> TerminalBinaryReceiver {
+        let seq = self.terminal_binary_sub_seq.fetch_add(1, Ordering::Relaxed);
+        let subscription_id = format!("term-bin-{seq}");
+        let trimmed_tid = terminal_id.trim().to_string();
+        let norm_slot = slot_fallback.map(|s| s.max(1));
+
+        // Strict lock order: `hosts` -> `terminal_binary_subscribers` to prevent gaps or races
+        // between history replay and incoming live PTY frames.
+        let hosts_guard = self.hosts.read().ok();
+        let replay = hosts_guard
+            .as_ref()
+            .and_then(|g| g.get(host_id))
+            .and_then(|h| {
+                if !trimmed_tid.is_empty() {
+                    h.terminal_raw_history.get(&trimmed_tid).cloned()
+                } else if let Some(slot) = norm_slot {
+                    if h.suppressed_legacy_temp_slots.contains_key(&slot) {
+                        None
+                    } else {
+                        h.slot_terminal_ids
+                            .get(&slot)
+                            .and_then(|tid| h.terminal_raw_history.get(tid))
+                            .or_else(|| h.pending_slot_raw_history.get(&slot))
+                            .cloned()
+                    }
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+
+        let queue = Arc::new(TerminalBinaryQueue::new(replay));
+        if let Ok(mut subs) = self.terminal_binary_subscribers.lock() {
+            subs.retain(|s| !s.queue.is_closed());
+            subs.push(TerminalBinarySubscriberEntry {
+                subscription_id: subscription_id.clone(),
+                host_id: host_id.to_string(),
+                terminal_id: trimmed_tid,
+                slot_fallback: norm_slot,
+                queue: Arc::clone(&queue),
+            });
+        }
+        drop(hosts_guard);
+
+        TerminalBinaryReceiver {
+            subscription_id,
+            queue,
+        }
+    }
+
+    /// Unsubscribe and immediately close a binary PTY stream by `subscription_id`.
+    pub fn unsubscribe_terminal_binary(&self, subscription_id: &str) -> bool {
+        let mut removed = false;
+        if let Ok(mut subs) = self.terminal_binary_subscribers.lock() {
+            subs.retain(|sub| {
+                if sub.subscription_id == subscription_id {
+                    sub.queue.close();
+                    removed = true;
+                    false
+                } else {
+                    !sub.queue.is_closed()
+                }
+            });
+        }
+        removed
+    }
+
+    /// Count active (non-closed) binary PTY subscribers.
+    pub fn active_terminal_binary_subscriber_count(&self) -> usize {
+        self.terminal_binary_subscribers
+            .lock()
+            .map(|mut subs| {
+                subs.retain(|s| !s.queue.is_closed());
+                subs.len()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Collect all live terminal bindings (existing slots + active binary PTY subscribers) that
+    /// must be reattached after a host reconnects on a fresh `conn_gen`.
+    /// Must be invoked while `self.hosts` write lock is held (maintains `hosts -> subscribers` order).
+    pub(super) fn collect_reconnect_terminal_attaches(
+        &self,
+        host_id: &str,
+        h: &mut HostMemoryState,
+        conn_gen: u64,
+        outbox: &[WireMessage],
+    ) -> Vec<(Uuid, u8, String)> {
+        let mut already_queued: HashSet<(u8, String)> = HashSet::new();
+        for msg in outbox {
+            if let WireMessage::AttachTerminal {
+                terminal_id, slot, ..
+            } = msg
+            {
+                let norm_slot = (*slot).max(1);
+                already_queued.insert((norm_slot, terminal_id.clone()));
+                h.slot_attach_dispatched_gen.insert(norm_slot, conn_gen);
+            }
+        }
+
+        // Gather active binary subscriber terminal IDs for this host
+        let active_sub_tids: Vec<String> = self
+            .terminal_binary_subscribers
+            .lock()
+            .map(|mut subs| {
+                subs.retain(|s| !s.queue.is_closed());
+                subs.iter()
+                    .filter(|s| s.host_id == host_id && !s.terminal_id.is_empty())
+                    .map(|s| s.terminal_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Ensure every active binary subscriber has a bound slot
+        for tid in active_sub_tids {
+            let already_mapped = h
+                .slot_terminal_ids
+                .values()
+                .any(|mapped| mapped.as_str() == tid.as_str());
+            if !already_mapped {
+                let slot = (1u8..=250u8)
+                    .find(|s| !h.slot_terminal_ids.contains_key(s))
+                    .unwrap_or(1u8);
+                h.slot_terminal_ids.insert(slot, tid);
+            }
+        }
+
+        let mut attaches: Vec<(Uuid, u8, String)> = Vec::new();
+        let bound: Vec<(u8, String)> = h
+            .slot_terminal_ids
+            .iter()
+            .map(|(&slot, tid)| (slot.max(1), tid.clone()))
+            .collect();
+        for (slot, tid) in bound {
+            if already_queued.contains(&(slot, tid.clone()))
+                || h.pending_slot_create_by_slot.contains_key(&slot)
+            {
+                continue;
+            }
+            let req_id = Uuid::new_v4();
+            h.slot_attach_dispatched_gen.insert(slot, conn_gen);
+            h.begin_pending_slot_attach(slot, req_id, tid.clone(), true);
+            attaches.push((req_id, slot, tid));
+        }
+        attaches
+    }
+
+    /// Ensure `terminal_id` is bound to a wire slot on `host_id` for the current `session_gen`
+    /// without disturbing the main window's active terminal slot if already mapped.
+    pub fn ensure_terminal_attached(
+        self: &Arc<Self>,
+        host_id: &str,
+        terminal_id: &str,
+    ) -> Option<u8> {
+        let tid = terminal_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        let mut attach_req: Option<(Uuid, u8)> = None;
+        let resolved_slot = {
+            let Ok(mut guard) = self.hosts.write() else {
+                return None;
+            };
+            let h = guard.get_mut(host_id)?;
+            if let Some((&existing_slot, _)) = h
+                .slot_terminal_ids
+                .iter()
+                .find(|(_, mapped_tid)| mapped_tid.as_str() == tid)
+            {
+                let attached_for_live_gen = h.session.is_some()
+                    && h.slot_attach_dispatched_gen.get(&existing_slot) == Some(&h.session_gen);
+                if !attached_for_live_gen {
+                    let req_id = Uuid::new_v4();
+                    h.slot_confirmed_gen.remove(&existing_slot);
+                    if h.session.is_some() {
+                        h.slot_attach_dispatched_gen
+                            .insert(existing_slot, h.session_gen);
+                    }
+                    h.begin_pending_slot_attach(existing_slot, req_id, tid.to_string(), true);
+                    attach_req = Some((req_id, existing_slot));
+                }
+                existing_slot
+            } else {
+                let slot = (1u8..=250u8)
+                    .find(|s| {
+                        !h.slot_terminal_ids.contains_key(s)
+                            && !h.suppressed_legacy_temp_slots.contains_key(s)
+                    })
+                    .or_else(|| (1u8..=250u8).find(|s| !h.slot_terminal_ids.contains_key(s)))
+                    .unwrap_or(1u8);
+                let req_id = Uuid::new_v4();
+                h.emulator_slot_mut(slot).clear();
+                h.pending_slot_frames.remove(&slot);
+                h.slot_confirmed_gen.remove(&slot);
+                h.begin_pending_slot_attach(slot, req_id, tid.to_string(), true);
+                h.slot_terminal_ids.insert(slot, tid.to_string());
+                if h.session.is_some() {
+                    h.slot_attach_dispatched_gen.insert(slot, h.session_gen);
+                }
+                attach_req = Some((req_id, slot));
+                slot
+            }
+        };
+        if let Some((request_id, slot)) = attach_req {
+            self.dispatch_wire_queued(
+                host_id,
+                WireMessage::AttachTerminal {
+                    request_id,
+                    terminal_id: tid.to_string(),
+                    slot,
+                },
+            );
+        }
+        Some(resolved_slot)
+    }
+
+    pub fn kill_terminal(self: &Arc<Self>, host_id: &str, terminal_id: &str) {
+        let _ = self.store.delete_terminal(terminal_id);
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            h.terminals.retain(|t| t.terminal_id != terminal_id);
+            h.terminal_raw_history.remove(terminal_id);
+            let removed_slots: Vec<u8> = h
+                .slot_terminal_ids
+                .iter()
+                .filter_map(|(&slot, mapped_tid)| (mapped_tid == terminal_id).then_some(slot))
+                .collect();
+            for slot in removed_slots {
+                h.cancel_pending_slot_create(slot);
+                h.slot_terminal_ids.remove(&slot);
+                h.slot_attach_dispatched_gen.remove(&slot);
+                h.slot_confirmed_gen.remove(&slot);
+                h.pending_slot_frames.remove(&slot);
+                if let Some(emu) = h.terminal_emulators.get_mut(&slot) {
+                    emu.clear();
+                }
+            }
+            if h.terminals.is_empty()
+                && let Some(emu) = h.terminal_emulators.get_mut(&h.active_terminal_slot)
+            {
+                emu.clear();
+            }
+            if h.active_terminal_id.as_deref() == Some(terminal_id) {
+                h.active_terminal_id = h.terminals.first().map(|t| t.terminal_id.clone());
+            }
+            if let Ok(mut subs) = self.terminal_binary_subscribers.lock() {
+                subs.retain(|sub| {
+                    if sub.host_id == host_id && sub.terminal_id == terminal_id {
+                        sub.queue.close();
+                        false
+                    } else {
+                        !sub.queue.is_closed()
+                    }
+                });
+            }
+        }
+        self.dispatch_wire_queued(
+            host_id,
+            WireMessage::KillTerminal {
+                request_id: Uuid::new_v4(),
+                terminal_id: terminal_id.to_string(),
+            },
+        );
+        self.emit(|revision| CoreNotification::HostChanged {
+            revision,
+            host_id: host_id.to_string(),
+        });
+    }
+
+    /// Sends a terminal binary frame immediately when `slot` is confirmed attached on the active
+    /// `session_gen`, or queues it in strict FIFO order on `pending_slot_frames[slot]` until
+    /// `WireMessage::TerminalAttached` confirms the daemon has bound the slot.
+    pub(super) fn enqueue_or_send_terminal_frame(
+        &self,
+        host_id: &str,
+        slot: u8,
+        frame: TerminalBinaryFrame,
+    ) {
+        let slot = slot.max(1);
+        let mut send_now: Option<(HostSessionHandle, TerminalBinaryFrame)> = None;
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            if h.suppressed_legacy_temp_slots.contains_key(&slot) {
+                // R4-P0: Reject all input and resize frames targeting an unclaimed
+                // legacy-daemon temporary slot so nothing leaks into the rebound PTY.
+                return;
+            }
+            if let TerminalBinaryFrame::Resize { cols, rows, .. } = frame {
+                h.emulator_slot_mut(slot).resize(cols, rows);
+            }
+            let has_pending_create = h.pending_slot_create_by_slot.contains_key(&slot);
+            let slot_blocked = h.blocked_terminal_slots.contains(&slot);
+            let slot_confirmed = !has_pending_create
+                && !slot_blocked
+                && h.slot_confirmed_gen.get(&slot) == Some(&h.session_gen);
+            if slot_confirmed && let Some(handle) = h.session.clone() {
+                send_now = Some((handle, frame));
+            } else if has_pending_create || h.slot_terminal_ids.contains_key(&slot) {
+                let q = h.pending_slot_frames.entry(slot).or_default();
+                push_pending_slot_frame(q, frame);
+            } else if slot_blocked {
+                // Previous `CreateTerminal` replacement failed on this slot; refuse to leak
+                // keystrokes into the previously bound PTY until a new attach/create succeeds.
+            } else if let Some(handle) = h.session.clone() {
+                // Legacy slot-only call with no tracked terminal_id binding
+                send_now = Some((handle, frame));
+            }
+        }
+        if let Some((handle, frame)) = send_now {
+            self.runtime.spawn(async move {
+                let _ = handle.send_terminal(frame).await;
+            });
+        }
+    }
+
+    pub fn send_terminal_input(&self, host_id: &str, input_bytes: Vec<u8>) {
+        let slot = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.active_terminal_slot));
+        if let Some(s) = slot {
+            self.send_terminal_input_slot(host_id, s, input_bytes);
+        }
+    }
+
+    pub fn send_terminal_input_by_id(
+        self: &Arc<Self>,
+        host_id: &str,
+        terminal_id: &str,
+        input_bytes: Vec<u8>,
+    ) {
+        if let Some(slot) = self.ensure_terminal_attached(host_id, terminal_id) {
+            self.send_terminal_input_slot(host_id, slot, input_bytes);
+        }
+    }
+
+    pub fn send_terminal_input_slot(&self, host_id: &str, slot: u8, input_bytes: Vec<u8>) {
+        let slot = slot.max(1);
+        self.enqueue_or_send_terminal_frame(
+            host_id,
+            slot,
+            TerminalBinaryFrame::Input {
+                slot,
+                data: input_bytes,
+            },
+        );
+    }
+
+    pub fn resize_terminal(&self, host_id: &str, cols: u16, rows: u16) {
+        let slot = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.active_terminal_slot));
+        if let Some(s) = slot {
+            self.resize_terminal_slot(host_id, s, cols, rows);
+        }
+    }
+
+    pub fn resize_terminal_by_id(
+        self: &Arc<Self>,
+        host_id: &str,
+        terminal_id: &str,
+        cols: u16,
+        rows: u16,
+    ) {
+        if let Some(slot) = self.ensure_terminal_attached(host_id, terminal_id) {
+            self.resize_terminal_slot(host_id, slot, cols, rows);
+        }
+    }
+
+    pub fn resize_terminal_slot(&self, host_id: &str, slot: u8, cols: u16, rows: u16) {
+        let slot = slot.max(1);
+        self.enqueue_or_send_terminal_frame(
+            host_id,
+            slot,
+            TerminalBinaryFrame::Resize { slot, cols, rows },
+        );
+    }
+}

@@ -1,12 +1,17 @@
-import { memo, useCallback, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { useI18n } from "@/lib/i18n";
 import { type ProviderKind, orbitIpc } from "@/lib/orbit-ipc";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
-import { QaVerdictCard } from "./qa-verdict-card";
-import { QuotaFailoverStrip } from "./quota-failover-strip";
+
+const QaVerdictCard = lazy(() =>
+  import("./qa-verdict-card").then((m) => ({ default: m.QaVerdictCard })),
+);
+const QuotaFailoverStrip = lazy(() =>
+  import("./quota-failover-strip").then((m) => ({ default: m.QuotaFailoverStrip })),
+);
 
 export interface StageQaFailoverDockProps {
   hostId: string | null | undefined;
@@ -67,22 +72,26 @@ export const StageQaFailoverDock = memo(function StageQaFailoverDock({
   return (
     <>
       {activeFailover && (
-        <QuotaFailoverStrip
-          hostId={hostId}
-          agentId={agentId}
-          failover={activeFailover}
-          slotCountForProvider={providerSlotCount}
-          compact={compact}
-        />
+        <Suspense fallback={null}>
+          <QuotaFailoverStrip
+            hostId={hostId}
+            agentId={agentId}
+            failover={activeFailover}
+            slotCountForProvider={providerSlotCount}
+            compact={compact}
+          />
+        </Suspense>
       )}
       {qaVerdict && (
-        <QaVerdictCard
-          hostId={hostId}
-          agentId={agentId}
-          cwd={cwd}
-          verdict={qaVerdict}
-          compact={compact}
-        />
+        <Suspense fallback={null}>
+          <QaVerdictCard
+            hostId={hostId}
+            agentId={agentId}
+            cwd={cwd}
+            verdict={qaVerdict}
+            compact={compact}
+          />
+        </Suspense>
       )}
       {shouldShowButton && (
         <div className={compact ? "flex justify-end px-3 pb-2" : "flex justify-end px-[24px] pb-2"}>

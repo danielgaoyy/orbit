@@ -15,10 +15,12 @@ import {
 } from "lucide-react";
 import {
   SettingCard,
+  SettingErrorBanner,
   SettingGroup,
   SettingRow,
   SettingSectionHeader,
   ToggleSwitch,
+  useCopyFeedback,
 } from "@/components/settings/settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -98,8 +100,7 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
   const [passphraseInput, setPassphraseInput] = useState("");
   const [confirmPassphraseInput, setConfirmPassphraseInput] = useState("");
   const [generatedKey, setGeneratedKey] = useState<string | null>(null);
-  const [copiedFlag, setCopiedFlag] = useState<"code" | "key" | "link" | "manual" | null>(null);
-  const copiedTimerRef = useRef<number | null>(null);
+  const { copiedKey: copiedFlag, copy: copyWithFeedback } = useCopyFeedback<"code" | "key" | "link" | "manual">(1800);
   const [manualCodeCopiedFor, setManualCodeCopiedFor] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<"github" | "link" | "unlock" | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -125,14 +126,6 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
 
   useEffect(() => {
     void orbitActions.refreshCloudSyncStatus();
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
-    };
   }, []);
 
   useEffect(() => {
@@ -224,26 +217,25 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
       : trimmedPass.length >= 6 && trimmedConfirm === trimmedPass;
 
   const markCopied = async (which: "code" | "key" | "link" | "manual", text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch (err) {
-      if (which === "manual") {
-        setManualDialogError(String(err));
-      } else {
-        setLocalError(String(err));
-      }
-      return false;
+    const ok = await copyWithFeedback(text, which);
+    if (!ok) {
+      const msg = "Failed to write to clipboard";
+      if (which === "manual") setManualDialogError(msg);
+      else setLocalError(msg);
     }
-    if (copiedTimerRef.current !== null) {
-      window.clearTimeout(copiedTimerRef.current);
-    }
-    setCopiedFlag(which);
-    copiedTimerRef.current = window.setTimeout(() => {
-      copiedTimerRef.current = null;
-      setCopiedFlag((cur) => (cur === which ? null : cur));
-    }, 1800);
-    return true;
+    return ok;
   };
+
+  const imeFormProps = (onEnterSubmit: () => void) => ({
+    ...ime.compositionProps,
+    onKeyDown: (e: React.KeyboardEvent<HTMLFormElement>) => {
+      if (e.key === "Enter" && ime.shouldIgnoreKeyDown(e)) e.preventDefault();
+    },
+    onSubmit: (e: React.FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      onEnterSubmit();
+    },
+  });
 
   const generateManualPassphrase = async () => {
     setManualDialogError(null);
@@ -503,14 +495,9 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
                 {needsCustomClientId ? (
                   <form
                     className="flex w-full flex-col items-start gap-3"
-                    {...ime.compositionProps}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && ime.shouldIgnoreKeyDown(e)) e.preventDefault();
-                    }}
-                    onSubmit={(e) => {
-                      e.preventDefault();
+                    {...imeFormProps(() => {
                       if (!busy && canStartGithubLogin) void handleStartDeviceLogin();
-                    }}
+                    })}
                   >
                     <Field>
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -541,25 +528,13 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
                       />
                     </Field>
                     <Button type="submit" disabled={busy || !canStartGithubLogin}>
-                      {startingGithub ? (
-                        <OrbitSpinner size={14} />
-                      ) : (
-                        <GithubMark data-icon="inline-start" />
-                      )}
+                      {startingGithub ? <OrbitSpinner size={14} /> : <GithubMark data-icon="inline-start" />}
                       {startingGithub ? t("settings.cloudSigningIn") : t("settings.signInGithub")}
                     </Button>
                   </form>
                 ) : (
-                  <Button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleStartDeviceLogin()}
-                  >
-                    {startingGithub ? (
-                      <OrbitSpinner size={14} />
-                    ) : (
-                      <GithubMark data-icon="inline-start" />
-                    )}
+                  <Button type="button" disabled={busy} onClick={() => void handleStartDeviceLogin()}>
+                    {startingGithub ? <OrbitSpinner size={14} /> : <GithubMark data-icon="inline-start" />}
                     {startingGithub ? t("settings.cloudSigningIn") : t("settings.signInGithub")}
                   </Button>
                 )}
@@ -582,14 +557,9 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
                 <CollapsibleContent>
                   <form
                     className="flex flex-col gap-3 px-4 pt-1 pb-4"
-                    {...ime.compositionProps}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && ime.shouldIgnoreKeyDown(e)) e.preventDefault();
-                    }}
-                    onSubmit={(e) => {
-                      e.preventDefault();
+                    {...imeFormProps(() => {
                       if (!busy && deviceLinkInput.trim()) void handleDeviceLinkLogin();
-                    }}
+                    })}
                   >
                     <Field>
                       <FieldDescription className="text-ink-secondary text-[12px] leading-[1.45]">
@@ -674,25 +644,21 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
       )}
 
       {displayError && (
-        <div
-          role="alert"
-          className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex flex-wrap items-start gap-2 rounded-xl border p-3 text-[13px] leading-[1.45]"
-        >
-          <span className="flex h-[1lh] shrink-0 items-center">
-            <AlertCircle className="size-[16px] shrink-0" />
-          </span>
-          <span className="min-w-0 flex-1 break-words">{displayError}</span>
-          {(state === "error" || isAuthExpiredError) && !deviceFlow && (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy || !canStartGithubLogin}
-              onClick={() => void handleStartDeviceLogin()}
-            >
-              {t("settings.signInGithub")}
-            </Button>
-          )}
-        </div>
+        <SettingErrorBanner
+          message={displayError}
+          action={
+            (state === "error" || isAuthExpiredError) && !deviceFlow ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy || !canStartGithubLogin}
+                onClick={() => void handleStartDeviceLogin()}
+              >
+                {t("settings.signInGithub")}
+              </Button>
+            ) : undefined
+          }
+        />
       )}
 
       {deviceFlow && state !== "signed_out" && (
@@ -710,14 +676,9 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
           <SettingCard>
             <form
               className="flex flex-col gap-3 p-4"
-              onSubmit={(e) => {
-                e.preventDefault();
+              {...imeFormProps(() => {
                 if (!busy && canSubmitVault) void handleUnlock();
-              }}
-              {...ime.compositionProps}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && ime.shouldIgnoreKeyDown(e)) e.preventDefault();
-              }}
+              })}
             >
               {!status.remote_vault_exists && (
                 <div className="flex flex-wrap items-center gap-2">
@@ -1052,14 +1013,9 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
 
           <form
             className="flex flex-col gap-4"
-            {...ime.compositionProps}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && ime.shouldIgnoreKeyDown(e)) e.preventDefault();
-            }}
-            onSubmit={(e) => {
-              e.preventDefault();
+            {...imeFormProps(() => {
               if (manualCanConfirm) void handleConfirmEnableManual();
-            }}
+            })}
           >
             {manualMode === "generate" ? (
               <div className="flex flex-col gap-3">
@@ -1151,15 +1107,7 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
               </FieldGroup>
             )}
 
-            {manualDialogError && (
-              <div
-                role="alert"
-                className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex items-start gap-2 rounded-xl border p-3 text-[13px] leading-[1.45]"
-              >
-                <AlertCircle className="mt-0.5 size-[15px] shrink-0" />
-                <span className="min-w-0 flex-1 break-words">{manualDialogError}</span>
-              </div>
-            )}
+            {manualDialogError && <SettingErrorBanner message={manualDialogError} />}
 
             <DialogFooter>
               <Button

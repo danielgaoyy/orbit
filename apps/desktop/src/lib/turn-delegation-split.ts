@@ -1,7 +1,11 @@
 import { DEFAULT_LOCALE, translate, type OrbitLocale } from "./i18n/index.ts";
 import {
+  basenameOfPath,
+  classifySearchTool,
   formatThoughtSummaryLabel,
   formatTimerToolLabel,
+  isFileCreateToolCall,
+  parseGenericToolName,
   parseTimerToolCall,
 } from "./timeline-coalesce.ts";
 import {
@@ -504,107 +508,6 @@ export function computeWorkChunkDurationMs(items: readonly TimelineItemView[]): 
 // Work-chunk summarizer (1:1 mirror of `crates/orbit-client-core/src/stage.rs`)
 // Formats split chunks and localized display text for groups projected by core.
 // ---------------------------------------------------------------------------
-
-function basenameOfPath(filePath: string): string {
-  if (!filePath) return "";
-  const trimmed = filePath.replace(/[/\\]+$/, "");
-  const parts = trimmed.split(/[/\\]/);
-  return parts[parts.length - 1] ?? trimmed;
-}
-
-function humanizeIdentifier(raw: string): string {
-  const clean = raw
-    .trim()
-    .replace(/[._-]+/g, " ")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!clean) return raw;
-  return clean.charAt(0).toUpperCase() + clean.slice(1).toLowerCase();
-}
-
-function formatServerTitle(rawServer: string): string {
-  const cleaned = rawServer
-    .replace(/^plugin_[^_]+_/i, "")
-    .replace(/[._-]+/g, " ")
-    .trim();
-  if (!cleaned) return rawServer;
-  return cleaned
-    .split(" ")
-    .filter(Boolean)
-    .map((part) => {
-      if (part.length <= 3 && /^(?:gh|pr|ci|db|ui|ai|os|ip)$/i.test(part)) {
-        return part.toUpperCase();
-      }
-      return part.charAt(0).toUpperCase() + part.slice(1);
-    })
-    .join(" ");
-}
-
-function parseGenericToolName(rawName: string): {
-  serverName: string | null;
-  actionLabel: string;
-  displayLabel: string;
-} {
-  const trimmed = rawName.trim();
-  if (!trimmed) {
-    return { serverName: null, actionLabel: "tool", displayLabel: "Tool" };
-  }
-  if (trimmed.startsWith("mcp__")) {
-    const parts = trimmed.slice(5).split("__").filter(Boolean);
-    if (parts.length >= 2) {
-      const serverName = formatServerTitle(parts[0]);
-      const actionLabel = humanizeIdentifier(parts.slice(1).join(" ")).toLowerCase();
-      return {
-        serverName,
-        actionLabel,
-        displayLabel: `${serverName}: ${actionLabel}`,
-      };
-    }
-  }
-  const colonIdx = trimmed.indexOf(":");
-  if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
-    const serverName = formatServerTitle(trimmed.slice(0, colonIdx));
-    const actionLabel = humanizeIdentifier(trimmed.slice(colonIdx + 1)).toLowerCase();
-    return {
-      serverName,
-      actionLabel,
-      displayLabel: `${serverName}: ${actionLabel}`,
-    };
-  }
-  const humanized = humanizeIdentifier(trimmed);
-  return {
-    serverName: null,
-    actionLabel: humanized.toLowerCase(),
-    displayLabel: humanized,
-  };
-}
-
-function classifySearchTool(query: string, summaryTitle: string): "web" | "glob" | "grep" {
-  const titleLower = summaryTitle.trim().toLowerCase();
-  const qTrim = query.trim();
-  if (/\b(?:web|internet|google|bing|url)\b/.test(titleLower) || /^https?:\/\//i.test(qTrim)) {
-    return "web";
-  }
-  if (
-    /\b(?:glob|find files|file pattern|list files)\b/.test(titleLower) ||
-    (/^\*\*?\//.test(qTrim) && !/\s/.test(qTrim))
-  ) {
-    return "glob";
-  }
-  return "grep";
-}
-
-function isFileCreateToolCall(item: ToolCallTimelineItem): boolean {
-  if (item.detail.kind !== "file_edit") return false;
-  if (/^(?:create|created|write|wrote)\b/i.test(item.summary_title.trim())) {
-    return true;
-  }
-  if (item.detail.unified_diff && /---\s+\/dev\/null/.test(item.detail.unified_diff)) {
-    return true;
-  }
-  return false;
-}
 
 function lowercaseClauseLead(clause: string): string {
   if (!clause) return "";

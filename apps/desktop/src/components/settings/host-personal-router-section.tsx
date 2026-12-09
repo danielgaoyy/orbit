@@ -8,6 +8,8 @@ import {
   SettingRow,
   SettingSelect,
   ToggleSwitch,
+  errorMessage,
+  useCopyFeedback,
 } from "./settings-primitives";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -89,7 +91,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
   const [activatingHostId, setActivatingHostId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [bridgeBundle, setBridgeBundle] = useState<HermesBridgeBundle | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const { copiedKey, copy } = useCopyFeedback<string>(1600);
   const [webhookSecretDraft, setWebhookSecretDraft] = useState("");
   const [pendingEngine, setPendingEngine] = useState<string | null>(null);
   const requestRef = useRef(0);
@@ -128,7 +130,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
       setFleetHosts(hosts);
       setPrimarySelection(primary);
     } catch (err) {
-      if (!options?.silent) setError(err instanceof Error ? err.message : String(err));
+      if (!options?.silent) setError(errorMessage(err));
     } finally {
       if (!options?.silent) setDiscovering(false);
     }
@@ -210,7 +212,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
       }
       void scanFleetHosts({ silent: true });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -262,7 +264,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
       }
       void scanFleetHosts({ silent: true });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -322,7 +324,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
       }
       void scanFleetHosts();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     } finally {
       setActivatingHostId(null);
     }
@@ -334,19 +336,11 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
       const bundle = await orbitIpc.exportHermesBridgeConfig(effectiveHostId);
       setBridgeBundle(bundle);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     }
   };
 
-  const copyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1600);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
+  const copyText = (key: string, text: string) => void copy(text, key);
 
   const engine = draft.provider === "acp" ? `acp:${draft.acp_agent_id ?? "hermes"}` : draft.provider;
   const engines = [

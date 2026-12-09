@@ -183,7 +183,7 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
     let ws_req = Uuid::new_v4();
     let _ = client_a
         .request(
-            WireMessage::CreateWorkspace {
+            WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
                 request_id: ws_req,
                 source_cwd: home_a.to_string_lossy().to_string(),
                 title: Some("ec2_user_only_repo".into()),
@@ -198,7 +198,7 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
                 is_curated: None,
                 mission_goal: None,
                 project_root: None,
-            },
+            })),
             Duration::from_secs(20),
             |w| matches!(w, WireMessage::WorkspaceCreated { request_id, .. } if *request_id == ws_req),
         )

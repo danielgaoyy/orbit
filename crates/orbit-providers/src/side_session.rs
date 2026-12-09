@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -41,6 +41,10 @@ use uuid::Uuid;
 
 use crate::acp_callbacks::{AcpCallbackHost, AcpCallbackOutcome, JSONRPC_PERMISSION_DENIED};
 use crate::acp_providers::acp_spawn_args;
+use crate::driver::{
+    configure_isolated_process_group, spawn_or_sync_terminate_live_pgid,
+    terminate_live_pgid_escalating,
+};
 use crate::side_question::validate_cli_model_name;
 
 const MAX_STDERR_BYTES: usize = 24 * 1024;
@@ -232,7 +236,7 @@ pub struct WarmSideSessionHandle {
     cmd_tx: mpsc::Sender<WorkerCommand>,
     cancel_notify: Arc<Notify>,
     alive: Arc<AtomicBool>,
-    child_pgid: Option<u32>,
+    child_pgid: Option<Arc<AtomicU32>>,
     codex_cleanup: Option<(Arc<SharedCodexSideServer>, String)>,
     cleanup_paths: Vec<PathBuf>,
     on_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -275,8 +279,8 @@ impl WarmSideSessionHandle {
         if let Some((srv, tid)) = self.codex_cleanup.take() {
             srv.unsubscribe_thread(&tid).await;
         }
-        if let Some(pgid) = self.child_pgid.take() {
-            terminate_process_group_best_effort(pgid);
+        if let Some(pgid_cell) = self.child_pgid.take() {
+            terminate_live_pgid_escalating(&pgid_cell, Duration::from_millis(150)).await;
         }
         for path in self.cleanup_paths.drain(..) {
             let _ = std::fs::remove_file(path);
@@ -291,8 +295,15 @@ impl Drop for WarmSideSessionHandle {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
         let _ = self.cmd_tx.try_send(WorkerCommand::Shutdown);
-        if let Some(pgid) = self.child_pgid.take() {
-            terminate_process_group_best_effort(pgid);
+        if let Some((srv, tid)) = self.codex_cleanup.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                srv.unsubscribe_thread(&tid).await;
+            });
+        }
+        if let Some(pgid_cell) = self.child_pgid.take() {
+            spawn_or_sync_terminate_live_pgid(pgid_cell, Duration::from_millis(150));
         }
         for path in self.cleanup_paths.drain(..) {
             let _ = std::fs::remove_file(path);
@@ -336,62 +347,9 @@ pub async fn spawn_warm_side_session(
 }
 
 // ---------------------------------------------------------------------------
-// Process group isolation & safe termination (pitfall_07 compliant)
+// Secret env stripping & bounded stderr drain
+// (Process-group isolation & `pitfall_07` termination live in `crate::driver` + `orbit_shim::process`)
 // ---------------------------------------------------------------------------
-
-fn configure_isolated_process_group(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        // CREATE_NEW_PROCESS_GROUP (0x200) | CREATE_NO_WINDOW (0x0800_0000)
-        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
-    }
-}
-
-#[cfg(unix)]
-fn build_unix_kill_pgid_args(pgid: u32, signal: &str) -> Option<[String; 4]> {
-    if pgid <= 1 {
-        return None;
-    }
-    let sig = signal.trim().trim_start_matches('-');
-    if sig.is_empty() {
-        return None;
-    }
-    Some([
-        "-s".to_string(),
-        sig.to_string(),
-        "--".to_string(),
-        format!("-{pgid}"),
-    ])
-}
-
-fn terminate_process_group_best_effort(pgid: u32) {
-    #[cfg(unix)]
-    {
-        let Some(term_args) = build_unix_kill_pgid_args(pgid, "TERM") else {
-            return;
-        };
-        for bin in ["/bin/kill", "/usr/bin/kill", "kill"] {
-            if std::process::Command::new(bin)
-                .args(&term_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok()
-            {
-                break;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pgid;
-    }
-}
 
 fn strip_orbit_secret_env(cmd: &mut Command, keep_mcp_token: bool) {
     for key in [
@@ -874,10 +832,7 @@ async fn boot_claude_side_process(
                 && let Some(ref parent_sid) = cfg.fork_from_session_id
                 && (session_id.trim().is_empty() || session_id == *parent_sid)
             {
-                if let Some(p) = pgid {
-                    terminate_process_group_best_effort(p);
-                }
-                let _ = child.kill().await;
+                let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
                 let reason = if session_id.trim().is_empty() {
                     "Claude --fork-session did not emit a forked session_id; falling back"
                 } else {
@@ -897,10 +852,7 @@ async fn boot_claude_side_process(
             })
         }
         other => {
-            if let Some(p) = pgid {
-                terminate_process_group_best_effort(p);
-            }
-            let _ = child.kill().await;
+            let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
             let err_out = stderr_task.await.unwrap_or_default();
             let base = match other {
                 Ok(Err(e)) => e,
@@ -962,7 +914,8 @@ async fn spawn_claude_warm_side_session(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(4);
     let cancel_notify = Arc::new(Notify::new());
     let alive = Arc::new(AtomicBool::new(true));
-    let pgid = proc.pgid;
+    let live_pgid = Arc::new(AtomicU32::new(proc.pgid.filter(|&p| p > 1).unwrap_or(0)));
+    let live_pgid_bg = Arc::clone(&live_pgid);
 
     let cancel_bg = Arc::clone(&cancel_notify);
     let alive_bg = Arc::clone(&alive);
@@ -1028,11 +981,8 @@ async fn spawn_claude_warm_side_session(
             }
         }
         alive_bg.store(false, Ordering::Release);
-        if let Some(p) = pgid {
-            terminate_process_group_best_effort(p);
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
+        live_pgid_bg.store(0, Ordering::Release);
         stderr_task.abort();
         drop(_keep_sandbox_alive);
     });
@@ -1042,7 +992,7 @@ async fn spawn_claude_warm_side_session(
         cmd_tx,
         cancel_notify,
         alive,
-        child_pgid: pgid,
+        child_pgid: Some(live_pgid),
         codex_cleanup: None,
         cleanup_paths: cfg.cleanup_paths,
         on_cleanup: cfg.on_cleanup,
@@ -1404,7 +1354,7 @@ pub struct SharedCodexSideServer {
     pending_rpcs: PendingRpcMap,
     active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurnState>>>,
     alive: Arc<AtomicBool>,
-    pgid: Option<u32>,
+    pgid: Arc<AtomicU32>,
     last_used: Mutex<Instant>,
     _reader_task: tokio::task::AbortHandle,
     _stderr_task: tokio::task::AbortHandle,
@@ -1510,7 +1460,7 @@ impl SharedCodexSideServer {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn shared Codex side app-server: {e}"))?;
-        let pgid = child.id();
+        let pgid = Arc::new(AtomicU32::new(child.id().filter(|&p| p > 1).unwrap_or(0)));
         let stdin = child
             .stdin
             .take()
@@ -1531,6 +1481,7 @@ impl SharedCodexSideServer {
         let pending_bg = Arc::clone(&pending_rpcs);
         let turns_bg = Arc::clone(&active_turns);
         let alive_bg = Arc::clone(&alive);
+        let pgid_bg = Arc::clone(&pgid);
 
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -1609,7 +1560,8 @@ impl SharedCodexSideServer {
             }
 
             alive_bg.store(false, Ordering::Release);
-            let _ = child.kill().await;
+            let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
+            pgid_bg.store(0, Ordering::Release);
             for (_, tx) in pending_bg.lock().await.drain() {
                 let _ = tx.send(Err("Codex side app-server disconnected".to_string()));
             }
@@ -1673,9 +1625,7 @@ impl SharedCodexSideServer {
         self.alive.store(false, Ordering::Release);
         self._reader_task.abort();
         self._stderr_task.abort();
-        if let Some(p) = self.pgid {
-            terminate_process_group_best_effort(p);
-        }
+        spawn_or_sync_terminate_live_pgid(Arc::clone(&self.pgid), Duration::from_millis(150));
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -2232,10 +2182,7 @@ async fn spawn_acp_warm_side_session(
     let init_val = match wait_acp_rpc_response(&mut stdout_lines, init_id).await {
         Ok(v) => v,
         Err(err) => {
-            if let Some(p) = pgid {
-                terminate_process_group_best_effort(p);
-            }
-            let _ = child.kill().await;
+            let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
             stderr_task.abort();
             return Err(format!("ACP side initialize failed: {err}"));
         }
@@ -2284,18 +2231,23 @@ async fn spawn_acp_warm_side_session(
                     ?other,
                     "ACP native session/fork unavailable; opening fresh side session"
                 );
-                let (sid, val) = open_fresh_acp_side_session(
+                let (sid, val) = match open_fresh_acp_side_session(
                     &mut stdin,
                     &mut stdout_lines,
                     &mut next_rpc_id,
                     &cfg.cwd,
                 )
                 .await
-                .inspect_err(|_| {
-                    if let Some(p) = pgid {
-                        terminate_process_group_best_effort(p);
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ =
+                            orbit_shim::process::terminate_child_process_group(&mut child, None)
+                                .await;
+                        stderr_task.abort();
+                        return Err(err);
                     }
-                })?;
+                };
                 let strat = if cfg.has_parent_agent {
                     SideQuestionContextStrategy::ContextSnapshot
                 } else {
@@ -2305,14 +2257,21 @@ async fn spawn_acp_warm_side_session(
             }
         }
     } else {
-        let (sid, val) =
-            open_fresh_acp_side_session(&mut stdin, &mut stdout_lines, &mut next_rpc_id, &cfg.cwd)
-                .await
-                .inspect_err(|_| {
-                    if let Some(p) = pgid {
-                        terminate_process_group_best_effort(p);
-                    }
-                })?;
+        let (sid, val) = match open_fresh_acp_side_session(
+            &mut stdin,
+            &mut stdout_lines,
+            &mut next_rpc_id,
+            &cfg.cwd,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
+                stderr_task.abort();
+                return Err(err);
+            }
+        };
         let strat = if cfg.has_parent_agent {
             SideQuestionContextStrategy::ContextSnapshot
         } else {
@@ -2381,6 +2340,8 @@ async fn spawn_acp_warm_side_session(
 
     let cancel_bg = Arc::clone(&cancel_notify);
     let alive_bg = Arc::clone(&alive);
+    let live_pgid = Arc::new(AtomicU32::new(pgid.filter(|&p| p > 1).unwrap_or(0)));
+    let live_pgid_bg = Arc::clone(&live_pgid);
     let cwd_bg = cfg.cwd.clone();
     let policy_bg = Arc::clone(&cfg.read_only_policy);
     let _keep_sandbox_alive = acp_sandbox_guard;
@@ -2452,11 +2413,8 @@ async fn spawn_acp_warm_side_session(
             }
         }
         alive_bg.store(false, Ordering::Release);
-        if let Some(p) = pgid {
-            terminate_process_group_best_effort(p);
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
+        live_pgid_bg.store(0, Ordering::Release);
         stderr_task.abort();
         drop(_keep_sandbox_alive);
     });
@@ -2466,7 +2424,7 @@ async fn spawn_acp_warm_side_session(
         cmd_tx,
         cancel_notify,
         alive,
-        child_pgid: pgid,
+        child_pgid: Some(live_pgid),
         codex_cleanup: None,
         cleanup_paths: cfg.cleanup_paths,
         on_cleanup: cfg.on_cleanup,
@@ -3043,6 +3001,8 @@ async fn spawn_pi_warm_side_session(
 
     let cancel_bg = Arc::clone(&cancel_notify);
     let alive_bg = Arc::clone(&alive);
+    let live_pgid = Arc::new(AtomicU32::new(pgid.filter(|&p| p > 1).unwrap_or(0)));
+    let live_pgid_bg = Arc::clone(&live_pgid);
     let _keep_sandbox_alive = pi_sandbox_guard;
 
     tokio::spawn(async move {
@@ -3087,11 +3047,8 @@ async fn spawn_pi_warm_side_session(
             }
         }
         alive_bg.store(false, Ordering::Release);
-        if let Some(p) = pgid {
-            terminate_process_group_best_effort(p);
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        let _ = orbit_shim::process::terminate_child_process_group(&mut child, None).await;
+        live_pgid_bg.store(0, Ordering::Release);
         stderr_task.abort();
         drop(_keep_sandbox_alive);
     });
@@ -3101,7 +3058,7 @@ async fn spawn_pi_warm_side_session(
         cmd_tx,
         cancel_notify,
         alive,
-        child_pgid: pgid,
+        child_pgid: Some(live_pgid),
         codex_cleanup: None,
         cleanup_paths: cfg.cleanup_paths,
         on_cleanup: cfg.on_cleanup,
@@ -3427,16 +3384,83 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_kill_pgid_args_always_include_option_terminator() {
-        assert_eq!(build_unix_kill_pgid_args(0, "TERM"), None);
-        assert_eq!(build_unix_kill_pgid_args(1, "TERM"), None);
+        assert_eq!(orbit_shim::process::build_kill_pgid_args(0, "TERM"), None);
+        assert_eq!(orbit_shim::process::build_kill_pgid_args(1, "TERM"), None);
         assert_eq!(
-            build_unix_kill_pgid_args(123456, "TERM"),
+            orbit_shim::process::build_kill_pgid_args(123456, "TERM"),
             Some([
                 "-s".to_string(),
                 "TERM".to_string(),
                 "--".to_string(),
                 "-123456".to_string()
             ])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_side_session_handle_drop_unsubscribes_codex_thread() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_side_drop_codex_{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let log_path = dir.join("rpc.log");
+        let script_path = dir.join("mock_codex_side.sh");
+        let script = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"{}\"\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*)\n      echo '{{\"id\":1,\"result\":{{}}}}'\n      ;;\n    *'\"method\":\"thread/unsubscribe\"'*)\n      echo '{{\"id\":2,\"result\":{{}}}}'\n      ;;\n  esac\ndone\n",
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write mock");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let server = Arc::new(
+            SharedCodexSideServer::spawn(&script_path, &dir)
+                .await
+                .expect("spawn mock codex side server"),
+        );
+
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let handle = WarmSideSessionHandle {
+            meta: WarmSideMetadata {
+                strategy: SideQuestionContextStrategy::NativeFork,
+                cache_eligible: true,
+                effective_provider: ProviderKind::Codex,
+                effective_acp_agent_id: None,
+                effective_model: None,
+            },
+            cmd_tx,
+            cancel_notify: Arc::new(Notify::new()),
+            alive: Arc::new(AtomicBool::new(true)),
+            child_pgid: None,
+            codex_cleanup: Some((Arc::clone(&server), "thr_drop_leak_check".to_string())),
+            cleanup_paths: Vec::new(),
+            on_cleanup: None,
+        };
+
+        // Drop WITHOUT calling `.shutdown().await` — MUST still send `thread/unsubscribe`!
+        drop(handle);
+
+        let mut saw_unsubscribe = false;
+        for _ in 0..40 {
+            if let Ok(raw) = std::fs::read_to_string(&log_path)
+                && raw.contains("\"method\":\"thread/unsubscribe\"")
+                && raw.contains("\"threadId\":\"thr_drop_leak_check\"")
+            {
+                saw_unsubscribe = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        server.shutdown_now();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            saw_unsubscribe,
+            "Drop for WarmSideSessionHandle must invoke codex_cleanup thread/unsubscribe"
         );
     }
 }

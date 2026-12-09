@@ -1,6 +1,6 @@
 //! Unified Cron Scheduler & Heartbeat Engine (`ScheduleEngine`).
 //!
-//! Runs a lightweight 1-second background loop driving:
+//! Runs an event-driven background loop (`Notify` + `sleep_until(next_due_schedule)`) driving:
 //! - **Schedules**: creates a fresh workspace/worktree + agent on cron cadence, records run logs,
 //!   and auto-archives run workspaces when `archive_on_finish` is enabled (default `true`).
 //! - **Heartbeats**: wakes an existing long-lived agent periodically via `AgentMessageDelivery`,
@@ -15,7 +15,7 @@ use orbit_protocol::{
     ScheduleRunStatus, ScheduleSpec, ScheduleStatus, ScheduleTarget, WorktreeCreateMode,
 };
 use orbit_store::OrbitStore;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -25,10 +25,15 @@ use crate::cron::{
 use crate::manager::{AgentOrchestrator, CreateAgentSpec, DaemonBroadcast};
 use crate::messaging::{AgentMessageDelivery, AgentPromptSource, QueuedAgentMessage};
 
+/// Upper bound on a single schedule sleep so wall-clock adjustments/DST shifts are noticed
+/// promptly while consuming ~0% CPU when schedules are far in the future.
+const MAX_SCHEDULE_SLEEP: Duration = Duration::from_secs(300);
+
 pub struct ScheduleEngine {
     store: Arc<OrbitStore>,
     orchestrator: Arc<AgentOrchestrator>,
     delivery: Arc<AgentMessageDelivery>,
+    wake_notify: Arc<Notify>,
 }
 
 impl ScheduleEngine {
@@ -41,6 +46,7 @@ impl ScheduleEngine {
             store,
             orchestrator,
             delivery,
+            wake_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -56,10 +62,36 @@ impl ScheduleEngine {
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
             loop {
-                ticker.tick().await;
-                this.tick_due_schedules(Utc::now()).await;
+                // Register interest BEFORE querying SQLite so a concurrent schedule mutation
+                // cannot slip between the query and awaiting the notification.
+                let notified = this.wake_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let next_due = this.tick_due_schedules_and_next_due(Utc::now()).await;
+                match next_due {
+                    None => {
+                        // Zero active schedules: sleep indefinitely until a schedule is created/resumed.
+                        notified.await;
+                    }
+                    Some(target_at) => {
+                        let now = Utc::now();
+                        let delay = (target_at - now)
+                            .to_std()
+                            .unwrap_or(Duration::ZERO)
+                            .min(MAX_SCHEDULE_SLEEP);
+                        if delay.is_zero() {
+                            tokio::task::yield_now().await;
+                        } else {
+                            let deadline = tokio::time::Instant::now() + delay;
+                            tokio::select! {
+                                _ = &mut notified => {}
+                                _ = tokio::time::sleep_until(deadline) => {}
+                            }
+                        }
+                    }
+                }
             }
         })
     }
@@ -249,6 +281,7 @@ impl ScheduleEngine {
             updated_at: now,
         };
         self.store.upsert_schedule(&sched)?;
+        self.wake_notify.notify_one();
         let _ = self
             .orchestrator
             .broadcast_tx
@@ -313,6 +346,7 @@ impl ScheduleEngine {
         }
         sched.updated_at = now;
         self.store.upsert_schedule(&sched)?;
+        self.wake_notify.notify_one();
         let _ = self
             .orchestrator
             .broadcast_tx
@@ -339,6 +373,7 @@ impl ScheduleEngine {
         }
         sched.updated_at = now;
         self.store.upsert_schedule(&sched)?;
+        self.wake_notify.notify_one();
         let _ = self
             .orchestrator
             .broadcast_tx
@@ -348,6 +383,7 @@ impl ScheduleEngine {
 
     pub fn delete_schedule(&self, schedule_id: &str) -> anyhow::Result<()> {
         self.store.delete_schedule(schedule_id)?;
+        self.wake_notify.notify_one();
         let _ = self
             .orchestrator
             .broadcast_tx
@@ -360,22 +396,76 @@ impl ScheduleEngine {
         self: &Arc<Self>,
         schedule_id: &str,
     ) -> anyhow::Result<ScheduleRunRecord> {
-        let sched = self
-            .store
-            .get_schedule(schedule_id)?
+        let store = Arc::clone(&self.store);
+        let sid = schedule_id.to_string();
+        let sched = tokio::task::spawn_blocking(move || store.get_schedule(&sid))
+            .await
+            .map_err(|e| anyhow::anyhow!("schedule lookup task failed: {e}"))??
             .ok_or_else(|| anyhow::anyhow!("schedule `{schedule_id}` not found"))?;
         Ok(self.execute_schedule_run(sched, false).await)
     }
 
+    async fn persist_and_broadcast_async(&self, sched: &ScheduleSpec) -> bool {
+        let store = Arc::clone(&self.store);
+        let sched_owned = sched.clone();
+        match tokio::task::spawn_blocking(move || store.upsert_schedule(&sched_owned)).await {
+            Ok(Ok(())) => {
+                let _ = self
+                    .orchestrator
+                    .broadcast_tx
+                    .send(DaemonBroadcast::ScheduleUpdated(sched.clone()));
+                true
+            }
+            Ok(Err(e)) => {
+                warn!(
+                    schedule_id = %sched.schedule_id,
+                    error = %e,
+                    "Failed to persist schedule state; skipping broadcast"
+                );
+                false
+            }
+            Err(e) => {
+                warn!(
+                    schedule_id = %sched.schedule_id,
+                    error = %e,
+                    "Schedule persistence task aborted; skipping broadcast"
+                );
+                false
+            }
+        }
+    }
+
     /// Evaluate all active schedules and fire any whose `next_run_at <= now`.
     pub async fn tick_due_schedules(self: &Arc<Self>, now: DateTime<Utc>) {
-        let list = match self.store.list_schedules(false) {
-            Ok(list) => list,
-            Err(e) => {
+        let _ = self.tick_due_schedules_and_next_due(now).await;
+    }
+
+    /// Evaluate all active schedules, dispatch any due runs, and return the earliest upcoming
+    /// wake deadline (`next_run_at` or `expires_at`) across remaining active schedules.
+    async fn tick_due_schedules_and_next_due(
+        self: &Arc<Self>,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let store = Arc::clone(&self.store);
+        let list = match tokio::task::spawn_blocking(move || store.list_schedules(false)).await {
+            Ok(Ok(list)) => list,
+            Ok(Err(e)) => {
                 warn!(error = %e, "Failed to list active schedules for tick");
-                return;
+                return Some(now + chrono::Duration::seconds(5));
+            }
+            Err(e) => {
+                warn!(error = %e, "Schedule list task aborted");
+                return Some(now + chrono::Duration::seconds(5));
             }
         };
+        let mut earliest_due: Option<DateTime<Utc>> = None;
+        let mut track_deadline = |ts: DateTime<Utc>| {
+            earliest_due = Some(match earliest_due {
+                Some(cur) => cur.min(ts),
+                None => ts,
+            });
+        };
+
         for mut sched in list {
             if sched.status != ScheduleStatus::Active {
                 continue;
@@ -386,13 +476,20 @@ impl ScheduleEngine {
                 sched.status = ScheduleStatus::Completed;
                 sched.next_run_at = None;
                 sched.updated_at = now;
-                let _ = self.persist_and_broadcast(&sched);
+                let _ = self.persist_and_broadcast_async(&sched).await;
                 continue;
             }
             let Some(next) = sched.next_run_at else {
+                if let Some(exp) = sched.expires_at {
+                    track_deadline(exp);
+                }
                 continue;
             };
             if next > now {
+                track_deadline(next);
+                if let Some(exp) = sched.expires_at {
+                    track_deadline(exp);
+                }
                 continue;
             }
 
@@ -412,7 +509,7 @@ impl ScheduleEngine {
                     sched.status = ScheduleStatus::Paused;
                     sched.next_run_at = None;
                     sched.updated_at = now;
-                    let _ = self.persist_and_broadcast(&sched);
+                    let _ = self.persist_and_broadcast_async(&sched).await;
                     continue;
                 }
             };
@@ -429,8 +526,17 @@ impl ScheduleEngine {
                 sched.next_run_at = parsed.next_after_in_timezone(base, tz);
             }
             sched.updated_at = now;
-            if !self.persist_and_broadcast(&sched) {
+            if !self.persist_and_broadcast_async(&sched).await {
                 continue;
+            }
+
+            if sched.status == ScheduleStatus::Active {
+                if let Some(next_after) = sched.next_run_at {
+                    track_deadline(next_after);
+                }
+                if let Some(exp) = sched.expires_at {
+                    track_deadline(exp);
+                }
             }
 
             let engine = Arc::clone(self);
@@ -438,6 +544,7 @@ impl ScheduleEngine {
                 let _ = engine.execute_schedule_run(sched, true).await;
             });
         }
+        earliest_due
     }
 
     async fn execute_schedule_run(

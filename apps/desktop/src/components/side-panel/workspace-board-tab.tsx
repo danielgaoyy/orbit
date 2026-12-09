@@ -350,6 +350,42 @@ export function reconcileBoardDraft(input: BoardDraftSyncInput): {
 const EMPTY_BOARD_EVENTS: readonly WorkspaceEventRecord[] = [];
 const EMPTY_BOARD_PEERS: readonly AgentCardView[] = [];
 
+export interface BoardTabViewStateSnapshot {
+  editingBoard: boolean;
+  boardDraft: string;
+  baseServerContent: string;
+  editingGoal: boolean;
+  goalDraft: string;
+  editingTitle: boolean;
+  titleDraft: string;
+  activityExpanded: boolean;
+  scrollTop: number;
+}
+
+const MAX_CACHED_BOARD_STATES = 32;
+const boardTabViewStateCache = new Map<string, BoardTabViewStateSnapshot>();
+
+export function writeBoardTabViewState(scopeKey: string, snapshot: BoardTabViewStateSnapshot): void {
+  if (!scopeKey || scopeKey === "::") return;
+  if (boardTabViewStateCache.has(scopeKey)) {
+    boardTabViewStateCache.delete(scopeKey);
+  }
+  boardTabViewStateCache.set(scopeKey, snapshot);
+  while (boardTabViewStateCache.size > MAX_CACHED_BOARD_STATES) {
+    const oldestKey = boardTabViewStateCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    boardTabViewStateCache.delete(oldestKey);
+  }
+}
+
+export function readBoardTabViewState(scopeKey: string): BoardTabViewStateSnapshot | null {
+  return boardTabViewStateCache.get(scopeKey) ?? null;
+}
+
+export function clearBoardTabViewStateCache(): void {
+  boardTabViewStateCache.clear();
+}
+
 function sameBoardPeers(prev: readonly AgentCardView[], next: readonly AgentCardView[]): boolean {
   if (prev === next) return true;
   if (prev.length !== next.length) return false;
@@ -450,21 +486,41 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
   const serverContent = board?.content ?? "";
   const events = useMemo(() => [...rawEvents].reverse(), [rawEvents]);
 
-  const [editingBoard, setEditingBoard] = useState(false);
-  const [boardDraft, setBoardDraft] = useState(serverContent);
+  const initialCachedView = useMemo(() => readBoardTabViewState(scopeKey), [scopeKey]);
+  const initialReconciledBoard = useMemo(() => {
+    if (!initialCachedView) return serverContent;
+    return reconcileBoardDraft({
+      prevScopeKey: scopeKey,
+      nextScopeKey: scopeKey,
+      prevServerContent: initialCachedView.baseServerContent,
+      nextServerContent: serverContent,
+      currentDraft: initialCachedView.boardDraft,
+    }).nextDraft;
+  }, [initialCachedView, scopeKey, serverContent]);
+
+  const [editingBoard, setEditingBoard] = useState(() => initialCachedView?.editingBoard ?? false);
+  const [boardDraft, setBoardDraft] = useState(() => initialReconciledBoard);
   const [savingBoard, setSavingBoard] = useState(false);
   const lastSyncedBoardRef = useRef<{ scopeKey: string; serverContent: string }>({
     scopeKey,
     serverContent,
   });
-  const [goalDraft, setGoalDraft] = useState(workspace?.mission_goal ?? "");
-  const [editingGoal, setEditingGoal] = useState(false);
-  const [titleDraft, setTitleDraft] = useState(workspace?.title ?? "");
-  const [editingTitle, setEditingTitle] = useState(false);
+  const [goalDraft, setGoalDraft] = useState(
+    () => (initialCachedView?.editingGoal ? initialCachedView.goalDraft : workspace?.mission_goal ?? ""),
+  );
+  const [editingGoal, setEditingGoal] = useState(() => initialCachedView?.editingGoal ?? false);
+  const [titleDraft, setTitleDraft] = useState(
+    () => (initialCachedView?.editingTitle ? initialCachedView.titleDraft : workspace?.title ?? ""),
+  );
+  const [editingTitle, setEditingTitle] = useState(() => initialCachedView?.editingTitle ?? false);
   const titleIme = useImeCompositionGuard();
   const goalIme = useImeCompositionGuard();
   const resetGoalIme = useImeCompositionGuard();
-  const [activityExpanded, setActivityExpanded] = useState(false);
+  const [activityExpanded, setActivityExpanded] = useState(
+    () => initialCachedView?.activityExpanded ?? false,
+  );
+  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const scrollTopRef = useRef<number>(initialCachedView?.scrollTop ?? 0);
   const [sectionBlocks, setSectionBlocks] = useState<Record<string, RichBlockView[]>>({});
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
   const [resetGoalDraft, setResetGoalDraft] = useState("");
@@ -473,6 +529,59 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
 
   const isBoardDirty = boardDraft !== serverContent;
   const previewSource = isBoardDirty ? boardDraft : serverContent;
+
+  const latestViewStateRef = useRef<BoardTabViewStateSnapshot>({
+    editingBoard,
+    boardDraft,
+    baseServerContent: serverContent,
+    editingGoal,
+    goalDraft,
+    editingTitle,
+    titleDraft,
+    activityExpanded,
+    scrollTop: scrollTopRef.current,
+  });
+  latestViewStateRef.current = {
+    editingBoard,
+    boardDraft,
+    baseServerContent: serverContent,
+    editingGoal,
+    goalDraft,
+    editingTitle,
+    titleDraft,
+    activityExpanded,
+    scrollTop: scrollTopRef.current,
+  };
+
+  useEffect(() => {
+    const saved = readBoardTabViewState(scopeKey);
+    const vp = scrollViewportRef.current;
+    if (vp && saved && saved.scrollTop > 0) {
+      vp.scrollTop = saved.scrollTop;
+      scrollTopRef.current = saved.scrollTop;
+    }
+    return () => {
+      const snap = latestViewStateRef.current;
+      writeBoardTabViewState(scopeKey, {
+        ...snap,
+        scrollTop: scrollViewportRef.current?.scrollTop ?? scrollTopRef.current,
+      });
+    };
+  }, [scopeKey]);
+
+  useEffect(() => {
+    writeBoardTabViewState(scopeKey, latestViewStateRef.current);
+  }, [
+    scopeKey,
+    editingBoard,
+    boardDraft,
+    serverContent,
+    editingGoal,
+    goalDraft,
+    editingTitle,
+    titleDraft,
+    activityExpanded,
+  ]);
 
   const parsedDoc = useMemo(
     () => parseBoardMarkdown(previewSource),
@@ -526,10 +635,28 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
     }
     lastSyncedBoardRef.current = { scopeKey, serverContent };
     if (prev.scopeKey !== scopeKey) {
-      setBoardDraft(serverContent);
-      setEditingBoard(false);
-      setEditingGoal(false);
-      setEditingTitle(false);
+      const saved = readBoardTabViewState(scopeKey);
+      if (saved) {
+        const reconciled = reconcileBoardDraft({
+          prevScopeKey: scopeKey,
+          nextScopeKey: scopeKey,
+          prevServerContent: saved.baseServerContent,
+          nextServerContent: serverContent,
+          currentDraft: saved.boardDraft,
+        });
+        setBoardDraft(reconciled.nextDraft);
+        setEditingBoard(saved.editingBoard);
+        setEditingGoal(saved.editingGoal);
+        setGoalDraft(saved.editingGoal ? saved.goalDraft : workspace?.mission_goal ?? "");
+        setEditingTitle(saved.editingTitle);
+        setTitleDraft(saved.editingTitle ? saved.titleDraft : workspace?.title ?? "");
+        setActivityExpanded(saved.activityExpanded);
+      } else {
+        setBoardDraft(serverContent);
+        setEditingBoard(false);
+        setEditingGoal(false);
+        setEditingTitle(false);
+      }
       return;
     }
     setBoardDraft((currentDraft) =>
@@ -758,7 +885,14 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
         </div>
       </div>
 
-      <ScrollArea className="min-h-0 flex-1" viewportClassName="p-4 space-y-4">
+      <ScrollArea
+        className="min-h-0 flex-1"
+        viewportRef={scrollViewportRef}
+        onViewportScroll={(e) => {
+          scrollTopRef.current = e.currentTarget.scrollTop;
+        }}
+        viewportClassName="p-4 space-y-4"
+      >
         {/* 1. Goal Card */}
         <section className="border-border/70 bg-elevated/45 space-y-1.5 rounded-xl border p-3.5">
           <div className="flex items-center justify-between">

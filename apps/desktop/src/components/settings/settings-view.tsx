@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -30,19 +32,6 @@ import {
   Webhook,
   X,
 } from "lucide-react";
-import { AppearanceSection } from "./appearance-section";
-import { CloudSyncSection } from "./cloud-sync-section";
-import { GeneralSection } from "./general-section";
-import { GitWorktreesSection } from "./git-worktrees-section";
-import { HostAgentsSection } from "./host-agents-section";
-import { HostGuardianSection } from "./host-guardian-section";
-import { HostImChannelsSection } from "./host-im-channels-section";
-import { HostUsageSection } from "./host-usage-section";
-import { HostVoiceSection } from "./host-voice-section";
-import { HostsFleetSection } from "./hosts-fleet-section";
-import { InstructionsMemorySection } from "./instructions-memory-section";
-import { HooksSection, McpSection } from "./mcp-tools-section";
-import { NotificationsSection } from "./notifications-section";
 import {
   LEGACY_SETTING_ANCHORS,
   SETTINGS_CORE_SECTIONS,
@@ -59,13 +48,12 @@ import {
   SettingsDrawerPortalContext,
   settingsHostTransport,
 } from "./settings-primitives";
-import { ShortcutsSection } from "./shortcuts-section";
-import { SkillsPluginsSection } from "./skills-plugins-section";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
 import { ShortcutKbd } from "@/components/ui/kbd";
 import { ListRow } from "@/components/ui/list-row";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -74,12 +62,76 @@ import {
 } from "@/components/ui/overlays";
 import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary";
 import { hasOpenSettingsBlockingOverlay } from "@/lib/file-viewer-shortcuts";
-import { translate, useI18n } from "@/lib/i18n";
+import {
+  ensureAllLocalesLoaded,
+  translate,
+  useI18n,
+  useLoadedLocaleRevision,
+} from "@/lib/i18n";
 import { modSymbol } from "@/lib/keybindings";
 import { isMacDesktop, isWebRuntime } from "@/lib/orbit-ipc";
 import { isLocalHostCard } from "@/lib/projects";
 import { cn } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+
+const GeneralSection = lazy(() =>
+  import("./general-section").then((m) => ({ default: m.GeneralSection })),
+);
+const AppearanceSection = lazy(() =>
+  import("./appearance-section").then((m) => ({ default: m.AppearanceSection })),
+);
+const GitWorktreesSection = lazy(() =>
+  import("./git-worktrees-section").then((m) => ({ default: m.GitWorktreesSection })),
+);
+const ShortcutsSection = lazy(() =>
+  import("./shortcuts-section").then((m) => ({ default: m.ShortcutsSection })),
+);
+const NotificationsSection = lazy(() =>
+  import("./notifications-section").then((m) => ({ default: m.NotificationsSection })),
+);
+const CloudSyncSection = lazy(() =>
+  import("./cloud-sync-section").then((m) => ({ default: m.CloudSyncSection })),
+);
+const HostsFleetSection = lazy(() =>
+  import("./hosts-fleet-section").then((m) => ({ default: m.HostsFleetSection })),
+);
+const HostAgentsSection = lazy(() =>
+  import("./host-agents-section").then((m) => ({ default: m.HostAgentsSection })),
+);
+const HostGuardianSection = lazy(() =>
+  import("./host-guardian-section").then((m) => ({ default: m.HostGuardianSection })),
+);
+const InstructionsMemorySection = lazy(() =>
+  import("./instructions-memory-section").then((m) => ({
+    default: m.InstructionsMemorySection,
+  })),
+);
+const HostVoiceSection = lazy(() =>
+  import("./host-voice-section").then((m) => ({ default: m.HostVoiceSection })),
+);
+const HostUsageSection = lazy(() =>
+  import("./host-usage-section").then((m) => ({ default: m.HostUsageSection })),
+);
+const McpSection = lazy(() =>
+  import("./mcp-tools-section").then((m) => ({ default: m.McpSection })),
+);
+const HooksSection = lazy(() =>
+  import("./mcp-tools-section").then((m) => ({ default: m.HooksSection })),
+);
+const SkillsPluginsSection = lazy(() =>
+  import("./skills-plugins-section").then((m) => ({ default: m.SkillsPluginsSection })),
+);
+const HostImChannelsSection = lazy(() =>
+  import("./host-im-channels-section").then((m) => ({ default: m.HostImChannelsSection })),
+);
+
+function SettingsSectionFallback() {
+  return (
+    <div className="flex min-h-[160px] w-full items-center justify-center">
+      <OrbitSpinner size={16} />
+    </div>
+  );
+}
 
 const icons = {
   general: Settings2,
@@ -225,6 +277,10 @@ const SettingsSearchResults = memo(function SettingsSearchResults({
   resultsRef: React.MutableRefObject<SettingsSearchResult[]>;
 }) {
   const { locale, t } = useI18n();
+  const localeRevision = useLoadedLocaleRevision();
+  useEffect(() => {
+    void ensureAllLocalesLoaded().catch(() => undefined);
+  }, []);
   const results = useMemo(
     () =>
       searchSettingsEntries(query, {
@@ -232,7 +288,7 @@ const SettingsSearchResults = memo(function SettingsSearchResults({
         hasHost,
         isDesktop: !isWebRuntime(),
       }),
-    [query, hasHost, locale],
+    [query, hasHost, locale, localeRevision],
   );
   resultsRef.current = results;
   const selected = Math.min(selectedIndex, results.length - 1);
@@ -718,14 +774,16 @@ export const SettingsView = memo(function SettingsView({ closing = false }: { cl
                   key={`${coreSection}:${scoped || coreSection === "hosts" ? hostId : ""}`}
                   panelName={pageLabel}
                 >
-                  <SettingsPageBody
-                    coreSection={coreSection}
-                    subTab={subTab}
-                    hostId={hostId}
-                    pageLabel={pageLabel}
-                    jumpId={jumpId}
-                    onNavigate={navigate}
-                  />
+                  <Suspense fallback={<SettingsSectionFallback />}>
+                    <SettingsPageBody
+                      coreSection={coreSection}
+                      subTab={subTab}
+                      hostId={hostId}
+                      pageLabel={pageLabel}
+                      jumpId={jumpId}
+                      onNavigate={navigate}
+                    />
+                  </Suspense>
                 </PanelErrorBoundary>
               </div>
             </div>

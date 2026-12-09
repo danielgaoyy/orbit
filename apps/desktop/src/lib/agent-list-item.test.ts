@@ -282,7 +282,10 @@ describe("AgentListItem SSR rendering", () => {
     // 6. Localized Chinese status labels resolve via i18n handle and render in AgentListItem
     // (Note: renderToStaticMarkup invokes React's server snapshot, so we verify the zh-CN
     // i18n handle directly and pass its formatted label to AgentListItem.)
-    const { getI18nHandle } = await server.ssrLoadModule("/src/lib/i18n/index.ts");
+    const { ensureAllLocalesLoaded, getI18nHandle } = await server.ssrLoadModule(
+      "/src/lib/i18n/index.ts",
+    );
+    await ensureAllLocalesLoaded();
     const zhT = getI18nHandle("zh-CN").t;
     for (const [status, expectedLabel] of [
       ["running", "运行中…"],

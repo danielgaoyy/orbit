@@ -240,24 +240,33 @@ pub fn board_has_substantive_content(content: &str) -> bool {
 
 pub(crate) fn migrate_sync_and_mission_schema(
     conn: &rusqlite::Connection,
+    cols: &mut crate::ColumnCache,
 ) -> Result<(), StoreError> {
-    for stmt in [
-        "ALTER TABLE workspaces ADD COLUMN mission_goal TEXT",
-        "ALTER TABLE workspaces ADD COLUMN project_root TEXT",
-        "ALTER TABLE workspaces ADD COLUMN board_revision INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE workspaces ADD COLUMN board_reset_seq INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE workspaces ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE workspaces ADD COLUMN auto_clustered INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE workspaces ADD COLUMN is_curated INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN read_seq INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN pinned_order INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN handle TEXT",
-        "ALTER TABLE agents ADD COLUMN cluster_suggestion_json TEXT",
-        "ALTER TABLE agents ADD COLUMN task_summary TEXT",
-        "ALTER TABLE client_projects ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+    for (table, col, col_def) in [
+        ("workspaces", "mission_goal", "TEXT"),
+        ("workspaces", "project_root", "TEXT"),
+        ("workspaces", "board_revision", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "workspaces",
+            "board_reset_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("workspaces", "title_locked", "INTEGER NOT NULL DEFAULT 0"),
+        ("workspaces", "auto_clustered", "INTEGER NOT NULL DEFAULT 0"),
+        ("workspaces", "is_curated", "INTEGER NOT NULL DEFAULT 0"),
+        ("agents", "read_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ("agents", "is_pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ("agents", "pinned_order", "INTEGER NOT NULL DEFAULT 0"),
+        ("agents", "handle", "TEXT"),
+        ("agents", "cluster_suggestion_json", "TEXT"),
+        ("agents", "task_summary", "TEXT"),
+        (
+            "client_projects",
+            "sort_order",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
     ] {
-        let _ = conn.execute(stmt, []);
+        cols.ensure_column(conn, table, col, col_def)?;
     }
 
     conn.execute_batch(
@@ -318,6 +327,18 @@ pub(crate) fn migrate_sync_and_mission_schema(
 /// `orbit.session_tier` label, and rescuing legacy local conversations dispatched by a
 /// `PersonalRouter` that previously got hidden under `parent_agent_id = router_id`.
 fn backfill_legacy_session_tiers(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    let needs_backfill: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM agents
+             WHERE labels_json IS NULL OR labels_json NOT LIKE '%\"orbit.session_tier\"%'
+             LIMIT 1
+         )",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 0;
+    if !needs_backfill {
+        return Ok(());
+    }
     type LegacyRow = (String, Option<String>, Option<String>, i32, String);
     let mut stmt = conn.prepare(
         "SELECT agent_id, parent_agent_id, parent_host_id, background, labels_json FROM agents",
@@ -418,7 +439,7 @@ impl OrbitStore {
         seen_seq: Option<u64>,
     ) -> Result<Option<(AgentSummary, bool)>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let row_opt: Option<(i64, i64, String)> = tx
             .query_row(
                 "SELECT latest_seq, read_seq, attention_state FROM agents WHERE agent_id = ?1",
@@ -458,7 +479,7 @@ impl OrbitStore {
     /// without regressing its monotonic `read_seq`.
     pub fn mark_agent_unread(&self, agent_id: &str) -> Result<Option<AgentSummary>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let rows = tx.execute(
             "UPDATE agents
              SET attention_state = CASE
@@ -484,7 +505,7 @@ impl OrbitStore {
         pinned_order: Option<i64>,
     ) -> Result<Option<AgentSummary>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let order = if pinned {
             pinned_order.unwrap_or_else(|| Utc::now().timestamp_millis())
         } else {
@@ -510,7 +531,7 @@ impl OrbitStore {
         handle: Option<&str>,
     ) -> Result<Option<AgentSummary>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let row_opt: Option<(Option<String>, String)> = tx
             .query_row(
                 "SELECT handle, labels_json FROM agents WHERE agent_id = ?1",
@@ -547,7 +568,7 @@ impl OrbitStore {
         suggestion: Option<&WorkspaceClusterSuggestion>,
     ) -> Result<Option<AgentSummary>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let json = suggestion.map(serde_json::to_string).transpose()?;
         let rows = tx.execute(
             "UPDATE agents SET cluster_suggestion_json = ?1 WHERE agent_id = ?2",
@@ -569,7 +590,7 @@ impl OrbitStore {
         clear_suggestion: bool,
     ) -> Result<Option<AgentSummary>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
         let rows = if clear_suggestion {
             tx.execute(
@@ -609,7 +630,7 @@ impl OrbitStore {
             return Ok(0);
         }
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
         let moved = tx.execute(
             "UPDATE agents
@@ -640,7 +661,7 @@ impl OrbitStore {
         is_curated: bool,
     ) -> Result<Option<WorkspaceSummary>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "UPDATE workspaces SET is_curated = ?1, updated_at = ?2 WHERE workspace_id = ?3",
@@ -685,7 +706,7 @@ impl OrbitStore {
         options: SemanticIdentityOptions,
     ) -> Result<Option<AgentSummary>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let row_opt: Option<(Option<String>, String, Option<String>, String)> = tx
             .query_row(
                 "SELECT handle, title, task_summary, labels_json FROM agents WHERE agent_id = ?1",
@@ -768,7 +789,7 @@ impl OrbitStore {
     /// Extract a compact conversation context snippet (first user prompt, latest user prompt,
     /// latest assistant reply, and recently edited file paths) for fast AI summarization & triage.
     pub fn agent_context_snippet(&self, agent_id: &str) -> Result<AgentContextSnippet, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut snippet = AgentContextSnippet::default();
 
         // First user prompt
@@ -878,7 +899,7 @@ impl OrbitStore {
         auto_clustered: Option<bool>,
     ) -> Result<(Option<WorkspaceSummary>, Option<WorkspaceBoardSnapshot>), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1002,7 +1023,7 @@ impl OrbitStore {
     ) -> Result<HostSyncState, StoreError> {
         {
             let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now_ms = Utc::now().timestamp_millis();
             let order_json = serde_json::to_string(project_order)?;
             tx.execute(
@@ -1079,7 +1100,7 @@ impl OrbitStore {
             return Ok(Vec::new());
         }
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let base_ts = updated_at_ms
             .max(Utc::now().timestamp_millis())
             .saturating_add(ordered_agent_ids.len() as i64);
@@ -1115,7 +1136,7 @@ impl OrbitStore {
     ) -> Result<(HostSyncState, bool), StoreError> {
         let changed = {
             let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let existing_raw: Option<String> = tx
                 .query_row(
                     "SELECT value_json FROM host_kv WHERE key = ?1",
@@ -1159,7 +1180,7 @@ impl OrbitStore {
     }
 
     pub fn get_host_sync_state(&self) -> Result<HostSyncState, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT project_id, name, directories_json, sort_order, hidden, updated_at_ms
              FROM host_projects
@@ -1243,7 +1264,7 @@ impl OrbitStore {
     // --- Client Local KV (global cross-host project order & sort prefs) ---
 
     pub fn get_client_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value_json FROM client_kv WHERE key = ?1",
@@ -1296,7 +1317,7 @@ impl OrbitStore {
     }
 
     pub fn get_composer_draft(&self, draft_key: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT draft_json FROM composer_drafts WHERE draft_key = ?1",
@@ -1340,7 +1361,7 @@ impl OrbitStore {
         &self,
         workspace_id: &str,
     ) -> Result<Option<WorkspaceBoardSnapshot>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT workspace_id, content, revision, updated_by, board_path, updated_at
              FROM workspace_boards WHERE workspace_id = ?1",
@@ -1397,7 +1418,7 @@ impl OrbitStore {
         F: FnOnce(Option<&str>) -> String,
     {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         type ExistingBoardRow = (String, i64, Option<String>, Option<String>, String);
         let existing_row: Option<ExistingBoardRow> = tx
             .query_row(
@@ -1503,7 +1524,7 @@ impl OrbitStore {
         board_path: Option<&str>,
     ) -> Result<ResetWorkspaceBoardOutcome, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let ws_title: String = tx
             .query_row(
@@ -1618,7 +1639,7 @@ impl OrbitStore {
         file_path: Option<&str>,
     ) -> Result<WorkspaceEventRecord, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now();
         let kind_str = workspace_event_kind_str(kind);
         tx.execute(
@@ -1666,7 +1687,7 @@ impl OrbitStore {
         workspace_id: &str,
         limit: usize,
     ) -> Result<Vec<WorkspaceEventRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT seq, workspace_id, agent_id, agent_handle, kind, summary, file_path, created_at
              FROM workspace_events
@@ -1703,7 +1724,7 @@ impl OrbitStore {
         exclude_agent_id: &str,
         since: DateTime<Utc>,
     ) -> Result<Vec<(String, Option<String>)>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT DISTINCT agent_id, agent_handle
              FROM workspace_events
@@ -1733,7 +1754,7 @@ impl OrbitStore {
         workspace_id: &str,
         limit: usize,
     ) -> Result<Vec<String>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT DISTINCT file_path
              FROM workspace_events
@@ -1756,7 +1777,7 @@ impl OrbitStore {
         workspace_id: &str,
         limit: usize,
     ) -> Result<Vec<WorkspaceEventRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT seq, workspace_id, agent_id, agent_handle, kind, summary, file_path, created_at
              FROM workspace_events

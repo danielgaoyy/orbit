@@ -134,6 +134,153 @@ impl From<tokio_tungstenite::tungstenite::Error> for ClientCoreError {
     }
 }
 
+struct NativeWireRpcWaiter {
+    matcher: Box<dyn FnMut(&WireMessage) -> bool + Send>,
+    raw_rpc_error: bool,
+    tx: tokio::sync::oneshot::Sender<Result<WireMessage, ClientCoreError>>,
+}
+
+#[derive(Default)]
+struct NativeWireRpcMux {
+    waiters: HashMap<Uuid, NativeWireRpcWaiter>,
+}
+
+impl NativeWireRpcMux {
+    fn register<F>(
+        &mut self,
+        request_id: Uuid,
+        raw_rpc_error: bool,
+        matcher: F,
+    ) -> tokio::sync::oneshot::Receiver<Result<WireMessage, ClientCoreError>>
+    where
+        F: FnMut(&WireMessage) -> bool + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.waiters.insert(
+            request_id,
+            NativeWireRpcWaiter {
+                matcher: Box::new(matcher),
+                raw_rpc_error,
+                tx,
+            },
+        );
+        rx
+    }
+
+    fn remove(&mut self, request_id: &Uuid) {
+        self.waiters.remove(request_id);
+    }
+
+    fn try_resolve(&mut self, wire: &WireMessage) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        if let WireMessage::RpcError {
+            request_id: Some(rid),
+            code,
+            message,
+        } = wire
+            && let Some(waiter) = self.waiters.remove(rid)
+        {
+            if waiter.raw_rpc_error {
+                let _ = waiter.tx.send(Ok(wire.clone()));
+            } else {
+                let _ = waiter.tx.send(Err(ClientCoreError::Transport(format!(
+                    "[{code}] {message}"
+                ))));
+            }
+            return;
+        }
+        let matched_id = self
+            .waiters
+            .iter_mut()
+            .find_map(|(&req_id, waiter)| (waiter.matcher)(wire).then_some(req_id));
+        if let Some(req_id) = matched_id
+            && let Some(waiter) = self.waiters.remove(&req_id)
+        {
+            let _ = waiter.tx.send(Ok(wire.clone()));
+        }
+    }
+
+    fn fail_all(&mut self, err_msg: Option<&str>) {
+        for (_, waiter) in self.waiters.drain() {
+            let err = match err_msg {
+                Some(msg) => ClientCoreError::Transport(msg.to_string()),
+                None => ClientCoreError::ChannelClosed,
+            };
+            let _ = waiter.tx.send(Err(err));
+        }
+    }
+}
+
+/// Isolated inbound delivery bus separating control `WireMessage` traffic, correlated RPC
+/// oneshot waiters, and high-frequency PTY `TerminalBinaryFrame` traffic so PTY bursts can
+/// never lag or fail control messages or in-flight RPCs.
+#[derive(Clone)]
+struct SessionInboundBus {
+    wire_events_tx: broadcast::Sender<ClientInboundEvent>,
+    terminal_tx: broadcast::Sender<TerminalBinaryFrame>,
+    events_tx: broadcast::Sender<ClientInboundEvent>,
+    rpc_mux: Arc<std::sync::Mutex<NativeWireRpcMux>>,
+}
+
+impl SessionInboundBus {
+    fn new(capacity: usize) -> Self {
+        let (wire_events_tx, _) = broadcast::channel(capacity);
+        let (terminal_tx, _) = broadcast::channel(capacity);
+        let (events_tx, _) = broadcast::channel(capacity);
+        Self {
+            wire_events_tx,
+            terminal_tx,
+            events_tx,
+            rpc_mux: Arc::new(std::sync::Mutex::new(NativeWireRpcMux::default())),
+        }
+    }
+
+    fn deliver_wire(&self, wire: WireMessage) {
+        if let Ok(mut mux) = self.rpc_mux.lock() {
+            mux.try_resolve(&wire);
+        }
+        let has_wire_sub = self.wire_events_tx.receiver_count() > 0;
+        let has_legacy_sub = self.events_tx.receiver_count() > 0;
+        if has_wire_sub && has_legacy_sub {
+            let _ = self.events_tx.send(ClientInboundEvent::Wire(wire.clone()));
+            let _ = self.wire_events_tx.send(ClientInboundEvent::Wire(wire));
+        } else if has_wire_sub {
+            let _ = self.wire_events_tx.send(ClientInboundEvent::Wire(wire));
+        } else if has_legacy_sub {
+            let _ = self.events_tx.send(ClientInboundEvent::Wire(wire));
+        }
+    }
+
+    fn deliver_terminal(&self, term: TerminalBinaryFrame) {
+        let has_term_sub = self.terminal_tx.receiver_count() > 0;
+        let has_legacy_sub = self.events_tx.receiver_count() > 0;
+        if has_term_sub && has_legacy_sub {
+            let _ = self
+                .events_tx
+                .send(ClientInboundEvent::Terminal(term.clone()));
+            let _ = self.terminal_tx.send(term);
+        } else if has_term_sub {
+            let _ = self.terminal_tx.send(term);
+        } else if has_legacy_sub {
+            let _ = self.events_tx.send(ClientInboundEvent::Terminal(term));
+        }
+    }
+
+    fn deliver_disconnected(&self) {
+        if let Ok(mut mux) = self.rpc_mux.lock() {
+            mux.fail_all(None);
+        }
+        if self.wire_events_tx.receiver_count() > 0 {
+            let _ = self.wire_events_tx.send(ClientInboundEvent::Disconnected);
+        }
+        if self.events_tx.receiver_count() > 0 {
+            let _ = self.events_tx.send(ClientInboundEvent::Disconnected);
+        }
+    }
+}
+
 /// Live bidirectional connection to one Orbit Host (Direct WS, SSH Tunnel WS, or Noise E2EE over Relay).
 #[derive(Clone)]
 pub struct HostSessionHandle {
@@ -141,7 +288,8 @@ pub struct HostSessionHandle {
     pub via_ssh_tunnel: bool,
     pub welcome_host: Option<HostInfo>,
     out_tx: mpsc::Sender<OutboundPayload>,
-    events_tx: broadcast::Sender<ClientInboundEvent>,
+    bus: SessionInboundBus,
+    fleet_workspace_mirror: Option<Arc<OrbitStore>>,
     _ssh_tunnel: Option<Arc<SshTunnelGuard>>,
 }
 
@@ -149,13 +297,13 @@ impl HostSessionHandle {
     #[cfg(test)]
     pub(crate) fn new_test_channel() -> (Self, mpsc::Receiver<OutboundPayload>) {
         let (out_tx, out_rx) = mpsc::channel(32);
-        let (events_tx, _) = broadcast::channel(16);
         let handle = Self {
             mode: HostConnectionState::OnlineDirect,
             via_ssh_tunnel: false,
             welcome_host: None,
             out_tx,
-            events_tx,
+            bus: SessionInboundBus::new(16),
+            fleet_workspace_mirror: None,
             _ssh_tunnel: None,
         };
         (handle, out_rx)
@@ -163,11 +311,39 @@ impl HostSessionHandle {
 
     #[cfg(test)]
     pub(crate) fn inject_test_wire(&self, msg: WireMessage) {
-        let _ = self.events_tx.send(ClientInboundEvent::Wire(msg));
+        self.bus.deliver_wire(msg);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_test_terminal(&self, frame: TerminalBinaryFrame) {
+        self.bus.deliver_terminal(frame);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_test_disconnected(&self) {
+        self.bus.deliver_disconnected();
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ClientInboundEvent> {
-        self.events_tx.subscribe()
+        self.bus.events_tx.subscribe()
+    }
+
+    /// Subscribe strictly to control `WireMessage` and `Disconnected` events (isolated from
+    /// high-frequency PTY `TerminalBinaryFrame` bursts).
+    pub(crate) fn subscribe_wire(&self) -> broadcast::Receiver<ClientInboundEvent> {
+        self.bus.wire_events_tx.subscribe()
+    }
+
+    /// Subscribe strictly to PTY `TerminalBinaryFrame` traffic.
+    pub(crate) fn subscribe_terminal(&self) -> broadcast::Receiver<TerminalBinaryFrame> {
+        self.bus.terminal_tx.subscribe()
+    }
+
+    /// Immediately fail all in-flight `request_by_id` / `request_voice` RPC waiters on this handle.
+    pub(crate) fn fail_pending_rpcs(&self, reason: &str) {
+        if let Ok(mut mux) = self.bus.rpc_mux.lock() {
+            mux.fail_all(Some(reason));
+        }
     }
 
     pub async fn send_wire(&self, msg: WireMessage) -> Result<(), ClientCoreError> {
@@ -218,6 +394,7 @@ impl HostSessionHandle {
     }
 
     /// Send one host-local voice request and preserve machine-readable fallback errors.
+    /// Correlated directly via the session's `rpc_mux` (zero `broadcast::channel` cloning).
     pub async fn request_voice(&self, msg: WireMessage) -> Result<WireMessage, VoiceRpcError> {
         let (id, seconds) = match &msg {
             WireMessage::DownloadVoiceModel { request_id, .. } => (*request_id, 660),
@@ -230,25 +407,46 @@ impl HostSessionHandle {
             | WireMessage::ParseVoiceTranscript { request_id, .. } => (*request_id, 30),
             _ => return Err(VoiceRpcError::unexpected()),
         };
-        let reply = self
-            .request_matching(
-                msg,
-                Duration::from_secs(seconds),
-                |reply| match reply {
-                    WireMessage::VoiceConfigState { request_id, .. }
-                    | WireMessage::VoiceTranscriptionResult { request_id, .. }
-                    | WireMessage::VoiceSpeechResult { request_id, .. }
-                    | WireMessage::VoicePermissionResult { request_id, .. }
-                    | WireMessage::RpcError {
-                        request_id: Some(request_id),
-                        ..
-                    } => *request_id == id,
-                    _ => false,
-                },
-                false,
-            )
+        let rx = {
+            let mut mux = self
+                .bus
+                .rpc_mux
+                .lock()
+                .map_err(|_| VoiceRpcError::transport("lock poisoned".into()))?;
+            mux.register(id, true, move |reply| match reply {
+                WireMessage::VoiceConfigState { request_id, .. }
+                | WireMessage::VoiceTranscriptionResult { request_id, .. }
+                | WireMessage::VoiceSpeechResult { request_id, .. }
+                | WireMessage::VoicePermissionResult { request_id, .. } => *request_id == id,
+                _ => false,
+            })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        if let Err(err) = tokio::time::timeout_at(deadline, self.send_wire(msg))
             .await
-            .map_err(|e| VoiceRpcError::transport(e.to_string()))?;
+            .map_err(|_| ClientCoreError::Handshake("rpc request timed out".into()))
+            .and_then(|res| res)
+        {
+            if let Ok(mut mux) = self.bus.rpc_mux.lock() {
+                mux.remove(&id);
+            }
+            return Err(VoiceRpcError::transport(err.to_string()));
+        }
+        let reply = match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(Ok(wire))) => wire,
+            Ok(Ok(Err(err))) => return Err(VoiceRpcError::transport(err.to_string())),
+            Ok(Err(_)) => {
+                return Err(VoiceRpcError::transport(
+                    ClientCoreError::ChannelClosed.to_string(),
+                ));
+            }
+            Err(_) => {
+                if let Ok(mut mux) = self.bus.rpc_mux.lock() {
+                    mux.remove(&id);
+                }
+                return Err(VoiceRpcError::transport("rpc request timed out".into()));
+            }
+        };
         match reply {
             WireMessage::RpcError { code, message, .. } => Err(VoiceRpcError { code, message }),
             other => Ok(other),
@@ -279,7 +477,7 @@ impl HostSessionHandle {
     where
         F: FnMut(&WireMessage) -> bool,
     {
-        let mut rx = self.subscribe();
+        let mut rx = self.subscribe_wire();
         let deadline = tokio::time::Instant::now() + timeout;
         tokio::time::timeout_at(deadline, self.send_wire(msg))
             .await
@@ -288,38 +486,46 @@ impl HostSessionHandle {
     }
 
     /// Perform a request correlated by `request_id`, matching `RpcError` only for that ID.
+    /// Routes directly through the session's `rpc_mux` (zero `broadcast::channel` N+1 cloning
+    /// and immune to PTY binary bursts).
     pub async fn request_by_id<F>(
         &self,
         request_id: Uuid,
         msg: WireMessage,
         timeout: Duration,
-        mut is_reply: F,
+        is_reply: F,
     ) -> Result<WireMessage, ClientCoreError>
     where
-        F: FnMut(&WireMessage) -> bool,
+        F: FnMut(&WireMessage) -> bool + Send + 'static,
     {
-        let reply = self
-            .request_matching(
-                msg,
-                timeout,
-                |wire| {
-                    is_reply(wire)
-                        || matches!(
-                            wire,
-                            WireMessage::RpcError {
-                                request_id: Some(rid),
-                                ..
-                            } if *rid == request_id
-                        )
-                },
-                false,
-            )
-            .await?;
-        match reply {
-            WireMessage::RpcError { code, message, .. } => {
-                Err(ClientCoreError::Transport(format!("[{code}] {message}")))
+        let rx = {
+            let mut mux = self
+                .bus
+                .rpc_mux
+                .lock()
+                .map_err(|_| ClientCoreError::LockPoisoned)?;
+            mux.register(request_id, false, is_reply)
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        if let Err(err) = tokio::time::timeout_at(deadline, self.send_wire(msg))
+            .await
+            .map_err(|_| ClientCoreError::Handshake("rpc request timed out".into()))
+            .and_then(|res| res)
+        {
+            if let Ok(mut mux) = self.bus.rpc_mux.lock() {
+                mux.remove(&request_id);
             }
-            other => Ok(other),
+            return Err(err);
+        }
+        match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(ClientCoreError::ChannelClosed),
+            Err(_) => {
+                if let Ok(mut mux) = self.bus.rpc_mux.lock() {
+                    mux.remove(&request_id);
+                }
+                Err(ClientCoreError::Handshake("rpc request timed out".into()))
+            }
         }
     }
 
@@ -333,7 +539,7 @@ impl HostSessionHandle {
     where
         F: FnMut(&WireMessage) -> bool,
     {
-        let mut rx = self.subscribe();
+        let mut rx = self.subscribe_wire();
         let deadline = tokio::time::Instant::now() + timeout;
         tokio::time::timeout_at(deadline, self.send_wire(msg))
             .await
@@ -346,6 +552,12 @@ impl HostSessionHandle {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Ok(ClientInboundEvent::Wire(w))) => {
                     if matcher(&w) {
+                        if let Some(ref store) = self.fleet_workspace_mirror
+                            && let WireMessage::WorkspaceCreated { workspace, .. }
+                            | WireMessage::WorkspaceUpdated { workspace } = &w
+                        {
+                            let _ = store.upsert_workspace(workspace);
+                        }
                         return Ok(w);
                     }
                     if fail_on_unmatched_error
@@ -622,12 +834,12 @@ async fn connect_direct_with_mesh_and_timeouts(
             Some(Ok(Message::Text(txt))) => {
                 if let Ok(WireMessage::Welcome { host }) = serde_json::from_str::<WireMessage>(&txt)
                 {
-                    welcome_host = Some(host);
+                    welcome_host = Some(*host);
                 }
             }
             Some(Ok(Message::Binary(bin))) if !bin.is_empty() && bin[0] == DIRECT_BIN_ZSTD_WIRE => {
                 if let Ok(WireMessage::Welcome { host }) = WireMessage::decode_zstd(&bin[1..]) {
-                    welcome_host = Some(host);
+                    welcome_host = Some(*host);
                 }
             }
             Some(Ok(Message::Close(_))) | None => {
@@ -650,8 +862,9 @@ async fn connect_direct_with_mesh_and_timeouts(
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundPayload>(256);
-    let (events_tx, _) = broadcast::channel::<ClientInboundEvent>(4096);
+    let bus = SessionInboundBus::new(4096);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let _ = replica;
 
     // 10s WebSocket Ping keepalive so SSH tunnels & NAT routers never drop idle sessions
     let ping_tx = out_tx.clone();
@@ -686,7 +899,7 @@ async fn connect_direct_with_mesh_and_timeouts(
         }
     });
 
-    let write_events = events_tx.clone();
+    let write_bus = bus.clone();
     let tunnel_keep_writer = ssh_tunnel.clone();
     let writer_shutdown_tx = shutdown_tx.clone();
     let mut writer_shutdown_rx = shutdown_rx.clone();
@@ -724,7 +937,7 @@ async fn connect_direct_with_mesh_and_timeouts(
                             let _ = receipt.send(Err(OutboxSendError::TransportFailed));
                         }
                         let _ = writer_shutdown_tx.send(true);
-                        let _ = write_events.send(ClientInboundEvent::Disconnected);
+                        write_bus.deliver_disconnected();
                         break;
                     }
                     if let Some(receipt) = receipt {
@@ -735,7 +948,7 @@ async fn connect_direct_with_mesh_and_timeouts(
         }
     });
 
-    let events_in = events_tx.clone();
+    let read_bus = bus.clone();
     let owned_host_id = host_id.to_string();
     let tunnel_keep_reader = ssh_tunnel.clone();
     let reader_shutdown_tx = shutdown_tx;
@@ -754,8 +967,7 @@ async fn connect_direct_with_mesh_and_timeouts(
                         Ok(Some(Ok(msg))) => match msg {
                             Message::Text(txt) => match serde_json::from_str::<WireMessage>(&txt) {
                                 Ok(wire) => {
-                                    sync_to_replica(&owned_host_id, replica.as_deref(), &wire).await;
-                                    let _ = events_in.send(ClientInboundEvent::Wire(wire));
+                                    read_bus.deliver_wire(wire);
                                 }
                                 Err(err) => {
                                     tracing::warn!(host_id = %owned_host_id, error = %err, bytes = txt.len(), "failed to decode direct JSON wire message");
@@ -765,15 +977,14 @@ async fn connect_direct_with_mesh_and_timeouts(
                                 if bin[0] == DIRECT_BIN_ZSTD_WIRE {
                                     match WireMessage::decode_zstd(&bin[1..]) {
                                         Ok(wire) => {
-                                            sync_to_replica(&owned_host_id, replica.as_deref(), &wire).await;
-                                            let _ = events_in.send(ClientInboundEvent::Wire(wire));
+                                            read_bus.deliver_wire(wire);
                                         }
                                         Err(err) => {
                                             tracing::warn!(host_id = %owned_host_id, error = %err, compressed_bytes = bin.len(), "failed to decode direct zstd wire message");
                                         }
                                     }
                                 } else if let Ok(term) = TerminalBinaryFrame::decode(&bin) {
-                                    let _ = events_in.send(ClientInboundEvent::Terminal(term));
+                                    read_bus.deliver_terminal(term);
                                 }
                             }
                             Message::Close(_) => break,
@@ -792,7 +1003,7 @@ async fn connect_direct_with_mesh_and_timeouts(
             }
         }
         let _ = reader_shutdown_tx.send(true);
-        let _ = events_in.send(ClientInboundEvent::Disconnected);
+        read_bus.deliver_disconnected();
     });
 
     Ok(HostSessionHandle {
@@ -800,7 +1011,8 @@ async fn connect_direct_with_mesh_and_timeouts(
         via_ssh_tunnel: ssh_tunnel.is_some(),
         welcome_host,
         out_tx,
-        events_tx,
+        bus,
+        fleet_workspace_mirror: None,
         _ssh_tunnel: ssh_tunnel,
     })
 }
@@ -1300,7 +1512,8 @@ async fn complete_e2ee_session_tasks(
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundPayload>(256);
-    let (events_tx, _) = broadcast::channel::<ClientInboundEvent>(4096);
+    let bus = SessionInboundBus::new(4096);
+    let _ = replica;
 
     let ping_tx = out_tx.clone();
     let mut ping_shutdown = shutdown_rx.clone();
@@ -1334,7 +1547,7 @@ async fn complete_e2ee_session_tasks(
         }
     });
 
-    let write_events = events_tx.clone();
+    let write_bus = bus.clone();
     let chan_writer = shared_chan.clone();
     let writer_shutdown_tx = shutdown_tx.clone();
     let mut writer_shutdown_rx = shutdown_rx.clone();
@@ -1373,12 +1586,12 @@ async fn complete_e2ee_session_tasks(
                             let _ = receipt.send(Err(OutboxSendError::TransportFailed));
                         }
                         let _ = writer_shutdown_tx.send(true);
-                        let _ = write_events.send(ClientInboundEvent::Disconnected);
+                        write_bus.deliver_disconnected();
                         break;
                     };
                     if ct_out_tx.send((ct, receipt)).await.is_err() {
                         let _ = writer_shutdown_tx.send(true);
-                        let _ = write_events.send(ClientInboundEvent::Disconnected);
+                        write_bus.deliver_disconnected();
                         break;
                     }
                 }
@@ -1386,7 +1599,7 @@ async fn complete_e2ee_session_tasks(
         }
     });
 
-    let events_in = events_tx.clone();
+    let read_bus = bus.clone();
     let chan_reader = shared_chan;
     let owned_host_id = host_id.to_string();
     let reader_shutdown_tx = shutdown_tx;
@@ -1412,8 +1625,7 @@ async fn complete_e2ee_session_tasks(
                                 E2EE_FRAME_WIRE | E2EE_FRAME_WIRE_JSON => {
                                     match WireMessage::decode_e2ee(&plain) {
                                         Ok(wire) => {
-                                            sync_to_replica(&owned_host_id, replica.as_deref(), &wire).await;
-                                            let _ = events_in.send(ClientInboundEvent::Wire(wire));
+                                            read_bus.deliver_wire(wire);
                                         }
                                         Err(err) => {
                                             tracing::warn!(host_id = %owned_host_id, error = %err, compressed_bytes = plain.len(), "failed to decode E2EE wire message");
@@ -1422,7 +1634,7 @@ async fn complete_e2ee_session_tasks(
                                 }
                                 E2EE_FRAME_TERMINAL => {
                                     if let Ok(term) = TerminalBinaryFrame::decode(&plain[1..]) {
-                                        let _ = events_in.send(ClientInboundEvent::Terminal(term));
+                                        read_bus.deliver_terminal(term);
                                     }
                                 }
                                 _ => {}
@@ -1441,7 +1653,7 @@ async fn complete_e2ee_session_tasks(
             }
         }
         let _ = reader_shutdown_tx.send(true);
-        let _ = events_in.send(ClientInboundEvent::Disconnected);
+        read_bus.deliver_disconnected();
     });
 
     Ok(HostSessionHandle {
@@ -1449,7 +1661,8 @@ async fn complete_e2ee_session_tasks(
         via_ssh_tunnel: false,
         welcome_host: None,
         out_tx,
-        events_tx,
+        bus,
+        fleet_workspace_mirror: None,
         _ssh_tunnel: None,
     })
 }
@@ -1860,162 +2073,6 @@ pub async fn connect_smart(
     connect_smart_with_fallback_relays(profile, &[], replica).await
 }
 
-async fn retry_replica_write<F>(mut op: F) -> Result<(), orbit_store::StoreError>
-where
-    F: FnMut() -> Result<(), orbit_store::StoreError>,
-{
-    const BACKOFF_MS: [u64; 2] = [25, 75];
-    let mut attempt = 0usize;
-    loop {
-        match op() {
-            Ok(()) => return Ok(()),
-            Err(err) if err.is_busy() && attempt < BACKOFF_MS.len() => {
-                let delay = Duration::from_millis(BACKOFF_MS[attempt]);
-                attempt += 1;
-                tokio::time::sleep(delay).await;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-async fn sync_to_replica(host_id: &str, store: Option<&OrbitStore>, msg: &WireMessage) {
-    let Some(store) = store else { return };
-    match msg {
-        WireMessage::WorkspacesSnapshot { workspaces, .. } => {
-            for ws in workspaces {
-                let _ = store.upsert_workspace(ws);
-            }
-            if !host_id.is_empty() {
-                let _ = store.upsert_replica_workspaces(host_id, workspaces);
-            }
-        }
-        WireMessage::WorkspaceCreated { workspace, .. }
-        | WireMessage::WorkspaceUpdated { workspace } => {
-            let _ = store.upsert_workspace(workspace);
-            if !host_id.is_empty() {
-                let _ = store.upsert_single_replica_workspace(host_id, workspace);
-            }
-        }
-        WireMessage::AgentsSnapshot { agents, .. } => {
-            if !host_id.is_empty() {
-                let _ = store.upsert_replica_agents(host_id, agents);
-            } else {
-                for ag in agents {
-                    let _ = store.upsert_agent(ag, None);
-                }
-            }
-        }
-        WireMessage::AgentCreated { agent, .. } | WireMessage::AgentUpdated { agent } => {
-            if !host_id.is_empty() {
-                let _ = store.upsert_single_replica_agent(host_id, agent);
-            } else {
-                let _ = store.upsert_agent(agent, None);
-            }
-        }
-        WireMessage::AgentForked {
-            agent, workspace, ..
-        } => {
-            if let Some(ws) = workspace {
-                let _ = store.upsert_workspace(ws);
-                if !host_id.is_empty() {
-                    let _ = store.upsert_single_replica_workspace(host_id, ws);
-                }
-            }
-            if !host_id.is_empty() {
-                let _ = store.upsert_single_replica_agent(host_id, agent);
-            } else {
-                let _ = store.upsert_agent(agent, None);
-            }
-        }
-        WireMessage::AgentDeleted { agent_id } => {
-            if !host_id.is_empty() {
-                let _ = store.delete_replica_agent(host_id, agent_id);
-            }
-        }
-        WireMessage::TimelineCatchup {
-            agent_id,
-            events,
-            has_older_history,
-            ..
-        } => {
-            let min_incoming_pos = events.iter().filter(|e| e.seq > 0).map(|e| e.seq).min();
-            let existing_tail_max = if *has_older_history {
-                store
-                    .fetch_replica_timeline_tail(agent_id, 1)
-                    .ok()
-                    .and_then(|(evs, _)| evs.last().map(|e| e.seq))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let is_tail_jump = *has_older_history
-                && existing_tail_max > 0
-                && min_incoming_pos.is_some_and(|min_s| min_s > existing_tail_max);
-            let persist_res = if is_tail_jump {
-                retry_replica_write(|| {
-                    store.replace_replica_timeline_for_host(host_id, agent_id, events)
-                })
-                .await
-            } else {
-                retry_replica_write(|| {
-                    store.upsert_replica_timeline_events_batch_for_host(host_id, events)
-                })
-                .await
-            };
-            if let Err(err) = persist_res {
-                tracing::warn!(
-                    host_id = %host_id,
-                    agent_id = %agent_id,
-                    error = %err,
-                    "failed to persist TimelineCatchup batch to replica; resetting contiguous cursor"
-                );
-                let _ = store.clear_replica_contiguous_seq(agent_id);
-            } else if *has_older_history {
-                let _ = store.set_replica_has_older(agent_id, true);
-            }
-        }
-        WireMessage::TimelineHistoryPage {
-            agent_id,
-            events,
-            has_more_older,
-            ..
-        } => {
-            if !events.is_empty()
-                && let Err(err) = retry_replica_write(|| {
-                    store.upsert_replica_timeline_events_batch_for_host(host_id, events)
-                })
-                .await
-            {
-                tracing::warn!(
-                    host_id = %host_id,
-                    agent_id = %agent_id,
-                    error = %err,
-                    "failed to persist TimelineHistoryPage batch to replica"
-                );
-            } else {
-                let _ = store.set_replica_has_older(agent_id, *has_more_older);
-            }
-        }
-        WireMessage::TimelineLive { event } => {
-            if let Err(err) =
-                retry_replica_write(|| store.upsert_replica_timeline_event_for_host(host_id, event))
-                    .await
-            {
-                tracing::warn!(
-                    host_id = %host_id,
-                    agent_id = %event.agent_id,
-                    seq = event.seq,
-                    error = %err,
-                    "failed to persist TimelineLive event to replica; resetting contiguous cursor"
-                );
-                let _ = store.clear_replica_contiguous_seq(&event.agent_id);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Fleet coordinator embedded inside standalone CLI/mobile consumers.
 pub struct MultiHostFleet {
     hosts: RwLock<HashMap<String, SavedHostProfile>>,
@@ -2077,7 +2134,8 @@ impl MultiHostFleet {
                 .cloned()
                 .ok_or(ClientCoreError::Unreachable)?
         };
-        let handle = connect_smart(&profile, Some(self.replica_store.clone())).await?;
+        let mut handle = connect_smart(&profile, None).await?;
+        handle.fleet_workspace_mirror = Some(self.replica_store.clone());
         {
             let mut guard = self
                 .hosts
@@ -2128,7 +2186,7 @@ mod direct_auth_tests {
             request_id,
             WireMessage::GetFimConfig { request_id },
             Duration::from_millis(20),
-            |msg| matches!(msg, WireMessage::FimConfigState { request_id: id, .. } if *id == request_id),
+            move |msg| matches!(msg, WireMessage::FimConfigState { request_id: id, .. } if *id == request_id),
         );
         let result = tokio::time::timeout(Duration::from_secs(1), request)
             .await
@@ -2153,21 +2211,15 @@ mod direct_auth_tests {
         );
         let reply = async {
             assert!(out.recv().await.is_some());
-            handle
-                .events_tx
-                .send(ClientInboundEvent::Wire(WireMessage::RpcError {
-                    request_id: Some(Uuid::new_v4()),
-                    code: "other".into(),
-                    message: "unrelated".into(),
-                }))
-                .expect("active receiver");
-            handle
-                .events_tx
-                .send(ClientInboundEvent::Wire(WireMessage::FimConfigState {
-                    request_id: id,
-                    config: Default::default(),
-                }))
-                .expect("active receiver");
+            handle.inject_test_wire(WireMessage::RpcError {
+                request_id: Some(Uuid::new_v4()),
+                code: "other".into(),
+                message: "unrelated".into(),
+            });
+            handle.inject_test_wire(WireMessage::FimConfigState {
+                request_id: id,
+                config: Default::default(),
+            });
         };
         let (result, ()) = tokio::join!(request, reply);
         assert!(matches!(
@@ -2190,13 +2242,11 @@ mod direct_auth_tests {
         let flood = async {
             assert!(out.recv().await.is_some());
             for _ in 0..32 {
-                let _ = handle
-                    .events_tx
-                    .send(ClientInboundEvent::Wire(WireMessage::RpcError {
-                        request_id: Some(Uuid::new_v4()),
-                        code: "noise".into(),
-                        message: "unrelated".into(),
-                    }));
+                handle.inject_test_wire(WireMessage::RpcError {
+                    request_id: Some(Uuid::new_v4()),
+                    code: "noise".into(),
+                    message: "unrelated".into(),
+                });
             }
         };
         let (lagged_res, ()) = tokio::join!(request, flood);
@@ -2222,7 +2272,7 @@ mod direct_auth_tests {
         );
         let disc = async {
             assert!(out2.recv().await.is_some());
-            let _ = handle2.events_tx.send(ClientInboundEvent::Disconnected);
+            handle2.inject_test_disconnected();
         };
         let (disc_res, ()) = tokio::join!(req2, disc);
         assert!(start2.elapsed() < Duration::from_secs(2));
@@ -2390,7 +2440,7 @@ mod direct_auth_tests {
                 };
                 if is_hello {
                     let welcome = WireMessage::Welcome {
-                        host: HostInfo {
+                        host: Box::new(HostInfo {
                             host_id: silent_hid.clone(),
                             hostname: "silent-direct".into(),
                             os: "linux".into(),
@@ -2406,7 +2456,7 @@ mod direct_auth_tests {
                             composer_draft_sync_supported: false,
                             supports_rich_side_sessions: false,
                             supports_exact_create_mode: false,
-                        },
+                        }),
                     };
                     let json = serde_json::to_string(&welcome).expect("welcome json");
                     ws.send(Message::Text(json.into()))
@@ -2472,7 +2522,7 @@ mod direct_auth_tests {
                 match decoded {
                     Some(WireMessage::Hello { .. }) => {
                         let welcome = WireMessage::Welcome {
-                            host: HostInfo {
+                            host: Box::new(HostInfo {
                                 host_id: pong_hid.clone(),
                                 hostname: "pong-direct".into(),
                                 os: "linux".into(),
@@ -2488,7 +2538,7 @@ mod direct_auth_tests {
                                 composer_draft_sync_supported: false,
                                 supports_rich_side_sessions: false,
                                 supports_exact_create_mode: false,
-                            },
+                            }),
                         };
                         let json = serde_json::to_string(&welcome).expect("welcome json");
                         ws.send(Message::Text(json.into()))
@@ -2723,19 +2773,15 @@ mod voice_rpc_tests {
             for _ in 0..2 {
                 assert!(requests.recv().await.is_some())
             }
-            session
-                .events_tx
-                .send(ClientInboundEvent::Wire(WireMessage::RpcError {
-                    request_id: Some(other),
-                    code: "other_error".into(),
-                    message: String::new(),
-                }))?;
-            session.events_tx.send(ClientInboundEvent::Wire(
-                WireMessage::VoicePermissionResult {
-                    request_id: id,
-                    safety: VoiceApprovalSafety::RequiresVisualConfirmation,
-                },
-            ))?;
+            session.inject_test_wire(WireMessage::RpcError {
+                request_id: Some(other),
+                code: "other_error".into(),
+                message: String::new(),
+            });
+            session.inject_test_wire(WireMessage::VoicePermissionResult {
+                request_id: id,
+                safety: VoiceApprovalSafety::RequiresVisualConfirmation,
+            });
             Ok::<_, Box<dyn std::error::Error>>(())
         };
         let (a, b, sent) = tokio::join!(
@@ -2748,6 +2794,42 @@ mod voice_rpc_tests {
             matches!(a?, WireMessage::VoicePermissionResult { request_id, .. } if request_id == id)
         );
         assert_eq!(b.expect_err("correlated daemon error").code, "other_error");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_by_id_isolated_from_pty_binary_bursts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (session, mut outbound) = HostSessionHandle::new_test_channel();
+        let req_id = uuid::Uuid::new_v4();
+
+        let flood_and_reply = async {
+            assert!(outbound.recv().await.is_some());
+            // Flood 4,000 PTY binary frames (> broadcast buffer size 2048) while RPC is in flight.
+            for idx in 0..4_000u32 {
+                session.inject_test_terminal(TerminalBinaryFrame::Output {
+                    slot: 1,
+                    data: format!("pty burst line {idx}\r\n").into_bytes(),
+                });
+            }
+            session.inject_test_wire(WireMessage::FimConfigState {
+                request_id: req_id,
+                config: orbit_protocol::FimConfig::default(),
+            });
+        };
+
+        let rpc_fut = session.request_by_id(
+            req_id,
+            WireMessage::GetFimConfig { request_id: req_id },
+            Duration::from_secs(2),
+            move |msg| matches!(msg, WireMessage::FimConfigState { request_id: id, .. } if *id == req_id),
+        );
+
+        let (rpc_res, ()) = tokio::join!(rpc_fut, flood_and_reply);
+        assert!(
+            matches!(rpc_res?, WireMessage::FimConfigState { request_id, .. } if request_id == req_id),
+            "PTY binary bursts must never lag or fail correlated in-flight RPCs"
+        );
         Ok(())
     }
 }

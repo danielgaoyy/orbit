@@ -149,7 +149,7 @@ impl OrbitStore {
         parent_latest_seq: u64,
         warm: bool,
     ) -> Result<Option<SideQuestionThreadSnapshot>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let header = conn
             .query_row(
                 "SELECT side_thread_id, scope_key, parent_agent_id, cwd, provider_json,
@@ -292,7 +292,7 @@ impl OrbitStore {
         entry: &SideQuestionEntryRecord,
     ) -> Result<u64, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let existing_seq: Option<i64> = tx
             .query_row(

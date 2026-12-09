@@ -678,7 +678,7 @@ pub async fn spawn_claude_session(
     let shim_instance_id = shim.shim_instance_id().map(ToOwned::to_owned);
     let exit_ledger_path = shim.exit_ledger_path().map(ToOwned::to_owned);
 
-    tokio::spawn(run_claude_actor(
+    tokio::spawn(Box::pin(run_claude_actor(
         cfg,
         preassigned_session_id,
         shim,
@@ -689,7 +689,7 @@ pub async fn spawn_claude_session(
         startup_fast_notice,
         cmd_rx,
         evt_tx,
-    ));
+    )));
 
     Ok(ProviderSessionHandle {
         cmd_tx,
@@ -726,15 +726,103 @@ struct PendingClaudePlanModeSwitch {
 struct SuspendedClaudeLiveTurn {
     turn_id: String,
     message_ids: Vec<String>,
+    active_msg_id: String,
     streamed_blocks: HashMap<u64, (String, String)>,
     emitted_text_in_turn: bool,
     last_call_prompt_tokens: Option<u64>,
     root_turn_model: Option<String>,
+    reattach_guard: crate::driver::ReattachSegmentGuard,
+    deferred_open_segments: crate::driver::DeferredOpenSegments,
+}
+
+const MAX_DECLARED_CLAUDE_TASKS: usize = 256;
+
+/// Evicts oldest terminal (non-`Running`) subagent descriptors from `declared_tasks` (and their
+/// reverse mappings in `tool_use_to_task`) once the map exceeds `max_entries`, while preserving
+/// every still-`Running` subagent.
+fn prune_completed_declared_tasks(
+    declared_tasks: &mut HashMap<String, ProviderSubagentDescriptor>,
+    tool_use_to_task: &mut HashMap<String, String>,
+    max_entries: usize,
+) {
+    if declared_tasks.len() <= max_entries {
+        return;
+    }
+    let mut terminal: Vec<(String, chrono::DateTime<Utc>)> = declared_tasks
+        .iter()
+        .filter(|(_, d)| d.status != ProviderSubagentStatus::Running)
+        .map(|(k, d)| (k.clone(), d.updated_at))
+        .collect();
+    terminal.sort_by_key(|(_, ts)| *ts);
+    let to_remove = declared_tasks.len().saturating_sub(max_entries);
+    let mut removed_ids: HashSet<String> = HashSet::new();
+    for (tid, _) in terminal.into_iter().take(to_remove) {
+        declared_tasks.remove(&tid);
+        removed_ids.insert(tid);
+    }
+    if !removed_ids.is_empty() {
+        tool_use_to_task.retain(|_, tid| !removed_ids.contains(tid));
+    }
+}
+
+/// Restores open (`streaming == true`) assistant message accumulators & segment provenance for a
+/// Claude turn entered during cold-reattach replay (R21-01 / R22-02), matching ACP & Pi.
+#[allow(clippy::too_many_arguments)]
+fn hydrate_claude_turn_open_segments(
+    active_msg_id: &mut String,
+    streamed_blocks: &mut HashMap<u64, (String, String)>,
+    emitted_text_in_turn: &mut bool,
+    reattach_guard: &mut crate::driver::ReattachSegmentGuard,
+    deferred_open_segments: &mut crate::driver::DeferredOpenSegments,
+    turn_id: &str,
+    boot_seq: u64,
+    historical_open_segments: &mut HashMap<String, Vec<crate::driver::PersistedOpenSegment>>,
+) {
+    streamed_blocks.clear();
+    *emitted_text_in_turn = false;
+    reattach_guard.clear();
+    deferred_open_segments.clear();
+    let Some(open_segs) = historical_open_segments.remove(turn_id) else {
+        return;
+    };
+    for seg in open_segs {
+        if seg.item_id.is_empty() {
+            continue;
+        }
+        if seg.covered_through_shim_seq > 0 {
+            reattach_guard.insert_provenance(
+                seg.item_id.clone(),
+                crate::driver::OpenSegmentReattachProvenance {
+                    covered_through_shim_seq: seg.covered_through_shim_seq,
+                    first_source_shim_seq: seg.effective_first_seq(),
+                    has_legacy_unsequenced: false,
+                    ambiguous_ring_evicted_legacy: false,
+                },
+            );
+        }
+        if seg.effective_first_seq() > boot_seq {
+            if let Some((base_id, _)) = seg.item_id.rsplit_once('_')
+                && !base_id.is_empty()
+            {
+                *active_msg_id = base_id.to_string();
+            }
+            deferred_open_segments.insert(seg.item_id, seg.text);
+            continue;
+        }
+        if let Some((base_id, idx_str)) = seg.item_id.rsplit_once('_')
+            && let Ok(idx) = idx_str.parse::<u64>()
+            && !base_id.is_empty()
+        {
+            *active_msg_id = base_id.to_string();
+            streamed_blocks.insert(idx, ("text".into(), seg.text));
+            *emitted_text_in_turn = true;
+        }
+    }
 }
 
 fn hydrate_reattached_claude_bg_tasks(
     persisted: &[crate::PersistedBackgroundTask],
-    tool_cache: &mut HashMap<String, ToolCallDetail>,
+    tool_cache: &mut crate::driver::ToolCallCache<ToolCallDetail>,
     bg_bash_tasks: &mut HashMap<String, (String, ToolCallDetail, BackgroundTaskInfo)>,
     bg_tool_use_to_task: &mut HashMap<String, String>,
     bg_tool_uses: &mut HashMap<String, BackgroundTaskInfo>,
@@ -785,9 +873,9 @@ async fn handle_claude_task_notification(
     bg_bash_tasks: &mut HashMap<String, (String, ToolCallDetail, BackgroundTaskInfo)>,
     bg_tool_use_to_task: &mut HashMap<String, String>,
     bg_tool_uses: &mut HashMap<String, BackgroundTaskInfo>,
-    tool_cache: &mut HashMap<String, ToolCallDetail>,
+    tool_cache: &mut crate::driver::ToolCallCache<ToolCallDetail>,
     declared_tasks: &mut HashMap<String, ProviderSubagentDescriptor>,
-    tool_use_to_task: &HashMap<String, String>,
+    tool_use_to_task: &mut HashMap<String, String>,
     evt_tx: &mpsc::Sender<DriverEvent>,
 ) {
     let raw_task_id = val
@@ -811,7 +899,7 @@ async fn handle_claude_task_notification(
     {
         bg_tool_use_to_task.remove(&call_id);
         bg_tool_uses.remove(&call_id);
-        tool_cache.remove(&call_id);
+        tool_cache.complete(&call_id);
         if bg_info.log_path.is_none() {
             bg_info.log_path = val
                 .get("output_file")
@@ -917,6 +1005,7 @@ async fn handle_claude_task_notification(
             declared_tasks.insert(tid.clone(), synthesized.clone());
             synthesized
         };
+        prune_completed_declared_tasks(declared_tasks, tool_use_to_task, MAX_DECLARED_CLAUDE_TASKS);
         let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
         if let Some(summary) = val.get("summary").and_then(|v| v.as_str())
             && !summary.trim().is_empty()
@@ -1136,6 +1225,8 @@ async fn run_claude_actor(
     let mut active_msg_id: String = "claude_msg_0".into();
     let mut streamed_blocks: HashMap<u64, (String, String)> = HashMap::new(); // index -> (kind, accum)
     let mut emitted_text_in_turn = false;
+    let mut reattach_guard = crate::driver::ReattachSegmentGuard::default();
+    let mut deferred_open_segments = crate::driver::DeferredOpenSegments::default();
     if is_reattached {
         let reattach_boot_seq = crate::driver::resolve_reattach_replay_bounds(
             is_reattached,
@@ -1145,28 +1236,45 @@ async fn run_claude_actor(
         )
         .0;
         for (mid, text) in &cfg.persisted_open_assistant_segments {
-            if !mid.is_empty()
-                && !text.is_empty()
-                && let Some(prov) = cfg
+            if !mid.is_empty() {
+                let prov = cfg
                     .persisted_reattach_state
                     .open_segment_provenance
-                    .get(mid)
-                && !prov.ambiguous_ring_evicted_legacy
-                && prov.covered_through_shim_seq > 0
-                && prov.covered_through_shim_seq <= reattach_boot_seq
-                && let Some((base_id, idx_str)) = mid.rsplit_once('_')
-                && let Ok(idx) = idx_str.parse::<u64>()
-                && !base_id.is_empty()
-            {
-                active_msg_id = base_id.to_string();
-                streamed_blocks.insert(idx, ("text".into(), text.clone()));
-                emitted_text_in_turn = true;
+                    .get(mid);
+                let is_ambig = prov.is_some_and(|p| p.ambiguous_ring_evicted_legacy);
+                let first_seq = prov.map(|p| p.effective_first_seq()).unwrap_or(0);
+                if let Some((base_id, idx_str)) = mid.rsplit_once('_')
+                    && let Ok(idx) = idx_str.parse::<u64>()
+                    && !base_id.is_empty()
+                {
+                    if active_msg_id == "claude_msg_0" || !is_ambig {
+                        active_msg_id = base_id.to_string();
+                    }
+                    if !is_ambig && first_seq > reattach_boot_seq {
+                        deferred_open_segments.insert(mid.clone(), text.clone());
+                        continue;
+                    }
+                    if !is_ambig {
+                        streamed_blocks.insert(idx, ("text".into(), text.clone()));
+                        emitted_text_in_turn = true;
+                    }
+                } else if !is_ambig && first_seq > reattach_boot_seq {
+                    deferred_open_segments.insert(mid.clone(), text.clone());
+                }
             }
         }
+        reattach_guard = crate::driver::ReattachSegmentGuard::new(
+            &cfg.persisted_reattach_state.open_segment_provenance,
+        );
     }
+    let mut historical_open_segments: HashMap<String, Vec<crate::driver::PersistedOpenSegment>> =
+        cfg.persisted_reattach_state
+            .persisted_historical_open_segments
+            .clone();
     let mut last_call_prompt_tokens: Option<u64> = None;
     let mut root_turn_model: Option<String> = None;
-    let mut tool_cache: HashMap<String, ToolCallDetail> = HashMap::new();
+    let mut tool_cache: crate::driver::ToolCallCache<ToolCallDetail> =
+        crate::driver::ToolCallCache::default();
     let mut managed_dispatches = HashSet::new();
     let mut pending_perms: HashMap<String, PendingClaudePerm> = HashMap::new();
     let mut pending_perm_order: VecDeque<String> = VecDeque::new();
@@ -1372,8 +1480,16 @@ async fn run_claude_actor(
             steer_interrupt_sent_for_turn = false;
             active_turn_id = Some(already.turn_id.clone());
             active_turn_message_ids = already.message_ids;
-            streamed_blocks.clear();
-            emitted_text_in_turn = false;
+            hydrate_claude_turn_open_segments(
+                &mut active_msg_id,
+                &mut streamed_blocks,
+                &mut emitted_text_in_turn,
+                &mut reattach_guard,
+                &mut deferred_open_segments,
+                &already.turn_id,
+                boot_seq,
+                &mut historical_open_segments,
+            );
             last_call_prompt_tokens = None;
             root_turn_model = None;
             emit_turn_activated(&evt_tx, &already.turn_id, already.message_id).await;
@@ -1451,16 +1567,19 @@ async fn run_claude_actor(
         }
     }
 
+    let mut uncertain_wake_deadline = crate::driver::ActorDeadline::new(Duration::from_millis(250));
+    let mut failed_settlement_deadline =
+        crate::driver::ActorDeadline::new(Duration::from_millis(350));
+
     loop {
-        if let Some(seq) = pending_frame_boundary.take()
-            && pending_attribution_frames
-                .oldest_seq()
-                .is_none_or(|min_seq| seq < min_seq)
-            && crate::driver::can_flush_frame_boundary(seq, &failed_control_settlements)
-        {
-            cfg.shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
-            emit_shim_frame_boundary(&evt_tx, seq).await;
-        }
+        crate::driver::flush_pending_frame_boundary_if_safe(
+            &mut pending_frame_boundary,
+            &pending_attribution_frames,
+            &failed_control_settlements,
+            &cfg.shim_seq_tracker,
+            &evt_tx,
+        )
+        .await;
         if !reattach_router.is_replaying(last_seen_frame_seq) {
             if reattach_control_reconcile.is_due() && ready_replay_frames.is_empty() {
                 if is_offline_replay {
@@ -1501,10 +1620,13 @@ async fn run_claude_actor(
                 active_turn_is_historical_recovery = false;
                 active_turn_id = Some(suspended.turn_id.clone());
                 active_turn_message_ids = suspended.message_ids;
+                active_msg_id = suspended.active_msg_id;
                 streamed_blocks = suspended.streamed_blocks;
                 emitted_text_in_turn = suspended.emitted_text_in_turn;
                 last_call_prompt_tokens = suspended.last_call_prompt_tokens;
                 root_turn_model = suspended.root_turn_model;
+                reattach_guard = suspended.reattach_guard;
+                deferred_open_segments = suspended.deferred_open_segments;
                 emit_turn_activated(&evt_tx, &suspended.turn_id, None).await;
             }
             if boot_deferred_drain_pending {
@@ -1575,50 +1697,39 @@ async fn run_claude_actor(
                 }
             }
         }
-        let reattach_ready_before_rx = if ready_replay_frames.is_empty() {
-            match reattach_merger.should_pop_before_rx() {
-                Ok(b) => b,
-                Err(err) => {
-                    tracing::warn!(
-                        agent_id = %cfg.agent_id,
-                        error = %err,
-                        "Claude ReattachJournalRingMerger failed (fail-closed)"
-                    );
-                    pending_attribution_frames.clear();
-                    ready_replay_frames.clear();
-                    reattach_merger.clear();
-                    crate::driver::emit_reattach_merge_failure(
-                        &evt_tx,
-                        &err,
-                        &cfg.persisted_reattach_state.shim_generation_id,
-                        shim.shim_instance_id(),
-                        last_seen_frame_seq.saturating_add(1),
-                    )
-                    .await;
-                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                    break;
-                }
-            }
-        } else {
-            false
+        let Some(reattach_ready_before_rx) = crate::driver::check_reattach_ready_before_rx(
+            "Claude",
+            &cfg.agent_id,
+            &cfg.persisted_reattach_state.shim_generation_id,
+            shim.shim_instance_id(),
+            last_seen_frame_seq,
+            &mut pending_attribution_frames,
+            &mut ready_replay_frames,
+            &mut reattach_merger,
+            &evt_tx,
+        )
+        .await
+        else {
+            break;
         };
+        let reattach_retry_at = reattach_control_reconcile.retry_deadline();
+        let uncertain_wake_needed = active_turn_id.is_none()
+            && autonomous_wakeup_turn_id.is_none()
+            && ready_replay_frames.is_empty()
+            && uncertain_prompts.has_new_turn()
+            && (crate::driver::has_any_queued_prompt(
+                &pending_interrupt_replacement,
+                &pending_human_steers,
+                &queued_prompts,
+            ) || !pending_attribution_frames.is_empty());
+        let uncertain_wake_at = uncertain_wake_deadline.sync(uncertain_wake_needed);
+        let settlement_retry_at =
+            failed_settlement_deadline.sync(!failed_control_settlements.is_empty());
         tokio::select! {
-            _ = async {
-                if let Some(dl) = reattach_control_reconcile.retry_deadline() {
-                    tokio::time::sleep_until(dl).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if reattach_control_reconcile.retry_deadline().is_some() => {}
-            _ = tokio::time::sleep(Duration::from_millis(250)), if active_turn_id.is_none()
-                && autonomous_wakeup_turn_id.is_none()
-                && ready_replay_frames.is_empty()
-                && uncertain_prompts.has_new_turn()
-                && (!pending_human_steers.is_empty()
-                    || !queued_prompts.is_empty()
-                    || pending_interrupt_replacement.is_some()
-                    || !pending_attribution_frames.is_empty()) =>
+            _ = crate::driver::wait_deadline(reattach_retry_at), if reattach_retry_at.is_some() => {}
+            _ = crate::driver::wait_deadline(uncertain_wake_at), if uncertain_wake_at.is_some() =>
             {
+                uncertain_wake_deadline.clear();
                 if !pending_attribution_frames.is_empty() {
                     match crate::driver::check_pending_attribution_buffer(
                         &mut uncertain_prompts,
@@ -1640,37 +1751,26 @@ async fn run_claude_actor(
                                 streamed_blocks.clear();
                                 emitted_text_in_turn = false;
                                 last_call_prompt_tokens = None;
-                                emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: u.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
+                                crate::driver::emit_turn_running_dispatched(
                                     &evt_tx,
                                     &u.turn_id,
+                                    u.message_id,
                                     &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
                                 )
                                 .await;
                             }
-                            if let Err(err) = pending_attribution_frames
-                                .drain_into_replay(&mut ready_replay_frames, None)
+                            if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                "Claude",
+                                &cfg.agent_id,
+                                "wake",
+                                &mut pending_attribution_frames,
+                                &mut ready_replay_frames,
+                                None,
+                                None,
+                                &evt_tx,
+                            )
+                            .await
                             {
-                                tracing::warn!(
-                                    agent_id = %cfg.agent_id,
-                                    error = %err,
-                                    "Claude PendingAttributionBuffer spill handoff failed (fail-closed)"
-                                );
-                                pending_attribution_frames.clear();
-                                ready_replay_frames.clear();
-                                let _ = evt_tx
-                                    .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                        "Pending attribution spill handoff failed (fail-closed): {err}"
-                                    ) })
-                                    .await;
-                                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                 break;
                             }
                             continue;
@@ -2727,7 +2827,7 @@ async fn run_claude_actor(
                         turn_id,
                         message_id,
                         dispatched_after_seq,
-                        receipt,
+                        mut receipt,
                     } => {
                         let mut promoted = false;
                         match crate::driver::resolve_confirm_uncertain_prompt(
@@ -2767,63 +2867,42 @@ async fn run_claude_actor(
                                     emitted_text_in_turn = false;
                                     last_call_prompt_tokens = None;
                                     root_turn_model = None;
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
+                                    crate::driver::emit_turn_running_dispatched(
                                         &evt_tx,
                                         &u.turn_id,
+                                        u.message_id,
                                         &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
                                     )
                                     .await;
                                 }
-                                if let Err(err) = pending_attribution_frames
-                                    .drain_into_replay(&mut ready_replay_frames, None)
+                                if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                    "Claude",
+                                    &cfg.agent_id,
+                                    "confirm",
+                                    &mut pending_attribution_frames,
+                                    &mut ready_replay_frames,
+                                    None,
+                                    Some(&mut receipt),
+                                    &evt_tx,
+                                )
+                                .await
                                 {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Claude PendingAttributionBuffer confirm spill handoff failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    if let Some(r) = receipt {
-                                        r.resolve(false);
-                                    }
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill handoff failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                     break;
                                 }
                             }
                             crate::driver::ConfirmUncertainOutcome::DeferUntilAfterSeq(_) => {
-                                if let Err(err) = pending_attribution_frames
-                                    .drain_into_replay(&mut ready_replay_frames, None)
+                                if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                    "Claude",
+                                    &cfg.agent_id,
+                                    "deferred",
+                                    &mut pending_attribution_frames,
+                                    &mut ready_replay_frames,
+                                    None,
+                                    Some(&mut receipt),
+                                    &evt_tx,
+                                )
+                                .await
                                 {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Claude PendingAttributionBuffer deferred spill handoff failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    if let Some(r) = receipt {
-                                        r.resolve(false);
-                                    }
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill handoff failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                     break;
                                 }
                             }
@@ -2854,105 +2933,25 @@ async fn run_claude_actor(
                     shim.rx.recv().await
                 }
             } => {
-                let maybe_frame = if !ready_replay_frames.is_empty() {
-                    match ready_replay_frames.pop_next() {
-                        Ok(crate::driver::ReplayPopOutcome::Frame(replayed)) => Some(replayed),
-                        Ok(crate::driver::ReplayPopOutcome::Exhausted) => continue,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Claude ReplaySpillQueue read failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            let _ = evt_tx
-                                .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                    "Pending attribution replay read failed (fail-closed): {err}"
-                                ) })
-                                .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else if reattach_ready_before_rx {
-                    match reattach_merger.pop_ready_before_rx() {
-                        Ok(Some(crate::driver::RingFrameAction::Emit(replayed))) => Some(replayed),
-                        Ok(Some(crate::driver::RingFrameAction::SkipDuplicate)) | Ok(None) => {
-                            continue;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Claude ReattachJournalRingMerger local replay failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else if let Some(raw_frame) = maybe_frame {
-                    match reattach_merger.accept_ring_frame(raw_frame) {
-                        Ok(crate::driver::RingFrameAction::Emit(f)) => Some(f),
-                        Ok(crate::driver::RingFrameAction::SkipDuplicate) => continue,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Claude ReattachJournalRingMerger ring conflict detected (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else {
-                    match reattach_merger.on_rx_eof() {
-                        Ok(crate::driver::ReplayPopOutcome::Frame(replayed)) => Some(replayed),
-                        Ok(crate::driver::ReplayPopOutcome::Exhausted) => None,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Claude ReattachJournalRingMerger EOF drain failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
+                let maybe_frame = match crate::driver::resolve_next_shim_frame(
+                    "Claude",
+                    &cfg.agent_id,
+                    &cfg.persisted_reattach_state.shim_generation_id,
+                    shim.shim_instance_id(),
+                    last_seen_frame_seq,
+                    reattach_ready_before_rx,
+                    maybe_frame,
+                    &mut pending_attribution_frames,
+                    &mut ready_replay_frames,
+                    &mut reattach_merger,
+                    &evt_tx,
+                )
+                .await
+                {
+                    crate::driver::NextShimFrameAction::Frame(f) => Some(f),
+                    crate::driver::NextShimFrameAction::Skip => continue,
+                    crate::driver::NextShimFrameAction::Eof => None,
+                    crate::driver::NextShimFrameAction::FatalFailClosed => break,
                 };
                 let Some(frame) = maybe_frame else {
                     if !pending_attribution_frames.is_empty() {
@@ -2976,18 +2975,11 @@ async fn run_claude_actor(
                                     emitted_text_in_turn = false;
                                     last_call_prompt_tokens = None;
                                     root_turn_model = None;
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
+                                    crate::driver::emit_turn_running_dispatched(
                                         &evt_tx,
                                         &u.turn_id,
+                                        u.message_id,
                                         &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
                                     )
                                     .await;
                                 }
@@ -3008,24 +3000,15 @@ async fn run_claude_actor(
                         }
                     }
                     ready_replay_frames.clear();
-                    emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                    emit_dropped_queued_prompts(
+                    crate::driver::drop_all_pending_and_active_prompts(
                         &evt_tx,
-                        pending_interrupt_replacement.take(),
+                        active_turn_id.as_deref(),
+                        &mut active_turn_message_ids,
+                        &mut pending_human_steers,
+                        &mut pending_interrupt_replacement,
                         &mut queued_prompts,
                     )
                     .await;
-                    if let Some(ref tid) = active_turn_id {
-                        let active_ids = std::mem::take(&mut active_turn_message_ids);
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            tid,
-                            &active_ids,
-                            AgentMessageDeliveryStatus::Dropped,
-                            None,
-                        )
-                        .await;
-                    }
                     break;
                 };
                 if !pending_attribution_frames.is_empty() {
@@ -3051,20 +3034,16 @@ async fn run_claude_actor(
                             if let ShimFrame::Exited { code } = frame {
                                 pending_attribution_frames.preserve_on_exit(&uncertain_prompts, code);
                             } else {
-                                if let Err(err) = pending_attribution_frames.push_frame(frame) {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Claude PendingAttributionBuffer spill failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
+                                if !crate::driver::push_pending_attribution_or_fail_closed(
+                                    "Claude",
+                                    &cfg.agent_id,
+                                    &mut pending_attribution_frames,
+                                    &mut ready_replay_frames,
+                                    frame,
+                                    &evt_tx,
+                                )
+                                .await
+                                {
                                     break;
                                 }
                                 continue;
@@ -3082,37 +3061,26 @@ async fn run_claude_actor(
                                 streamed_blocks.clear();
                                 emitted_text_in_turn = false;
                                 last_call_prompt_tokens = None;
-                                emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: u.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
+                                crate::driver::emit_turn_running_dispatched(
                                     &evt_tx,
                                     &u.turn_id,
+                                    u.message_id,
                                     &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
                                 )
                                 .await;
                             }
-                            if let Err(err) = pending_attribution_frames
-                                .drain_into_replay(&mut ready_replay_frames, Some(frame))
+                            if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                "Claude",
+                                &cfg.agent_id,
+                                "frame",
+                                &mut pending_attribution_frames,
+                                &mut ready_replay_frames,
+                                Some(frame),
+                                None,
+                                &evt_tx,
+                            )
+                            .await
                             {
-                                tracing::warn!(
-                                    agent_id = %cfg.agent_id,
-                                    error = %err,
-                                    "Claude PendingAttributionBuffer spill handoff failed (fail-closed)"
-                                );
-                                pending_attribution_frames.clear();
-                                ready_replay_frames.clear();
-                                let _ = evt_tx
-                                    .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                        "Pending attribution spill handoff failed (fail-closed): {err}"
-                                    ) })
-                                    .await;
-                                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                 break;
                             }
                             continue;
@@ -3223,10 +3191,15 @@ async fn run_claude_actor(
                                     suspended_live_turn = Some(SuspendedClaudeLiveTurn {
                                         turn_id: live_tid,
                                         message_ids: std::mem::take(&mut active_turn_message_ids),
+                                        active_msg_id: active_msg_id.clone(),
                                         streamed_blocks: std::mem::take(&mut streamed_blocks),
                                         emitted_text_in_turn,
                                         last_call_prompt_tokens: last_call_prompt_tokens.take(),
                                         root_turn_model: root_turn_model.take(),
+                                        reattach_guard: std::mem::take(&mut reattach_guard),
+                                        deferred_open_segments: std::mem::take(
+                                            &mut deferred_open_segments,
+                                        ),
                                     });
                                 }
                                 bg_wait_turn_id = None;
@@ -3234,8 +3207,16 @@ async fn run_claude_actor(
                                 active_turn_is_historical_recovery = true;
                                 active_turn_id = Some(already.turn_id.clone());
                                 active_turn_message_ids = already.message_ids;
-                                streamed_blocks.clear();
-                                emitted_text_in_turn = false;
+                                hydrate_claude_turn_open_segments(
+                                    &mut active_msg_id,
+                                    &mut streamed_blocks,
+                                    &mut emitted_text_in_turn,
+                                    &mut reattach_guard,
+                                    &mut deferred_open_segments,
+                                    &already.turn_id,
+                                    boot_seq,
+                                    &mut historical_open_segments,
+                                );
                                 last_call_prompt_tokens = None;
                                 root_turn_model = None;
                                 emit_turn_activated(&evt_tx, &already.turn_id, already.message_id)
@@ -3255,15 +3236,26 @@ async fn run_claude_actor(
                                     } else {
                                         already.message_ids
                                     };
+                                    active_msg_id = suspended.active_msg_id;
                                     streamed_blocks = suspended.streamed_blocks;
                                     emitted_text_in_turn = suspended.emitted_text_in_turn;
                                     last_call_prompt_tokens = suspended.last_call_prompt_tokens;
                                     root_turn_model = suspended.root_turn_model;
+                                    reattach_guard = suspended.reattach_guard;
+                                    deferred_open_segments = suspended.deferred_open_segments;
                                 } else {
                                     active_turn_id = Some(already.turn_id.clone());
                                     active_turn_message_ids = already.message_ids;
-                                    streamed_blocks.clear();
-                                    emitted_text_in_turn = false;
+                                    hydrate_claude_turn_open_segments(
+                                        &mut active_msg_id,
+                                        &mut streamed_blocks,
+                                        &mut emitted_text_in_turn,
+                                        &mut reattach_guard,
+                                        &mut deferred_open_segments,
+                                        &already.turn_id,
+                                        boot_seq,
+                                        &mut historical_open_segments,
+                                    );
                                     last_call_prompt_tokens = None;
                                     root_turn_model = None;
                                 }
@@ -3556,6 +3548,11 @@ async fn run_claude_actor(
                                                     updated_at: now,
                                                 };
                                                 declared_tasks.insert(task_id, desc.clone());
+                                                prune_completed_declared_tasks(
+                                                    &mut declared_tasks,
+                                                    &mut tool_use_to_task,
+                                                    MAX_DECLARED_CLAUDE_TASKS,
+                                                );
                                                 let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
                                             }
                                         }
@@ -3606,7 +3603,7 @@ async fn run_claude_actor(
                                             &mut bg_tool_uses,
                                             &mut tool_cache,
                                             &mut declared_tasks,
-                                            &tool_use_to_task,
+                                            &mut tool_use_to_task,
                                             &evt_tx,
                                         )
                                         .await;
@@ -3716,7 +3713,9 @@ async fn run_claude_actor(
                                 let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
                                 match ev_type {
                                     "message_start" => {
-                                        if let Some(mid) = ev.pointer("/message/id").and_then(|v| v.as_str()) {
+                                        if let Some(mid) = ev.pointer("/message/id").and_then(|v| v.as_str())
+                                            && active_msg_id != mid
+                                        {
                                             active_msg_id = mid.to_string();
                                             streamed_blocks.clear();
                                         }
@@ -3728,7 +3727,17 @@ async fn run_claude_actor(
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("")
                                             .to_string();
-                                        streamed_blocks.insert(idx, (btype, String::new()));
+                                        let initial_text = if btype == "text" {
+                                            let raw_item_id = format!("{active_msg_id}_{idx}");
+                                            let (effective_mid, _) =
+                                                reattach_guard.resolve_replay_item_id(&raw_item_id);
+                                            deferred_open_segments
+                                                .take(&effective_mid)
+                                                .unwrap_or_default()
+                                        } else {
+                                            String::new()
+                                        };
+                                        streamed_blocks.insert(idx, (btype, initial_text));
                                     }
                                     "content_block_delta" => {
                                         let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -3736,16 +3745,32 @@ async fn run_claude_actor(
                                         if dtype == "text_delta" {
                                             let chunk = ev.pointer("/delta/text").and_then(|v| v.as_str()).unwrap_or("");
                                             if !chunk.is_empty() {
+                                                let raw_item_id = format!("{active_msg_id}_{idx}");
+                                                let (effective_mid, _) =
+                                                    reattach_guard.resolve_replay_item_id(&raw_item_id);
                                                 let entry = streamed_blocks
                                                     .entry(idx)
                                                     .or_insert_with(|| ("text".into(), String::new()));
-                                                entry.1.push_str(chunk);
+                                                if let Some(preloaded) =
+                                                    deferred_open_segments.take(&effective_mid)
+                                                    && preloaded.len() > entry.1.len()
+                                                {
+                                                    entry.1 = preloaded;
+                                                }
+                                                if !reattach_guard.apply_chunk(
+                                                    &raw_item_id,
+                                                    &mut entry.1,
+                                                    chunk,
+                                                    pending_frame_boundary,
+                                                ) {
+                                                    continue;
+                                                }
                                                 let cleaned = sanitize_claude_visible_text(&entry.1);
                                                 if !cleaned.is_empty() {
                                                     emitted_text_in_turn = true;
                                                     let _ = evt_tx
                                                         .send(DriverEvent::AssistantText {
-                                                            item_id: format!("{active_msg_id}_{idx}"),
+                                                            item_id: effective_mid,
                                                             text: cleaned,
                                                             streaming: true,
                                                         })
@@ -3776,14 +3801,17 @@ async fn run_claude_actor(
                                         if let Some((btype, full_txt)) = streamed_blocks.get(&idx)
                                             && btype == "text"
                                         {
+                                            let raw_item_id = format!("{active_msg_id}_{idx}");
+                                            let (effective_mid, is_reconcile) =
+                                                reattach_guard.resolve_replay_item_id(&raw_item_id);
                                             let cleaned = sanitize_claude_visible_text(full_txt);
                                             if !cleaned.is_empty() {
                                                 last_assistant_text = Some(cleaned.clone());
                                                 let _ = evt_tx
                                                     .send(DriverEvent::AssistantText {
-                                                        item_id: format!("{active_msg_id}_{idx}"),
+                                                        item_id: effective_mid,
                                                         text: cleaned,
-                                                        streaming: false,
+                                                        streaming: is_reconcile,
                                                     })
                                                     .await;
                                             }
@@ -3937,13 +3965,16 @@ async fn run_claude_actor(
                                         {
                                             let cleaned = sanitize_claude_visible_text(txt);
                                             if !cleaned.is_empty() {
+                                                let raw_item_id = format!("{mid}_{i}");
+                                                let (effective_mid, is_reconcile) = reattach_guard
+                                                    .resolve_replay_item_id(&raw_item_id);
                                                 emitted_text_in_turn = true;
                                                 last_assistant_text = Some(cleaned.clone());
                                                 let _ = evt_tx
                                                     .send(DriverEvent::AssistantText {
-                                                        item_id: format!("{mid}_{i}"),
+                                                        item_id: effective_mid,
                                                         text: cleaned,
-                                                        streaming: false,
+                                                        streaming: is_reconcile,
                                                     })
                                                     .await;
                                             }
@@ -4006,10 +4037,11 @@ async fn run_claude_actor(
                                                     },
                                                 },
                                             };
-                                            if tool_cache.len() > 512 && !keep_running_bg {
-                                                tool_cache.clear();
+                                            if keep_running_bg {
+                                                tool_cache.insert(call_id.to_string(), detail.clone());
+                                            } else {
+                                                tool_cache.complete(call_id);
                                             }
-                                            tool_cache.insert(call_id.to_string(), detail.clone());
                                             let _ = evt_tx
                                                 .send(DriverEvent::ToolCall {
                                                     call_id: call_id.to_string(),
@@ -4345,6 +4377,11 @@ async fn run_claude_actor(
                                                     .await;
                                             }
                                         }
+                                        prune_completed_declared_tasks(
+                                            &mut declared_tasks,
+                                            &mut tool_use_to_task,
+                                            MAX_DECLARED_CLAUDE_TASKS,
+                                        );
                                     }
                                 }
                                 let settled_ids = std::mem::take(&mut active_turn_message_ids);
@@ -4427,6 +4464,8 @@ async fn run_claude_actor(
 
                                 // Drain interrupted-replacement, priority human steer, or accepted
                                 // FIFO queued prompt immediately on turn settle.
+                                reattach_guard.clear();
+                                deferred_open_segments.clear();
                                 let was_historical_recovery =
                                     std::mem::take(&mut active_turn_is_historical_recovery);
                                 let replay_still_pending = reattach_router.has_pending_turns()
@@ -4451,15 +4490,26 @@ async fn run_claude_actor(
                                             } else {
                                                 already.message_ids
                                             };
+                                        active_msg_id = suspended.active_msg_id;
                                         streamed_blocks = suspended.streamed_blocks;
                                         emitted_text_in_turn = suspended.emitted_text_in_turn;
                                         last_call_prompt_tokens = suspended.last_call_prompt_tokens;
                                         root_turn_model = suspended.root_turn_model;
+                                        reattach_guard = suspended.reattach_guard;
+                                        deferred_open_segments = suspended.deferred_open_segments;
                                     } else {
                                         active_turn_id = Some(already.turn_id.clone());
                                         active_turn_message_ids = already.message_ids;
-                                        streamed_blocks.clear();
-                                        emitted_text_in_turn = false;
+                                        hydrate_claude_turn_open_segments(
+                                            &mut active_msg_id,
+                                            &mut streamed_blocks,
+                                            &mut emitted_text_in_turn,
+                                            &mut reattach_guard,
+                                            &mut deferred_open_segments,
+                                            &already.turn_id,
+                                            boot_seq,
+                                            &mut historical_open_segments,
+                                        );
                                         last_call_prompt_tokens = None;
                                         root_turn_model = None;
                                     }
@@ -4488,10 +4538,13 @@ async fn run_claude_actor(
                                 {
                                     active_turn_id = Some(suspended.turn_id.clone());
                                     active_turn_message_ids = suspended.message_ids;
+                                    active_msg_id = suspended.active_msg_id;
                                     streamed_blocks = suspended.streamed_blocks;
                                     emitted_text_in_turn = suspended.emitted_text_in_turn;
                                     last_call_prompt_tokens = suspended.last_call_prompt_tokens;
                                     root_turn_model = suspended.root_turn_model;
+                                    reattach_guard = suspended.reattach_guard;
+                                    deferred_open_segments = suspended.deferred_open_segments;
                                     emit_turn_activated(&evt_tx, &suspended.turn_id, None).await;
                                 } else if !replay_still_pending
                                     && let Some(next_q) = pending_interrupt_replacement
@@ -4674,7 +4727,8 @@ async fn run_claude_actor(
                 }
             }
 
-            _ = tokio::time::sleep(std::time::Duration::from_millis(350)), if !failed_control_settlements.is_empty() => {
+            _ = crate::driver::wait_deadline(settlement_retry_at), if settlement_retry_at.is_some() => {
+                failed_settlement_deadline.clear();
                 let can_resume_now = !is_offline_replay
                     && !reattach_router.is_replaying(last_seen_frame_seq)
                     && ready_replay_frames.is_empty();
@@ -7139,12 +7193,12 @@ mod tests {
 
     #[tokio::test]
     async fn claude_post_restart_hydrates_bg_bash_and_settles_undeclared_subagent() {
-        let mut tool_cache = HashMap::new();
+        let mut tool_cache = crate::driver::ToolCallCache::default();
         let mut bg_bash_tasks = HashMap::new();
         let mut bg_tool_use_to_task = HashMap::new();
         let mut bg_tool_uses = HashMap::new();
         let mut declared_tasks = HashMap::new();
-        let tool_use_to_task = HashMap::new();
+        let mut tool_use_to_task = HashMap::new();
         let (evt_tx, mut evt_rx) = mpsc::channel(16);
 
         // 1. Hydrate a persisted running background bash task after daemon hot-restart
@@ -7186,7 +7240,7 @@ mod tests {
             &mut bg_tool_uses,
             &mut tool_cache,
             &mut declared_tasks,
-            &tool_use_to_task,
+            &mut tool_use_to_task,
             &evt_tx,
         )
         .await;
@@ -7259,7 +7313,7 @@ mod tests {
                 &mut bg_tool_uses,
                 &mut tool_cache,
                 &mut declared_tasks,
-                &tool_use_to_task,
+                &mut tool_use_to_task,
                 &evt_tx,
             )
             .await;
@@ -7288,7 +7342,7 @@ mod tests {
             &mut bg_tool_uses,
             &mut tool_cache,
             &mut declared_tasks,
-            &tool_use_to_task,
+            &mut tool_use_to_task,
             &evt_tx,
         )
         .await;
@@ -9798,5 +9852,249 @@ mod tests {
         assert!(empty_probe.error.is_some());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_prune_completed_declared_tasks_bounds_map_and_preserves_running_tasks() {
+        let mut declared_tasks: HashMap<String, ProviderSubagentDescriptor> = HashMap::new();
+        let mut tool_use_to_task: HashMap<String, String> = HashMap::new();
+        let base = Utc::now();
+
+        for i in 0..300usize {
+            let tid = format!("done_{i:03}");
+            let ts = base + chrono::Duration::seconds(i as i64);
+            declared_tasks.insert(
+                tid.clone(),
+                ProviderSubagentDescriptor {
+                    subagent_id: tid.clone(),
+                    parent_agent_id: "ag_p".into(),
+                    parent_subagent_id: None,
+                    title: format!("Completed {i}"),
+                    subtitle: None,
+                    model: None,
+                    status: ProviderSubagentStatus::Completed,
+                    created_at: ts,
+                    updated_at: ts,
+                },
+            );
+            tool_use_to_task.insert(format!("tu_done_{i:03}"), tid);
+        }
+        for i in 0..5usize {
+            let tid = format!("run_{i}");
+            let ts = base - chrono::Duration::seconds(1000 + i as i64);
+            declared_tasks.insert(
+                tid.clone(),
+                ProviderSubagentDescriptor {
+                    subagent_id: tid.clone(),
+                    parent_agent_id: "ag_p".into(),
+                    parent_subagent_id: None,
+                    title: format!("Running {i}"),
+                    subtitle: None,
+                    model: None,
+                    status: ProviderSubagentStatus::Running,
+                    created_at: ts,
+                    updated_at: ts,
+                },
+            );
+            tool_use_to_task.insert(format!("tu_run_{i}"), tid);
+        }
+
+        prune_completed_declared_tasks(
+            &mut declared_tasks,
+            &mut tool_use_to_task,
+            MAX_DECLARED_CLAUDE_TASKS,
+        );
+        assert_eq!(declared_tasks.len(), MAX_DECLARED_CLAUDE_TASKS);
+        // All 5 still-Running tasks survive even though their timestamps are older.
+        for i in 0..5usize {
+            assert!(declared_tasks.contains_key(&format!("run_{i}")));
+            assert!(tool_use_to_task.contains_key(&format!("tu_run_{i}")));
+        }
+        // Oldest completed tasks were evicted from both maps; newest remain.
+        assert!(!declared_tasks.contains_key("done_000"));
+        assert!(!tool_use_to_task.contains_key("tu_done_000"));
+        assert!(declared_tasks.contains_key("done_299"));
+        assert!(tool_use_to_task.contains_key("tu_done_299"));
+    }
+
+    #[tokio::test]
+    async fn claude_reattach_segment_guard_dedups_covered_seq_isolates_ambiguous_legacy_and_hydrates_historical()
+     {
+        // 1. Unit check for historical open-segment hydration helper.
+        let mut active_msg_id = String::new();
+        let mut streamed_blocks = HashMap::new();
+        let mut emitted = false;
+        let mut guard = crate::driver::ReattachSegmentGuard::default();
+        let mut deferred = crate::driver::DeferredOpenSegments::default();
+        let mut historical = HashMap::from([(
+            "turn_h".to_string(),
+            vec![
+                crate::driver::PersistedOpenSegment {
+                    item_id: "msg_h_0".into(),
+                    text: "Persisted ".into(),
+                    covered_through_shim_seq: 7,
+                    first_source_shim_seq: 5,
+                },
+                crate::driver::PersistedOpenSegment {
+                    item_id: "msg_h_1".into(),
+                    text: "Deferred ".into(),
+                    covered_through_shim_seq: 12,
+                    first_source_shim_seq: 9,
+                },
+            ],
+        )]);
+        hydrate_claude_turn_open_segments(
+            &mut active_msg_id,
+            &mut streamed_blocks,
+            &mut emitted,
+            &mut guard,
+            &mut deferred,
+            "turn_h",
+            7,
+            &mut historical,
+        );
+        assert_eq!(active_msg_id, "msg_h");
+        assert!(emitted);
+        assert_eq!(
+            streamed_blocks.get(&0).map(|(_, t)| t.as_str()),
+            Some("Persisted ")
+        );
+        assert!(!streamed_blocks.contains_key(&1));
+        assert_eq!(deferred.take("msg_h_1").as_deref(), Some("Deferred "));
+
+        // 2. End-to-end offline reattach replay covering:
+        //    (a) covered_through_shim_seq dedup on msg_live_0
+        //    (b) ambiguous_ring_evicted_legacy isolation on msg_live_1 -> msg_live_1__reconcile_replay
+        let (shim, frame_tx) = orbit_shim::ShimClient::from_offline_replay_stream(
+            1,
+            25,
+            Vec::new(),
+            Vec::new(),
+            Some("shim_claude_guard".to_string()),
+        );
+        let mut cfg = test_claude_cfg(None, false);
+        cfg.agent_id = "ag_claude_guard".into();
+        cfg.reattach_existing_shim = true;
+        cfg.shim_after_seq = Some(10);
+        cfg.shim_seq_tracker = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(10));
+        cfg.persisted_active_turn_id = Some("turn_live".into());
+        cfg.persisted_open_assistant_segments = vec![
+            ("msg_live_0".into(), "Hello ".into()),
+            ("msg_live_1".into(), "OldLegacy ".into()),
+        ];
+        cfg.persisted_reattach_state.open_segment_provenance = HashMap::from([
+            (
+                "msg_live_0".into(),
+                crate::driver::OpenSegmentReattachProvenance {
+                    covered_through_shim_seq: 12,
+                    first_source_shim_seq: 8,
+                    has_legacy_unsequenced: false,
+                    ambiguous_ring_evicted_legacy: false,
+                },
+            ),
+            (
+                "msg_live_1".into(),
+                crate::driver::OpenSegmentReattachProvenance {
+                    covered_through_shim_seq: 0,
+                    first_source_shim_seq: 0,
+                    has_legacy_unsequenced: true,
+                    ambiguous_ring_evicted_legacy: true,
+                },
+            ),
+        ]);
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let actor = tokio::spawn(Box::pin(run_claude_actor(
+            cfg,
+            "sess_guard".into(),
+            shim,
+            true,
+            false,
+            false,
+            None,
+            None,
+            cmd_rx,
+            evt_tx,
+        )));
+
+        // Seq 11 <= 12 (covered): MUST NOT double-append "Hello ".
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::StdoutLine {
+                seq: Some(11),
+                line: json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Hello " } }
+                })
+                .to_string(),
+            })
+            .await;
+        // Seq 13 > 12: MUST append "World" onto preloaded "Hello ".
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::StdoutLine {
+                seq: Some(13),
+                line: json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "World" } }
+                })
+                .to_string(),
+            })
+            .await;
+        // Seq 14: ambiguous legacy block index 1 MUST isolate to msg_live_1__reconcile_replay.
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::StdoutLine {
+                seq: Some(14),
+                line: json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "AfterGap" } }
+                })
+                .to_string(),
+            })
+            .await;
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::StdoutLine {
+                seq: Some(15),
+                line: json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_stop", "index": 1 }
+                })
+                .to_string(),
+            })
+            .await;
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::Exited { code: Some(0) })
+            .await;
+
+        let mut texts: Vec<(String, String, bool)> = Vec::new();
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv()).await {
+            if let DriverEvent::AssistantText {
+                item_id,
+                text,
+                streaming,
+            } = ev
+            {
+                texts.push((item_id, text, streaming));
+            } else if matches!(ev, DriverEvent::Exited { .. }) {
+                break;
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+
+        assert_eq!(
+            texts,
+            vec![
+                ("msg_live_0".to_string(), "Hello World".to_string(), true),
+                (
+                    "msg_live_1__reconcile_replay".to_string(),
+                    "AfterGap".to_string(),
+                    true
+                ),
+                (
+                    "msg_live_1__reconcile_replay".to_string(),
+                    "AfterGap".to_string(),
+                    true
+                ),
+            ]
+        );
     }
 }

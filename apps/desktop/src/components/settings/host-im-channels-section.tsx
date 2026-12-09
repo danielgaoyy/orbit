@@ -8,17 +8,21 @@ import {
   RefreshCw,
   Send,
   Trash2,
-  X,
 } from "lucide-react";
 import {
   SettingCard,
+  SettingChipInput,
   SettingDrawer,
-  SettingResourceRow,
+  SettingDrawerFooter,
+  SettingErrorBanner,
   SettingGroupLabel,
   SettingPageHeader,
+  SettingResourceRow,
   SettingSelect,
+  SettingStatusCard,
   type SettingSelectOption,
   ToggleSwitch,
+  useCopyFeedback,
   useHostIsOnline,
 } from "@/components/settings/settings-primitives";
 import { Badge } from "@/components/ui/badge";
@@ -142,50 +146,41 @@ function resolveTransportMode(ch: ImChannelRecord): ImTransportMode {
   return ch.transport_mode ?? "long_connection";
 }
 
-function mergeDraftIntoIds(values: string[], draft: string): string[] {
-  const pieces = draft
-    .split(/[\s,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (pieces.length === 0) return values;
-  const next = [...values];
-  for (const p of pieces) {
-    if (!next.includes(p)) next.push(p);
-  }
-  return next;
-}
+const mergeDraftIntoIds = (values: string[], draft: string): string[] => {
+  const pieces = draft.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  return pieces.length ? Array.from(new Set([...values, ...pieces])) : values;
+};
 
-function statusDotClass(status: ImConnectionStatus, enabled: boolean): string {
-  if (!enabled) return "bg-ink-faint";
-  switch (status) {
-    case "connected":
-      return "bg-signal-success";
-    case "connecting":
-    case "reconnecting":
-      return "bg-signal-warning animate-pulse";
-    case "error":
-      return "bg-signal-danger";
-    default:
-      return "bg-ink-faint";
-  }
-}
+const statusDotClass = (s: ImConnectionStatus, on: boolean) =>
+  !on ? "bg-ink-faint" : s === "connected" ? "bg-signal-success" : s === "connecting" || s === "reconnecting" ? "bg-signal-warning animate-pulse" : s === "error" ? "bg-signal-danger" : "bg-ink-faint";
 
-function statusBadgeVariant(
-  status: ImConnectionStatus,
-  enabled: boolean,
-): "success" | "warning" | "destructive" | "secondary" {
-  if (!enabled) return "secondary";
-  switch (status) {
-    case "connected":
-      return "success";
-    case "connecting":
-    case "reconnecting":
-      return "warning";
-    case "error":
-      return "destructive";
-    default:
-      return "secondary";
-  }
+const statusBadgeVariant = (s: ImConnectionStatus, on: boolean): "success" | "warning" | "destructive" | "secondary" =>
+  !on ? "secondary" : s === "connected" ? "success" : s === "connecting" || s === "reconnecting" ? "warning" : s === "error" ? "destructive" : "secondary";
+
+function SecretField({
+  id, label, value, placeholder, masked, hasExisting, showSaved, hint, disabled, onChange,
+}: {
+  id: string; label: string; value: string; placeholder: string; masked: string | null;
+  hasExisting: boolean; showSaved: boolean; hint?: string; disabled: boolean; onChange: (v: string) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <Field>
+      <div className="flex items-center justify-between">
+        <FieldLabel htmlFor={id} className="text-[13px]">{label}</FieldLabel>
+        {showSaved && masked && (
+          <span className="text-ink-muted font-mono text-[11px]">{t("im.savedMasked", { masked })}</span>
+        )}
+      </div>
+      <Input
+        id={id} type="password" value={value} disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={showSaved && hasExisting ? t("im.keepSavedPlaceholder") : placeholder}
+        className="font-mono text-[13px]"
+      />
+      {hint && <FieldDescription className="text-[11px]">{hint}</FieldDescription>}
+    </Field>
+  );
 }
 
 function IdChipInput({
@@ -204,67 +199,21 @@ function IdChipInput({
   onChange: (next: string[]) => void;
 }) {
   const { t } = useI18n();
-  const flushDraft = () => {
-    const merged = mergeDraftIntoIds(values, draft);
-    if (merged !== values) {
-      onChange(merged);
-    }
-    if (draft.trim()) {
-      onDraftChange("");
-    }
-  };
-
   return (
     <Field>
       <FieldLabel className="text-ink-primary">{label}</FieldLabel>
-      <div className="flex items-center gap-2">
-        <Input
-          type="text"
-          aria-label={label}
-          value={draft}
-          onChange={(e) => onDraftChange(e.target.value)}
-          onBlur={flushDraft}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.key === "Enter") {
-              e.preventDefault();
-              flushDraft();
-            }
-          }}
-          placeholder={placeholder}
-          className="h-[30px] flex-1 font-mono text-[13px]"
-        />
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={flushDraft}
-          disabled={!draft.trim()}
-        >
-          <Plus className="size-[12px]" />
-          {t("im.addId")}
-        </Button>
-      </div>
-      {values.length > 0 && (
-        <div className="flex flex-wrap gap-1 pt-1">
-          {values.map((id) => (
-            <span
-              key={id}
-              className="border-border-subtle bg-surface-recessed text-ink-primary inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[11px]"
-            >
-              <span>{id}</span>
-              <button
-                type="button"
-                aria-label={t("im.removeId", { id })}
-                onClick={() => onChange(values.filter((x) => x !== id))}
-                className="text-ink-muted hover:text-ink-primary cursor-pointer"
-              >
-                <X className="size-[11px]" />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
+      <SettingChipInput
+        inputAriaLabel={label}
+        placeholder={placeholder}
+        addLabel={t("im.addId")}
+        removeAriaLabel={(id) => t("im.removeId", { id })}
+        values={values}
+        draft={draft}
+        onDraftChange={onDraftChange}
+        onChange={onChange}
+        splitPattern={/[\s,]+/}
+        flushOnBlur
+      />
     </Field>
   );
 }
@@ -514,63 +463,31 @@ function ChannelForm({
               </Field>
             )}
 
-            <Field>
-              <div className="flex items-center justify-between">
-                <FieldLabel htmlFor="im-primary-secret" className="text-[13px]">
-                  {t(meta.primaryLabelKey)}
-                </FieldLabel>
-                {isEditing && form.maskedPrimary && !form.clearExistingSecrets && (
-                  <span className="text-ink-muted font-mono text-[11px]">
-                    {t("im.savedMasked", { masked: form.maskedPrimary })}
-                  </span>
-                )}
-              </div>
-              <Input
-                id="im-primary-secret"
-                type="password"
-                value={form.primarySecret}
-                disabled={saving}
-                onChange={(e) => setForm((f) => ({ ...f, primarySecret: e.target.value }))}
-                placeholder={
-                  isEditing && form.hasExistingPrimary && !form.clearExistingSecrets
-                    ? t("im.keepSavedPlaceholder")
-                    : meta.primaryPlaceholderKey
-                      ? t(meta.primaryPlaceholderKey)
-                      : (meta.primaryPlaceholder ?? "")
-                }
-                className="font-mono text-[13px]"
-              />
-            </Field>
+            <SecretField
+              id="im-primary-secret"
+              label={t(meta.primaryLabelKey)}
+              value={form.primarySecret}
+              placeholder={meta.primaryPlaceholderKey ? t(meta.primaryPlaceholderKey) : (meta.primaryPlaceholder ?? "")}
+              masked={form.maskedPrimary}
+              hasExisting={form.hasExistingPrimary}
+              showSaved={isEditing && !form.clearExistingSecrets}
+              disabled={saving}
+              onChange={(primarySecret) => setForm((f) => ({ ...f, primarySecret }))}
+            />
 
             {showSlackAppToken && (
-              <Field>
-                <div className="flex items-center justify-between">
-                  <FieldLabel htmlFor="im-app-token" className="text-[13px]">
-                    {t("im.slackAppTokenLabel")}
-                  </FieldLabel>
-                  {isEditing && form.maskedAppToken && !form.clearExistingSecrets && (
-                    <span className="text-ink-muted font-mono text-[11px]">
-                      {t("im.savedMasked", { masked: form.maskedAppToken })}
-                    </span>
-                  )}
-                </div>
-                <Input
-                  id="im-app-token"
-                  type="password"
-                  value={form.appToken}
-                  disabled={saving}
-                  onChange={(e) => setForm((f) => ({ ...f, appToken: e.target.value }))}
-                  placeholder={
-                    isEditing && form.hasExistingAppToken && !form.clearExistingSecrets
-                      ? t("im.keepSavedPlaceholder")
-                      : t("im.slackAppTokenPlaceholder")
-                  }
-                  className="font-mono text-[13px]"
-                />
-                <FieldDescription className="text-[11px]">
-                  {t("im.slackAppTokenHint")}
-                </FieldDescription>
-              </Field>
+              <SecretField
+                id="im-app-token"
+                label={t("im.slackAppTokenLabel")}
+                value={form.appToken}
+                placeholder={t("im.slackAppTokenPlaceholder")}
+                masked={form.maskedAppToken}
+                hasExisting={form.hasExistingAppToken}
+                showSaved={isEditing && !form.clearExistingSecrets}
+                hint={t("im.slackAppTokenHint")}
+                disabled={saving}
+                onChange={(appToken) => setForm((f) => ({ ...f, appToken }))}
+              />
             )}
 
             {showDiscordPublicKey && (
@@ -579,51 +496,28 @@ function ChannelForm({
                   {t("im.discordPublicKeyLabel")}
                 </FieldLabel>
                 <Input
-                  id="im-discord-public-key"
-                  type="text"
-                  value={form.publicKey}
-                  disabled={saving}
+                  id="im-discord-public-key" type="text" value={form.publicKey} disabled={saving}
                   onChange={(e) => setForm((f) => ({ ...f, publicKey: e.target.value }))}
                   placeholder={t("im.discordPublicKeyPlaceholder")}
                   className="font-mono text-[13px]"
                 />
-                <FieldDescription className="text-[11px]">
-                  {t("im.discordPublicKeyHint")}
-                </FieldDescription>
+                <FieldDescription className="text-[11px]">{t("im.discordPublicKeyHint")}</FieldDescription>
               </Field>
             )}
 
             {showSigningSecret && (
-              <Field>
-                <div className="flex items-center justify-between">
-                  <FieldLabel htmlFor="im-signing-secret" className="text-[13px]">
-                    {t(meta.signingLabelKey)}
-                  </FieldLabel>
-                  {isEditing && form.maskedSigning && !form.clearExistingSecrets && (
-                    <span className="text-ink-muted font-mono text-[11px]">
-                      {t("im.savedMasked", { masked: form.maskedSigning })}
-                    </span>
-                  )}
-                </div>
-                <Input
-                  id="im-signing-secret"
-                  type="password"
-                  value={form.signingSecret}
-                  disabled={saving}
-                  onChange={(e) => setForm((f) => ({ ...f, signingSecret: e.target.value }))}
-                  placeholder={
-                    isEditing && form.hasExistingSigning && !form.clearExistingSecrets
-                      ? t("im.keepSavedPlaceholder")
-                      : meta.signingPlaceholderKey
-                        ? t(meta.signingPlaceholderKey)
-                        : (meta.signingPlaceholder ?? "")
-                  }
-                  className="font-mono text-[13px]"
-                />
-                <FieldDescription className="text-[11px]">
-                  {meta.signingHintKey && t(meta.signingHintKey)}
-                </FieldDescription>
-              </Field>
+              <SecretField
+                id="im-signing-secret"
+                label={t(meta.signingLabelKey)}
+                value={form.signingSecret}
+                placeholder={meta.signingPlaceholderKey ? t(meta.signingPlaceholderKey) : (meta.signingPlaceholder ?? "")}
+                masked={form.maskedSigning}
+                hasExisting={form.hasExistingSigning}
+                showSaved={isEditing && !form.clearExistingSecrets}
+                hint={meta.signingHintKey ? t(meta.signingHintKey) : undefined}
+                disabled={saving}
+                onChange={(signingSecret) => setForm((f) => ({ ...f, signingSecret }))}
+              />
             )}
           </FieldGroup>
         </div>
@@ -747,15 +641,13 @@ function ChannelForm({
         )}
       </FieldGroup>
 
-      <div className="bg-surface-overlay border-border-subtle sticky -bottom-5 -mx-5 -mb-5 flex justify-end gap-2 border-t px-5 py-3">
-        <Button type="button" variant="outline" size="sm" disabled={saving} onClick={onClose}>
-          {t("common.cancel")}
-        </Button>
-        <Button type="submit" size="sm" disabled={saving || !canSubmit}>
-          {saving && <Loader2 className="size-[12.5px] animate-spin" />}
-          {isEditing ? t("im.saveChanges") : t("im.createChannel")}
-        </Button>
-      </div>
+      <SettingDrawerFooter
+        sticky
+        saving={saving}
+        canSubmit={canSubmit}
+        submitLabel={isEditing ? t("im.saveChanges") : t("im.createChannel")}
+        onCancel={onClose}
+      />
     </form>
 
   );
@@ -904,7 +796,7 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
 
   const [drawerInitial, setDrawerInitial] = useState<ChannelFormState | null>(null);
   const [formServerError, setFormServerError] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copiedKey: copiedId, copy: copyFeedback } = useCopyFeedback<string>(1800);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
 
@@ -1032,18 +924,10 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
     });
   };
 
-  const handleCopyWebhook = useCallback(async (channelId: string, fullUrl: string) => {
-    try {
-      if (!navigator.clipboard?.writeText) return;
-      await navigator.clipboard.writeText(fullUrl);
-      setCopiedId(channelId);
-      window.setTimeout(() => {
-        setCopiedId((cur) => (cur === channelId ? null : cur));
-      }, 1800);
-    } catch {
-      // Clipboard API denied or unavailable; do not mark as copied
-    }
-  }, []);
+  const handleCopyWebhook = useCallback(
+    (channelId: string, fullUrl: string) => void copyFeedback(fullUrl, channelId),
+    [copyFeedback],
+  );
 
   const handleCloseTestDrawer = useCallback(() => setTestingId(null), []);
 
@@ -1123,11 +1007,7 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
         </div>
       )}
 
-      {error && !drawerInitial && (
-        <div className="border-signal-danger-border bg-signal-danger-bg text-signal-danger rounded-xl border px-4 py-3 text-[13px]">
-          {error}
-        </div>
-      )}
+      <SettingErrorBanner message={!drawerInitial ? error : null} className="rounded-xl px-4 py-3" />
 
       <div data-setting-id="im.configuredChannels" className="flex flex-col gap-3">
         <SettingGroupLabel>
@@ -1136,12 +1016,7 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
         </SettingGroupLabel>
 
         {loading ? (
-          <SettingCard>
-            <div className="text-ink-secondary flex items-center gap-2 px-4 py-5 text-[13px]">
-              <Loader2 className="size-3.5 animate-spin" />
-              {t("im.loading")}
-            </div>
-          </SettingCard>
+          <SettingStatusCard loading loadingLabel={t("im.loading")} className="justify-start py-5" />
         ) : channels.length === 0 ? (
           <SettingCard>
             <div className="flex flex-col items-center justify-center gap-2 px-6 py-8 text-center">

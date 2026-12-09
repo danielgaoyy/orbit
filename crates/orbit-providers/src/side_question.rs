@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+use crate::driver::{ProcessGroupDropGuard, configure_isolated_process_group};
 use crate::find_provider_executable;
 
 const MAX_CONTEXT_CHARS: usize = 12_000;
@@ -452,6 +453,14 @@ async fn run_isolated_prompt(
         .map_err(|_| format!("Hardened Guardian LLM prompt timed out after {bounded_ms}ms"))?
 }
 
+async fn terminate_side_child(
+    child: &mut tokio::process::Child,
+    pgid_guard: &mut ProcessGroupDropGuard,
+) {
+    let _ = orbit_shim::process::terminate_child_process_group(child, None).await;
+    pgid_guard.disarm();
+}
+
 async fn run_hardened_guardian_spec(
     spec: HardenedGuardianCommandSpec,
     prompt: String,
@@ -464,6 +473,7 @@ async fn run_hardened_guardian_spec(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_isolated_process_group(&mut cmd);
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
     // Strip Orbit internal credentials from the isolated classifier child process.
     for key in [
@@ -481,6 +491,7 @@ async fn run_hardened_guardian_spec(
             spec.provider.display_name()
         )
     })?;
+    let mut pgid_guard = ProcessGroupDropGuard::new(child.id());
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(prompt.as_bytes()).await;
@@ -531,7 +542,7 @@ async fn run_hardened_guardian_spec(
                 }
             }
             ParsedSideEvent::Error(msg) => {
-                let _ = child.kill().await;
+                terminate_side_child(&mut child, &mut pgid_guard).await;
                 return Err(msg);
             }
             ParsedSideEvent::PlainFallback(_) | ParsedSideEvent::Ignore => {}
@@ -542,6 +553,7 @@ async fn run_hardened_guardian_spec(
         .wait()
         .await
         .map_err(|e| format!("Failed awaiting hardened Guardian classifier: {e}"))?;
+    pgid_guard.disarm();
     let err_text = stderr_task.await.unwrap_or_default();
 
     if (accumulated.trim().is_empty()
@@ -592,11 +604,13 @@ async fn run_claude_side_question(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_isolated_process_group(&mut cmd);
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn Claude side question process: {e}"))?;
+    let mut pgid_guard = ProcessGroupDropGuard::new(child.id());
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(prompt.as_bytes()).await;
@@ -616,7 +630,7 @@ async fn run_claude_side_question(
 
     while let Ok(Some(line)) = reader.next_line().await {
         if delta_tx.is_closed() {
-            let _ = child.kill().await;
+            terminate_side_child(&mut child, &mut pgid_guard).await;
             return Err("Side question cancelled".to_string());
         }
         let trimmed = line.trim();
@@ -629,7 +643,7 @@ async fn run_claude_side_question(
                     streamed_any = true;
                     accumulated.push_str(&chunk);
                     if delta_tx.send(chunk).is_err() {
-                        let _ = child.kill().await;
+                        terminate_side_child(&mut child, &mut pgid_guard).await;
                         return Err("Side question cancelled".to_string());
                     }
                 }
@@ -640,7 +654,7 @@ async fn run_claude_side_question(
                 }
             }
             ParsedSideEvent::Error(msg) => {
-                let _ = child.kill().await;
+                terminate_side_child(&mut child, &mut pgid_guard).await;
                 return Err(msg);
             }
             ParsedSideEvent::PlainFallback(_) | ParsedSideEvent::Ignore => {}
@@ -651,6 +665,7 @@ async fn run_claude_side_question(
         .wait()
         .await
         .map_err(|e| format!("Failed awaiting Claude side question process: {e}"))?;
+    pgid_guard.disarm();
     let err_text = stderr_task.await.unwrap_or_default();
 
     if !streamed_any && let Some(final_text) = fallback_final {
@@ -695,11 +710,13 @@ async fn run_codex_side_question(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_isolated_process_group(&mut cmd);
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn Codex side question process: {e}"))?;
+    let mut pgid_guard = ProcessGroupDropGuard::new(child.id());
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(prompt.as_bytes()).await;
@@ -719,7 +736,7 @@ async fn run_codex_side_question(
 
     while let Ok(Some(line)) = reader.next_line().await {
         if delta_tx.is_closed() {
-            let _ = child.kill().await;
+            terminate_side_child(&mut child, &mut pgid_guard).await;
             return Err("Side question cancelled".to_string());
         }
         let trimmed = line.trim();
@@ -732,7 +749,7 @@ async fn run_codex_side_question(
                     streamed_any = true;
                     accumulated.push_str(&chunk);
                     if delta_tx.send(chunk).is_err() {
-                        let _ = child.kill().await;
+                        terminate_side_child(&mut child, &mut pgid_guard).await;
                         return Err("Side question cancelled".to_string());
                     }
                 }
@@ -744,21 +761,21 @@ async fn run_codex_side_question(
                             if !suffix.is_empty() {
                                 accumulated.push_str(suffix);
                                 if delta_tx.send(suffix.to_string()).is_err() {
-                                    let _ = child.kill().await;
+                                    terminate_side_child(&mut child, &mut pgid_guard).await;
                                     return Err("Side question cancelled".to_string());
                                 }
                             }
                         } else if accumulated.is_empty() {
                             accumulated = full.clone();
                             if delta_tx.send(full).is_err() {
-                                let _ = child.kill().await;
+                                terminate_side_child(&mut child, &mut pgid_guard).await;
                                 return Err("Side question cancelled".to_string());
                             }
                         } else {
                             let sep_chunk = format!("\n\n{full}");
                             accumulated.push_str(&sep_chunk);
                             if delta_tx.send(sep_chunk).is_err() {
-                                let _ = child.kill().await;
+                                terminate_side_child(&mut child, &mut pgid_guard).await;
                                 return Err("Side question cancelled".to_string());
                             }
                         }
@@ -768,7 +785,7 @@ async fn run_codex_side_question(
                 }
             }
             ParsedSideEvent::Error(msg) => {
-                let _ = child.kill().await;
+                terminate_side_child(&mut child, &mut pgid_guard).await;
                 return Err(msg);
             }
             ParsedSideEvent::PlainFallback(_) | ParsedSideEvent::Ignore => {}
@@ -779,6 +796,7 @@ async fn run_codex_side_question(
         .wait()
         .await
         .map_err(|e| format!("Failed awaiting Codex side question process: {e}"))?;
+    pgid_guard.disarm();
     let err_text = stderr_task.await.unwrap_or_default();
 
     if accumulated.trim().is_empty()
@@ -826,11 +844,13 @@ async fn run_agy_side_question(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_isolated_process_group(&mut cmd);
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn Antigravity side question process: {e}"))?;
+    let mut pgid_guard = ProcessGroupDropGuard::new(child.id());
 
     let stdout = child
         .stdout
@@ -846,7 +866,7 @@ async fn run_agy_side_question(
 
     while let Ok(Some(line)) = reader.next_line().await {
         if delta_tx.is_closed() {
-            let _ = child.kill().await;
+            terminate_side_child(&mut child, &mut pgid_guard).await;
             return Err("Side question cancelled".to_string());
         }
         let trimmed = line.trim();
@@ -859,7 +879,7 @@ async fn run_agy_side_question(
                     streamed_json_any = true;
                     accumulated.push_str(&chunk);
                     if delta_tx.send(chunk).is_err() {
-                        let _ = child.kill().await;
+                        terminate_side_child(&mut child, &mut pgid_guard).await;
                         return Err("Side question cancelled".to_string());
                     }
                 }
@@ -873,7 +893,7 @@ async fn run_agy_side_question(
                 plain_fallback.push_str(&raw);
             }
             ParsedSideEvent::Error(msg) => {
-                let _ = child.kill().await;
+                terminate_side_child(&mut child, &mut pgid_guard).await;
                 return Err(msg);
             }
             ParsedSideEvent::Ignore => {}
@@ -884,6 +904,7 @@ async fn run_agy_side_question(
         .wait()
         .await
         .map_err(|e| format!("Failed awaiting Antigravity side question process: {e}"))?;
+    pgid_guard.disarm();
     let err_text = stderr_task.await.unwrap_or_default();
 
     if !streamed_json_any {

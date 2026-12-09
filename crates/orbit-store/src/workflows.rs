@@ -174,7 +174,7 @@ impl OrbitStore {
     /// Atomically insert or update a workflow run and all of its steps.
     pub fn upsert_workflow_run(&self, run: &WorkflowRunRecord) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO workflow_runs (
                 run_id, name, kind, workspace_cwd, owner_agent_id, status, max_concurrency,
@@ -268,7 +268,7 @@ impl OrbitStore {
 
     /// Fetch a single workflow run with all of its ordered steps.
     pub fn get_workflow_run(&self, run_id: &str) -> Result<Option<WorkflowRunRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!("SELECT {WORKFLOW_RUN_SELECT_COLS} FROM workflow_runs WHERE run_id = ?1");
         let Some(mut run) = conn
             .query_row(&sql, params![run_id], map_workflow_run_row)
@@ -282,7 +282,7 @@ impl OrbitStore {
 
     /// Returns `true` if `agent_id` was spawned as a step worker of any workflow run.
     pub fn is_workflow_step_agent(&self, agent_id: &str) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM workflow_steps WHERE agent_id = ?1 LIMIT 1",
@@ -298,7 +298,7 @@ impl OrbitStore {
         &self,
         include_completed: bool,
     ) -> Result<Vec<WorkflowRunRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = if include_completed {
             format!(
                 "SELECT {WORKFLOW_RUN_SELECT_COLS}
@@ -329,7 +329,7 @@ impl OrbitStore {
     /// List ALL non-terminal (`pending`, `running`) workflow runs with no row-count cap,
     /// used on daemon startup recovery so interrupted runs are cleanly reconciled.
     pub fn list_active_workflow_runs(&self) -> Result<Vec<WorkflowRunRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {WORKFLOW_RUN_SELECT_COLS}
              FROM workflow_runs

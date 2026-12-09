@@ -10,6 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  NameConflictBanner,
   SettingCard,
   SettingDrawer,
   SettingGroupLabel,
@@ -17,6 +18,8 @@ import {
   SettingSelect,
   ToggleSwitch,
   useHostIsOnline,
+  useHostScopedResource,
+  useSerializedMutation,
 } from "@/components/settings/settings-primitives";
 import { OrchestrationSkills } from "@/components/settings/orchestration-skills";
 import { Button } from "@/components/ui/button";
@@ -485,61 +488,47 @@ const SkillCreateImportDrawer = memo(function SkillCreateImportDrawer({
           )}
         </FieldGroup>
         {conflict && (
-          <div className="border-border-subtle bg-surface-raised flex flex-col gap-2 rounded-md border p-3">
-            <span className="text-ink-primary text-[13px] font-medium">
-              {t("managedSkills.conflictTitle")}
-            </span>
-            <span className="text-ink-muted text-[11px]">
-              {t("managedSkills.conflictExists", { slug: conflict.slug })}
-            </span>
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => {
-                  if (conflict.kind === "create") {
-                    setSlugTouched(true);
-                    setNewSlug(conflict.suggestion);
-                  } else {
-                    setImportSlugOverride(conflict.suggestion);
-                  }
-                  setConflict(null);
-                  slugInputRef.current?.focus();
-                }}
-              >
-                {t("managedSkills.conflictRename", { slug: conflict.suggestion })}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => {
-                  const target = skillIdFor(
-                    conflict.kind === "create" ? newScope : importScope,
-                    conflict.slug,
-                  );
-                  setConflict(null);
-                  onClose();
-                  onOpenExisting(target);
-                }}
-              >
-                {t("managedSkills.conflictOpen")}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                disabled={busy}
-                className="text-signal-danger"
-                onClick={() => setReplaceTarget(conflict.slug)}
-              >
-                {t("managedSkills.conflictReplace")}
-              </Button>
-            </div>
-          </div>
+          <NameConflictBanner
+            title={t("managedSkills.conflictTitle")}
+            description={t("managedSkills.conflictExists", { slug: conflict.slug })}
+            renameLabel={t("managedSkills.conflictRename", { slug: conflict.suggestion })}
+            openLabel={t("managedSkills.conflictOpen")}
+            replaceLabel={t("managedSkills.conflictReplace")}
+            busy={busy}
+            onRename={() => {
+              if (conflict.kind === "create") {
+                setSlugTouched(true);
+                setNewSlug(conflict.suggestion);
+              } else {
+                setImportSlugOverride(conflict.suggestion);
+              }
+              setConflict(null);
+              slugInputRef.current?.focus();
+            }}
+            onOpenExisting={() => {
+              const target = skillIdFor(
+                conflict.kind === "create" ? newScope : importScope,
+                conflict.slug,
+              );
+              setConflict(null);
+              onClose();
+              onOpenExisting(target);
+            }}
+            onReplace={() => setReplaceTarget(conflict.slug)}
+            replaceOpen={replaceTarget !== null}
+            onReplaceOpenChange={(open) => {
+              if (!open) setReplaceTarget(null);
+            }}
+            replaceTitle={t("managedSkills.conflictReplaceTitle", { slug: replaceTarget ?? "" })}
+            replaceBody={t("managedSkills.conflictReplaceBody", { slug: replaceTarget ?? "" })}
+            onConfirmReplace={async () => {
+              const slug = replaceTarget;
+              const kind = conflict.kind;
+              setReplaceTarget(null);
+              if (!slug) return;
+              await (kind === "create" ? handleCreateSkill(true) : handleImportSkill(slug));
+            }}
+          />
         )}
         <Button
           type="submit"
@@ -551,23 +540,6 @@ const SkillCreateImportDrawer = memo(function SkillCreateImportDrawer({
           {t(isCreate ? "managedSkills.create" : "managedSkills.import")}
         </Button>
       </form>
-      <ConfirmDialog
-        open={replaceTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setReplaceTarget(null);
-        }}
-        tone="danger"
-        title={t("managedSkills.conflictReplaceTitle", { slug: replaceTarget ?? "" })}
-        description={t("managedSkills.conflictReplaceBody", { slug: replaceTarget ?? "" })}
-        confirmLabel={t("managedSkills.conflictReplace")}
-        onConfirm={async () => {
-          const slug = replaceTarget;
-          const kind = conflict?.kind ?? (isCreate ? "create" : "import");
-          setReplaceTarget(null);
-          if (!slug) return;
-          await (kind === "create" ? handleCreateSkill(true) : handleImportSkill(slug));
-        }}
-      />
     </SettingDrawer>
   );
 });
@@ -617,14 +589,9 @@ function ManagedSkills({
   bundles: readonly OrchestrationSkillInfo[];
 }) {
   useLocale();
-  const [skills, setSkills] = useState<readonly ManagedSkillRecord[]>(storeSkills);
-  const [loading, setLoading] = useState(() => online);
   const [search, setSearch] = useState("");
   const [sourceFilter, setSourceFilter] = useState<SkillSourceFilter>("all");
-
-  // Active drawer: create or import (form keystrokes isolated in SkillCreateImportDrawer)
   const [activeDrawer, setActiveDrawer] = useState<"none" | "create" | "import">("none");
-
   const [detailOpen, setDetailOpen] = useState(false);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [loadedSkillId, setLoadedSkillId] = useState<string | null>(null);
@@ -637,7 +604,6 @@ function ManagedSkills({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [discardEdits, setDiscardEdits] = useState(false);
   const [forking, setForking] = useState(false);
-  // Fork (copy to user/project) conflict: the copy's slug already exists in the target scope.
   const [forkConflict, setForkConflict] = useState<{
     skill: ManagedSkillRecord;
     scope: SkillWriteScope;
@@ -647,12 +613,28 @@ function ManagedSkills({
   const [forkReplaceOpen, setForkReplaceOpen] = useState(false);
 
   const readSeqRef = useRef(0);
-  const listSeqRef = useRef(0);
-  const toggleSeqRef = useRef(0);
-  const toggleChainRef = useRef<Promise<void>>(Promise.resolve());
+  const toggleMutation = useSerializedMutation();
   const hasLoadedScopedRef = useRef(false);
   const selectedSkillIdRef = useRef<string | null>(null);
   selectedSkillIdRef.current = selectedSkillId;
+
+  const {
+    data: skills,
+    setData: setSkills,
+    loading,
+    reload: refreshSkills,
+  } = useHostScopedResource<readonly ManagedSkillRecord[]>({
+    scopeKey: `${hostId}::${activeCwd ?? ""}`,
+    enabled: online,
+    initialData: storeSkills,
+    resetOnScopeChange: false,
+    fetcher: () => orbitIpc.listManagedSkills(hostId, activeCwd),
+    onSuccess: () => {
+      hasLoadedScopedRef.current = true;
+      toggleMutation.reset();
+    },
+    onError: (err) => orbitActions.showToast(String(err)),
+  });
 
   // Only seed initial preview from store before scoped refreshSkills resolves;
   // never let generic `cwd: None` store snapshots clobber an already-loaded cwd-scoped list.
@@ -660,7 +642,7 @@ function ManagedSkills({
     if (!hasLoadedScopedRef.current && storeSkills.length > 0) {
       setSkills(storeSkills);
     }
-  }, [storeSkills]);
+  }, [storeSkills, setSkills]);
 
   const clearEditorState = useCallback(() => {
     readSeqRef.current += 1;
@@ -673,36 +655,6 @@ function ManagedSkills({
     setConflictMessage(null);
     setConfirmDeleteId(null);
   }, []);
-
-  const refreshSkills = useCallback(async () => {
-    if (!online) {
-      setLoading(false);
-      return;
-    }
-    const seq = listSeqRef.current + 1;
-    listSeqRef.current = seq;
-    setLoading(true);
-    try {
-      const fresh = await orbitIpc.listManagedSkills(hostId, activeCwd);
-      if (listSeqRef.current === seq) {
-        hasLoadedScopedRef.current = true;
-        toggleSeqRef.current += 1;
-        setSkills(fresh);
-      }
-    } catch (err) {
-      if (listSeqRef.current === seq) {
-        orbitActions.showToast(String(err));
-      }
-    } finally {
-      if (listSeqRef.current === seq) {
-        setLoading(false);
-      }
-    }
-  }, [hostId, activeCwd, online]);
-
-  useEffect(() => {
-    void refreshSkills();
-  }, [refreshSkills]);
 
   const selectedSkill = useMemo(
     () => skills.find((s) => s.id === selectedSkillId) ?? null,
@@ -818,33 +770,25 @@ function ManagedSkills({
 
   const handleToggleEnabled = useCallback(
     (skill: ManagedSkillRecord, nextEnabled: boolean) => {
-      const seq = ++toggleSeqRef.current;
       setSkills((prev) =>
         prev.map((item) => (item.id === skill.id ? { ...item, enabled: nextEnabled } : item)),
       );
-      toggleChainRef.current = toggleChainRef.current.then(async () => {
+      toggleMutation.enqueue(async (isLatest) => {
         try {
-          const updated = await orbitIpc.toggleManagedSkill(
-            hostId,
-            skill.id,
-            nextEnabled,
-            activeCwd,
-          );
-          if (toggleSeqRef.current === seq) {
+          const updated = await orbitIpc.toggleManagedSkill(hostId, skill.id, nextEnabled, activeCwd);
+          if (isLatest()) {
             hasLoadedScopedRef.current = true;
             setSkills(updated);
           }
         } catch (err) {
           setSkills((prev) =>
-            prev.map((item) =>
-              item.id === skill.id ? { ...item, enabled: !nextEnabled } : item,
-            ),
+            prev.map((item) => (item.id === skill.id ? { ...item, enabled: !nextEnabled } : item)),
           );
           orbitActions.showToast(String(err));
         }
       });
     },
-    [hostId, activeCwd],
+    [hostId, activeCwd, setSkills, toggleMutation],
   );
 
   const handleDeleteSkill = async (skill: ManagedSkillRecord) => {

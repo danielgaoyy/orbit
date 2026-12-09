@@ -168,6 +168,7 @@ type QueuedDecision =
       detail: ToolCallDetail;
       allowedDecisions: string[];
       guardianAssessment?: GuardianAssessment | null;
+      humanOnly?: boolean;
       subagent?: SessionSubagentWithAvatar;
       isPlanApproval?: boolean;
     }
@@ -1544,6 +1545,7 @@ export const DecisionDock = memo(
             detail: item.detail,
             allowedDecisions: item.allowed_decisions,
             guardianAssessment: item.guardian_assessment,
+            humanOnly: Boolean(item.human_only),
           });
         }
       }
@@ -1579,6 +1581,7 @@ export const DecisionDock = memo(
             detail: subPerm.permission.detail,
             allowedDecisions: subPerm.permission.allowed_decisions,
             guardianAssessment: subPerm.permission.guardian_assessment,
+            humanOnly: Boolean(subPerm.permission.human_only),
             subagent: subPerm.subagent,
             isPlanApproval: subPerm.permission.plan_approval != null,
           });

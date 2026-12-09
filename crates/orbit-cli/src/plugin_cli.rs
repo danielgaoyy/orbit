@@ -1,40 +1,56 @@
+use std::time::Duration;
+
 use anyhow::{Result, bail};
 use clap::Subcommand;
-use orbit_client_core::HostSessionHandle;
 use orbit_protocol::WireMessage;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::cli::connection::OrbitClient;
+
 #[derive(Subcommand)]
 pub enum PluginAction {
+    /// List installed WASM plugins and their enabled state.
     List,
     /// Install from a directory on the target host or a public HTTPS GitHub repository.
     Install {
+        /// Local plugin directory path or public HTTPS GitHub repository URL.
         source: String,
+        /// Immediately enable the plugin after installation.
         #[arg(long)]
         enable: bool,
     },
+    /// Enable an installed WASM plugin.
     Enable {
+        /// Installed plugin ID.
         plugin: String,
     },
+    /// Disable an installed WASM plugin without removing it.
     Disable {
+        /// Installed plugin ID.
         plugin: String,
     },
+    /// Uninstall and remove a WASM plugin.
     Remove {
+        /// Installed plugin ID.
         plugin: String,
     },
     /// Invoke one declared operation. Use --cwd to grant access to a registered workspace.
     Invoke {
+        /// Installed plugin ID.
         plugin: String,
+        /// Operation name declared by the plugin manifest.
         op: String,
+        /// JSON input payload passed to the plugin operation.
         #[arg(long, default_value = "null")]
         input: Value,
+        /// Optional registered workspace directory to grant scoped access to.
         #[arg(long)]
         cwd: Option<String>,
     },
 }
 
-pub async fn run(client: &HostSessionHandle, action: PluginAction, json: bool) -> Result<()> {
+pub async fn run(client: &OrbitClient, action: PluginAction, json: bool) -> Result<()> {
     use WireMessage::*;
     let request_id = Uuid::new_v4();
     let req = match action {
@@ -81,7 +97,7 @@ pub async fn run(client: &HostSessionHandle, action: PluginAction, json: bool) -
                 .map(|p| p.to_string_lossy().into_owned()),
         },
     };
-    let reply = crate::orchestration_cli::send_rpc(client, request_id, req, 30).await?;
+    let reply = client.rpc(request_id, req, Duration::from_secs(30)).await?;
     match reply {
         PluginsList { plugins, .. } if !json => {
             if plugins.is_empty() {

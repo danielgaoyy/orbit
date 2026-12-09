@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -19,16 +21,9 @@ import {
 import { OmniComposer } from "@/components/composer/omni-composer";
 import { useWorkspaceMotion } from "@/components/layout/workspace-motion";
 import { useViewportTracking } from "@/components/conversation/conversation-viewport";
-import { DecisionDock } from "@/components/stage/stage-approval-dock";
-import { StageFindBar } from "@/components/stage/stage-find-bar";
 import { useStageFind } from "@/components/stage/use-stage-find";
 import { type OutlinePromptItem } from "@/components/stage/stage-outline-rail";
 import { resolveOutlinePrompts } from "@/lib/outline-rail";
-import {
-  PersonalAgentBriefingRail,
-  PersonalAgentStageAwayBanner,
-} from "@/components/personal-agent/personal-agent-briefing-rail";
-import { StageOverviewPanel } from "@/components/stage/stage-overview-panel";
 import {
   StageBottomViewportOverlay,
   StageDockedComposer,
@@ -47,6 +42,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   type PromptBadge,
   type SessionPlanStepView,
+  type StageTurnView,
   type TimelineItemView,
   isAgentForegroundRunning,
 } from "@/lib/orbit-ipc";
@@ -89,12 +85,38 @@ import {
 import {
   ForkedFromBanner,
   PromptImageLightbox,
-  RewindTurnDialog,
 } from "./stage-prompt-controls";
-import { PlanReviewCard } from "./plan-review-card";
+const LazyRewindTurnDialog = lazy(() =>
+  import("./rewind-turn-dialog").then((m) => ({ default: m.RewindTurnDialog })),
+);
 import { StageQaFailoverDock } from "./stage-qa-failover-dock";
 import { TurnStageSection } from "./stage-turn-card";
 import { VirtualizedTurnList, type TurnJump } from "./virtualized-turn-list";
+
+const LazyDecisionDock = lazy(() =>
+  import("@/components/stage/stage-approval-dock").then((m) => ({ default: m.DecisionDock })),
+);
+const LazyStageFindBar = lazy(() =>
+  import("@/components/stage/stage-find-bar").then((m) => ({ default: m.StageFindBar })),
+);
+const LazyPlanReviewCard = lazy(() =>
+  import("./plan-review-card").then((m) => ({ default: m.PlanReviewCard })),
+);
+const LazyPersonalAgentBriefingRail = lazy(() =>
+  import("@/components/personal-agent/personal-agent-briefing-rail").then((m) => ({
+    default: m.PersonalAgentBriefingRail,
+  })),
+);
+const LazyPersonalAgentStageAwayBanner = lazy(() =>
+  import("@/components/personal-agent/personal-agent-briefing-rail").then((m) => ({
+    default: m.PersonalAgentStageAwayBanner,
+  })),
+);
+const LazyStageOverviewPanel = lazy(() =>
+  import("@/components/stage/stage-overview-panel").then((m) => ({
+    default: m.StageOverviewPanel,
+  })),
+);
 
 export { PromptImageLightbox, TurnStageSection };
 export type { PromptImagePreviewTarget };
@@ -400,6 +422,16 @@ export function StreamStage() {
     );
   }, [selectedHostId, selectedAgentId, latestTurn, isLatestTurnActive, currentAgentForegroundStartedAtMs]);
 
+  const isOverviewRequested = useOrbitSelector((s) =>
+    canDockOverview ? s.overviewDesktopOpenPref : s.overviewPopoverOpen,
+  );
+  const [overviewHydratedOnce, setOverviewHydratedOnce] = useState(isOverviewRequested);
+  useEffect(() => {
+    if (isOverviewRequested && !overviewHydratedOnce) {
+      setOverviewHydratedOnce(true);
+    }
+  }, [isOverviewRequested, overviewHydratedOnce]);
+
   const stagePushStyle = useMemo<CSSProperties>(
     () => ({
       transform: stageShiftPx !== 0 ? `translate3d(${stageShiftPx}px, 0, 0)` : undefined,
@@ -411,37 +443,77 @@ export function StreamStage() {
 
   const promptFallback = t("stage.prompt");
   // Loaded prompt turns map seq -> virtualizer turnIndex for O(log N) scroll-sync binary search.
-  // Stabilize array identity so streaming token deltas on the tail turn don't cascade into OutlineRail.
-  const prevLoadedOutlineRef = useRef<OutlinePromptWithIndex[]>([]);
+  // Cache prompt previews per user_prompt object reference and short-circuit when turn prompt
+  // boundaries didn't change so 32ms streaming deltas never O(N) regex-scan 120 turns.
+  const prevLoadedOutlineRef = useRef<{
+    turns: StageTurnView[];
+    fallback: string;
+    anchors: OutlinePromptWithIndex[];
+  }>({ turns: [], fallback: "", anchors: [] });
+  const promptPreviewCacheRef = useRef(
+    new WeakMap<object, { fallback: string; preview: string }>(),
+  );
   const loadedOutlineAnchors = useMemo<OutlinePromptWithIndex[]>(() => {
+    const prev = prevLoadedOutlineRef.current;
+    if (prev.fallback === promptFallback && prev.turns.length === stageTurns.length) {
+      let promptsUnchanged = true;
+      for (let i = 0; i < stageTurns.length; i += 1) {
+        const curT = stageTurns[i];
+        const prevT = prev.turns[i];
+        if (curT === prevT) continue;
+        if (
+          curT.anchor_seq !== prevT.anchor_seq ||
+          curT.user_prompt !== prevT.user_prompt ||
+          curT.is_compaction_command !== prevT.is_compaction_command
+        ) {
+          promptsUnchanged = false;
+          break;
+        }
+      }
+      if (promptsUnchanged) {
+        prev.turns = stageTurns;
+        return prev.anchors;
+      }
+    }
+
+    const cache = promptPreviewCacheRef.current;
     const out: OutlinePromptWithIndex[] = [];
     for (let turnIndex = 0; turnIndex < stageTurns.length; turnIndex += 1) {
       const turn = stageTurns[turnIndex];
       if (turn.user_prompt?.item_type === "user_prompt" && !turn.is_compaction_command) {
         const promptItem = turn.user_prompt as Extract<TimelineItemView, { item_type: "user_prompt" }>;
-        const pres = extractUserPromptPresentation(promptItem);
-        const summary =
-          pres.cleanText || pres.badges.map((b) => b.label).join(" ") || promptFallback;
+        let cached = cache.get(promptItem);
+        if (!cached || cached.fallback !== promptFallback) {
+          const pres = extractUserPromptPresentation(promptItem);
+          const summary =
+            pres.cleanText || pres.badges.map((b) => b.label).join(" ") || promptFallback;
+          cached = {
+            fallback: promptFallback,
+            preview: summary.replace(/\s+/g, " ").trim().slice(0, 110),
+          };
+          cache.set(promptItem, cached);
+        }
         out.push({
           seq: turn.anchor_seq,
           turnIndex,
-          preview: summary.replace(/\s+/g, " ").trim().slice(0, 110),
+          preview: cached.preview,
         });
       }
     }
-    const prev = prevLoadedOutlineRef.current;
+    const prevAnchors = prev.anchors;
     if (
-      prev.length === out.length &&
+      prevAnchors.length === out.length &&
       out.every(
         (item, i) =>
-          item.seq === prev[i].seq &&
-          item.turnIndex === prev[i].turnIndex &&
-          item.preview === prev[i].preview,
+          item.seq === prevAnchors[i].seq &&
+          item.turnIndex === prevAnchors[i].turnIndex &&
+          item.preview === prevAnchors[i].preview,
       )
     ) {
-      return prev;
+      prevLoadedOutlineRef.current = { turns: stageTurns, fallback: promptFallback, anchors: prevAnchors };
+      return prevAnchors;
     }
-    prevLoadedOutlineRef.current = out;
+    prevLoadedOutlineRef.current = { turns: stageTurns, fallback: promptFallback, anchors: out };
     return out;
   }, [stageTurns, promptFallback]);
 
@@ -1522,33 +1594,39 @@ export function StreamStage() {
 
       {/* Dismissible 1-line "While you were away" summary when viewing Personal Agent */}
       {isPersonalAgentSession && selectedHostId && selectedAgentId && (
-        <PersonalAgentStageAwayBanner
-          hostId={selectedHostId}
-          agentId={selectedAgentId}
-          overviewReservePx={overviewReservePx}
-          overviewReserveTransition={overviewReserveTransition}
-          stagePushStyle={stagePushStyle}
-        />
+        <Suspense fallback={null}>
+          <LazyPersonalAgentStageAwayBanner
+            hostId={selectedHostId}
+            agentId={selectedAgentId}
+            overviewReservePx={overviewReservePx}
+            overviewReserveTransition={overviewReserveTransition}
+            stagePushStyle={stagePushStyle}
+          />
+        </Suspense>
       )}
 
       {/* 1. Unified Scrollable Conversation Viewport + Floating Overlays */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        <StageFindBar
-          open={stageFind.open}
-          focusNonce={stageFindFocusNonce}
-          query={stageFind.query}
-          onQueryChange={stageFind.onQueryChange}
-          activeIndex={stageFind.activeIndex}
-          totalMatches={stageFind.totalMatches}
-          hasUnloadedMatches={stageFind.hasUnloadedMatches}
-          isActiveMatchUnloaded={stageFind.isActiveMatchUnloaded}
-          isRemoteSearching={stageFind.isRemoteSearching}
-          isPaginatingJump={stageFind.isPaginatingJump}
-          overviewReservePx={overviewReservePx}
-          overviewReserveTransition={overviewReserveTransition}
-          onStep={stageFind.onStep}
-          onClose={stageFind.onClose}
-        />
+        {stageFind.open && (
+          <Suspense fallback={null}>
+            <LazyStageFindBar
+              open={stageFind.open}
+              focusNonce={stageFindFocusNonce}
+              query={stageFind.query}
+              onQueryChange={stageFind.onQueryChange}
+              activeIndex={stageFind.activeIndex}
+              totalMatches={stageFind.totalMatches}
+              hasUnloadedMatches={stageFind.hasUnloadedMatches}
+              isActiveMatchUnloaded={stageFind.isActiveMatchUnloaded}
+              isRemoteSearching={stageFind.isRemoteSearching}
+              isPaginatingJump={stageFind.isPaginatingJump}
+              overviewReservePx={overviewReservePx}
+              overviewReserveTransition={overviewReserveTransition}
+              onStep={stageFind.onStep}
+              onClose={stageFind.onClose}
+            />
+          </Suspense>
+        )}
 
         {loadingEarlierTurns && (
           <div
@@ -1710,21 +1788,27 @@ export function StreamStage() {
               }
             />
             {pendingPlanApproval && (
-              <PlanReviewCard
-                hostId={selectedHostId}
-                agentId={selectedAgentId}
-                cwd={effectiveCwd}
-                plan={pendingPlanApproval}
-              />
+              <Suspense fallback={null}>
+                <LazyPlanReviewCard
+                  hostId={selectedHostId}
+                  agentId={selectedAgentId}
+                  cwd={effectiveCwd}
+                  plan={pendingPlanApproval}
+                />
+              </Suspense>
             )}
-            <DecisionDock
-              hostId={selectedHostId}
-              agentId={selectedAgentId}
-              cwd={effectiveCwd}
-              permissions={pendingPermissions}
-              questions={pendingQuestions}
-              subagentPermissions={subagentPermissions}
-            />
+            {hasPendingDecisions && (
+              <Suspense fallback={null}>
+                <LazyDecisionDock
+                  hostId={selectedHostId}
+                  agentId={selectedAgentId}
+                  cwd={effectiveCwd}
+                  permissions={pendingPermissions}
+                  questions={pendingQuestions}
+                  subagentPermissions={subagentPermissions}
+                />
+              </Suspense>
+            )}
             {stageView && (
               <ComposerGoalShelf
                 hostId={selectedHostId}
@@ -1754,35 +1838,44 @@ export function StreamStage() {
       </div>
 
       {/* 3. Top-Right Viewport-Anchored Rail (Personal Agent Briefing Rail vs Session Overview HUD) */}
-      {isPersonalAgentSession ? (
-        <PersonalAgentBriefingRail
-          canDock={canDockOverview}
-          hostId={selectedHostId}
-          agentId={selectedAgentId}
-          stageContainerRef={stageContainerRef}
-        />
-      ) : (
-        <StageOverviewPanel
-          canDock={canDockOverview}
-          hostId={selectedHostId}
-          agentId={selectedAgentId}
-          cwd={effectiveCwd}
-          insights={stageInsights}
-          sessionTurnDiffs={sessionTurnDiffs}
-          currentAgent={currentAgent}
-          stageContainerRef={stageContainerRef}
-        />
-      )}
+      {(overviewHydratedOnce || isOverviewRequested) &&
+        (isPersonalAgentSession ? (
+          <Suspense fallback={null}>
+            <LazyPersonalAgentBriefingRail
+              canDock={canDockOverview}
+              hostId={selectedHostId}
+              agentId={selectedAgentId}
+              stageContainerRef={stageContainerRef}
+            />
+          </Suspense>
+        ) : (
+          <Suspense fallback={null}>
+            <LazyStageOverviewPanel
+              canDock={canDockOverview}
+              hostId={selectedHostId}
+              agentId={selectedAgentId}
+              cwd={effectiveCwd}
+              insights={stageInsights}
+              sessionTurnDiffs={sessionTurnDiffs}
+              currentAgent={currentAgent}
+              stageContainerRef={stageContainerRef}
+            />
+          </Suspense>
+        ))}
 
-      <RewindTurnDialog
-        hostId={selectedHostId}
-        agentId={selectedAgentId}
-        target={rewindTarget}
-        isAgentRunning={isAgentRunning}
-        submitting={rewindSubmitting}
-        onOpenChange={handleRewindOpenChange}
-        onConfirm={handleConfirmRewindSync}
-      />
+      {rewindTarget !== null && (
+        <Suspense fallback={null}>
+          <LazyRewindTurnDialog
+            hostId={selectedHostId}
+            agentId={selectedAgentId}
+            target={rewindTarget}
+            isAgentRunning={isAgentRunning}
+            submitting={rewindSubmitting}
+            onOpenChange={handleRewindOpenChange}
+            onConfirm={handleConfirmRewindSync}
+          />
+        </Suspense>
+      )}
 
       <PromptImageLightbox
         target={imagePreviewTarget}

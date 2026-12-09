@@ -3,7 +3,7 @@ import {
   type SettingsSection,
   type SettingsSectionTarget,
   resolveSettingsSectionTarget as resolveConsolidatedSettingsTarget,
-} from "@/components/settings/settings-nav";
+} from "@/components/settings/settings-routes";
 import { getLocale, resolveLocale } from "@/lib/i18n";
 import { detectRichMediaKind } from "@/lib/media-utils";
 import {
@@ -41,6 +41,7 @@ import type {
   StageRunningSubagentRef,
   TerminalTabSession,
   ThemeMode,
+  UndoArchiveEntry,
   WindowedAgentStageView,
   WorkspaceLineEnding,
 } from "./store-types";
@@ -224,6 +225,7 @@ export function resolveTheme(mode: ThemeMode): ResolvedTheme {
 }
 
 let themeSwitchRafId: number | null = null;
+let themeSwitchRafId2: number | null = null;
 let activeThemeMode: ThemeMode = "system";
 let lastSyncedWindowTheme: "light" | "dark" | "system" | undefined;
 
@@ -237,6 +239,8 @@ function applyDocumentThemeDom(resolved: ResolvedTheme): void {
     root.style.colorScheme === resolved;
   if (isAlreadyApplied) return;
 
+  // Toggle theme + zero-cost duration token override atomically without forcing
+  // synchronous layout reflow (`offsetWidth`) or universal `*` selector invalidation.
   root.classList.add("orbit-theme-switching");
   if (shouldBeDark) {
     root.classList.add("dark");
@@ -245,10 +249,6 @@ function applyDocumentThemeDom(resolved: ResolvedTheme): void {
     root.classList.remove("dark");
     root.style.colorScheme = "light";
   }
-
-  // Force a synchronous style flush so all theme tokens snap atomically before
-  // re-enabling CSS transitions on the next animation frame.
-  void root.offsetWidth;
 
   const raf =
     typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
@@ -267,11 +267,19 @@ function applyDocumentThemeDom(resolved: ResolvedTheme): void {
     cancelRaf(themeSwitchRafId);
     themeSwitchRafId = null;
   }
+  if (themeSwitchRafId2 !== null && cancelRaf) {
+    cancelRaf(themeSwitchRafId2);
+    themeSwitchRafId2 = null;
+  }
 
   if (raf) {
+    // Wait two frames so the painted theme switch completes with 0ms transitions before restoring.
     themeSwitchRafId = raf(() => {
       themeSwitchRafId = null;
-      root.classList.remove("orbit-theme-switching");
+      themeSwitchRafId2 = raf(() => {
+        themeSwitchRafId2 = null;
+        root.classList.remove("orbit-theme-switching");
+      });
     });
   } else {
     root.classList.remove("orbit-theme-switching");
@@ -481,6 +489,151 @@ export function omitRecordKeys<T>(
     }
   }
   return mutated ? next : record;
+}
+
+/**
+ * Shared helper operating across the 6 parallel per-scope composer maps
+ * (`composerDrafts`, `slashDirectives`, `inlineMentions`, `contextItems`,
+ * `pastedAttachments`, `diffQuotes`) plus optional `sideQuestionDrafts`.
+ */
+export function omitComposerScopeMaps(
+  s: Pick<
+    OrbitUiState,
+    | "composerDrafts"
+    | "slashDirectives"
+    | "inlineMentions"
+    | "contextItems"
+    | "pastedAttachments"
+    | "diffQuotes"
+    | "sideQuestionDrafts"
+  >,
+  keysToRemove: ReadonlySet<string>,
+) {
+  return {
+    composerDrafts: omitRecordKeys(s.composerDrafts, keysToRemove),
+    slashDirectives: omitRecordKeys(s.slashDirectives, keysToRemove),
+    inlineMentions: omitRecordKeys(s.inlineMentions, keysToRemove),
+    contextItems: omitRecordKeys(s.contextItems, keysToRemove),
+    pastedAttachments: omitRecordKeys(s.pastedAttachments, keysToRemove),
+    diffQuotes: omitRecordKeys(s.diffQuotes, keysToRemove),
+    sideQuestionDrafts: omitRecordKeys(s.sideQuestionDrafts, keysToRemove),
+  };
+}
+
+export function revokeContextPreviewUrls(
+  contextItems: OrbitUiState["contextItems"],
+  keys: Iterable<string>,
+): void {
+  for (const key of keys) {
+    for (const ctx of contextItems[key] ?? []) {
+      if ((ctx.kind === "image" || ctx.kind === "file") && ctx.previewUrl?.startsWith("blob:")) {
+        URL.revokeObjectURL(ctx.previewUrl);
+      }
+    }
+  }
+}
+
+export function collectThreadAndChildAgents(
+  hostDetails: OrbitUiState["hostDetails"],
+  hostId: string,
+  agentId: string,
+): { keys: Set<string>; agents: Array<{ hostId: string; agentId: string }> } {
+  const keys = new Set([threadScopeKey(hostId, agentId)]);
+  const agents: Array<{ hostId: string; agentId: string }> = [{ hostId, agentId }];
+  for (const [hId, hDetail] of Object.entries(hostDetails)) {
+    for (const ag of hDetail.agents) {
+      if (ag.parent_agent_id === agentId && (ag.parent_host_id ?? hId) === hostId) {
+        agents.push({ hostId: hId, agentId: ag.agent_id });
+        keys.add(threadScopeKey(hId, ag.agent_id));
+      }
+    }
+  }
+  return { keys, agents };
+}
+
+export function purgeThreadScopeMaps(
+  s: OrbitUiState,
+  keys: ReadonlySet<string>,
+  opts?: { includeSideQuestions?: boolean },
+) {
+  return {
+    archivedThreads: omitRecordKeys(s.archivedThreads, keys),
+    threadCustomTitles: omitRecordKeys(s.threadCustomTitles, keys),
+    stages: omitRecordKeys(s.stages, keys),
+    stageRunningSubagentMeta: omitRecordKeys(s.stageRunningSubagentMeta, keys),
+    ...omitComposerScopeMaps(s, keys),
+    queuedPrompts: omitRecordKeys(s.queuedPrompts, keys),
+    ...(opts?.includeSideQuestions
+      ? {
+          sideQuestionsByScope: omitRecordKeys(s.sideQuestionsByScope, keys),
+          sideQuestionMetaByScope: omitRecordKeys(s.sideQuestionMetaByScope, keys),
+          sideQuestionModelOverrideByScope: omitRecordKeys(
+            s.sideQuestionModelOverrideByScope,
+            keys,
+          ),
+          sideQuestionQuotesByScope: omitRecordKeys(s.sideQuestionQuotesByScope, keys),
+          sideQuestionAttachmentsByScope: omitRecordKeys(s.sideQuestionAttachmentsByScope, keys),
+          sessionCreatedPrs: omitRecordKeys(s.sessionCreatedPrs, keys),
+          rewoundSessions: omitRecordKeys(s.rewoundSessions, keys),
+        }
+      : {}),
+  };
+}
+
+export function captureUndoArchiveEntry(
+  s: OrbitUiState,
+  hostId: string,
+  agentId: string,
+  title: string,
+): UndoArchiveEntry {
+  const tKey = threadScopeKey(hostId, agentId);
+  return {
+    hostId,
+    agentId,
+    title,
+    draft: s.composerDrafts[tKey] ?? "",
+    slashDirective: s.slashDirectives[tKey] ?? null,
+    inlineMentions: [...(s.inlineMentions[tKey] ?? [])],
+    contexts: [...(s.contextItems[tKey] ?? [])],
+    pastes: [...(s.pastedAttachments[tKey] ?? [])],
+    quotes: [...(s.diffQuotes[tKey] ?? [])],
+    sideQuestionDraft: s.sideQuestionDrafts[tKey] ?? "",
+  };
+}
+
+export function prependUniqueBy<T>(
+  incoming: readonly T[],
+  current: readonly T[],
+  keyOf: (item: T) => string,
+): T[] {
+  const seen = new Set(current.map(keyOf));
+  return [...incoming.filter((item) => !seen.has(keyOf(item))), ...current];
+}
+
+export function clampHour(hour: number): number {
+  return Math.min(23, Math.max(0, Math.round(hour)));
+}
+
+export type StepDisplayMode = OrbitUiState["stepDisplayMode"];
+
+export function normalizeStepDisplayPrefs(
+  mode: unknown,
+  coalesce: unknown,
+  fallbackMode: StepDisplayMode,
+  fallbackCoalesce: boolean,
+): { stepDisplayMode: StepDisplayMode; coalesceExploration: boolean } {
+  if (mode === "always_collapsed" || mode === "expand_active" || mode === "always_expanded") {
+    return { stepDisplayMode: mode, coalesceExploration: mode !== "always_expanded" };
+  }
+  if (typeof coalesce === "boolean") {
+    const resolvedMode = !coalesce
+      ? "always_expanded"
+      : fallbackMode === "always_expanded"
+        ? "expand_active"
+        : fallbackMode;
+    return { stepDisplayMode: resolvedMode, coalesceExploration: coalesce };
+  }
+  return { stepDisplayMode: fallbackMode, coalesceExploration: fallbackCoalesce };
 }
 
 export function collectRemotelyArchivedDraftScopes(
@@ -839,27 +992,18 @@ export function createDefaultInitialState(
     notifyQuietHoursEnabled: initialPrefs.notifyQuietHoursEnabled ?? preferenceDefaults.notifyQuietHoursEnabled,
     notifyQuietStartHour:
       typeof initialPrefs.notifyQuietStartHour === "number"
-        ? Math.min(23, Math.max(0, Math.round(initialPrefs.notifyQuietStartHour)))
+        ? clampHour(initialPrefs.notifyQuietStartHour)
         : preferenceDefaults.notifyQuietStartHour,
     notifyQuietEndHour:
       typeof initialPrefs.notifyQuietEndHour === "number"
-        ? Math.min(23, Math.max(0, Math.round(initialPrefs.notifyQuietEndHour)))
+        ? clampHour(initialPrefs.notifyQuietEndHour)
         : preferenceDefaults.notifyQuietEndHour,
-    stepDisplayMode:
-      initialPrefs.stepDisplayMode === "always_collapsed" ||
-      initialPrefs.stepDisplayMode === "expand_active" ||
-      initialPrefs.stepDisplayMode === "always_expanded"
-        ? initialPrefs.stepDisplayMode
-        : initialPrefs.coalesceExploration === false
-          ? "always_expanded"
-          : preferenceDefaults.stepDisplayMode,
-    coalesceExploration:
-      initialPrefs.stepDisplayMode === "always_expanded"
-        ? false
-        : initialPrefs.stepDisplayMode === "always_collapsed" ||
-            initialPrefs.stepDisplayMode === "expand_active"
-          ? true
-          : (initialPrefs.coalesceExploration ?? preferenceDefaults.coalesceExploration),
+    ...normalizeStepDisplayPrefs(
+      initialPrefs.stepDisplayMode,
+      initialPrefs.coalesceExploration,
+      preferenceDefaults.stepDisplayMode,
+      preferenceDefaults.coalesceExploration,
+    ),
     worktreeBranchPrefix: initialPrefs.worktreeBranchPrefix ?? preferenceDefaults.worktreeBranchPrefix,
     preferredEditor: initialPrefs.preferredEditor ?? preferenceDefaults.preferredEditor,
     voiceInputDeviceId:

@@ -177,7 +177,7 @@ fn map_push_device_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredPushDe
 
 impl OrbitStore {
     pub fn list_push_devices(&self) -> Result<Vec<StoredPushDevice>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {PUSH_DEVICE_SELECT_COLS} FROM push_devices ORDER BY updated_at_ms DESC, device_id ASC"
         );
@@ -191,7 +191,7 @@ impl OrbitStore {
     }
 
     pub fn get_push_device(&self, device_id: &str) -> Result<Option<StoredPushDevice>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql =
             format!("SELECT {PUSH_DEVICE_SELECT_COLS} FROM push_devices WHERE device_id = ?1");
         conn.query_row(&sql, params![device_id], map_push_device_row)
@@ -216,7 +216,7 @@ impl OrbitStore {
     }
 
     pub fn count_push_devices(&self) -> Result<usize, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM push_devices", [], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
@@ -346,7 +346,7 @@ impl OrbitStore {
     }
 
     pub fn get_push_preferences(&self) -> Result<StoredPushPreferences, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let row = conn
             .query_row(
                 "

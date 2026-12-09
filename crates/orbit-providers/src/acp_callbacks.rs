@@ -34,6 +34,10 @@ use tokio::sync::{mpsc, watch};
 use tracing::debug;
 use uuid::Uuid;
 
+use crate::driver::{
+    configure_isolated_process_group, terminate_process_group_async, terminate_process_group_sync,
+};
+
 /// Maximum UTF-8 byte length permitted for `fs/read_text_file` and `fs/write_text_file` (4 MiB).
 pub const MAX_ACP_FS_BYTES: usize = 4 * 1024 * 1024;
 
@@ -1635,41 +1639,7 @@ fn verify_non_symlink_parent_chain(
     Ok(())
 }
 
-// --- Zero-`unsafe` Process Group Isolation & Termination ---
-
-fn configure_isolated_process_group(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        // CREATE_NEW_PROCESS_GROUP (0x200) | CREATE_NO_WINDOW (0x0800_0000)
-        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
-    }
-}
-
-#[cfg(unix)]
-const UNIX_KILL_BINS: [&str; 3] = ["/bin/kill", "/usr/bin/kill", "kill"];
-
-#[cfg(unix)]
-fn build_unix_kill_pgid_args(pgid: u32, signal: &str) -> Option<[String; 4]> {
-    if pgid <= 1 {
-        return None;
-    }
-    let sig = signal.trim().trim_start_matches('-');
-    if sig.is_empty() {
-        return None;
-    }
-    // Always pass `--` before `-<pgid>` so GNU/procps-ng `getopt_long` never misparses
-    // `-1xxxxxx` as `kill(-1, ...)`!
-    Some([
-        "-s".to_string(),
-        sig.to_string(),
-        "--".to_string(),
-        format!("-{pgid}"),
-    ])
-}
+// --- Zero-`unsafe` Unix signal naming (PGID isolation & termination shared via `orbit_shim::process`) ---
 
 #[cfg(unix)]
 fn unix_signal_name(sig: i32) -> String {
@@ -1681,72 +1651,6 @@ fn unix_signal_name(sig: i32) -> String {
         13 => "SIGPIPE".to_string(),
         15 => "SIGTERM".to_string(),
         other => format!("SIG{other}"),
-    }
-}
-
-async fn terminate_process_group_async(pid: u32, signal: &str) {
-    #[cfg(unix)]
-    if let Some(args) = build_unix_kill_pgid_args(pid, signal) {
-        for bin in UNIX_KILL_BINS {
-            let res = Command::new(bin)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-            if res.is_ok() {
-                break;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = signal;
-        if pid <= 1 {
-            return;
-        }
-        let pid_str = pid.to_string();
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/PID", &pid_str, "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000);
-        let _ = cmd.status().await;
-    }
-}
-
-fn terminate_process_group_sync(pid: u32, signal: &str) {
-    #[cfg(unix)]
-    if let Some(args) = build_unix_kill_pgid_args(pid, signal) {
-        for bin in UNIX_KILL_BINS {
-            let res = std::process::Command::new(bin)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if res.is_ok() {
-                break;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = signal;
-        if pid <= 1 {
-            return;
-        }
-        use std::os::windows::process::CommandExt;
-        let pid_str = pid.to_string();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid_str, "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000)
-            .status();
     }
 }
 
@@ -2058,10 +1962,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_kill_pgid_args_enforce_pgid_gt_1_and_option_terminator() {
-        assert!(build_unix_kill_pgid_args(0, "KILL").is_none());
-        assert!(build_unix_kill_pgid_args(1, "KILL").is_none());
+        assert!(orbit_shim::process::build_kill_pgid_args(0, "KILL").is_none());
+        assert!(orbit_shim::process::build_kill_pgid_args(1, "KILL").is_none());
         assert_eq!(
-            build_unix_kill_pgid_args(123456, "TERM"),
+            orbit_shim::process::build_kill_pgid_args(123456, "TERM"),
             Some([
                 "-s".to_string(),
                 "TERM".to_string(),

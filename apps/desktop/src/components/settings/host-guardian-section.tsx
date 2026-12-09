@@ -1,17 +1,14 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import {
-  Plus,
-  RefreshCw,
-  ShieldCheck,
-  X,
-} from "lucide-react";
+import { RefreshCw, ShieldCheck } from "lucide-react";
 import {
   SettingCard,
+  SettingChipInput,
   SettingDisclosureCard,
   SettingGroup,
   SettingRow,
   SettingSectionHeader,
   SettingSelect,
+  SettingStatusCard,
   type SettingSelectOption,
   ToggleSwitch,
   useHostIsOnline,
@@ -124,75 +121,21 @@ function PatternListEditor({
   disabled: boolean;
   onChange: (next: string[]) => void;
 }) {
-  const [draft, setDraft] = useState("");
-
-  const handleAdd = () => {
-    const trimmed = draft.trim();
-    if (!trimmed) return;
-    if (items.some((x) => x.toLowerCase() === trimmed.toLowerCase())) {
-      setDraft("");
-      return;
-    }
-    onChange([...items, trimmed]);
-    setDraft("");
-  };
-
   return (
     <div className="flex flex-col gap-3 px-4 py-3">
       <div className={cn("transition-opacity", disabled && "opacity-55")}>
         <div className="text-ink-primary text-[13px] font-medium">{title}</div>
         <div className="text-ink-secondary mt-1 text-[13px] leading-[1.45]">{description}</div>
       </div>
-
-      <div className="flex items-center gap-2">
-        <Input
-          type="text"
-          value={draft}
-          disabled={disabled}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              handleAdd();
-            }
-          }}
-          placeholder={placeholder}
-          className="h-[30px] flex-1 font-mono text-[13px]"
-        />
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={disabled || !draft.trim()}
-          onClick={handleAdd}
-          className="text-[13px]"
-        >
-          <Plus className="size-[13px]" />
-          <span>{addLabel}</span>
-        </Button>
-      </div>
-
-      {items.length > 0 && (
-        <div className="flex flex-wrap gap-2 pt-1">
-          {items.map((item) => (
-            <span
-              key={item}
-              className="border-border-subtle bg-surface-recessed text-ink-primary inline-flex items-center gap-1 rounded-[6px] border px-2 py-1 font-mono text-[11px]"
-            >
-              <span className="max-w-[280px] truncate">{item}</span>
-              <button
-                type="button"
-                disabled={disabled}
-                aria-label={removeAriaLabel(item)}
-                onClick={() => onChange(items.filter((x) => x !== item))}
-                className="text-ink-muted hover:text-ink-primary cursor-pointer transition-colors disabled:opacity-45"
-              >
-                <X className="size-[11px]" />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
+      <SettingChipInput
+        values={items}
+        onChange={onChange}
+        placeholder={placeholder}
+        addLabel={addLabel}
+        removeAriaLabel={removeAriaLabel}
+        disabled={disabled}
+        dedupeCaseInsensitive
+      />
     </div>
   );
 }
@@ -251,15 +194,11 @@ export const HostGuardianSection = memo(function HostGuardianSection({
       {hostId ? (
         <GuardianPolicies key={hostId} hostId={hostId} />
       ) : (
-        <SettingCard>
-          <div
-            data-setting-id="guardian.groupPolicy"
-            data-setting-fallback
-            className="text-ink-muted px-4 py-6 text-center text-[13px]"
-          >
-            {t("guardian.offline")}
-          </div>
-        </SettingCard>
+        <SettingStatusCard
+          settingId="guardian.groupPolicy"
+          fallback
+          message={t("guardian.offline")}
+        />
       )}
     </div>
   );

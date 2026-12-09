@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { before, describe, it } from "node:test";
+import { ensureAllLocalesLoaded } from "../../lib/i18n/index.ts";
 import { en, type MessageKey } from "../../lib/i18n/locales/en.ts";
 import { ja } from "../../lib/i18n/locales/ja.ts";
 import { zhCN } from "../../lib/i18n/locales/zh-CN.ts";
@@ -95,6 +96,10 @@ describe("Settings navigation", () => {
 });
 
 describe("Settings search", () => {
+  before(async () => {
+    await ensureAllLocalesLoaded();
+  });
+
   it("indexes all page titles and concrete, uniquely addressable settings", () => {
     const ids = SETTINGS_SEARCH_CATALOG.map((item) => item.settingId ?? item.coreSection);
     assert.equal(new Set(ids).size, ids.length);

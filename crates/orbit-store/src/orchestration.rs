@@ -124,26 +124,29 @@ pub enum ReceiptOutcome {
     Conflict,
 }
 
-pub(crate) fn migrate_orchestration_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    // Non-destructive column additions for pre-existing v1/v2 databases
-    for stmt in [
-        "ALTER TABLE workspaces ADD COLUMN source_cwd TEXT",
-        "ALTER TABLE workspaces ADD COLUMN base_ref TEXT",
-        "ALTER TABLE workspaces ADD COLUMN parent_workspace_id TEXT",
-        "ALTER TABLE workspaces ADD COLUMN archived_at TEXT",
-        "ALTER TABLE workspaces ADD COLUMN background INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE workspaces ADD COLUMN setup_status TEXT NOT NULL DEFAULT 'idle'",
-        "ALTER TABLE agents ADD COLUMN parent_host_id TEXT",
-        "ALTER TABLE agents ADD COLUMN archived_at TEXT",
-        "ALTER TABLE agents ADD COLUMN background INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN auto_archive INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN profile_id TEXT",
-        "ALTER TABLE agents ADD COLUMN extra_dirs_json TEXT NOT NULL DEFAULT '[]'",
-        "ALTER TABLE agents ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'",
-        "ALTER TABLE agents ADD COLUMN attention_state TEXT NOT NULL DEFAULT 'none'",
-        "ALTER TABLE agents ADD COLUMN last_activity_at TEXT",
+pub(crate) fn migrate_orchestration_schema(
+    conn: &rusqlite::Connection,
+    cols: &mut crate::ColumnCache,
+) -> Result<(), StoreError> {
+    // Non-destructive column additions for pre-existing v1/v2 databases checked via cached PRAGMA table_info
+    for (table, col, col_def) in [
+        ("workspaces", "source_cwd", "TEXT"),
+        ("workspaces", "base_ref", "TEXT"),
+        ("workspaces", "parent_workspace_id", "TEXT"),
+        ("workspaces", "archived_at", "TEXT"),
+        ("workspaces", "background", "INTEGER NOT NULL DEFAULT 0"),
+        ("workspaces", "setup_status", "TEXT NOT NULL DEFAULT 'idle'"),
+        ("agents", "parent_host_id", "TEXT"),
+        ("agents", "archived_at", "TEXT"),
+        ("agents", "background", "INTEGER NOT NULL DEFAULT 0"),
+        ("agents", "auto_archive", "INTEGER NOT NULL DEFAULT 0"),
+        ("agents", "profile_id", "TEXT"),
+        ("agents", "extra_dirs_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("agents", "labels_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("agents", "attention_state", "TEXT NOT NULL DEFAULT 'none'"),
+        ("agents", "last_activity_at", "TEXT"),
     ] {
-        let _ = conn.execute(stmt, []);
+        cols.ensure_column(conn, table, col, col_def)?;
     }
 
     conn.execute_batch(
@@ -284,38 +287,38 @@ pub(crate) fn migrate_orchestration_schema(conn: &rusqlite::Connection) -> Resul
             ON provider_subagent_events(parent_agent_id, subagent_id, seq);
         ",
     )?;
-    crate::ensure_table_column(conn, "provider_subagents", "model", "TEXT")?;
-    crate::ensure_table_column(conn, "provider_subagent_events", "dedupe_key", "TEXT")?;
-    crate::ensure_table_column(conn, "provider_subagent_events", "updated_seq", "INTEGER")?;
-    crate::ensure_table_column(
-        conn,
-        "connected_hosts",
-        "pairing_secret",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
-    crate::ensure_table_column(conn, "connected_hosts", "ssh_alias", "TEXT")?;
-    crate::ensure_table_column(conn, "connected_hosts", "remote_daemon_port", "INTEGER")?;
-    crate::ensure_table_column(
-        conn,
-        "connected_hosts",
-        "mesh_id",
-        "TEXT NOT NULL DEFAULT 'default'",
-    )?;
-    crate::ensure_table_column(conn, "connected_hosts", "token_id", "TEXT")?;
-    crate::ensure_table_column(conn, "connected_hosts", "cached_hostname", "TEXT")?;
-    crate::ensure_table_column(
-        conn,
-        "connected_hosts",
-        "cached_providers_json",
-        "TEXT NOT NULL DEFAULT '[]'",
-    )?;
-    crate::ensure_table_column(
-        conn,
-        "connected_hosts",
-        "updated_at_ms",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
-    crate::ensure_table_column(conn, "schedules", "mesh_scope_json", "TEXT")?;
+    for (table, col, col_def) in [
+        ("provider_subagents", "model", "TEXT"),
+        ("provider_subagent_events", "dedupe_key", "TEXT"),
+        ("provider_subagent_events", "updated_seq", "INTEGER"),
+        (
+            "connected_hosts",
+            "pairing_secret",
+            "TEXT NOT NULL DEFAULT ''",
+        ),
+        ("connected_hosts", "ssh_alias", "TEXT"),
+        ("connected_hosts", "remote_daemon_port", "INTEGER"),
+        (
+            "connected_hosts",
+            "mesh_id",
+            "TEXT NOT NULL DEFAULT 'default'",
+        ),
+        ("connected_hosts", "token_id", "TEXT"),
+        ("connected_hosts", "cached_hostname", "TEXT"),
+        (
+            "connected_hosts",
+            "cached_providers_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "connected_hosts",
+            "updated_at_ms",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("schedules", "mesh_scope_json", "TEXT"),
+    ] {
+        cols.ensure_column(conn, table, col, col_def)?;
+    }
     conn.execute_batch(
         "
         CREATE UNIQUE INDEX IF NOT EXISTS idx_psub_events_dedupe_uniq
@@ -323,6 +326,8 @@ pub(crate) fn migrate_orchestration_schema(conn: &rusqlite::Connection) -> Resul
             WHERE dedupe_key IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_psub_events_updated
             ON provider_subagent_events(parent_agent_id, subagent_id, updated_seq);
+        CREATE INDEX IF NOT EXISTS idx_psub_events_updated_seq
+            ON provider_subagent_events(updated_seq);
         CREATE INDEX IF NOT EXISTS idx_connected_hosts_mesh_host
             ON connected_hosts(mesh_id, host_id);
         CREATE INDEX IF NOT EXISTS idx_mesh_tokens_mesh_peer
@@ -345,7 +350,7 @@ impl OrbitStore {
         &self,
         workspace_id: &str,
     ) -> Result<Option<WorkspaceSummary>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {} FROM workspaces WHERE workspace_id = ?1",
             crate::WORKSPACE_SELECT_COLS
@@ -360,7 +365,7 @@ impl OrbitStore {
         include_archived: bool,
         include_background: bool,
     ) -> Result<Vec<WorkspaceSummary>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut clauses = Vec::new();
         if !include_archived {
             clauses.push("archived_at IS NULL");
@@ -427,7 +432,7 @@ impl OrbitStore {
     }
 
     pub fn count_active_workspaces_for_cwd(&self, cwd: &str) -> Result<usize, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM workspaces WHERE cwd = ?1 AND archived_at IS NULL",
             params![cwd],
@@ -453,7 +458,7 @@ impl OrbitStore {
     }
 
     pub fn get_agent_extra_dirs(&self, agent_id: &str) -> Result<Vec<String>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT extra_dirs_json FROM agents WHERE agent_id = ?1",
@@ -474,7 +479,7 @@ impl OrbitStore {
         include_background: bool,
         parent_agent_id: Option<&str>,
     ) -> Result<Vec<AgentSummary>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut clauses: Vec<String> = Vec::new();
         let mut bound: Vec<String> = Vec::new();
         if let Some(ws) = workspace_id {
@@ -719,7 +724,7 @@ impl OrbitStore {
         status: &AgentStatus,
     ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now();
         let status_json = serde_json::to_string(status)?;
         tx.execute(
@@ -754,7 +759,7 @@ impl OrbitStore {
         use rusqlite::types::Value as SqlValue;
 
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let mut set_clauses: Vec<String> = Vec::new();
         let mut bind_vals: Vec<SqlValue> = Vec::new();
@@ -915,10 +920,10 @@ impl OrbitStore {
         &self,
         agent_id: &str,
     ) -> Result<Option<String>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT payload_json FROM timeline_events
-             WHERE agent_id = ?1 AND payload_json LIKE '%\"type\":\"assistant_message\"%'
+             WHERE agent_id = ?1 AND event_type = 'assistant_message'
              ORDER BY seq DESC LIMIT 1",
         )?;
         let raw: Option<String> = stmt.query_row(params![agent_id], |r| r.get(0)).optional()?;
@@ -994,7 +999,7 @@ impl OrbitStore {
     }
 
     pub fn list_finish_subscriptions(&self) -> Result<Vec<StoredFinishSubscription>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, caller_agent_id, child_agent_id, target_host_id,
                     require_parent_owner, delivered_perm_ids_json, created_at
@@ -1020,7 +1025,7 @@ impl OrbitStore {
         &self,
         caller_agent_id: &str,
     ) -> Result<Vec<StoredFinishSubscription>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, caller_agent_id, child_agent_id, target_host_id,
                     require_parent_owner, delivered_perm_ids_json, created_at
@@ -1118,7 +1123,7 @@ impl OrbitStore {
         &self,
         caller_agent_id: &str,
     ) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM finish_subscriptions WHERE caller_agent_id = ?1",
             params![caller_agent_id],
@@ -1177,7 +1182,7 @@ impl OrbitStore {
     }
 
     pub fn list_profiles(&self) -> Result<Vec<AgentProfile>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT profile_id, name, provider_json, model, effort_json, mode_json,
                     when_to_use, system_prompt_append, mcp_policy_json, created_at, updated_at,
@@ -1189,7 +1194,7 @@ impl OrbitStore {
     }
 
     pub fn get_profile(&self, profile_id: &str) -> Result<Option<AgentProfile>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT profile_id, name, provider_json, model, effort_json, mode_json,
                     when_to_use, system_prompt_append, mcp_policy_json, created_at, updated_at,
@@ -1203,7 +1208,7 @@ impl OrbitStore {
     }
 
     pub fn get_profile_by_name(&self, name: &str) -> Result<Option<AgentProfile>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT profile_id, name, provider_json, model, effort_json, mode_json,
                     when_to_use, system_prompt_append, mcp_policy_json, created_at, updated_at,
@@ -1288,7 +1293,7 @@ impl OrbitStore {
     }
 
     pub fn get_schedule(&self, schedule_id: &str) -> Result<Option<ScheduleSpec>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
                     max_runs, run_count, expires_at, last_run_at, next_run_at,
@@ -1302,7 +1307,7 @@ impl OrbitStore {
     }
 
     pub fn list_schedules(&self, include_completed: bool) -> Result<Vec<ScheduleSpec>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = if include_completed {
             "SELECT schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
                     max_runs, run_count, expires_at, last_run_at, next_run_at,
@@ -1412,7 +1417,7 @@ impl OrbitStore {
         schedule_id: &str,
         limit: usize,
     ) -> Result<Vec<ScheduleRunRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT run_id, schedule_id, agent_id, workspace_id, status,
                     summary, error, started_at, finished_at
@@ -1501,7 +1506,7 @@ impl OrbitStore {
     }
 
     pub fn list_connected_hosts(&self) -> Result<Vec<StoredConnectedHost>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT registration_id, host_id, label, daemon_pubkey_b64,
                     direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
@@ -1517,7 +1522,7 @@ impl OrbitStore {
         &self,
         mesh_id: &str,
     ) -> Result<Vec<StoredConnectedHost>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT registration_id, host_id, label, daemon_pubkey_b64,
                     direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
@@ -1530,7 +1535,7 @@ impl OrbitStore {
     }
 
     pub fn list_distinct_connected_host_meshes(&self) -> Result<Vec<String>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt =
             conn.prepare("SELECT DISTINCT mesh_id FROM connected_hosts ORDER BY mesh_id ASC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -1538,7 +1543,7 @@ impl OrbitStore {
     }
 
     pub fn list_distinct_enabled_connected_host_meshes(&self) -> Result<Vec<String>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT DISTINCT mesh_id FROM connected_hosts WHERE enabled = 1 ORDER BY mesh_id ASC",
         )?;
@@ -1550,7 +1555,7 @@ impl OrbitStore {
         &self,
         registration_id: &str,
     ) -> Result<Option<StoredConnectedHost>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT registration_id, host_id, label, daemon_pubkey_b64,
                     direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
@@ -1568,7 +1573,7 @@ impl OrbitStore {
         &self,
         host_id: &str,
     ) -> Result<Option<StoredConnectedHost>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT registration_id, host_id, label, daemon_pubkey_b64,
                     direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
@@ -1587,7 +1592,7 @@ impl OrbitStore {
         mesh_id: &str,
         host_id: &str,
     ) -> Result<Option<StoredConnectedHost>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT registration_id, host_id, label, daemon_pubkey_b64,
                     direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
@@ -1647,7 +1652,7 @@ impl OrbitStore {
         mesh_id: &str,
         host_id: &str,
     ) -> Result<Option<i64>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT deleted_at_ms FROM mesh_tombstones WHERE mesh_id = ?1 AND host_id = ?2",
             params![mesh_id, host_id],
@@ -1667,7 +1672,7 @@ impl OrbitStore {
     }
 
     pub fn list_mesh_tombstones(&self, mesh_id: &str) -> Result<HashMap<String, i64>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt =
             conn.prepare("SELECT host_id, deleted_at_ms FROM mesh_tombstones WHERE mesh_id = ?1")?;
         let rows = stmt.query_map(params![mesh_id], |r| {
@@ -1716,7 +1721,7 @@ impl OrbitStore {
         &self,
         mesh_id: Option<&str>,
     ) -> Result<Vec<StoredMeshToken>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         if let Some(mid) = mesh_id {
             let mut stmt = conn.prepare(
                 "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
@@ -1740,7 +1745,7 @@ impl OrbitStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<StoredMeshToken>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
                     created_at, expires_at, revoked_at, last_used_at
@@ -1784,7 +1789,7 @@ impl OrbitStore {
         secret: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let row: Option<StoredMeshToken> = conn
             .query_row(
                 "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
@@ -1863,7 +1868,7 @@ impl OrbitStore {
 
     pub fn prune_expired_mesh_tokens(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let expired_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT token_id, expires_at FROM mesh_tokens WHERE expires_at IS NOT NULL",
@@ -1896,7 +1901,7 @@ impl OrbitStore {
         request_hash: &str,
     ) -> Result<ReceiptOutcome, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing: Option<(String, String, Option<String>)> = tx
             .query_row(
                 "SELECT request_hash, status, result_json
@@ -1991,7 +1996,7 @@ impl OrbitStore {
         replay_cp: Option<(&str, &str, &str, u64, u64)>,
     ) -> Result<bool, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some((cp_agent_id, cp_msg_id, _, spill_index, _)) = replay_cp
             && Self::replay_checkpoint_already_committed_in_tx(
                 &tx,
@@ -2048,7 +2053,7 @@ impl OrbitStore {
         &self,
         parent_agent_id: &str,
     ) -> Result<Vec<ProviderSubagentDescriptor>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT parent_agent_id, subagent_id, parent_subagent_id, title, subtitle, model,
                     status_json, created_at, updated_at
@@ -2262,7 +2267,7 @@ impl OrbitStore {
         parent_agent_id: &str,
         subagent_id: &str,
     ) -> Result<usize, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM provider_subagent_events
              WHERE parent_agent_id = ?1 AND subagent_id = ?2",
@@ -2413,8 +2418,9 @@ impl OrbitStore {
             .or_else(|| provider_subagent_dedupe_key(&payload));
 
         let (max_seq, max_upd): (i64, i64) = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0), COALESCE(MAX(updated_seq), 0)
-             FROM provider_subagent_events",
+            "SELECT
+                 COALESCE((SELECT MAX(seq) FROM provider_subagent_events), 0),
+                 COALESCE((SELECT MAX(updated_seq) FROM provider_subagent_events), 0)",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -2657,7 +2663,7 @@ impl OrbitStore {
         since_seq: u64,
         limit: usize,
     ) -> Result<(Vec<ProviderSubagentEvent>, bool), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let fetch_limit = (limit.saturating_add(1)) as i64;
         let mut stmt = conn.prepare(
             "SELECT seq, parent_agent_id, subagent_id, timestamp, payload_json

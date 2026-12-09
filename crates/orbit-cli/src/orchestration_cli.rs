@@ -7,20 +7,26 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Subcommand, ValueEnum};
+use orbit_client_core::ClientInboundEvent;
 use orbit_client_core::export::{
     ExportAgentMeta, ExportFormat, ExportOptions, export_timeline_transcript, write_file_atomically,
 };
-use orbit_client_core::{ClientInboundEvent, HostSessionHandle};
 use orbit_protocol::{
     ActiveTurnBehavior, AgentProfile, AgentStatus, ForkTarget, McpToolPolicy, MeshScope,
     ProviderKind, ReasoningEffort, ScheduleKind, ScheduleNewAgentConfig, ScheduleTarget,
-    SessionMode, TimelinePayload, WireMessage, WorkspaceIsolation, WorktreeCreateMode,
-    WorktreeHandoffDirection, WorktreeHandoffMode,
+    TimelinePayload, WireMessage, WorkspaceIsolation, WorktreeCreateMode, WorktreeHandoffDirection,
+    WorktreeHandoffMode,
 };
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::{CliMode, CliProvider, connect_cli_server, format_status, print_timeline_payload};
+use crate::cli::connection::{
+    OrbitClient, ensure_exact_default_mode_supported, resolve_cli_session_mode,
+};
+use crate::cli::output::{
+    format_attention, format_opt_str, format_status, print_out, print_timeline_payload,
+};
+use crate::cli::{CliMode, CliProvider};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum CliBehavior {
@@ -93,6 +99,15 @@ impl From<CliExportFormat> for ExportFormat {
     }
 }
 
+#[derive(clap::Args)]
+pub struct WaitArgs {
+    /// Agent ID to wait for.
+    pub agent_id: String,
+    /// Maximum seconds to wait before timing out.
+    #[arg(long, default_value_t = 1800)]
+    pub timeout: u64,
+}
+
 #[derive(Subcommand)]
 pub enum AgentAction {
     /// Export an agent conversation transcript to Markdown, JSON, or self-contained HTML.
@@ -142,33 +157,53 @@ pub enum AgentAction {
 pub enum WorkspaceAction {
     /// List workspaces.
     Ls {
+        /// Include archived workspaces.
         #[arg(short = 'a', long)]
         all: bool,
+        /// Include background-only workspaces.
         #[arg(long)]
         include_background: bool,
     },
     /// Create a local workspace or isolated git worktree.
     Create {
+        /// Source repository or directory path on the target host.
         source_cwd: String,
+        /// Optional display title for the workspace.
         #[arg(long)]
         title: Option<String>,
+        /// Create an isolated git worktree workspace instead of attaching directly.
         #[arg(long)]
         worktree: bool,
+        /// Worktree creation mode (`branch-off`, `checkout-branch`, or `checkout-pr`).
         #[arg(long, value_enum, default_value = "branch-off")]
         mode: CliWorktreeMode,
+        /// Optional git branch name for the worktree.
         #[arg(long)]
         branch: Option<String>,
+        /// Optional base git ref to branch off from.
         #[arg(long)]
         base_ref: Option<String>,
+        /// Optional GitHub PR number when `--mode checkout-pr` is selected.
         #[arg(long)]
         pr: Option<u32>,
     },
     /// Rename a workspace.
-    Rename { workspace_id: String, title: String },
+    Rename {
+        /// Workspace ID to rename.
+        workspace_id: String,
+        /// New display title.
+        title: String,
+    },
     /// Archive a workspace (tears down worktree when last active agent/workspace archives).
-    Archive { workspace_id: String },
+    Archive {
+        /// Workspace ID to archive.
+        workspace_id: String,
+    },
     /// Unarchive a workspace.
-    Unarchive { workspace_id: String },
+    Unarchive {
+        /// Workspace ID to restore.
+        workspace_id: String,
+    },
     /// Sync or move changes bidirectionally between a Git worktree and local checkout.
     Handoff {
         workspace_id: String,
@@ -205,11 +240,24 @@ pub enum WorkspaceAction {
 #[derive(Subcommand)]
 pub enum ScriptAction {
     /// List configured scripts and services (`orbit.json` / `paseo.json`) for a workspace.
-    Ls { workspace_id: String },
+    Ls {
+        /// Workspace ID to inspect.
+        workspace_id: String,
+    },
     /// Start a configured workspace script or dev service.
-    Start { workspace_id: String, name: String },
+    Start {
+        /// Workspace ID owning the script.
+        workspace_id: String,
+        /// Script or service name from `orbit.json` / `paseo.json`.
+        name: String,
+    },
     /// Stop a running workspace script or dev service.
-    Stop { workspace_id: String, name: String },
+    Stop {
+        /// Workspace ID owning the script.
+        workspace_id: String,
+        /// Script or service name to stop.
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -218,122 +266,179 @@ pub enum TerminalAction {
     Ls,
     /// Create a detached PTY terminal.
     Create {
+        /// Initial working directory (defaults to current working directory).
         #[arg(long)]
         cwd: Option<String>,
+        /// Optional display title for the terminal.
         #[arg(long)]
         title: Option<String>,
+        /// Terminal width in columns.
         #[arg(long, default_value_t = 120)]
         cols: u16,
+        /// Terminal height in rows.
         #[arg(long, default_value_t = 36)]
         rows: u16,
     },
     /// Capture rendered plain text from a detached PTY terminal.
     Capture {
+        /// Terminal ID to capture.
         terminal_id: String,
+        /// Maximum number of trailing lines to return.
         #[arg(long)]
         lines: Option<u32>,
     },
     /// Send text or named keys (Enter, Ctrl+C, etc.) to a PTY terminal.
     SendKeys {
+        /// Terminal ID to receive input.
         terminal_id: String,
+        /// Literal text to write to the terminal.
         #[arg(long)]
         text: Option<String>,
+        /// Named key sequence (repeatable, e.g. `--key Enter`, `--key Ctrl+C`).
         #[arg(long = "key")]
         keys: Vec<String>,
     },
     /// Kill a detached PTY terminal.
-    Kill { terminal_id: String },
+    Kill {
+        /// Terminal ID to terminate.
+        terminal_id: String,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum ScheduleAction {
     /// List Cron schedules.
     Ls {
+        /// Include completed and expired schedules.
         #[arg(short = 'a', long)]
         all: bool,
     },
     /// Create a recurring Cron schedule that spawns a fresh agent run.
     Create {
+        /// Human-readable schedule name.
         name: String,
+        /// Standard 5-field cron expression (e.g. `0 9 * * 1-5`).
         #[arg(long)]
         cron: String,
+        /// Optional IANA timezone (e.g. `America/Los_Angeles`; defaults to UTC).
         #[arg(long)]
         timezone: Option<String>,
+        /// Working directory for each scheduled agent run.
         #[arg(long)]
         cwd: String,
+        /// Prompt sent to each scheduled agent run.
         #[arg(long)]
         prompt: String,
+        /// Coding agent provider to spawn.
         #[arg(short, long, value_enum, default_value = "claude-code")]
         provider: CliProvider,
+        /// Optional provider model override.
         #[arg(long)]
         model: Option<String>,
+        /// Optional saved Agent Profile ID or name.
         #[arg(long)]
         profile: Option<String>,
         /// Permission mode override (inherits calling session / host default permission mode when omitted).
         #[arg(short, long, value_enum)]
         mode: Option<CliMode>,
+        /// Run each scheduled execution in a fresh isolated git worktree.
         #[arg(long)]
         worktree: bool,
+        /// Keep the spawned agent unarchived after each run finishes.
         #[arg(long)]
         no_archive_on_finish: bool,
+        /// Optional cap on total executions before completing automatically.
         #[arg(long)]
         max_runs: Option<u32>,
+        /// Optional scoped mesh ID to bind scheduled runs to.
         #[arg(long)]
         mesh_id: Option<String>,
     },
     /// Inspect a schedule and its recent runs.
-    Inspect { schedule_id: String },
+    Inspect {
+        /// Schedule ID to inspect.
+        schedule_id: String,
+    },
     /// Update a schedule.
     Update {
+        /// Schedule ID to update.
         schedule_id: String,
+        /// Updated display name.
         #[arg(long)]
         name: Option<String>,
+        /// Updated 5-field cron expression.
         #[arg(long)]
         cron: Option<String>,
+        /// Updated IANA timezone.
         #[arg(long)]
         timezone: Option<String>,
+        /// Updated prompt template.
         #[arg(long)]
         prompt: Option<String>,
+        /// Updated maximum number of runs.
         #[arg(long)]
         max_runs: Option<u32>,
     },
     /// Pause an active schedule.
-    Pause { schedule_id: String },
+    Pause {
+        /// Schedule ID to pause.
+        schedule_id: String,
+    },
     /// Resume a paused schedule.
-    Resume { schedule_id: String },
+    Resume {
+        /// Schedule ID to resume.
+        schedule_id: String,
+    },
     /// Trigger an immediate one-off run of a schedule.
-    RunOnce { schedule_id: String },
+    RunOnce {
+        /// Schedule ID to execute immediately.
+        schedule_id: String,
+    },
     /// Show recent execution logs for a schedule.
     Logs {
+        /// Schedule ID to inspect.
         schedule_id: String,
+        /// Maximum number of recent runs to display.
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
     /// Delete a schedule.
-    Delete { schedule_id: String },
+    Delete {
+        /// Schedule ID to delete.
+        schedule_id: String,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum HeartbeatAction {
     /// List active heartbeats attached to long-lived agents.
     Ls {
+        /// Include completed and expired heartbeats.
         #[arg(short = 'a', long)]
         all: bool,
     },
     /// Attach a periodic heartbeat wakeup to an existing agent.
     Create {
+        /// Existing agent ID to wake periodically.
         agent_id: String,
+        /// Standard 5-field cron expression for wakeup cadence.
         #[arg(long)]
         cron: String,
+        /// Wakeup prompt delivered to the agent.
         #[arg(long)]
         prompt: String,
+        /// Optional display name for the heartbeat.
         #[arg(long)]
         name: Option<String>,
+        /// Optional cap on total wakeup runs.
         #[arg(long)]
         max_runs: Option<u32>,
     },
     /// Delete a heartbeat.
-    Delete { schedule_id: String },
+    Delete {
+        /// Heartbeat schedule ID to delete.
+        schedule_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -342,13 +447,18 @@ pub enum ProfileAction {
     Ls,
     /// Create or update an Agent Profile.
     Create {
+        /// Human-friendly profile display name.
         name: String,
+        /// Coding agent provider used by this profile.
         #[arg(short, long, value_enum)]
         provider: CliProvider,
+        /// Optional explicit profile ID (auto-generated if omitted).
         #[arg(long)]
         id: Option<String>,
+        /// Optional default model ID for agents using this profile.
         #[arg(long)]
         model: Option<String>,
+        /// Optional reasoning effort level.
         #[arg(long, value_enum)]
         effort: Option<CliEffort>,
         /// Enable Fast output mode by default for agents using this profile.
@@ -357,51 +467,75 @@ pub enum ProfileAction {
         /// Default permission mode for agents using this profile (inherits host default when omitted).
         #[arg(short, long, value_enum)]
         mode: Option<CliMode>,
+        /// Guidance describing when orchestrators should pick this profile.
         #[arg(long, default_value = "")]
         when_to_use: String,
+        /// Extra system prompt instructions appended to sessions using this profile.
         #[arg(long)]
         system_prompt: Option<String>,
+        /// MCP tool name to hide and block for this profile (repeatable).
         #[arg(long = "disable-tool")]
         disabled_tools: Vec<String>,
+        /// Disable Orbit MCP orchestration tools entirely for this profile.
         #[arg(long)]
         disable_mcp: bool,
     },
     /// Delete an Agent Profile.
-    Delete { profile_id: String },
+    Delete {
+        /// Profile ID to delete.
+        profile_id: String,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum HostAction {
     /// List Daemon-to-Daemon Connected Hosts registered on this daemon.
     Ls {
+        /// Optional mesh ID filter.
         #[arg(long)]
         mesh_id: Option<String>,
     },
     /// Register a remote Orbit Daemon via its `orbit://pair/...` URI for cross-host orchestration.
     Add {
+        /// Target host `orbit://pair/...` pairing URI.
         pairing_uri: String,
+        /// Optional friendly label for the peer host.
         #[arg(long)]
         label: Option<String>,
+        /// Optional mesh ID to scope this peer registration to.
         #[arg(long)]
         mesh_id: Option<String>,
     },
     /// Enable a connected host registration.
-    Enable { registration_id: String },
+    Enable {
+        /// Connected host registration ID.
+        registration_id: String,
+    },
     /// Disable a connected host registration.
-    Disable { registration_id: String },
+    Disable {
+        /// Connected host registration ID.
+        registration_id: String,
+    },
     /// Remove a connected host registration.
-    Remove { registration_id: String },
+    Remove {
+        /// Connected host registration ID.
+        registration_id: String,
+    },
     /// List active/revoked Scoped Mesh Tokens issued by this daemon.
     Tokens {
+        /// Optional mesh ID filter.
         #[arg(long)]
         mesh_id: Option<String>,
     },
     /// Revoke Scoped Mesh Token(s) immediately by token ID, mesh ID, or peer host ID.
     RevokeToken {
+        /// Specific scoped mesh token ID to revoke.
         #[arg(long)]
         token_id: Option<String>,
+        /// Revoke all tokens belonging to this mesh ID.
         #[arg(long)]
         mesh_id: Option<String>,
+        /// Revoke all tokens issued to this peer host ID.
         #[arg(long)]
         peer_host_id: Option<String>,
     },
@@ -411,19 +545,25 @@ pub enum HostAction {
 pub enum PermitAction {
     /// List pending permission requests across agents.
     Ls {
+        /// Filter pending permissions to a specific agent ID.
         #[arg(long)]
         agent: Option<String>,
     },
     /// Approve a pending permission request.
     Allow {
+        /// Agent ID awaiting permission.
         agent_id: String,
+        /// Permission request ID.
         request_id: String,
+        /// Approval decision (`allow` or `allow_always`).
         #[arg(long, default_value = "allow")]
         decision: String,
     },
     /// Deny a pending permission request.
     Deny {
+        /// Agent ID awaiting permission.
         agent_id: String,
+        /// Permission request ID.
         request_id: String,
     },
 }
@@ -434,14 +574,19 @@ pub enum ConfigAction {
     Get,
     /// Update the daemon's Orchestration configuration.
     Set {
+        /// Enable or disable automatic Orbit MCP injection into launched agents.
         #[arg(long)]
         mcp_inject: Option<bool>,
+        /// Enable or disable automatic idle shim cleanup.
         #[arg(long)]
         idle_cleanup: Option<bool>,
+        /// Idle cleanup timeout in seconds.
         #[arg(long)]
         idle_timeout: Option<u64>,
+        /// Resume persisted agents automatically on daemon startup.
         #[arg(long)]
         resume_on_startup: Option<bool>,
+        /// Keep the host awake while agents are actively running.
         #[arg(long)]
         keep_awake: Option<bool>,
     },
@@ -453,183 +598,21 @@ pub enum SkillAction {
     Ls,
     /// Install/sync selected orchestration skills (`orbit`, `orbit-handoff`, `orbit-committee`, `orbit-advisor`).
     Sync {
+        /// Specific bundled skill ID(s) to sync (omit to sync all).
         #[arg(value_name = "SKILL_ID")]
         skill_ids: Vec<String>,
     },
 }
 
-pub fn resolve_server_url(home_dir: &Path, explicit_server: Option<String>) -> String {
-    if let Some(s) = explicit_server.filter(|v| !v.trim().is_empty()) {
-        return s;
-    }
-    if let Some(live_addr) = orbit_daemon::read_live_daemon_addr(home_dir) {
-        let ip = crate::service::connectable_ip_for_bind(live_addr.ip());
-        let sock = std::net::SocketAddr::new(ip, live_addr.port());
-        return format!("ws://{sock}/ws");
-    }
-    let port = orbit_daemon::read_live_daemon_port(home_dir);
-    format!("ws://127.0.0.1:{port}/ws")
-}
-
-fn matches_rpc_response(w: &WireMessage, req_id: Uuid) -> bool {
-    match w {
-        WireMessage::Ack { request_id }
-        | WireMessage::WorkspacesSnapshot { request_id, .. }
-        | WireMessage::WorkspaceCreated { request_id, .. }
-        | WireMessage::WorkspaceScriptsSnapshot { request_id, .. }
-        | WireMessage::AgentsSnapshot { request_id, .. }
-        | WireMessage::AgentCreated { request_id, .. }
-        | WireMessage::AgentForked { request_id, .. }
-        | WireMessage::PendingPermissionsSnapshot { request_id, .. }
-        | WireMessage::TimelineCatchup { request_id, .. }
-        | WireMessage::TerminalsSnapshot { request_id, .. }
-        | WireMessage::TerminalAttached { request_id, .. }
-        | WireMessage::TerminalCaptured { request_id, .. }
-        | WireMessage::ProfilesSnapshot { request_id, .. }
-        | WireMessage::ProfileUpserted { request_id, .. }
-        | WireMessage::SchedulesSnapshot { request_id, .. }
-        | WireMessage::ScheduleCreated { request_id, .. }
-        | WireMessage::ScheduleRunsSnapshot { request_id, .. }
-        | WireMessage::ConnectedHostsSnapshot { request_id, .. }
-        | WireMessage::ConnectedHostAdded { request_id, .. }
-        | WireMessage::MeshTokenIssued { request_id, .. }
-        | WireMessage::MeshTokensSnapshot { request_id, .. }
-        | WireMessage::OrchestrationConfigSnapshot { request_id, .. }
-        | WireMessage::OrchestrationSkillsSnapshot { request_id, .. }
-        | WireMessage::PluginsList { request_id, .. }
-        | WireMessage::PluginInstalled { request_id, .. }
-        | WireMessage::PluginUiRendered { request_id, .. }
-        | WireMessage::PluginOpResult { request_id, .. }
-        | WireMessage::ManagedSkillsSnapshot { request_id, .. }
-        | WireMessage::ManagedSkillContentResponse { request_id, .. }
-        | WireMessage::KeepAwakeStatusSnapshot { request_id, .. }
-        | WireMessage::ProviderSubagentsSnapshot { request_id, .. }
-        | WireMessage::WorktreeHandoffPreviewResult { request_id, .. }
-        | WireMessage::WorktreeHandoffExecuted { request_id, .. }
-        | WireMessage::ConversationHarvested { request_id, .. } => *request_id == req_id,
-        WireMessage::RpcError {
-            request_id: Some(r),
-            ..
-        } => *r == req_id,
-        _ => false,
-    }
-}
-
-pub(crate) async fn send_rpc(
-    client: &HostSessionHandle,
+async fn rpc(
+    client: &OrbitClient,
     req_id: Uuid,
     msg: WireMessage,
     timeout_secs: u64,
 ) -> anyhow::Result<WireMessage> {
-    let resp = client
-        .request(msg, Duration::from_secs(timeout_secs), |w| {
-            matches_rpc_response(w, req_id)
-        })
-        .await?;
-    if let WireMessage::RpcError { code, message, .. } = resp {
-        anyhow::bail!("[{code}] {message}");
-    }
-    Ok(resp)
-}
-
-async fn resolve_default_cli_mode(
-    client: &HostSessionHandle,
-    explicit_mode: Option<CliMode>,
-    profile_mode: Option<SessionMode>,
-    inherit_caller: bool,
-) -> anyhow::Result<SessionMode> {
-    let caller_id = if inherit_caller {
-        std::env::var("ORBIT_AGENT_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    } else {
-        None
-    };
-
-    let caller = if let Some(ref cid) = caller_id {
-        let req_id = Uuid::new_v4();
-        let resp = send_rpc(
-            client,
-            req_id,
-            WireMessage::ListAgents {
-                request_id: req_id,
-                workspace_id: None,
-                include_archived: true,
-                include_background: true,
-                parent_agent_id: None,
-            },
-            5,
-        )
+    client
+        .rpc(req_id, msg, Duration::from_secs(timeout_secs))
         .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "failed to verify caller agent `{cid}` authority before resolving CLI mode: {e}"
-            )
-        })?;
-        match resp {
-            WireMessage::AgentsSnapshot { agents, .. } => {
-                let found = agents
-                    .into_iter()
-                    .find(|a| a.agent_id == *cid)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "unknown_caller_agent: caller `{cid}` not found; refusing CLI mode resolution"
-                        )
-                    })?;
-                Some(found)
-            }
-            other => anyhow::bail!(
-                "unexpected reply while verifying caller agent `{cid}` authority: {other:?}"
-            ),
-        }
-    } else {
-        None
-    };
-
-    let account_default = {
-        let cfg_req_id = Uuid::new_v4();
-        if let Ok(WireMessage::OrchestrationConfigSnapshot { config, .. }) = send_rpc(
-            client,
-            cfg_req_id,
-            WireMessage::GetOrchestrationConfig {
-                request_id: cfg_req_id,
-            },
-            5,
-        )
-        .await
-        {
-            config.default_session_mode
-        } else {
-            None
-        }
-    };
-
-    let explicit_req = match explicit_mode {
-        Some(m) => orbit_daemon::tools::SpawnModeRequest::Explicit(SessionMode::from(m)),
-        None => orbit_daemon::tools::SpawnModeRequest::Inherit,
-    };
-    let ceiling = orbit_daemon::tools::resolve_caller_authority_ceiling(
-        caller_id.as_deref(),
-        caller.as_ref(),
-        account_default.clone(),
-    )?;
-    let resolved = orbit_daemon::tools::resolve_spawned_session_mode(
-        explicit_req.clone(),
-        profile_mode,
-        caller.as_ref(),
-        account_default,
-    );
-    orbit_daemon::tools::enforce_spawn_mode_authority(&explicit_req, resolved, ceiling.as_ref())
-}
-
-fn print_out(json_mode: bool, value: &serde_json::Value, human: &str) {
-    if json_mode {
-        if let Ok(s) = serde_json::to_string_pretty(value) {
-            println!("{s}");
-        }
-    } else {
-        println!("{human}");
-    }
 }
 
 pub async fn cmd_wait(
@@ -640,12 +623,12 @@ pub async fn cmd_wait(
     agent_id: &str,
     timeout_secs: u64,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     let mut rx = client.subscribe();
 
     // Check current status first
     let req_id = Uuid::new_v4();
-    let resp = send_rpc(
+    let resp = rpc(
         &client,
         req_id,
         WireMessage::ListAgents {
@@ -676,23 +659,27 @@ pub async fn cmd_wait(
         )
     };
 
-    let fetch_timeline = |c: orbit_client_core::HostSessionHandle, aid: String| async move {
+    let fetch_timeline_tail = |c: OrbitClient, aid: String, limit: u32| async move {
         let tl_req = Uuid::new_v4();
-        match send_rpc(
+        match rpc(
             &c,
             tl_req,
             WireMessage::SubscribeTimeline {
                 request_id: tl_req,
                 agent_id: aid,
                 since_seq: 0,
-                tail_limit: None,
+                tail_limit: Some(limit),
             },
             15,
         )
         .await
         {
-            Ok(WireMessage::TimelineCatchup { events, .. }) => events,
-            _ => Vec::new(),
+            Ok(WireMessage::TimelineCatchup {
+                events,
+                has_older_history,
+                ..
+            }) => (events, has_older_history),
+            _ => (Vec::new(), false),
         }
     };
 
@@ -719,7 +706,7 @@ pub async fn cmd_wait(
     let mut settled = if is_terminal(&current.status) {
         true
     } else if matches!(current.status, AgentStatus::Idle) {
-        let events = fetch_timeline(client.clone(), agent_id.to_string()).await;
+        let (events, _) = fetch_timeline_tail(client.clone(), agent_id.to_string(), 20).await;
         !has_pending_prompt(&events)
     } else {
         false
@@ -741,7 +728,7 @@ pub async fn cmd_wait(
                 Ok(Ok(ClientInboundEvent::Wire(WireMessage::AgentUpdated { agent })))
                     if agent.agent_id == agent_id =>
                 {
-                    current = agent;
+                    current = *agent;
                     if matches!(
                         current.status,
                         AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. }
@@ -755,7 +742,8 @@ pub async fn cmd_wait(
                             settled = true;
                             break;
                         }
-                        let events = fetch_timeline(client.clone(), agent_id.to_string()).await;
+                        let (events, _) =
+                            fetch_timeline_tail(client.clone(), agent_id.to_string(), 20).await;
                         if !has_pending_prompt(&events) {
                             settled = true;
                             break;
@@ -774,15 +762,24 @@ pub async fn cmd_wait(
     }
     let _ = settled;
 
-    // Grab last assistant message from timeline
-    let events = fetch_timeline(client.clone(), agent_id.to_string()).await;
-    let last_message = events.into_iter().rev().find_map(|e| {
-        if let TimelinePayload::AssistantMessage { text, .. } = e.payload {
-            Some(text)
-        } else {
-            None
-        }
-    });
+    // Grab last assistant message from the recent tail (avoid downloading seq 0..N!)
+    let (mut events, has_older) =
+        fetch_timeline_tail(client.clone(), agent_id.to_string(), 20).await;
+    let find_last_msg = |evs: &[orbit_protocol::TimelineEvent]| {
+        evs.iter().rev().find_map(|e| {
+            if let TimelinePayload::AssistantMessage { text, .. } = &e.payload {
+                Some(text.clone())
+            } else {
+                None
+            }
+        })
+    };
+    let mut last_message = find_last_msg(&events);
+    if last_message.is_none() && has_older {
+        let (wider, _) = fetch_timeline_tail(client.clone(), agent_id.to_string(), 100).await;
+        events = wider;
+        last_message = find_last_msg(&events);
+    }
 
     let val = json!({
         "agent": current,
@@ -795,7 +792,7 @@ pub async fn cmd_wait(
         current.title,
         last_message.as_deref().unwrap_or("")
     );
-    print_out(json_mode, &val, &human);
+    print_out(json_mode, &val, &human)?;
     Ok(())
 }
 
@@ -806,22 +803,58 @@ pub async fn cmd_inspect(
     json_mode: bool,
     agent_id: &str,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
-    let req_id = Uuid::new_v4();
-    let resp = send_rpc(
-        &client,
-        req_id,
-        WireMessage::ListAgents {
-            request_id: req_id,
-            workspace_id: None,
-            include_archived: true,
-            include_background: true,
-            parent_agent_id: None,
-        },
-        15,
-    )
-    .await?;
-    let agent = if let WireMessage::AgentsSnapshot { agents, .. } = resp {
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
+    let list_req = Uuid::new_v4();
+    let perm_req = Uuid::new_v4();
+    let sub_req = Uuid::new_v4();
+    let tl_req = Uuid::new_v4();
+
+    // Parallelize all 4 independent read RPCs in 1 RTT and fetch only the tail 20 timeline events!
+    let (agents_res, perms_res, subagents_res, events_res) = tokio::join!(
+        rpc(
+            &client,
+            list_req,
+            WireMessage::ListAgents {
+                request_id: list_req,
+                workspace_id: None,
+                include_archived: true,
+                include_background: true,
+                parent_agent_id: None,
+            },
+            15,
+        ),
+        rpc(
+            &client,
+            perm_req,
+            WireMessage::ListPendingPermissions {
+                request_id: perm_req,
+                agent_id: Some(agent_id.to_string()),
+            },
+            10,
+        ),
+        rpc(
+            &client,
+            sub_req,
+            WireMessage::ListProviderSubagents {
+                request_id: sub_req,
+                parent_agent_id: agent_id.to_string(),
+            },
+            10,
+        ),
+        rpc(
+            &client,
+            tl_req,
+            WireMessage::SubscribeTimeline {
+                request_id: tl_req,
+                agent_id: agent_id.to_string(),
+                since_seq: 0,
+                tail_limit: Some(20),
+            },
+            15,
+        ),
+    );
+
+    let agent = if let WireMessage::AgentsSnapshot { agents, .. } = agents_res? {
         agents
             .into_iter()
             .find(|a| a.agent_id == agent_id)
@@ -830,52 +863,15 @@ pub async fn cmd_inspect(
         anyhow::bail!("unexpected response")
     };
 
-    let p_req = Uuid::new_v4();
-    let perms = match send_rpc(
-        &client,
-        p_req,
-        WireMessage::ListPendingPermissions {
-            request_id: p_req,
-            agent_id: Some(agent_id.to_string()),
-        },
-        10,
-    )
-    .await
-    {
+    let perms = match perms_res {
         Ok(WireMessage::PendingPermissionsSnapshot { permissions, .. }) => permissions,
         _ => Vec::new(),
     };
-
-    let s_req = Uuid::new_v4();
-    let subagents = match send_rpc(
-        &client,
-        s_req,
-        WireMessage::ListProviderSubagents {
-            request_id: s_req,
-            parent_agent_id: agent_id.to_string(),
-        },
-        10,
-    )
-    .await
-    {
+    let subagents = match subagents_res {
         Ok(WireMessage::ProviderSubagentsSnapshot { subagents, .. }) => subagents,
         _ => Vec::new(),
     };
-
-    let tl_req = Uuid::new_v4();
-    let events = match send_rpc(
-        &client,
-        tl_req,
-        WireMessage::SubscribeTimeline {
-            request_id: tl_req,
-            agent_id: agent_id.to_string(),
-            since_seq: 0,
-            tail_limit: None,
-        },
-        15,
-    )
-    .await
-    {
+    let events = match events_res {
         Ok(WireMessage::TimelineCatchup { events, .. }) => events,
         _ => Vec::new(),
     };
@@ -894,19 +890,32 @@ pub async fn cmd_inspect(
         println!("Agent ID   : {}", agent.agent_id);
         println!("Title      : {}", agent.title);
         println!(
-            "Provider   : {} (model: {:?})",
+            "Provider   : {} (model: {})",
             agent.provider.display_name(),
-            agent.model
+            format_opt_str(agent.model.as_deref())
         );
         println!("Status     : {}", format_status(&agent.status));
         println!("Workspace  : {} ({})", agent.workspace_id, agent.cwd);
+        match (
+            agent.parent_agent_id.as_deref(),
+            agent.parent_host_id.as_deref(),
+        ) {
+            (Some(pid), Some(hid)) => println!("Parent     : {pid} (host: {hid})"),
+            (Some(pid), None) => println!("Parent     : {pid}"),
+            (None, _) => println!("Parent     : -"),
+        }
         println!(
-            "Parent     : {:?} (host: {:?})",
-            agent.parent_agent_id, agent.parent_host_id
+            "Profile    : {}",
+            format_opt_str(agent.profile_id.as_deref())
         );
-        println!("Profile    : {:?}", agent.profile_id);
-        println!("Archived   : {:?}", agent.archived_at);
-        println!("Attention  : {:?}", agent.attention);
+        println!(
+            "Archived   : {}",
+            agent
+                .archived_at
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| "-".to_string())
+        );
+        println!("Attention  : {}", format_attention(agent.attention));
         if !perms.is_empty() {
             println!("Pending Permissions: {}", perms.len());
             for p in &perms {
@@ -929,26 +938,6 @@ pub async fn cmd_inspect(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn cmd_simple_agent_op(
-    home_dir: &Path,
-    server: &str,
-    via_relay: bool,
-    json_mode: bool,
-    msg: WireMessage,
-    req_id: Uuid,
-    label: &str,
-) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
-    let _ = send_rpc(&client, req_id, msg, 20).await?;
-    print_out(
-        json_mode,
-        &json!({ "ok": true, "action": label }),
-        &format!("[✓] {label}"),
-    );
-    Ok(())
-}
-
 pub async fn cmd_workspace(
     home_dir: &Path,
     server: &str,
@@ -956,14 +945,14 @@ pub async fn cmd_workspace(
     json_mode: bool,
     action: WorkspaceAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         WorkspaceAction::Ls {
             all,
             include_background,
         } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListWorkspaces {
@@ -1007,10 +996,10 @@ pub async fn cmd_workspace(
             } else {
                 WorkspaceIsolation::Local
             };
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
-                WireMessage::CreateWorkspace {
+                WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
                     request_id: req_id,
                     source_cwd,
                     title,
@@ -1025,7 +1014,7 @@ pub async fn cmd_workspace(
                     is_curated: Some(true),
                     mission_goal: None,
                     project_root: None,
-                },
+                })),
                 60,
             )
             .await?;
@@ -1039,7 +1028,7 @@ pub async fn cmd_workspace(
                         workspace.cwd,
                         workspace.git_branch.as_deref().unwrap_or("-")
                     ),
-                );
+                )?;
             }
         }
         WorkspaceAction::Rename {
@@ -1047,7 +1036,7 @@ pub async fn cmd_workspace(
             title,
         } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::RenameWorkspace {
@@ -1062,11 +1051,11 @@ pub async fn cmd_workspace(
                 json_mode,
                 &json!({ "ok": true, "workspace_id": workspace_id, "title": title }),
                 &format!("[✓] Renamed `{workspace_id}` to `{title}`"),
-            );
+            )?;
         }
         WorkspaceAction::Archive { workspace_id } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::ArchiveWorkspace {
@@ -1081,11 +1070,11 @@ pub async fn cmd_workspace(
                 json_mode,
                 &json!({ "ok": true, "workspace_id": workspace_id }),
                 &format!("[✓] Archived workspace `{workspace_id}`"),
-            );
+            )?;
         }
         WorkspaceAction::Unarchive { workspace_id } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::UnarchiveWorkspace {
@@ -1099,7 +1088,7 @@ pub async fn cmd_workspace(
                 json_mode,
                 &json!({ "ok": true, "workspace_id": workspace_id }),
                 &format!("[✓] Unarchived workspace `{workspace_id}`"),
-            );
+            )?;
         }
         WorkspaceAction::Handoff {
             workspace_id,
@@ -1130,7 +1119,7 @@ pub async fn cmd_workspace(
 
             if dry_run {
                 let req_id = Uuid::new_v4();
-                let resp = send_rpc(
+                let resp = rpc(
                     &client,
                     req_id,
                     WireMessage::PreviewWorktreeHandoff {
@@ -1189,7 +1178,7 @@ pub async fn cmd_workspace(
                 }
             } else {
                 let req_id = Uuid::new_v4();
-                let resp = send_rpc(
+                let resp = rpc(
                     &client,
                     req_id,
                     WireMessage::ExecuteWorktreeHandoff {
@@ -1223,7 +1212,7 @@ pub async fn cmd_workspace(
                             outcome.conflict_files.join(", ")
                         ));
                     }
-                    print_out(json_mode, &serde_json::to_value(&outcome)?, &human);
+                    print_out(json_mode, &serde_json::to_value(&outcome)?, &human)?;
                 }
             }
         }
@@ -1238,11 +1227,11 @@ pub async fn cmd_script(
     json_mode: bool,
     action: ScriptAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         ScriptAction::Ls { workspace_id } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListWorkspaceScripts {
@@ -1273,7 +1262,7 @@ pub async fn cmd_script(
         }
         ScriptAction::Start { workspace_id, name } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::StartWorkspaceScript {
@@ -1288,11 +1277,11 @@ pub async fn cmd_script(
                 json_mode,
                 &json!({ "ok": true, "workspace_id": workspace_id, "script": name }),
                 &format!("[✓] Started script `{name}`"),
-            );
+            )?;
         }
         ScriptAction::Stop { workspace_id, name } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::StopWorkspaceScript {
@@ -1307,7 +1296,7 @@ pub async fn cmd_script(
                 json_mode,
                 &json!({ "ok": true, "workspace_id": workspace_id, "script": name }),
                 &format!("[✓] Stopped script `{name}`"),
-            );
+            )?;
         }
     }
     Ok(())
@@ -1320,11 +1309,11 @@ pub async fn cmd_terminal(
     json_mode: bool,
     action: TerminalAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         TerminalAction::Ls => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListTerminals { request_id: req_id },
@@ -1355,7 +1344,7 @@ pub async fn cmd_terminal(
                     .unwrap_or_else(|_| ".".into())
             });
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::CreateTerminal {
@@ -1377,12 +1366,12 @@ pub async fn cmd_terminal(
                         "[✓] Created terminal `{}` in {}",
                         terminal.terminal_id, terminal.cwd
                     ),
-                );
+                )?;
             }
         }
         TerminalAction::Capture { terminal_id, lines } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::CaptureTerminal {
@@ -1394,7 +1383,7 @@ pub async fn cmd_terminal(
             )
             .await?;
             if let WireMessage::TerminalCaptured { text, .. } = resp {
-                print_out(json_mode, &json!({ "text": text }), &text);
+                print_out(json_mode, &json!({ "text": text }), &text)?;
             }
         }
         TerminalAction::SendKeys {
@@ -1403,7 +1392,7 @@ pub async fn cmd_terminal(
             keys,
         } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::SendTerminalKeys {
@@ -1419,11 +1408,11 @@ pub async fn cmd_terminal(
                 json_mode,
                 &json!({ "ok": true, "terminal_id": terminal_id }),
                 &format!("[✓] Sent keys to `{terminal_id}`"),
-            );
+            )?;
         }
         TerminalAction::Kill { terminal_id } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::KillTerminal {
@@ -1437,7 +1426,7 @@ pub async fn cmd_terminal(
                 json_mode,
                 &json!({ "ok": true, "terminal_id": terminal_id }),
                 &format!("[✓] Killed terminal `{terminal_id}`"),
-            );
+            )?;
         }
     }
     Ok(())
@@ -1450,11 +1439,11 @@ pub async fn cmd_schedule(
     json_mode: bool,
     action: ScheduleAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         ScheduleAction::Ls { all } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListSchedules {
@@ -1502,46 +1491,18 @@ pub async fn cmd_schedule(
             max_runs,
             mesh_id,
         } => {
-            let profile_mode = if let Some(ref pid) = profile {
-                let prof_req_id = Uuid::new_v4();
-                let resp = send_rpc(
-                    &client,
-                    prof_req_id,
-                    WireMessage::ListProfiles {
-                        request_id: prof_req_id,
-                    },
-                    5,
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to resolve profile `{pid}`: {e}"))?;
-                match resp {
-                    WireMessage::ProfilesSnapshot { profiles, .. } => {
-                        let found = profiles
-                            .into_iter()
-                            .find(|p| p.profile_id == *pid || p.name == *pid)
-                            .ok_or_else(|| anyhow::anyhow!("profile `{pid}` not found"))?;
-                        Some(found.mode)
-                    }
-                    other => {
-                        anyhow::bail!("unexpected reply while resolving profile `{pid}`: {other:?}")
-                    }
-                }
-            } else {
-                None
-            };
+            let env_caller = std::env::var("ORBIT_AGENT_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
             let effective_mode =
-                resolve_default_cli_mode(&client, mode, profile_mode, true).await?;
-            if matches!(effective_mode, SessionMode::Default)
-                && profile.is_some()
-                && !client
-                    .welcome_host
-                    .as_ref()
-                    .is_some_and(|h| h.supports_exact_create_mode)
-            {
-                anyhow::bail!(
-                    "connected daemon does not support exact `default` (Ask) mode overrides on scheduled agents with `--profile`; upgrade the daemon or omit `--profile`"
-                );
-            }
+                resolve_cli_session_mode(&client, mode, profile.as_deref(), env_caller.as_deref())
+                    .await?;
+            ensure_exact_default_mode_supported(
+                &client,
+                &effective_mode,
+                profile.is_some(),
+                "on scheduled agents",
+            )?;
             let req_id = Uuid::new_v4();
             let target = ScheduleTarget::NewAgent(ScheduleNewAgentConfig {
                 cwd,
@@ -1559,10 +1520,10 @@ pub async fn cmd_schedule(
                 background: false,
                 archive_on_finish: !no_archive_on_finish,
             });
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
-                WireMessage::CreateSchedule {
+                WireMessage::CreateSchedule(Box::new(orbit_protocol::CreateScheduleRequest {
                     request_id: req_id,
                     name,
                     cron_expr: cron,
@@ -1571,28 +1532,32 @@ pub async fn cmd_schedule(
                     target,
                     max_runs,
                     expires_at: None,
-                    created_by_agent: std::env::var("ORBIT_AGENT_ID").ok(),
+                    created_by_agent: env_caller,
                     mesh_scope: mesh_id
                         .as_deref()
                         .and_then(|m| MeshScope::new(m, Vec::<String>::new())),
-                },
+                })),
                 15,
             )
             .await?;
             if let WireMessage::ScheduleCreated { schedule, .. } = resp {
+                let next_run = schedule
+                    .next_run_at
+                    .map(|t| t.to_rfc3339())
+                    .unwrap_or_else(|| "-".to_string());
                 print_out(
                     json_mode,
                     &serde_json::to_value(&schedule)?,
                     &format!(
-                        "[✓] Created schedule `{}` ({}) -> next run {:?}",
-                        schedule.schedule_id, schedule.cron_expr, schedule.next_run_at
+                        "[✓] Created schedule `{}` ({}) -> next run {next_run}",
+                        schedule.schedule_id, schedule.cron_expr
                     ),
-                );
+                )?;
             }
         }
         ScheduleAction::Inspect { schedule_id } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListSchedules {
@@ -1611,7 +1576,7 @@ pub async fn cmd_schedule(
                 anyhow::bail!("unexpected response")
             };
             let r_req = Uuid::new_v4();
-            let runs = match send_rpc(
+            let runs = match rpc(
                 &client,
                 r_req,
                 WireMessage::ListScheduleRuns {
@@ -1633,7 +1598,7 @@ pub async fn cmd_schedule(
                     "{} ({}) | {:?} | cron: {} | runs: {}",
                     sched.schedule_id, sched.name, sched.status, sched.cron_expr, sched.run_count
                 ),
-            );
+            )?;
         }
         ScheduleAction::Update {
             schedule_id,
@@ -1644,10 +1609,10 @@ pub async fn cmd_schedule(
             max_runs,
         } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
-                WireMessage::UpdateSchedule {
+                WireMessage::UpdateSchedule(Box::new(orbit_protocol::UpdateScheduleRequest {
                     request_id: req_id,
                     schedule_id: schedule_id.clone(),
                     name,
@@ -1657,7 +1622,7 @@ pub async fn cmd_schedule(
                     max_runs,
                     expires_at: None,
                     archive_on_finish: None,
-                },
+                })),
                 15,
             )
             .await?;
@@ -1665,11 +1630,11 @@ pub async fn cmd_schedule(
                 json_mode,
                 &json!({ "ok": true, "schedule_id": schedule_id }),
                 &format!("[✓] Updated schedule `{schedule_id}`"),
-            );
+            )?;
         }
         ScheduleAction::Pause { schedule_id } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::PauseSchedule {
@@ -1683,11 +1648,11 @@ pub async fn cmd_schedule(
                 json_mode,
                 &json!({ "ok": true, "schedule_id": schedule_id }),
                 &format!("[✓] Paused schedule `{schedule_id}`"),
-            );
+            )?;
         }
         ScheduleAction::Resume { schedule_id } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::ResumeSchedule {
@@ -1701,11 +1666,11 @@ pub async fn cmd_schedule(
                 json_mode,
                 &json!({ "ok": true, "schedule_id": schedule_id }),
                 &format!("[✓] Resumed schedule `{schedule_id}`"),
-            );
+            )?;
         }
         ScheduleAction::RunOnce { schedule_id } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::RunScheduleOnce {
@@ -1719,11 +1684,11 @@ pub async fn cmd_schedule(
                 json_mode,
                 &json!({ "ok": true, "schedule_id": schedule_id }),
                 &format!("[✓] Triggered one-off run for `{schedule_id}`"),
-            );
+            )?;
         }
         ScheduleAction::Logs { schedule_id, limit } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListScheduleRuns {
@@ -1742,10 +1707,10 @@ pub async fn cmd_schedule(
                 } else {
                     for r in runs {
                         println!(
-                            "{} | {:?} | agent:{:?} | {}",
+                            "{} | {:?} | agent: {} | {}",
                             r.started_at.to_rfc3339(),
                             r.status,
-                            r.agent_id,
+                            format_opt_str(r.agent_id.as_deref()),
                             r.summary.or(r.error).unwrap_or_default()
                         );
                     }
@@ -1753,8 +1718,26 @@ pub async fn cmd_schedule(
             }
         }
         ScheduleAction::Delete { schedule_id } => {
+            let list_id = Uuid::new_v4();
+            let list_resp = rpc(
+                &client,
+                list_id,
+                WireMessage::ListSchedules {
+                    request_id: list_id,
+                    include_completed: true,
+                },
+                15,
+            )
+            .await?;
+            if let WireMessage::SchedulesSnapshot { schedules, .. } = list_resp
+                && !schedules
+                    .iter()
+                    .any(|s| s.schedule_id == schedule_id && s.kind == ScheduleKind::Schedule)
+            {
+                anyhow::bail!("schedule `{schedule_id}` not found");
+            }
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::DeleteSchedule {
@@ -1768,7 +1751,7 @@ pub async fn cmd_schedule(
                 json_mode,
                 &json!({ "ok": true, "schedule_id": schedule_id }),
                 &format!("[✓] Deleted schedule `{schedule_id}`"),
-            );
+            )?;
         }
     }
     Ok(())
@@ -1781,11 +1764,11 @@ pub async fn cmd_heartbeat(
     json_mode: bool,
     action: HeartbeatAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         HeartbeatAction::Ls { all } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListSchedules {
@@ -1825,10 +1808,10 @@ pub async fn cmd_heartbeat(
             max_runs,
         } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
-                WireMessage::CreateSchedule {
+                WireMessage::CreateSchedule(Box::new(orbit_protocol::CreateScheduleRequest {
                     request_id: req_id,
                     name: name.unwrap_or_else(|| format!("Heartbeat ({agent_id})")),
                     cron_expr: cron,
@@ -1839,7 +1822,7 @@ pub async fn cmd_heartbeat(
                     expires_at: None,
                     created_by_agent: std::env::var("ORBIT_AGENT_ID").ok(),
                     mesh_scope: None,
-                },
+                })),
                 15,
             )
             .await?;
@@ -1851,12 +1834,30 @@ pub async fn cmd_heartbeat(
                         "[✓] Created heartbeat `{}` ({})",
                         schedule.schedule_id, schedule.cron_expr
                     ),
-                );
+                )?;
             }
         }
         HeartbeatAction::Delete { schedule_id } => {
+            let list_id = Uuid::new_v4();
+            let list_resp = rpc(
+                &client,
+                list_id,
+                WireMessage::ListSchedules {
+                    request_id: list_id,
+                    include_completed: true,
+                },
+                15,
+            )
+            .await?;
+            if let WireMessage::SchedulesSnapshot { schedules, .. } = list_resp
+                && !schedules
+                    .iter()
+                    .any(|s| s.schedule_id == schedule_id && s.kind == ScheduleKind::Heartbeat)
+            {
+                anyhow::bail!("heartbeat `{schedule_id}` not found");
+            }
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::DeleteSchedule {
@@ -1870,7 +1871,7 @@ pub async fn cmd_heartbeat(
                 json_mode,
                 &json!({ "ok": true, "schedule_id": schedule_id }),
                 &format!("[✓] Deleted heartbeat `{schedule_id}`"),
-            );
+            )?;
         }
     }
     Ok(())
@@ -1883,11 +1884,11 @@ pub async fn cmd_profile(
     json_mode: bool,
     action: ProfileAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         ProfileAction::Ls => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListProfiles { request_id: req_id },
@@ -1902,11 +1903,11 @@ pub async fn cmd_profile(
                 } else {
                     for p in profiles {
                         println!(
-                            "{:<16} | {:<18} | {:<12} | model:{:?} | {}",
+                            "{:<16} | {:<18} | {:<12} | model: {} | {}",
                             p.profile_id,
                             p.name,
                             p.provider.display_name(),
-                            p.model,
+                            format_opt_str(p.model.as_deref()),
                             p.when_to_use
                         );
                     }
@@ -1926,7 +1927,7 @@ pub async fn cmd_profile(
             disabled_tools,
             disable_mcp,
         } => {
-            let effective_mode = resolve_default_cli_mode(&client, mode, None, false).await?;
+            let effective_mode = resolve_cli_session_mode(&client, mode, None, None).await?;
             let now = chrono::Utc::now();
             let profile = AgentProfile {
                 profile_id: id.unwrap_or_else(|| {
@@ -1950,12 +1951,12 @@ pub async fn cmd_profile(
                 updated_at: now,
             };
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::UpsertProfile {
                     request_id: req_id,
-                    profile,
+                    profile: Box::new(profile),
                 },
                 15,
             )
@@ -1968,12 +1969,27 @@ pub async fn cmd_profile(
                         "[✓] Saved profile `{}` ({})",
                         profile.profile_id, profile.name
                     ),
-                );
+                )?;
             }
         }
         ProfileAction::Delete { profile_id } => {
+            let list_id = Uuid::new_v4();
+            let list_resp = rpc(
+                &client,
+                list_id,
+                WireMessage::ListProfiles {
+                    request_id: list_id,
+                },
+                15,
+            )
+            .await?;
+            if let WireMessage::ProfilesSnapshot { profiles, .. } = list_resp
+                && !profiles.iter().any(|p| p.profile_id == profile_id)
+            {
+                anyhow::bail!("profile `{profile_id}` not found");
+            }
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::DeleteProfile {
@@ -1987,7 +2003,7 @@ pub async fn cmd_profile(
                 json_mode,
                 &json!({ "ok": true, "profile_id": profile_id }),
                 &format!("[✓] Deleted profile `{profile_id}`"),
-            );
+            )?;
         }
     }
     Ok(())
@@ -2000,11 +2016,11 @@ pub async fn cmd_host(
     json_mode: bool,
     action: HostAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         HostAction::Ls { mesh_id } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListConnectedHosts {
@@ -2022,12 +2038,12 @@ pub async fn cmd_host(
                 } else {
                     for h in hosts {
                         println!(
-                            "{:<20} | {:<16} | {:<12} | enabled:{} | host_id:{:?}",
+                            "{:<20} | {:<16} | {:<12} | enabled:{} | host_id: {}",
                             h.registration_id,
                             h.label,
                             format!("{:?}", h.status),
                             h.enabled,
-                            h.host_id
+                            format_opt_str(h.host_id.as_deref())
                         );
                     }
                 }
@@ -2039,7 +2055,7 @@ pub async fn cmd_host(
             mesh_id,
         } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::AddConnectedHost {
@@ -2062,12 +2078,12 @@ pub async fn cmd_host(
                         "[✓] Registered connected host `{}` ({})",
                         host.registration_id, host.label
                     ),
-                );
+                )?;
             }
         }
         HostAction::Enable { registration_id } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::UpdateConnectedHost {
@@ -2083,11 +2099,11 @@ pub async fn cmd_host(
                 json_mode,
                 &json!({ "ok": true, "registration_id": registration_id, "enabled": true }),
                 &format!("[✓] Enabled connected host `{registration_id}`"),
-            );
+            )?;
         }
         HostAction::Disable { registration_id } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::UpdateConnectedHost {
@@ -2103,11 +2119,11 @@ pub async fn cmd_host(
                 json_mode,
                 &json!({ "ok": true, "registration_id": registration_id, "enabled": false }),
                 &format!("[✓] Disabled connected host `{registration_id}`"),
-            );
+            )?;
         }
         HostAction::Remove { registration_id } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::RemoveConnectedHost {
@@ -2121,11 +2137,11 @@ pub async fn cmd_host(
                 json_mode,
                 &json!({ "ok": true, "registration_id": registration_id }),
                 &format!("[✓] Removed connected host `{registration_id}`"),
-            );
+            )?;
         }
         HostAction::Tokens { mesh_id } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListMeshTokens {
@@ -2161,7 +2177,7 @@ pub async fn cmd_host(
             peer_host_id,
         } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::RevokeMeshToken {
@@ -2182,7 +2198,7 @@ pub async fn cmd_host(
                     "peer_host_id": peer_host_id,
                 }),
                 "[✓] Revoked matching scoped mesh token(s)",
-            );
+            )?;
         }
     }
     Ok(())
@@ -2195,11 +2211,11 @@ pub async fn cmd_permit(
     json_mode: bool,
     action: PermitAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         PermitAction::Ls { agent } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListPendingPermissions {
@@ -2227,7 +2243,7 @@ pub async fn cmd_permit(
             decision,
         } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::ResolvePermission {
@@ -2244,14 +2260,14 @@ pub async fn cmd_permit(
                 json_mode,
                 &json!({ "ok": true, "agent_id": agent_id, "permission_request_id": perm_id, "decision": decision }),
                 &format!("[✓] Resolved permission `{perm_id}` -> {decision}"),
-            );
+            )?;
         }
         PermitAction::Deny {
             agent_id,
             request_id: perm_id,
         } => {
             let req_id = Uuid::new_v4();
-            send_rpc(
+            rpc(
                 &client,
                 req_id,
                 WireMessage::ResolvePermission {
@@ -2268,7 +2284,7 @@ pub async fn cmd_permit(
                 json_mode,
                 &json!({ "ok": true, "agent_id": agent_id, "permission_request_id": perm_id, "decision": "deny" }),
                 &format!("[✓] Denied permission `{perm_id}`"),
-            );
+            )?;
         }
     }
     Ok(())
@@ -2281,11 +2297,11 @@ pub async fn cmd_config(
     json_mode: bool,
     action: ConfigAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         ConfigAction::Get => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::GetOrchestrationConfig { request_id: req_id },
@@ -2297,7 +2313,7 @@ pub async fn cmd_config(
                     json_mode,
                     &serde_json::to_value(&config)?,
                     &serde_json::to_string_pretty(&config)?,
-                );
+                )?;
             }
         }
         ConfigAction::Set {
@@ -2308,7 +2324,7 @@ pub async fn cmd_config(
             keep_awake,
         } => {
             let get_id = Uuid::new_v4();
-            let cur = match send_rpc(
+            let cur = match rpc(
                 &client,
                 get_id,
                 WireMessage::GetOrchestrationConfig { request_id: get_id },
@@ -2336,7 +2352,7 @@ pub async fn cmd_config(
                 next.keep_awake_while_running = v;
             }
             let set_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 set_id,
                 WireMessage::UpdateOrchestrationConfig {
@@ -2354,7 +2370,7 @@ pub async fn cmd_config(
                         "[✓] Updated orchestration config:\n{}",
                         serde_json::to_string_pretty(&config)?
                     ),
-                );
+                )?;
             }
         }
     }
@@ -2408,6 +2424,26 @@ pub async fn cmd_agent(
     }
 }
 
+pub async fn cmd_fork_args(
+    ctx: &crate::cli::CliCtx,
+    args: crate::cli::agent_cmd::ForkArgs,
+) -> anyhow::Result<()> {
+    cmd_fork_agent(
+        &ctx.home_dir,
+        &ctx.server,
+        ctx.via_relay,
+        ctx.json,
+        args.agent_id,
+        args.at_seq,
+        args.worktree,
+        args.branch,
+        args.base_ref,
+        args.title,
+        args.prompt,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_fork_agent(
     home_dir: &Path,
@@ -2422,7 +2458,7 @@ pub async fn cmd_fork_agent(
     title: Option<String>,
     initial_prompt: Option<String>,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     let req_id = Uuid::new_v4();
     let target = if worktree || branch.is_some() || base_ref.is_some() {
         ForkTarget::NewWorktree { branch, base_ref }
@@ -2435,10 +2471,10 @@ pub async fn cmd_fork_agent(
     let env_host = std::env::var("ORBIT_HOST_ID")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let resp = send_rpc(
+    let resp = rpc(
         &client,
         req_id,
-        WireMessage::ForkAgent {
+        WireMessage::ForkAgent(Box::new(orbit_protocol::ForkAgentRequest {
             request_id: req_id,
             source_agent_id,
             up_to_seq: at_seq,
@@ -2447,7 +2483,7 @@ pub async fn cmd_fork_agent(
             initial_prompt,
             parent_agent_id: env_caller,
             parent_host_id: env_host,
-        },
+        })),
         60,
     )
     .await?;
@@ -2477,7 +2513,7 @@ pub async fn cmd_fork_agent(
                 agent.title
             )
         };
-        print_out(json_mode, &payload, &summary);
+        print_out(json_mode, &payload, &summary)?;
     } else {
         anyhow::bail!("unexpected response to fork_agent");
     }
@@ -2491,11 +2527,11 @@ pub async fn cmd_skill(
     json_mode: bool,
     action: SkillAction,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     match action {
         SkillAction::Ls => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::ListOrchestrationSkills { request_id: req_id },
@@ -2517,7 +2553,7 @@ pub async fn cmd_skill(
         }
         SkillAction::Sync { skill_ids } => {
             let req_id = Uuid::new_v4();
-            let resp = send_rpc(
+            let resp = rpc(
                 &client,
                 req_id,
                 WireMessage::SyncOrchestrationSkills {
@@ -2535,7 +2571,7 @@ pub async fn cmd_skill(
                         "[✓] Synced {} installed orchestration skill(s)",
                         skills.iter().filter(|s| s.installed).count()
                     ),
-                );
+                )?;
             }
         }
     }
@@ -2554,9 +2590,9 @@ async fn cmd_export_agent(
     no_timestamps: bool,
     output: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    let client = connect_cli_server(home_dir, server, via_relay).await?;
+    let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     let agents_req = Uuid::new_v4();
-    let agents_resp = send_rpc(
+    let agents_resp = rpc(
         &client,
         agents_req,
         WireMessage::ListAgents {
@@ -2580,7 +2616,7 @@ async fn cmd_export_agent(
 
     let ws_title = {
         let ws_req = Uuid::new_v4();
-        match send_rpc(
+        match rpc(
             &client,
             ws_req,
             WireMessage::ListWorkspaces {
@@ -2604,7 +2640,7 @@ async fn cmd_export_agent(
     let mut since_seq = 0u64;
     loop {
         let tl_req = Uuid::new_v4();
-        let resp = send_rpc(
+        let resp = rpc(
             &client,
             tl_req,
             WireMessage::SubscribeTimeline {
@@ -2633,11 +2669,10 @@ async fn cmd_export_agent(
 
     let meta = ExportAgentMeta {
         host_id: client
-            .welcome_host
-            .as_ref()
+            .welcome_host()
             .map(|h| h.host_id.clone())
             .unwrap_or_default(),
-        host_name: client.welcome_host.as_ref().map(|h| h.hostname.clone()),
+        host_name: client.welcome_host().map(|h| h.hostname.clone()),
         agent_id: agent.agent_id.clone(),
         title: agent.title.clone(),
         provider: Some(agent.provider),
@@ -2685,7 +2720,7 @@ mod fork_rpc_tests {
         let now = chrono::Utc::now();
         let msg = WireMessage::AgentForked {
             request_id: req_id,
-            agent: orbit_protocol::AgentSummary {
+            agent: Box::new(orbit_protocol::AgentSummary {
                 agent_id: "ag_fork".into(),
                 workspace_id: "ws_1".into(),
                 cwd: "/tmp/repo".into(),
@@ -2723,11 +2758,11 @@ mod fork_rpc_tests {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
-            },
+            }),
             workspace: None,
         };
-        assert!(matches_rpc_response(&msg, req_id));
-        assert!(!matches_rpc_response(&msg, other_id));
+        assert_eq!(msg.response_request_id(), Some(req_id));
+        assert_ne!(msg.response_request_id(), Some(other_id));
     }
 
     #[test]
@@ -2736,7 +2771,7 @@ mod fork_rpc_tests {
         let other_id = Uuid::new_v4();
         let preview_msg = WireMessage::WorktreeHandoffPreviewResult {
             request_id: req_id,
-            preview: orbit_protocol::WorktreeHandoffPreview {
+            preview: Box::new(orbit_protocol::WorktreeHandoffPreview {
                 direction: WorktreeHandoffDirection::WorktreeToLocal,
                 source_cwd: "/tmp/wt".into(),
                 target_cwd: "/tmp/local".into(),
@@ -2750,14 +2785,14 @@ mod fork_rpc_tests {
                 conflicts: Vec::new(),
                 can_apply_cleanly: true,
                 warning: None,
-            },
+            }),
         };
-        assert!(matches_rpc_response(&preview_msg, req_id));
-        assert!(!matches_rpc_response(&preview_msg, other_id));
+        assert_eq!(preview_msg.response_request_id(), Some(req_id));
+        assert_ne!(preview_msg.response_request_id(), Some(other_id));
 
         let exec_msg = WireMessage::WorktreeHandoffExecuted {
             request_id: req_id,
-            outcome: orbit_protocol::WorktreeHandoffOutcome {
+            outcome: Box::new(orbit_protocol::WorktreeHandoffOutcome {
                 direction: WorktreeHandoffDirection::LocalToWorktree,
                 mode: WorktreeHandoffMode::Move,
                 applied_files: 2,
@@ -2767,9 +2802,9 @@ mod fork_rpc_tests {
                 had_conflicts: false,
                 conflict_files: Vec::new(),
                 summary: "Moved 2 files to worktree".into(),
-            },
+            }),
         };
-        assert!(matches_rpc_response(&exec_msg, req_id));
-        assert!(!matches_rpc_response(&exec_msg, other_id));
+        assert_eq!(exec_msg.response_request_id(), Some(req_id));
+        assert_ne!(exec_msg.response_request_id(), Some(other_id));
     }
 }

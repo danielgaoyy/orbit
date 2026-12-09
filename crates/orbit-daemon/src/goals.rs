@@ -686,6 +686,8 @@ pub struct GoalMonitorEngine {
     held_keep_awake_goals: std::sync::Mutex<HashSet<String>>,
     /// Watcher task abort handle.
     watcher_abort: Mutex<Option<AbortHandle>>,
+    /// Event-driven wakeup for recalculating the earliest running monitor expiry deadline.
+    monitor_expiry_notify: Arc<tokio::sync::Notify>,
 }
 
 impl GoalMonitorEngine {
@@ -728,6 +730,7 @@ impl GoalMonitorEngine {
             verifying_goals: std::sync::Mutex::new(HashMap::new()),
             held_keep_awake_goals: std::sync::Mutex::new(HashSet::new()),
             watcher_abort: Mutex::new(None),
+            monitor_expiry_notify: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -861,58 +864,87 @@ impl GoalMonitorEngine {
     }
 
     /// Spawn the background listener that reacts to agent `Busy -> Idle` transitions, agent
-    /// archiving/deletion, broadcast lag reconciliation, and monitor expiration.
+    /// archiving/deletion, broadcast lag reconciliation, and event-driven monitor expiration.
     pub async fn spawn_watcher(self: &Arc<Self>) {
         // Seed `saw_busy` from currently foreground-busy persisted agents so turns already
         // executing across a daemon restart still trigger verification upon settling to `Idle`.
-        let mut initial_busy: HashSet<String> = HashSet::new();
-        if let Ok(agents) = self.store.list_agents(None) {
-            for ag in agents {
-                if ag.archived_at.is_none() && ag.status.is_foreground_busy() {
-                    initial_busy.insert(ag.agent_id);
+        let store_seed = Arc::clone(&self.store);
+        let initial_busy: HashSet<String> = tokio::task::spawn_blocking(move || {
+            let mut set = HashSet::new();
+            if let Ok(agents) = store_seed.list_agents(None) {
+                for ag in agents {
+                    if ag.archived_at.is_none() && ag.status.is_foreground_busy() {
+                        set.insert(ag.agent_id);
+                    }
                 }
             }
-        }
+            set
+        })
+        .await
+        .unwrap_or_default();
 
         let this = Arc::clone(self);
         let handle = tokio::spawn(async move {
             let mut rx = this.broadcast_tx.subscribe();
             let mut saw_busy = initial_busy;
-            let mut expiry_ticker = tokio::time::interval(Duration::from_secs(5));
-            expiry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
-                tokio::select! {
-                    recv = rx.recv() => {
-                        match recv {
-                            Ok(DaemonBroadcast::AgentUpdated(agent)) => {
-                                if agent.archived_at.is_some() || matches!(agent.status, AgentStatus::Closed) {
-                                    saw_busy.remove(&agent.agent_id);
-                                    this.on_agent_closed_or_archived(&agent.agent_id).await;
-                                    continue;
-                                }
-                                if agent.status.is_foreground_busy() {
-                                    saw_busy.insert(agent.agent_id.clone());
-                                } else if let AgentStatus::Error { ref message, .. } = agent.status {
-                                    saw_busy.remove(&agent.agent_id);
-                                    this.on_agent_turn_errored(&agent.agent_id, message).await;
-                                } else if agent.status == AgentStatus::Idle && saw_busy.remove(&agent.agent_id) {
-                                    this.on_agent_turn_settled(&agent.agent_id).await;
-                                }
+                // Register interest BEFORE querying SQLite so a newly started monitor cannot be missed.
+                let expiry_notified = this.monitor_expiry_notify.notified();
+                tokio::pin!(expiry_notified);
+                expiry_notified.as_mut().enable();
+
+                let next_expiry_ms = this.next_running_monitor_expiry_ms().await;
+                let expiry_sleep = async move {
+                    match next_expiry_ms {
+                        Some(exp_ms) => {
+                            let delay_ms = exp_ms.saturating_sub(now_unix_ms());
+                            if delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             }
-                            Ok(DaemonBroadcast::AgentDeleted(agent_id)) => {
-                                saw_busy.remove(&agent_id);
-                                this.on_agent_closed_or_archived(&agent_id).await;
-                            }
-                            Ok(_) => {}
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                this.reconcile_after_lag(&mut saw_busy).await;
-                            }
-                            Err(broadcast::error::RecvError::Closed) => break,
                         }
+                        None => std::future::pending::<()>().await,
                     }
-                    _ = expiry_ticker.tick() => {
-                        this.reap_expired_monitors().await;
+                };
+                tokio::pin!(expiry_sleep);
+
+                loop {
+                    tokio::select! {
+                        recv = rx.recv() => {
+                            match recv {
+                                Ok(DaemonBroadcast::AgentUpdated(agent)) => {
+                                    if agent.archived_at.is_some() || matches!(agent.status, AgentStatus::Closed) {
+                                        saw_busy.remove(&agent.agent_id);
+                                        this.on_agent_closed_or_archived(&agent.agent_id).await;
+                                        continue;
+                                    }
+                                    if agent.status.is_foreground_busy() {
+                                        saw_busy.insert(agent.agent_id.clone());
+                                    } else if let AgentStatus::Error { ref message, .. } = agent.status {
+                                        saw_busy.remove(&agent.agent_id);
+                                        this.on_agent_turn_errored(&agent.agent_id, message).await;
+                                    } else if agent.status == AgentStatus::Idle && saw_busy.remove(&agent.agent_id) {
+                                        this.on_agent_turn_settled(&agent.agent_id).await;
+                                    }
+                                }
+                                Ok(DaemonBroadcast::AgentDeleted(agent_id)) => {
+                                    saw_busy.remove(&agent_id);
+                                    this.on_agent_closed_or_archived(&agent_id).await;
+                                }
+                                Ok(_) => {}
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    this.reconcile_after_lag(&mut saw_busy).await;
+                                }
+                                Err(broadcast::error::RecvError::Closed) => return,
+                            }
+                        }
+                        _ = &mut expiry_notified => {
+                            break;
+                        }
+                        _ = &mut expiry_sleep => {
+                            this.reap_expired_monitors().await;
+                            break;
+                        }
                     }
                 }
             }
@@ -925,12 +957,18 @@ impl GoalMonitorEngine {
     }
 
     async fn reconcile_after_lag(self: &Arc<Self>, saw_busy: &mut HashSet<String>) {
-        let Ok(active_goals) = self.store.list_active_goal_runs() else {
-            return;
-        };
+        let store = Arc::clone(&self.store);
+        let active_goals =
+            match tokio::task::spawn_blocking(move || store.list_active_goal_runs()).await {
+                Ok(Ok(g)) => g,
+                _ => return,
+            };
         for goal in active_goals {
-            match self.store.get_agent(&goal.agent_id) {
-                Ok(Some(ag)) => {
+            let store_ag = Arc::clone(&self.store);
+            let aid = goal.agent_id.clone();
+            let agent_res = tokio::task::spawn_blocking(move || store_ag.get_agent(&aid)).await;
+            match agent_res {
+                Ok(Ok(Some(ag))) => {
                     if ag.archived_at.is_some() || matches!(ag.status, AgentStatus::Closed) {
                         saw_busy.remove(&ag.agent_id);
                         self.on_agent_closed_or_archived(&ag.agent_id).await;
@@ -940,11 +978,11 @@ impl GoalMonitorEngine {
                         self.on_agent_turn_settled(&ag.agent_id).await;
                     }
                 }
-                Ok(None) => {
+                Ok(Ok(None)) => {
                     saw_busy.remove(&goal.agent_id);
                     self.on_agent_closed_or_archived(&goal.agent_id).await;
                 }
-                Err(_) => {}
+                _ => {}
             }
         }
     }
@@ -2151,6 +2189,7 @@ impl GoalMonitorEngine {
             return Err(err);
         }
         self.emit_monitor_event(&watch);
+        self.monitor_expiry_notify.notify_one();
 
         info!(
             monitor_id = %watch.monitor_id,
@@ -2170,7 +2209,8 @@ impl GoalMonitorEngine {
 
     /// Stop an active Monitor watch and terminate any associated child process group.
     pub async fn stop_monitor(&self, monitor_id: &str) -> Result<MonitorWatchRecord, String> {
-        if let Some(task) = self.active_monitors.lock().await.remove(monitor_id) {
+        let removed_task = self.active_monitors.lock().await.remove(monitor_id);
+        if let Some(task) = removed_task {
             let pgid = task.child_pgid.lock().ok().and_then(|mut g| g.take());
             terminate_process_group(pgid).await;
             if let Some(abort) = task.abort_handle {
@@ -2178,16 +2218,23 @@ impl GoalMonitorEngine {
             }
         }
 
-        let mut watch = self
-            .store
-            .get_monitor_watch(monitor_id)
-            .map_err(|e| format!("failed to read monitor watch: {e}"))?
-            .ok_or_else(|| format!("monitor `{monitor_id}` not found"))?;
-        watch.status = MonitorStatus::Stopped;
-        self.store
-            .upsert_monitor_watch(&watch)
-            .map_err(|e| format!("failed to persist stopped monitor: {e}"))?;
+        let store = Arc::clone(&self.store);
+        let mid = monitor_id.to_string();
+        let watch = tokio::task::spawn_blocking(move || -> Result<MonitorWatchRecord, String> {
+            let mut watch = store
+                .get_monitor_watch(&mid)
+                .map_err(|e| format!("failed to read monitor watch: {e}"))?
+                .ok_or_else(|| format!("monitor `{mid}` not found"))?;
+            watch.status = MonitorStatus::Stopped;
+            store
+                .upsert_monitor_watch(&watch)
+                .map_err(|e| format!("failed to persist stopped monitor: {e}"))?;
+            Ok(watch)
+        })
+        .await
+        .map_err(|e| format!("stop_monitor task failed: {e}"))??;
         self.emit_monitor_event(&watch);
+        self.monitor_expiry_notify.notify_one();
         Ok(watch)
     }
 
@@ -2288,8 +2335,9 @@ impl GoalMonitorEngine {
         let monitor_id_key = watch.monitor_id.clone();
         let agent_id = watch.agent_id.clone();
 
-        // Atomically check rate limits and reserve slot under `active_monitors` lock
-        {
+        // Atomically check rate limits and reserve slot under `active_monitors` lock,
+        // releasing the lock BEFORE terminating any replaced process group.
+        let replaced_prev = {
             let mut active = self.active_monitors.lock().await;
             let replacing = active.contains_key(&monitor_id_key);
             if !replacing {
@@ -2305,19 +2353,20 @@ impl GoalMonitorEngine {
                     ));
                 }
             }
-            if let Some(prev) = active.insert(
+            active.insert(
                 monitor_id_key.clone(),
                 ActiveMonitorTask {
                     agent_id: agent_id.clone(),
                     abort_handle: None,
                     child_pgid: Arc::clone(&child_pgid),
                 },
-            ) {
-                let pgid = prev.child_pgid.lock().ok().and_then(|mut g| g.take());
-                terminate_process_group(pgid).await;
-                if let Some(abort) = prev.abort_handle {
-                    abort.abort();
-                }
+            )
+        };
+        if let Some(prev) = replaced_prev {
+            let pgid = prev.child_pgid.lock().ok().and_then(|mut g| g.take());
+            terminate_process_group(pgid).await;
+            if let Some(abort) = prev.abort_handle {
+                abort.abort();
             }
         }
 
@@ -2823,11 +2872,24 @@ impl GoalMonitorEngine {
         self.emit_monitor_event(watch);
     }
 
+    async fn next_running_monitor_expiry_ms(&self) -> Option<u64> {
+        let store = Arc::clone(&self.store);
+        let watches =
+            match tokio::task::spawn_blocking(move || store.list_running_monitor_watches()).await {
+                Ok(Ok(w)) => w,
+                _ => return None,
+            };
+        watches.into_iter().filter_map(|w| w.expires_at_ms).min()
+    }
+
     async fn reap_expired_monitors(&self) {
         let now_ms = now_unix_ms();
-        let Ok(watches) = self.store.list_running_monitor_watches() else {
-            return;
-        };
+        let store = Arc::clone(&self.store);
+        let watches =
+            match tokio::task::spawn_blocking(move || store.list_running_monitor_watches()).await {
+                Ok(Ok(w)) => w,
+                _ => return,
+            };
         for watch in watches {
             if watch.expires_at_ms.is_some_and(|exp| now_ms >= exp) {
                 let _ = self.stop_monitor(&watch.monitor_id).await;
@@ -2837,19 +2899,32 @@ impl GoalMonitorEngine {
 
     async fn on_agent_closed_or_archived(&self, agent_id: &str) {
         // 1. Abort active verification & cancel any active goal for this agent
-        if let Ok(Some((mut goal, hash))) = self.store.get_active_goal_for_agent(agent_id) {
+        let store_g = Arc::clone(&self.store);
+        let aid_g = agent_id.to_string();
+        if let Ok(Ok(Some((mut goal, hash)))) =
+            tokio::task::spawn_blocking(move || store_g.get_active_goal_for_agent(&aid_g)).await
+        {
             self.abort_active_verification(&goal.goal_id).await;
             let now_ms = now_unix_ms();
             goal.status = GoalStatus::Canceled;
             goal.finished_at_ms = Some(now_ms);
             goal.updated_at_ms = now_ms;
-            let _ = self.store.upsert_goal_run(&goal, hash.as_deref());
+            let store_up = Arc::clone(&self.store);
+            let goal_up = goal.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store_up.upsert_goal_run(&goal_up, hash.as_deref());
+            })
+            .await;
             self.release_goal_keep_awake(&goal.goal_id);
             self.emit_goal_event(&goal);
         }
 
         // 2. Stop all active monitors for this agent
-        if let Ok(watches) = self.store.list_monitor_watches(Some(agent_id)) {
+        let store_m = Arc::clone(&self.store);
+        let aid_m = agent_id.to_string();
+        if let Ok(Ok(watches)) =
+            tokio::task::spawn_blocking(move || store_m.list_monitor_watches(Some(&aid_m))).await
+        {
             for watch in watches {
                 if watch.status.is_running() {
                     let _ = self.stop_monitor(&watch.monitor_id).await;

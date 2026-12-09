@@ -20,6 +20,7 @@ import {
   SettingGroup,
   SettingRow,
   hostConnectionLabel,
+  useCopyFeedback,
 } from "@/components/settings/settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -70,7 +71,7 @@ export const HostConnectionSection = memo(function HostConnectionSection({
   const [showCfCustom, setShowCfCustom] = useState(false);
   const [cfHostname, setCfHostname] = useState("");
   const [cfTunnelToken, setCfTunnelToken] = useState("");
-  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const { copiedKey: copiedField, copy: copyFeedback } = useCopyFeedback<string>(1500);
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
   const [relayConfirmOpen, setRelayConfirmOpen] = useState(false);
   const [pendingRelayConfirm, setPendingRelayConfirm] = useState<PendingRelayConfirm | null>(null);
@@ -102,14 +103,8 @@ export const HostConnectionSection = memo(function HostConnectionSection({
   };
 
   const copyValue = async (field: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-    } catch (err) {
-      orbitActions.showToast(String(err));
-      return;
-    }
-    setCopiedField(field);
-    window.setTimeout(() => setCopiedField((prev) => (prev === field ? null : prev)), 1500);
+    const ok = await copyFeedback(value, field);
+    if (!ok) orbitActions.showToast(t("common.copyFailed"));
   };
 
   const handleSaveRelay = async (clear = false) => {
@@ -143,17 +138,11 @@ export const HostConnectionSection = memo(function HostConnectionSection({
     }
   };
 
-  const handleDeploySshRelay = async (ssh: SshHostItem) => {
-    setDeployingSsh(ssh.alias);
-    setRelayStatusMsg(t("settings.fleetRelayDeploying", { host: ssh.alias }));
+  const runRelayProvision = async (alias: string, statusMsg: string, provision: () => Promise<string>) => {
+    setDeployingSsh(alias);
+    setRelayStatusMsg(statusMsg);
     try {
-      const url = await orbitIpc.provisionSshRelay({
-        targetHostId: host.host_id,
-        sshAlias: ssh.alias,
-        fallbackHostname: ssh.host_name,
-        relayPort: 7878,
-        applyToAllHosts: true,
-      });
+      const url = await provision();
       setRelayInput(url);
       await orbitActions.reloadFleetAndHosts();
       setRelayStatusMsg(t("settings.fleetRelayActive", { url: redactRelayForDisplay(url) }));
@@ -165,32 +154,28 @@ export const HostConnectionSection = memo(function HostConnectionSection({
     }
   };
 
-  const handleDeployCfRelay = async (
-    ssh: SshHostItem,
-    publicHostname?: string,
-    tunnelToken?: string,
-  ) => {
-    setDeployingSsh(ssh.alias);
-    setRelayStatusMsg(t("settings.fleetCfDeploying", { host: ssh.alias }));
-    try {
-      const url = await orbitIpc.provisionCloudflareTunnelRelay({
+  const handleDeploySshRelay = (ssh: SshHostItem) =>
+    runRelayProvision(ssh.alias, t("settings.fleetRelayDeploying", { host: ssh.alias }), () =>
+      orbitIpc.provisionSshRelay({
+        targetHostId: host.host_id,
+        sshAlias: ssh.alias,
+        fallbackHostname: ssh.host_name,
+        relayPort: 7878,
+        applyToAllHosts: true,
+      }),
+    );
+
+  const handleDeployCfRelay = (ssh: SshHostItem, publicHostname?: string, tunnelToken?: string) =>
+    runRelayProvision(ssh.alias, t("settings.fleetCfDeploying", { host: ssh.alias }), () =>
+      orbitIpc.provisionCloudflareTunnelRelay({
         targetHostId: host.host_id,
         sshAlias: ssh.alias,
         relayPort: 7878,
         publicHostname: publicHostname?.trim() || null,
         tunnelToken: tunnelToken?.trim() || null,
         applyToAllHosts: true,
-      });
-      setRelayInput(url);
-      await orbitActions.reloadFleetAndHosts();
-      setRelayStatusMsg(t("settings.fleetRelayActive", { url: redactRelayForDisplay(url) }));
-    } catch (err) {
-      setRelayStatusMsg(String(err));
-      throw err;
-    } finally {
-      setDeployingSsh(null);
-    }
-  };
+      }),
+    );
 
   const upgrading = upgradeState?.status === "upgrading";
   const isFleetBusy =

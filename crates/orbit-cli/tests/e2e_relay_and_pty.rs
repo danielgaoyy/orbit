@@ -112,7 +112,7 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
     let ws_req = Uuid::new_v4();
     let ws_resp = session
         .request(
-            WireMessage::CreateWorkspace {
+            WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
                 request_id: ws_req,
                 source_cwd: repo_root.clone(),
                 title: Some("Orbit Repo".into()),
@@ -127,7 +127,7 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
                 is_curated: None,
                 mission_goal: None,
                 project_root: None,
-            },
+            })),
             Duration::from_secs(5),
             |w| matches!(w, WireMessage::WorkspaceCreated { request_id, .. } if *request_id == ws_req),
         )

@@ -240,7 +240,7 @@ impl OrbitStore {
         item: &ProjectMemoryItem,
         model: &str,
     ) -> Result<bool, StoreError> {
-        Ok(self.memory_conn()?.query_row(
+        Ok(self.read_conn()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM project_memory_vectors WHERE memory_id=?1 AND model=?2)",
             params![key(&item.workspace_root, &item.id), model],
             |r| r.get(0),
@@ -277,7 +277,7 @@ impl OrbitStore {
         root: &str,
         id: &str,
     ) -> Result<Option<ProjectMemoryItem>, StoreError> {
-        let conn = self.memory_conn()?;
+        let conn = self.read_conn()?;
         Ok(get(&conn, &key(root, id))?)
     }
 
@@ -289,7 +289,7 @@ impl OrbitStore {
     }
 
     pub fn project_memory_ids(&self, root: &str) -> Result<Vec<String>, StoreError> {
-        let conn = self.memory_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT json_extract(document,'$.id') FROM project_memories WHERE workspace_root=?1",
         )?;
@@ -316,7 +316,7 @@ impl OrbitStore {
             }
             None => String::new(),
         };
-        let conn = self.memory_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare("SELECT document,access_count,last_accessed_ms FROM project_memories
             WHERE workspace_root=?1 AND (?2 IS NULL OR status=json_extract(?2,'$')) AND (?3 IS NULL OR category=json_extract(?3,'$'))
             AND (?4='' OR rowid IN (SELECT rowid FROM project_memories_fts WHERE workspace_root=?1 AND project_memories_fts MATCH ?4))
@@ -340,7 +340,7 @@ impl OrbitStore {
         root: &str,
         limit: usize,
     ) -> Result<Vec<ProjectMemoryItem>, StoreError> {
-        let conn = self.memory_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare("SELECT document,access_count,last_accessed_ms FROM project_memories
             WHERE workspace_root=?1 AND status='confirmed' ORDER BY (category IN ('architecture','convention')) DESC,
             confidence DESC,updated_at_ms DESC,id LIMIT ?2")?;
@@ -356,7 +356,7 @@ impl OrbitStore {
         dense: Option<(&str, &[f32])>,
     ) -> Result<Option<ProjectMemoryItem>, StoreError> {
         let query = builtin_embedding(&embedding_text(item));
-        let conn = self.memory_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT m.id,m.builtin_vector,v.model,v.dims,v.vector FROM project_memories m
              JOIN project_memory_vectors v ON m.id=v.memory_id
@@ -475,7 +475,7 @@ impl OrbitStore {
         if normalized.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.memory_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(&format!("SELECT document,access_count,last_accessed_ms FROM project_memories WHERE {BOUND_CONFIRMED}"))?;
         Ok(stmt
             .query_map(params![root, serde_json::to_string(&normalized)?], item_row)?

@@ -1015,9 +1015,51 @@ impl SessionDiagnosticsCache {
     }
 }
 
+const MAX_LSP_OPENED_DOCS: usize = 64;
+
 struct OpenedDocumentState {
     version: i32,
     content_hash: String,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct OpenedDocumentsLru {
+    docs: HashMap<PathBuf, OpenedDocumentState>,
+    seq: u64,
+}
+
+impl OpenedDocumentsLru {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
+    fn touch(&mut self, path: &Path) {
+        let next = self.next_seq();
+        if let Some(entry) = self.docs.get_mut(path) {
+            entry.last_used_seq = next;
+        }
+    }
+
+    /// Evict least-recently-used documents until `self.docs.len() <= max_open`, returning evicted paths.
+    fn evict_lru_excess(&mut self, keep_path: &Path, max_open: usize) -> Vec<PathBuf> {
+        let mut evicted = Vec::new();
+        while self.docs.len() > max_open {
+            let victim = self
+                .docs
+                .iter()
+                .filter(|(p, _)| p.as_path() != keep_path)
+                .min_by_key(|(_, st)| st.last_used_seq)
+                .map(|(p, _)| p.clone());
+            let Some(victim_path) = victim else {
+                break;
+            };
+            self.docs.remove(&victim_path);
+            evicted.push(victim_path);
+        }
+        evicted
+    }
 }
 
 type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
@@ -1030,7 +1072,7 @@ pub struct LspClientSession {
     next_id: AtomicU64,
     pending: Arc<Mutex<PendingMap>>,
     diagnostics: Arc<Mutex<SessionDiagnosticsCache>>,
-    opened_docs: AsyncMutex<HashMap<PathBuf, OpenedDocumentState>>,
+    opened_docs: AsyncMutex<OpenedDocumentsLru>,
     state: Arc<Mutex<(LspServerState, Option<String>)>>,
     alive: Arc<AtomicBool>,
     last_used_epoch_secs: AtomicU64,
@@ -1118,7 +1160,7 @@ impl LspClientSession {
             next_id: AtomicU64::new(1),
             pending: Arc::clone(&pending),
             diagnostics: Arc::clone(&diagnostics),
-            opened_docs: AsyncMutex::new(HashMap::new()),
+            opened_docs: AsyncMutex::new(OpenedDocumentsLru::default()),
             state: Arc::clone(&state),
             alive: Arc::clone(&alive),
             last_used_epoch_secs: AtomicU64::new(now_epoch_secs()),
@@ -1420,9 +1462,10 @@ impl LspClientSession {
         write_lsp_message(&mut *w, &payload).await
     }
 
-    /// Ensure a file is synchronized with the LSP server via `didOpen` or `didChange`.
-    /// Holds `opened_docs` across `send_notification` (strict lock order `opened_docs -> writer`)
-    /// and mutates document state ONLY after write succeeds.
+    /// Ensure a file is synchronized with the LSP server via `didOpen` or `didChange`,
+    /// maintaining a bounded LRU cache of `MAX_LSP_OPENED_DOCS` open documents (emitting
+    /// `textDocument/didClose` on eviction) and releasing `opened_docs.lock().await` BEFORE
+    /// sending any asynchronous LSP notification.
     /// Returns `(changed, synced_text)`.
     pub async fn ensure_document_synced(
         &self,
@@ -1457,50 +1500,113 @@ impl LspClientSession {
 
         let hash = sha256_hex(text.as_bytes());
         let uri = path_to_file_uri(canonical_file);
-        let mut docs = self.opened_docs.lock().await;
 
-        if let Some(existing) = docs.get_mut(canonical_file) {
-            if existing.content_hash == hash {
-                return Ok((false, text));
-            }
-            let next_ver = existing.version.saturating_add(1);
-            self.send_notification(
-                "textDocument/didChange",
-                json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "version": next_ver,
-                    },
-                    "contentChanges": [{ "text": text }],
-                }),
-            )
-            .await?;
-            existing.version = next_ver;
-            existing.content_hash = hash;
-            return Ok((true, text));
+        enum SyncPlan {
+            Unchanged,
+            DidChange { version: i32 },
+            DidOpen { evicted: Vec<PathBuf> },
         }
 
-        let lang_id = language_id_for_path(canonical_file, &self.config);
-        self.send_notification(
-            "textDocument/didOpen",
-            json!({
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": lang_id,
-                    "version": 1,
-                    "text": text,
+        let plan = {
+            let mut lru = self.opened_docs.lock().await;
+            if let Some(existing) = lru.docs.get(canonical_file) {
+                if existing.content_hash == hash {
+                    lru.touch(canonical_file);
+                    SyncPlan::Unchanged
+                } else {
+                    SyncPlan::DidChange {
+                        version: existing.version.saturating_add(1),
+                    }
                 }
-            }),
-        )
-        .await?;
-        docs.insert(
-            canonical_file.to_path_buf(),
-            OpenedDocumentState {
-                version: 1,
-                content_hash: hash,
-            },
-        );
-        Ok((true, text))
+            } else {
+                // Evict least-recently-used entries if opening this doc will exceed cap.
+                let evicted = if lru.docs.len() >= MAX_LSP_OPENED_DOCS {
+                    lru.evict_lru_excess(canonical_file, MAX_LSP_OPENED_DOCS.saturating_sub(1))
+                } else {
+                    Vec::new()
+                };
+                SyncPlan::DidOpen { evicted }
+            }
+        };
+
+        match plan {
+            SyncPlan::Unchanged => Ok((false, text)),
+            SyncPlan::DidChange { version } => {
+                self.send_notification(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": {
+                            "uri": uri,
+                            "version": version,
+                        },
+                        "contentChanges": [{ "text": text }],
+                    }),
+                )
+                .await?;
+                let mut lru = self.opened_docs.lock().await;
+                let seq = lru.next_seq();
+                lru.docs.insert(
+                    canonical_file.to_path_buf(),
+                    OpenedDocumentState {
+                        version,
+                        content_hash: hash,
+                        last_used_seq: seq,
+                    },
+                );
+                Ok((true, text))
+            }
+            SyncPlan::DidOpen { evicted } => {
+                for evicted_path in evicted {
+                    let evicted_uri = path_to_file_uri(&evicted_path);
+                    let _ = self
+                        .send_notification(
+                            "textDocument/didClose",
+                            json!({
+                                "textDocument": { "uri": evicted_uri }
+                            }),
+                        )
+                        .await;
+                }
+                let lang_id = language_id_for_path(canonical_file, &self.config);
+                self.send_notification(
+                    "textDocument/didOpen",
+                    json!({
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": lang_id,
+                            "version": 1,
+                            "text": text,
+                        }
+                    }),
+                )
+                .await?;
+                let extra_evicted = {
+                    let mut lru = self.opened_docs.lock().await;
+                    let seq = lru.next_seq();
+                    lru.docs.insert(
+                        canonical_file.to_path_buf(),
+                        OpenedDocumentState {
+                            version: 1,
+                            content_hash: hash,
+                            last_used_seq: seq,
+                        },
+                    );
+                    lru.evict_lru_excess(canonical_file, MAX_LSP_OPENED_DOCS)
+                };
+                for evicted_path in extra_evicted {
+                    let evicted_uri = path_to_file_uri(&evicted_path);
+                    let _ = self
+                        .send_notification(
+                            "textDocument/didClose",
+                            json!({
+                                "textDocument": { "uri": evicted_uri }
+                            }),
+                        )
+                        .await;
+                }
+                Ok((true, text))
+            }
+        }
     }
 
     pub async fn notify_did_save(&self, canonical_file: &Path, text: &str) {
@@ -5227,5 +5333,47 @@ mod tests {
         assert_eq!(strip_lsp_snippet_syntax(r"cost: \$100 $1"), "cost: $100 ");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opened_documents_lru_evicts_least_recently_used_beyond_cap() {
+        let mut lru = OpenedDocumentsLru::default();
+        for i in 0..(MAX_LSP_OPENED_DOCS + 6) {
+            let seq = lru.next_seq();
+            lru.docs.insert(
+                PathBuf::from(format!("/ws/file_{i:03}.rs")),
+                OpenedDocumentState {
+                    version: 1,
+                    content_hash: format!("h{i}"),
+                    last_used_seq: seq,
+                },
+            );
+        }
+
+        // Touch file_000 so it becomes the most recently used and MUST NOT be evicted.
+        let keep_touched = PathBuf::from("/ws/file_000.rs");
+        lru.touch(&keep_touched);
+
+        let keep_newest = PathBuf::from(format!("/ws/file_{:03}.rs", MAX_LSP_OPENED_DOCS + 5));
+        let evicted = lru.evict_lru_excess(&keep_newest, MAX_LSP_OPENED_DOCS);
+
+        assert_eq!(evicted.len(), 6);
+        assert_eq!(lru.docs.len(), MAX_LSP_OPENED_DOCS);
+        assert!(
+            lru.docs.contains_key(&keep_touched),
+            "recently touched file_000 must stay open"
+        );
+        assert!(
+            lru.docs.contains_key(&keep_newest),
+            "newly opened file must stay open"
+        );
+        for i in 1..=6 {
+            let expected = PathBuf::from(format!("/ws/file_{i:03}.rs"));
+            assert!(
+                evicted.contains(&expected),
+                "expected LRU document {} to be evicted",
+                expected.display()
+            );
+        }
     }
 }

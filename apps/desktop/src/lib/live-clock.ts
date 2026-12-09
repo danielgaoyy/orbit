@@ -1,66 +1,95 @@
 import { useSyncExternalStore } from "react";
 
+export interface SingletonClock {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => number;
+}
+
 /**
- * Shared 1-second singleton clock for live elapsed durations and timer countdowns.
- * Automatically pauses while the document is hidden and resyncs immediately when visible,
- * so multiple running tasks/timers stay synchronized on a single interval.
+ * Shared factory for visibility-aware singleton interval clocks.
+ * Automatically pauses intervals while `document.hidden` is true, resyncs immediately
+ * upon becoming visible, and tears down timers + listeners when subscriber count drops to 0.
  */
-let liveSecondNowMs = Date.now();
-const liveSecondListeners = new Set<() => void>();
-let liveSecondIntervalId: number | null = null;
-let liveSecondVisibilityAttached = false;
+export function createSingletonClock(intervalMs: number): SingletonClock {
+  const listeners = new Set<() => void>();
+  let now = Date.now();
+  let intervalId: number | null = null;
 
-function tickLiveSecondClock(): void {
-  if (typeof document !== "undefined" && document.hidden) return;
-  liveSecondNowMs = Date.now();
-  for (const listener of liveSecondListeners) {
-    listener();
-  }
-}
-
-function handleLiveSecondVisibilityChange(): void {
-  if (typeof document !== "undefined" && !document.hidden) {
-    tickLiveSecondClock();
-  }
-}
-
-function subscribeLiveSecondClock(listener: () => void): () => void {
-  liveSecondListeners.add(listener);
-  if (liveSecondIntervalId === null && typeof window !== "undefined") {
-    liveSecondNowMs = Date.now();
-    liveSecondIntervalId = window.setInterval(tickLiveSecondClock, 1000);
-    if (!liveSecondVisibilityAttached && typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", handleLiveSecondVisibilityChange);
-      liveSecondVisibilityAttached = true;
+  function tick(): void {
+    if (typeof document !== "undefined" && document.hidden) return;
+    now = Date.now();
+    for (const listener of listeners) {
+      listener();
     }
   }
-  return () => {
-    liveSecondListeners.delete(listener);
-    if (
-      liveSecondListeners.size === 0 &&
-      liveSecondIntervalId !== null &&
-      typeof window !== "undefined"
-    ) {
-      window.clearInterval(liveSecondIntervalId);
-      liveSecondIntervalId = null;
-      if (liveSecondVisibilityAttached && typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", handleLiveSecondVisibilityChange);
-        liveSecondVisibilityAttached = false;
+
+  function stop(): void {
+    if (intervalId !== null && typeof window !== "undefined") {
+      window.clearInterval(intervalId);
+    }
+    intervalId = null;
+  }
+
+  function syncVisibility(): void {
+    if (typeof document !== "undefined" && document.hidden) {
+      stop();
+    } else if (intervalId === null && typeof window !== "undefined") {
+      intervalId = window.setInterval(tick, intervalMs);
+      tick();
+    }
+  }
+
+  function subscribe(listener: () => void): () => void {
+    listeners.add(listener);
+    if (listeners.size === 1 && typeof window !== "undefined") {
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", syncVisibility);
       }
+      syncVisibility();
     }
-  };
-}
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) {
+        if (typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", syncVisibility);
+        }
+        stop();
+      }
+    };
+  }
 
-function getLiveSecondClockSnapshot(): number {
-  return liveSecondNowMs;
+  return {
+    subscribe,
+    getSnapshot: () => now,
+  };
 }
 
 const noopSubscribe = () => () => {};
 
-export function useLiveSecondClock(enabled: boolean): number {
+/** 1-second singleton clock for live elapsed durations and timer countdowns. */
+export const liveSecondClock = createSingletonClock(1_000);
+
+/** 15-second singleton clock for recent relative timestamps (< 1h). */
+export const recentRelativeClock = createSingletonClock(15_000);
+
+/** 30-second singleton clock for sidebar & archived relative timestamps. */
+export const sidebarRelativeClock = createSingletonClock(30_000);
+
+/** 60-second singleton clock for older relative timestamps (>= 1h). */
+export const slowRelativeClock = createSingletonClock(60_000);
+
+export function useSingletonClock(clock: SingletonClock, enabled: boolean): number {
   return useSyncExternalStore(
-    enabled ? subscribeLiveSecondClock : noopSubscribe,
-    getLiveSecondClockSnapshot,
-    getLiveSecondClockSnapshot,
+    enabled ? clock.subscribe : noopSubscribe,
+    clock.getSnapshot,
+    clock.getSnapshot,
   );
+}
+
+export function useLiveSecondClock(enabled: boolean): number {
+  return useSingletonClock(liveSecondClock, enabled);
+}
+
+export function useSidebarRelativeClock(enabled: boolean): number {
+  return useSingletonClock(sidebarRelativeClock, enabled);
 }

@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Mic, RefreshCw } from "lucide-react";
 import {
   SettingCard,
+  SettingErrorBanner,
   SettingGroupLabel,
   SettingPageHeader,
   SettingRow,
@@ -9,6 +10,8 @@ import {
   type SettingSelectOption,
   ToggleSwitch,
   useHostIsOnline,
+  useHostScopedResource,
+  useSerializedMutation,
 } from "@/components/settings/settings-primitives";
 import { Button } from "@/components/ui/button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
@@ -66,12 +69,34 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
   const isOnline = useHostIsOnline(hostId);
   const voiceInputDeviceId = useOrbitSelector((s) => s.voiceInputDeviceId);
 
-  const [state, setState] = useState<VoiceConfigState | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const latestConfigRef = useRef<VoiceConfig | null>(null);
-  const patchSeqRef = useRef(0);
-  const writeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const patchMutation = useSerializedMutation();
+
+  const {
+    data: state,
+    setData: setState,
+    loading,
+    error,
+    setError,
+    reload: loadConfig,
+  } = useHostScopedResource<VoiceConfigState | null>({
+    scopeKey: hostId,
+    enabled: isOnline,
+    initialData: null,
+    resetOnScopeChange: false,
+    fetcher: () => orbitIpc.getVoiceConfig(hostId),
+    formatError: (err) => parseVoiceRpcError(err).message,
+    onSuccess: (next) => {
+      if (!next) return;
+      latestConfigRef.current = next.config;
+      orbitActions.setHostVoiceEnabled(hostId, next.config.enabled);
+    },
+  });
+
+  useEffect(() => {
+    latestConfigRef.current = null;
+    patchMutation.reset();
+  }, [hostId, isOnline, patchMutation]);
 
   const [webAudioInputs, setWebAudioInputs] = useState<AudioInputDeviceInfo[]>([]);
   const [systemAudioInputs, setSystemAudioInputs] = useState<SystemAudioInputDevice[]>([]);
@@ -164,33 +189,6 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
     }
   }, [refreshMicrophones]);
 
-  const loadConfig = useCallback(async () => {
-    const startSeq = patchSeqRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await orbitIpc.getVoiceConfig(hostId);
-      if (patchSeqRef.current !== startSeq) return;
-      latestConfigRef.current = next.config;
-      setState(next);
-      orbitActions.setHostVoiceEnabled(hostId, next.config.enabled);
-    } catch (err) {
-      if (patchSeqRef.current !== startSeq) return;
-      setError(parseVoiceRpcError(err).message);
-    } finally {
-      if (patchSeqRef.current === startSeq) {
-        setLoading(false);
-      }
-    }
-  }, [hostId]);
-
-  useEffect(() => {
-    latestConfigRef.current = null;
-    patchSeqRef.current += 1;
-    if (isOnline) void loadConfig();
-    else setLoading(false);
-  }, [loadConfig, isOnline]);
-
   // Apply changes optimistically and serialize RPC writes so rapid toggles never
   // race or flash-disable sibling controls (like the Recognition language select).
   const patchConfig = useCallback(
@@ -200,24 +198,21 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
       const prevConfig = base;
       const nextConfig: VoiceConfig = { ...base, ...patch };
       latestConfigRef.current = nextConfig;
-      const seq = ++patchSeqRef.current;
       setError(null);
       setState((cur) => (cur ? { ...cur, config: nextConfig } : cur));
-      if (patch.enabled !== undefined) {
-        orbitActions.setHostVoiceEnabled(hostId, nextConfig.enabled);
-      }
+      if (patch.enabled !== undefined) orbitActions.setHostVoiceEnabled(hostId, nextConfig.enabled);
 
-      writeChainRef.current = writeChainRef.current.then(async () => {
+      patchMutation.enqueue(async (isLatest) => {
         try {
           const updated = await orbitIpc.updateVoiceConfig(hostId, nextConfig);
-          if (patchSeqRef.current === seq) {
+          if (isLatest()) {
             latestConfigRef.current = updated.config;
             setState(updated);
             orbitActions.setHostVoiceEnabled(hostId, updated.config.enabled);
           }
         } catch (err) {
           const msg = parseVoiceRpcError(err).message;
-          if (patchSeqRef.current === seq) {
+          if (isLatest()) {
             latestConfigRef.current = prevConfig;
             setState((cur) => (cur ? { ...cur, config: prevConfig } : cur));
             orbitActions.setHostVoiceEnabled(hostId, prevConfig.enabled);
@@ -227,7 +222,7 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
         }
       });
     },
-    [hostId],
+    [hostId, patchMutation, setError, setState],
   );
 
   const mergedMicrophones = useMemo(
@@ -337,11 +332,7 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
       />
 
       {!isOnline && <p className="text-ink-muted text-[13px]">{t("voice.offline")}</p>}
-      {error && isOnline && (
-        <div className="border-signal-danger/30 bg-signal-danger/8 text-signal-danger rounded-[10px] border px-3.5 py-2.5 text-[13px]">
-          {error}
-        </div>
-      )}
+      <SettingErrorBanner message={isOnline ? error : null} className="rounded-[10px] px-3.5 py-2.5" />
 
       <div className="flex flex-col gap-2">
         <SettingGroupLabel>{t("voice.sectionControl")}</SettingGroupLabel>

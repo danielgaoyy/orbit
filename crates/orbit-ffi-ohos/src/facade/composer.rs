@@ -1,6 +1,6 @@
 use super::{
-    OhosCoreFacade, block_on_core_rpc, effort_to_slug, parse_badges_json, parse_client_platform,
-    parse_effort_opt, parse_mode_str, parse_provider_str, parse_string_vec_json,
+    OhosCoreFacade, effort_to_slug, parse_badges_json, parse_client_platform, parse_effort_opt,
+    parse_mode_str, parse_provider_str, parse_string_vec_json,
 };
 use crate::dto::{
     OhosAskSideQuestionPayload, OhosSendPromptWithBehaviorPayload, OhosWarmSideSessionPayload,
@@ -260,14 +260,15 @@ impl OhosCoreFacade {
         message_id: Option<String>,
     ) -> Result<(), String> {
         let badges = parse_badges_json(badges_json)?;
-        block_on_core_rpc(self.inner.send_prompt_with_meta_and_id_async(
-            host_id,
-            agent_id,
-            prompt,
-            display_prompt,
-            badges,
-            message_id,
-        ))
+        self.inner
+            .run_mobile_rpc(self.inner.send_prompt_with_meta_and_id_async(
+                host_id,
+                agent_id,
+                prompt,
+                display_prompt,
+                badges,
+                message_id,
+            ))
     }
 
     pub fn send_prompt_with_behavior_json(&self, req_json: &str) -> Result<(), String> {
@@ -284,15 +285,16 @@ impl OhosCoreFacade {
                 ));
             }
         };
-        block_on_core_rpc(self.inner.send_prompt_with_behavior_and_id_async(
-            &payload.host_id,
-            &payload.agent_id,
-            &payload.prompt,
-            payload.display_prompt,
-            badges,
-            behavior,
-            payload.message_id,
-        ))
+        self.inner
+            .run_mobile_rpc(self.inner.send_prompt_with_behavior_and_id_async(
+                &payload.host_id,
+                &payload.agent_id,
+                &payload.prompt,
+                payload.display_prompt,
+                badges,
+                behavior,
+                payload.message_id,
+            ))
     }
 
     pub fn enqueue_prompt(
@@ -316,7 +318,7 @@ impl OhosCoreFacade {
         agent_id: &str,
         queue_id: &str,
     ) -> Result<(), String> {
-        block_on_core_rpc(
+        self.inner.run_mobile_rpc(
             self.inner
                 .remove_queued_prompt_async(host_id, agent_id, queue_id),
         )
@@ -328,7 +330,7 @@ impl OhosCoreFacade {
         agent_id: &str,
         queue_id: &str,
     ) -> Result<(), String> {
-        block_on_core_rpc(
+        self.inner.run_mobile_rpc(
             self.inner
                 .flush_queued_prompt_now_preserving_gates_async(host_id, agent_id, queue_id),
         )
@@ -342,7 +344,7 @@ impl OhosCoreFacade {
     ) -> Result<(), String> {
         let queue_ids: Vec<String> = serde_json::from_str(queue_ids_json)
             .map_err(|e| format!("invalid queue_ids_json: {e}"))?;
-        block_on_core_rpc(
+        self.inner.run_mobile_rpc(
             self.inner
                 .reorder_queued_prompts_async(host_id, agent_id, queue_ids),
         )
@@ -353,7 +355,7 @@ impl OhosCoreFacade {
         host_id: &str,
         op_id: &str,
     ) -> Result<String, String> {
-        let status = block_on_core_rpc(
+        let status = self.inner.run_mobile_rpc(
             self.inner
                 .get_control_operation_status_on_host(host_id, op_id),
         )?;

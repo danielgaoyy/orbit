@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { HostAcpSection } from "./host-acp-section";
 import { HostPersonalRouterSection } from "./host-personal-router-section";
@@ -9,12 +9,14 @@ import {
 import {
   SettingCard,
   SettingDrawer,
+  SettingDrawerFooter,
   SettingGroup,
+  SettingPageHeader,
   SettingResourceRow,
   SettingRow,
-  SettingPageHeader,
   SettingSelect,
   ToggleSwitch,
+  useHostScopedResource,
 } from "./settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -222,14 +224,12 @@ function ProfileEditor({
             {error}
           </p>
         )}
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" disabled={saving} onClick={() => setOpen(false)}>
-            {t("common.cancel")}
-          </Button>
-          <Button type="submit" disabled={saving || !draft.name.trim()}>
-            {t("common.save")}
-          </Button>
-        </div>
+        <SettingDrawerFooter
+          saving={saving}
+          canSubmit={Boolean(draft.name.trim())}
+          submitLabel={t("common.save")}
+          onCancel={() => setOpen(false)}
+        />
       </form>
     </SettingDrawer>
   );
@@ -281,22 +281,20 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
   const updateSeqRef = useRef(0);
   const [editor, setEditor] = useState<AgentProfile | "new" | null>(null);
   const [deleting, setDeleting] = useState<AgentProfile | null>(null);
-  const [routingSnap, setRoutingSnap] = useState<TaskRoutingPolicySnapshotView | null>(null);
   const [routingBusy, setRoutingBusy] = useState(false);
 
-  const loadRouting = useCallback(async (targetHostId: string) => {
-    try {
-      const snap = await orbitIpc.getTaskRoutingPolicy(targetHostId);
-      setRoutingSnap(snap);
-    } catch {
-      // Routing controls remain hidden on legacy daemons.
-    }
-  }, []);
-
-  useEffect(() => {
-    setRoutingSnap(null);
-    void loadRouting(hostId);
-  }, [hostId, loadRouting]);
+  const { data: routingSnap, setData: setRoutingSnap } =
+    useHostScopedResource<TaskRoutingPolicySnapshotView | null>({
+      scopeKey: hostId,
+      initialData: null,
+      fetcher: async () => {
+        try {
+          return await orbitIpc.getTaskRoutingPolicy(hostId);
+        } catch {
+          return null;
+        }
+      },
+    });
 
   const applyRoutingPolicy = useCallback(
     async (nextPolicy: TaskRoutingPolicy) => {

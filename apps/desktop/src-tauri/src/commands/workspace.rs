@@ -1,0 +1,329 @@
+//! Workspace lifecycle, files, boards, dev scripts, worktree handoff, instructions, path rules, memory, LSP, and FIM commands.
+
+use orbit_client_core::app_core::WorkspaceFileView;
+use orbit_client_core::contract::{
+    CreateWorkspaceEntryRequest, DeletePathRuleRequest, DeleteWorkspaceEntryRequest,
+    ExecuteWorktreeHandoffRequest, InstructionFileContentView, InstructionFileSavedView,
+    InstructionFilesSnapshotView, ListInstructionFilesRequest, MatchPathRulesRequest,
+    MatchedPathRulesView, PathRulesSnapshotView, PreviewWorktreeHandoffRequest,
+    ReadInstructionFileRequest, RenameWorkspaceEntryRequest, SaveInstructionFileRequest,
+    SearchWorkspaceSymbolsRequest, SpawnWorkspacePeerRequest, UpsertPathRuleRequest,
+    UpsertProjectMemoryRequest, WorkspaceEntryMutationResultView, WorkspaceFileWriteResultView,
+    WorkspaceSymbolsView, WriteWorkspaceFileRequest,
+};
+use orbit_client_core::desktop_ops::list_local_workspace_files;
+use orbit_client_core::render::{HighlightedLineView, highlight_code_lines_capped};
+use orbit_protocol::{
+    FimConfig, InlineEditInput, InlineEditResult, LspCodeAction, LspCompletionItem, LspDiagnostic,
+    LspHoverInfo, LspLocation, LspReferenceLocation, LspServerStatus, LspWorkspaceEdit,
+    LspWorkspaceEditResult, MemoryCategory, MemoryStatus, ProjectMemoryItem,
+    ProjectMemorySearchHit, RuleScope, RuleTriggerMode, WorkspaceIsolation, WorktreeHandoffOutcome,
+    WorktreeHandoffPreview,
+};
+
+use crate::commands::{core_async, core_blocking, core_passthrough, run_blocking};
+
+core_passthrough! {
+    list_directory(host_id: String, path: Option<String>) => |c| c.list_directory(&host_id, path);
+    fetch_workspace_board(host_id: String, workspace_id: String)
+        => |c| c.fetch_workspace_board(&host_id, &workspace_id);
+    update_workspace_board(
+        host_id: String,
+        workspace_id: String,
+        content: String,
+        section: Option<String>,
+        updated_by: Option<String>
+    ) => |c| c.update_workspace_board(&host_id, &workspace_id, content, section, updated_by);
+    fetch_workspace_events(host_id: String, workspace_id: String, limit: Option<u32>)
+        => |c| c.fetch_workspace_events(&host_id, &workspace_id, limit);
+    update_workspace_goal(host_id: String, workspace_id: String, goal: String)
+        => |c| c.update_workspace_goal(&host_id, &workspace_id, goal);
+    reset_workspace_board(
+        host_id: String,
+        workspace_id: String,
+        new_goal: Option<String>,
+        keep_notes: Option<String>
+    ) => |c| c.reset_workspace_board(&host_id, &workspace_id, new_goal, keep_notes);
+    move_agent_to_workspace_v2(
+        host_id: String,
+        agent_id: String,
+        target_workspace_id: Option<String>,
+        new_workspace_title: Option<String>,
+        make_unclassified: bool
+    ) => |c| c.move_agent_to_workspace_v2(&host_id, &agent_id, target_workspace_id, new_workspace_title, make_unclassified);
+    organize_project_workspaces(
+        host_id: String,
+        project_root: String,
+        agent_ids: Vec<String>,
+        auto_apply: bool
+    ) => |c| c.organize_project_workspaces(&host_id, &project_root, agent_ids, auto_apply);
+    merge_workspaces(host_id: String, source_workspace_id: String, target_workspace_id: String)
+        => |c| c.merge_workspaces(&host_id, &source_workspace_id, &target_workspace_id);
+    dismiss_cluster_suggestion(host_id: String, agent_id: String)
+        => |c| c.dismiss_cluster_suggestion(&host_id, &agent_id);
+    spawn_workspace_peer(req: SpawnWorkspacePeerRequest) -> String
+        => |c| c.spawn_workspace_peer(req);
+    create_mission_workspace(
+        host_id: String,
+        source_cwd: String,
+        title: String,
+        mission_goal: Option<String>,
+        isolation: WorkspaceIsolation,
+        worktree_branch: Option<String>,
+        base_ref: Option<String>
+    ) => |c| c.create_mission_workspace(&host_id, &source_cwd, title, mission_goal, isolation, worktree_branch, base_ref);
+    rename_workspace(host_id: String, workspace_id: String, title: String)
+        => |c| c.rename_workspace(&host_id, &workspace_id, &title);
+    list_workspace_scripts(host_id: String, workspace_id: String)
+        => |c| c.list_workspace_scripts(&host_id, &workspace_id);
+    start_workspace_script(host_id: String, workspace_id: String, script_name: String)
+        => |c| c.start_workspace_script(&host_id, &workspace_id, &script_name);
+    stop_workspace_script(host_id: String, workspace_id: String, script_name: String)
+        => |c| c.stop_workspace_script(&host_id, &workspace_id, &script_name);
+}
+
+core_blocking! {
+    get_workspace_files(host_id: String, cwd: String, force: Option<bool>) -> Vec<String> => |c| {
+        if !force.unwrap_or(false) {
+            let cached = c.workspace_files(&host_id, &cwd);
+            if !cached.is_empty() {
+                return cached;
+            }
+        }
+        c.fetch_workspace_files(&host_id, &cwd);
+        if c.is_local_host(&host_id) {
+            list_local_workspace_files(&cwd, 10_000).unwrap_or_default()
+        } else {
+            c.workspace_files(&host_id, &cwd)
+        }
+    };
+}
+
+core_async! {
+    archive_workspace_v2(host_id: String, workspace_id: String, keep_agents_unclassified: bool) -> ()
+        => |c| c.archive_workspace_confirmed(&host_id, &workspace_id, keep_agents_unclassified);
+    preview_worktree_handoff(req: PreviewWorktreeHandoffRequest) -> WorktreeHandoffPreview
+        => |c| c.preview_worktree_handoff_on_host(req);
+    execute_worktree_handoff(req: ExecuteWorktreeHandoffRequest) -> WorktreeHandoffOutcome
+        => |c| c.execute_worktree_handoff_on_host(req);
+    read_workspace_file(host_id: String, cwd: String, path: String) -> WorkspaceFileView
+        => |c| c.read_workspace_file_on_host_prefix(&host_id, &cwd, &path);
+    search_workspace_symbols(host_id: String, cwd: String, query: String, limit: Option<u32>) -> WorkspaceSymbolsView
+        => |c| c.search_workspace_symbols_on_host(SearchWorkspaceSymbolsRequest {
+            host_id,
+            cwd,
+            query,
+            limit: limit.unwrap_or(30),
+        });
+    write_workspace_file(
+        host_id: String,
+        cwd: String,
+        path: String,
+        content: String,
+        expected_etag: Option<String>,
+        force: Option<bool>
+    ) -> WorkspaceFileWriteResultView => |c| c.write_workspace_file_on_host(WriteWorkspaceFileRequest {
+        host_id,
+        cwd,
+        path,
+        content,
+        expected_etag,
+        force: force.unwrap_or(false),
+    });
+    create_workspace_entry(
+        host_id: String,
+        cwd: String,
+        path: String,
+        is_dir: bool,
+        initial_content: Option<String>
+    ) -> WorkspaceEntryMutationResultView => |c| c.create_workspace_entry_on_host(CreateWorkspaceEntryRequest {
+        host_id,
+        cwd,
+        path,
+        is_dir,
+        initial_content,
+    });
+    rename_workspace_entry(
+        host_id: String,
+        cwd: String,
+        old_path: String,
+        new_path: String
+    ) -> WorkspaceEntryMutationResultView => |c| c.rename_workspace_entry_on_host(RenameWorkspaceEntryRequest {
+        host_id,
+        cwd,
+        old_path,
+        new_path,
+    });
+    delete_workspace_entry(host_id: String, cwd: String, path: String) -> WorkspaceEntryMutationResultView
+        => |c| c.delete_workspace_entry_on_host(DeleteWorkspaceEntryRequest { host_id, cwd, path });
+    list_instruction_files(host_id: String, cwd: String) -> InstructionFilesSnapshotView
+        => |c| c.list_instruction_files_on_host(ListInstructionFilesRequest { host_id, cwd });
+    read_instruction_file(host_id: String, cwd: String, path: String) -> InstructionFileContentView
+        => |c| c.read_instruction_file_on_host(ReadInstructionFileRequest { host_id, cwd, path });
+    save_instruction_file(
+        host_id: String,
+        cwd: String,
+        path: String,
+        content: String,
+        expected_etag: Option<String>
+    ) -> InstructionFileSavedView => |c| c.save_instruction_file_on_host(SaveInstructionFileRequest {
+        host_id,
+        cwd,
+        path,
+        content,
+        expected_etag,
+    });
+    list_path_rules(host_id: String, cwd: String) -> PathRulesSnapshotView
+        => |c| c.list_path_rules_on_host(host_id, cwd);
+    upsert_path_rule(
+        host_id: String,
+        cwd: String,
+        scope: RuleScope,
+        name: String,
+        description: String,
+        trigger_mode: RuleTriggerMode,
+        globs: Vec<String>,
+        enabled: bool,
+        body: String,
+        expected_etag: Option<String>
+    ) -> PathRulesSnapshotView => |c| c.upsert_path_rule_on_host(UpsertPathRuleRequest {
+        host_id,
+        cwd,
+        scope,
+        name,
+        description,
+        trigger_mode,
+        globs,
+        enabled,
+        body,
+        expected_etag,
+    });
+    delete_path_rule(host_id: String, cwd: String, path: String) -> PathRulesSnapshotView
+        => |c| c.delete_path_rule_on_host(DeletePathRuleRequest { host_id, cwd, path });
+    match_path_rules(
+        host_id: String,
+        cwd: String,
+        active_paths: Vec<String>,
+        manual_rule_names: Vec<String>
+    ) -> MatchedPathRulesView => |c| c.match_path_rules_on_host(MatchPathRulesRequest {
+        host_id,
+        cwd,
+        active_paths,
+        manual_rule_names,
+    });
+    list_lsp_servers(host_id: String, cwd: String) -> Vec<LspServerStatus>
+        => |c| c.list_lsp_servers_on_host(&host_id, &cwd);
+    lsp_get_diagnostics(host_id: String, cwd: String, path: Option<String>) -> Vec<LspDiagnostic>
+        => |c| c.lsp_get_diagnostics_on_host(&host_id, &cwd, path);
+    lsp_goto_definition(host_id: String, cwd: String, path: String, line: u32, col: u32) -> Vec<LspLocation>
+        => |c| c.lsp_goto_definition_on_host(&host_id, &cwd, &path, line, col);
+    lsp_hover(host_id: String, cwd: String, path: String, line: u32, col: u32, content: Option<String>) -> Option<LspHoverInfo>
+        => |c| c.lsp_hover_on_host(&host_id, &cwd, &path, line, col, content);
+    lsp_references(
+        host_id: String,
+        cwd: String,
+        path: String,
+        line: u32,
+        col: u32,
+        include_declaration: Option<bool>,
+        content: Option<String>
+    ) -> Vec<LspReferenceLocation> => |c| c.lsp_references_on_host(
+        &host_id,
+        &cwd,
+        &path,
+        line,
+        col,
+        include_declaration.unwrap_or(true),
+        content,
+    );
+    lsp_completion(
+        host_id: String,
+        cwd: String,
+        path: String,
+        line: u32,
+        col: u32,
+        trigger_character: Option<String>,
+        content: Option<String>
+    ) -> Vec<LspCompletionItem> => |c| c.lsp_completion_on_host(
+        &host_id,
+        &cwd,
+        &path,
+        line,
+        col,
+        trigger_character,
+        content,
+    );
+    lsp_code_action(
+        host_id: String,
+        cwd: String,
+        path: String,
+        line: u32,
+        col: u32,
+        end_line: u32,
+        end_col: u32,
+        diagnostics: Option<Vec<LspDiagnostic>>,
+        content: Option<String>
+    ) -> Vec<LspCodeAction> => |c| c.lsp_code_action_on_host(
+        &host_id,
+        &cwd,
+        &path,
+        line,
+        col,
+        end_line,
+        end_col,
+        diagnostics.unwrap_or_default(),
+        content,
+    );
+    lsp_rename(
+        host_id: String,
+        cwd: String,
+        path: String,
+        line: u32,
+        col: u32,
+        new_name: String,
+        content: Option<String>
+    ) -> LspWorkspaceEditResult => |c| c.lsp_rename_on_host(&host_id, &cwd, &path, line, col, &new_name, content);
+    lsp_apply_workspace_edit(host_id: String, cwd: String, edit: LspWorkspaceEdit) -> LspWorkspaceEditResult
+        => |c| c.lsp_apply_workspace_edit_on_host(&host_id, &cwd, edit);
+    restart_lsp_server(host_id: String, cwd: String, server_id: String) -> Vec<LspServerStatus>
+        => |c| c.restart_lsp_server_on_host(&host_id, &cwd, &server_id);
+    get_fim_config(host_id: String) -> FimConfig => |c| c.get_fim_config(&host_id);
+    update_fim_config(host_id: String, config: FimConfig) -> FimConfig
+        => |c| c.update_fim_config(&host_id, config);
+    predict_inline_edit(host_id: String, input: InlineEditInput) -> InlineEditResult
+        => |c| c.predict_inline_edit(&host_id, input);
+    list_project_memories(
+        host_id: String,
+        cwd: String,
+        status: Option<MemoryStatus>,
+        category: Option<MemoryCategory>,
+        query: Option<String>,
+        limit: Option<u32>
+    ) -> Vec<ProjectMemoryItem> => |c| c.list_project_memories(&host_id, &cwd, status, category, query, limit);
+    upsert_project_memory(req: UpsertProjectMemoryRequest) -> ProjectMemoryItem
+        => |c| c.upsert_project_memory(req);
+    confirm_project_memory(host_id: String, cwd: String, memory_id: String) -> ProjectMemoryItem
+        => |c| c.confirm_project_memory(&host_id, &cwd, &memory_id);
+    delete_project_memory(host_id: String, cwd: String, memory_id: String) -> bool
+        => |c| c.delete_project_memory(&host_id, &cwd, &memory_id);
+    recall_project_memory(
+        host_id: String,
+        cwd: String,
+        query: String,
+        limit: Option<u32>,
+        include_unconfirmed: Option<bool>
+    ) -> Vec<ProjectMemorySearchHit> => |c| c.recall_project_memory(&host_id, &cwd, &query, limit, include_unconfirmed);
+}
+
+#[tauri::command]
+pub async fn highlight_workspace_code(
+    language: String,
+    content: String,
+    max_lines: Option<usize>,
+) -> Result<Vec<HighlightedLineView>, String> {
+    let cap = max_lines.unwrap_or(2500).clamp(1, 5000);
+    run_blocking("highlight_workspace_code", move || {
+        highlight_code_lines_capped(&language, &content, cap)
+    })
+    .await
+}

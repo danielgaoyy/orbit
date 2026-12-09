@@ -359,7 +359,7 @@ impl OrbitStore {
         &self,
         project_cwd: Option<&str>,
     ) -> Result<Vec<PermissionRuleRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         list_permission_rules_on_conn(&conn, project_cwd)
     }
 
@@ -368,7 +368,7 @@ impl OrbitStore {
         &self,
         rule_id: &str,
     ) -> Result<Option<PermissionRuleRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "
             SELECT

@@ -1,4 +1,4 @@
-use orbit_client_core::app_core::{CoreEventSubscriber, CoreNotification};
+use orbit_client_core::app_core::{CoreEventSubscriber, CoreNotification, SubscribeOptions};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -115,9 +115,15 @@ impl OhosCoreFacade {
         let subscriber: Arc<dyn CoreEventSubscriber> = Arc::new(FnSub(callback));
         #[cfg(feature = "perf-hooks")]
         if let Ok(mut replay) = self.replay.lock() {
-            replay.subscribe(&subscriber);
+            replay.replace_subscriber(&subscriber);
         }
-        self.inner.subscribe_coalesced(min_interval_ms, subscriber);
+        self.inner.replace_subscribers(
+            SubscribeOptions {
+                min_interval_ms,
+                include_terminal_raw_bytes: false,
+            },
+            subscriber,
+        );
     }
 }
 
@@ -194,5 +200,34 @@ mod tests {
             received,
             ["first", &marker, "next", "ordinary", &marker, "last"]
         );
+    }
+
+    #[test]
+    fn resubscribe_replaces_previous_subscriber_without_leaking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let facade = OhosCoreFacade::open_in_memory().expect("in-memory facade");
+        let first_hits = Arc::new(AtomicUsize::new(0));
+        let first_hits_cb = Arc::clone(&first_hits);
+        let first_drop_guard = Arc::new(());
+        let first_weak = Arc::downgrade(&first_drop_guard);
+        facade.subscribe(move |_| {
+            let _keep_alive = &first_drop_guard;
+            first_hits_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(first_weak.strong_count(), 1);
+
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let second_hits_cb = Arc::clone(&second_hits);
+        facade.subscribe_coalesced(0, move |_| {
+            second_hits_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Replacing the subscriber must immediately release the previous closure handle.
+        assert_eq!(first_weak.strong_count(), 0);
+        // Trigger a synchronous notification and confirm only the new subscriber fires.
+        assert!(facade.toggle_pin_agent("h1", "ag_1"));
+        assert_eq!(first_hits.load(Ordering::SeqCst), 0);
+        assert!(second_hits.load(Ordering::SeqCst) >= 1);
     }
 }

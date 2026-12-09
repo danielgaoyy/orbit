@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   Activity,
   ArrowUpRight,
@@ -199,9 +199,9 @@ const PROVIDER_OPTIONS: SettingSelectOption<ProviderKind>[] = PROVIDER_LIST.map(
   label: p.label,
 }));
 
-type SimpleSessionMode = "auto" | "accept_edits" | "full_access" | "plan" | "default";
+export type SimpleSessionMode = "auto" | "accept_edits" | "full_access" | "plan" | "default";
 
-const PERMISSION_OPTIONS: SettingSelectOption<SimpleSessionMode>[] = [
+export const PERMISSION_OPTIONS: SettingSelectOption<SimpleSessionMode>[] = [
   { value: "auto", label: "Auto", description: "Guardian risk filter" },
   { value: "accept_edits", label: "Accept Edits", description: "Auto-approve file edits" },
   { value: "full_access", label: "Full Access", description: "Unattended edits & commands" },
@@ -211,7 +211,7 @@ const PERMISSION_OPTIONS: SettingSelectOption<SimpleSessionMode>[] = [
 
 type FilterTab = "all" | "active" | "paused";
 
-function shortWorkspaceName(cwd: string): string {
+export function shortWorkspaceName(cwd: string): string {
   if (!cwd || cwd === "~") return "~";
   if (/^[A-Za-z]:[\\/]*$/.test(cwd)) return `${cwd[0].toUpperCase()}:/`;
   const clean = cwd.replace(/[\\/]+$/, "");
@@ -339,6 +339,79 @@ interface ProjectChoice {
   path: string;
   name: string;
   branch: string | null;
+}
+
+export function OpenAgentButton({ hostId, agentId }: { hostId: string; agentId: string }) {
+  return (
+    <button
+      type="button"
+      onClick={() => orbitActions.selectAgent(hostId, agentId)}
+      className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors"
+    >
+      <span>Open</span>
+      <ArrowUpRight className="size-3" />
+    </button>
+  );
+}
+
+export function InlineDeleteConfirm({
+  onConfirm,
+  onCancel,
+}: {
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="flex items-center gap-1">
+      <button
+        type="button"
+        onClick={onConfirm}
+        className="cursor-pointer rounded-md bg-rose-500/12 px-2 py-1 text-[11.5px] font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-400"
+      >
+        Delete
+      </button>
+      <button
+        type="button"
+        onClick={onCancel}
+        className="text-muted-foreground hover:text-foreground cursor-pointer rounded-md px-1.5 py-1 text-[11.5px]"
+      >
+        Cancel
+      </button>
+    </div>
+  );
+}
+
+export function RowIconAction({
+  label,
+  ariaLabel,
+  onClick,
+  disabled,
+  danger,
+  children,
+}: {
+  label: string;
+  ariaLabel?: string;
+  onClick: () => void;
+  disabled?: boolean;
+  danger?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <SimpleTooltip label={label}>
+      <button
+        type="button"
+        disabled={disabled}
+        aria-label={ariaLabel ?? label}
+        onClick={onClick}
+        className={cn(
+          "text-muted-foreground/75 hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:opacity-40",
+          danger ? "hover:text-rose-500" : "hover:text-foreground",
+        )}
+      >
+        {children}
+      </button>
+    </SimpleTooltip>
+  );
 }
 
 export function AutomationsView() {
@@ -1258,43 +1331,17 @@ export function AutomationsView() {
                     {selectedHostId && (
                       <div className="flex shrink-0 items-center gap-1">
                         {targetAgentId && !isConfirming && (
-                          <button
-                            type="button"
-                            onClick={() => orbitActions.selectAgent(selectedHostId, targetAgentId)}
-                            className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors"
-                          >
-                            <span>Open</span>
-                            <ArrowUpRight className="size-3" />
-                          </button>
+                          <OpenAgentButton hostId={selectedHostId} agentId={targetAgentId} />
                         )}
                         {isConfirming ? (
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => void confirmDelete(hb)}
-                              className="cursor-pointer rounded-md bg-rose-500/12 px-2 py-1 text-[11.5px] font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-400"
-                            >
-                              Delete
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="text-muted-foreground hover:text-foreground cursor-pointer rounded-md px-1.5 py-1 text-[11.5px]"
-                            >
-                              Cancel
-                            </button>
-                          </div>
+                          <InlineDeleteConfirm
+                            onConfirm={() => void confirmDelete(hb)}
+                            onCancel={() => setConfirmDeleteId(null)}
+                          />
                         ) : (
-                          <SimpleTooltip label="Delete">
-                            <button
-                              type="button"
-                              aria-label="Delete"
-                              onClick={() => requestDeleteConfirm(hb.schedule_id)}
-                              className="text-muted-foreground/75 hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors hover:text-rose-500"
-                            >
-                              <Trash2 className="size-3.5 stroke-[1.75]" />
-                            </button>
-                          </SimpleTooltip>
+                          <RowIconAction label="Delete" danger onClick={() => requestDeleteConfirm(hb.schedule_id)}>
+                            <Trash2 className="size-3.5 stroke-[1.75]" />
+                          </RowIconAction>
                         )}
                       </div>
                     )}
@@ -1392,62 +1439,43 @@ export function AutomationsView() {
 
                         {selectedHostId && (
                           <div className="flex shrink-0 items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => orbitActions.selectAgent(selectedHostId, timer.agent_id)}
-                              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors"
-                            >
-                              <span>Open</span>
-                              <ArrowUpRight className="size-3" />
-                            </button>
+                            <OpenAgentButton hostId={selectedHostId} agentId={timer.agent_id} />
                             {isArmed && (
                               <>
-                                <SimpleTooltip label="Run now">
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    aria-label="Run timer now"
-                                    onClick={() => {
-                                      setTimerBusyId(timer.timer_id);
-                                      void orbitActions
-                                        .fireConditionalTimerNow(selectedHostId, timer.timer_id)
-                                        .then(
-                                          () => orbitActions.showToast("Timer triggered"),
-                                          (err) =>
-                                            orbitActions.showToast(
-                                              `Failed to trigger timer: ${String(err)}`,
-                                            ),
-                                        )
-                                        .finally(() => setTimerBusyId(null));
-                                    }}
-                                    className="text-muted-foreground/75 hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:opacity-40"
-                                  >
-                                    <Play className="size-3 fill-current" />
-                                  </button>
-                                </SimpleTooltip>
-                                <SimpleTooltip label="Cancel timer">
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    aria-label="Cancel timer"
-                                    onClick={() => {
-                                      setTimerBusyId(timer.timer_id);
-                                      void orbitActions
-                                        .cancelConditionalTimer(selectedHostId, timer.timer_id)
-                                        .then(
-                                          () => orbitActions.showToast("Timer canceled"),
-                                          (err) =>
-                                            orbitActions.showToast(
-                                              `Failed to cancel timer: ${String(err)}`,
-                                            ),
-                                        )
-                                        .finally(() => setTimerBusyId(null));
-                                    }}
-                                    className="text-muted-foreground/75 hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors hover:text-rose-500 disabled:opacity-40"
-                                  >
-                                    <X className="size-3.5 stroke-[1.8]" />
-                                  </button>
-                                </SimpleTooltip>
+                                <RowIconAction
+                                  label="Run now"
+                                  ariaLabel="Run timer now"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setTimerBusyId(timer.timer_id);
+                                    void orbitActions
+                                      .fireConditionalTimerNow(selectedHostId, timer.timer_id)
+                                      .then(
+                                        () => orbitActions.showToast("Timer triggered"),
+                                        (err) => orbitActions.showToast(`Failed to trigger timer: ${String(err)}`),
+                                      )
+                                      .finally(() => setTimerBusyId(null));
+                                  }}
+                                >
+                                  <Play className="size-3 fill-current" />
+                                </RowIconAction>
+                                <RowIconAction
+                                  label="Cancel timer"
+                                  disabled={busy}
+                                  danger
+                                  onClick={() => {
+                                    setTimerBusyId(timer.timer_id);
+                                    void orbitActions
+                                      .cancelConditionalTimer(selectedHostId, timer.timer_id)
+                                      .then(
+                                        () => orbitActions.showToast("Timer canceled"),
+                                        (err) => orbitActions.showToast(`Failed to cancel timer: ${String(err)}`),
+                                      )
+                                      .finally(() => setTimerBusyId(null));
+                                  }}
+                                >
+                                  <X className="size-3.5 stroke-[1.8]" />
+                                </RowIconAction>
                               </>
                             )}
                           </div>
@@ -1561,87 +1589,56 @@ export function AutomationsView() {
 
                         {selectedHostId && (
                           <div className="flex shrink-0 items-center gap-0.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                orbitActions.selectAgent(selectedHostId, goal.agent_id)
-                              }
-                              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors"
-                            >
-                              <span>Open</span>
-                              <ArrowUpRight className="size-3" />
-                            </button>
+                            <OpenAgentButton hostId={selectedHostId} agentId={goal.agent_id} />
                             {isActive && (
-                              <SimpleTooltip label="Edit goal">
-                                <button
-                                  type="button"
-                                  aria-label="Edit goal"
-                                  onClick={() =>
-                                    orbitActions.openGoalEditDialog(selectedHostId, goal)
-                                  }
-                                  className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors"
-                                >
-                                  <Pencil className="size-3.5 stroke-[1.75]" />
-                                </button>
-                              </SimpleTooltip>
+                              <RowIconAction
+                                label="Edit goal"
+                                onClick={() => orbitActions.openGoalEditDialog(selectedHostId, goal)}
+                              >
+                                <Pencil className="size-3.5 stroke-[1.75]" />
+                              </RowIconAction>
                             )}
                             {isActive && !isVerifying && goal.verify_command && (
-                              <SimpleTooltip label="Verify now">
-                                <button
-                                  type="button"
-                                  aria-label="Verify goal"
-                                  onClick={() =>
-                                    void orbitActions.controlGoalRun(
-                                      selectedHostId,
-                                      goal.goal_id,
-                                      "verify_now",
-                                    )
-                                  }
-                                  className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors"
-                                >
-                                  <CheckCircle2 className="size-3.5 stroke-[1.75]" />
-                                </button>
-                              </SimpleTooltip>
+                              <RowIconAction
+                                label="Verify now"
+                                ariaLabel="Verify goal"
+                                onClick={() =>
+                                  void orbitActions.controlGoalRun(selectedHostId, goal.goal_id, "verify_now")
+                                }
+                              >
+                                <CheckCircle2 className="size-3.5 stroke-[1.75]" />
+                              </RowIconAction>
                             )}
                             {isActive && !isVerifying && (
-                              <SimpleTooltip label={isPaused ? "Resume" : "Pause"}>
-                                <button
-                                  type="button"
-                                  aria-label={isPaused ? "Resume goal" : "Pause goal"}
-                                  onClick={() =>
-                                    void orbitActions.controlGoalRun(
-                                      selectedHostId,
-                                      goal.goal_id,
-                                      isPaused ? "resume" : "pause",
-                                    )
-                                  }
-                                  className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors"
-                                >
-                                  {isPaused ? (
-                                    <Play className="size-3.5 stroke-[1.75]" />
-                                  ) : (
-                                    <Pause className="size-3.5 stroke-[1.75]" />
-                                  )}
-                                </button>
-                              </SimpleTooltip>
+                              <RowIconAction
+                                label={isPaused ? "Resume" : "Pause"}
+                                ariaLabel={isPaused ? "Resume goal" : "Pause goal"}
+                                onClick={() =>
+                                  void orbitActions.controlGoalRun(
+                                    selectedHostId,
+                                    goal.goal_id,
+                                    isPaused ? "resume" : "pause",
+                                  )
+                                }
+                              >
+                                {isPaused ? (
+                                  <Play className="size-3.5 stroke-[1.75]" />
+                                ) : (
+                                  <Pause className="size-3.5 stroke-[1.75]" />
+                                )}
+                              </RowIconAction>
                             )}
                             {isActive && (
-                              <SimpleTooltip label="Stop">
-                                <button
-                                  type="button"
-                                  aria-label="Stop goal"
-                                  onClick={() =>
-                                    void orbitActions.controlGoalRun(
-                                      selectedHostId,
-                                      goal.goal_id,
-                                      "cancel",
-                                    )
-                                  }
-                                  className="text-muted-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors hover:text-rose-500"
-                                >
-                                  <Square className="size-3.5 stroke-[1.75]" />
-                                </button>
-                              </SimpleTooltip>
+                              <RowIconAction
+                                label="Stop"
+                                ariaLabel="Stop goal"
+                                danger
+                                onClick={() =>
+                                  void orbitActions.controlGoalRun(selectedHostId, goal.goal_id, "cancel")
+                                }
+                              >
+                                <Square className="size-3.5 stroke-[1.75]" />
+                              </RowIconAction>
                             )}
                           </div>
                         )}
@@ -1711,32 +1708,17 @@ export function AutomationsView() {
 
                         {selectedHostId && (
                           <div className="flex shrink-0 items-center gap-0.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                orbitActions.selectAgent(selectedHostId, mon.agent_id)
-                              }
-                              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors"
-                            >
-                              <span>Open</span>
-                              <ArrowUpRight className="size-3" />
-                            </button>
+                            <OpenAgentButton hostId={selectedHostId} agentId={mon.agent_id} />
                             {isRunning && (
-                              <SimpleTooltip label="Stop monitor">
-                                <button
-                                  type="button"
-                                  aria-label="Stop monitor"
-                                  onClick={() =>
-                                    void orbitActions.stopMonitorWatch(
-                                      selectedHostId,
-                                      mon.monitor_id,
-                                    )
-                                  }
-                                  className="text-muted-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors hover:text-rose-500"
-                                >
-                                  <Square className="size-3.5 stroke-[1.75]" />
-                                </button>
-                              </SimpleTooltip>
+                              <RowIconAction
+                                label="Stop monitor"
+                                danger
+                                onClick={() =>
+                                  void orbitActions.stopMonitorWatch(selectedHostId, mon.monitor_id)
+                                }
+                              >
+                                <Square className="size-3.5 stroke-[1.75]" />
+                              </RowIconAction>
                             )}
                           </div>
                         )}
@@ -2285,70 +2267,23 @@ const ScheduleListRow = memo(function ScheduleListRow({
               )}
             >
               {isConfirmingDelete ? (
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={onConfirmDelete}
-                    className="cursor-pointer rounded-md bg-rose-500/12 px-2 py-1 text-[11.5px] font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-400"
-                  >
-                    Delete
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onCancelDelete}
-                    className="text-muted-foreground hover:text-foreground cursor-pointer rounded-md px-1.5 py-1 text-[11.5px]"
-                  >
-                    Cancel
-                  </button>
-                </div>
+                <InlineDeleteConfirm onConfirm={onConfirmDelete} onCancel={onCancelDelete} />
               ) : (
                 <>
-                  <SimpleTooltip label="Run now">
-                    <button
-                      type="button"
-                      aria-label="Run now"
-                      onClick={onRunNow}
-                      className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors"
-                    >
-                      <Zap className="size-3.5 stroke-[1.75]" />
-                    </button>
-                  </SimpleTooltip>
+                  <RowIconAction label="Run now" onClick={onRunNow}>
+                    <Zap className="size-3.5 stroke-[1.75]" />
+                  </RowIconAction>
                   {!isCompleted && (
-                    <SimpleTooltip label={isPaused ? "Resume" : "Pause"}>
-                      <button
-                        type="button"
-                        aria-label={isPaused ? "Resume" : "Pause"}
-                        onClick={onTogglePause}
-                        className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors"
-                      >
-                        {isPaused ? (
-                          <Play className="size-3.5 stroke-[1.75]" />
-                        ) : (
-                          <Pause className="size-3.5 stroke-[1.75]" />
-                        )}
-                      </button>
-                    </SimpleTooltip>
+                    <RowIconAction label={isPaused ? "Resume" : "Pause"} onClick={onTogglePause}>
+                      {isPaused ? <Play className="size-3.5 stroke-[1.75]" /> : <Pause className="size-3.5 stroke-[1.75]" />}
+                    </RowIconAction>
                   )}
-                  <SimpleTooltip label="Edit">
-                    <button
-                      type="button"
-                      aria-label="Edit automation"
-                      onClick={onEdit}
-                      className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors"
-                    >
-                      <Pencil className="size-3.5 stroke-[1.75]" />
-                    </button>
-                  </SimpleTooltip>
-                  <SimpleTooltip label="Delete">
-                    <button
-                      type="button"
-                      aria-label="Delete automation"
-                      onClick={onRequestDelete}
-                      className="text-muted-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors hover:text-rose-500"
-                    >
-                      <Trash2 className="size-3.5 stroke-[1.75]" />
-                    </button>
-                  </SimpleTooltip>
+                  <RowIconAction label="Edit" ariaLabel="Edit automation" onClick={onEdit}>
+                    <Pencil className="size-3.5 stroke-[1.75]" />
+                  </RowIconAction>
+                  <RowIconAction label="Delete" ariaLabel="Delete automation" danger onClick={onRequestDelete}>
+                    <Trash2 className="size-3.5 stroke-[1.75]" />
+                  </RowIconAction>
                 </>
               )}
             </div>

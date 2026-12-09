@@ -850,6 +850,20 @@ fn is_watch_limit_or_resource_error(err: &notify::Error) -> bool {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn is_transient_missing_watch_error(err: &notify::Error) -> bool {
+    match &err.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(io_err) => {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            )
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn attach_dynamic_subdir_watches(
     state: &Arc<Mutex<WatcherRegistryState>>,
     root: &Path,
@@ -871,43 +885,42 @@ fn attach_dynamic_subdir_watches(
     }
 
     const MAX_DYNAMIC_DIRS_PER_EVENT: usize = 64;
-    let mut discovered_files = Vec::new();
-    let Ok(mut guard) = state.lock() else {
-        return discovered_files;
-    };
-    if guard.root_truncated.contains(root) {
-        return discovered_files;
-    }
-    let mut watched_count = guard
-        .root_watched_dir_counts
-        .get(root)
-        .copied()
-        .unwrap_or(0);
-    if watched_count >= MAX_WATCHED_DIRS_PER_ROOT {
-        guard.root_truncated.insert(root.to_path_buf());
-        return discovered_files;
-    }
-    let Some(watcher) = guard.root_watchers.get_mut(root) else {
-        return discovered_files;
+
+    // 1. Check remaining watch budget briefly under lock, then release BEFORE doing any filesystem I/O.
+    let remaining_budget = {
+        let Ok(mut guard) = state.lock() else {
+            return Vec::new();
+        };
+        if guard.root_truncated.contains(root) {
+            return Vec::new();
+        }
+        let watched_count = guard
+            .root_watched_dir_counts
+            .get(root)
+            .copied()
+            .unwrap_or(0);
+        if watched_count >= MAX_WATCHED_DIRS_PER_ROOT {
+            guard.root_truncated.insert(root.to_path_buf());
+            return Vec::new();
+        }
+        if !guard.root_watchers.contains_key(root) {
+            return Vec::new();
+        }
+        (MAX_WATCHED_DIRS_PER_ROOT - watched_count).min(MAX_DYNAMIC_DIRS_PER_EVENT)
     };
 
+    // 2. Walk the newly created subtree OUTSIDE `state` mutex so watcher events and
+    //    `watch_workspace` calls never stall on filesystem scans.
+    let mut dirs_to_watch: Vec<PathBuf> = Vec::new();
+    let mut discovered_files: Vec<PathBuf> = Vec::new();
     let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::new();
     queue.push_back((dir_path.to_path_buf(), rel_comps));
-    let mut added_here = 0usize;
 
     while let Some((dir, comps)) = queue.pop_front() {
-        if watched_count >= MAX_WATCHED_DIRS_PER_ROOT || added_here >= MAX_DYNAMIC_DIRS_PER_EVENT {
-            if watched_count >= MAX_WATCHED_DIRS_PER_ROOT {
-                guard.root_truncated.insert(root.to_path_buf());
-            }
+        if dirs_to_watch.len() >= remaining_budget {
             break;
         }
-        if watcher.watch(&dir, RecursiveMode::NonRecursive).is_err() {
-            guard.root_truncated.insert(root.to_path_buf());
-            break;
-        }
-        watched_count += 1;
-        added_here += 1;
+        dirs_to_watch.push(dir.clone());
 
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -940,6 +953,67 @@ fn attach_dynamic_subdir_watches(
         }
     }
 
+    // 3. Re-acquire lock solely to register inotify watches; transient ENOENT / PermissionDenied
+    //    on short-lived directories MUST NOT permanently poison `root_truncated`.
+    let Ok(mut guard) = state.lock() else {
+        return discovered_files;
+    };
+    if guard.root_truncated.contains(root) {
+        return discovered_files;
+    }
+    let mut watched_count = guard
+        .root_watched_dir_counts
+        .get(root)
+        .copied()
+        .unwrap_or(0);
+    let Some(watcher) = guard.root_watchers.get_mut(root) else {
+        return discovered_files;
+    };
+
+    let mut hit_limit = false;
+    for dir in dirs_to_watch {
+        if watched_count >= MAX_WATCHED_DIRS_PER_ROOT {
+            hit_limit = true;
+            break;
+        }
+        match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                watched_count += 1;
+            }
+            Err(err) if is_watch_limit_or_resource_error(&err) => {
+                warn!(
+                    root = %root.display(),
+                    dir = %dir.display(),
+                    error = %err,
+                    "OS watch limit reached during dynamic subdir attach; marking root truncated"
+                );
+                hit_limit = true;
+                break;
+            }
+            Err(err) if is_transient_missing_watch_error(&err) => {
+                debug!(
+                    root = %root.display(),
+                    dir = %dir.display(),
+                    error = %err,
+                    "Skipping transient/unreadable directory during dynamic subdir watch"
+                );
+                continue;
+            }
+            Err(err) => {
+                debug!(
+                    root = %root.display(),
+                    dir = %dir.display(),
+                    error = %err,
+                    "Skipping directory watch error during dynamic subdir attach"
+                );
+                continue;
+            }
+        }
+    }
+
+    if hit_limit {
+        guard.root_truncated.insert(root.to_path_buf());
+    }
     guard
         .root_watched_dir_counts
         .insert(root.to_path_buf(), watched_count);
@@ -1552,6 +1626,42 @@ mod tests {
         mgr.unwatch_workspace("ws_async_ok");
         assert_eq!(mgr.watched_root_count(), 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transient_deleted_subdir_enoent_does_not_poison_root_truncated() {
+        let dir = temp_watch_dir("transient_enoent");
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+
+        let mgr = WorkspaceWatcherManager::with_debounce(Duration::from_millis(50), |_| {});
+        assert!(mgr.watch_workspace("ws_enoent", &dir));
+        assert!(!mgr.is_root_truncated(&dir));
+
+        let canon = crate::platform::canonicalize_clean(&dir).unwrap_or_else(|_| dir.clone());
+        let vanished_subdir = canon.join("ephemeral_tmp_dir_that_vanished");
+
+        // Error classifier distinguishes transient NotFound/PermissionDenied from ENOSPC/EMFILE.
+        let enoent_err = notify::Error::io(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(is_transient_missing_watch_error(&enoent_err));
+        assert!(!is_watch_limit_or_resource_error(&enoent_err));
+
+        let max_watch_err = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        assert!(is_watch_limit_or_resource_error(&max_watch_err));
+        assert!(!is_transient_missing_watch_error(&max_watch_err));
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            // Attaching a dynamic watch on an already-deleted subdirectory MUST NOT mark root_truncated.
+            let discovered = attach_dynamic_subdir_watches(&mgr.state, &canon, &vanished_subdir);
+            assert!(discovered.is_empty());
+            assert!(
+                !mgr.is_root_truncated(&dir),
+                "transient ENOENT subdir must NEVER poison root_truncated"
+            );
+        }
+
+        mgr.unwatch_workspace("ws_enoent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -16,41 +16,7 @@ use orbit_client_core::app_core::OrbitAppCore;
 use orbit_client_core::composer::ClientPlatform;
 use orbit_client_core::sidebar::{SidebarProjectSort, SidebarThreadFilter};
 use orbit_protocol::{PromptBadge, ProviderKind, ReasoningEffort, SessionMode};
-use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
-
-struct OhosThreadWaker(std::thread::Thread);
-
-impl Wake for OhosThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Polls an `OrbitAppCore` async RPC future on the calling thread without `unsafe` or a second
-/// Tokio runtime.
-///
-/// # Precondition
-/// Only pass **bounded** `OrbitAppCore` RPC futures that spawn their I/O work onto
-/// `OrbitAppCore`'s internal Tokio runtime and await a bounded `oneshot` reply (with timeout).
-/// Do **not** pass unbounded futures or futures that rely on an ambient Tokio reactor on the
-/// calling thread, as `std::thread::park` will block the calling thread until the waker fires.
-fn block_on_core_rpc<F: Future>(future: F) -> F::Output {
-    let waker = Waker::from(Arc::new(OhosThreadWaker(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = Box::pin(future);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => return val,
-            Poll::Pending => std::thread::park(),
-        }
-    }
-}
 
 fn parse_provider_str(raw: &str) -> ProviderKind {
     ProviderKind::from_slug(raw).unwrap_or(ProviderKind::Antigravity)

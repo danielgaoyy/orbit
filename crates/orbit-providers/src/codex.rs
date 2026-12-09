@@ -568,6 +568,47 @@ struct SuspendedCodexLiveTurn {
     message_ids: Vec<String>,
     msg_accum: HashMap<String, String>,
     thought_accum: HashMap<String, String>,
+    reattach_guard: crate::driver::ReattachSegmentGuard,
+    deferred_open_segments: crate::driver::DeferredOpenSegments,
+}
+
+/// Restores open (`streaming == true`) assistant message accumulators & segment provenance for a
+/// Codex turn entered during cold-reattach replay (R21-01 / R22-02), matching ACP & Pi.
+fn hydrate_codex_turn_open_segments(
+    msg_accum: &mut HashMap<String, String>,
+    reattach_guard: &mut crate::driver::ReattachSegmentGuard,
+    deferred_open_segments: &mut crate::driver::DeferredOpenSegments,
+    turn_id: &str,
+    boot_seq: u64,
+    historical_open_segments: &mut HashMap<String, Vec<crate::driver::PersistedOpenSegment>>,
+) {
+    msg_accum.clear();
+    reattach_guard.clear();
+    deferred_open_segments.clear();
+    let Some(open_segs) = historical_open_segments.remove(turn_id) else {
+        return;
+    };
+    for seg in open_segs {
+        if seg.item_id.is_empty() {
+            continue;
+        }
+        if seg.covered_through_shim_seq > 0 {
+            reattach_guard.insert_provenance(
+                seg.item_id.clone(),
+                crate::driver::OpenSegmentReattachProvenance {
+                    covered_through_shim_seq: seg.covered_through_shim_seq,
+                    first_source_shim_seq: seg.effective_first_seq(),
+                    has_legacy_unsequenced: false,
+                    ambiguous_ring_evicted_legacy: false,
+                },
+            );
+        }
+        if seg.effective_first_seq() > boot_seq {
+            deferred_open_segments.insert(seg.item_id, seg.text);
+            continue;
+        }
+        msg_accum.insert(seg.item_id, seg.text);
+    }
 }
 
 #[cfg(test)]
@@ -942,6 +983,8 @@ async fn run_codex_actor_with_readiness(
     };
     let mut msg_accum: HashMap<String, String> = HashMap::new();
     let mut thought_accum: HashMap<String, String> = HashMap::new();
+    let mut reattach_guard = crate::driver::ReattachSegmentGuard::default();
+    let mut deferred_open_segments = crate::driver::DeferredOpenSegments::default();
     if is_reattached {
         let reattach_boot_seq = crate::driver::resolve_reattach_replay_bounds(
             is_reattached,
@@ -951,21 +994,32 @@ async fn run_codex_actor_with_readiness(
         )
         .0;
         for (mid, text) in &cfg.persisted_open_assistant_segments {
-            if !mid.is_empty()
-                && !text.is_empty()
-                && let Some(prov) = cfg
+            if !mid.is_empty() {
+                let prov = cfg
                     .persisted_reattach_state
                     .open_segment_provenance
-                    .get(mid)
-                && !prov.ambiguous_ring_evicted_legacy
-                && prov.covered_through_shim_seq > 0
-                && prov.covered_through_shim_seq <= reattach_boot_seq
-            {
-                msg_accum.insert(mid.clone(), text.clone());
+                    .get(mid);
+                let is_ambig = prov.is_some_and(|p| p.ambiguous_ring_evicted_legacy);
+                let first_seq = prov.map(|p| p.effective_first_seq()).unwrap_or(0);
+                if !is_ambig && first_seq > reattach_boot_seq {
+                    deferred_open_segments.insert(mid.clone(), text.clone());
+                    continue;
+                }
+                if !is_ambig {
+                    msg_accum.insert(mid.clone(), text.clone());
+                }
             }
         }
+        reattach_guard = crate::driver::ReattachSegmentGuard::new(
+            &cfg.persisted_reattach_state.open_segment_provenance,
+        );
     }
-    let mut tool_detail_cache: HashMap<String, ToolCallDetail> = HashMap::new();
+    let mut historical_open_segments: HashMap<String, Vec<crate::driver::PersistedOpenSegment>> =
+        cfg.persisted_reattach_state
+            .persisted_historical_open_segments
+            .clone();
+    let mut tool_detail_cache: crate::driver::ToolCallCache<ToolCallDetail> =
+        crate::driver::ToolCallCache::default();
     let mut pending_proposed_plan: Option<String> = None;
     let mut pending_synthetic_plan_gate: Option<String> = None;
     let mut had_plan_collaboration_mode = matches!(mode, SessionMode::Plan);
@@ -1134,7 +1188,14 @@ async fn run_codex_actor_with_readiness(
             pending_interrupt_on_turn_started = false;
             active_turn_message_ids = already.message_ids;
             client_turn_id = Some(already.turn_id.clone());
-            msg_accum.clear();
+            hydrate_codex_turn_open_segments(
+                &mut msg_accum,
+                &mut reattach_guard,
+                &mut deferred_open_segments,
+                &already.turn_id,
+                boot_seq,
+                &mut historical_open_segments,
+            );
             thought_accum.clear();
             emit_turn_activated(&evt_tx, &already.turn_id, already.message_id).await;
             let _ = evt_tx
@@ -1217,6 +1278,8 @@ async fn run_codex_actor_with_readiness(
         let _ = tx.send(crate::driver::DriverReadiness::Ready);
     }
 
+    let mut uncertain_wake_deadline = crate::driver::ActorDeadline::new(Duration::from_millis(250));
+
     loop {
         if let Some(seq) = pending_frame_boundary.take()
             && pending_attribution_frames
@@ -1237,6 +1300,8 @@ async fn run_codex_actor_with_readiness(
                 active_turn_message_ids = suspended.message_ids;
                 msg_accum = suspended.msg_accum;
                 thought_accum = suspended.thought_accum;
+                reattach_guard = suspended.reattach_guard;
+                deferred_open_segments = suspended.deferred_open_segments;
                 emit_turn_activated(&evt_tx, &suspended.client_turn_id, None).await;
             }
             if boot_deferred_drain_pending {
@@ -1308,33 +1373,32 @@ async fn run_codex_actor_with_readiness(
                 }
             }
         }
-        let reattach_ready_before_rx = if ready_replay_frames.is_empty() {
-            match reattach_merger.should_pop_before_rx() {
-                Ok(b) => b,
-                Err(err) => {
-                    tracing::warn!(
-                        agent_id = %cfg.agent_id,
-                        error = %err,
-                        "Codex ReattachJournalRingMerger failed (fail-closed)"
-                    );
-                    pending_attribution_frames.clear();
-                    ready_replay_frames.clear();
-                    reattach_merger.clear();
-                    crate::driver::emit_reattach_merge_failure(
-                        &evt_tx,
-                        &err,
-                        &cfg.persisted_reattach_state.shim_generation_id,
-                        shim.shim_instance_id(),
-                        last_seen_frame_seq.saturating_add(1),
-                    )
-                    .await;
-                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                    break;
-                }
-            }
-        } else {
-            false
+        let Some(reattach_ready_before_rx) = crate::driver::check_reattach_ready_before_rx(
+            "Codex",
+            &cfg.agent_id,
+            &cfg.persisted_reattach_state.shim_generation_id,
+            shim.shim_instance_id(),
+            last_seen_frame_seq,
+            &mut pending_attribution_frames,
+            &mut ready_replay_frames,
+            &mut reattach_merger,
+            &evt_tx,
+        )
+        .await
+        else {
+            break;
         };
+        let uncertain_wake_active = client_turn_id.is_none()
+            && native_turn_id.is_none()
+            && ready_replay_frames.is_empty()
+            && uncertain_prompts.has_new_turn()
+            && (crate::driver::has_any_queued_prompt(
+                &pending_interrupt_replacement,
+                &pending_human_steers,
+                &queued_prompts,
+            ) || !pending_attribution_frames.is_empty());
+        let uncertain_wake_at = uncertain_wake_deadline.sync(uncertain_wake_active);
+
         tokio::select! {
             _ = async {
                 if let Some((deadline, _)) = pending_fallback_settlement {
@@ -1487,15 +1551,8 @@ async fn run_codex_actor_with_readiness(
                     }
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(250)), if client_turn_id.is_none()
-                && native_turn_id.is_none()
-                && ready_replay_frames.is_empty()
-                && uncertain_prompts.has_new_turn()
-                && (!pending_human_steers.is_empty()
-                    || !queued_prompts.is_empty()
-                    || pending_interrupt_replacement.is_some()
-                    || !pending_attribution_frames.is_empty()) =>
-            {
+            _ = crate::driver::wait_deadline(uncertain_wake_at), if uncertain_wake_at.is_some() => {
+                uncertain_wake_deadline.clear();
                 if !pending_attribution_frames.is_empty() {
                     match crate::driver::check_pending_attribution_buffer(
                         &mut uncertain_prompts,
@@ -1516,37 +1573,26 @@ async fn run_codex_actor_with_readiness(
                                 active_turn_message_ids = u.message_ids;
                                 msg_accum.clear();
                                 thought_accum.clear();
-                                emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: u.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
+                                crate::driver::emit_turn_running_dispatched(
                                     &evt_tx,
                                     &u.turn_id,
+                                    u.message_id,
                                     &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
                                 )
                                 .await;
                             }
-                            if let Err(err) = pending_attribution_frames
-                                .drain_into_replay(&mut ready_replay_frames, None)
+                            if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                "Codex",
+                                &cfg.agent_id,
+                                "wake",
+                                &mut pending_attribution_frames,
+                                &mut ready_replay_frames,
+                                None,
+                                None,
+                                &evt_tx,
+                            )
+                            .await
                             {
-                                tracing::warn!(
-                                    agent_id = %cfg.agent_id,
-                                    error = %err,
-                                    "Codex PendingAttributionBuffer spill handoff failed (fail-closed)"
-                                );
-                                pending_attribution_frames.clear();
-                                ready_replay_frames.clear();
-                                let _ = evt_tx
-                                    .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                        "Pending attribution spill handoff failed (fail-closed): {err}"
-                                    ) })
-                                    .await;
-                                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                 break;
                             }
                             continue;
@@ -2738,7 +2784,7 @@ async fn run_codex_actor_with_readiness(
                         turn_id,
                         message_id,
                         dispatched_after_seq,
-                        receipt,
+                        mut receipt,
                     } => {
                         let mut promoted = false;
                         match crate::driver::resolve_confirm_uncertain_prompt(
@@ -2776,63 +2822,42 @@ async fn run_codex_actor_with_readiness(
                                     active_turn_message_ids = u.message_ids;
                                     msg_accum.clear();
                                     thought_accum.clear();
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
+                                    crate::driver::emit_turn_running_dispatched(
                                         &evt_tx,
                                         &u.turn_id,
+                                        u.message_id,
                                         &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
                                     )
                                     .await;
                                 }
-                                if let Err(err) = pending_attribution_frames
-                                    .drain_into_replay(&mut ready_replay_frames, None)
+                                if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                    "Codex",
+                                    &cfg.agent_id,
+                                    "confirm",
+                                    &mut pending_attribution_frames,
+                                    &mut ready_replay_frames,
+                                    None,
+                                    Some(&mut receipt),
+                                    &evt_tx,
+                                )
+                                .await
                                 {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Codex PendingAttributionBuffer confirm spill handoff failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    if let Some(r) = receipt {
-                                        r.resolve(false);
-                                    }
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill handoff failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                     break;
                                 }
                             }
                             crate::driver::ConfirmUncertainOutcome::DeferUntilAfterSeq(_) => {
-                                if let Err(err) = pending_attribution_frames
-                                    .drain_into_replay(&mut ready_replay_frames, None)
+                                if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                    "Codex",
+                                    &cfg.agent_id,
+                                    "deferred",
+                                    &mut pending_attribution_frames,
+                                    &mut ready_replay_frames,
+                                    None,
+                                    Some(&mut receipt),
+                                    &evt_tx,
+                                )
+                                .await
                                 {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Codex PendingAttributionBuffer deferred spill handoff failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    if let Some(r) = receipt {
-                                        r.resolve(false);
-                                    }
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill handoff failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                     break;
                                 }
                             }
@@ -2863,105 +2888,25 @@ async fn run_codex_actor_with_readiness(
                     shim.rx.recv().await
                 }
             } => {
-                let maybe_frame = if !ready_replay_frames.is_empty() {
-                    match ready_replay_frames.pop_next() {
-                        Ok(crate::driver::ReplayPopOutcome::Frame(replayed)) => Some(replayed),
-                        Ok(crate::driver::ReplayPopOutcome::Exhausted) => continue,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Codex ReplaySpillQueue read failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            let _ = evt_tx
-                                .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                    "Pending attribution replay read failed (fail-closed): {err}"
-                                ) })
-                                .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else if reattach_ready_before_rx {
-                    match reattach_merger.pop_ready_before_rx() {
-                        Ok(Some(crate::driver::RingFrameAction::Emit(replayed))) => Some(replayed),
-                        Ok(Some(crate::driver::RingFrameAction::SkipDuplicate)) | Ok(None) => {
-                            continue;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Codex ReattachJournalRingMerger local replay failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else if let Some(raw_frame) = maybe_frame {
-                    match reattach_merger.accept_ring_frame(raw_frame) {
-                        Ok(crate::driver::RingFrameAction::Emit(f)) => Some(f),
-                        Ok(crate::driver::RingFrameAction::SkipDuplicate) => continue,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Codex ReattachJournalRingMerger ring conflict detected (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else {
-                    match reattach_merger.on_rx_eof() {
-                        Ok(crate::driver::ReplayPopOutcome::Frame(replayed)) => Some(replayed),
-                        Ok(crate::driver::ReplayPopOutcome::Exhausted) => None,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Codex ReattachJournalRingMerger EOF drain failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
+                let maybe_frame = match crate::driver::resolve_next_shim_frame(
+                    "Codex",
+                    &cfg.agent_id,
+                    &cfg.persisted_reattach_state.shim_generation_id,
+                    shim.shim_instance_id(),
+                    last_seen_frame_seq,
+                    reattach_ready_before_rx,
+                    maybe_frame,
+                    &mut pending_attribution_frames,
+                    &mut ready_replay_frames,
+                    &mut reattach_merger,
+                    &evt_tx,
+                )
+                .await
+                {
+                    crate::driver::NextShimFrameAction::Frame(f) => Some(f),
+                    crate::driver::NextShimFrameAction::Skip => continue,
+                    crate::driver::NextShimFrameAction::Eof => None,
+                    crate::driver::NextShimFrameAction::FatalFailClosed => break,
                 };
                 let Some(frame) = maybe_frame else {
                     if !pending_attribution_frames.is_empty() {
@@ -2983,18 +2928,11 @@ async fn run_codex_actor_with_readiness(
                                     active_turn_message_ids = u.message_ids;
                                     msg_accum.clear();
                                     thought_accum.clear();
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
+                                    crate::driver::emit_turn_running_dispatched(
                                         &evt_tx,
                                         &u.turn_id,
+                                        u.message_id,
                                         &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
                                     )
                                     .await;
                                 }
@@ -3018,24 +2956,16 @@ async fn run_codex_actor_with_readiness(
                     collab_subagents
                         .settle_all_running(ProviderSubagentStatus::Failed, &evt_tx)
                         .await;
-                    emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                    emit_dropped_queued_prompts(
+                    let active_tid = client_turn_id.clone().or_else(|| native_turn_id.clone());
+                    crate::driver::drop_all_pending_and_active_prompts(
                         &evt_tx,
-                        pending_interrupt_replacement.take(),
+                        active_tid.as_deref(),
+                        &mut active_turn_message_ids,
+                        &mut pending_human_steers,
+                        &mut pending_interrupt_replacement,
                         &mut queued_prompts,
                     )
                     .await;
-                    if let Some(ref tid) = client_turn_id.clone().or_else(|| native_turn_id.clone()) {
-                        let active_ids = std::mem::take(&mut active_turn_message_ids);
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            tid,
-                            &active_ids,
-                            AgentMessageDeliveryStatus::Dropped,
-                            None,
-                        )
-                        .await;
-                    }
                     break;
                 };
                 if !pending_attribution_frames.is_empty() {
@@ -3061,20 +2991,16 @@ async fn run_codex_actor_with_readiness(
                             if let ShimFrame::Exited { code } = frame {
                                 pending_attribution_frames.preserve_on_exit(&uncertain_prompts, code);
                             } else {
-                                if let Err(err) = pending_attribution_frames.push_frame(frame) {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Codex PendingAttributionBuffer spill failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
+                                if !crate::driver::push_pending_attribution_or_fail_closed(
+                                    "Codex",
+                                    &cfg.agent_id,
+                                    &mut pending_attribution_frames,
+                                    &mut ready_replay_frames,
+                                    frame,
+                                    &evt_tx,
+                                )
+                                .await
+                                {
                                     break;
                                 }
                                 continue;
@@ -3091,37 +3017,26 @@ async fn run_codex_actor_with_readiness(
                                 active_turn_message_ids = u.message_ids;
                                 msg_accum.clear();
                                 thought_accum.clear();
-                                emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: u.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
+                                crate::driver::emit_turn_running_dispatched(
                                     &evt_tx,
                                     &u.turn_id,
+                                    u.message_id,
                                     &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
                                 )
                                 .await;
                             }
-                            if let Err(err) = pending_attribution_frames
-                                .drain_into_replay(&mut ready_replay_frames, Some(frame))
+                            if !crate::driver::drain_pending_attribution_or_fail_closed(
+                                "Codex",
+                                &cfg.agent_id,
+                                "frame",
+                                &mut pending_attribution_frames,
+                                &mut ready_replay_frames,
+                                Some(frame),
+                                None,
+                                &evt_tx,
+                            )
+                            .await
                             {
-                                tracing::warn!(
-                                    agent_id = %cfg.agent_id,
-                                    error = %err,
-                                    "Codex PendingAttributionBuffer spill handoff failed (fail-closed)"
-                                );
-                                pending_attribution_frames.clear();
-                                ready_replay_frames.clear();
-                                let _ = evt_tx
-                                    .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                        "Pending attribution spill handoff failed (fail-closed): {err}"
-                                    ) })
-                                    .await;
-                                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                 break;
                             }
                             continue;
@@ -3234,13 +3149,24 @@ async fn run_codex_actor_with_readiness(
                                         message_ids: std::mem::take(&mut active_turn_message_ids),
                                         msg_accum: std::mem::take(&mut msg_accum),
                                         thought_accum: std::mem::take(&mut thought_accum),
+                                        reattach_guard: std::mem::take(&mut reattach_guard),
+                                        deferred_open_segments: std::mem::take(
+                                            &mut deferred_open_segments,
+                                        ),
                                     });
                                 }
                                 pending_interrupt_on_turn_started = false;
                                 active_turn_is_historical_recovery = true;
                                 active_turn_message_ids = already.message_ids;
                                 client_turn_id = Some(already.turn_id.clone());
-                                msg_accum.clear();
+                                hydrate_codex_turn_open_segments(
+                                    &mut msg_accum,
+                                    &mut reattach_guard,
+                                    &mut deferred_open_segments,
+                                    &already.turn_id,
+                                    boot_seq,
+                                    &mut historical_open_segments,
+                                );
                                 thought_accum.clear();
                                 emit_turn_activated(&evt_tx, &already.turn_id, already.message_id)
                                     .await;
@@ -3261,10 +3187,19 @@ async fn run_codex_actor_with_readiness(
                                     };
                                     msg_accum = suspended.msg_accum;
                                     thought_accum = suspended.thought_accum;
+                                    reattach_guard = suspended.reattach_guard;
+                                    deferred_open_segments = suspended.deferred_open_segments;
                                 } else {
                                     active_turn_message_ids = already.message_ids;
                                     client_turn_id = Some(already.turn_id.clone());
-                                    msg_accum.clear();
+                                    hydrate_codex_turn_open_segments(
+                                        &mut msg_accum,
+                                        &mut reattach_guard,
+                                        &mut deferred_open_segments,
+                                        &already.turn_id,
+                                        boot_seq,
+                                        &mut historical_open_segments,
+                                    );
                                     thought_accum.clear();
                                 }
                                 emit_turn_activated(&evt_tx, &already.turn_id, already.message_id)
@@ -3378,6 +3313,7 @@ async fn run_codex_actor_with_readiness(
                                 &mode,
                                 active_turn_is_historical_recovery,
                                 has_open_gates,
+                                pending_frame_boundary,
                                 &mut native_turn_id,
                                 &mut client_turn_id,
                                 &mut thread_observed_active_for_turn,
@@ -3385,6 +3321,8 @@ async fn run_codex_actor_with_readiness(
                                 &mut collab_subagents,
                                 &mut msg_accum,
                                 &mut thought_accum,
+                                &mut reattach_guard,
+                                &mut deferred_open_segments,
                                 &mut tool_detail_cache,
                                 &mut pending_proposed_plan,
                                 &mut pending_synthetic_plan_gate,
@@ -3471,6 +3409,8 @@ async fn run_codex_actor_with_readiness(
                                 thread_observed_active_for_turn = false;
                                 pending_fallback_settlement = None;
                                 active_turn_message_ids.clear();
+                                reattach_guard.clear();
+                                deferred_open_segments.clear();
                                 if pending_synthetic_plan_gate.is_none()
                                     && let Some(already) =
                                         reattach_router.pop_ready_on_turn_end(pending_frame_boundary)
@@ -3491,10 +3431,19 @@ async fn run_codex_actor_with_readiness(
                                             };
                                         msg_accum = suspended.msg_accum;
                                         thought_accum = suspended.thought_accum;
+                                        reattach_guard = suspended.reattach_guard;
+                                        deferred_open_segments = suspended.deferred_open_segments;
                                     } else {
                                         active_turn_message_ids = already.message_ids;
                                         client_turn_id = Some(already.turn_id.clone());
-                                        msg_accum.clear();
+                                        hydrate_codex_turn_open_segments(
+                                            &mut msg_accum,
+                                            &mut reattach_guard,
+                                            &mut deferred_open_segments,
+                                            &already.turn_id,
+                                            boot_seq,
+                                            &mut historical_open_segments,
+                                        );
                                         thought_accum.clear();
                                     }
                                     emit_turn_activated(
@@ -3525,6 +3474,8 @@ async fn run_codex_actor_with_readiness(
                                     active_turn_message_ids = suspended.message_ids;
                                     msg_accum = suspended.msg_accum;
                                     thought_accum = suspended.thought_accum;
+                                    reattach_guard = suspended.reattach_guard;
+                                    deferred_open_segments = suspended.deferred_open_segments;
                                     emit_turn_activated(&evt_tx, &suspended.client_turn_id, None)
                                         .await;
                                 } else if pending_synthetic_plan_gate.is_none()
@@ -4401,6 +4352,7 @@ async fn handle_codex_notification(
     mode: &SessionMode,
     is_historical_recovery: bool,
     has_open_gates: bool,
+    current_frame_seq: Option<u64>,
     native_turn_id: &mut Option<String>,
     client_turn_id: &mut Option<String>,
     thread_observed_active_for_turn: &mut bool,
@@ -4411,7 +4363,9 @@ async fn handle_codex_notification(
     collab_subagents: &mut CodexCollabSubagentTracker,
     msg_accum: &mut HashMap<String, String>,
     thought_accum: &mut HashMap<String, String>,
-    tool_detail_cache: &mut HashMap<String, ToolCallDetail>,
+    reattach_guard: &mut crate::driver::ReattachSegmentGuard,
+    deferred_open_segments: &mut crate::driver::DeferredOpenSegments,
+    tool_detail_cache: &mut crate::driver::ToolCallCache<ToolCallDetail>,
     pending_proposed_plan: &mut Option<String>,
     pending_synthetic_plan_gate: &mut Option<String>,
     pending_gate_order: &mut VecDeque<String>,
@@ -4518,11 +4472,20 @@ async fn handle_codex_notification(
                 .unwrap_or_else(|| format!("codex_msg_{turn_scope}"));
             let delta = params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
             if !delta.is_empty() {
-                let buf = msg_accum.entry(item_id.clone()).or_default();
-                buf.push_str(delta);
+                let (effective_mid, _) = reattach_guard.resolve_replay_item_id(&item_id);
+                let deferred_preload = deferred_open_segments.take(&effective_mid);
+                let buf = msg_accum.entry(effective_mid.clone()).or_default();
+                if let Some(preloaded_text) = deferred_preload
+                    && preloaded_text.len() > buf.len()
+                {
+                    *buf = preloaded_text;
+                }
+                if !reattach_guard.apply_chunk(&item_id, buf, delta, current_frame_seq) {
+                    return CodexNotificationOutcome::Continue;
+                }
                 let _ = evt_tx
                     .send(DriverEvent::AssistantText {
-                        item_id,
+                        item_id: effective_mid,
                         text: buf.clone(),
                         streaming: true,
                     })
@@ -4580,14 +4543,22 @@ async fn handle_codex_notification(
             match item_type {
                 "agentMessage" | "AgentMessage" => {
                     if is_done {
-                        let final_text = item
+                        let (effective_mid, is_reconcile) =
+                            reattach_guard.resolve_replay_item_id(&item_id);
+                        let deferred_preload = deferred_open_segments.take(&effective_mid);
+                        let accum_text = msg_accum.remove(&effective_mid).or(deferred_preload);
+                        let wire_text = item
                             .get("text")
                             .and_then(|v| v.as_str())
-                            .map(ToOwned::to_owned)
-                            .or_else(|| msg_accum.remove(&item_id))
-                            .unwrap_or_default();
+                            .map(ToOwned::to_owned);
+                        let final_text = if is_reconcile {
+                            accum_text.or(wire_text).unwrap_or_default()
+                        } else {
+                            wire_text.or(accum_text).unwrap_or_default()
+                        };
                         if !final_text.is_empty() {
-                            if matches!(mode, SessionMode::Plan)
+                            if !is_reconcile
+                                && matches!(mode, SessionMode::Plan)
                                 && let Some(proposed) =
                                     orbit_protocol::extract_codex_proposed_plan(&final_text)
                             {
@@ -4595,9 +4566,9 @@ async fn handle_codex_notification(
                             }
                             let _ = evt_tx
                                 .send(DriverEvent::AssistantText {
-                                    item_id,
+                                    item_id: effective_mid,
                                     text: final_text,
-                                    streaming: false,
+                                    streaming: is_reconcile,
                                 })
                                 .await;
                         }
@@ -4654,7 +4625,11 @@ async fn handle_codex_notification(
                         .cloned()
                         .unwrap_or_default();
                     let detail = build_codex_file_change_detail(&changes);
-                    tool_detail_cache.insert(item_id.clone(), detail.clone());
+                    if is_done {
+                        tool_detail_cache.complete(&item_id);
+                    } else {
+                        tool_detail_cache.insert(item_id.clone(), detail.clone());
+                    }
                     let status =
                         map_codex_item_status(item.get("status").and_then(|v| v.as_str()), is_done);
                     let _ = evt_tx
@@ -4686,7 +4661,7 @@ async fn handle_codex_notification(
                 "mcpToolCall" | "McpToolCall" => {
                     let server = item.get("server").and_then(|v| v.as_str()).unwrap_or("mcp");
                     let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
-                    let previous = tool_detail_cache.remove(&item_id);
+                    let previous = tool_detail_cache.complete(&item_id);
                     let detail = if matches!(previous, Some(ToolCallDetail::Subagent { .. }))
                         || ((server.eq_ignore_ascii_case("orbit")
                             || tool.starts_with("mcp_orbit_")
@@ -5041,7 +5016,7 @@ async fn handle_codex_server_request(
     mode: &SessionMode,
     client_turn_id: &Option<String>,
     frame_seq: Option<u64>,
-    tool_detail_cache: &HashMap<String, ToolCallDetail>,
+    tool_detail_cache: &crate::driver::ToolCallCache<ToolCallDetail>,
     shim: &orbit_shim::ShimClient,
     pending_approvals: &mut HashMap<String, PendingCodexApproval>,
     pending_questions: &mut HashMap<String, PendingCodexQuestion>,
@@ -10534,5 +10509,270 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn codex_reattach_segment_guard_isolates_ambiguous_legacy_dedups_covered_seq_and_hydrates_historical_open_segments()
+     {
+        let mut msg_accum = HashMap::new();
+        let mut thought_accum = HashMap::new();
+        let mut reattach_guard = crate::driver::ReattachSegmentGuard::default();
+        let mut deferred_open_segments = crate::driver::DeferredOpenSegments::default();
+        let mut tool_detail_cache = crate::driver::ToolCallCache::default();
+        let mut collab_subagents = CodexCollabSubagentTracker::default();
+        let mut usage_tracker = CodexTurnUsageTracker::default();
+        let mut native_turn_id = Some("turn_hist".to_string());
+        let mut client_turn_id = Some("turn_hist".to_string());
+        let mut thread_observed_active = true;
+        let mut pending_fallback = None;
+        let mut pending_plan = None;
+        let mut pending_gate = None;
+        let mut pending_gate_order = VecDeque::new();
+        let (evt_tx, mut evt_rx) = mpsc::channel(32);
+
+        // 1. Historical open-segment hydration populates immediate (`<= boot_seq`) and deferred (`> boot_seq`).
+        let mut historical: HashMap<String, Vec<crate::driver::PersistedOpenSegment>> =
+            HashMap::from([(
+                "turn_hist".to_string(),
+                vec![
+                    crate::driver::PersistedOpenSegment {
+                        item_id: "item_covered".to_string(),
+                        text: "Hello ".to_string(),
+                        covered_through_shim_seq: 10,
+                        first_source_shim_seq: 8,
+                    },
+                    crate::driver::PersistedOpenSegment {
+                        item_id: "item_deferred".to_string(),
+                        text: "Deferred ".to_string(),
+                        covered_through_shim_seq: 15,
+                        first_source_shim_seq: 12,
+                    },
+                ],
+            )]);
+        hydrate_codex_turn_open_segments(
+            &mut msg_accum,
+            &mut reattach_guard,
+            &mut deferred_open_segments,
+            "turn_hist",
+            10,
+            &mut historical,
+        );
+        assert_eq!(
+            msg_accum.get("item_covered").map(String::as_str),
+            Some("Hello ")
+        );
+        assert!(
+            !msg_accum.contains_key("item_deferred"),
+            "post-boot open segment must stay deferred until replay reaches it"
+        );
+
+        // 2. Replayed delta with seq <= covered_through_shim_seq MUST be skipped (no double-append).
+        handle_codex_notification(
+            "ag_1",
+            "thr_1",
+            "item/agentMessage/delta",
+            &json!({ "threadId": "thr_1", "itemId": "item_covered", "delta": "Hello " }),
+            &SessionMode::FullAccess,
+            false,
+            false,
+            Some(10),
+            &mut native_turn_id,
+            &mut client_turn_id,
+            &mut thread_observed_active,
+            &mut pending_fallback,
+            &mut collab_subagents,
+            &mut msg_accum,
+            &mut thought_accum,
+            &mut reattach_guard,
+            &mut deferred_open_segments,
+            &mut tool_detail_cache,
+            &mut pending_plan,
+            &mut pending_gate,
+            &mut pending_gate_order,
+            &mut usage_tracker,
+            &evt_tx,
+        )
+        .await;
+        assert!(
+            evt_rx.try_recv().is_err(),
+            "covered delta must not re-emit or double-append"
+        );
+        assert_eq!(
+            msg_accum.get("item_covered").map(String::as_str),
+            Some("Hello ")
+        );
+
+        // 3. Post-cursor delta (`seq = 11 > 10`) appends cleanly onto preloaded text.
+        handle_codex_notification(
+            "ag_1",
+            "thr_1",
+            "item/agentMessage/delta",
+            &json!({ "threadId": "thr_1", "itemId": "item_covered", "delta": "World" }),
+            &SessionMode::FullAccess,
+            false,
+            false,
+            Some(11),
+            &mut native_turn_id,
+            &mut client_turn_id,
+            &mut thread_observed_active,
+            &mut pending_fallback,
+            &mut collab_subagents,
+            &mut msg_accum,
+            &mut thought_accum,
+            &mut reattach_guard,
+            &mut deferred_open_segments,
+            &mut tool_detail_cache,
+            &mut pending_plan,
+            &mut pending_gate,
+            &mut pending_gate_order,
+            &mut usage_tracker,
+            &evt_tx,
+        )
+        .await;
+        match evt_rx.try_recv().expect("delta event") {
+            DriverEvent::AssistantText {
+                item_id,
+                text,
+                streaming,
+            } => {
+                assert_eq!(item_id, "item_covered");
+                assert_eq!(text, "Hello World");
+                assert!(streaming);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 4. Deferred post-boot segment pops on first post-covered delta (`seq = 16 > 15`).
+        handle_codex_notification(
+            "ag_1",
+            "thr_1",
+            "item/agentMessage/delta",
+            &json!({ "threadId": "thr_1", "itemId": "item_deferred", "delta": "Tail" }),
+            &SessionMode::FullAccess,
+            false,
+            false,
+            Some(16),
+            &mut native_turn_id,
+            &mut client_turn_id,
+            &mut thread_observed_active,
+            &mut pending_fallback,
+            &mut collab_subagents,
+            &mut msg_accum,
+            &mut thought_accum,
+            &mut reattach_guard,
+            &mut deferred_open_segments,
+            &mut tool_detail_cache,
+            &mut pending_plan,
+            &mut pending_gate,
+            &mut pending_gate_order,
+            &mut usage_tracker,
+            &evt_tx,
+        )
+        .await;
+        match evt_rx.try_recv().expect("deferred delta event") {
+            DriverEvent::AssistantText {
+                item_id,
+                text,
+                streaming,
+            } => {
+                assert_eq!(item_id, "item_deferred");
+                assert_eq!(text, "Deferred Tail");
+                assert!(streaming);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 5. Ambiguous ring-evicted legacy segment isolates deltas & completed events to `__reconcile_replay`.
+        reattach_guard.insert_provenance(
+            "item_ambig".to_string(),
+            crate::driver::OpenSegmentReattachProvenance {
+                covered_through_shim_seq: 0,
+                first_source_shim_seq: 0,
+                has_legacy_unsequenced: true,
+                ambiguous_ring_evicted_legacy: true,
+            },
+        );
+        handle_codex_notification(
+            "ag_1",
+            "thr_1",
+            "item/agentMessage/delta",
+            &json!({ "threadId": "thr_1", "itemId": "item_ambig", "delta": "tail-only" }),
+            &SessionMode::FullAccess,
+            false,
+            false,
+            Some(20),
+            &mut native_turn_id,
+            &mut client_turn_id,
+            &mut thread_observed_active,
+            &mut pending_fallback,
+            &mut collab_subagents,
+            &mut msg_accum,
+            &mut thought_accum,
+            &mut reattach_guard,
+            &mut deferred_open_segments,
+            &mut tool_detail_cache,
+            &mut pending_plan,
+            &mut pending_gate,
+            &mut pending_gate_order,
+            &mut usage_tracker,
+            &evt_tx,
+        )
+        .await;
+        match evt_rx.try_recv().expect("ambig delta") {
+            DriverEvent::AssistantText {
+                item_id,
+                text,
+                streaming,
+            } => {
+                assert_eq!(item_id, "item_ambig__reconcile_replay");
+                assert_eq!(text, "tail-only");
+                assert!(streaming);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        handle_codex_notification(
+            "ag_1",
+            "thr_1",
+            "item/completed",
+            &json!({
+                "threadId": "thr_1",
+                "item": { "type": "agentMessage", "id": "item_ambig", "text": "tail-only" }
+            }),
+            &SessionMode::FullAccess,
+            false,
+            false,
+            Some(21),
+            &mut native_turn_id,
+            &mut client_turn_id,
+            &mut thread_observed_active,
+            &mut pending_fallback,
+            &mut collab_subagents,
+            &mut msg_accum,
+            &mut thought_accum,
+            &mut reattach_guard,
+            &mut deferred_open_segments,
+            &mut tool_detail_cache,
+            &mut pending_plan,
+            &mut pending_gate,
+            &mut pending_gate_order,
+            &mut usage_tracker,
+            &evt_tx,
+        )
+        .await;
+        match evt_rx.try_recv().expect("ambig completed") {
+            DriverEvent::AssistantText {
+                item_id,
+                text,
+                streaming,
+            } => {
+                assert_eq!(item_id, "item_ambig__reconcile_replay");
+                assert_eq!(text, "tail-only");
+                assert!(
+                    streaming,
+                    "reconcile replay completion must keep streaming=true"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

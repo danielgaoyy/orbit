@@ -383,7 +383,7 @@ async fn test_01_non_git_worktree_guard_and_nested_git_repo_folding() {
     let req_id = Uuid::new_v4();
     let err_resp = raw_client
         .request(
-            WireMessage::CreateAgent {
+            WireMessage::CreateAgent(Box::new(orbit_protocol::CreateAgentRequest {
                 request_id: req_id,
                 cwd: plain_dir.to_string_lossy().to_string(),
                 extra_dirs: Vec::new(),
@@ -414,7 +414,7 @@ async fn test_01_non_git_worktree_guard_and_nested_git_repo_folding() {
                 acp_agent_id: None,
                 labels: std::collections::HashMap::new(),
                 mesh_scope: None,
-            },
+            })),
             Duration::from_secs(10),
             |w| matches!(w, WireMessage::RpcError { request_id, .. } if *request_id == Some(req_id)),
         )

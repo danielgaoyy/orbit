@@ -18,6 +18,10 @@ import {
   SettingRow,
   SettingSelect,
   ToggleSwitch,
+  errorMessage,
+  useCopyFeedback,
+  useHostScopedResource,
+  useSerializedMutation,
 } from "@/components/settings/settings-primitives";
 import {
   countOverwrites,
@@ -109,23 +113,22 @@ export const HostSandboxSection = memo(function HostSandboxSection({
   const [policy, setPolicy] = useState<SandboxPolicy | null>(null);
   const [sandboxLoaded, setSandboxLoaded] = useState(false);
   const latestPolicyRef = useRef<SandboxPolicy | null>(null);
-  const sandboxSeqRef = useRef(0);
-  const sandboxChainRef = useRef<Promise<void>>(Promise.resolve());
+  const sandboxMutation = useSerializedMutation();
 
   useEffect(() => {
     if (!isOnline) return;
-    const loadSeq = ++sandboxSeqRef.current;
+    const loadSeq = ++sandboxMutation.seqRef.current;
     void orbitIpc
       .getSandboxConfig(hostId)
       .then((res) => {
-        if (sandboxSeqRef.current === loadSeq) {
+        if (sandboxMutation.seqRef.current === loadSeq) {
           latestPolicyRef.current = res;
           setPolicy(res);
           setSandboxLoaded(true);
         }
       })
       .catch(() => undefined);
-  }, [hostId, isOnline]);
+  }, [hostId, isOnline, sandboxMutation]);
 
   const effectivePolicy = policy ?? DEFAULT_SANDBOX_POLICY;
 
@@ -136,28 +139,27 @@ export const HostSandboxSection = memo(function HostSandboxSection({
       const prevPolicy = latestPolicyRef.current ?? DEFAULT_SANDBOX_POLICY;
       const nextPolicy: SandboxPolicy = { ...prevPolicy, ...patch };
       latestPolicyRef.current = nextPolicy;
-      const seq = ++sandboxSeqRef.current;
       setPolicy(nextPolicy);
 
-      sandboxChainRef.current = sandboxChainRef.current.then(async () => {
+      sandboxMutation.enqueue(async (isLatest) => {
         try {
           const updated = await orbitIpc.updateSandboxConfig(hostId, nextPolicy);
-          if (sandboxSeqRef.current === seq) {
+          if (isLatest()) {
             const resolved = updated ?? nextPolicy;
             latestPolicyRef.current = resolved;
             setPolicy(resolved);
           }
           orbitActions.showToast(t("securityOps.sandboxSavedToast"));
         } catch (err) {
-          if (sandboxSeqRef.current === seq) {
+          if (isLatest()) {
             latestPolicyRef.current = prevPolicy;
             setPolicy(prevPolicy);
           }
-          orbitActions.showToast(err instanceof Error ? err.message : String(err));
+          orbitActions.showToast(errorMessage(err));
         }
       });
     },
-    [hostId, t],
+    [hostId, sandboxMutation, t],
   );
 
   const sandboxModeOptions = useMemo(
@@ -236,47 +238,29 @@ export const HostAuditChainSection = memo(function HostAuditChainSection({
   isOnline: boolean;
 }) {
   const { t } = useI18n();
-  const [auditStatus, setAuditStatus] = useState<AuditChainVerification | null>(null);
-  const [verifyingAudit, setVerifyingAudit] = useState(() => isOnline);
   const [exportingAudit, setExportingAudit] = useState(false);
-
-  useEffect(() => {
-    if (!isOnline) {
-      setVerifyingAudit(false);
-      return;
-    }
-    let active = true;
-    setVerifyingAudit(true);
-    void orbitIpc
-      .getAuditChainStatus(hostId)
-      .then((res) => {
-        if (active) setAuditStatus(res);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (active) setVerifyingAudit(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [hostId, isOnline]);
+  const {
+    data: auditStatus,
+    loading: verifyingAudit,
+    reload: reloadAudit,
+  } = useHostScopedResource<AuditChainVerification | null>({
+    scopeKey: hostId,
+    enabled: isOnline,
+    initialData: null,
+    resetOnScopeChange: false,
+    fetcher: () => orbitIpc.getAuditChainStatus(hostId),
+  });
 
   const handleVerifyAudit = useCallback(async () => {
-    setVerifyingAudit(true);
-    try {
-      const res = await orbitIpc.getAuditChainStatus(hostId);
-      setAuditStatus(res);
+    const res = await reloadAudit();
+    if (res) {
       orbitActions.showToast(
         res.broken_seq === null
           ? t("securityOps.auditVerifiedToast", { count: res.verified_entries })
           : t("securityOps.auditBrokenToast", { seq: res.broken_seq }),
       );
-    } catch (err) {
-      orbitActions.showToast(err instanceof Error ? err.message : String(err));
-    } finally {
-      setVerifyingAudit(false);
     }
-  }, [hostId, t]);
+  }, [reloadAudit, t]);
 
   const handleExportAudit = useCallback(async () => {
     setExportingAudit(true);
@@ -293,7 +277,7 @@ export const HostAuditChainSection = memo(function HostAuditChainSection({
       triggerTextDownload(`orbit-audit-${hostId}.jsonl`, content, "application/x-ndjson");
       orbitActions.showToast(t("securityOps.auditExportedToast"));
     } catch (err) {
-      orbitActions.showToast(err instanceof Error ? err.message : String(err));
+      orbitActions.showToast(errorMessage(err));
     } finally {
       setExportingAudit(false);
     }
@@ -403,7 +387,8 @@ export const HostDiagnosticsSection = memo(function HostDiagnosticsSection({
   const { t } = useI18n();
   const [exportingDiag, setExportingDiag] = useState(false);
   const [lastDiagJson, setLastDiagJson] = useState<string | null>(null);
-  const [copiedDiag, setCopiedDiag] = useState(false);
+  const { copiedKey, copy } = useCopyFeedback(1800);
+  const copiedDiag = copiedKey !== null;
 
   const handleExportDiagnostics = useCallback(async () => {
     setExportingDiag(true);
@@ -414,7 +399,7 @@ export const HostDiagnosticsSection = memo(function HostDiagnosticsSection({
       triggerTextDownload(`orbit-diagnostics-${hostId}.json`, formatted, "application/json");
       orbitActions.showToast(t("securityOps.diagExportedToast"));
     } catch (err) {
-      orbitActions.showToast(err instanceof Error ? err.message : String(err));
+      orbitActions.showToast(errorMessage(err));
     } finally {
       setExportingDiag(false);
     }
@@ -422,15 +407,9 @@ export const HostDiagnosticsSection = memo(function HostDiagnosticsSection({
 
   const handleCopyDiagnostics = useCallback(async () => {
     if (!lastDiagJson) return;
-    try {
-      await navigator.clipboard.writeText(lastDiagJson);
-      setCopiedDiag(true);
-      orbitActions.showToast(t("securityOps.diagCopiedToast"));
-      window.setTimeout(() => setCopiedDiag(false), 1800);
-    } catch {
-      orbitActions.showToast(t("common.copyFailed"));
-    }
-  }, [lastDiagJson, t]);
+    const ok = await copy(lastDiagJson);
+    orbitActions.showToast(t(ok ? "securityOps.diagCopiedToast" : "common.copyFailed"));
+  }, [copy, lastDiagJson, t]);
 
   return (
     <div className="flex flex-col gap-3">

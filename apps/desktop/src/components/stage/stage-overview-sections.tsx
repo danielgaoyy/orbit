@@ -1,4 +1,4 @@
-import { memo, useState, type MouseEvent, type ReactNode } from "react";
+import { memo, useState, type ComponentProps, type MouseEvent } from "react";
 import {
   ArrowUpRight,
   Blocks,
@@ -48,6 +48,9 @@ import {
   orbitActions,
 } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
+
+const FLOATING_ROW_ACTIONS_CLASS =
+  "bg-[var(--overview-surface,var(--surface-raised))] border-border-subtle absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5 rounded-[7px] border p-0.5 shadow-xs transition-opacity duration-150 motion-reduce:transition-none";
 
 function cleanBackgroundOutputPreview(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -211,7 +214,7 @@ export const OverviewGoalRow = memo(function OverviewGoalRow({
         <div className="flex min-w-0 flex-1 items-start gap-2">{content}</div>
       )}
 
-      <div className="bg-[var(--overview-surface,var(--surface-raised))] border-border-subtle pointer-events-none absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5 rounded-[7px] border p-0.5 opacity-0 shadow-xs transition-opacity duration-150 motion-reduce:transition-none group-focus-within/goalrow:pointer-events-auto group-focus-within/goalrow:opacity-100 group-hover/goalrow:pointer-events-auto group-hover/goalrow:opacity-100">
+      <div className={cn(FLOATING_ROW_ACTIONS_CLASS, "pointer-events-none opacity-0 group-focus-within/goalrow:pointer-events-auto group-focus-within/goalrow:opacity-100 group-hover/goalrow:pointer-events-auto group-hover/goalrow:opacity-100")}>
         {!isVerifying && goal.verify_command && (
           <IconButton
             size="xs"
@@ -280,6 +283,22 @@ export const ArmedTimerRow = memo(function ArmedTimerRow({
     </>
   );
 
+  const runTimerAction = (
+    action: () => Promise<unknown>,
+    okKey: "overview.timerTriggeredToast" | "overview.timerCanceledToast",
+    failKey: "overview.timerTriggerFailedToast" | "overview.timerCancelFailedToast",
+  ) => {
+    if (busy) return;
+    setBusy(true);
+    void action().then(
+      () => orbitActions.showToast(t(okKey)),
+      (err) => {
+        setBusy(false);
+        orbitActions.showToast(t(failKey, { error: String(err) }));
+      },
+    );
+  };
+
   return (
     <div
       title={onSelect ? undefined : tooltip}
@@ -297,24 +316,18 @@ export const ArmedTimerRow = memo(function ArmedTimerRow({
       ) : (
         <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px]">{content}</div>
       )}
-      <div className="bg-[var(--overview-surface,var(--surface-raised))] border-border-subtle pointer-events-none absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5 rounded-[7px] border p-0.5 opacity-0 shadow-xs transition-opacity duration-150 motion-reduce:transition-none group-focus-within/timerrow:pointer-events-auto group-focus-within/timerrow:opacity-100 group-hover/timerrow:pointer-events-auto group-hover/timerrow:opacity-100">
+      <div className={cn(FLOATING_ROW_ACTIONS_CLASS, "pointer-events-none opacity-0 group-focus-within/timerrow:pointer-events-auto group-focus-within/timerrow:opacity-100 group-hover/timerrow:pointer-events-auto group-hover/timerrow:opacity-100")}>
         <IconButton
           size="xs"
           tooltip={t("overview.runTimerNow")}
           disabled={busy}
-          onClick={() => {
-            if (busy) return;
-            setBusy(true);
-            void orbitActions.fireConditionalTimerNow(hostId, timer.timer_id).then(
-              () => orbitActions.showToast(t("overview.timerTriggeredToast")),
-              (err) => {
-                setBusy(false);
-                orbitActions.showToast(
-                  t("overview.timerTriggerFailedToast", { error: String(err) }),
-                );
-              },
-            );
-          }}
+          onClick={() =>
+            runTimerAction(
+              () => orbitActions.fireConditionalTimerNow(hostId, timer.timer_id),
+              "overview.timerTriggeredToast",
+              "overview.timerTriggerFailedToast",
+            )
+          }
         >
           <Play className="size-[10px] fill-current" />
         </IconButton>
@@ -323,19 +336,13 @@ export const ArmedTimerRow = memo(function ArmedTimerRow({
           tone="danger"
           tooltip={t("overview.cancelTimer")}
           disabled={busy}
-          onClick={() => {
-            if (busy) return;
-            setBusy(true);
-            void orbitActions.cancelConditionalTimer(hostId, timer.timer_id).then(
-              () => orbitActions.showToast(t("overview.timerCanceledToast")),
-              (err) => {
-                setBusy(false);
-                orbitActions.showToast(
-                  t("overview.timerCancelFailedToast", { error: String(err) }),
-                );
-              },
-            );
-          }}
+          onClick={() =>
+            runTimerAction(
+              () => orbitActions.cancelConditionalTimer(hostId, timer.timer_id),
+              "overview.timerCanceledToast",
+              "overview.timerCancelFailedToast",
+            )
+          }
         >
           <X className="size-3 stroke-[1.9]" />
         </IconButton>
@@ -425,7 +432,7 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
         {hasLogAction && (
           <div
             className={cn(
-              "bg-[var(--overview-surface,var(--surface-raised))] border-border-subtle absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center rounded-[7px] border p-0.5 shadow-xs transition-opacity duration-150 motion-reduce:transition-none",
+              FLOATING_ROW_ACTIONS_CLASS,
               isExpanded
                 ? "pointer-events-auto opacity-100"
                 : "pointer-events-none opacity-0 group-focus-within/bgtask:pointer-events-auto group-focus-within/bgtask:opacity-100 group-hover/bgtask:pointer-events-auto group-hover/bgtask:opacity-100",
@@ -492,51 +499,9 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
 
 export const OverviewSection = memo(function OverviewSection({
   id,
-  label,
-  count,
-  collapsed,
-  tone = "default",
-  isRunning = false,
-  hasAlert = false,
-  runningTone = "spinner",
-  trailingMeta,
-  headerAction,
-  headerActionVisibility = "hover",
-  footer,
-  children,
-}: {
-  id: OverviewSectionId;
-  label: string;
-  count?: number;
-  collapsed: boolean;
-  tone?: "default" | "warning";
-  isRunning?: boolean;
-  hasAlert?: boolean;
-  runningTone?: "spinner" | "emerald" | "info" | "timer";
-  trailingMeta?: ReactNode;
-  headerAction?: ReactNode;
-  headerActionVisibility?: "hover" | "always";
-  footer?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <StageRailSection
-      label={label}
-      count={count}
-      collapsed={collapsed}
-      onOpenChange={() => orbitActions.toggleOverviewSection(id)}
-      tone={tone}
-      isRunning={isRunning}
-      hasAlert={hasAlert}
-      runningTone={runningTone}
-      trailingMeta={trailingMeta}
-      headerAction={headerAction}
-      headerActionVisibility={headerActionVisibility}
-      footer={footer}
-    >
-      {children}
-    </StageRailSection>
-  );
+  ...rest
+}: Omit<ComponentProps<typeof StageRailSection>, "onOpenChange"> & { id: OverviewSectionId }) {
+  return <StageRailSection {...rest} onOpenChange={() => orbitActions.toggleOverviewSection(id)} />;
 });
 
 export const OverviewExpandFooter = StageRailExpandFooter;

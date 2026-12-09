@@ -1,3 +1,7 @@
+import { prefersReducedMotion } from "../utils.ts";
+
+export { prefersReducedMotion };
+
 export const DRAG_THRESHOLD_SORT_PX = 4;
 export const DRAG_THRESHOLD_RESIZE_PX = 2;
 export const DRAG_THRESHOLD_PAN_PX = 4;
@@ -12,13 +16,6 @@ export interface InlineSortSlot {
   size: number;
   center: number;
   step: number;
-}
-
-export function prefersReducedMotion(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return false;
-  }
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 /**

@@ -1,0 +1,375 @@
+//! Multi-slot PTY terminal commands, binary stream subscriptions, and detached terminal windows.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    ipc::{Channel, InvokeResponseBody},
+};
+
+use crate::commands::core_passthrough;
+use crate::{DesktopAppState, remove_window_terminal_subscription, tray, zoom};
+
+pub(crate) const DETACHED_TERMINAL_WINDOW_PREFIX: &str = "orbit-terminal-";
+const REATTACH_TERMINAL_EVENT: &str = "orbit://reattach-terminal";
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ReattachTerminalPayload {
+    host_id: String,
+    terminal_id: String,
+    title: String,
+    cwd: String,
+    slot: Option<u8>,
+}
+
+core_passthrough! {
+    start_terminal(host_id: String, cwd: String, cols: u16, rows: u16)
+        => |c| c.start_terminal(&host_id, &cwd, cols, rows);
+    attach_terminal(host_id: String, terminal_id: String, slot: u8)
+        => |c| c.attach_terminal(&host_id, &terminal_id, slot);
+    kill_terminal(host_id: String, terminal_id: String)
+        => |c| c.kill_terminal(&host_id, &terminal_id);
+    send_terminal_input_slot(host_id: String, slot: u8, data: String)
+        => |c| c.send_terminal_input_slot(&host_id, slot, data.into_bytes());
+    resize_terminal_slot(host_id: String, slot: u8, cols: u16, rows: u16)
+        => |c| c.resize_terminal_slot(&host_id, slot, cols, rows);
+}
+
+#[tauri::command]
+pub fn subscribe_terminal_binary(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    terminal_id: String,
+    slot: Option<u8>,
+    on_chunk: Channel<InvokeResponseBody>,
+) -> Result<String, String> {
+    let trimmed_host = host_id.trim();
+    if trimmed_host.is_empty() {
+        return Err("host_id is required for binary terminal subscription".into());
+    }
+    let trimmed_tid = terminal_id.trim();
+    if trimmed_tid.is_empty() && slot.is_none() {
+        return Err("terminal_id or slot is required for binary terminal subscription".into());
+    }
+    if !trimmed_tid.is_empty() {
+        let _ = state
+            .core
+            .ensure_terminal_attached(trimmed_host, trimmed_tid);
+    }
+
+    let mut rx = state
+        .core
+        .subscribe_terminal_binary_with_slot(trimmed_host, trimmed_tid, slot);
+    let subscription_id = rx.subscription_id().to_string();
+    state.register_window_terminal_subscription(window.label(), &subscription_id);
+
+    let core = Arc::clone(&state.core);
+    let window_subs = Arc::clone(&state.window_terminal_subs);
+    let sub_id_for_task = subscription_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        while let Some(chunk) = rx.recv().await {
+            if chunk.is_empty() {
+                continue;
+            }
+            if on_chunk.send(InvokeResponseBody::Raw(chunk)).is_err() {
+                break;
+            }
+        }
+        remove_window_terminal_subscription(&window_subs, &sub_id_for_task);
+        core.unsubscribe_terminal_binary(&sub_id_for_task);
+    });
+
+    Ok(subscription_id)
+}
+
+#[tauri::command]
+pub fn unsubscribe_terminal_binary(
+    state: State<'_, DesktopAppState>,
+    subscription_id: String,
+) -> Result<(), String> {
+    let trimmed = subscription_id.trim();
+    if !trimmed.is_empty() {
+        state.unregister_window_terminal_subscription(trimmed);
+        state.core.unsubscribe_terminal_binary(trimmed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn ensure_terminal_slot(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    terminal_id: String,
+) -> Result<u8, String> {
+    let trimmed_host = host_id.trim();
+    let trimmed_tid = terminal_id.trim();
+    if trimmed_host.is_empty() || trimmed_tid.is_empty() {
+        return Err("host_id and terminal_id are required".into());
+    }
+    state
+        .core
+        .ensure_terminal_attached(trimmed_host, trimmed_tid)
+        .ok_or_else(|| format!("host `{trimmed_host}` not found"))
+}
+
+#[tauri::command]
+pub fn write_terminal_input(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    terminal_id: String,
+    data: String,
+) -> Result<(), String> {
+    let trimmed_host = host_id.trim();
+    let trimmed_tid = terminal_id.trim();
+    if trimmed_host.is_empty() || trimmed_tid.is_empty() {
+        return Err("host_id and terminal_id are required".into());
+    }
+    state
+        .core
+        .send_terminal_input_by_id(trimmed_host, trimmed_tid, data.into_bytes());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn resize_terminal(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    cols: u16,
+    rows: u16,
+    terminal_id: Option<String>,
+) {
+    if let Some(tid) = terminal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state.core.resize_terminal_by_id(&host_id, tid, cols, rows);
+    } else {
+        state.core.resize_terminal(&host_id, cols, rows);
+    }
+}
+
+fn fnv1a_64(parts: &[&[u8]]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            hash ^= 0x1f;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &byte in *part {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Deterministic, bounded, Tauri-safe window label (`orbit-terminal-<slug>-<hash16>`, <= 48 chars).
+fn detached_terminal_window_label(host_id: &str, terminal_id: &str) -> String {
+    let digest = fnv1a_64(&[host_id.trim().as_bytes(), terminal_id.trim().as_bytes()]);
+    let slug: String = terminal_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .take(12)
+        .collect();
+    if slug.is_empty() {
+        format!("{DETACHED_TERMINAL_WINDOW_PREFIX}{digest:016x}")
+    } else {
+        format!("{DETACHED_TERMINAL_WINDOW_PREFIX}{slug}-{digest:016x}")
+    }
+}
+
+fn encode_query_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn build_detached_terminal_url(
+    host_id: &str,
+    terminal_id: &str,
+    title: &str,
+    cwd: Option<&str>,
+) -> String {
+    let mut url = format!(
+        "index.html?detachedTerminal=1&hostId={}&terminalId={}&title={}",
+        encode_query_component(host_id),
+        encode_query_component(terminal_id),
+        encode_query_component(title),
+    );
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str("&cwd=");
+        url.push_str(&encode_query_component(dir));
+    }
+    url
+}
+
+#[tauri::command]
+pub async fn open_detached_terminal_window(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    terminal_id: String,
+    title: String,
+    cwd: Option<String>,
+) -> Result<String, String> {
+    let trimmed_host = host_id.trim();
+    let trimmed_tid = terminal_id.trim();
+    if trimmed_host.is_empty() || trimmed_tid.is_empty() {
+        return Err("host_id and terminal_id are required to detach terminal".into());
+    }
+
+    let clean_title: String = title
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let effective_title = if clean_title.is_empty() {
+        "Orbit Terminal".to_string()
+    } else {
+        clean_title
+    };
+
+    let _ = state
+        .core
+        .ensure_terminal_attached(trimmed_host, trimmed_tid);
+
+    let label = detached_terminal_window_label(trimmed_host, trimmed_tid);
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        existing
+            .set_focus()
+            .map_err(|e| format!("Failed to focus detached terminal window: {e}"))?;
+        return Ok(label);
+    }
+
+    let app_url =
+        build_detached_terminal_url(trimmed_host, trimmed_tid, &effective_title, cwd.as_deref());
+    let explicit_theme = state.window_theme_override();
+    let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(PathBuf::from(app_url)))
+        .title(&effective_title)
+        .theme(explicit_theme)
+        .inner_size(860.0, 540.0)
+        .min_inner_size(460.0, 300.0);
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+
+    let window = builder
+        .build()
+        .map_err(|e| format!("Failed to open detached terminal window: {e}"))?;
+    zoom::inherit(&window);
+
+    Ok(label)
+}
+
+#[tauri::command]
+pub async fn reattach_detached_terminal(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    terminal_id: String,
+    title: String,
+    cwd: Option<String>,
+) -> Result<(), String> {
+    let trimmed_host = host_id.trim().to_string();
+    let trimmed_tid = terminal_id.trim().to_string();
+    let slot = if !trimmed_host.is_empty() && !trimmed_tid.is_empty() {
+        state
+            .core
+            .ensure_terminal_attached(&trimmed_host, &trimmed_tid)
+    } else {
+        None
+    };
+    let payload = ReattachTerminalPayload {
+        host_id: trimmed_host,
+        terminal_id: trimmed_tid,
+        title: title.trim().to_string(),
+        cwd: cwd.unwrap_or_default().trim().to_string(),
+        slot,
+    };
+    let _ = app.emit_to("main", REATTACH_TERMINAL_EVENT, payload);
+    let _ = tray::focus_main_window_impl(&app);
+    if window.label() != "main" {
+        state.cleanup_window_terminal_subscriptions(window.label());
+        let _ = window.close();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::desktop_ops::decode_percent_utf8;
+
+    #[test]
+    fn detached_terminal_window_label_is_bounded_sanitized_and_deterministic() {
+        let label_a = detached_terminal_window_label("host-1", "term_abc/123");
+        let label_a_again = detached_terminal_window_label("host-1", "term_abc/123");
+        let label_b = detached_terminal_window_label("host-1", "term_abc/456");
+        let label_other_host = detached_terminal_window_label("host-2", "term_abc/123");
+        let label_long = detached_terminal_window_label(
+            &"h".repeat(200),
+            &format!("../../weird space 🚀 {}", "x".repeat(300)),
+        );
+        let label_symbols = detached_terminal_window_label("h1", "///!!!");
+
+        assert_eq!(label_a, label_a_again);
+        assert_ne!(label_a, label_b);
+        assert_ne!(label_a, label_other_host);
+
+        for lbl in [
+            &label_a,
+            &label_b,
+            &label_other_host,
+            &label_long,
+            &label_symbols,
+        ] {
+            assert!(
+                lbl.starts_with(DETACHED_TERMINAL_WINDOW_PREFIX),
+                "unexpected prefix in {lbl}"
+            );
+            assert!(lbl.len() <= 48, "label exceeded 48 chars: {lbl}");
+            assert!(
+                lbl.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "unsafe chars in label: {lbl}"
+            );
+        }
+    }
+
+    #[test]
+    fn detached_terminal_url_encodes_and_roundtrips_components() {
+        let url = build_detached_terminal_url(
+            "host/alpha?1",
+            "term#42&ok",
+            "Build & Test 🚀",
+            Some("/Users/dev/my repo"),
+        );
+        assert!(url.starts_with("index.html?detachedTerminal=1&hostId="));
+        assert!(!url.contains(' '));
+        assert!(!url.contains('#'));
+
+        let encoded = encode_query_component("Build & Test 🚀 /a?b=c");
+        assert_eq!(decode_percent_utf8(&encoded), "Build & Test 🚀 /a?b=c");
+    }
+}

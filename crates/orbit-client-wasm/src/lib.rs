@@ -245,6 +245,25 @@ pub fn protocol_version() -> u32 {
     orbit_protocol::PROTOCOL_VERSION
 }
 
+#[wasm_bindgen]
+pub fn fleet_overview(revision: u32, cards: JsValue) -> Result<JsValue, JsError> {
+    js(&viewmodel::project_fleet_overview(
+        revision.into(),
+        from_js(cards)?,
+        Vec::new(),
+        Vec::new(),
+    ))
+}
+
+#[wasm_bindgen]
+pub fn bridge_info() -> Result<JsValue, JsError> {
+    js(&contract::BridgeInfoView {
+        protocol_version: contract::CLIENT_BRIDGE_PROTOCOL_VERSION,
+        core_version: env!("CARGO_PKG_VERSION").into(),
+        capabilities: vec!["web".into(), "e2ee".into()],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,23 +295,4 @@ mod tests {
         ));
         Ok(())
     }
-}
-
-#[wasm_bindgen]
-pub fn fleet_overview(revision: u32, cards: JsValue) -> Result<JsValue, JsError> {
-    js(&viewmodel::project_fleet_overview(
-        revision.into(),
-        from_js(cards)?,
-        Vec::new(),
-        Vec::new(),
-    ))
-}
-
-#[wasm_bindgen]
-pub fn bridge_info() -> Result<JsValue, JsError> {
-    js(&contract::BridgeInfoView {
-        protocol_version: contract::CLIENT_BRIDGE_PROTOCOL_VERSION,
-        core_version: env!("CARGO_PKG_VERSION").into(),
-        capabilities: vec!["web".into(), "e2ee".into()],
-    })
 }

@@ -1,15 +1,22 @@
-use std::collections::HashSet;
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{
+    assert_wait, assert_wait_sync, base_tmp_dir, connect_via_relay_retry,
+    create_workspace_rpc_result, default_create_workspace_request, direct_pairing_uri, drop_core,
+    init_orbit_exe_override, list_agents_rpc, make_host_profile, new_temp_dir,
+    start_allowlisted_relay_with_addr, start_fleet_token_relay, start_relay_with_daemon,
+    wait_until_sync_poll,
+};
 use orbit_client_core::{
     ClientCoreError, ClientInboundEvent, HostConnectionState, HostRouteMode, MultiHostFleet,
-    SavedHostProfile, app_core::OrbitAppCore, connect_smart, connect_via_relay,
+    app_core::OrbitAppCore, connect_smart, connect_via_relay,
 };
 use orbit_crypto::HostIdentityKeypair;
 use orbit_daemon::spawn_embedded_daemon;
 use orbit_protocol::{TerminalBinaryFrame, WireMessage};
-use orbit_relay::{RelayConfig, run_relay};
 use orbit_relay_transport::{
     SshRelaySpec, compute_openssh_pubkey_sha256_b64, generate_ssh_tunnel_key,
 };
@@ -24,53 +31,16 @@ use uuid::Uuid;
 
 #[tokio::test]
 async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
-    orbit_daemon::manager::set_orbit_exe_override(std::path::PathBuf::from(env!(
-        "CARGO_BIN_EXE_orbit"
-    )));
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home = base_tmp.join(format!("orb_e2e_{short_id}"));
-    std::fs::create_dir_all(&temp_home).expect("mkdir");
+    init_orbit_exe_override();
+    let temp_home = new_temp_dir("relay_pty");
+    let fx = start_relay_with_daemon(&temp_home, &[]).await;
 
-    // 1. Bootstrap Daemon first to know its static X25519 public key for Relay allowlisting
-    let pre_rt = orbit_daemon::DaemonRuntime::bootstrap(&temp_home)
-        .await
-        .expect("bootstrap");
-    let allowed_pubkey = pre_rt.keypair.public_key_b64.clone();
-    let pairing_secret = pre_rt.pairing_secret.clone();
-    drop(pre_rt);
-
-    // 2. Bind a free port for the private allowlisted Relay
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind probe");
-    let relay_addr = relay_listener.local_addr().expect("addr");
-    drop(relay_listener);
-
-    let mut allow_set = HashSet::new();
-    allow_set.insert(allowed_pubkey.clone());
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(allow_set),
-        fleet_token: None,
-    };
-    tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let relay_url = format!("ws://{relay_addr}");
-
-    // 3. Verify stranger pubkey is strictly rejected (zero memory/bandwidth abuse!)
+    // 1. Verify stranger pubkey is strictly rejected (zero memory/bandwidth abuse!)
     let stranger_kp = HostIdentityKeypair::generate().expect("stranger keygen");
     let stranger_res = connect_via_relay(
-        &relay_url,
+        &fx.relay_url,
         &stranger_kp.public_key_b64,
-        &pairing_secret,
+        &fx.pairing_secret,
         None,
     )
     .await;
@@ -79,20 +49,8 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
         "unlisted public key must be rejected by Relay allowlist"
     );
 
-    // 4. Start embedded Daemon connected outbound to the Relay
-    let (_daemon_addr, runtime) = spawn_embedded_daemon(temp_home.clone(), Some(relay_url.clone()))
-        .await
-        .expect("spawn daemon");
-
-    // Wait briefly for outbound registration on Relay
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    // 5. Build pairing QR URI with an unreachable LAN IP so Happy-Eyeballs falls back to E2EE Relay!
-    let offer = runtime
-        .build_pairing_offer(vec!["ws://127.0.0.1:1/ws".into()], Some(relay_url.clone()))
-        .expect("pairing offer");
-    let qr_uri = offer.to_qr_uri().expect("qr uri");
-
+    // 2. Build pairing QR URI with an unreachable LAN IP so Happy-Eyeballs falls back to E2EE Relay!
+    let qr_uri = fx.relay_only_qr_uri();
     let fleet = MultiHostFleet::open_in_memory().expect("fleet");
     let profile = fleet.import_pairing_uri(&qr_uri).expect("import qr");
     let session = fleet
@@ -101,7 +59,7 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
         .expect("connect e2ee");
     assert_eq!(session.mode, HostConnectionState::OnlineRelay);
 
-    // 6. Test Workspace + Git Status over Noise NK E2EE + Zstd
+    // 3. Test Workspace + Git Status over Noise NK E2EE + Zstd
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -109,37 +67,14 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
         .to_string_lossy()
         .to_string();
 
-    let ws_req = Uuid::new_v4();
-    let ws_resp = session
-        .request(
-            WireMessage::CreateWorkspace {
-                request_id: ws_req,
-                source_cwd: repo_root.clone(),
-                title: Some("Orbit Repo".into()),
-                worktree_branch: None,
-                base_ref: None,
-                isolation: orbit_protocol::WorkspaceIsolation::Local,
-                worktree_mode: orbit_protocol::WorktreeCreateMode::BranchOff,
-                pr_number: None,
-                parent_workspace_id: None,
-                background: false,
-                idempotency_key: None,
-                is_curated: None,
-                mission_goal: None,
-                project_root: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::WorkspaceCreated { request_id, .. } if *request_id == ws_req),
-        )
-        .await
-        .expect("create workspace over e2ee");
-
-    match ws_resp {
-        WireMessage::WorkspaceCreated { workspace, .. } => {
-            assert_eq!(workspace.title, "Orbit Repo");
-        }
-        other => panic!("unexpected workspace response: {other:?}"),
-    }
+    let workspace = create_workspace_rpc_result(
+        &session,
+        default_create_workspace_request(repo_root.clone(), Some("Orbit Repo".into())),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("create workspace over e2ee");
+    assert_eq!(workspace.title, "Orbit Repo");
 
     // Verify local mobile SQLite replica automatically cached the workspace!
     let cached_ws = fleet
@@ -160,14 +95,12 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
         )
         .await
         .expect("git status over e2ee");
-
-    if let WireMessage::GitStatusResponse { status, .. } = git_resp {
-        assert!(status.is_git_repo);
-    } else {
+    let WireMessage::GitStatusResponse { status, .. } = git_resp else {
         panic!("expected GitStatusResponse");
-    }
+    };
+    assert!(status.is_git_repo);
 
-    // 7. Test Detached PTY Terminal creation & binary I/O over Noise NK E2EE!
+    // 4. Test Detached PTY Terminal creation & binary I/O over Noise NK E2EE!
     let mut term_events = session.subscribe();
     let term_req = Uuid::new_v4();
     let term_resp = session
@@ -185,11 +118,10 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
         )
         .await
         .expect("create detached PTY over e2ee");
-
-    let (term_id, slot) = match term_resp {
-        WireMessage::TerminalAttached { terminal, slot, .. } => (terminal.terminal_id, slot),
-        other => panic!("unexpected terminal response: {other:?}"),
+    let WireMessage::TerminalAttached { terminal, slot, .. } = term_resp else {
+        panic!("unexpected terminal response: {term_resp:?}");
     };
+    let term_id = terminal.terminal_id;
 
     let pty_cmd: Vec<u8> = if cfg!(windows) {
         b"echo ORBIT_E2EE_PTY_OK\r\n".to_vec()
@@ -261,8 +193,6 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
         collected
     );
     kill_res.expect("kill terminal");
-
-    let _ = std::fs::remove_dir_all(&temp_home);
 }
 
 #[derive(Clone)]
@@ -338,14 +268,7 @@ impl Handler for MockRelaySshHandler {
 
 #[tokio::test]
 async fn ssh_tunneled_e2ee_relay_integration() {
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home = base_tmp.join(format!("orb_ssh_e2e_{short_id}"));
-    std::fs::create_dir_all(&temp_home).expect("mkdir");
+    let temp_home = new_temp_dir("ssh_e2e");
 
     let pre_rt = orbit_daemon::DaemonRuntime::bootstrap(&temp_home)
         .await
@@ -355,23 +278,8 @@ async fn ssh_tunneled_e2ee_relay_integration() {
     drop(pre_rt);
 
     // 1. Start localhost-only orbit-relay
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
-
-    let mut allow_set = HashSet::new();
-    allow_set.insert(allowed_pubkey.clone());
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(allow_set),
-        fleet_token: None,
-    };
-    tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (_relay_url, relay_addr, relay_handle) =
+        start_allowlisted_relay_with_addr(std::slice::from_ref(&allowed_pubkey)).await;
 
     // 2. Start in-process mock SSH server permitting direct-tcpip only to 127.0.0.1:<relay_port>
     let host_priv = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).expect("host key");
@@ -446,7 +354,7 @@ async fn ssh_tunneled_e2ee_relay_integration() {
 
     // 5. Start embedded Daemon connected outbound over ssh+relay://
     let (_daemon_addr, runtime) =
-        spawn_embedded_daemon(temp_home.clone(), Some(ssh_relay_uri.clone()))
+        spawn_embedded_daemon(temp_home.to_path_buf(), Some(ssh_relay_uri.clone()))
             .await
             .expect("spawn daemon");
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -466,93 +374,36 @@ async fn ssh_tunneled_e2ee_relay_integration() {
     assert_eq!(session.mode, HostConnectionState::OnlineRelay);
 
     // 7. Execute a real RPC over SSH -> Relay -> Noise NK E2EE -> Daemon
-    let req_id = Uuid::new_v4();
-    let resp = session
-        .request(
-            WireMessage::ListAgents {
-                request_id: req_id,
-                workspace_id: None,
-                include_archived: false,
-                include_background: false,
-                parent_agent_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::AgentsSnapshot { request_id, .. } if *request_id == req_id),
-        )
-        .await
-        .expect("list agents over ssh+relay");
-    assert!(matches!(resp, WireMessage::AgentsSnapshot { .. }));
-
-    let _ = std::fs::remove_dir_all(&temp_home);
+    let _ = list_agents_rpc(&session, false, false).await;
+    relay_handle.abort();
 }
 
 #[tokio::test]
 async fn e2ee_relay_chunked_attachment_staging_integration() {
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home = base_tmp.join(format!("orb_att_e2e_{short_id}"));
-    std::fs::create_dir_all(&temp_home).expect("mkdir");
+    let temp_home = new_temp_dir("att_e2e");
+    let fx = start_relay_with_daemon(&temp_home, &[]).await;
 
-    let pre_rt = orbit_daemon::DaemonRuntime::bootstrap(&temp_home)
-        .await
-        .expect("bootstrap");
-    let allowed_pubkey = pre_rt.keypair.public_key_b64.clone();
-    drop(pre_rt);
-
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
-
-    let mut allow_set = HashSet::new();
-    allow_set.insert(allowed_pubkey.clone());
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(allow_set),
-        fleet_token: None,
-    };
-    tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let relay_url = format!("ws://{relay_addr}");
-    let (_daemon_addr, runtime) = spawn_embedded_daemon(temp_home.clone(), Some(relay_url.clone()))
-        .await
-        .expect("spawn daemon");
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    let offer = runtime
-        .build_pairing_offer(vec!["ws://127.0.0.1:1/ws".into()], Some(relay_url))
-        .expect("pairing offer");
-    let qr_uri = offer.to_qr_uri().expect("qr uri");
-    let host_id = offer.host_id.clone();
+    let qr_uri = fx.relay_only_qr_uri();
+    let host_id = fx.runtime.host_info.host_id.clone();
 
     let core = OrbitAppCore::open_in_memory().expect("open core");
     core.pair_host(&qr_uri).expect("pair host");
 
-    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    let mut connected_online = false;
-    while tokio::time::Instant::now() < connect_deadline {
-        if let Some(card) = core
-            .fleet_overview()
-            .hosts
-            .into_iter()
-            .find(|h| h.host_id == host_id)
-            && card.connection_state == HostConnectionState::OnlineRelay
-            && card.daemon_version.is_some()
-        {
-            connected_online = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-    assert!(connected_online, "core should connect via E2EE relay");
+    assert_wait_sync(
+        Duration::from_secs(6),
+        || {
+            core.fleet_overview()
+                .hosts
+                .into_iter()
+                .find(|h| h.host_id == host_id)
+                .is_some_and(|c| {
+                    c.connection_state == HostConnectionState::OnlineRelay
+                        && c.daemon_version.is_some()
+                })
+        },
+        "core should connect via E2EE relay",
+    )
+    .await;
 
     // 1. Single-chunk PNG upload
     let png_bytes = b"\x89PNG\r\n\x1a\ne2ee-relay-png-test".to_vec();
@@ -598,8 +449,7 @@ async fn e2ee_relay_chunked_attachment_staging_integration() {
         .expect_err("removed host must fail");
     assert!(missing_err.contains("not found"));
 
-    let _ = tokio::task::spawn_blocking(move || drop(core)).await;
-    let _ = std::fs::remove_dir_all(&temp_home);
+    drop_core(core).await;
 }
 
 #[tokio::test]
@@ -607,49 +457,14 @@ async fn e2e_relay_pop_blocks_daemon_hijack_while_legitimate_client_succeeds() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as TungMsg;
 
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home = base_tmp.join(format!("orb_pop_e2e_{short_id}"));
-    std::fs::create_dir_all(&temp_home).expect("mkdir");
-
-    let pre_rt = orbit_daemon::DaemonRuntime::bootstrap(&temp_home)
-        .await
-        .expect("bootstrap");
-    let allowed_pubkey = pre_rt.keypair.public_key_b64.clone();
-    let pairing_secret = pre_rt.pairing_secret.clone();
-    drop(pre_rt);
-
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
-
-    let mut allow_set = HashSet::new();
-    allow_set.insert(allowed_pubkey.clone());
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(allow_set),
-        fleet_token: None,
-    };
-    let relay_handle = tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let relay_url = format!("ws://{relay_addr}");
-    let (_daemon_addr, _runtime) =
-        spawn_embedded_daemon(temp_home.clone(), Some(relay_url.clone()))
-            .await
-            .expect("spawn daemon");
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    let temp_home = new_temp_dir("pop_e2e");
+    let fx = start_relay_with_daemon(&temp_home, &[]).await;
 
     // Attacker knows the allowlisted pubkey and tries to hijack /v1/daemon/control with forged PoP bytes
-    let hijack_url = format!("{relay_url}/v1/daemon/control?pubkey={allowed_pubkey}");
+    let hijack_url = format!(
+        "{}/v1/daemon/control?pubkey={}",
+        fx.relay_url, fx.pubkey_b64
+    );
     let (mut attacker_ws, _) = tokio_tungstenite::connect_async(&hijack_url)
         .await
         .expect("attacker ws upgrade");
@@ -677,28 +492,10 @@ async fn e2e_relay_pop_blocks_daemon_hijack_while_legitimate_client_succeeds() {
     );
 
     // Legitimate E2EE client still reaches the real daemon unimpeded!
-    let session = connect_via_relay(&relay_url, &allowed_pubkey, &pairing_secret, None)
+    let session = connect_via_relay(&fx.relay_url, &fx.pubkey_b64, &fx.pairing_secret, None)
         .await
         .expect("legitimate client must connect after failed hijack");
-    let req_id = Uuid::new_v4();
-    let resp = session
-        .request(
-            WireMessage::ListAgents {
-                request_id: req_id,
-                workspace_id: None,
-                include_archived: false,
-                include_background: false,
-                parent_agent_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::AgentsSnapshot { request_id, .. } if *request_id == req_id),
-        )
-        .await
-        .expect("list agents over E2EE relay after hijack attempt");
-    assert!(matches!(resp, WireMessage::AgentsSnapshot { .. }));
-
-    relay_handle.abort();
-    let _ = std::fs::remove_dir_all(&temp_home);
+    let _ = list_agents_rpc(&session, false, false).await;
 }
 
 #[cfg(unix)]
@@ -708,13 +505,7 @@ async fn detached_orbit_shim_isolates_process_group_hides_argv_secrets_and_survi
     use std::os::unix::fs::PermissionsExt;
 
     let orbit_exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_orbit"));
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home = base_tmp.join(format!("orb_sh_{short_id}"));
+    let temp_home = new_temp_dir("sh");
     let shims_dir = temp_home.join("shims");
     let sock_path = shims_dir.join("cat.sock");
 
@@ -732,7 +523,7 @@ async fn detached_orbit_shim_isolates_process_group_hides_argv_secrets_and_survi
         mode: orbit_shim::ShimMode::Stdio,
         program: "/bin/cat".into(),
         args: vec![],
-        cwd: base_tmp.clone(),
+        cwd: base_tmp_dir(),
         env,
         cleanup_paths: vec![cleanup_file.clone()],
     };
@@ -842,8 +633,6 @@ async fn detached_orbit_shim_isolates_process_group_hides_argv_secrets_and_survi
         other => panic!("unexpected frame 2: {other:?}"),
     }
 
-    // Confirm PID sidecar still belongs to the exact same shim PID and cleanup file is still
-    // intact while the child process is running across reconnect.
     let pid_raw_after =
         std::fs::read_to_string(orbit_shim::pid_file_path(&sock_path)).expect("read pid after");
     let pid_json_after: serde_json::Value =
@@ -865,55 +654,15 @@ async fn detached_orbit_shim_isolates_process_group_hides_argv_secrets_and_survi
         !cleanup_file.exists(),
         "shim must unlink cleanup_paths right after its child exits (even after reconnect)"
     );
-    let _ = std::fs::remove_dir_all(&temp_home);
 }
 
 #[tokio::test]
 async fn e2e_relay_e2ee_rejects_wrong_and_empty_pairing_secret() {
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home = base_tmp.join(format!("orb_e2ee_auth_{short_id}"));
-    std::fs::create_dir_all(&temp_home).expect("mkdir");
-
-    let pre_rt = orbit_daemon::DaemonRuntime::bootstrap(&temp_home)
-        .await
-        .expect("bootstrap");
-    let allowed_pubkey = pre_rt.keypair.public_key_b64.clone();
-    let real_secret = pre_rt.pairing_secret.clone();
-    let host_id = pre_rt.host_info.host_id.clone();
-    drop(pre_rt);
-
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
-
-    let mut allow_set = HashSet::new();
-    allow_set.insert(allowed_pubkey.clone());
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(allow_set),
-        fleet_token: None,
-    };
-    let relay_handle = tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let relay_url = format!("ws://{relay_addr}");
-    let (_daemon_addr, _runtime) =
-        spawn_embedded_daemon(temp_home.clone(), Some(relay_url.clone()))
-            .await
-            .expect("spawn daemon");
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    let temp_home = new_temp_dir("e2ee_auth");
+    let fx = start_relay_with_daemon(&temp_home, &[]).await;
 
     // 1. Empty pairing_secret fails closed before handshake (even against an unreachable relay URL)
-    let empty_err = connect_via_relay("ws://127.0.0.1:1", &allowed_pubkey, "", None)
+    let empty_err = connect_via_relay("ws://127.0.0.1:1", &fx.pubkey_b64, "", None)
         .await
         .err()
         .expect("empty pairing_secret must fail closed before handshake");
@@ -924,8 +673,8 @@ async fn e2e_relay_e2ee_rejects_wrong_and_empty_pairing_secret() {
 
     // 2. Wrong pairing_secret over live Relay E2EE fails authentication cleanly
     let wrong_secret = orbit_crypto::generate_pairing_secret();
-    assert_ne!(wrong_secret, real_secret);
-    let wrong_err = connect_via_relay(&relay_url, &allowed_pubkey, &wrong_secret, None)
+    assert_ne!(wrong_secret, fx.pairing_secret);
+    let wrong_err = connect_via_relay(&fx.relay_url, &fx.pubkey_b64, &wrong_secret, None)
         .await
         .err()
         .expect("wrong pairing_secret must be rejected over Relay E2EE");
@@ -935,22 +684,16 @@ async fn e2e_relay_e2ee_rejects_wrong_and_empty_pairing_secret() {
     );
 
     // 3. Auto route mode preserves Unauthorized when direct endpoint is unreachable and relay rejects auth
-    let bad_profile = SavedHostProfile {
-        host_id,
-        hostname: "relay-auth-host".into(),
-        custom_name: None,
-        ssh_alias: None,
-        route_mode: HostRouteMode::Auto,
-        remote_daemon_port: 1,
-        custom_direct_endpoint: None,
-        daemon_pubkey_b64: allowed_pubkey.clone(),
-        direct_endpoints: vec!["ws://127.0.0.1:1/ws".into()],
-        relay_url: Some(relay_url.clone()),
-        pairing_secret: wrong_secret,
-        pairing_secret_updated_at_ms: 0,
-        mesh_participate: true,
-        state: HostConnectionState::Disconnected,
-    };
+    let mut bad_profile = make_host_profile(
+        &fx.runtime.host_info.host_id,
+        "relay-auth-host",
+        &fx.pubkey_b64,
+        vec!["ws://127.0.0.1:1/ws".into()],
+        Some(fx.relay_url.clone()),
+        &wrong_secret,
+        HostRouteMode::Auto,
+    );
+    bad_profile.remote_daemon_port = 1;
     let smart_err = connect_smart(&bad_profile, None)
         .await
         .err()
@@ -961,99 +704,30 @@ async fn e2e_relay_e2ee_rejects_wrong_and_empty_pairing_secret() {
     );
 
     // 4. Legitimate pairing_secret succeeds and serves RPCs
-    let session = connect_via_relay(&relay_url, &allowed_pubkey, &real_secret, None)
+    let session = connect_via_relay(&fx.relay_url, &fx.pubkey_b64, &fx.pairing_secret, None)
         .await
         .expect("valid pairing_secret must connect over Relay E2EE");
-    let req_id = Uuid::new_v4();
-    let resp = session
-        .request(
-            WireMessage::ListAgents {
-                request_id: req_id,
-                workspace_id: None,
-                include_archived: false,
-                include_background: false,
-                parent_agent_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::AgentsSnapshot { request_id, .. } if *request_id == req_id),
-        )
-        .await
-        .expect("list agents with valid pairing_secret");
-    assert!(matches!(resp, WireMessage::AgentsSnapshot { .. }));
-
-    relay_handle.abort();
-    let _ = std::fs::remove_dir_all(&temp_home);
+    let _ = list_agents_rpc(&session, false, false).await;
 }
 
 #[tokio::test]
 async fn e2e_relay_e2ee_disconnects_on_pairing_secret_rotation() {
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home = base_tmp.join(format!("orb_e2ee_rot_{short_id}"));
-    std::fs::create_dir_all(&temp_home).expect("mkdir");
-
-    let pre_rt = orbit_daemon::DaemonRuntime::bootstrap(&temp_home)
-        .await
-        .expect("bootstrap");
-    let allowed_pubkey = pre_rt.keypair.public_key_b64.clone();
-    let old_secret = pre_rt.pairing_secret.clone();
-    drop(pre_rt);
-
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
-
-    let mut allow_set = HashSet::new();
-    allow_set.insert(allowed_pubkey.clone());
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(allow_set),
-        fleet_token: None,
-    };
-    let relay_handle = tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let relay_url = format!("ws://{relay_addr}");
-    let (_daemon_addr, runtime) = spawn_embedded_daemon(temp_home.clone(), Some(relay_url.clone()))
-        .await
-        .expect("spawn daemon");
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    let temp_home = new_temp_dir("e2ee_rot");
+    let fx = start_relay_with_daemon(&temp_home, &[]).await;
 
     // 1. Connect over Relay E2EE with the initial pairing_secret and verify live RPC
-    let session = connect_via_relay(&relay_url, &allowed_pubkey, &old_secret, None)
+    let session = connect_via_relay(&fx.relay_url, &fx.pubkey_b64, &fx.pairing_secret, None)
         .await
         .expect("initial relay E2EE connection");
     let mut events = session.subscribe();
-    let req1 = Uuid::new_v4();
-    let resp1 = session
-        .request(
-            WireMessage::ListAgents {
-                request_id: req1,
-                workspace_id: None,
-                include_archived: false,
-                include_background: false,
-                parent_agent_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::AgentsSnapshot { request_id, .. } if *request_id == req1),
-        )
-        .await
-        .expect("initial RPC over relay E2EE");
-    assert!(matches!(resp1, WireMessage::AgentsSnapshot { .. }));
+    let _ = list_agents_rpc(&session, false, false).await;
 
     // 2. Rotate pairing_secret: active Relay E2EE session MUST disconnect promptly
-    let rotated_secret = runtime
+    let rotated_secret = fx
+        .runtime
         .rotate_pairing_secret()
         .expect("rotate pairing_secret");
-    assert_ne!(rotated_secret, old_secret);
+    assert_ne!(rotated_secret, fx.pairing_secret);
 
     let disconnected = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -1071,7 +745,7 @@ async fn e2e_relay_e2ee_disconnects_on_pairing_secret_rotation() {
     );
 
     // 3. Reconnecting with the old secret fails with Unauthorized
-    let stale_err = connect_via_relay(&relay_url, &allowed_pubkey, &old_secret, None)
+    let stale_err = connect_via_relay(&fx.relay_url, &fx.pubkey_b64, &fx.pairing_secret, None)
         .await
         .err()
         .expect("old pairing_secret must fail after rotation");
@@ -1081,28 +755,10 @@ async fn e2e_relay_e2ee_disconnects_on_pairing_secret_rotation() {
     );
 
     // 4. Reconnecting with the rotated secret succeeds and completes an RPC
-    let fresh_session = connect_via_relay(&relay_url, &allowed_pubkey, &rotated_secret, None)
+    let fresh_session = connect_via_relay(&fx.relay_url, &fx.pubkey_b64, &rotated_secret, None)
         .await
         .expect("rotated pairing_secret must reconnect over Relay E2EE");
-    let req2 = Uuid::new_v4();
-    let resp2 = fresh_session
-        .request(
-            WireMessage::ListAgents {
-                request_id: req2,
-                workspace_id: None,
-                include_archived: false,
-                include_background: false,
-                parent_agent_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::AgentsSnapshot { request_id, .. } if *request_id == req2),
-        )
-        .await
-        .expect("RPC over rotated relay E2EE session");
-    assert!(matches!(resp2, WireMessage::AgentsSnapshot { .. }));
-
-    relay_handle.abort();
-    let _ = std::fs::remove_dir_all(&temp_home);
+    let _ = list_agents_rpc(&fresh_session, false, false).await;
 }
 
 #[tokio::test]
@@ -1111,53 +767,14 @@ async fn e2e_relay_e2ee_replayed_msg1_rejected_before_session_start() {
     use orbit_crypto::{CLIENT_E2EE_MSG_LEN, ClientHandshake, decode_key_32};
     use tokio_tungstenite::tungstenite::{Message as TungMsg, protocol::frame::coding::CloseCode};
 
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home = base_tmp.join(format!("orb_e2ee_replay_{short_id}"));
-    std::fs::create_dir_all(&temp_home).expect("mkdir");
-
-    let pre_rt = orbit_daemon::DaemonRuntime::bootstrap(&temp_home)
-        .await
-        .expect("bootstrap");
-    let allowed_pubkey = pre_rt.keypair.public_key_b64.clone();
-    let pubkey_bytes = decode_key_32(&allowed_pubkey).expect("decode pubkey");
-    let pairing_secret = pre_rt.pairing_secret.clone();
-    drop(pre_rt);
-
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
-
-    let mut allow_set = HashSet::new();
-    allow_set.insert(allowed_pubkey.clone());
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(allow_set),
-        fleet_token: None,
-    };
-    let relay_handle = tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let relay_url = format!("ws://{relay_addr}");
-    let (_daemon_addr, _runtime) =
-        spawn_embedded_daemon(temp_home.clone(), Some(relay_url.clone()))
-            .await
-            .expect("spawn daemon");
-    tokio::time::sleep(Duration::from_millis(180)).await;
-
-    let client_ws_url = format!("{relay_url}/v1/client/{allowed_pubkey}");
+    let temp_home = new_temp_dir("e2ee_replay");
+    let fx = start_relay_with_daemon(&temp_home, &[]).await;
+    let pubkey_bytes = decode_key_32(&fx.pubkey_b64).expect("decode pubkey");
+    let client_ws_url = format!("{}/v1/client/{}", fx.relay_url, fx.pubkey_b64);
 
     // 1. Legitimate raw E2EE session: capture `msg1` and the first encrypted `Hello` ciphertext.
     let (client_hs, captured_msg1) =
-        ClientHandshake::new(&pubkey_bytes, &pairing_secret).expect("client init");
+        ClientHandshake::new(&pubkey_bytes, &fx.pairing_secret).expect("client init");
     let (mut legit_ws, _) = tokio_tungstenite::connect_async(&client_ws_url)
         .await
         .expect("connect legit");
@@ -1195,7 +812,6 @@ async fn e2e_relay_e2ee_replayed_msg1_rejected_before_session_start() {
         .await
         .expect("send hello");
 
-    // Verify legitimate client receives encrypted Welcome after sending first record.
     let welcome_ct = match tokio::time::timeout(Duration::from_secs(5), legit_ws.next())
         .await
         .expect("welcome timeout")
@@ -1211,9 +827,7 @@ async fn e2e_relay_e2ee_replayed_msg1_rejected_before_session_start() {
     assert!(matches!(welcome, WireMessage::Welcome { .. }));
     let _ = legit_ws.close(None).await;
 
-    // 2. Untrusted relay / attacker replays `captured_msg1`, receives fresh `msg2_replay`,
-    //    and replays `captured_hello_ct` without possessing the client's ephemeral private key.
-    //    Daemon MUST reject and close with Policy (1008) before starting a session or sending Welcome.
+    // 2. Untrusted relay / attacker replays `captured_msg1` and `captured_hello_ct`.
     let (mut replay_ws, _) = tokio_tungstenite::connect_async(&client_ws_url)
         .await
         .expect("connect attacker");
@@ -1246,103 +860,62 @@ async fn e2e_relay_e2ee_replayed_msg1_rejected_before_session_start() {
         ) || matches!(reply, None | Some(Ok(TungMsg::Close(None))) | Some(Err(_))),
         "replayed msg1 + ciphertext must be closed with Policy without sending Welcome, got {reply:?}"
     );
-
-    relay_handle.abort();
-    let _ = std::fs::remove_dir_all(&temp_home);
 }
 
 #[tokio::test]
 async fn e2e_peer_bridge_connects_lan_isolated_host_with_full_e2ee() {
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home_a = base_tmp.join(format!("orb_pb_a_{short_id}"));
-    let temp_home_x = base_tmp.join(format!("orb_pb_x_{short_id}"));
-    std::fs::create_dir_all(&temp_home_a).expect("mkdir bridge A");
-    std::fs::create_dir_all(&temp_home_x).expect("mkdir isolated X");
+    let temp_home_a = new_temp_dir("pb_a");
+    let temp_home_x = new_temp_dir("pb_x");
 
-    // 1. Start Private Relay with empty static allowlist and dynamic fleet_token admission only.
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay probe");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
+    let (relay_url_with_token, relay_addr, relay_handle) =
+        start_fleet_token_relay("fl_e2e_bridge_secret_token_999").await;
 
-    let fleet_token = "fl_e2e_bridge_secret_token_999".to_string();
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(HashSet::new()),
-        fleet_token: Some(fleet_token.clone()),
-    };
-    let relay_handle = tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let relay_url_with_token = format!("ws://{relay_addr}?ft={fleet_token}");
-
-    // 2. Start Isolated Daemon X with NO relay (unreachable from public internet / Relay).
-    let (daemon_x_addr, rt_x) = spawn_embedded_daemon(temp_home_x.clone(), None)
+    // 1. Start Isolated Daemon X with NO relay (unreachable from public internet / Relay).
+    let (daemon_x_addr, rt_x) = spawn_embedded_daemon(temp_home_x.to_path_buf(), None)
         .await
         .expect("spawn isolated daemon X");
-    let x_direct_ep = format!("ws://{daemon_x_addr}/ws");
-    let x_offer = rt_x
-        .build_pairing_offer(vec![x_direct_ep], None)
-        .expect("build pairing offer X");
-    let x_qr_uri = x_offer.to_qr_uri().expect("qr uri X");
+    let x_qr_uri = direct_pairing_uri(&rt_x, daemon_x_addr, None);
 
-    // 3. Start Bridge Daemon A connected to Relay exclusively via fleet_token.
-    let (_daemon_a_addr, rt_a) =
-        spawn_embedded_daemon(temp_home_a.clone(), Some(relay_url_with_token.clone()))
-            .await
-            .expect("spawn bridge daemon A");
+    // 2. Start Bridge Daemon A connected to Relay exclusively via fleet_token.
+    let (_daemon_a_addr, rt_a) = spawn_embedded_daemon(
+        temp_home_a.to_path_buf(),
+        Some(relay_url_with_token.clone()),
+    )
+    .await
+    .expect("spawn bridge daemon A");
 
     // Wrong / missing fleet_token must be rejected even if daemon pubkey is known.
-    assert!(
-        connect_via_relay(
-            &format!("ws://{relay_addr}?ft=wrong-token"),
-            &rt_a.keypair.public_key_b64,
-            &rt_a.pairing_secret,
-            None,
-        )
-        .await
-        .is_err(),
-        "invalid fleet_token must be rejected by relay"
-    );
-    assert!(
-        connect_via_relay(
-            &format!("ws://{relay_addr}"),
-            &rt_a.keypair.public_key_b64,
-            &rt_a.pairing_secret,
-            None,
-        )
-        .await
-        .is_err(),
-        "missing fleet_token with empty allowlist must be rejected by relay"
-    );
-
-    // Connect client to Bridge Daemon A over Relay (poll briefly until Noise_NK PoP completes).
-    let mut bridge_session = None;
-    for _ in 0..30 {
-        if let Ok(sess) = connect_via_relay(
-            &relay_url_with_token,
-            &rt_a.keypair.public_key_b64,
-            &rt_a.pairing_secret,
-            None,
-        )
-        .await
-        {
-            bridge_session = Some(sess);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    for (url, msg) in [
+        (
+            format!("ws://{relay_addr}?ft=wrong-token"),
+            "invalid fleet_token must be rejected by relay",
+        ),
+        (
+            format!("ws://{relay_addr}"),
+            "missing fleet_token with empty allowlist must be rejected by relay",
+        ),
+    ] {
+        assert!(
+            connect_via_relay(
+                &url,
+                &rt_a.keypair.public_key_b64,
+                &rt_a.pairing_secret,
+                None,
+            )
+            .await
+            .is_err(),
+            "{msg}"
+        );
     }
-    let bridge_session = bridge_session.expect("connect to bridge daemon A with valid fleet_token");
 
-    // 4. Register Isolated Daemon X as a Connected Host on Bridge Daemon A.
+    let bridge_session = connect_via_relay_retry(
+        &relay_url_with_token,
+        &rt_a.keypair.public_key_b64,
+        &rt_a.pairing_secret,
+    )
+    .await;
+
+    // 3. Register Isolated Daemon X as a Connected Host on Bridge Daemon A.
     let add_req = Uuid::new_v4();
     let added = bridge_session
         .request(
@@ -1362,10 +935,10 @@ async fn e2e_peer_bridge_connects_lan_isolated_host_with_full_e2ee() {
         .expect("register isolated daemon X on bridge daemon A");
     assert!(matches!(added, WireMessage::ConnectedHostAdded { .. }));
 
-    // 5. Tunnel client -> Relay -> Bridge Daemon A -> Isolated Daemon X (/ws/e2ee) with Noise_NKpsk0.
+    // 4. Tunnel client -> Relay -> Bridge Daemon A -> Isolated Daemon X (/ws/e2ee) with Noise_NKpsk0.
     let tunneled_x = orbit_client_core::connect_via_peer_bridge(
         &bridge_session,
-        &x_offer.host_id,
+        &rt_x.host_info.host_id,
         &rt_x.keypair.public_key_b64,
         &rt_x.pairing_secret,
         None,
@@ -1383,21 +956,21 @@ async fn e2e_peer_bridge_connects_lan_isolated_host_with_full_e2ee() {
         .expect("encrypted Ping/Pong across Peer-Bridge must succeed");
     assert!(matches!(pong, WireMessage::Pong { ts_ms: 987_654_321 }));
 
-    // 6. Wrong pairing_secret through Peer-Bridge must still be rejected by Daemon X.
-    let bad_psk_res = orbit_client_core::connect_via_peer_bridge(
-        &bridge_session,
-        &x_offer.host_id,
-        &rt_x.keypair.public_key_b64,
-        "wrong-secret-00000000000000000000",
-        None,
-    )
-    .await;
+    // 5. Wrong pairing_secret through Peer-Bridge must still be rejected by Daemon X.
     assert!(
-        bad_psk_res.is_err(),
+        orbit_client_core::connect_via_peer_bridge(
+            &bridge_session,
+            &rt_x.host_info.host_id,
+            &rt_x.keypair.public_key_b64,
+            "wrong-secret-00000000000000000000",
+            None,
+        )
+        .await
+        .is_err(),
         "Daemon X must reject wrong pairing_secret even through trusted Peer-Bridge"
     );
 
-    // 7. SSRF guard: unregistered target_host_id on Bridge Daemon A must fail closed.
+    // 6. SSRF guard: unregistered target_host_id on Bridge Daemon A must fail closed.
     let ssrf_req = Uuid::new_v4();
     let ssrf_resp = bridge_session
         .request(
@@ -1416,90 +989,42 @@ async fn e2e_peer_bridge_connects_lan_isolated_host_with_full_e2ee() {
         other => panic!("expected peer_bridge_not_found RpcError, got {other:?}"),
     }
 
-    drop(tunneled_x);
-    drop(bridge_session);
-    drop(rt_a);
-    drop(rt_x);
+    drop((tunneled_x, bridge_session, rt_a, rt_x));
     relay_handle.abort();
-    let _ = std::fs::remove_dir_all(&temp_home_a);
-    let _ = std::fs::remove_dir_all(&temp_home_x);
 }
 
 #[tokio::test]
 async fn peer_bridge_and_mesh_converge_rapidly_with_blackhole_and_tun_endpoints() {
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home_a = base_tmp.join(format!("orb_pbbh_a_{short_id}"));
-    let temp_home_b = base_tmp.join(format!("orb_pbbh_b_{short_id}"));
-    std::fs::create_dir_all(&temp_home_a).expect("mkdir bridge A");
-    std::fs::create_dir_all(&temp_home_b).expect("mkdir target B");
+    let temp_home_a = new_temp_dir("pbbh_a");
+    let temp_home_b = new_temp_dir("pbbh_b");
 
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay probe");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
-
-    let fleet_token = "fl_e2e_bh_bridge_token_888".to_string();
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(HashSet::new()),
-        fleet_token: Some(fleet_token.clone()),
-    };
-    let relay_handle = tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let relay_url = format!("ws://{relay_addr}?ft={fleet_token}");
+    let (relay_url, _relay_addr, relay_handle) =
+        start_fleet_token_relay("fl_e2e_bh_bridge_token_888").await;
 
     let (_daemon_a_addr, rt_a) =
-        spawn_embedded_daemon(temp_home_a.clone(), Some(relay_url.clone()))
+        spawn_embedded_daemon(temp_home_a.to_path_buf(), Some(relay_url.clone()))
             .await
             .expect("spawn bridge daemon A");
     let (_daemon_b_addr, rt_b) =
-        spawn_embedded_daemon(temp_home_b.clone(), Some(relay_url.clone()))
+        spawn_embedded_daemon(temp_home_b.to_path_buf(), Some(relay_url.clone()))
             .await
             .expect("spawn target daemon B");
 
     // Ensure both daemons have completed Relay PoP registration before timing fallback.
-    let mut bridge_session = None;
-    for _ in 0..40 {
-        if let Ok(sess) = connect_via_relay(
-            &relay_url,
-            &rt_a.keypair.public_key_b64,
-            &rt_a.pairing_secret,
-            None,
-        )
-        .await
-        {
-            bridge_session = Some(sess);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let bridge_session = bridge_session.expect("connect to bridge daemon A over relay");
-
-    let mut target_ready = false;
-    for _ in 0..40 {
-        if let Ok(sess) = connect_via_relay(
+    let bridge_session = connect_via_relay_retry(
+        &relay_url,
+        &rt_a.keypair.public_key_b64,
+        &rt_a.pairing_secret,
+    )
+    .await;
+    drop(
+        connect_via_relay_retry(
             &relay_url,
             &rt_b.keypair.public_key_b64,
             &rt_b.pairing_secret,
-            None,
         )
-        .await
-        {
-            drop(sess);
-            target_ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(target_ready, "target daemon B must register on Relay");
+        .await,
+    );
 
     // Spawn 5 local blackhole TCP listeners that accept TCP and never complete WebSocket upgrade.
     let mut blackhole_tasks = Vec::new();
@@ -1592,105 +1117,54 @@ async fn peer_bridge_and_mesh_converge_rapidly_with_blackhole_and_tun_endpoints(
     assert!(matches!(ws_snap, WireMessage::WorkspacesSnapshot { .. }));
 
     // 2. Daemon Mesh ConnectedHostsManager must also converge to Online via Relay in < 8s.
-    let mesh_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    let mut mesh_online = false;
-    while tokio::time::Instant::now() < mesh_deadline {
-        let req_id = Uuid::new_v4();
-        if let Ok(WireMessage::ConnectedHostsSnapshot { hosts, .. }) = bridge_session
-            .request(
-                WireMessage::ListConnectedHosts {
-                    request_id: req_id,
-                    mesh_id: Some("e2e-relay-mesh".into()),
-                },
-                Duration::from_secs(2),
-                |w| {
-                    matches!(
-                        w,
-                        WireMessage::ConnectedHostsSnapshot { request_id, .. } if *request_id == req_id
+    assert_wait(
+        Duration::from_secs(8),
+        || async {
+            let req_id = Uuid::new_v4();
+            matches!(
+                bridge_session
+                    .request(
+                        WireMessage::ListConnectedHosts {
+                            request_id: req_id,
+                            mesh_id: Some("e2e-relay-mesh".into()),
+                        },
+                        Duration::from_secs(2),
+                        |w| matches!(w, WireMessage::ConnectedHostsSnapshot { request_id, .. } if *request_id == req_id),
                     )
-                },
+                    .await,
+                Ok(WireMessage::ConnectedHostsSnapshot { hosts, .. })
+                    if hosts.iter().any(|h| {
+                        h.host_id.as_deref() == Some(b_host_id.as_str())
+                            && h.status == orbit_protocol::ConnectedHostStatus::Online
+                    })
             )
-            .await
-            && hosts.iter().any(|h| {
-                h.host_id.as_deref() == Some(b_host_id.as_str())
-                    && h.status == orbit_protocol::ConnectedHostStatus::Online
-            })
-        {
-            mesh_online = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        mesh_online,
-        "ConnectedHostsManager must converge target B to Online within 8s despite 5 blackhole + TUN endpoints"
-    );
+        },
+        "ConnectedHostsManager must converge target B to Online within 8s despite 5 blackhole + TUN endpoints",
+    )
+    .await;
 
-    drop(tunneled_b);
-    drop(bridge_session);
+    drop((tunneled_b, bridge_session));
     for t in blackhole_tasks {
         t.abort();
     }
-    drop(rt_a);
-    drop(rt_b);
+    drop((rt_a, rt_b));
     relay_handle.abort();
-    let _ = std::fs::remove_dir_all(&temp_home_a);
-    let _ = std::fs::remove_dir_all(&temp_home_b);
 }
 
 #[tokio::test]
 async fn app_core_full_chain_direct_relay_preemption_and_network_recovery() {
-    let base_tmp = if std::path::Path::new("/tmp").is_dir() {
-        std::path::PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    let temp_home = base_tmp.join(format!("orb_app_chain_{short_id}"));
-    std::fs::create_dir_all(&temp_home).expect("mkdir daemon home");
+    let temp_home = new_temp_dir("app_chain");
+    let (relay_url, _relay_addr, relay_handle) =
+        start_fleet_token_relay("fl_app_core_chain_token_777").await;
 
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay probe");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
-
-    let fleet_token = "fl_app_core_chain_token_777".to_string();
-    let relay_cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(HashSet::new()),
-        fleet_token: Some(fleet_token.clone()),
-    };
-    let relay_handle = tokio::spawn(async move {
-        let _ = run_relay(relay_cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let relay_url = format!("ws://{relay_addr}?ft={fleet_token}");
-
-    let (daemon_addr, rt) = spawn_embedded_daemon(temp_home.clone(), Some(relay_url.clone()))
+    let (daemon_addr, rt) = spawn_embedded_daemon(temp_home.to_path_buf(), Some(relay_url.clone()))
         .await
         .expect("spawn daemon");
     let daemon_ws = format!("ws://{daemon_addr}/ws");
     let host_id = rt.keypair.host_id().expect("host_id");
 
     // Ensure daemon has registered on Relay before timing OrbitAppCore convergence.
-    let mut ready = false;
-    for _ in 0..40 {
-        if let Ok(sess) = connect_via_relay(
-            &relay_url,
-            &rt.keypair.public_key_b64,
-            &rt.pairing_secret,
-            None,
-        )
-        .await
-        {
-            drop(sess);
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(ready, "daemon must register on Relay");
+    drop(connect_via_relay_retry(&relay_url, &rt.keypair.public_key_b64, &rt.pairing_secret).await);
 
     let bh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1744,16 +1218,12 @@ async fn app_core_full_chain_direct_relay_preemption_and_network_recovery() {
         let core_ref = Arc::clone(&core);
         let hid = host_id.clone();
         async move {
-            let deadline = tokio::time::Instant::now() + timeout;
-            while tokio::time::Instant::now() < deadline {
-                if let Some(d) = core_ref.host_detail(&hid)
-                    && d.host.connection_state == expected
-                {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-            false
+            wait_until_sync_poll(timeout, Duration::from_millis(40), || {
+                core_ref
+                    .host_detail(&hid)
+                    .is_some_and(|d| d.host.connection_state == expected)
+            })
+            .await
         }
     };
 
@@ -1779,7 +1249,6 @@ async fn app_core_full_chain_direct_relay_preemption_and_network_recovery() {
         "preemptive reconnect onto live Relay must reach OnlineRelay within 5s"
     );
 
-    // Welcome from loopback-only embedded daemon must leave remote client `direct_endpoints` empty (no 198.18.*, no 127.0.0.1).
     let detail_relay = core.host_detail(&host_id).expect("detail");
     assert!(
         detail_relay.host.direct_endpoints.is_empty(),
@@ -1813,7 +1282,7 @@ async fn app_core_full_chain_direct_relay_preemption_and_network_recovery() {
         "DirectOnly with live daemon endpoint must reach OnlineDirect within 5s"
     );
 
-    // 5. Switch to DirectOnly with closed endpoint (even though Relay is live) -> Disconnected (never falls back to Relay).
+    // 5. Switch to DirectOnly with closed endpoint (even though Relay is live) -> Disconnected.
     core.update_host_config(
         &host_id,
         None,
@@ -1830,10 +1299,9 @@ async fn app_core_full_chain_direct_relay_preemption_and_network_recovery() {
         "DirectOnly with unreachable endpoint must fail closed to Disconnected without Relay fallback"
     );
 
-    let _ = tokio::task::spawn_blocking(move || drop(core)).await;
+    drop_core(core).await;
     reject_task.abort();
     bh_task.abort();
     drop(rt);
     relay_handle.abort();
-    let _ = std::fs::remove_dir_all(&temp_home);
 }

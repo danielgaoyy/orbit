@@ -1,34 +1,30 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { PanelLeft, PanelRight } from "lucide-react";
 import { resyncAllAmbientAnimations } from "@/lib/animation-sync";
-import { AutomationsView } from "@/components/automations/automations-view";
-import { PersonalAgentSetupCard } from "@/components/personal-agent/personal-agent-setup-card";
-import { CommandPalette } from "@/components/command/command-palette";
-import {
-  DetachedTerminalWindow,
-  parseDetachedTerminalParams,
-} from "@/components/detached-terminal-window";
+import { parseDetachedTerminalParams } from "@/lib/detached-terminal-params";
 import { MarkdownThemeProvider } from "@/components/markdown-blocks";
-import { CopyCodeBlocksModal } from "@/components/modals/copy-code-blocks-modal";
-import { ExportTranscriptModal } from "@/components/modals/export-transcript-modal";
-import { GoalDialogs } from "@/components/composer/goal-dialogs";
-import { WorktreeHandoffModal } from "@/components/modals/worktree-handoff-modal";
-import { OnboardingGuide } from "@/components/onboarding/onboarding-guide";
-import { MediaPreviewModal } from "@/components/viewers/media-preview-modal";
 import { ConnectionStatusBanner } from "@/components/layout/connection-status-banner";
 import { TopBar } from "@/components/layout/top-bar";
 import { GlobalZoomHudHost } from "@/components/layout/zoom-hud";
-import { SettingsView } from "@/components/settings/settings-view";
-import { QuickOpenFileDialog } from "@/components/side-panel/quick-open-file-dialog";
 import {
   WorkspaceMotionProvider,
   useWorkspaceMotion,
 } from "@/components/layout/workspace-motion";
 import { WorkspaceSidePanel } from "@/components/side-panel/workspace-side-panel";
 import { FleetSidebar } from "@/components/sidebar/fleet-sidebar";
-import { RemoteFolderPickerDialog } from "@/components/sidebar/remote-folder-picker-dialog";
 import { StreamStage } from "@/components/stage/stream-stage";
 import { IconButton } from "@/components/ui/icon-button";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { TooltipProvider } from "@/components/ui/overlays";
 import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary";
 import { ResizeSash } from "@/components/ui/resize-sash";
@@ -48,14 +44,109 @@ import {
   orbitActions,
   useOrbitSelector,
 } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 
-function prefersReducedMotion(): boolean {
+const LazyDetachedTerminalWindow = lazy(() =>
+  import("@/components/detached-terminal-window").then((m) => ({
+    default: m.DetachedTerminalWindow,
+  })),
+);
+const LazySettingsView = lazy(() =>
+  import("@/components/settings/settings-view").then((m) => ({
+    default: m.SettingsView,
+  })),
+);
+const LazyAutomationsView = lazy(() =>
+  import("@/components/automations/automations-view").then((m) => ({
+    default: m.AutomationsView,
+  })),
+);
+const LazyPersonalAgentSetupCard = lazy(() =>
+  import("@/components/personal-agent/personal-agent-setup-card").then((m) => ({
+    default: m.PersonalAgentSetupCard,
+  })),
+);
+const LazyCommandPalette = lazy(() =>
+  import("@/components/command/command-palette").then((m) => ({
+    default: m.CommandPalette,
+  })),
+);
+const LazyQuickOpenFileDialog = lazy(() =>
+  import("@/components/side-panel/quick-open-file-dialog").then((m) => ({
+    default: m.QuickOpenFileDialog,
+  })),
+);
+const LazyRemoteFolderPickerDialog = lazy(() =>
+  import("@/components/sidebar/remote-folder-picker-dialog").then((m) => ({
+    default: m.RemoteFolderPickerDialog,
+  })),
+);
+const LazyExportTranscriptModal = lazy(() =>
+  import("@/components/modals/export-transcript-modal").then((m) => ({
+    default: m.ExportTranscriptModal,
+  })),
+);
+const LazyGoalDialogs = lazy(() =>
+  import("@/components/composer/goal-dialogs").then((m) => ({
+    default: m.GoalDialogs,
+  })),
+);
+const LazyCopyCodeBlocksModal = lazy(() =>
+  import("@/components/modals/copy-code-blocks-modal").then((m) => ({
+    default: m.CopyCodeBlocksModal,
+  })),
+);
+const LazyWorktreeHandoffModal = lazy(() =>
+  import("@/components/modals/worktree-handoff-modal").then((m) => ({
+    default: m.WorktreeHandoffModal,
+  })),
+);
+const LazyOnboardingGuide = lazy(() =>
+  import("@/components/onboarding/onboarding-guide").then((m) => ({
+    default: m.OnboardingGuide,
+  })),
+);
+const LazyMediaPreviewModal = lazy(() =>
+  import("@/components/viewers/media-preview-modal").then((m) => ({
+    default: m.MediaPreviewModal,
+  })),
+);
+
+function PanelChunkFallback() {
   return (
-    typeof window !== "undefined" &&
-    Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
+    <div className="flex h-full min-h-[120px] w-full items-center justify-center">
+      <OrbitSpinner size={16} />
+    </div>
   );
 }
+
+const LazyGlobalOverlaysHost = memo(function LazyGlobalOverlaysHost() {
+  const commandPaletteOpen = useOrbitSelector((s) => s.commandPaletteOpen);
+  const quickOpenFilesOpen = useOrbitSelector((s) => s.quickOpenFilesOpen);
+  const remoteFolderPickerOpen = useOrbitSelector((s) => s.remoteFolderPickerHostId !== null);
+  const exportDialogOpen = useOrbitSelector((s) => s.exportDialogTarget !== null);
+  const goalDialogsOpen = useOrbitSelector(
+    (s) => s.goalEditDialogTarget !== null || s.goalReplaceConfirmTarget !== null,
+  );
+  const copyCodeBlocksOpen = useOrbitSelector((s) => s.copyCodeBlocksTarget !== null);
+  const handoffDialogOpen = useOrbitSelector((s) => s.handoffDialogTarget !== null);
+  const onboardingOpen = useOrbitSelector((s) => s.onboardingOpen);
+  const mediaPreviewOpen = useOrbitSelector((s) => s.mediaPreviewTarget !== null);
+
+  return (
+    <Suspense fallback={null}>
+      {commandPaletteOpen && <LazyCommandPalette />}
+      {quickOpenFilesOpen && <LazyQuickOpenFileDialog />}
+      {remoteFolderPickerOpen && <LazyRemoteFolderPickerDialog />}
+      {exportDialogOpen && <LazyExportTranscriptModal />}
+      {goalDialogsOpen && <LazyGoalDialogs />}
+      {copyCodeBlocksOpen && <LazyCopyCodeBlocksModal />}
+      {handoffDialogOpen && <LazyWorktreeHandoffModal />}
+      {onboardingOpen && <LazyOnboardingGuide />}
+      {mediaPreviewOpen && <LazyMediaPreviewModal />}
+    </Suspense>
+  );
+});
 
 export default function App() {
   useEffect(() => installGlobalFileDropGuard(), []);
@@ -69,7 +160,9 @@ export default function App() {
   if (detachedTerminal) {
     return (
       <TooltipProvider>
-        <DetachedTerminalWindow {...detachedTerminal} />
+        <Suspense fallback={<PanelChunkFallback />}>
+          <LazyDetachedTerminalWindow {...detachedTerminal} />
+        </Suspense>
       </TooltipProvider>
     );
   }
@@ -297,7 +390,9 @@ function MainDesktopApp() {
             resetKey={activeView}
             className="fixed inset-0 z-40"
           >
-            <SettingsView closing={settingsClosing} />
+            <Suspense fallback={null}>
+              <LazySettingsView closing={settingsClosing} />
+            </Suspense>
           </PanelErrorBoundary>
         )}
 
@@ -306,16 +401,8 @@ function MainDesktopApp() {
           <WorkspaceShellLayout isSettingsOpen={settingsMounted} workspacePanel={workspacePanel} />
         </WorkspaceMotionProvider>
 
-        {/* Global Command Palette (`⌘K`), Quick Open File (`⌘P`), Export & Code Picker */}
-        <CommandPalette />
-        <QuickOpenFileDialog />
-        <RemoteFolderPickerDialog />
-        <ExportTranscriptModal />
-        <GoalDialogs />
-        <CopyCodeBlocksModal />
-        <WorktreeHandoffModal />
-        <OnboardingGuide />
-        <MediaPreviewModal />
+        {/* On-demand Command Palette (`⌘K`), Quick Open File (`⌘P`), Export & Code Picker */}
+        <LazyGlobalOverlaysHost />
 
         {/* Isolated Toast & Undo Host so ephemeral toasts never re-render Settings or Workspace */}
         <GlobalToastHost />
@@ -585,14 +672,18 @@ const WorkspaceShellLayout = memo(function WorkspaceShellLayout({
                 panelName="Automations"
                 resetKey={`${selectedHostId ?? ""}:${workspacePanel}`}
               >
-                <AutomationsView />
+                <Suspense fallback={<PanelChunkFallback />}>
+                  <LazyAutomationsView />
+                </Suspense>
               </PanelErrorBoundary>
             ) : workspacePanel === "overview" ? (
               <PanelErrorBoundary
                 panelName="Personal Agent"
                 resetKey={`${selectedHostId ?? ""}:${workspacePanel}`}
               >
-                <PersonalAgentSetupCard />
+                <Suspense fallback={<PanelChunkFallback />}>
+                  <LazyPersonalAgentSetupCard />
+                </Suspense>
               </PanelErrorBoundary>
             ) : (
               <PanelErrorBoundary

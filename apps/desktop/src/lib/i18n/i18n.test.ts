@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { before, describe, it } from "node:test";
 import {
   DEFAULT_LOCALE,
   LOCALES,
   MESSAGES,
+  ensureAllLocalesLoaded,
+  ensureLocaleLoaded,
   getI18nHandle,
   getLocale,
   interpolate,
+  isLocaleLoaded,
   resolveLocale,
   setLocale,
   t,
@@ -25,6 +28,19 @@ function extractPlaceholders(template: string): string[] {
 }
 
 describe("Orbit Desktop i18n", () => {
+  it("keeps en loaded synchronously and dynamically loads zh-CN and ja on demand", async () => {
+    assert.equal(isLocaleLoaded("en"), true);
+    const loaded = await ensureAllLocalesLoaded();
+    assert.equal(isLocaleLoaded("zh-CN"), true);
+    assert.equal(isLocaleLoaded("ja"), true);
+    assert.equal(loaded["zh-CN"]["settings.title"], "设置");
+    assert.equal((await ensureLocaleLoaded("ja"))["settings.title"], "設定");
+  });
+
+  before(async () => {
+    await ensureAllLocalesLoaded();
+  });
+
   it("defaults to restrained English and registers en, zh-CN, and ja", () => {
     assert.equal(DEFAULT_LOCALE, "en");
     assert.deepEqual(
@@ -43,7 +59,7 @@ describe("Orbit Desktop i18n", () => {
     assert.ok(canonicalKeys.length > 100, "expected a comprehensive UI message catalog");
 
     for (const meta of LOCALES) {
-      const dict = MESSAGES[meta.id];
+      const dict = MESSAGES[meta.id]!;
       const keys = Object.keys(dict).sort();
       assert.deepEqual(keys, canonicalKeys, `key mismatch in locale ${meta.id}`);
 
@@ -61,7 +77,7 @@ describe("Orbit Desktop i18n", () => {
     for (const key of canonicalKeys) {
       const expected = extractPlaceholders(en[key]);
       for (const meta of LOCALES) {
-        const actual = extractPlaceholders(MESSAGES[meta.id][key]);
+        const actual = extractPlaceholders(MESSAGES[meta.id]![key]);
         assert.deepEqual(
           actual,
           expected,
@@ -130,22 +146,22 @@ describe("Orbit Desktop i18n", () => {
         `en.${key} must use straight quotes/apostrophes`,
       );
       assert.doesNotMatch(
-        MESSAGES["zh-CN"][key],
+        MESSAGES["zh-CN"]![key],
         /[「」]/,
         `zh-CN.${key} must use Chinese quotes “…” instead of 「…」`,
       );
       assert.doesNotMatch(
-        MESSAGES["zh-CN"][key],
+        MESSAGES["zh-CN"]![key],
         / — /,
         `zh-CN.${key} must avoid spaced English em-dashes`,
       );
       assert.doesNotMatch(
-        MESSAGES.ja[key],
+        MESSAGES.ja![key],
         /～/,
         `ja.${key} must use wave dash 〜 instead of fullwidth tilde ～`,
       );
       assert.doesNotMatch(
-        MESSAGES.ja[key],
+        MESSAGES.ja![key],
         /プロバイダ(?!ー)/,
         `ja.${key} must consistently spell プロバイダー`,
       );
@@ -164,14 +180,14 @@ describe("Orbit Desktop i18n", () => {
     ];
     for (const [key, expected] of englishLabels) {
       for (const meta of LOCALES) {
-        assert.equal(MESSAGES[meta.id][key], expected, `${meta.id}.${key} must stay "${expected}"`);
+        assert.equal(MESSAGES[meta.id]![key], expected, `${meta.id}.${key} must stay "${expected}"`);
       }
     }
 
     // Regression: stage.forkedFrom must retain {title} for split-based bold rendering
     for (const meta of LOCALES) {
       assert.ok(
-        MESSAGES[meta.id]["stage.forkedFrom"].includes("{title}"),
+        MESSAGES[meta.id]!["stage.forkedFrom"].includes("{title}"),
         `${meta.id}.stage.forkedFrom must contain {title}`,
       );
     }

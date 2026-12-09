@@ -2,14 +2,6 @@ use super::core::OrbitHarmonyCore;
 use super::{MobileRpcTask, run_mobile_job};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
-mod tasks;
-use tasks::{
-    CloudSyncEnableManualPassphraseTask, CloudSyncImportDeviceLinkUriTask,
-    CloudSyncLoginWithTokenTask, CloudSyncNowTask, CloudSyncPollGithubDeviceFlowTask,
-    CloudSyncSetManualPassphraseModeTask, CloudSyncStartGithubDeviceFlowTask,
-    CloudSyncUnlockWithPassphraseTask, ListPushDevicesTask, RegisterPushDeviceTask,
-    UnregisterPushDeviceTask,
-};
 
 #[napi]
 impl OrbitHarmonyCore {
@@ -192,10 +184,9 @@ impl OrbitHarmonyCore {
     pub fn cloud_sync_start_github_device_flow_json(
         &self,
         client_id_override: Option<String>,
-    ) -> AsyncTask<CloudSyncStartGithubDeviceFlowTask> {
-        AsyncTask::new(CloudSyncStartGithubDeviceFlowTask {
-            facade: self.facade.clone(),
-            client_id_override,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cloud_sync_start_github_device_flow_json(client_id_override)
         })
     }
 
@@ -204,11 +195,9 @@ impl OrbitHarmonyCore {
         &self,
         device_code: String,
         client_id_override: Option<String>,
-    ) -> AsyncTask<CloudSyncPollGithubDeviceFlowTask> {
-        AsyncTask::new(CloudSyncPollGithubDeviceFlowTask {
-            facade: self.facade.clone(),
-            device_code,
-            client_id_override,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cloud_sync_poll_github_device_flow_json(&device_code, client_id_override)
         })
     }
 
@@ -216,10 +205,9 @@ impl OrbitHarmonyCore {
     pub fn cloud_sync_login_with_token_json(
         &self,
         token: String,
-    ) -> AsyncTask<CloudSyncLoginWithTokenTask> {
-        AsyncTask::new(CloudSyncLoginWithTokenTask {
-            facade: self.facade.clone(),
-            token,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cloud_sync_login_with_token_json(&token)
         })
     }
 
@@ -227,18 +215,15 @@ impl OrbitHarmonyCore {
     pub fn cloud_sync_unlock_with_passphrase_json(
         &self,
         passphrase: String,
-    ) -> AsyncTask<CloudSyncUnlockWithPassphraseTask> {
-        AsyncTask::new(CloudSyncUnlockWithPassphraseTask {
-            facade: self.facade.clone(),
-            passphrase,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cloud_sync_unlock_with_passphrase_json(&passphrase)
         })
     }
 
     #[napi]
-    pub fn cloud_sync_now_json(&self) -> AsyncTask<CloudSyncNowTask> {
-        AsyncTask::new(CloudSyncNowTask {
-            facade: self.facade.clone(),
-        })
+    pub fn cloud_sync_now_json(&self) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, |facade| facade.cloud_sync_now_json())
     }
 
     #[napi]
@@ -252,10 +237,9 @@ impl OrbitHarmonyCore {
     pub fn cloud_sync_import_device_link_uri_json(
         &self,
         uri: String,
-    ) -> AsyncTask<CloudSyncImportDeviceLinkUriTask> {
-        AsyncTask::new(CloudSyncImportDeviceLinkUriTask {
-            facade: self.facade.clone(),
-            uri,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cloud_sync_import_device_link_uri_json(&uri)
         })
     }
 
@@ -263,10 +247,9 @@ impl OrbitHarmonyCore {
     pub fn cloud_sync_enable_manual_passphrase_json(
         &self,
         passphrase: String,
-    ) -> AsyncTask<CloudSyncEnableManualPassphraseTask> {
-        AsyncTask::new(CloudSyncEnableManualPassphraseTask {
-            facade: self.facade.clone(),
-            passphrase,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cloud_sync_enable_manual_passphrase_json(&passphrase)
         })
     }
 
@@ -274,10 +257,9 @@ impl OrbitHarmonyCore {
     pub fn cloud_sync_set_manual_passphrase_mode_json(
         &self,
         require_manual: bool,
-    ) -> AsyncTask<CloudSyncSetManualPassphraseModeTask> {
-        AsyncTask::new(CloudSyncSetManualPassphraseModeTask {
-            facade: self.facade.clone(),
-            require_manual,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cloud_sync_set_manual_passphrase_mode_json(require_manual)
         })
     }
 
@@ -307,11 +289,9 @@ impl OrbitHarmonyCore {
         &self,
         host_id: String,
         req_json: String,
-    ) -> AsyncTask<RegisterPushDeviceTask> {
-        AsyncTask::new(RegisterPushDeviceTask {
-            facade: self.facade.clone(),
-            host_id,
-            req_json,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.register_push_device_json(&host_id, &req_json)
         })
     }
 
@@ -320,19 +300,16 @@ impl OrbitHarmonyCore {
         &self,
         host_id: String,
         device_id: String,
-    ) -> AsyncTask<UnregisterPushDeviceTask> {
-        AsyncTask::new(UnregisterPushDeviceTask {
-            facade: self.facade.clone(),
-            host_id,
-            device_id,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.unregister_push_device_json(&host_id, &device_id)
         })
     }
 
     #[napi]
-    pub fn list_push_devices_json(&self, host_id: String) -> AsyncTask<ListPushDevicesTask> {
-        AsyncTask::new(ListPushDevicesTask {
-            facade: self.facade.clone(),
-            host_id,
+    pub fn list_push_devices_json(&self, host_id: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.list_push_devices_json(&host_id)
         })
     }
 

@@ -245,9 +245,9 @@ mod tests {
             },
             WireMessage::ArtifactContent {
                 request_id: req_id,
-                artifact: detail.clone(),
+                artifact: Box::new(detail.clone()),
             },
-            WireMessage::UpsertArtifact {
+            WireMessage::UpsertArtifact(Box::new(crate::UpsertArtifactRequest {
                 request_id: req_id,
                 artifact_id: Some("art_abc123".into()),
                 workspace_id: "ws_1".into(),
@@ -260,7 +260,7 @@ mod tests {
                 mcp_server_name: Some("metrics".into()),
                 content: "<div>Hello MCP App</div>".into(),
                 summary_note: Some("Add chart".into()),
-            },
+            })),
             WireMessage::ReadMcpResource {
                 request_id: req_id,
                 artifact_id: "art_abc123".into(),
@@ -271,12 +271,12 @@ mod tests {
                 request_id: req_id,
                 server_name: "metrics".into(),
                 uri: "ui://orbit/metrics".into(),
-                content: crate::McpResourceContent {
+                content: Box::new(crate::McpResourceContent {
                     uri: "ui://orbit/metrics".into(),
                     mime_type: Some("text/html;profile=mcp-app".into()),
                     text: Some("<div>Metrics</div>".into()),
                     blob_base64: None,
-                },
+                }),
             },
             WireMessage::CallArtifactMcpTool {
                 request_id: req_id,
@@ -299,11 +299,11 @@ mod tests {
             },
             WireMessage::ArtifactUpdated {
                 request_id: Some(req_id),
-                artifact: summary.clone(),
+                artifact: Box::new(summary.clone()),
             },
             WireMessage::ArtifactUpdated {
                 request_id: None,
-                artifact: summary,
+                artifact: Box::new(summary),
             },
             WireMessage::DeleteArtifact {
                 request_id: req_id,

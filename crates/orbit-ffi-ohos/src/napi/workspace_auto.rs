@@ -2,13 +2,6 @@ use super::core::OrbitHarmonyCore;
 use super::{MobileRpcTask, run_mobile_job};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
-mod tasks;
-use tasks::{
-    CancelConditionalTimerTask, CancelWorkflowRunTask, ControlGoalRunTask,
-    ExecuteWorktreeHandoffTask, FireConditionalTimerNowTask, ListConditionalTimersTask,
-    ListGoalRunsTask, ListMonitorWatchesTask, ListWorkflowRunsTask, PreviewWorktreeHandoffTask,
-    StopMonitorWatchTask, UpdateGoalRunTask,
-};
 
 #[napi]
 impl OrbitHarmonyCore {
@@ -16,10 +9,9 @@ impl OrbitHarmonyCore {
     pub fn preview_worktree_handoff_json(
         &self,
         req_json: String,
-    ) -> AsyncTask<PreviewWorktreeHandoffTask> {
-        AsyncTask::new(PreviewWorktreeHandoffTask {
-            facade: self.facade.clone(),
-            req_json,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.preview_worktree_handoff_json(&req_json)
         })
     }
 
@@ -27,10 +19,9 @@ impl OrbitHarmonyCore {
     pub fn execute_worktree_handoff_json(
         &self,
         req_json: String,
-    ) -> AsyncTask<ExecuteWorktreeHandoffTask> {
-        AsyncTask::new(ExecuteWorktreeHandoffTask {
-            facade: self.facade.clone(),
-            req_json,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.execute_worktree_handoff_json(&req_json)
         })
     }
 
@@ -137,12 +128,9 @@ impl OrbitHarmonyCore {
         host_id: String,
         agent_id: Option<String>,
         include_resolved: bool,
-    ) -> AsyncTask<ListConditionalTimersTask> {
-        AsyncTask::new(ListConditionalTimersTask {
-            facade: self.facade.clone(),
-            host_id,
-            agent_id,
-            include_resolved,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.list_conditional_timers_json(&host_id, agent_id, include_resolved)
         })
     }
 
@@ -151,11 +139,9 @@ impl OrbitHarmonyCore {
         &self,
         host_id: String,
         timer_id: String,
-    ) -> AsyncTask<CancelConditionalTimerTask> {
-        AsyncTask::new(CancelConditionalTimerTask {
-            facade: self.facade.clone(),
-            host_id,
-            timer_id,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cancel_conditional_timer_json(&host_id, &timer_id)
         })
     }
 
@@ -164,11 +150,9 @@ impl OrbitHarmonyCore {
         &self,
         host_id: String,
         timer_id: String,
-    ) -> AsyncTask<FireConditionalTimerNowTask> {
-        AsyncTask::new(FireConditionalTimerNowTask {
-            facade: self.facade.clone(),
-            host_id,
-            timer_id,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.fire_conditional_timer_now_json(&host_id, &timer_id)
         })
     }
 
@@ -177,27 +161,23 @@ impl OrbitHarmonyCore {
         &self,
         host_id: String,
         agent_id: Option<String>,
-    ) -> AsyncTask<ListGoalRunsTask> {
-        AsyncTask::new(ListGoalRunsTask {
-            facade: self.facade.clone(),
-            host_id,
-            agent_id,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.list_goal_runs_json(&host_id, agent_id)
         })
     }
 
     #[napi]
-    pub fn control_goal_run_json(&self, req_json: String) -> AsyncTask<ControlGoalRunTask> {
-        AsyncTask::new(ControlGoalRunTask {
-            facade: self.facade.clone(),
-            req_json,
+    pub fn control_goal_run_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.control_goal_run_json(&req_json)
         })
     }
 
     #[napi]
-    pub fn update_goal_run_json(&self, req_json: String) -> AsyncTask<UpdateGoalRunTask> {
-        AsyncTask::new(UpdateGoalRunTask {
-            facade: self.facade.clone(),
-            req_json,
+    pub fn update_goal_run_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.update_goal_run_json(&req_json)
         })
     }
 
@@ -206,19 +186,16 @@ impl OrbitHarmonyCore {
         &self,
         host_id: String,
         agent_id: Option<String>,
-    ) -> AsyncTask<ListMonitorWatchesTask> {
-        AsyncTask::new(ListMonitorWatchesTask {
-            facade: self.facade.clone(),
-            host_id,
-            agent_id,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.list_monitor_watches_json(&host_id, agent_id)
         })
     }
 
     #[napi]
-    pub fn stop_monitor_watch_json(&self, req_json: String) -> AsyncTask<StopMonitorWatchTask> {
-        AsyncTask::new(StopMonitorWatchTask {
-            facade: self.facade.clone(),
-            req_json,
+    pub fn stop_monitor_watch_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.stop_monitor_watch_json(&req_json)
         })
     }
 
@@ -227,19 +204,16 @@ impl OrbitHarmonyCore {
         &self,
         host_id: String,
         include_completed: bool,
-    ) -> AsyncTask<ListWorkflowRunsTask> {
-        AsyncTask::new(ListWorkflowRunsTask {
-            facade: self.facade.clone(),
-            host_id,
-            include_completed,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.list_workflow_runs_json(&host_id, include_completed)
         })
     }
 
     #[napi]
-    pub fn cancel_workflow_run_json(&self, req_json: String) -> AsyncTask<CancelWorkflowRunTask> {
-        AsyncTask::new(CancelWorkflowRunTask {
-            facade: self.facade.clone(),
-            req_json,
+    pub fn cancel_workflow_run_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cancel_workflow_run_json(&req_json)
         })
     }
 

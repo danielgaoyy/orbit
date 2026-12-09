@@ -6,7 +6,7 @@ import type {
   TurnLiveSegmentView,
 } from "@/lib/orbit-ipc";
 
-export const MAX_CACHED_STAGE_VIEWS = 14;
+export const MAX_CACHED_STAGE_VIEWS = 6;
 
 export interface StageCachePinTab {
   id?: string;

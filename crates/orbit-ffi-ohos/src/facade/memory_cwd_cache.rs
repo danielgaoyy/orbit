@@ -12,18 +12,20 @@ pub(crate) enum CachedMemoryCwd {
     Ambiguous,
 }
 
-#[derive(Clone, Debug)]
-struct CachedMemoryCwdEntry {
-    state: CachedMemoryCwd,
-    seq: u64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DeletedWorkspace {
     /// Canonical `workspace_root` proven by a daemon list/confirm response.
     Canonical(String),
     /// Raw request `cwd` passed directly to explicit 3-arg delete without prior daemon resolution.
     UnresolvedRaw(String),
+}
+
+impl DeletedWorkspace {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Canonical(s) | Self::UnresolvedRaw(s) => s.as_str(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -60,41 +62,97 @@ impl HostTwoArgDegradeReason {
     }
 }
 
+type CacheKey = (String, String);
+
+struct BoundedLru<V, const CAP: usize> {
+    map: HashMap<CacheKey, (V, u64)>,
+    order: VecDeque<(CacheKey, u64)>,
+    next_seq: u64,
+}
+
+impl<V, const CAP: usize> Default for BoundedLru<V, CAP> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+        }
+    }
+}
+
+impl<V, const CAP: usize> BoundedLru<V, CAP> {
+    fn get(&self, key: &CacheKey) -> Option<&V> {
+        self.map.get(key).map(|(v, _)| v)
+    }
+
+    fn get_mut(&mut self, key: &CacheKey) -> Option<&mut V> {
+        self.map.get_mut(key).map(|(v, _)| v)
+    }
+
+    fn bump_existing(&mut self, key: &CacheKey, f: impl FnOnce(&mut V)) -> bool {
+        let Some((val, prev_seq)) = self.map.get_mut(key) else {
+            return false;
+        };
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        f(val);
+        *prev_seq = seq;
+        self.order.push_back((key.clone(), seq));
+        self.maybe_compact();
+        true
+    }
+
+    fn insert_new(&mut self, key: CacheKey, val: V, mut on_evict: impl FnMut(&CacheKey)) {
+        while self.map.len() >= CAP {
+            let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .map
+                .get(&oldest_key)
+                .is_some_and(|(_, cur_seq)| *cur_seq == oldest_seq)
+            {
+                self.map.remove(&oldest_key);
+                on_evict(&oldest_key);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.map.insert(key.clone(), (val, seq));
+        self.order.push_back((key, seq));
+        self.maybe_compact();
+    }
+
+    fn remove(&mut self, key: &CacheKey) {
+        if self.map.remove(key).is_some() {
+            self.maybe_compact();
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.order.len() <= CAP.saturating_mul(4) {
+            return;
+        }
+        let map = &self.map;
+        self.order
+            .retain(|(k, seq)| map.get(k).is_some_and(|(_, cur_seq)| *cur_seq == *seq));
+    }
+}
+
 /// Strictly bounded LRU `(host_id, memory_id) -> CachedMemoryCwd` cache with fail-closed
 /// multi-workspace ambiguity protection and authoritative daemon workspace-root correlation.
-///
-/// Contract (5 bounded tables, each capped at `2048`):
-/// - `entries`: Main LRU (`2048`). New distinct keys evict only the globally oldest live entry.
-/// - `known_ambiguous`: Independent bounded set (`2048`) retaining multi-workspace same-ID
-///   conflicts across main-LRU eviction and single-side re-listing; overflow degrades the evicted
-///   entry's host with `AmbiguityHistoryCapacityExceeded`.
-/// - `deleted_memory_history`: Independent bounded LRU (`2048`) recording deleted
-///   `(host_id, memory_id) -> DeletedWorkspace`. Re-listing the same ID in a different workspace
-///   transitions immediately to `Ambiguous` + `known_ambiguous`; overflow degrades the evicted
-///   entry's host with `DeletedHistoryCapacityExceeded`.
-/// - `request_cwd_to_workspace_root`: Independent bounded LRU (`2048`) mapping
-///   `(host_id, raw_request_cwd) -> canonical_workspace_root` from daemon responses so explicit
-///   deletes using slash/symlink aliases resolve to the authoritative workspace root; overflow
-///   degrades the evicted entry's host with `WorkspaceAliasCapacityExceeded`.
-/// - `host_history`: Bounded per-host tracker (`2048` hosts). A host with at least 2 distinct
-///   workspaces and any main-LRU eviction degrades with `MultiWorkspaceCacheEviction`. Exceeding
-///   `2048` distinct hosts sets `global_two_arg_degraded` with a distinct host-tracking capacity
-///   error. Explicit 3-arg calls with a non-blank `cwd` bypass 2-arg cache lookup and
-///   degradation limits and forward directly to the daemon, which remains authoritative for the
-///   operation outcome (for example, returning a daemon error for an unknown memory ID).
 #[derive(Default)]
 pub(crate) struct BoundedMemoryCwdCache {
-    entries: HashMap<(String, String), CachedMemoryCwdEntry>,
-    order: VecDeque<((String, String), u64)>,
-    next_seq: u64,
-    known_ambiguous: HashSet<(String, String)>,
-    known_ambiguous_order: VecDeque<(String, String)>,
-    deleted_memory_history: HashMap<(String, String), (DeletedWorkspace, u64)>,
-    deleted_memory_order: VecDeque<((String, String), u64)>,
-    deleted_next_seq: u64,
-    request_cwd_to_workspace_root: HashMap<(String, String), (String, u64)>,
-    alias_order: VecDeque<((String, String), u64)>,
-    alias_next_seq: u64,
+    entries: BoundedLru<CachedMemoryCwd, MAX_MEMORY_CWD_CACHE_ENTRIES>,
+    known_ambiguous: HashSet<CacheKey>,
+    known_ambiguous_order: VecDeque<CacheKey>,
+    deleted_memory_history: BoundedLru<DeletedWorkspace, MAX_DELETED_MEMORY_HISTORY>,
+    request_cwd_to_workspace_root: BoundedLru<String, MAX_WORKSPACE_ALIAS_ENTRIES>,
     host_history: HashMap<String, HostWorkspaceHistory>,
     legacy_two_arg_degraded_hosts: HashMap<String, HostTwoArgDegradeReason>,
     global_two_arg_degraded: bool,
@@ -113,7 +171,7 @@ impl BoundedMemoryCwdCache {
             .insert(host_id.to_string(), reason);
     }
 
-    fn record_known_ambiguous(&mut self, key: &(String, String)) {
+    fn record_known_ambiguous(&mut self, key: &CacheKey) {
         if self.known_ambiguous.contains(key) {
             return;
         }
@@ -187,100 +245,65 @@ impl BoundedMemoryCwdCache {
         }
         self.note_host_workspace(host_id, canonical_workspace_root);
         let key = (host_id.to_string(), raw_request_cwd.to_string());
-        self.alias_next_seq = self.alias_next_seq.wrapping_add(1);
-        let seq = self.alias_next_seq;
-
-        if let Some((prev_root, prev_seq)) = self.request_cwd_to_workspace_root.get_mut(&key) {
-            if prev_root.as_str() != canonical_workspace_root {
-                *prev_root = canonical_workspace_root.to_string();
-            }
-            *prev_seq = seq;
-            self.alias_order.push_back((key, seq));
-            self.maybe_compact_alias_order();
+        if self
+            .request_cwd_to_workspace_root
+            .bump_existing(&key, |prev| {
+                if prev.as_str() != canonical_workspace_root {
+                    *prev = canonical_workspace_root.to_string();
+                }
+            })
+        {
             return;
         }
-
-        while self.request_cwd_to_workspace_root.len() >= MAX_WORKSPACE_ALIAS_ENTRIES {
-            let Some((oldest_key, oldest_seq)) = self.alias_order.pop_front() else {
-                break;
-            };
-            let is_live = self
-                .request_cwd_to_workspace_root
-                .get(&oldest_key)
-                .is_some_and(|(_, cur_seq)| *cur_seq == oldest_seq);
-            if is_live {
-                self.request_cwd_to_workspace_root.remove(&oldest_key);
-                self.mark_host_degraded(
-                    &oldest_key.0,
-                    HostTwoArgDegradeReason::WorkspaceAliasCapacityExceeded,
-                );
-            }
+        let mut evicted_hosts = Vec::new();
+        self.request_cwd_to_workspace_root.insert_new(
+            key,
+            canonical_workspace_root.to_string(),
+            |evicted| evicted_hosts.push(evicted.0.clone()),
+        );
+        for host in evicted_hosts {
+            self.mark_host_degraded(
+                &host,
+                HostTwoArgDegradeReason::WorkspaceAliasCapacityExceeded,
+            );
         }
-
-        self.request_cwd_to_workspace_root
-            .insert(key.clone(), (canonical_workspace_root.to_string(), seq));
-        self.alias_order.push_back((key, seq));
-        self.maybe_compact_alias_order();
     }
 
     pub(crate) fn record(&mut self, host_id: &str, memory_id: &str, canonical_cwd: &str) {
         self.note_host_workspace(host_id, canonical_cwd);
         let key = (host_id.to_string(), memory_id.to_string());
-        let deleted_in_other_workspace =
-            self.deleted_memory_history
-                .get(&key)
-                .is_some_and(|(deleted_ws, _)| match deleted_ws {
-                    DeletedWorkspace::Canonical(prev_root) => prev_root != canonical_cwd,
-                    DeletedWorkspace::UnresolvedRaw(raw_deleted) => raw_deleted != canonical_cwd,
-                });
+        let deleted_in_other_workspace = self
+            .deleted_memory_history
+            .get(&key)
+            .is_some_and(|deleted_ws| deleted_ws.as_str() != canonical_cwd);
         if deleted_in_other_workspace {
             self.record_known_ambiguous(&key);
         }
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let seq = self.next_seq;
-
-        if let Some(existing) = self.entries.get_mut(&key) {
-            let became_ambiguous = match &existing.state {
-                CachedMemoryCwd::Unique(prev_cwd) if prev_cwd == canonical_cwd => false,
-                CachedMemoryCwd::Unique(_) => true,
-                CachedMemoryCwd::Ambiguous => false,
-            };
-            if became_ambiguous || deleted_in_other_workspace || self.known_ambiguous.contains(&key)
-            {
-                existing.state = CachedMemoryCwd::Ambiguous;
+        let known_ambig = self.known_ambiguous.contains(&key);
+        let mut became_ambiguous = false;
+        if self.entries.bump_existing(&key, |state| {
+            became_ambiguous = matches!(state, CachedMemoryCwd::Unique(p) if p != canonical_cwd);
+            if became_ambiguous || deleted_in_other_workspace || known_ambig {
+                *state = CachedMemoryCwd::Ambiguous;
             }
-            existing.seq = seq;
-            self.order.push_back((key.clone(), seq));
+        }) {
             if became_ambiguous {
                 self.record_known_ambiguous(&key);
             }
-            self.maybe_compact_order();
             return;
         }
 
-        while self.entries.len() >= MAX_MEMORY_CWD_CACHE_ENTRIES {
-            let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
-                break;
-            };
-            let is_live = self
-                .entries
-                .get(&oldest_key)
-                .is_some_and(|entry| entry.seq == oldest_seq);
-            if is_live {
-                self.entries.remove(&oldest_key);
-                self.note_host_lru_eviction(&oldest_key.0);
-            }
-        }
-
-        let state = if deleted_in_other_workspace || self.known_ambiguous.contains(&key) {
+        let state = if deleted_in_other_workspace || known_ambig {
             CachedMemoryCwd::Ambiguous
         } else {
             CachedMemoryCwd::Unique(canonical_cwd.to_string())
         };
+        let mut evicted_hosts = Vec::new();
         self.entries
-            .insert(key.clone(), CachedMemoryCwdEntry { state, seq });
-        self.order.push_back((key, seq));
-        self.maybe_compact_order();
+            .insert_new(key, state, |evicted| evicted_hosts.push(evicted.0.clone()));
+        for host in evicted_hosts {
+            self.note_host_lru_eviction(&host);
+        }
     }
 
     pub(crate) fn resolve_legacy_two_arg(
@@ -304,7 +327,7 @@ impl BoundedMemoryCwdCache {
                     .to_string(),
             );
         }
-        match self.entries.get(&key).map(|entry| &entry.state) {
+        match self.entries.get(&key) {
             Some(CachedMemoryCwd::Unique(cwd)) => Ok(cwd.clone()),
             Some(CachedMemoryCwd::Ambiguous) => Err(
                 "project memory workspace cwd is ambiguous across multiple workspaces; provide explicit cwd"
@@ -318,13 +341,6 @@ impl BoundedMemoryCwdCache {
     }
 
     /// Records a daemon-confirmed deletion for `(host_id, memory_id)`.
-    ///
-    /// - Resolves the authoritative canonical workspace root via `request_cwd_to_workspace_root`
-    ///   (or the 2-arg `entries` lookup) whenever available, falling back to `UnresolvedRaw` if
-    ///   never resolved via daemon list.
-    /// - Unconditionally revokes any active `Unique` entry in `entries` so stale implicit 2-arg
-    ///   write permission can NEVER survive an explicit alias/slash delete (and flags ambiguity if
-    ///   proven to target a different workspace than the cached `Unique` entry).
     pub(crate) fn record_deleted_for_workspace(
         &mut self,
         host_id: &str,
@@ -335,7 +351,7 @@ impl BoundedMemoryCwdCache {
         let key = (host_id.to_string(), memory_id.to_string());
         let deleted_workspace = if !was_explicit_cwd {
             DeletedWorkspace::Canonical(raw_request_cwd.to_string())
-        } else if let Some((canonical_root, _)) = self
+        } else if let Some(canonical_root) = self
             .request_cwd_to_workspace_root
             .get(&(host_id.to_string(), raw_request_cwd.to_string()))
         {
@@ -343,141 +359,68 @@ impl BoundedMemoryCwdCache {
         } else if self
             .entries
             .get(&key)
-            .is_some_and(|entry| match &entry.state {
-                CachedMemoryCwd::Unique(cached_root) => cached_root == raw_request_cwd,
-                CachedMemoryCwd::Ambiguous => false,
-            })
-            || self
-                .deleted_memory_history
-                .get(&key)
-                .is_some_and(|(prev_ws, _)| match prev_ws {
-                    DeletedWorkspace::Canonical(prev_root) => prev_root == raw_request_cwd,
-                    DeletedWorkspace::UnresolvedRaw(_) => false,
-                })
+            .is_some_and(|s| matches!(s, CachedMemoryCwd::Unique(r) if r == raw_request_cwd))
+            || self.deleted_memory_history.get(&key).is_some_and(
+                |ws| matches!(ws, DeletedWorkspace::Canonical(r) if r == raw_request_cwd),
+            )
         {
             DeletedWorkspace::Canonical(raw_request_cwd.to_string())
         } else {
             DeletedWorkspace::UnresolvedRaw(raw_request_cwd.to_string())
         };
 
-        let history_cwd = match &deleted_workspace {
-            DeletedWorkspace::Canonical(root) => root.as_str(),
-            DeletedWorkspace::UnresolvedRaw(raw) => raw.as_str(),
-        };
-        self.note_host_workspace(host_id, history_cwd);
+        self.note_host_workspace(host_id, deleted_workspace.as_str());
 
-        // Revoke active `Unique` mapping unconditionally; flag ambiguity if proven cross-workspace.
-        let cross_workspace_with_cached =
-            self.entries
-                .get(&key)
-                .is_some_and(|entry| match (&entry.state, &deleted_workspace) {
-                    (
-                        CachedMemoryCwd::Unique(cached_root),
-                        DeletedWorkspace::Canonical(del_root),
-                    ) => cached_root != del_root,
-                    (
-                        CachedMemoryCwd::Unique(cached_root),
-                        DeletedWorkspace::UnresolvedRaw(raw_del),
-                    ) => cached_root != raw_del,
-                    _ => false,
-                });
+        let cross_workspace_with_cached = self.entries.get(&key).is_some_and(|s| {
+            matches!(s, CachedMemoryCwd::Unique(cached_root) if cached_root != deleted_workspace.as_str())
+        });
         if cross_workspace_with_cached {
             self.record_known_ambiguous(&key);
-            if let Some(entry) = self.entries.get_mut(&key) {
-                entry.state = CachedMemoryCwd::Ambiguous;
+            if let Some(state) = self.entries.get_mut(&key) {
+                *state = CachedMemoryCwd::Ambiguous;
             }
-        } else if self
-            .entries
-            .get(&key)
-            .is_some_and(|entry| matches!(entry.state, CachedMemoryCwd::Unique(_)))
-        {
+        } else if matches!(self.entries.get(&key), Some(CachedMemoryCwd::Unique(_))) {
             self.entries.remove(&key);
-            self.maybe_compact_order();
         }
 
-        self.deleted_next_seq = self.deleted_next_seq.wrapping_add(1);
-        let seq = self.deleted_next_seq;
-
-        if let Some((prev_ws, prev_seq)) = self.deleted_memory_history.get_mut(&key) {
-            let cross_workspace = *prev_ws != deleted_workspace;
-            *prev_seq = seq;
-            self.deleted_memory_order.push_back((key.clone(), seq));
+        let mut cross_workspace = false;
+        if self.deleted_memory_history.bump_existing(&key, |prev| {
+            cross_workspace = *prev != deleted_workspace;
+        }) {
             if cross_workspace {
                 self.record_known_ambiguous(&key);
             }
-            self.maybe_compact_deleted_order();
             return;
         }
 
-        while self.deleted_memory_history.len() >= MAX_DELETED_MEMORY_HISTORY {
-            let Some((oldest_key, oldest_seq)) = self.deleted_memory_order.pop_front() else {
-                break;
-            };
-            let is_live = self
-                .deleted_memory_history
-                .get(&oldest_key)
-                .is_some_and(|(_, cur_seq)| *cur_seq == oldest_seq);
-            if is_live {
-                self.deleted_memory_history.remove(&oldest_key);
-                self.mark_host_degraded(
-                    &oldest_key.0,
-                    HostTwoArgDegradeReason::DeletedHistoryCapacityExceeded,
-                );
-            }
-        }
-
+        let mut evicted_hosts = Vec::new();
         self.deleted_memory_history
-            .insert(key.clone(), (deleted_workspace, seq));
-        self.deleted_memory_order.push_back((key, seq));
-        self.maybe_compact_deleted_order();
+            .insert_new(key, deleted_workspace, |evicted| {
+                evicted_hosts.push(evicted.0.clone())
+            });
+        for host in evicted_hosts {
+            self.mark_host_degraded(
+                &host,
+                HostTwoArgDegradeReason::DeletedHistoryCapacityExceeded,
+            );
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn evict_for_workspace(&mut self, host_id: &str, memory_id: &str, exact_cwd: &str) {
         let key = (host_id.to_string(), memory_id.to_string());
-        let should_remove = self
+        if self
             .entries
             .get(&key)
-            .is_some_and(|entry| match &entry.state {
-                CachedMemoryCwd::Unique(cached_cwd) => cached_cwd == exact_cwd,
-                CachedMemoryCwd::Ambiguous => false,
-            });
-        if should_remove {
+            .is_some_and(|s| matches!(s, CachedMemoryCwd::Unique(c) if c == exact_cwd))
+        {
             self.entries.remove(&key);
-            self.maybe_compact_order();
         }
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    fn maybe_compact_order(&mut self) {
-        if self.order.len() <= MAX_MEMORY_CWD_CACHE_ENTRIES.saturating_mul(4) {
-            return;
-        }
-        let entries = &self.entries;
-        self.order
-            .retain(|(k, seq)| entries.get(k).is_some_and(|entry| entry.seq == *seq));
-    }
-
-    fn maybe_compact_deleted_order(&mut self) {
-        if self.deleted_memory_order.len() <= MAX_DELETED_MEMORY_HISTORY.saturating_mul(4) {
-            return;
-        }
-        let history = &self.deleted_memory_history;
-        self.deleted_memory_order
-            .retain(|(k, seq)| history.get(k).is_some_and(|(_, cur_seq)| *cur_seq == *seq));
-    }
-
-    fn maybe_compact_alias_order(&mut self) {
-        if self.alias_order.len() <= MAX_WORKSPACE_ALIAS_ENTRIES.saturating_mul(4) {
-            return;
-        }
-        let aliases = &self.request_cwd_to_workspace_root;
-        self.alias_order
-            .retain(|(k, seq)| aliases.get(k).is_some_and(|(_, cur_seq)| *cur_seq == *seq));
     }
 }
 

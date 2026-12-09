@@ -2250,18 +2250,21 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
     ): Promise<void> {
       const resolved = resolveSideTarget(scopeOverride, targetOverride);
       const scope = resolved.scope;
-      for (const e of getState().sideQuestionsByScope[scope] ?? []) {
-        if (e.status === "streaming") {
+      const cancelStreamingInScope = (scope: string): string[] => {
+        const cancelledIds: string[] = [];
+        for (const e of getState().sideQuestionsByScope[scope] ?? []) {
+          if (e.status !== "streaming") continue;
+          cancelledIds.push(e.id);
           cancelledSideQuestionIds.add(e.id);
           const activeReq = sideQuestionRequestByEntryId.get(e.id);
           if (activeReq) {
-            void orbitIpc
-              .cancelSideQuestion(activeReq.hostId, activeReq.requestId)
-              .catch(() => {});
+            void orbitIpc.cancelSideQuestion(activeReq.hostId, activeReq.requestId).catch(() => {});
             sideQuestionRequestByEntryId.delete(e.id);
           }
         }
-      }
+        return cancelledIds;
+      };
+      cancelStreamingInScope(scope);
       if (resolved.hostId && resolved.hostCard?.supports_rich_side_sessions) {
         await orbitIpc
           .resetSideQuestionThread(
@@ -2974,15 +2977,9 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       const targetHostId = target?.hostId ?? reviewTab?.hostId ?? snap.selectedHostId;
       const targetCwd = target?.cwd ?? reviewTab?.cwd ?? snap.selectedWorkspaceCwd;
       if (scope === "working_tree" && targetHostId && targetCwd) {
-        void ctx.actions.refreshGit(
-          targetHostId,
-          targetCwd,
-          null,
-          snap.diffStaged,
-        );
+        void ctx.actions.refreshGit(targetHostId, targetCwd, null, snap.diffStaged);
       }
     },
-
 
     setDiffStaged(
       staged: boolean,
@@ -2994,12 +2991,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       const targetHostId = target?.hostId ?? reviewTab?.hostId ?? snap.selectedHostId;
       const targetCwd = target?.cwd ?? reviewTab?.cwd ?? snap.selectedWorkspaceCwd;
       if (targetHostId && targetCwd) {
-        void ctx.actions.refreshGit(
-          targetHostId,
-          targetCwd,
-          null,
-          staged,
-        );
+        void ctx.actions.refreshGit(targetHostId, targetCwd, null, staged);
       }
     },
 
@@ -3108,6 +3100,13 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       const detail = getState().hostDetails[hostId];
       const cwd = getState().selectedWorkspaceCwd || "~";
 
+      if (!preferredKind && !getState().preferredEditor && getState().externalEditors.length === 0) {
+        const editors = await orbitIpc.listExternalEditors().catch(() => []);
+        if (editors.length > 0) {
+          setState((s) => ({ ...s, externalEditors: editors }));
+        }
+      }
+
       const chosenKind =
         preferredKind ??
         getState().preferredEditor ??
@@ -3120,6 +3119,12 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       );
       let sshTarget: string | null = null;
       if (!isLocal && detail) {
+        if (getState().sshHosts.length === 0) {
+          const sshList = await orbitIpc.listSshHosts().catch(() => []);
+          if (sshList.length > 0) {
+            setState((s) => ({ ...s, sshHosts: sshList }));
+          }
+        }
         const matchedSsh = getState().sshHosts.find(
           (s) =>
             s.alias.toLowerCase() === detail.host.display_name.toLowerCase() ||

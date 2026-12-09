@@ -34,7 +34,8 @@ use super::{
     FfiAgentCard, FfiDiffFile, FfiGitReview, FfiHighlightedLine, FfiOrbitError,
     FfiPendingPlanApproval, FfiPromptBadge, FfiProviderKind, FfiReasoningEffort,
     FfiSessionInsights, FfiSessionMode, FfiStageTurn, FfiTerminalRow, FfiTimelineItem,
-    FfiWorkspaceBoardSnapshot, FfiWorkspaceScriptInfo, OrbitMobileCore,
+    FfiWorkspaceBoardSnapshot, FfiWorkspaceScriptInfo, OrbitMobileCore, ffi_err, ffi_vec,
+    opt_trimmed,
 };
 
 // ---------------------------------------------------------------------------
@@ -62,15 +63,11 @@ fn clamp_terminal_rows(rows: u16) -> u16 {
 
 pub(crate) fn normalize_required_id(value: &str, field: &str) -> Result<String, FfiOrbitError> {
     if value.contains('\0') {
-        return Err(FfiOrbitError::Core {
-            detail: format!("{field} cannot contain NUL bytes"),
-        });
+        return Err(ffi_err(format!("{field} cannot contain NUL bytes")));
     }
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(FfiOrbitError::Core {
-            detail: format!("{field} cannot be empty"),
-        });
+        return Err(ffi_err(format!("{field} cannot be empty")));
     }
     Ok(trimmed.to_string())
 }
@@ -79,14 +76,10 @@ pub(crate) fn normalize_required_id(value: &str, field: &str) -> Result<String, 
 /// leading/trailing spaces and rejecting NUL bytes.
 pub(crate) fn validate_required_path(value: &str, field: &str) -> Result<String, FfiOrbitError> {
     if value.contains('\0') {
-        return Err(FfiOrbitError::Core {
-            detail: format!("{field} cannot contain NUL bytes"),
-        });
+        return Err(ffi_err(format!("{field} cannot contain NUL bytes")));
     }
     if value.trim().is_empty() {
-        return Err(FfiOrbitError::Core {
-            detail: format!("{field} cannot be empty"),
-        });
+        return Err(ffi_err(format!("{field} cannot be empty")));
     }
     Ok(value.to_string())
 }
@@ -99,31 +92,16 @@ fn normalize_optional_path(
 ) -> Result<Option<String>, FfiOrbitError> {
     match value {
         None => Ok(None),
-        Some(raw) => {
-            if raw.contains('\0') {
-                return Err(FfiOrbitError::Core {
-                    detail: format!("{field} cannot contain NUL bytes"),
-                });
-            }
-            if raw.trim().is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(raw))
-            }
+        Some(raw) if raw.contains('\0') => {
+            Err(ffi_err(format!("{field} cannot contain NUL bytes")))
         }
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => Ok(Some(raw)),
     }
 }
 
-fn normalize_optional_trimmed(value: Option<String>) -> Option<String> {
-    value
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 fn validate_git_discard_path(raw_path: &str) -> Result<(), FfiOrbitError> {
-    core_validate_git_discard_path(raw_path).map_err(|detail| FfiOrbitError::Core { detail })
+    core_validate_git_discard_path(raw_path).map_err(ffi_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -147,22 +125,11 @@ pub struct FfiAgentStagePrependRequest {
     pub omit_session_diffs: bool,
 }
 
-impl From<FfiAgentStagePrependRequest> for AgentStagePrependRequest {
-    fn from(v: FfiAgentStagePrependRequest) -> Self {
-        Self {
-            host_id: v.host_id,
-            agent_id: v.agent_id,
-            since_revision: v.since_revision,
-            since_aux_revision: v.since_aux_revision,
-            known_first_turn_key: v.known_first_turn_key,
-            known_second_turn_key: v.known_second_turn_key,
-            known_tail_turn_key: v.known_tail_turn_key,
-            known_turn_count: v.known_turn_count,
-            known_latest_seq: v.known_latest_seq,
-            omit_session_diffs: v.omit_session_diffs,
-        }
-    }
-}
+ffi_from_struct!(FfiAgentStagePrependRequest => AgentStagePrependRequest {
+    host_id, agent_id, since_revision, since_aux_revision, known_first_turn_key,
+    known_second_turn_key, known_tail_turn_key, known_turn_count, known_latest_seq,
+    omit_session_diffs,
+});
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiAgentStagePrependDelta {
@@ -190,34 +157,13 @@ pub struct FfiAgentStagePrependDelta {
     pub active_turn_key: Option<String>,
 }
 
-impl From<AgentStagePrependDeltaView> for FfiAgentStagePrependDelta {
-    fn from(v: AgentStagePrependDeltaView) -> Self {
-        Self {
-            revision: v.revision,
-            host_id: v.host_id,
-            agent: v.agent.map(Into::into),
-            fallback_full: v.fallback_full,
-            replace_head_count: v.replace_head_count,
-            prepended_turns: v.prepended_turns.into_iter().map(Into::into).collect(),
-            tail_replace_from_turn_index: v.tail_replace_from_turn_index,
-            tail_changed_turns: v.tail_changed_turns.into_iter().map(Into::into).collect(),
-            total_turn_count: v.total_turn_count,
-            window_start_turn_index: v.window_start_turn_index,
-            has_older_turns: v.has_older_turns,
-            has_older_history: v.has_older_history,
-            oldest_loaded_seq: v.oldest_loaded_seq,
-            latest_seq: v.latest_seq,
-            aux_revision: v.aux_revision,
-            aux_unchanged: v.aux_unchanged,
-            pending_permissions: v.pending_permissions.into_iter().map(Into::into).collect(),
-            pending_questions: v.pending_questions.into_iter().map(Into::into).collect(),
-            pending_plan_approval: v.pending_plan_approval.map(Into::into),
-            session_turn_diffs: v.session_turn_diffs.into_iter().map(Into::into).collect(),
-            insights: v.insights.into(),
-            active_turn_key: v.active_turn_key,
-        }
-    }
-}
+ffi_from_struct!(AgentStagePrependDeltaView => FfiAgentStagePrependDelta {
+    revision, host_id, opt agent, fallback_full, replace_head_count, vec prepended_turns,
+    tail_replace_from_turn_index, vec tail_changed_turns, total_turn_count,
+    window_start_turn_index, has_older_turns, has_older_history, oldest_loaded_seq, latest_seq,
+    aux_revision, aux_unchanged, vec pending_permissions, vec pending_questions,
+    opt pending_plan_approval, vec session_turn_diffs, insights, active_turn_key,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiActiveTurnBehavior {
@@ -226,15 +172,7 @@ pub enum FfiActiveTurnBehavior {
     Interrupt,
 }
 
-impl From<FfiActiveTurnBehavior> for ActiveTurnBehavior {
-    fn from(v: FfiActiveTurnBehavior) -> Self {
-        match v {
-            FfiActiveTurnBehavior::Steer => Self::Steer,
-            FfiActiveTurnBehavior::Queue => Self::Queue,
-            FfiActiveTurnBehavior::Interrupt => Self::Interrupt,
-        }
-    }
-}
+ffi_from_enum!(FfiActiveTurnBehavior => ActiveTurnBehavior { Steer, Queue, Interrupt });
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSendPromptWithBehaviorRequest {
@@ -257,15 +195,7 @@ pub enum FfiRewindCheckpointKind {
     None,
 }
 
-impl From<RewindCheckpointKind> for FfiRewindCheckpointKind {
-    fn from(v: RewindCheckpointKind) -> Self {
-        match v {
-            RewindCheckpointKind::GitTree => Self::GitTree,
-            RewindCheckpointKind::RecordedDiffs => Self::RecordedDiffs,
-            RewindCheckpointKind::None => Self::None,
-        }
-    }
-}
+ffi_from_enum!(RewindCheckpointKind => FfiRewindCheckpointKind { GitTree, RecordedDiffs, None });
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiRewindPreviewFile {
@@ -278,19 +208,9 @@ pub struct FfiRewindPreviewFile {
     pub diff_file: Option<FfiDiffFile>,
 }
 
-impl From<RewindPreviewFileView> for FfiRewindPreviewFile {
-    fn from(v: RewindPreviewFileView) -> Self {
-        Self {
-            path: v.path,
-            action: v.action,
-            additions: v.additions,
-            deletions: v.deletions,
-            reverse_unified_diff: v.reverse_unified_diff,
-            has_external_conflict: v.has_external_conflict,
-            diff_file: v.diff_file.map(Into::into),
-        }
-    }
-}
+ffi_from_struct!(RewindPreviewFileView => FfiRewindPreviewFile {
+    path, action, additions, deletions, reverse_unified_diff, has_external_conflict, opt diff_file,
+});
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiRewindPreview {
@@ -301,17 +221,9 @@ pub struct FfiRewindPreview {
     pub external_conflicts: Vec<String>,
 }
 
-impl From<RewindPreviewView> for FfiRewindPreview {
-    fn from(v: RewindPreviewView) -> Self {
-        Self {
-            agent_id: v.agent_id,
-            to_seq: v.to_seq,
-            checkpoint_kind: v.checkpoint_kind.into(),
-            files: v.files.into_iter().map(Into::into).collect(),
-            external_conflicts: v.external_conflicts,
-        }
-    }
-}
+ffi_from_struct!(RewindPreviewView => FfiRewindPreview {
+    agent_id, to_seq, checkpoint_kind, vec files, external_conflicts,
+});
 
 // ---------------------------------------------------------------------------
 // Group 2: Personal Agent & Workspace v2 DTOs
@@ -329,20 +241,9 @@ pub struct FfiBriefingAgentRef {
     pub is_awaiting: bool,
 }
 
-impl From<BriefingAgentRef> for FfiBriefingAgentRef {
-    fn from(v: BriefingAgentRef) -> Self {
-        Self {
-            host_id: v.host_id,
-            host_name: v.host_name,
-            agent_id: v.agent_id,
-            title: v.title,
-            provider: v.provider.into(),
-            status_label: v.status_label,
-            is_busy: v.is_busy,
-            is_awaiting: v.is_awaiting,
-        }
-    }
-}
+ffi_from_struct!(BriefingAgentRef => FfiBriefingAgentRef {
+    host_id, host_name, agent_id, title, provider, status_label, is_busy, is_awaiting,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiBriefingDecisionKind {
@@ -352,16 +253,7 @@ pub enum FfiBriefingDecisionKind {
     Error,
 }
 
-impl From<BriefingDecisionKind> for FfiBriefingDecisionKind {
-    fn from(v: BriefingDecisionKind) -> Self {
-        match v {
-            BriefingDecisionKind::Plan => Self::Plan,
-            BriefingDecisionKind::Permission => Self::Permission,
-            BriefingDecisionKind::Awaiting => Self::Awaiting,
-            BriefingDecisionKind::Error => Self::Error,
-        }
-    }
-}
+ffi_from_enum!(BriefingDecisionKind => FfiBriefingDecisionKind { Plan, Permission, Awaiting, Error });
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiRouterRecommendation {
@@ -370,15 +262,9 @@ pub struct FfiRouterRecommendation {
     pub created_at_rfc3339: String,
 }
 
-impl From<RouterRecommendation> for FfiRouterRecommendation {
-    fn from(v: RouterRecommendation) -> Self {
-        Self {
-            decision: v.decision,
-            reason: v.reason,
-            created_at_rfc3339: v.created_at.to_rfc3339(),
-        }
-    }
-}
+ffi_from_struct!(RouterRecommendation => FfiRouterRecommendation |v| {
+    decision, reason, created_at_rfc3339: v.created_at.to_rfc3339(),
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBriefingDecision {
@@ -398,26 +284,11 @@ pub struct FfiBriefingDecision {
     pub updated_at_ms: i64,
 }
 
-impl From<BriefingDecision> for FfiBriefingDecision {
-    fn from(v: BriefingDecision) -> Self {
-        Self {
-            key: v.key,
-            kind: v.kind.into(),
-            host_id: v.host_id,
-            host_name: v.host_name,
-            agent_id: v.agent_id,
-            agent_title: v.agent_title,
-            request_id: v.request_id,
-            summary: v.summary,
-            risk_level: v.risk_level,
-            human_only: v.human_only,
-            batch_eligible: v.batch_eligible,
-            router_recommendation: v.router_recommendation.map(Into::into),
-            dispatched_by_personal_agent: v.dispatched_by_personal_agent,
-            updated_at_ms: v.updated_at_ms,
-        }
-    }
-}
+ffi_from_struct!(BriefingDecision => FfiBriefingDecision {
+    key, kind, host_id, host_name, agent_id, agent_title, request_id, summary, risk_level,
+    human_only, batch_eligible, opt router_recommendation, dispatched_by_personal_agent,
+    updated_at_ms,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiBriefingWorkerState {
@@ -428,17 +299,7 @@ pub enum FfiBriefingWorkerState {
     Idle,
 }
 
-impl From<BriefingWorkerState> for FfiBriefingWorkerState {
-    fn from(v: BriefingWorkerState) -> Self {
-        match v {
-            BriefingWorkerState::Running => Self::Running,
-            BriefingWorkerState::Awaiting => Self::Awaiting,
-            BriefingWorkerState::Error => Self::Error,
-            BriefingWorkerState::Done => Self::Done,
-            BriefingWorkerState::Idle => Self::Idle,
-        }
-    }
-}
+ffi_from_enum!(BriefingWorkerState => FfiBriefingWorkerState { Running, Awaiting, Error, Done, Idle });
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBriefingWorker {
@@ -453,21 +314,10 @@ pub struct FfiBriefingWorker {
     pub updated_at_ms: i64,
 }
 
-impl From<BriefingWorker> for FfiBriefingWorker {
-    fn from(v: BriefingWorker) -> Self {
-        Self {
-            host_id: v.host_id,
-            host_name: v.host_name,
-            agent_id: v.agent_id,
-            title: v.title,
-            provider: v.provider.into(),
-            state: v.state.into(),
-            step_preview: v.step_preview,
-            worktree_branch: v.worktree_branch,
-            updated_at_ms: v.updated_at_ms,
-        }
-    }
-}
+ffi_from_struct!(BriefingWorker => FfiBriefingWorker {
+    host_id, host_name, agent_id, title, provider, state, step_preview, worktree_branch,
+    updated_at_ms,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiBriefingMissionState {
@@ -477,16 +327,7 @@ pub enum FfiBriefingMissionState {
     Done,
 }
 
-impl From<BriefingMissionState> for FfiBriefingMissionState {
-    fn from(v: BriefingMissionState) -> Self {
-        match v {
-            BriefingMissionState::Running => Self::Running,
-            BriefingMissionState::Awaiting => Self::Awaiting,
-            BriefingMissionState::Error => Self::Error,
-            BriefingMissionState::Done => Self::Done,
-        }
-    }
-}
+ffi_from_enum!(BriefingMissionState => FfiBriefingMissionState { Running, Awaiting, Error, Done });
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBriefingMission {
@@ -500,20 +341,9 @@ pub struct FfiBriefingMission {
     pub updated_at_ms: i64,
 }
 
-impl From<BriefingMission> for FfiBriefingMission {
-    fn from(v: BriefingMission) -> Self {
-        Self {
-            key: v.key,
-            root: v.root.into(),
-            workers: v.workers.into_iter().map(Into::into).collect(),
-            host_names: v.host_names,
-            done: v.done,
-            total: v.total,
-            state: v.state.into(),
-            updated_at_ms: v.updated_at_ms,
-        }
-    }
-}
+ffi_from_struct!(BriefingMission => FfiBriefingMission {
+    key, root, vec workers, host_names, done, total, state, updated_at_ms,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiBriefingWaitKind {
@@ -522,15 +352,7 @@ pub enum FfiBriefingWaitKind {
     Background,
 }
 
-impl From<BriefingWaitKind> for FfiBriefingWaitKind {
-    fn from(v: BriefingWaitKind) -> Self {
-        match v {
-            BriefingWaitKind::Timer => Self::Timer,
-            BriefingWaitKind::Goal => Self::Goal,
-            BriefingWaitKind::Background => Self::Background,
-        }
-    }
-}
+ffi_from_enum!(BriefingWaitKind => FfiBriefingWaitKind { Timer, Goal, Background });
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBriefingWaitItem {
@@ -543,19 +365,9 @@ pub struct FfiBriefingWaitItem {
     pub due_at_ms: Option<i64>,
 }
 
-impl From<BriefingWaitItem> for FfiBriefingWaitItem {
-    fn from(v: BriefingWaitItem) -> Self {
-        Self {
-            key: v.key,
-            kind: v.kind.into(),
-            host_id: v.host_id,
-            agent_id: v.agent_id,
-            title: v.title,
-            detail: v.detail,
-            due_at_ms: v.due_at_ms,
-        }
-    }
-}
+ffi_from_struct!(BriefingWaitItem => FfiBriefingWaitItem {
+    key, kind, host_id, agent_id, title, detail, due_at_ms,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBriefingHost {
@@ -565,16 +377,9 @@ pub struct FfiBriefingHost {
     pub is_personal_agent_host: bool,
 }
 
-impl From<BriefingHost> for FfiBriefingHost {
-    fn from(v: BriefingHost) -> Self {
-        Self {
-            host_id: v.host_id,
-            name: v.name,
-            online: v.online,
-            is_personal_agent_host: v.is_personal_agent_host,
-        }
-    }
-}
+ffi_from_struct!(BriefingHost => FfiBriefingHost {
+    host_id, name, online, is_personal_agent_host,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBriefingCounts {
@@ -585,17 +390,9 @@ pub struct FfiBriefingCounts {
     pub hosts_total: u32,
 }
 
-impl From<BriefingCounts> for FfiBriefingCounts {
-    fn from(v: BriefingCounts) -> Self {
-        Self {
-            needs_you: v.needs_you,
-            running: v.running,
-            done_recent: v.done_recent,
-            hosts_online: v.hosts_online,
-            hosts_total: v.hosts_total,
-        }
-    }
-}
+ffi_from_struct!(BriefingCounts => FfiBriefingCounts {
+    needs_you, running, done_recent, hosts_online, hosts_total,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBriefingSinceLastVisit {
@@ -603,14 +400,7 @@ pub struct FfiBriefingSinceLastVisit {
     pub auto_handled: u32,
 }
 
-impl From<BriefingSinceLastVisit> for FfiBriefingSinceLastVisit {
-    fn from(v: BriefingSinceLastVisit) -> Self {
-        Self {
-            completed: v.completed,
-            auto_handled: v.auto_handled,
-        }
-    }
-}
+ffi_from_struct!(BriefingSinceLastVisit => FfiBriefingSinceLastVisit { completed, auto_handled });
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBriefingGoalSnapshot {
@@ -623,19 +413,9 @@ pub struct FfiBriefingGoalSnapshot {
     pub updated_at_ms: i64,
 }
 
-impl From<BriefingGoalSnapshot> for FfiBriefingGoalSnapshot {
-    fn from(v: BriefingGoalSnapshot) -> Self {
-        Self {
-            host_id: v.host_id,
-            host_name: v.host_name,
-            agent_id: v.agent_id,
-            goal_id: v.goal_id,
-            status: v.status,
-            objective: v.objective,
-            updated_at_ms: v.updated_at_ms,
-        }
-    }
-}
+ffi_from_struct!(BriefingGoalSnapshot => FfiBriefingGoalSnapshot {
+    host_id, host_name, agent_id, goal_id, status, objective, updated_at_ms,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPersonalAgentBriefing {
@@ -650,21 +430,10 @@ pub struct FfiPersonalAgentBriefing {
     pub goal_snapshots: Vec<FfiBriefingGoalSnapshot>,
 }
 
-impl From<PersonalAgentBriefingView> for FfiPersonalAgentBriefing {
-    fn from(v: PersonalAgentBriefingView) -> Self {
-        Self {
-            personal_agent: v.personal_agent.map(Into::into),
-            needs_you: v.needs_you.into_iter().map(Into::into).collect(),
-            missions: v.missions.into_iter().map(Into::into).collect(),
-            other_active: v.other_active.into_iter().map(Into::into).collect(),
-            waiting: v.waiting.into_iter().map(Into::into).collect(),
-            hosts: v.hosts.into_iter().map(Into::into).collect(),
-            counts: v.counts.into(),
-            since_last_visit: v.since_last_visit.into(),
-            goal_snapshots: v.goal_snapshots.into_iter().map(Into::into).collect(),
-        }
-    }
-}
+ffi_from_struct!(PersonalAgentBriefingView => FfiPersonalAgentBriefing {
+    opt personal_agent, vec needs_you, vec missions, vec other_active, vec waiting, vec hosts,
+    counts, since_last_visit, vec goal_snapshots,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPersonalAgentActivityEntry {
@@ -681,23 +450,10 @@ pub struct FfiPersonalAgentActivityEntry {
     pub request_id: Option<String>,
 }
 
-impl From<PersonalAgentActivityEntry> for FfiPersonalAgentActivityEntry {
-    fn from(v: PersonalAgentActivityEntry) -> Self {
-        Self {
-            seq: v.seq,
-            timestamp_ms: v.timestamp_ms,
-            actor: v.actor,
-            decision: v.decision,
-            host_id: v.host_id,
-            agent_id: v.agent_id,
-            agent_title: v.agent_title,
-            summary: v.summary,
-            risk_level: v.risk_level,
-            reason: v.reason,
-            request_id: v.request_id,
-        }
-    }
-}
+ffi_from_struct!(PersonalAgentActivityEntry => FfiPersonalAgentActivityEntry {
+    seq, timestamp_ms, actor, decision, host_id, agent_id, agent_title, summary, risk_level,
+    reason, request_id,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiWorkspaceIsolation {
@@ -705,14 +461,7 @@ pub enum FfiWorkspaceIsolation {
     Worktree,
 }
 
-impl From<FfiWorkspaceIsolation> for WorkspaceIsolation {
-    fn from(v: FfiWorkspaceIsolation) -> Self {
-        match v {
-            FfiWorkspaceIsolation::Local => Self::Local,
-            FfiWorkspaceIsolation::Worktree => Self::Worktree,
-        }
-    }
-}
+ffi_from_enum!(FfiWorkspaceIsolation => WorkspaceIsolation { Local, Worktree });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiWorktreeCreateMode {
@@ -721,15 +470,9 @@ pub enum FfiWorktreeCreateMode {
     CheckoutPr,
 }
 
-impl From<FfiWorktreeCreateMode> for WorktreeCreateMode {
-    fn from(v: FfiWorktreeCreateMode) -> Self {
-        match v {
-            FfiWorktreeCreateMode::BranchOff => Self::BranchOff,
-            FfiWorktreeCreateMode::CheckoutBranch => Self::CheckoutBranch,
-            FfiWorktreeCreateMode::CheckoutPr => Self::CheckoutPr,
-        }
-    }
-}
+ffi_from_enum!(FfiWorktreeCreateMode => WorktreeCreateMode {
+    BranchOff, CheckoutBranch, CheckoutPr,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiCreateWorkspaceV2Request {
@@ -770,17 +513,9 @@ pub struct FfiHighlightedCode {
     pub truncated: bool,
 }
 
-impl From<HighlightedCodeView> for FfiHighlightedCode {
-    fn from(v: HighlightedCodeView) -> Self {
-        Self {
-            language: v.language,
-            lines: v.lines.into_iter().map(Into::into).collect(),
-            total_lines: v.total_lines,
-            total_lines_exact: v.total_lines_exact,
-            truncated: v.truncated,
-        }
-    }
-}
+ffi_from_struct!(HighlightedCodeView => FfiHighlightedCode {
+    language, vec lines, total_lines, total_lines_exact, truncated,
+});
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiTerminalScreenDelta {
@@ -795,21 +530,9 @@ pub struct FfiTerminalScreenDelta {
     pub scrollback_lines: Option<Vec<String>>,
 }
 
-impl From<TerminalScreenDeltaView> for FfiTerminalScreenDelta {
-    fn from(v: TerminalScreenDeltaView) -> Self {
-        Self {
-            revision: v.revision,
-            slot: v.slot,
-            reset: v.reset,
-            cols: v.cols,
-            rows: v.rows,
-            cursor_row: v.cursor_row,
-            cursor_col: v.cursor_col,
-            changed_rows: v.changed_rows.into_iter().map(Into::into).collect(),
-            scrollback_lines: v.scrollback_lines,
-        }
-    }
-}
+ffi_from_struct!(TerminalScreenDeltaView => FfiTerminalScreenDelta {
+    revision, slot, reset, cols, rows, cursor_row, cursor_col, vec changed_rows, scrollback_lines,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiUpdateWorkspaceBoardCasRequest {
@@ -831,15 +554,9 @@ pub struct FfiWorkspaceBoardUpdateOutcome {
     pub board: FfiWorkspaceBoardSnapshot,
 }
 
-impl From<WorkspaceBoardUpdateOutcome> for FfiWorkspaceBoardUpdateOutcome {
-    fn from(v: WorkspaceBoardUpdateOutcome) -> Self {
-        Self {
-            ok: v.ok,
-            conflict: v.conflict,
-            board: v.board.into(),
-        }
-    }
-}
+ffi_from_struct!(WorkspaceBoardUpdateOutcome => FfiWorkspaceBoardUpdateOutcome {
+    ok, conflict, board,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiUpdateScheduleRequest {
@@ -870,15 +587,7 @@ pub enum FfiSandboxMode {
     StrictReadOnly,
 }
 
-impl From<SandboxMode> for FfiSandboxMode {
-    fn from(v: SandboxMode) -> Self {
-        match v {
-            SandboxMode::Off => Self::Off,
-            SandboxMode::WorkspaceWrite => Self::WorkspaceWrite,
-            SandboxMode::StrictReadOnly => Self::StrictReadOnly,
-        }
-    }
-}
+ffi_from_enum!(SandboxMode => FfiSandboxMode { Off, WorkspaceWrite, StrictReadOnly });
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiSandboxPolicy {
@@ -890,18 +599,9 @@ pub struct FfiSandboxPolicy {
     pub denied_domains: Vec<String>,
 }
 
-impl From<SandboxPolicy> for FfiSandboxPolicy {
-    fn from(v: SandboxPolicy) -> Self {
-        Self {
-            mode: v.mode.into(),
-            writable_roots: v.writable_roots,
-            denied_read_paths: v.denied_read_paths,
-            allow_network: v.allow_network,
-            allowed_domains: v.allowed_domains,
-            denied_domains: v.denied_domains,
-        }
-    }
-}
+ffi_from_struct!(SandboxPolicy => FfiSandboxPolicy {
+    mode, writable_roots, denied_read_paths, allow_network, allowed_domains, denied_domains,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiControlOperationItem {
@@ -916,21 +616,10 @@ pub struct FfiControlOperationItem {
     pub resolved_at_shim_seq: u64,
 }
 
-impl From<ControlOperationItemView> for FfiControlOperationItem {
-    fn from(v: ControlOperationItemView) -> Self {
-        Self {
-            item_index: v.item_index,
-            method: v.method,
-            field: v.field,
-            target_value: v.target_value,
-            rpc_id: v.rpc_id,
-            rpc_id_num: v.rpc_id_num,
-            status: v.status,
-            error: v.error,
-            resolved_at_shim_seq: v.resolved_at_shim_seq,
-        }
-    }
-}
+ffi_from_struct!(ControlOperationItemView => FfiControlOperationItem {
+    item_index, method, field, target_value, rpc_id, rpc_id_num, status, error,
+    resolved_at_shim_seq,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiControlOperationStatus {
@@ -942,18 +631,9 @@ pub struct FfiControlOperationStatus {
     pub items: Vec<FfiControlOperationItem>,
 }
 
-impl From<ControlOperationStatusView> for FfiControlOperationStatus {
-    fn from(v: ControlOperationStatusView) -> Self {
-        Self {
-            found: v.found,
-            op_id: v.op_id,
-            agent_id: v.agent_id,
-            aggregate_status: v.aggregate_status,
-            error: v.error,
-            items: v.items.into_iter().map(Into::into).collect(),
-        }
-    }
-}
+ffi_from_struct!(ControlOperationStatusView => FfiControlOperationStatus {
+    found, op_id, agent_id, aggregate_status, error, vec items,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiSkillSource {
@@ -966,19 +646,9 @@ pub enum FfiSkillSource {
     Builtin,
 }
 
-impl From<SkillSource> for FfiSkillSource {
-    fn from(v: SkillSource) -> Self {
-        match v {
-            SkillSource::OrbitUser => Self::OrbitUser,
-            SkillSource::OrbitProject => Self::OrbitProject,
-            SkillSource::ClaudeUser => Self::ClaudeUser,
-            SkillSource::ClaudeProject => Self::ClaudeProject,
-            SkillSource::CodexUser => Self::CodexUser,
-            SkillSource::AntigravityUser => Self::AntigravityUser,
-            SkillSource::Builtin => Self::Builtin,
-        }
-    }
-}
+ffi_from_enum!(SkillSource => FfiSkillSource {
+    OrbitUser, OrbitProject, ClaudeUser, ClaudeProject, CodexUser, AntigravityUser, Builtin,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiManagedSkillRecord {
@@ -1000,28 +670,10 @@ pub struct FfiManagedSkillRecord {
     pub is_command: bool,
 }
 
-impl From<ManagedSkillRecord> for FfiManagedSkillRecord {
-    fn from(v: ManagedSkillRecord) -> Self {
-        Self {
-            id: v.id,
-            slug: v.slug,
-            name: v.name,
-            description: v.description,
-            source: v.source.into(),
-            path: v.path,
-            enabled: v.enabled,
-            editable: v.editable,
-            triggers: v.triggers,
-            allowed_tools: v.allowed_tools,
-            has_scripts: v.has_scripts,
-            has_references: v.has_references,
-            approx_tokens: v.approx_tokens,
-            updated_at_ms: v.updated_at_ms,
-            argument_hint: v.argument_hint,
-            is_command: v.is_command,
-        }
-    }
-}
+ffi_from_struct!(ManagedSkillRecord => FfiManagedSkillRecord {
+    id, slug, name, description, source, path, enabled, editable, triggers, allowed_tools,
+    has_scripts, has_references, approx_tokens, updated_at_ms, argument_hint, is_command,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiMcpServerScope {
@@ -1032,17 +684,9 @@ pub enum FfiMcpServerScope {
     AntigravityUser,
 }
 
-impl From<McpServerScope> for FfiMcpServerScope {
-    fn from(v: McpServerScope) -> Self {
-        match v {
-            McpServerScope::OrbitUser => Self::OrbitUser,
-            McpServerScope::ProjectDotMcp => Self::ProjectDotMcp,
-            McpServerScope::ClaudeUser => Self::ClaudeUser,
-            McpServerScope::CodexUser => Self::CodexUser,
-            McpServerScope::AntigravityUser => Self::AntigravityUser,
-        }
-    }
-}
+ffi_from_enum!(McpServerScope => FfiMcpServerScope {
+    OrbitUser, ProjectDotMcp, ClaudeUser, CodexUser, AntigravityUser,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiMcpTransportKind {
@@ -1056,16 +700,10 @@ pub enum FfiMcpTransportKind {
     },
 }
 
-impl From<McpTransportKind> for FfiMcpTransportKind {
-    fn from(v: McpTransportKind) -> Self {
-        match v {
-            McpTransportKind::Stdio { command, args } => Self::Stdio { command, args },
-            McpTransportKind::StreamableHttp { url, header_keys } => {
-                Self::StreamableHttp { url, header_keys }
-            }
-        }
-    }
-}
+ffi_from_data_enum!(McpTransportKind => FfiMcpTransportKind {
+    Stdio { command, args },
+    StreamableHttp { url, header_keys },
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiMcpToolSummary {
@@ -1073,14 +711,7 @@ pub struct FfiMcpToolSummary {
     pub description: String,
 }
 
-impl From<McpToolSummary> for FfiMcpToolSummary {
-    fn from(v: McpToolSummary) -> Self {
-        Self {
-            name: v.name,
-            description: v.description,
-        }
-    }
-}
+ffi_from_struct!(McpToolSummary => FfiMcpToolSummary { name, description });
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiMcpProbeResult {
@@ -1094,20 +725,9 @@ pub struct FfiMcpProbeResult {
     pub probed_at_ms: u64,
 }
 
-impl From<McpProbeResult> for FfiMcpProbeResult {
-    fn from(v: McpProbeResult) -> Self {
-        Self {
-            ok: v.ok,
-            server_name: v.server_name,
-            server_version: v.server_version,
-            protocol_version: v.protocol_version,
-            tools: v.tools.into_iter().map(Into::into).collect(),
-            latency_ms: v.latency_ms,
-            error: v.error,
-            probed_at_ms: v.probed_at_ms,
-        }
-    }
-}
+ffi_from_struct!(McpProbeResult => FfiMcpProbeResult {
+    ok, server_name, server_version, protocol_version, vec tools, latency_ms, error, probed_at_ms,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiExternalMcpServerRecord {
@@ -1124,23 +744,10 @@ pub struct FfiExternalMcpServerRecord {
     pub last_probe: Option<FfiMcpProbeResult>,
 }
 
-impl From<ExternalMcpServerRecord> for FfiExternalMcpServerRecord {
-    fn from(v: ExternalMcpServerRecord) -> Self {
-        Self {
-            id: v.id,
-            name: v.name,
-            scope: v.scope.into(),
-            transport: v.transport.into(),
-            env_keys: v.env_keys,
-            masked_env: v.masked_env.into_iter().collect(),
-            masked_headers: v.masked_headers.into_iter().collect(),
-            enabled: v.enabled,
-            editable: v.editable,
-            source_path: v.source_path,
-            last_probe: v.last_probe.map(Into::into),
-        }
-    }
-}
+ffi_from_struct!(ExternalMcpServerRecord => FfiExternalMcpServerRecord {
+    id, name, scope, transport, env_keys, col masked_env, col masked_headers, enabled, editable,
+    source_path, opt last_probe,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOrbitPluginCapabilities {
@@ -1151,17 +758,9 @@ pub struct FfiOrbitPluginCapabilities {
     pub max_memory_bytes: Option<u32>,
 }
 
-impl From<OrbitPluginCapabilities> for FfiOrbitPluginCapabilities {
-    fn from(v: OrbitPluginCapabilities) -> Self {
-        Self {
-            fs_read_globs: v.fs_read_globs,
-            http_domains: v.http_domains,
-            hook_events: v.hook_events,
-            max_fuel: v.max_fuel,
-            max_memory_bytes: v.max_memory_bytes,
-        }
-    }
-}
+ffi_from_struct!(OrbitPluginCapabilities => FfiOrbitPluginCapabilities {
+    fs_read_globs, http_domains, hook_events, max_fuel, max_memory_bytes,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOrbitPluginMcpOp {
@@ -1169,14 +768,7 @@ pub struct FfiOrbitPluginMcpOp {
     pub description: String,
 }
 
-impl From<OrbitPluginMcpOp> for FfiOrbitPluginMcpOp {
-    fn from(v: OrbitPluginMcpOp) -> Self {
-        Self {
-            name: v.name,
-            description: v.description,
-        }
-    }
-}
+ffi_from_struct!(OrbitPluginMcpOp => FfiOrbitPluginMcpOp { name, description });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiOrbitPluginUiSlot {
@@ -1185,15 +777,9 @@ pub enum FfiOrbitPluginUiSlot {
     SettingsPanel,
 }
 
-impl From<OrbitPluginUiSlot> for FfiOrbitPluginUiSlot {
-    fn from(v: OrbitPluginUiSlot) -> Self {
-        match v {
-            OrbitPluginUiSlot::SidePanelTab => Self::SidePanelTab,
-            OrbitPluginUiSlot::StageCard => Self::StageCard,
-            OrbitPluginUiSlot::SettingsPanel => Self::SettingsPanel,
-        }
-    }
-}
+ffi_from_enum!(OrbitPluginUiSlot => FfiOrbitPluginUiSlot {
+    SidePanelTab, StageCard, SettingsPanel,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOrbitPluginUiSlotDecl {
@@ -1201,14 +787,7 @@ pub struct FfiOrbitPluginUiSlotDecl {
     pub title: String,
 }
 
-impl From<OrbitPluginUiSlotDecl> for FfiOrbitPluginUiSlotDecl {
-    fn from(v: OrbitPluginUiSlotDecl) -> Self {
-        Self {
-            slot: v.slot.into(),
-            title: v.title,
-        }
-    }
-}
+ffi_from_struct!(OrbitPluginUiSlotDecl => FfiOrbitPluginUiSlotDecl { slot, title });
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOrbitPluginManifest {
@@ -1223,21 +802,9 @@ pub struct FfiOrbitPluginManifest {
     pub ui_slots: Vec<FfiOrbitPluginUiSlotDecl>,
 }
 
-impl From<OrbitPluginManifest> for FfiOrbitPluginManifest {
-    fn from(v: OrbitPluginManifest) -> Self {
-        Self {
-            id: v.id,
-            name: v.name,
-            version: v.version,
-            description: v.description,
-            author: v.author,
-            wasm_entry: v.wasm_entry,
-            capabilities: v.capabilities.into(),
-            mcp_ops: v.mcp_ops.into_iter().map(Into::into).collect(),
-            ui_slots: v.ui_slots.into_iter().map(Into::into).collect(),
-        }
-    }
-}
+ffi_from_struct!(OrbitPluginManifest => FfiOrbitPluginManifest {
+    id, name, version, description, author, wasm_entry, capabilities, vec mcp_ops, vec ui_slots,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiInstalledPlugin {
@@ -1245,14 +812,7 @@ pub struct FfiInstalledPlugin {
     pub enabled: bool,
 }
 
-impl From<InstalledPluginView> for FfiInstalledPlugin {
-    fn from(v: InstalledPluginView) -> Self {
-        Self {
-            manifest: v.manifest.into(),
-            enabled: v.enabled,
-        }
-    }
-}
+ffi_from_struct!(InstalledPluginView => FfiInstalledPlugin { manifest, enabled });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiMemoryStatus {
@@ -1261,25 +821,7 @@ pub enum FfiMemoryStatus {
     NeedsRevalidation,
 }
 
-impl From<MemoryStatus> for FfiMemoryStatus {
-    fn from(v: MemoryStatus) -> Self {
-        match v {
-            MemoryStatus::Hypothesis => Self::Hypothesis,
-            MemoryStatus::Confirmed => Self::Confirmed,
-            MemoryStatus::NeedsRevalidation => Self::NeedsRevalidation,
-        }
-    }
-}
-
-impl From<FfiMemoryStatus> for MemoryStatus {
-    fn from(v: FfiMemoryStatus) -> Self {
-        match v {
-            FfiMemoryStatus::Hypothesis => Self::Hypothesis,
-            FfiMemoryStatus::Confirmed => Self::Confirmed,
-            FfiMemoryStatus::NeedsRevalidation => Self::NeedsRevalidation,
-        }
-    }
-}
+ffi_bi_enum!(MemoryStatus <=> FfiMemoryStatus { Hypothesis, Confirmed, NeedsRevalidation });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiMemoryCategory {
@@ -1291,31 +833,9 @@ pub enum FfiMemoryCategory {
     Preference,
 }
 
-impl From<MemoryCategory> for FfiMemoryCategory {
-    fn from(v: MemoryCategory) -> Self {
-        match v {
-            MemoryCategory::Architecture => Self::Architecture,
-            MemoryCategory::Convention => Self::Convention,
-            MemoryCategory::Debugging => Self::Debugging,
-            MemoryCategory::Workflow => Self::Workflow,
-            MemoryCategory::Decision => Self::Decision,
-            MemoryCategory::Preference => Self::Preference,
-        }
-    }
-}
-
-impl From<FfiMemoryCategory> for MemoryCategory {
-    fn from(v: FfiMemoryCategory) -> Self {
-        match v {
-            FfiMemoryCategory::Architecture => Self::Architecture,
-            FfiMemoryCategory::Convention => Self::Convention,
-            FfiMemoryCategory::Debugging => Self::Debugging,
-            FfiMemoryCategory::Workflow => Self::Workflow,
-            FfiMemoryCategory::Decision => Self::Decision,
-            FfiMemoryCategory::Preference => Self::Preference,
-        }
-    }
-}
+ffi_bi_enum!(MemoryCategory <=> FfiMemoryCategory {
+    Architecture, Convention, Debugging, Workflow, Decision, Preference,
+});
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiProjectMemoryItem {
@@ -1337,28 +857,11 @@ pub struct FfiProjectMemoryItem {
     pub last_accessed_ms: i64,
 }
 
-impl From<ProjectMemoryItem> for FfiProjectMemoryItem {
-    fn from(v: ProjectMemoryItem) -> Self {
-        Self {
-            id: v.id,
-            workspace_root: v.workspace_root,
-            title: v.title,
-            content: v.content,
-            category: v.category.into(),
-            status: v.status.into(),
-            confidence: v.confidence,
-            file_paths: v.file_paths,
-            tags: v.tags,
-            source_provider: v.source_provider,
-            source_agent_id: v.source_agent_id,
-            source_path: v.source_path,
-            access_count: v.access_count,
-            created_at_ms: v.created_at_ms,
-            updated_at_ms: v.updated_at_ms,
-            last_accessed_ms: v.last_accessed_ms,
-        }
-    }
-}
+ffi_from_struct!(ProjectMemoryItem => FfiProjectMemoryItem {
+    id, workspace_root, title, content, category, status, confidence, file_paths, tags,
+    source_provider, source_agent_id, source_path, access_count, created_at_ms, updated_at_ms,
+    last_accessed_ms,
+});
 
 // ---------------------------------------------------------------------------
 // Group 5: Generalized Agent Update DTO
@@ -1409,11 +912,10 @@ impl OrbitMobileCore {
     ) -> Vec<FfiStageTurn> {
         let start = usize::try_from(start_turn_index).unwrap_or(usize::MAX);
         let limit = usize::try_from(count).unwrap_or(usize::MAX);
-        self.inner
-            .agent_stage_turns_slice(&host_id, &agent_id, start, limit)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        ffi_vec(
+            self.inner
+                .agent_stage_turns_slice(&host_id, &agent_id, start, limit),
+        )
     }
 
     pub fn compact_agent_context(
@@ -1423,9 +925,7 @@ impl OrbitMobileCore {
     ) -> Result<(), FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let agent_id = normalize_required_id(&agent_id, "agent_id")?;
-        self.inner
-            .run_mobile_rpc(self.inner.compact_agent_context(&host_id, &agent_id))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.compact_agent_context(&host_id, &agent_id))
     }
 
     pub fn send_prompt_with_behavior(
@@ -1434,18 +934,15 @@ impl OrbitMobileCore {
     ) -> Result<(), FfiOrbitError> {
         let host_id = normalize_required_id(&req.host_id, "host_id")?;
         let agent_id = normalize_required_id(&req.agent_id, "agent_id")?;
-        let badges = req.badges.into_iter().map(Into::into).collect();
-        self.inner
-            .run_mobile_rpc(self.inner.send_prompt_with_behavior_and_id_async(
-                &host_id,
-                &agent_id,
-                &req.prompt,
-                req.display_prompt,
-                badges,
-                req.behavior.into(),
-                req.message_id,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.send_prompt_with_behavior_and_id_async(
+            &host_id,
+            &agent_id,
+            &req.prompt,
+            req.display_prompt,
+            ffi_vec(req.badges),
+            req.behavior.into(),
+            req.message_id,
+        ))
     }
 
     pub fn preview_rewind_agent(
@@ -1456,20 +953,15 @@ impl OrbitMobileCore {
     ) -> Result<FfiRewindPreview, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let agent_id = normalize_required_id(&agent_id, "agent_id")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .preview_rewind_agent_on_host(&host_id, &agent_id, to_seq),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .preview_rewind_agent_on_host(&host_id, &agent_id, to_seq),
+        )
     }
 
     pub fn get_composer_draft(&self, draft_key: String) -> Result<Option<String>, FfiOrbitError> {
         let draft_key = normalize_required_id(&draft_key, "draft_key")?;
-        self.inner
-            .get_composer_draft(&draft_key)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.inner.get_composer_draft(&draft_key).map_err(ffi_err)
     }
 
     pub fn set_composer_draft(
@@ -1480,14 +972,14 @@ impl OrbitMobileCore {
         let draft_key = normalize_required_id(&draft_key, "draft_key")?;
         self.inner
             .set_composer_draft(&draft_key, &draft_json)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(ffi_err)
     }
 
     pub fn delete_composer_draft(&self, draft_key: String) -> Result<(), FfiOrbitError> {
         let draft_key = normalize_required_id(&draft_key, "draft_key")?;
         self.inner
             .delete_composer_draft(&draft_key)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(ffi_err)
     }
 
     pub fn mark_agent_read(&self, host_id: String, agent_id: String) {
@@ -1512,15 +1004,11 @@ impl OrbitMobileCore {
         since_ms: Option<i64>,
     ) -> Result<Vec<FfiPersonalAgentActivityEntry>, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
-        let clamped_limit = limit.clamp(1, 500);
-        self.inner
-            .run_mobile_rpc(self.inner.list_personal_agent_activity(
-                &host_id,
-                clamped_limit,
-                since_ms,
-            ))
-            .map(|items| items.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(self.inner.list_personal_agent_activity(
+            &host_id,
+            limit.clamp(1, 500),
+            since_ms,
+        ))
     }
 
     pub fn create_workspace_v2(
@@ -1529,17 +1017,14 @@ impl OrbitMobileCore {
     ) -> Result<(), FfiOrbitError> {
         let host_id = normalize_required_id(&req.host_id, "host_id")?;
         let source_cwd = validate_required_path(&req.source_cwd, "source_cwd")?;
-        let title = normalize_optional_trimmed(req.title);
-        let worktree_branch = normalize_optional_trimmed(req.worktree_branch);
-        let base_ref = normalize_optional_trimmed(req.base_ref);
         self.inner.create_workspace_v2(
             &host_id,
             &source_cwd,
-            title,
+            opt_trimmed(req.title),
             req.isolation.into(),
             req.worktree_mode.into(),
-            worktree_branch,
-            base_ref,
+            opt_trimmed(req.worktree_branch),
+            opt_trimmed(req.base_ref),
             req.pr_number,
         );
         Ok(())
@@ -1553,13 +1038,11 @@ impl OrbitMobileCore {
     ) -> Result<(), FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let workspace_id = normalize_required_id(&workspace_id, "workspace_id")?;
-        self.inner
-            .run_mobile_rpc(self.inner.archive_workspace_confirmed(
-                &host_id,
-                &workspace_id,
-                keep_agents_unclassified,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.archive_workspace_confirmed(
+            &host_id,
+            &workspace_id,
+            keep_agents_unclassified,
+        ))
     }
 
     pub fn unarchive_workspace(
@@ -1569,12 +1052,10 @@ impl OrbitMobileCore {
     ) -> Result<(), FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let workspace_id = normalize_required_id(&workspace_id, "workspace_id")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .unarchive_workspace_confirmed(&host_id, &workspace_id),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .unarchive_workspace_confirmed(&host_id, &workspace_id),
+        )
     }
 
     pub fn rename_workspace_confirmed(
@@ -1586,13 +1067,10 @@ impl OrbitMobileCore {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let workspace_id = normalize_required_id(&workspace_id, "workspace_id")?;
         let trimmed_title = normalize_required_id(&title, "title")?;
-        self.inner
-            .run_mobile_rpc(self.inner.rename_workspace_confirmed(
-                &host_id,
-                &workspace_id,
-                &trimmed_title,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .rename_workspace_confirmed(&host_id, &workspace_id, &trimmed_title),
+        )
     }
 
     pub fn request_workspace_scripts(
@@ -1611,13 +1089,10 @@ impl OrbitMobileCore {
     ) -> Result<Vec<FfiWorkspaceScriptInfo>, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let workspace_id = normalize_required_id(&workspace_id, "workspace_id")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .list_workspace_scripts_confirmed(&host_id, &workspace_id),
-            )
-            .map(|scripts| scripts.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(
+            self.inner
+                .list_workspace_scripts_confirmed(&host_id, &workspace_id),
+        )
     }
 
     pub fn start_workspace_script(
@@ -1629,13 +1104,10 @@ impl OrbitMobileCore {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let workspace_id = normalize_required_id(&workspace_id, "workspace_id")?;
         let script_name = normalize_required_id(&script_name, "script_name")?;
-        self.inner
-            .run_mobile_rpc(self.inner.start_workspace_script_confirmed(
-                &host_id,
-                &workspace_id,
-                &script_name,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .start_workspace_script_confirmed(&host_id, &workspace_id, &script_name),
+        )
     }
 
     pub fn stop_workspace_script(
@@ -1647,13 +1119,10 @@ impl OrbitMobileCore {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let workspace_id = normalize_required_id(&workspace_id, "workspace_id")?;
         let script_name = normalize_required_id(&script_name, "script_name")?;
-        self.inner
-            .run_mobile_rpc(self.inner.stop_workspace_script_confirmed(
-                &host_id,
-                &workspace_id,
-                &script_name,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .stop_workspace_script_confirmed(&host_id, &workspace_id, &script_name),
+        )
     }
 
     // --- Group 3: Tools (Files / Git / Terminal / Board / Automations) (7 + 1 helper) ---
@@ -1662,12 +1131,12 @@ impl OrbitMobileCore {
         &self,
         req: FfiHighlightWorkspaceCodeRequest,
     ) -> FfiHighlightedCode {
-        let requested = req
+        let capped = req
             .max_lines
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
             .filter(|&n| n > 0)
-            .unwrap_or(MAX_WORKSPACE_HIGHLIGHT_LINES);
-        let capped = requested.min(MAX_WORKSPACE_HIGHLIGHT_LINES);
+            .unwrap_or(MAX_WORKSPACE_HIGHLIGHT_LINES)
+            .min(MAX_WORKSPACE_HIGHLIGHT_LINES);
         highlight_workspace_code_capped_with_plain_lines(
             &req.language,
             &req.code,
@@ -1687,17 +1156,13 @@ impl OrbitMobileCore {
     ) -> Result<GitPushResult, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let cwd = validate_required_path(&cwd, "cwd")?;
-        let remote = normalize_optional_trimmed(remote);
-        let branch = normalize_optional_trimmed(branch);
-        self.inner
-            .run_mobile_rpc(self.inner.git_push_on_host(
-                &host_id,
-                &cwd,
-                remote,
-                branch,
-                set_upstream,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.git_push_on_host(
+            &host_id,
+            &cwd,
+            opt_trimmed(remote),
+            opt_trimmed(branch),
+            set_upstream,
+        ))
     }
 
     pub fn git_discard_files(
@@ -1710,26 +1175,20 @@ impl OrbitMobileCore {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let cwd = validate_required_path(&cwd, "cwd")?;
         if paths.is_empty() {
-            return Err(FfiOrbitError::Core {
-                detail: "git_discard_files requires at least one path".into(),
-            });
+            return Err(ffi_err("git_discard_files requires at least one path"));
         }
         if paths.len() > MAX_GIT_DISCARD_PATHS {
-            return Err(FfiOrbitError::Core {
-                detail: format!("git_discard_files accepts at most {MAX_GIT_DISCARD_PATHS} paths"),
-            });
+            return Err(ffi_err(format!(
+                "git_discard_files accepts at most {MAX_GIT_DISCARD_PATHS} paths"
+            )));
         }
         for path in &paths {
             validate_git_discard_path(path)?;
         }
-        self.inner
-            .run_mobile_rpc(self.inner.git_discard_files_on_host(
-                &host_id,
-                &cwd,
-                paths,
-                include_untracked,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_discard_files_on_host(&host_id, &cwd, paths, include_untracked),
+        )
     }
 
     pub fn git_review_for_mode(
@@ -1778,35 +1237,26 @@ impl OrbitMobileCore {
     ) -> Result<FfiWorkspaceBoardUpdateOutcome, FfiOrbitError> {
         let host_id = normalize_required_id(&req.host_id, "host_id")?;
         let workspace_id = normalize_required_id(&req.workspace_id, "workspace_id")?;
-        let section = normalize_optional_trimmed(req.section);
-        let updated_by = normalize_optional_trimmed(req.updated_by);
-        self.inner
-            .run_mobile_rpc(self.inner.update_workspace_board_cas_on_host(
-                &host_id,
-                &workspace_id,
-                req.content,
-                section,
-                req.expected_revision,
-                updated_by,
-            ))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.update_workspace_board_cas_on_host(
+            &host_id,
+            &workspace_id,
+            req.content,
+            opt_trimmed(req.section),
+            req.expected_revision,
+            opt_trimmed(req.updated_by),
+        ))
     }
 
     pub fn update_schedule(&self, req: FfiUpdateScheduleRequest) -> Result<(), FfiOrbitError> {
         let host_id = normalize_required_id(&req.host_id, "host_id")?;
         let schedule_id = normalize_required_id(&req.schedule_id, "schedule_id")?;
-        let name = normalize_optional_trimmed(req.name);
-        let cron_expr = normalize_optional_trimmed(req.cron_expr);
-        let timezone = normalize_optional_trimmed(req.timezone);
-        let prompt = normalize_optional_trimmed(req.prompt);
         self.inner.update_schedule(
             &host_id,
             &schedule_id,
-            name,
-            cron_expr,
-            timezone,
-            prompt,
+            opt_trimmed(req.name),
+            opt_trimmed(req.cron_expr),
+            opt_trimmed(req.timezone),
+            opt_trimmed(req.prompt),
             req.max_runs,
             req.archive_on_finish,
         );
@@ -1820,10 +1270,7 @@ impl OrbitMobileCore {
         host_id: String,
     ) -> Result<Option<FfiSandboxPolicy>, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
-        self.inner
-            .run_mobile_rpc(self.inner.get_sandbox_config(&host_id))
-            .map(|opt| opt.map(Into::into))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_opt(self.inner.get_sandbox_config(&host_id))
     }
 
     pub fn get_control_operation_status(
@@ -1833,13 +1280,10 @@ impl OrbitMobileCore {
     ) -> Result<FfiControlOperationStatus, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let op_id = normalize_required_id(&op_id, "op_id")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .get_control_operation_status_on_host(&host_id, &op_id),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .get_control_operation_status_on_host(&host_id, &op_id),
+        )
     }
 
     pub fn list_managed_skills(
@@ -1849,10 +1293,7 @@ impl OrbitMobileCore {
     ) -> Result<Vec<FfiManagedSkillRecord>, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let exact_cwd = normalize_optional_path(cwd, "cwd")?;
-        self.inner
-            .run_mobile_rpc(self.inner.list_managed_skills_async(&host_id, exact_cwd))
-            .map(|items| items.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(self.inner.list_managed_skills_async(&host_id, exact_cwd))
     }
 
     pub fn list_external_mcp_servers(
@@ -1862,13 +1303,10 @@ impl OrbitMobileCore {
     ) -> Result<Vec<FfiExternalMcpServerRecord>, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let exact_cwd = normalize_optional_path(cwd, "cwd")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .list_external_mcp_servers_async(&host_id, exact_cwd),
-            )
-            .map(|items| items.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(
+            self.inner
+                .list_external_mcp_servers_async(&host_id, exact_cwd),
+        )
     }
 
     pub fn toggle_external_mcp_server(
@@ -1881,21 +1319,15 @@ impl OrbitMobileCore {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let server_id = normalize_required_id(&server_id, "server_id")?;
         let exact_cwd = normalize_optional_path(cwd, "cwd")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .toggle_external_mcp_server_async(&host_id, &server_id, enabled, exact_cwd),
-            )
-            .map(|items| items.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(
+            self.inner
+                .toggle_external_mcp_server_async(&host_id, &server_id, enabled, exact_cwd),
+        )
     }
 
     pub fn list_plugins(&self, host_id: String) -> Result<Vec<FfiInstalledPlugin>, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
-        self.inner
-            .run_mobile_rpc(self.inner.list_plugins(&host_id))
-            .map(|items| items.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(self.inner.list_plugins(&host_id))
     }
 
     pub fn set_plugin_enabled(
@@ -1906,9 +1338,7 @@ impl OrbitMobileCore {
     ) -> Result<(), FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let plugin_id = normalize_required_id(&plugin_id, "plugin_id")?;
-        self.inner
-            .run_mobile_rpc(self.inner.set_plugin_enabled(&host_id, &plugin_id, enabled))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.set_plugin_enabled(&host_id, &plugin_id, enabled))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1924,17 +1354,14 @@ impl OrbitMobileCore {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let exact_cwd = validate_required_path(&cwd, "cwd")?;
         let clamped_limit = Some(limit.unwrap_or(200).clamp(1, 500));
-        self.inner
-            .run_mobile_rpc(self.inner.list_project_memories(
-                &host_id,
-                &exact_cwd,
-                status.map(Into::into),
-                category.map(Into::into),
-                query,
-                clamped_limit,
-            ))
-            .map(|items| items.into_iter().map(Into::into).collect())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc_vec(self.inner.list_project_memories(
+            &host_id,
+            &exact_cwd,
+            status.map(Into::into),
+            category.map(Into::into),
+            query,
+            clamped_limit,
+        ))
     }
 
     pub fn confirm_project_memory(
@@ -1946,13 +1373,10 @@ impl OrbitMobileCore {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let exact_cwd = validate_required_path(&cwd, "cwd")?;
         let memory_id = normalize_required_id(&memory_id, "memory_id")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .confirm_project_memory(&host_id, &exact_cwd, &memory_id),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .confirm_project_memory(&host_id, &exact_cwd, &memory_id),
+        )
     }
 
     pub fn delete_project_memory(
@@ -1964,21 +1388,17 @@ impl OrbitMobileCore {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let exact_cwd = validate_required_path(&cwd, "cwd")?;
         let memory_id = normalize_required_id(&memory_id, "memory_id")?;
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .delete_project_memory(&host_id, &exact_cwd, &memory_id),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .delete_project_memory(&host_id, &exact_cwd, &memory_id),
+        )
     }
 
     pub fn export_host_pairing_uri(&self, host_id: String) -> Result<String, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         self.inner
             .export_host_pairing_uri(&host_id)
-            .map_err(|e| FfiOrbitError::Core {
-                detail: e.to_string(),
-            })
+            .map_err(ffi_err)
     }
 
     // --- Group 5: Generalized Agent Update (1) ---

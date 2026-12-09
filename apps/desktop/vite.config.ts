@@ -20,7 +20,16 @@ export default defineConfig({
         manualChunks(id) {
           if (id.includes("@xterm/")) return "xterm";
           if (id.includes("@codemirror/") || id.includes("@lezer/")) return "codemirror";
-          if (id.includes("@base-ui/") || id.includes("lucide-react")) return "ui-vendor";
+          if (
+            id.includes("@base-ui/") ||
+            id.includes("lucide-react") ||
+            id.includes("tailwind-merge") ||
+            id.includes("class-variance-authority") ||
+            id.includes("node_modules/clsx") ||
+            id.includes("@tanstack/")
+          ) {
+            return "ui-vendor";
+          }
           if (id.includes("node_modules/react")) return "react-vendor";
         },
       },

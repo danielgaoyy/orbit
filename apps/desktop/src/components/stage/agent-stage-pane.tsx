@@ -7,6 +7,7 @@ import {
   X,
 } from "lucide-react";
 import { resolveComposerEnterAction } from "@/components/composer/omni-composer";
+import { useDoubleEscInterrupt } from "@/components/composer/use-composer-helpers";
 import {
   ConversationViewport,
   useViewportAnchorHold,
@@ -174,7 +175,10 @@ export const AgentStagePane = memo(function AgentStagePane({
     useState<PromptImagePreviewTarget | null>(null);
   const handleCloseImagePreview = useCallback(() => setImagePreviewTarget(null), []);
   const replyIme = useImeCompositionGuard();
-  const lastEscTimeRef = useRef<number>(0);
+  const handleInterrupt = useCallback(() => {
+    void orbitIpc.interruptAgent(hostId, agentId);
+  }, [hostId, agentId]);
+  const handleDoubleEsc = useDoubleEscInterrupt(isTurnBusy, handleInterrupt);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
   const holdViewport = useViewportAnchorHold(viewportRef, stickToBottomRef);
@@ -436,17 +440,7 @@ export const AgentStagePane = memo(function AgentStagePane({
             {...replyIme.compositionProps}
             onKeyDown={(e) => {
               if (replyIme.shouldIgnoreKeyDown(e)) return;
-              if (e.key === "Escape" && isTurnBusy) {
-                const now = Date.now();
-                if (now - lastEscTimeRef.current < 420) {
-                  lastEscTimeRef.current = 0;
-                  e.preventDefault();
-                  void orbitIpc.interruptAgent(hostId, agentId);
-                } else {
-                  lastEscTimeRef.current = now;
-                }
-                return;
-              }
+              if (handleDoubleEsc(e)) return;
               const enterAction = resolveComposerEnterAction(
                 e,
                 true,

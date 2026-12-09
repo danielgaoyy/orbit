@@ -12,7 +12,8 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS security_audit_chain
 seq INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL, category TEXT NOT NULL,
 action TEXT NOT NULL, actor TEXT NOT NULL, host_id TEXT, agent_id TEXT, outcome TEXT NOT NULL,
 details_json TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL, checkpoint_sig TEXT);
-CREATE INDEX IF NOT EXISTS idx_audit_category_outcome ON security_audit_chain(category, outcome);";
+CREATE INDEX IF NOT EXISTS idx_audit_category_outcome ON security_audit_chain(category, outcome);
+CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON security_audit_chain(category, timestamp_ms);";
 
 #[derive(Debug, Serialize)]
 pub struct AuditEntry {
@@ -189,7 +190,7 @@ impl OrbitStore {
         &self,
         verifying_key: Option<&VerifyingKey>,
     ) -> Result<AuditChainVerification, StoreError> {
-        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         let high_water = audit_high_water(&tx)?;
         let mut stmt = tx.prepare("SELECT * FROM security_audit_chain ORDER BY seq")?;
@@ -230,7 +231,7 @@ impl OrbitStore {
         before_seq: Option<u64>,
         category: Option<&str>,
     ) -> Result<Vec<AuditEntry>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt=conn.prepare("SELECT * FROM security_audit_chain WHERE (?1 IS NULL OR seq < ?1) AND (?2 IS NULL OR category=?2) ORDER BY seq DESC LIMIT ?3")?;
         Ok(stmt
             .query_map(
@@ -246,7 +247,7 @@ impl OrbitStore {
         category: Option<&str>,
         since_ms: Option<i64>,
     ) -> Result<Vec<AuditEntry>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT * FROM security_audit_chain \
              WHERE (?1 IS NULL OR category=?1) AND (?2 IS NULL OR timestamp_ms >= ?2) \
@@ -264,7 +265,7 @@ impl OrbitStore {
         &self,
         after_seq: u64,
     ) -> Result<(String, Option<u64>), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt =
             conn.prepare("SELECT * FROM security_audit_chain WHERE seq>? ORDER BY seq LIMIT 257")?;
         let mut out = String::new();
@@ -284,7 +285,7 @@ impl OrbitStore {
         Ok((out, None))
     }
     pub fn integrity_ok(&self) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         Ok(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok")
     }
     pub fn audit_count(
@@ -292,7 +293,7 @@ impl OrbitStore {
         category: Option<&str>,
         outcome: Option<&str>,
     ) -> Result<u64, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         Ok(conn.query_row("SELECT count(*) FROM security_audit_chain WHERE (?1 IS NULL OR category=?1) AND (?2 IS NULL OR outcome=?2)",params![category,outcome],|r|r.get(0))?)
     }
 }

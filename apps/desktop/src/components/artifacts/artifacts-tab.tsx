@@ -27,6 +27,13 @@ import { ArtifactSandboxFrame } from "@/components/artifacts/artifact-sandbox-fr
 import { formatArtifactInlineComment } from "@/components/artifacts/mcp-app-bridge";
 import { DiagramBlock } from "@/components/diagram-block";
 import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
+import {
+  SidePanelEmptyState,
+  SidePanelHeader,
+  SidePanelIconBtn,
+  SidePanelSegmented,
+  useTransientCopied,
+} from "@/components/side-panel/side-panel-primitives";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
@@ -43,70 +50,36 @@ import {
 } from "@/lib/orbit-ipc";
 import { formatFileSizeCompact } from "@/lib/session-insights";
 import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { cn, formatRelativeTime, triggerTextDownload } from "@/lib/utils";
 
 type ArtifactViewMode = "preview" | "source" | "history";
 
+const ARTIFACT_KIND_META: Record<
+  ArtifactKind,
+  { icon: typeof FileText; label: string; ext?: string }
+> = {
+  markdown: { icon: FileText, label: "Markdown", ext: "md" },
+  html: { icon: Globe, label: "HTML", ext: "html" },
+  mcp_app: { icon: AppWindow, label: "MCP App", ext: "html" },
+  code: { icon: FileCode2, label: "Code" },
+  svg: { icon: ImageIcon, label: "SVG", ext: "svg" },
+  mermaid: { icon: Workflow, label: "Mermaid", ext: "mmd" },
+};
+
 function ArtifactKindIcon({
   kind,
-  className = "h-[13.5px] w-[13.5px] shrink-0",
+  className = "size-[13.5px] shrink-0",
 }: {
   kind: ArtifactKind;
   className?: string;
 }) {
-  switch (kind) {
-    case "markdown":
-      return <FileText className={className} />;
-    case "html":
-      return <Globe className={className} />;
-    case "mcp_app":
-      return <AppWindow className={className} />;
-    case "code":
-      return <FileCode2 className={className} />;
-    case "svg":
-      return <ImageIcon className={className} />;
-    case "mermaid":
-      return <Workflow className={className} />;
-  }
-}
-
-function artifactKindLabel(kind: ArtifactKind): string {
-  switch (kind) {
-    case "markdown":
-      return "Markdown";
-    case "html":
-      return "HTML";
-    case "mcp_app":
-      return "MCP App";
-    case "code":
-      return "Code";
-    case "svg":
-      return "SVG";
-    case "mermaid":
-      return "Mermaid";
-  }
+  const Icon = ARTIFACT_KIND_META[kind].icon;
+  return <Icon className={className} />;
 }
 
 function sanitizeDownloadExtension(summary: ArtifactSummary): string {
-  let raw: string;
-  switch (summary.kind) {
-    case "markdown":
-      raw = "md";
-      break;
-    case "html":
-    case "mcp_app":
-      raw = "html";
-      break;
-    case "svg":
-      raw = "svg";
-      break;
-    case "mermaid":
-      raw = "mmd";
-      break;
-    case "code":
-      raw = summary.language?.trim().toLowerCase() || "txt";
-      break;
-  }
+  const raw =
+    ARTIFACT_KIND_META[summary.kind].ext ?? (summary.language?.trim().toLowerCase() || "txt");
   const clean = raw.replace(/[^a-z0-9]/g, "").slice(0, 12);
   return /^[a-z0-9]{1,12}$/.test(clean) ? clean : "txt";
 }
@@ -123,22 +96,6 @@ function computeSafeFence(content: string): string {
     }
   }
   return "`".repeat(Math.max(3, maxRun + 1));
-}
-
-function formatRelativeTime(iso: string): string {
-  try {
-    const ts = Date.parse(iso);
-    if (!Number.isFinite(ts)) return "";
-    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-    if (diffSec < 60) return "just now";
-    const mins = Math.floor(diffSec / 60);
-    if (mins < 60) return `${mins}m ago`;
-    const hours = Math.floor(mins / 60);
-    if (hours < 24) return `${hours}h ago`;
-    return new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  } catch {
-    return "";
-  }
 }
 
 /**
@@ -311,7 +268,7 @@ const InlineArtifactCommentComposer = memo(function InlineArtifactCommentCompose
 export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanelTab }) {
   const resolvedTheme = useOrbitSelector((s) => s.resolvedTheme);
   const isDark = resolvedTheme === "dark";
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   const hostId = tab.hostId ?? "";
   const tabAgentId = tab.agentId ?? null;
@@ -345,7 +302,7 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
   const [detail, setDetail] = useState<ArtifactDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const { copied, copyText } = useTransientCopied(1400);
   const [deleting, setDeleting] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
@@ -626,13 +583,7 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
 
   const handleCopy = async () => {
     if (!currentDetail) return;
-    try {
-      await navigator.clipboard.writeText(currentDetail.content);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
-    } catch {
-      orbitActions.showToast("Failed to copy artifact");
-    }
+    await copyText(currentDetail.content, "Failed to copy artifact");
   };
 
   const handleDownload = () => {
@@ -644,15 +595,11 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-|-$/g, "") || currentDetail.summary.artifact_id;
     const ext = sanitizeDownloadExtension(currentDetail.summary);
-    const blob = new Blob([currentDetail.content], {
-      type: "application/octet-stream",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${safeBase}-v${currentDetail.summary.version}.${ext}`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    triggerTextDownload(
+      `${safeBase}-v${currentDetail.summary.version}.${ext}`,
+      currentDetail.content,
+      "application/octet-stream",
+    );
   };
 
   const handleDeleteConfirmed = async () => {
@@ -692,30 +639,28 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
 
   if (artifacts.length === 0 && !loading && !currentDetail) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center">
-        <Blocks className="text-muted-foreground/45 h-7 w-7 stroke-[1.5]" />
-        <div className="text-foreground/85 text-[13px] font-medium">
-          {t("sidePanel.noArtifacts")}
-        </div>
-        <p className="text-muted-foreground max-w-[260px] text-[12px] leading-relaxed">
-          {t("sidePanel.noArtifactsDesc")}
-        </p>
-        <button
-          type="button"
-          onClick={() => void handleRefreshList()}
-          className="border-border hover:bg-accent text-muted-foreground hover:text-foreground mt-1 inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[12px] transition-colors"
-        >
-          <RefreshCw className="h-3 w-3" />
-          <span>{t("common.refresh")}</span>
-        </button>
-      </div>
+      <SidePanelEmptyState
+        icon={<Blocks className="text-muted-foreground/45 size-7 stroke-[1.5]" />}
+        title={t("sidePanel.noArtifacts")}
+        description={t("sidePanel.noArtifactsDesc")}
+        action={
+          <button
+            type="button"
+            onClick={() => void handleRefreshList()}
+            className="border-border hover:bg-accent text-muted-foreground hover:text-foreground mt-1 inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[12px] transition-colors"
+          >
+            <RefreshCw className="size-3" />
+            <span>{t("common.refresh")}</span>
+          </button>
+        }
+      />
     );
   }
 
   return (
     <div ref={selectorContainerRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* Slim Header: Selector + Segmented Switch + Actions */}
-      <div className="border-border/80 flex h-[38px] shrink-0 items-center justify-between gap-2 border-b px-2.5">
+      <SidePanelHeader height={38} className="border-border/80 px-2.5">
         {/* Artifact Switcher Trigger */}
         <div className="relative flex min-w-0 flex-1 items-center gap-1.5">
           <button
@@ -728,7 +673,7 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
             {activeSummary && (
               <ArtifactKindIcon
                 kind={activeSummary.kind}
-                className="text-muted-foreground h-[13.5px] w-[13.5px] shrink-0"
+                className="text-muted-foreground size-[13.5px] shrink-0"
               />
             )}
             <span className="text-foreground truncate text-[12.5px] font-medium">
@@ -742,7 +687,7 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
             {artifacts.length > 1 && (
               <ChevronDown
                 className={cn(
-                  "text-muted-foreground h-3 w-3 shrink-0 transition-transform",
+                  "text-muted-foreground size-3 shrink-0 transition-transform",
                   selectorOpen && "rotate-180",
                 )}
               />
@@ -751,66 +696,28 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
         </div>
 
         {/* Segmented Preview | Source | History */}
-        <div className="bg-muted/65 flex shrink-0 items-center rounded-md p-0.5 text-[11px]">
-          {(
-            [
-              { mode: "preview", label: t("sidePanel.viewPreview") },
-              { mode: "source", label: t("sidePanel.viewSource") },
-              { mode: "history", label: t("sidePanel.viewHistory") },
-            ] as const
-          ).map(({ mode, label }) => (
-            <button
-              key={mode}
-              type="button"
-              onClick={() => setViewMode(mode)}
-              className={cn(
-                "inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[5px] px-2 transition-colors",
-                viewMode === mode
-                  ? "bg-background text-foreground font-medium shadow-2xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {mode === "preview" && <Eye className="h-3 w-3" />}
-              {mode === "source" && <Code2 className="h-3 w-3" />}
-              {mode === "history" && <History className="h-3 w-3" />}
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
+        <SidePanelSegmented
+          value={viewMode}
+          onChange={setViewMode}
+          className="bg-muted/65 text-[11px]"
+          options={[
+            { value: "preview", icon: <Eye className="size-3" />, label: t("sidePanel.viewPreview") },
+            { value: "source", icon: <Code2 className="size-3" />, label: t("sidePanel.viewSource") },
+            { value: "history", icon: <History className="size-3" />, label: t("sidePanel.viewHistory") },
+          ]}
+        />
 
         {/* Compact Action Icons */}
         <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            title="Comment on artifact"
-            disabled={!currentDetail}
-            onClick={openInlineCommentFromSelection}
-            className="text-muted-foreground hover:text-foreground inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-md hover:bg-black/[0.05] disabled:opacity-40 dark:hover:bg-white/[0.07]"
-          >
-            <MessageSquarePlus className="h-[13.5px] w-[13.5px]" />
-          </button>
-          <button
-            type="button"
-            title="Copy source"
-            disabled={!currentDetail}
-            onClick={() => void handleCopy()}
-            className="text-muted-foreground hover:text-foreground inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-md hover:bg-black/[0.05] disabled:opacity-40 dark:hover:bg-white/[0.07]"
-          >
-            {copied ? (
-              <Check className="h-[13.5px] w-[13.5px] text-emerald-500" />
-            ) : (
-              <Copy className="h-[13.5px] w-[13.5px]" />
-            )}
-          </button>
-          <button
-            type="button"
-            title="Download artifact"
-            disabled={!currentDetail}
-            onClick={handleDownload}
-            className="text-muted-foreground hover:text-foreground inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-md hover:bg-black/[0.05] disabled:opacity-40 dark:hover:bg-white/[0.07]"
-          >
-            <Download className="h-[13.5px] w-[13.5px]" />
-          </button>
+          <SidePanelIconBtn size="md" title="Comment on artifact" disabled={!currentDetail} onClick={openInlineCommentFromSelection}>
+            <MessageSquarePlus className="size-[13.5px]" />
+          </SidePanelIconBtn>
+          <SidePanelIconBtn size="md" title="Copy source" disabled={!currentDetail} onClick={() => void handleCopy()}>
+            {copied ? <Check className="size-[13.5px] text-emerald-500" /> : <Copy className="size-[13.5px]" />}
+          </SidePanelIconBtn>
+          <SidePanelIconBtn size="md" title="Download artifact" disabled={!currentDetail} onClick={handleDownload}>
+            <Download className="size-[13.5px]" />
+          </SidePanelIconBtn>
           {confirmDeleteOpen ? (
             <div className="flex items-center gap-1 pl-0.5">
               <button
@@ -821,28 +728,17 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
               >
                 Delete
               </button>
-              <button
-                type="button"
-                aria-label="Cancel delete"
-                onClick={() => setConfirmDeleteOpen(false)}
-                className="text-muted-foreground hover:text-foreground inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded"
-              >
-                <X className="h-3 w-3" />
-              </button>
+              <SidePanelIconBtn size="xs" aria-label="Cancel delete" onClick={() => setConfirmDeleteOpen(false)}>
+                <X className="size-3" />
+              </SidePanelIconBtn>
             </div>
           ) : (
-            <button
-              type="button"
-              title="Delete"
-              disabled={!currentDetail || deleting}
-              onClick={() => setConfirmDeleteOpen(true)}
-              className="text-muted-foreground hover:text-rose-500 inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-md hover:bg-black/[0.05] disabled:opacity-40 dark:hover:bg-white/[0.07]"
-            >
-              <Trash2 className="h-[13.5px] w-[13.5px]" />
-            </button>
+            <SidePanelIconBtn size="md" danger title="Delete" disabled={!currentDetail || deleting} onClick={() => setConfirmDeleteOpen(true)}>
+              <Trash2 className="size-[13.5px]" />
+            </SidePanelIconBtn>
           )}
         </div>
-      </div>
+      </SidePanelHeader>
 
       {/* Collapsible Artifact Selector List */}
       {selectorOpen && (
@@ -879,7 +775,7 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
                     <span className="truncate">{item.title}</span>
                   </span>
                   <span className="text-muted-foreground/75 flex shrink-0 items-center gap-1.5 font-mono text-[10.5px]">
-                    <span>{artifactKindLabel(item.kind)}</span>
+                    <span>{ARTIFACT_KIND_META[item.kind].label}</span>
                     <span>·</span>
                     <span>v{item.version}</span>
                   </span>
@@ -1002,7 +898,9 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
                         </span>
                       )}
                       <span className="text-muted-foreground text-[11px]">
-                        {formatRelativeTime(rev.created_at)}
+                        {Number.isFinite(Date.parse(rev.created_at))
+                          ? formatRelativeTime(Date.parse(rev.created_at), locale)
+                          : ""}
                       </span>
                     </div>
                     {rev.summary_note && (

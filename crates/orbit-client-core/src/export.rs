@@ -19,9 +19,7 @@ use chrono::{DateTime, Utc};
 use orbit_protocol::{
     ProviderKind, TimelineEvent, TimelinePayload, ToolCallDetail, ToolCallStatus,
 };
-use pulldown_cmark::{
-    CodeBlockKind, Event as MdEvent, HeadingLevel, Options as MdOptions, Parser, Tag, TagEnd,
-};
+use pulldown_cmark::{CodeBlockKind, Event as MdEvent, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -587,62 +585,7 @@ fn sanitize_md_single_line(raw: &str) -> String {
 }
 
 fn extract_fenced_blocks_from_markdown(markdown: &str) -> Vec<(String, String)> {
-    let mut md_opts = MdOptions::empty();
-    md_opts.insert(MdOptions::ENABLE_TABLES);
-    md_opts.insert(MdOptions::ENABLE_STRIKETHROUGH);
-    md_opts.insert(MdOptions::ENABLE_TASKLISTS);
-
-    let parser = Parser::new_ext(markdown, md_opts);
-    let mut blocks = Vec::new();
-    let mut active_fenced: Option<(String, String)> = None;
-
-    for event in parser {
-        match event {
-            MdEvent::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                let lang_token = info
-                    .trim()
-                    .split(|c: char| c.is_whitespace() || c == ',')
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                let lang = if lang_token.is_empty() {
-                    "text".to_string()
-                } else {
-                    lang_token.to_string()
-                };
-                active_fenced = Some((lang, String::new()));
-            }
-            MdEvent::Text(chunk) => {
-                if let Some((_, ref mut buf)) = active_fenced {
-                    buf.push_str(&chunk);
-                }
-            }
-            MdEvent::End(TagEnd::CodeBlock) => {
-                if let Some((lang, mut code)) = active_fenced.take() {
-                    if code.ends_with('\n') {
-                        code.pop();
-                        if code.ends_with('\r') {
-                            code.pop();
-                        }
-                    }
-                    blocks.push((lang, code));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if let Some((lang, mut code)) = active_fenced {
-        if code.ends_with('\n') {
-            code.pop();
-            if code.ends_with('\r') {
-                code.pop();
-            }
-        }
-        blocks.push((lang, code));
-    }
-
-    blocks
+    crate::render::extract_fenced_code_blocks(markdown)
 }
 
 // ---------------------------------------------------------------------------
@@ -1040,13 +983,7 @@ fn is_safe_href(url: &str) -> bool {
 
 fn render_markdown_to_safe_html(markdown: &str) -> String {
     let preprocessed = crate::math::preprocess_markdown_math(markdown);
-    let mut md_opts = MdOptions::empty();
-    md_opts.insert(MdOptions::ENABLE_TABLES);
-    md_opts.insert(MdOptions::ENABLE_STRIKETHROUGH);
-    md_opts.insert(MdOptions::ENABLE_TASKLISTS);
-    md_opts.insert(MdOptions::ENABLE_MATH);
-
-    let parser = Parser::new_ext(&preprocessed, md_opts);
+    let parser = Parser::new_ext(&preprocessed, crate::render::markdown_parser_options(true));
     let mut html = String::with_capacity(preprocessed.len() + 64);
     let mut in_code_block = false;
     let mut active_math_fence: Option<(String, String)> = None;
@@ -1108,14 +1045,7 @@ fn render_markdown_to_safe_html(markdown: &str) -> String {
                 }
                 Tag::Heading { level, .. } => {
                     heading_depth += 1;
-                    let n = match level {
-                        HeadingLevel::H1 => 1,
-                        HeadingLevel::H2 => 2,
-                        HeadingLevel::H3 => 3,
-                        HeadingLevel::H4 => 4,
-                        HeadingLevel::H5 => 5,
-                        HeadingLevel::H6 => 6,
-                    };
+                    let n = crate::render::heading_level_u8(level);
                     let _ = write!(html, "<h{n}>");
                 }
                 Tag::BlockQuote(_) => {
@@ -1125,12 +1055,9 @@ fn render_markdown_to_safe_html(markdown: &str) -> String {
                 Tag::CodeBlock(kind) => {
                     in_code_block = true;
                     let lang = match kind {
-                        CodeBlockKind::Fenced(info) => info
-                            .split(|c: char| c.is_whitespace() || c == ',')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string(),
+                        CodeBlockKind::Fenced(info) => {
+                            crate::render::parse_fenced_code_lang(&info).to_string()
+                        }
                         CodeBlockKind::Indented => String::new(),
                     };
                     if matches!(
@@ -1225,14 +1152,7 @@ fn render_markdown_to_safe_html(markdown: &str) -> String {
                 }
                 TagEnd::Heading(level) => {
                     heading_depth = heading_depth.saturating_sub(1);
-                    let n = match level {
-                        HeadingLevel::H1 => 1,
-                        HeadingLevel::H2 => 2,
-                        HeadingLevel::H3 => 3,
-                        HeadingLevel::H4 => 4,
-                        HeadingLevel::H5 => 5,
-                        HeadingLevel::H6 => 6,
-                    };
+                    let n = crate::render::heading_level_u8(level);
                     let _ = writeln!(html, "</h{n}>");
                 }
                 TagEnd::BlockQuote(_) => {

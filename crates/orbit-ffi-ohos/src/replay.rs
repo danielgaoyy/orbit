@@ -81,8 +81,8 @@ impl Session {
 }
 
 impl Replay {
-    pub(crate) fn subscribe(&mut self, subscriber: &Arc<dyn CoreEventSubscriber>) {
-        self.subscribers.retain(|s| s.strong_count() > 0);
+    pub(crate) fn replace_subscriber(&mut self, subscriber: &Arc<dyn CoreEventSubscriber>) {
+        self.subscribers.clear();
         self.subscribers.push(Arc::downgrade(subscriber));
     }
 

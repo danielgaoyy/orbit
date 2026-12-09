@@ -20,7 +20,7 @@ import { Separator } from "@/components/ui/separator";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { orbitIpc, type GitStashEntry } from "@/lib/orbit-ipc";
-import { cn } from "@/lib/utils";
+import { cn, errorMessage } from "@/lib/utils";
 import { orbitActions } from "@/state/orbit-store";
 
 interface GitStashPopoverProps {
@@ -31,11 +31,6 @@ interface GitStashPopoverProps {
   hasLocalChanges: boolean;
   rebaseInProgress: boolean;
   onRefreshAll: () => Promise<void>;
-}
-
-function formatErrorDetail(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return raw.trim() || "Unknown error";
 }
 
 export const GitStashPopover = memo(function GitStashPopover({
@@ -73,7 +68,7 @@ export const GitStashPopover = memo(function GitStashPopover({
       orbitActions.showToast(res.summary || t("review.stashPushedToast"));
     } catch (err) {
       orbitActions.showToast(
-        t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }),
+        t("review.gitActionFailedToast", { detail: errorMessage(err) }),
       );
     } finally {
       setBusyAction(null);
@@ -105,9 +100,7 @@ export const GitStashPopover = memo(function GitStashPopover({
           setOpen(false);
         }
       } catch (err) {
-        orbitActions.showToast(
-          t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }),
-        );
+        orbitActions.showToast(t("review.gitActionFailedToast", { detail: errorMessage(err) }));
       } finally {
         setBusyAction(null);
       }
@@ -150,7 +143,7 @@ export const GitStashPopover = memo(function GitStashPopover({
       orbitActions.showToast(res.summary);
     } catch (err) {
       orbitActions.showToast(
-        t("review.gitActionFailedToast", { detail: formatErrorDetail(err) }),
+        t("review.gitActionFailedToast", { detail: errorMessage(err) }),
       );
     } finally {
       setBusyAction(null);

@@ -11,7 +11,7 @@ use orbit_protocol::{
 };
 use uuid::Uuid;
 
-use crate::connect_cli_server;
+use crate::cli::connection::{OrbitClient, RemoteRpcError};
 
 #[derive(Subcommand)]
 pub enum AcpAction {
@@ -91,12 +91,12 @@ async fn try_connect_daemon(
     explicit_server: Option<&str>,
     resolved_server: &str,
     via_relay: bool,
-) -> anyhow::Result<Option<orbit_client_core::HostSessionHandle>> {
+) -> anyhow::Result<Option<OrbitClient>> {
     // Only talk to the implicit local daemon when this ORBIT_HOME actually owns a host identity.
-    if explicit_server.is_none() && !home_dir.join("identity.key").exists() {
+    if explicit_server.is_none() && !home_dir.join("host-keypair.json").exists() {
         return Ok(None);
     }
-    match connect_cli_server(home_dir, resolved_server, via_relay).await {
+    match OrbitClient::connect(home_dir, resolved_server, via_relay).await {
         Ok(client) => Ok(Some(client)),
         Err(err) => {
             if explicit_server.is_some() {
@@ -108,25 +108,29 @@ async fn try_connect_daemon(
     }
 }
 
-async fn request_or_fallback_local<F>(
-    client: &orbit_client_core::HostSessionHandle,
+async fn rpc_or_fallback_local(
+    client: &OrbitClient,
     explicit_server: Option<&str>,
+    req_id: Uuid,
     msg: WireMessage,
     timeout: Duration,
-    matcher: F,
-) -> anyhow::Result<Option<WireMessage>>
-where
-    F: Fn(&WireMessage) -> bool + Send + Sync + 'static,
-{
-    match client.request(msg, timeout, matcher).await {
+) -> anyhow::Result<Option<WireMessage>> {
+    match client.rpc(req_id, msg, timeout).await {
         Ok(resp) => Ok(Some(resp)),
         Err(err) => {
             if explicit_server.is_some() {
-                Err(err.into())
-            } else {
-                // Local daemon may be an older version that does not implement ACP registry RPCs yet.
-                Ok(None)
+                return Err(err);
             }
+            if let Some(remote) = err.downcast_ref::<RemoteRpcError>() {
+                // Only fall back on older daemons that don't recognize the ACP wire message;
+                // real daemon-side RPC errors (e.g. validation or `not_found`) must surface!
+                if remote.code == "invalid_wire_message" {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+            // Local daemon may be unreachable or an older version without ACP registry RPCs.
+            Ok(None)
         }
     }
 }
@@ -237,19 +241,12 @@ pub async fn cmd_acp(
         AcpAction::List { installed, custom } => {
             let rpc_resp = if let Some(client) = maybe_client.as_ref() {
                 let req_id = Uuid::new_v4();
-                request_or_fallback_local(
+                rpc_or_fallback_local(
                     client,
                     explicit_server,
+                    req_id,
                     WireMessage::ListAcpAgents { request_id: req_id },
                     quick_rpc_timeout,
-                    move |w| {
-                        matches!(
-                            w,
-                            WireMessage::AcpAgentsSnapshot { request_id: r, .. }
-                                | WireMessage::RpcError { request_id: Some(r), .. }
-                                if *r == req_id
-                        )
-                    },
                 )
                 .await?
             } else {
@@ -257,9 +254,6 @@ pub async fn cmd_acp(
             };
             let agents = match rpc_resp {
                 Some(WireMessage::AcpAgentsSnapshot { agents, .. }) => agents,
-                Some(WireMessage::RpcError { code, message, .. }) => {
-                    anyhow::bail!("[{code}] {message}")
-                }
                 Some(_) => anyhow::bail!("unexpected response to ListAcpAgents"),
                 None => orbit_providers::list_acp_agents(home_dir),
             };
@@ -294,22 +288,15 @@ pub async fn cmd_acp(
 
             let rpc_resp = if let Some(client) = maybe_client.as_ref() {
                 let req_id = Uuid::new_v4();
-                request_or_fallback_local(
+                rpc_or_fallback_local(
                     client,
                     explicit_server,
+                    req_id,
                     WireMessage::UpsertCustomAcpAgent {
                         request_id: req_id,
-                        spec: spec.clone(),
+                        spec: Box::new(spec.clone()),
                     },
                     quick_rpc_timeout,
-                    move |w| {
-                        matches!(
-                            w,
-                            WireMessage::AcpAgentsSnapshot { request_id: r, .. }
-                                | WireMessage::RpcError { request_id: Some(r), .. }
-                                if *r == req_id
-                        )
-                    },
                 )
                 .await?
             } else {
@@ -317,9 +304,6 @@ pub async fn cmd_acp(
             };
             let agents = match rpc_resp {
                 Some(WireMessage::AcpAgentsSnapshot { agents, .. }) => agents,
-                Some(WireMessage::RpcError { code, message, .. }) => {
-                    anyhow::bail!("[{code}] {message}")
-                }
                 Some(_) => anyhow::bail!("unexpected response to UpsertCustomAcpAgent"),
                 None => {
                     orbit_providers::upsert_custom_acp_agent(home_dir, spec.clone())
@@ -342,38 +326,36 @@ pub async fn cmd_acp(
         }
 
         AcpAction::Remove { id } => {
-            let rpc_resp = if let Some(client) = maybe_client.as_ref() {
+            let removed = if let Some(client) = maybe_client.as_ref() {
                 let req_id = Uuid::new_v4();
-                request_or_fallback_local(
+                match rpc_or_fallback_local(
                     client,
                     explicit_server,
+                    req_id,
                     WireMessage::DeleteCustomAcpAgent {
                         request_id: req_id,
                         agent_id: id.clone(),
                     },
                     quick_rpc_timeout,
-                    move |w| {
-                        matches!(
-                            w,
-                            WireMessage::AcpAgentsSnapshot { request_id: r, .. }
-                                | WireMessage::RpcError { request_id: Some(r), .. }
-                                if *r == req_id
-                        )
-                    },
                 )
-                .await?
-            } else {
-                None
-            };
-            let removed = match rpc_resp {
-                Some(WireMessage::AcpAgentsSnapshot { .. }) => true,
-                Some(WireMessage::RpcError { code, .. }) if code == "not_found" => false,
-                Some(WireMessage::RpcError { code, message, .. }) => {
-                    anyhow::bail!("[{code}] {message}")
+                .await
+                {
+                    Ok(Some(WireMessage::AcpAgentsSnapshot { .. })) => true,
+                    Ok(Some(_)) => anyhow::bail!("unexpected response to DeleteCustomAcpAgent"),
+                    Ok(None) => orbit_providers::delete_custom_acp_agent(home_dir, &id)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                    Err(err)
+                        if err
+                            .downcast_ref::<RemoteRpcError>()
+                            .is_some_and(|re| re.code == "not_found") =>
+                    {
+                        false
+                    }
+                    Err(err) => return Err(err),
                 }
-                Some(_) => anyhow::bail!("unexpected response to DeleteCustomAcpAgent"),
-                None => orbit_providers::delete_custom_acp_agent(home_dir, &id)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            } else {
+                orbit_providers::delete_custom_acp_agent(home_dir, &id)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
             };
             if json_mode {
                 println!(
@@ -397,23 +379,16 @@ pub async fn cmd_acp(
         AcpAction::Test { id, cwd } => {
             let rpc_resp = if let Some(client) = maybe_client.as_ref() {
                 let req_id = Uuid::new_v4();
-                request_or_fallback_local(
+                rpc_or_fallback_local(
                     client,
                     explicit_server,
+                    req_id,
                     WireMessage::TestAcpAgent {
                         request_id: req_id,
                         agent_id: id.clone(),
                         cwd: cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
                     },
                     Duration::from_secs(if explicit_server.is_some() { 20 } else { 12 }),
-                    move |w| {
-                        matches!(
-                            w,
-                            WireMessage::AcpAgentProbeResult { request_id: r, .. }
-                                | WireMessage::RpcError { request_id: Some(r), .. }
-                                if *r == req_id
-                        )
-                    },
                 )
                 .await?
             } else {
@@ -421,14 +396,11 @@ pub async fn cmd_acp(
             };
             let result = match rpc_resp {
                 Some(WireMessage::AcpAgentProbeResult { result, .. }) => result,
-                Some(WireMessage::RpcError { code, message, .. }) => {
-                    anyhow::bail!("[{code}] {message}")
-                }
                 Some(_) => anyhow::bail!("unexpected response to TestAcpAgent"),
                 None => {
                     let spec = orbit_providers::get_acp_agent_spec(home_dir, &id)
                         .ok_or_else(|| anyhow::anyhow!("ACP agent `{id}` not found in registry"))?;
-                    orbit_providers::probe_acp_agent(&spec, cwd.as_deref()).await
+                    Box::new(orbit_providers::probe_acp_agent(&spec, cwd.as_deref()).await)
                 }
             };
             print_probe_result(&result, json_mode)?;
@@ -437,22 +409,15 @@ pub async fn cmd_acp(
         AcpAction::Refresh { url } => {
             let rpc_resp = if let Some(client) = maybe_client.as_ref() {
                 let req_id = Uuid::new_v4();
-                request_or_fallback_local(
+                rpc_or_fallback_local(
                     client,
                     explicit_server,
+                    req_id,
                     WireMessage::RefreshAcpRegistry {
                         request_id: req_id,
                         registry_url: url.clone(),
                     },
                     Duration::from_secs(if explicit_server.is_some() { 25 } else { 12 }),
-                    move |w| {
-                        matches!(
-                            w,
-                            WireMessage::AcpAgentsSnapshot { request_id: r, .. }
-                                | WireMessage::RpcError { request_id: Some(r), .. }
-                                if *r == req_id
-                        )
-                    },
                 )
                 .await?
             } else {
@@ -462,9 +427,6 @@ pub async fn cmd_acp(
                 Some(WireMessage::AcpAgentsSnapshot {
                     agents, warning, ..
                 }) => (agents, warning),
-                Some(WireMessage::RpcError { code, message, .. }) => {
-                    anyhow::bail!("[{code}] {message}")
-                }
                 Some(_) => anyhow::bail!("unexpected response to RefreshAcpRegistry"),
                 None => orbit_providers::refresh_acp_registry(home_dir, url.as_deref())
                     .await

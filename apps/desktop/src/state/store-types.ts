@@ -5,7 +5,7 @@ import type {
   SettingsSection,
   SettingsSectionTarget,
   SettingsSubTabId,
-} from "@/components/settings/settings-nav";
+} from "@/components/settings/settings-routes";
 import type { OrbitLocale } from "@/lib/i18n";
 import type { RichMediaKind } from "@/lib/media-utils";
 import type {

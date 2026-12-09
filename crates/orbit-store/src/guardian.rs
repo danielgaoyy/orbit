@@ -86,7 +86,7 @@ impl OrbitStore {
         &self,
         limit: usize,
     ) -> Result<Vec<GuardianAuditEntry>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let cap = i64::try_from(limit.clamp(1, 500)).unwrap_or(200);
         let mut stmt = conn.prepare(
             "

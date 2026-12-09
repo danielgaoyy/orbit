@@ -400,7 +400,7 @@ impl OrbitStore {
         &self,
         trigger_id: &str,
     ) -> Result<Option<StoredEventTrigger>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!("SELECT {TRIGGER_SELECT_COLS} FROM event_triggers WHERE trigger_id = ?1");
         conn.query_row(&sql, params![trigger_id], map_stored_trigger_row)
             .optional()
@@ -418,7 +418,7 @@ impl OrbitStore {
 
     /// List all stored triggers including server-side secrets (daemon-internal use only).
     pub fn list_stored_event_triggers(&self) -> Result<Vec<StoredEventTrigger>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {TRIGGER_SELECT_COLS} FROM event_triggers ORDER BY created_at_ms DESC, trigger_id ASC"
         );
@@ -466,7 +466,7 @@ impl OrbitStore {
         if key.is_empty() {
             return Ok(false);
         }
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM event_trigger_deliveries
@@ -563,7 +563,7 @@ impl OrbitStore {
         limit: usize,
     ) -> Result<Vec<EventTriggerDelivery>, StoreError> {
         let capped = limit.clamp(1, MAX_RETAINED_DELIVERIES as usize) as i64;
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {DELIVERY_SELECT_COLS} FROM event_trigger_deliveries
              ORDER BY received_at_ms DESC, rowid DESC

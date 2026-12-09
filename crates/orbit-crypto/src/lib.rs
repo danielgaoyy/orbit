@@ -19,15 +19,18 @@ pub use vault::{
     generate_vault_salt_b64, validate_envelope_header,
 };
 
+use std::fmt;
+use std::sync::LazyLock;
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use snow::params::{CipherChoice, DHChoice, HashChoice};
+use snow::params::{CipherChoice, DHChoice, HashChoice, NoiseParams};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::types::{Cipher, Dh, Hash, Random};
 use snow::{Builder, HandshakeState, TransportState};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const NOISE_PATTERN: &str = "Noise_NK_25519_ChaChaPoly_SHA256";
 /// Mutually authenticated client<->daemon E2EE Noise pattern using the host's persisted
@@ -127,18 +130,34 @@ impl CryptoResolver for ContributoryCryptoResolver {
     }
 }
 
+static NOISE_PARAMS: LazyLock<Option<NoiseParams>> = LazyLock::new(|| NOISE_PATTERN.parse().ok());
+static CLIENT_E2EE_NOISE_PARAMS: LazyLock<Option<NoiseParams>> =
+    LazyLock::new(|| CLIENT_E2EE_NOISE_PATTERN.parse().ok());
+
+fn noise_params() -> Result<NoiseParams, CryptoError> {
+    match NOISE_PARAMS.as_ref() {
+        Some(params) => Ok(params.clone()),
+        None => Ok(NOISE_PATTERN.parse()?),
+    }
+}
+
+fn client_e2ee_noise_params() -> Result<NoiseParams, CryptoError> {
+    match CLIENT_E2EE_NOISE_PARAMS.as_ref() {
+        Some(params) => Ok(params.clone()),
+        None => Ok(CLIENT_E2EE_NOISE_PATTERN.parse()?),
+    }
+}
+
 fn noise_builder() -> Result<Builder<'static>, CryptoError> {
-    let params = NOISE_PATTERN.parse()?;
     Ok(Builder::with_resolver(
-        params,
+        noise_params()?,
         Box::new(ContributoryCryptoResolver),
     ))
 }
 
 fn client_e2ee_noise_builder() -> Result<Builder<'static>, CryptoError> {
-    let params = CLIENT_E2EE_NOISE_PATTERN.parse()?;
     Ok(Builder::with_resolver(
-        params,
+        client_e2ee_noise_params()?,
         Box::new(ContributoryCryptoResolver),
     ))
 }
@@ -182,21 +201,54 @@ pub fn derive_e2ee_psk(pairing_secret: &str) -> Result<Zeroizing<[u8; 32]>, Cryp
     Ok(psk)
 }
 
+mod serde_zeroizing_string {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S>(val: &Zeroizing<String>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(val.as_str())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Zeroizing::new)
+    }
+}
+
 /// Static X25519 identity keypair owned by each Orbit Daemon host (Devbox, Workstation, Mac mini).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HostIdentityKeypair {
     pub public_key_b64: String,
-    pub private_key_b64: String,
+    #[serde(with = "serde_zeroizing_string")]
+    pub private_key_b64: Zeroizing<String>,
+}
+
+impl ZeroizeOnDrop for HostIdentityKeypair {}
+
+impl fmt::Debug for HostIdentityKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostIdentityKeypair")
+            .field("public_key_b64", &self.public_key_b64)
+            .field("private_key_b64", &"<redacted>")
+            .finish()
+    }
 }
 
 impl HostIdentityKeypair {
     pub fn generate() -> Result<Self, CryptoError> {
-        let params = NOISE_PATTERN.parse()?;
-        let builder = Builder::new(params);
-        let kp = builder.generate_keypair()?;
+        let builder = Builder::new(noise_params()?);
+        let mut kp = builder.generate_keypair()?;
+        let public_key_b64 = URL_SAFE_NO_PAD.encode(&kp.public);
+        let private_key_b64 = Zeroizing::new(URL_SAFE_NO_PAD.encode(&kp.private));
+        kp.private.zeroize();
         Ok(Self {
-            public_key_b64: URL_SAFE_NO_PAD.encode(&kp.public),
-            private_key_b64: URL_SAFE_NO_PAD.encode(&kp.private),
+            public_key_b64,
+            private_key_b64,
         })
     }
 
@@ -208,6 +260,11 @@ impl HostIdentityKeypair {
         decode_key_32(&self.private_key_b64)
     }
 
+    /// Decode the 32-byte X25519 private key wrapped in [`Zeroizing`] so it is scrubbed on drop.
+    pub fn private_bytes_zeroizing(&self) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+        Ok(Zeroizing::new(decode_key_32(&self.private_key_b64)?))
+    }
+
     /// Short deterministic host fingerprint used as stable `host_id`.
     pub fn host_id(&self) -> Result<String, CryptoError> {
         let pub_bytes = self.public_bytes()?;
@@ -217,10 +274,14 @@ impl HostIdentityKeypair {
 }
 
 pub fn decode_key_32(b64: &str) -> Result<[u8; 32], CryptoError> {
-    let raw = URL_SAFE_NO_PAD.decode(b64.trim())?;
+    let raw = Zeroizing::new(URL_SAFE_NO_PAD.decode(b64.trim())?);
     let len = raw.len();
-    raw.try_into()
-        .map_err(|_| CryptoError::InvalidKeyLength(len))
+    if len != 32 {
+        return Err(CryptoError::InvalidKeyLength(len));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
 }
 
 /// Encode a 32-byte key/secret into canonical `URL_SAFE_NO_PAD` base64.
@@ -269,9 +330,9 @@ pub fn verify_tunnel_attach_mac(
 
 /// Generate a 256-bit (32-byte CSPRNG) URL-safe base64 pairing secret (`43` chars, no padding).
 pub fn generate_pairing_secret() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(&mut *bytes);
+    URL_SAFE_NO_PAD.encode(*bytes)
 }
 
 /// Constant-time byte-slice comparison (fixed-time XOR fold with no early exit on mismatch).
@@ -287,7 +348,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Pairing payload encoded into QR codes for instant mobile onboarding across multiple hosts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PairingOffer {
     pub host_id: String,
     pub hostname: String,
@@ -303,30 +364,76 @@ pub struct PairingOffer {
     pub pairing_secret: String,
 }
 
+fn redact_url_query(url: &str) -> String {
+    match url.split_once('?') {
+        Some((base, _)) => format!("{base}?<redacted>"),
+        None => url.to_string(),
+    }
+}
+
+impl fmt::Debug for PairingOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_relay = self.relay_url.as_deref().map(redact_url_query);
+        f.debug_struct("PairingOffer")
+            .field("host_id", &self.host_id)
+            .field("hostname", &self.hostname)
+            .field("label", &self.label)
+            .field("daemon_pubkey_b64", &self.daemon_pubkey_b64)
+            .field("direct_endpoints", &self.direct_endpoints)
+            .field("relay_url", &redacted_relay)
+            .field("pairing_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+fn strip_scheme_ci<'a>(input: &'a str, scheme: &str) -> Option<&'a str> {
+    let prefix = input.get(..scheme.len())?;
+    if prefix.eq_ignore_ascii_case(scheme) {
+        Some(&input[scheme.len()..])
+    } else {
+        None
+    }
+}
+
 /// Normalize a direct WebSocket endpoint (`host:port` -> `ws://host:port/ws`, `[v6]:port` -> `ws://[v6]:port/ws`),
 /// ensuring a `ws://` / `wss://` scheme and `/ws` path when omitted.
 pub fn normalize_ws_endpoint(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let has_ws_scheme = trimmed.len() >= 5
-        && (trimmed[..5].eq_ignore_ascii_case("ws://")
-            || (trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("wss://")));
-    let with_scheme = if has_ws_scheme || trimmed.contains("://") {
-        trimmed.to_string()
-    } else if let Some(rest) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("HTTP://"))
-    {
-        format!("ws://{rest}")
-    } else if let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("HTTPS://"))
-    {
-        format!("wss://{rest}")
+    let with_scheme = if let Some(rest) = strip_scheme_ci(trimmed, "ws://") {
+        let clean = rest.trim_end_matches('/');
+        if clean.is_empty() {
+            return String::new();
+        }
+        format!("ws://{clean}")
+    } else if let Some(rest) = strip_scheme_ci(trimmed, "wss://") {
+        let clean = rest.trim_end_matches('/');
+        if clean.is_empty() {
+            return String::new();
+        }
+        format!("wss://{clean}")
+    } else if let Some(rest) = strip_scheme_ci(trimmed, "http://") {
+        let clean = rest.trim_end_matches('/');
+        if clean.is_empty() {
+            return String::new();
+        }
+        format!("ws://{clean}")
+    } else if let Some(rest) = strip_scheme_ci(trimmed, "https://") {
+        let clean = rest.trim_end_matches('/');
+        if clean.is_empty() {
+            return String::new();
+        }
+        format!("wss://{clean}")
+    } else if trimmed.contains("://") {
+        trimmed.trim_end_matches('/').to_string()
     } else {
-        format!("ws://{trimmed}")
+        let clean = trimmed.trim_end_matches('/');
+        if clean.is_empty() {
+            return String::new();
+        }
+        format!("ws://{clean}")
     };
 
     if with_scheme.ends_with("/ws") || with_scheme.ends_with("/ws/e2ee") {
@@ -423,13 +530,13 @@ impl PairingOffer {
     }
 
     pub fn to_qr_uri(&self) -> Result<String, CryptoError> {
-        let json = serde_json::to_vec(self)?;
-        Ok(format!("orbit://pair/{}", URL_SAFE_NO_PAD.encode(json)))
+        let json = Zeroizing::new(serde_json::to_vec(self)?);
+        Ok(format!("orbit://pair/{}", URL_SAFE_NO_PAD.encode(&*json)))
     }
 
     pub fn from_qr_uri(uri: &str) -> Result<Self, CryptoError> {
         let encoded = uri.strip_prefix("orbit://pair/").unwrap_or(uri);
-        let raw = URL_SAFE_NO_PAD.decode(encoded.trim())?;
+        let raw = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded.trim())?);
         let mut offer: Self = serde_json::from_slice(&raw)?;
         for ep in &mut offer.direct_endpoints {
             let norm = normalize_ws_endpoint(ep);
@@ -452,6 +559,25 @@ pub struct DaemonHandshake;
 /// Established authenticated E2EE session with replay-protected counters and automatic chunking.
 pub struct SecureChannel {
     transport: TransportState,
+    /// Reusable scratch buffer grown lazily up to the active chunk size and zeroized on
+    /// reallocation and drop, eliminating per-record 65 KiB heap churn.
+    scratch: Zeroizing<Vec<u8>>,
+}
+
+impl SecureChannel {
+    fn from_transport(transport: TransportState) -> Self {
+        Self {
+            transport,
+            scratch: Zeroizing::new(Vec::new()),
+        }
+    }
+
+    fn grow_scratch(&mut self, min_len: usize) {
+        if min_len > self.scratch.capacity() {
+            self.scratch.as_mut_slice().zeroize();
+        }
+        self.scratch.resize(min_len, 0);
+    }
 }
 
 impl ClientHandshake {
@@ -485,9 +611,9 @@ impl ClientHandshake {
         if n != 0 {
             return Err(CryptoError::AuthenticationFailed);
         }
-        Ok(SecureChannel {
-            transport: self.state.into_transport_mode()?,
-        })
+        Ok(SecureChannel::from_transport(
+            self.state.into_transport_mode()?,
+        ))
     }
 }
 
@@ -523,9 +649,7 @@ impl DaemonHandshake {
         }
 
         Ok((
-            SecureChannel {
-                transport: state.into_transport_mode()?,
-            },
+            SecureChannel::from_transport(state.into_transport_mode()?),
             msg2,
         ))
     }
@@ -534,22 +658,40 @@ impl DaemonHandshake {
 impl SecureChannel {
     /// Encrypt an arbitrarily sized frame into length-prefixed Noise transport chunks.
     pub fn seal_record(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let chunks: Vec<&[u8]> = if plaintext.is_empty() {
-            vec![&[]]
+        let chunk_count = if plaintext.is_empty() {
+            1usize
         } else {
-            plaintext.chunks(MAX_NOISE_CHUNK_PLAINTEXT).collect()
+            plaintext.len().div_ceil(MAX_NOISE_CHUNK_PLAINTEXT)
         };
+        let count = u32::try_from(chunk_count).map_err(|_| CryptoError::MalformedRecord)?;
 
-        let mut out = Vec::with_capacity(plaintext.len() + chunks.len() * 24 + 4);
-        let count = u32::try_from(chunks.len()).map_err(|_| CryptoError::MalformedRecord)?;
+        let mut out = Vec::with_capacity(plaintext.len() + chunk_count * 18 + 4);
         out.extend_from_slice(&count.to_be_bytes());
 
-        let mut buf = vec![0u8; MAX_NOISE_CHUNK_PLAINTEXT + 64];
-        for chunk in chunks {
-            let n = self.transport.write_message(chunk, &mut buf)?;
+        if plaintext.is_empty() {
+            let needed = 64;
+            if self.scratch.len() < needed {
+                self.grow_scratch(needed);
+            }
+            let n = self
+                .transport
+                .write_message(&[], &mut self.scratch[..needed])?;
             let len_u16 = u16::try_from(n).map_err(|_| CryptoError::MalformedRecord)?;
             out.extend_from_slice(&len_u16.to_be_bytes());
-            out.extend_from_slice(&buf[..n]);
+            out.extend_from_slice(&self.scratch[..n]);
+        } else {
+            for chunk in plaintext.chunks(MAX_NOISE_CHUNK_PLAINTEXT) {
+                let needed = chunk.len() + 64;
+                if self.scratch.len() < needed {
+                    self.grow_scratch(needed);
+                }
+                let n = self
+                    .transport
+                    .write_message(chunk, &mut self.scratch[..needed])?;
+                let len_u16 = u16::try_from(n).map_err(|_| CryptoError::MalformedRecord)?;
+                out.extend_from_slice(&len_u16.to_be_bytes());
+                out.extend_from_slice(&self.scratch[..n]);
+            }
         }
         Ok(out)
     }
@@ -565,8 +707,8 @@ impl SecureChannel {
         }
 
         let mut cursor = 4;
-        let mut plaintext = Vec::with_capacity(record.len());
-        let mut buf = vec![0u8; MAX_NOISE_CHUNK_PLAINTEXT + 64];
+        let est_plain = record.len().saturating_sub(4 + chunk_count * 18);
+        let mut plaintext = Vec::with_capacity(est_plain);
 
         for _ in 0..chunk_count {
             if cursor + 2 > record.len() {
@@ -577,10 +719,15 @@ impl SecureChannel {
             if cursor + ct_len > record.len() {
                 return Err(CryptoError::MalformedRecord);
             }
-            let n = self
-                .transport
-                .read_message(&record[cursor..cursor + ct_len], &mut buf)?;
-            plaintext.extend_from_slice(&buf[..n]);
+            let needed = ct_len.max(64);
+            if self.scratch.len() < needed {
+                self.grow_scratch(needed);
+            }
+            let n = self.transport.read_message(
+                &record[cursor..cursor + ct_len],
+                &mut self.scratch[..needed],
+            )?;
+            plaintext.extend_from_slice(&self.scratch[..n]);
             cursor += ct_len;
         }
 
@@ -636,9 +783,9 @@ impl RelayPopInitiator {
         if n != 0 {
             return Err(CryptoError::PopVerificationFailed);
         }
-        Ok(SecureChannel {
-            transport: self.state.into_transport_mode()?,
-        })
+        Ok(SecureChannel::from_transport(
+            self.state.into_transport_mode()?,
+        ))
     }
 }
 
@@ -674,9 +821,7 @@ impl RelayPopResponder {
         }
 
         Ok((
-            SecureChannel {
-                transport: state.into_transport_mode()?,
-            },
+            SecureChannel::from_transport(state.into_transport_mode()?),
             msg2,
         ))
     }
@@ -1062,5 +1207,125 @@ mod tests {
         );
         assert_eq!(direct_endpoint_priority_tier("ws://198.18.0.1:6868/ws"), 3);
         assert_eq!(direct_endpoint_priority_tier("ws://198.19.1.1:6868/ws"), 3);
+    }
+
+    #[test]
+    fn secure_channel_roundtrip_and_zero_reallocation_in_steady_state() {
+        let host_kp = HostIdentityKeypair::generate().expect("keygen");
+        let pub_bytes = host_kp.public_bytes().expect("pub");
+        let priv_bytes = host_kp.private_bytes_zeroizing().expect("priv");
+        let secret = generate_pairing_secret();
+
+        let (client_hs, msg1) = ClientHandshake::new(&pub_bytes, &secret).expect("client init");
+        let (mut daemon_chan, msg2) =
+            DaemonHandshake::accept(&priv_bytes, &secret, &msg1).expect("daemon accept");
+        let mut client_chan = client_hs.finalize(&msg2).expect("client finalize");
+
+        // Warm up with a multi-chunk record (> MAX_NOISE_CHUNK_PLAINTEXT) so both channels reach peak chunk size
+        let multi = vec![0x5Au8; MAX_NOISE_CHUNK_PLAINTEXT * 2 + 123];
+        let ct = client_chan.seal_record(&multi).expect("warm seal");
+        assert_eq!(daemon_chan.open_record(&ct).expect("warm open"), multi);
+
+        let client_ptr = client_chan.scratch.as_ptr();
+        let client_cap = client_chan.scratch.capacity();
+        let daemon_ptr = daemon_chan.scratch.as_ptr();
+        let daemon_cap = daemon_chan.scratch.capacity();
+        assert!(client_cap >= MAX_NOISE_CHUNK_PLAINTEXT + 64);
+        assert!(daemon_cap >= MAX_NOISE_CHUNK_PLAINTEXT + 16);
+
+        // Repeated empty, small, exact-boundary, and multi-chunk records must reuse the exact same scratch allocation
+        let exact_chunk = vec![0xABu8; MAX_NOISE_CHUNK_PLAINTEXT];
+        let small = b"small-control-frame";
+        let payloads: [&[u8]; 4] = [&[], small.as_slice(), &exact_chunk, &multi];
+        for _ in 0..25 {
+            for payload in payloads {
+                let sealed = client_chan.seal_record(payload).expect("seal");
+                let opened = daemon_chan.open_record(&sealed).expect("open");
+                assert_eq!(opened.as_slice(), payload);
+                assert_eq!(client_chan.scratch.as_ptr(), client_ptr);
+                assert_eq!(client_chan.scratch.capacity(), client_cap);
+                assert_eq!(daemon_chan.scratch.as_ptr(), daemon_ptr);
+                assert_eq!(daemon_chan.scratch.capacity(), daemon_cap);
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_ws_endpoint_converts_http_https_and_bare_hosts() {
+        assert_eq!(
+            normalize_ws_endpoint("http://192.168.1.50:6868"),
+            "ws://192.168.1.50:6868/ws"
+        );
+        assert_eq!(
+            normalize_ws_endpoint("HTTP://192.168.1.50:6868/"),
+            "ws://192.168.1.50:6868/ws"
+        );
+        assert_eq!(
+            normalize_ws_endpoint("Http://192.168.1.50:6868/ws"),
+            "ws://192.168.1.50:6868/ws"
+        );
+        assert_eq!(
+            normalize_ws_endpoint("https://devbox.example.com:6868"),
+            "wss://devbox.example.com:6868/ws"
+        );
+        assert_eq!(
+            normalize_ws_endpoint("HTTPS://devbox.example.com:6868/ws/e2ee"),
+            "wss://devbox.example.com:6868/ws/e2ee"
+        );
+        assert_eq!(
+            normalize_ws_endpoint("ws://127.0.0.1:6868"),
+            "ws://127.0.0.1:6868/ws"
+        );
+        assert_eq!(
+            normalize_ws_endpoint("WSS://devbox.example.com/custom"),
+            "wss://devbox.example.com/custom"
+        );
+        assert_eq!(
+            normalize_ws_endpoint("10.0.0.5:6868"),
+            "ws://10.0.0.5:6868/ws"
+        );
+        assert_eq!(normalize_ws_endpoint("[::1]:6868"), "ws://[::1]:6868/ws");
+        assert_eq!(normalize_ws_endpoint("   "), "");
+        assert_eq!(
+            normalize_e2ee_ws_endpoint("https://devbox.example.com:6868"),
+            "wss://devbox.example.com:6868/ws/e2ee"
+        );
+    }
+
+    #[test]
+    fn debug_impls_redact_secrets_and_keypair_serde_remains_compatible() {
+        let kp = HostIdentityKeypair::generate().expect("keygen");
+        let priv_raw = kp.private_key_b64.as_str().to_string();
+        let kp_dbg = format!("{kp:?}");
+        assert!(kp_dbg.contains(&kp.public_key_b64));
+        assert!(kp_dbg.contains("<redacted>"));
+        assert!(!kp_dbg.contains(&priv_raw));
+
+        // JSON wire/disk format stays plain strings
+        let json = serde_json::to_string(&kp).expect("serialize kp");
+        assert!(json.contains(&priv_raw));
+        let restored: HostIdentityKeypair = serde_json::from_str(&json).expect("deserialize kp");
+        assert_eq!(restored.public_key_b64, kp.public_key_b64);
+        assert_eq!(
+            restored.private_bytes().expect("priv"),
+            kp.private_bytes().expect("priv")
+        );
+
+        let secret = "super_secret_pairing_token_xyz";
+        let relay_tok = "fleet_tok_do_not_log";
+        let offer = PairingOffer {
+            host_id: kp.host_id().expect("host_id"),
+            hostname: "devbox".into(),
+            label: Some("prod".into()),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec!["ws://10.0.0.2:6868/ws".into()],
+            relay_url: Some(format!("wss://relay.example.com?ft={relay_tok}")),
+            pairing_secret: secret.into(),
+        };
+        let offer_dbg = format!("{offer:?}");
+        assert!(offer_dbg.contains(&offer.host_id));
+        assert!(offer_dbg.contains("wss://relay.example.com?<redacted>"));
+        assert!(!offer_dbg.contains(secret));
+        assert!(!offer_dbg.contains(relay_tok));
     }
 }

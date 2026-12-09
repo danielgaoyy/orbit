@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -32,11 +32,7 @@ import {
   TraceTitle,
 } from "@/components/ui/trace";
 import { useLiveSecondClock } from "@/lib/live-clock";
-import {
-  cancelHoverPrefetch,
-  scheduleHoverPrefetch,
-  shouldPrefetchOnPointerDown,
-} from "@/lib/file-prefetch";
+import { makePrefetchTriggerProps } from "@/lib/file-prefetch";
 import {
   type DiffLineView,
   type TimelineItemView,
@@ -281,29 +277,13 @@ export function resolveToolStepIcon(
 export function resolveLiveToolCallIcon(
   item: Extract<TimelineItemView, { item_type: "tool_call" }>,
 ): LucideIcon {
-  switch (item.detail.kind) {
-    case "file_read":
-      return FileText;
-    case "file_edit": {
-      const isCreate =
-        /^(?:create|created|write|wrote)\b/i.test(item.summary_title.trim()) ||
-        Boolean(item.detail.unified_diff && /---\s+\/dev\/null/.test(item.detail.unified_diff));
-      return isCreate ? FilePlus2 : FilePenLine;
-    }
-    case "search":
-      return resolveToolStepIcon(item, "search");
-    case "shell":
-      return TerminalIcon;
-    case "subagent":
-      return GitBranch;
-    case "generic": {
-      if (parseTimerToolCall(item.detail.tool_name, item.detail.arguments_json)) return Timer;
-      const subagentKind = classifyGenericSubagentTool(item.detail.tool_name);
-      if (subagentKind === "dispatch") return GitBranch;
-      if (subagentKind === "message") return MessageSquareText;
-      return Wrench;
-    }
+  if (item.detail.kind === "file_edit") {
+    const isCreate =
+      /^(?:create|created|write|wrote)\b/i.test(item.summary_title.trim()) ||
+      Boolean(item.detail.unified_diff && /---\s+\/dev\/null/.test(item.detail.unified_diff));
+    return isCreate ? FilePlus2 : FilePenLine;
   }
+  return resolveToolStepIcon(item, item.detail.kind);
 }
 
 export const SILENT_STALL_THRESHOLD_MS = 90_000;
@@ -749,24 +729,11 @@ export const StepItemRow = memo(function StepItemRow({
     </TraceLine>
   );
 
-  const handlePrefetchTargetHover =
+  const prefetchProps = makePrefetchTriggerProps(
     canOpenFileDirect && !canOpenFileInDiff && openFilePath
-      ? () =>
-          scheduleHoverPrefetch(() =>
-            orbitActions.prefetchWorkspaceFile(openFilePath, { hostId, cwd, intent: "hover" }),
-          )
-      : undefined;
-  const handlePrefetchTargetLeave =
-    canOpenFileDirect && !canOpenFileInDiff && openFilePath ? cancelHoverPrefetch : undefined;
-  const handlePrefetchTargetPointerDown =
-    canOpenFileDirect && !canOpenFileInDiff && openFilePath
-      ? (e: PointerEvent) => {
-          if (shouldPrefetchOnPointerDown(e)) {
-            cancelHoverPrefetch();
-            orbitActions.prefetchWorkspaceFile(openFilePath, { hostId, cwd, intent: "press" });
-          }
-        }
-      : undefined;
+      ? (intent) => orbitActions.prefetchWorkspaceFile(openFilePath, { hostId, cwd, intent })
+      : null,
+  );
 
   const handleAskAboutFailure = isError
     ? () => {
@@ -797,9 +764,7 @@ export const StepItemRow = memo(function StepItemRow({
         <button
           type="button"
           title={targetTitle}
-          onMouseEnter={!resolvedSubagentMatch ? handlePrefetchTargetHover : undefined}
-          onMouseLeave={!resolvedSubagentMatch ? handlePrefetchTargetLeave : undefined}
-          onPointerDown={!resolvedSubagentMatch ? handlePrefetchTargetPointerDown : undefined}
+          {...(!resolvedSubagentMatch ? prefetchProps : {})}
           onClick={openTarget}
           className={cn(
             "min-w-0 cursor-pointer truncate rounded-sm text-left text-[13px] leading-[18px] hover:underline",
@@ -814,9 +779,7 @@ export const StepItemRow = memo(function StepItemRow({
         <button
           type="button"
           title={t("stage.jumpToFileLine", { target: desc.target || openFilePath || "", range: desc.secondaryMeta })}
-          onMouseEnter={handlePrefetchTargetHover}
-          onMouseLeave={handlePrefetchTargetLeave}
-          onPointerDown={handlePrefetchTargetPointerDown}
+          {...prefetchProps}
           onClick={handleOpenTargetFile}
           className="text-ink-muted hover:text-ink-primary shrink-0 cursor-pointer font-mono text-[11px] hover:underline"
         >
@@ -828,9 +791,7 @@ export const StepItemRow = memo(function StepItemRow({
           type="button"
           aria-label={t(canOpenFileInDiff ? "stage.openDiffReview" : "stage.openFileInPanel")}
           title={t(canOpenFileInDiff ? "stage.openDiffReview" : "stage.openFileInPanel")}
-          onMouseEnter={handlePrefetchTargetHover}
-          onMouseLeave={handlePrefetchTargetLeave}
-          onPointerDown={handlePrefetchTargetPointerDown}
+          {...prefetchProps}
           onClick={handleOpenTargetFile}
           className={quickActionClass}
         >

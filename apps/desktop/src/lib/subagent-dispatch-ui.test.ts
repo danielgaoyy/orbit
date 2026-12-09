@@ -433,7 +433,8 @@ it("renders direct agent dispatches via right-aligned UserPromptBubble with outs
   const { DelegatedDirectiveCard } = await server.ssrLoadModule("/src/components/stage/subagents-track.tsx");
   const { UserPromptBubble } = await server.ssrLoadModule("/src/components/stage/stage-prompt-controls.tsx");
   const { selected } = await server.ssrLoadModule("/src/state/orbit-store.ts");
-  const { translate } = await server.ssrLoadModule("/src/lib/i18n/index.ts");
+  const { ensureAllLocalesLoaded, translate } = await server.ssrLoadModule("/src/lib/i18n/index.ts");
+  await ensureAllLocalesLoaded();
 
   // 1. Routine finish notifications, pure fleet/protocol noise, and internal conditional_timer heartbeats stay silent
   for (const opening of [

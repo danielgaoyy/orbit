@@ -743,14 +743,16 @@ pub(crate) fn delete_replica_fts_by_rowids(
     Ok(())
 }
 
-pub(crate) fn delete_replica_fts_for_agent(
+pub(crate) fn delete_replica_fts_for_host_agent(
     tx: &Transaction<'_>,
+    host_id: &str,
     agent_id: &str,
 ) -> Result<(), StoreError> {
     let rowids: Vec<i64> = {
-        let mut stmt =
-            tx.prepare_cached("SELECT rowid FROM client_replica_events WHERE agent_id = ?1")?;
-        let rows = stmt.query_map(params![agent_id], |r| r.get::<_, i64>(0))?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT rowid FROM client_replica_events WHERE host_id = ?1 AND agent_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![host_id, agent_id], |r| r.get::<_, i64>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     delete_replica_fts_by_rowids(tx, &rowids)
@@ -760,23 +762,21 @@ pub(crate) fn delete_replica_fts_and_events_for_host(
     tx: &Transaction<'_>,
     host_id: &str,
 ) -> Result<(), StoreError> {
-    let agent_ids: Vec<String> = {
+    let rowids: Vec<i64> = {
         let mut stmt =
-            tx.prepare_cached("SELECT agent_id FROM client_replica_agents WHERE host_id = ?1")?;
-        let rows = stmt.query_map(params![host_id], |r| r.get::<_, String>(0))?;
+            tx.prepare_cached("SELECT rowid FROM client_replica_events WHERE host_id = ?1")?;
+        let rows = stmt.query_map(params![host_id], |r| r.get::<_, i64>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    for ag_id in &agent_ids {
-        delete_replica_fts_for_agent(tx, ag_id)?;
-        tx.execute(
-            "DELETE FROM client_replica_events WHERE agent_id = ?1",
-            params![ag_id],
-        )?;
-        tx.execute(
-            "DELETE FROM client_replica_cursors WHERE agent_id = ?1",
-            params![ag_id],
-        )?;
-    }
+    tx.execute(
+        "DELETE FROM client_replica_events WHERE host_id = ?1",
+        params![host_id],
+    )?;
+    tx.execute(
+        "DELETE FROM client_replica_cursors WHERE host_id = ?1",
+        params![host_id],
+    )?;
+    delete_replica_fts_by_rowids(tx, &rowids)?;
     tx.execute(
         "DELETE FROM client_timeline_fts WHERE host_id = ?1",
         params![host_id],
@@ -938,7 +938,11 @@ fn fetch_replica_backfill_batch(
                 e.agent_id,
                 e.seq,
                 e.payload_json,
-                COALESCE((SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = e.agent_id LIMIT 1), '')
+                COALESCE(
+                    NULLIF(e.host_id, ''),
+                    (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = e.agent_id LIMIT 1),
+                    ''
+                )
          FROM client_replica_events e
          WHERE e.rowid > ?1
            AND NOT EXISTS (SELECT 1 FROM client_timeline_fts f WHERE f.rowid = e.rowid)
@@ -1210,7 +1214,7 @@ impl OrbitStore {
     /// Returns `true` when incremental backfill of legacy `client_replica_events` into
     /// `client_timeline_fts` has completed.
     pub fn is_replica_fts_backfill_done(&self) -> bool {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.read_conn() else {
             return true;
         };
         read_kv(&conn, KvTable::Client, KV_REPLICA_DONE)
@@ -1222,7 +1226,7 @@ impl OrbitStore {
     /// Returns `true` when incremental backfill of legacy `timeline_events` into
     /// `timeline_events_fts` has completed.
     pub fn is_daemon_fts_backfill_done(&self) -> bool {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.read_conn() else {
             return true;
         };
         read_kv(&conn, KvTable::Host, KV_DAEMON_DONE)
@@ -1239,7 +1243,7 @@ impl OrbitStore {
     ) -> Result<FtsBackfillProgress, StoreError> {
         let batch = batch_size.clamp(1, 5_000) as i64;
         let (last_rowid, rows) = {
-            let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            let conn = self.read_conn()?;
             fetch_replica_backfill_batch(&conn, batch)?
         };
         if rows.is_empty() {
@@ -1269,7 +1273,7 @@ impl OrbitStore {
     ) -> Result<FtsBackfillProgress, StoreError> {
         let batch = batch_size.clamp(1, 5_000) as i64;
         let (last_rowid, rows) = {
-            let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            let conn = self.read_conn()?;
             fetch_daemon_backfill_batch(&conn, batch)?
         };
         if rows.is_empty() {
@@ -1323,7 +1327,7 @@ impl OrbitStore {
         let mark_start = SNIPPET_MARK_START.to_string();
         let mark_end = SNIPPET_MARK_END.to_string();
 
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(
             "WITH matched AS (
                 SELECT
@@ -1437,7 +1441,7 @@ impl OrbitStore {
         let mark_start = SNIPPET_MARK_START.to_string();
         let mark_end = SNIPPET_MARK_END.to_string();
 
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(
             "SELECT
                 COALESCE(
@@ -1556,7 +1560,7 @@ impl OrbitStore {
         let mark_start = SNIPPET_MARK_START.to_string();
         let mark_end = SNIPPET_MARK_END.to_string();
 
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut hits = Vec::with_capacity(effective_limit);
 
         if let Some(target_agent_id) = agent_filter {

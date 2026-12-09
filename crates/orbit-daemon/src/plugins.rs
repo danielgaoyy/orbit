@@ -376,7 +376,7 @@ pub(super) async fn handle_rpc(
         },
         InstallPlugin { source, enable, .. } => PluginInstalled {
             request_id,
-            plugin: plugins.install(source, enable).await?,
+            plugin: Box::new(plugins.install(source, enable).await?),
         },
         SetPluginEnabled {
             plugin_id, enabled, ..

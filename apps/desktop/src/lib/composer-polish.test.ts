@@ -7,7 +7,7 @@ import {
   detectActiveTriggerKind,
   resolveComposerActionMode,
 } from "./composer-input.ts";
-import { MESSAGES, translate } from "./i18n/index.ts";
+import { MESSAGES, ensureAllLocalesLoaded, translate } from "./i18n/index.ts";
 import {
   defaultEffortDescription,
   estimateContextWindowLabel,
@@ -115,7 +115,8 @@ describe("composer slash command grouping, ranking, and localization", () => {
     );
   });
 
-  it("ranks exact slug > prefix > keyword > description and supports localized zh-CN and ja queries", () => {
+  it("ranks exact slug > prefix > keyword > description and supports localized zh-CN and ja queries", async () => {
+    await ensureAllLocalesLoaded();
     const bySlug = filterSlashCommands(SAMPLE_COMMANDS, "auto");
     assert.equal(bySlug[0]?.id, "auto");
 
@@ -132,7 +133,7 @@ describe("composer slash command grouping, ranking, and localization", () => {
 
     assert.equal(
       resolveSlashDescription(SAMPLE_COMMANDS[1], tZh),
-      MESSAGES["zh-CN"]["composer.slashDescAuto"],
+      MESSAGES["zh-CN"]!["composer.slashDescAuto"],
     );
     assert.equal(
       resolveSlashDescription(SAMPLE_COMMANDS[6], tZh),

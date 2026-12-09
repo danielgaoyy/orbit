@@ -3,6 +3,7 @@
 //! Supports both direct `ws://` / `wss://` Relay endpoints and zero-port `ssh+relay://`
 //! endpoints backed by pure-Rust `russh` (`direct-tcpip` over SSH port 22).
 
+use std::fmt;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,6 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::tungstenite::{
     Error as WsError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
 };
@@ -100,7 +100,7 @@ impl From<WsError> for RelayTransportError {
 }
 
 /// Parsed `ssh+relay://<user>@<ssh_host>:<ssh_port>/<relay_port>?key=<seed_b64>[&fp=<fps>][&ft=<token>]` specification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SshRelaySpec {
     pub user: String,
     pub ssh_host: String,
@@ -110,6 +110,23 @@ pub struct SshRelaySpec {
     pub host_key_fps_b64: Vec<String>,
     /// Optional shared fleet admission token (`&ft=...`). Never logged or displayed verbatim.
     pub fleet_token: Option<String>,
+}
+
+impl fmt::Debug for SshRelaySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshRelaySpec")
+            .field("user", &self.user)
+            .field("ssh_host", &self.ssh_host)
+            .field("ssh_port", &self.ssh_port)
+            .field("relay_port", &self.relay_port)
+            .field("key_seed_b64", &"<redacted>")
+            .field("host_key_fps_b64", &self.host_key_fps_b64)
+            .field(
+                "fleet_token",
+                &self.fleet_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl SshRelaySpec {
@@ -258,10 +275,22 @@ impl SshRelaySpec {
 }
 
 /// Parsed Relay endpoint variant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RelayEndpoint {
     DirectWs(String),
     SshTunnel(SshRelaySpec),
+}
+
+impl fmt::Debug for RelayEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DirectWs(url) => f
+                .debug_tuple("DirectWs")
+                .field(&redact_relay_url(url))
+                .finish(),
+            Self::SshTunnel(spec) => f.debug_tuple("SshTunnel").field(spec).finish(),
+        }
+    }
 }
 
 /// Split a normalized or raw direct `ws://`/`wss://` Relay URL into `(base_url, fleet_token)`.
@@ -339,32 +368,35 @@ pub fn normalize_relay_url(raw: &str) -> Result<String, RelayTransportError> {
         }
     }
 
-    let before_query = before_query_raw.trim_end_matches('/');
+    let before_query = before_query_raw.trim();
     let had_scheme = before_query.contains("://");
-    let with_scheme = if let Some(rest) = strip_scheme_ci(before_query, "http://") {
-        format!("ws://{rest}")
+    let (scheme, after_scheme_raw) = if let Some(rest) = strip_scheme_ci(before_query, "http://") {
+        ("ws", rest)
     } else if let Some(rest) = strip_scheme_ci(before_query, "https://") {
-        format!("wss://{rest}")
+        ("wss", rest)
     } else if let Some(rest) = strip_scheme_ci(before_query, "ws://") {
-        format!("ws://{rest}")
+        ("ws", rest)
     } else if let Some(rest) = strip_scheme_ci(before_query, "wss://") {
-        format!("wss://{rest}")
-    } else {
-        format!("ws://{before_query}")
-    };
-
-    let (scheme, after_scheme) = with_scheme
-        .split_once("://")
-        .ok_or_else(|| RelayTransportError::InvalidUrl(format!("invalid relay URL: {raw}")))?;
-
-    let authority = after_scheme
-        .split('/')
-        .next()
-        .unwrap_or(after_scheme)
-        .trim();
-    if authority.is_empty() {
+        ("wss", rest)
+    } else if had_scheme {
+        let bad_scheme = before_query.split("://").next().unwrap_or("");
         return Err(RelayTransportError::InvalidUrl(format!(
-            "missing host in relay URL: {raw}"
+            "unsupported relay URL scheme `{bad_scheme}://` (expected ws://, wss://, http://, https://, or ssh+relay://)"
+        )));
+    } else {
+        ("ws", before_query)
+    };
+    let after_scheme = after_scheme_raw.trim_end_matches('/');
+
+    let (authority_raw, raw_path) = match after_scheme.split_once('/') {
+        Some((auth, path)) => (auth, Some(path)),
+        None => (after_scheme, None),
+    };
+    let authority = authority_raw.trim();
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return Err(RelayTransportError::InvalidUrl(format!(
+            "missing host in relay URL: {}",
+            redact_relay_url(raw)
         )));
     }
 
@@ -377,12 +409,54 @@ pub fn normalize_relay_url(raw: &str) -> Result<String, RelayTransportError> {
         authority.to_string()
     };
 
-    let mut out = format!("{scheme}://{final_authority}");
+    let clean_path = raw_path
+        .map(|p| {
+            let trimmed_path = p.trim().trim_end_matches('/');
+            if trimmed_path.is_empty() {
+                String::new()
+            } else {
+                let with_leading = format!("/{trimmed_path}");
+                strip_relay_endpoint_suffix(&with_leading).to_string()
+            }
+        })
+        .filter(|p| !p.is_empty() && p != "/");
+
+    if let Some(ref p) = clean_path
+        && p.chars().any(char::is_whitespace)
+    {
+        return Err(RelayTransportError::InvalidUrl(format!(
+            "invalid whitespace in relay URL path: {}",
+            redact_relay_url(raw)
+        )));
+    }
+
+    let mut out = match clean_path {
+        Some(path) => format!("{scheme}://{final_authority}{path}"),
+        None => format!("{scheme}://{final_authority}"),
+    };
     if let Some(ft) = fleet_token {
         out.push_str("?ft=");
         out.push_str(&ft);
     }
     Ok(out)
+}
+
+/// Strip known Orbit Relay endpoint route suffixes while preserving any reverse-proxy path prefix.
+fn strip_relay_endpoint_suffix(path: &str) -> &str {
+    for suffix in [
+        "/v1/daemon/control",
+        "/v1/daemon/tunnel",
+        "/v1/daemon/probe",
+        "/healthz",
+    ] {
+        if let Some(prefix) = path.strip_suffix(suffix) {
+            return prefix.trim_end_matches('/');
+        }
+    }
+    if let Some(idx) = path.find("/v1/client/") {
+        return path[..idx].trim_end_matches('/');
+    }
+    path.trim_end_matches('/')
 }
 
 /// Return a log/UI-safe Relay URL string that masks any `ssh+relay://` tunnel secret or `?ft=` token.
@@ -408,10 +482,19 @@ pub fn redact_relay_url(raw: &str) -> String {
 }
 
 /// Generated Ed25519 tunnel identity keypair for `ssh+relay://`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GeneratedTunnelKey {
     pub seed_b64: String,
     pub openssh_pubkey: String,
+}
+
+impl fmt::Debug for GeneratedTunnelKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeneratedTunnelKey")
+            .field("seed_b64", &"<redacted>")
+            .field("openssh_pubkey", &self.openssh_pubkey)
+            .finish()
+    }
 }
 
 /// Generate a fresh Ed25519 tunnel keypair using the OS CSPRNG.
@@ -466,8 +549,12 @@ pub fn format_restricted_authorized_key_line(
 }
 
 /// Persistent SSH session backing multiplexed `direct-tcpip` channels to `127.0.0.1:<relay_port>`.
+///
+/// Stores `Arc<client::Handle<OrbitSshHandler>>` directly (without an outer mutex) because
+/// `russh::client::Handle::channel_open_direct_tcpip(&self, ...)` is lock-free and safe for
+/// concurrent parallel tunnel opens.
 pub struct SshRelaySession {
-    handle: AsyncMutex<client::Handle<OrbitSshHandler>>,
+    handle: Arc<client::Handle<OrbitSshHandler>>,
     relay_port: u16,
 }
 
@@ -514,26 +601,23 @@ impl SshRelaySession {
         }
 
         Ok(Arc::new(Self {
-            handle: AsyncMutex::new(handle),
+            handle: Arc::new(handle),
             relay_port: spec.relay_port,
         }))
     }
 
     async fn open_channel(self: &Arc<Self>) -> Result<SshChannelStreamGuard, RelayTransportError> {
-        let channel = {
-            let guard = self.handle.lock().await;
-            tokio::time::timeout(
-                SSH_CONNECT_TIMEOUT,
-                guard.channel_open_direct_tcpip(
-                    "127.0.0.1",
-                    u32::from(self.relay_port),
-                    "127.0.0.1",
-                    0,
-                ),
-            )
-            .await
-            .map_err(|_| RelayTransportError::Timeout)??
-        };
+        let channel = tokio::time::timeout(
+            SSH_CONNECT_TIMEOUT,
+            self.handle.channel_open_direct_tcpip(
+                "127.0.0.1",
+                u32::from(self.relay_port),
+                "127.0.0.1",
+                0,
+            ),
+        )
+        .await
+        .map_err(|_| RelayTransportError::Timeout)??;
         Ok(SshChannelStreamGuard {
             stream: channel.into_stream(),
             _session: Arc::clone(self),
@@ -548,57 +632,6 @@ struct OrbitSshHandler {
     known_hosts_path: Option<PathBuf>,
 }
 
-impl OrbitSshHandler {
-    fn verify_server_key(
-        &self,
-        server_public_key: &PublicKeyOrCertificate,
-    ) -> Result<(), RelayTransportError> {
-        let pk = server_public_key.public_key();
-        let digest = pk.fingerprint(HashAlg::Sha256).sha256().ok_or_else(|| {
-            RelayTransportError::HostKeyVerification(format!(
-                "failed to compute SHA-256 fingerprint for {}:{}",
-                self.ssh_host, self.ssh_port
-            ))
-        })?;
-        let observed_fp = format_openssh_sha256_fingerprint(&digest);
-
-        if !self.expected_fps.is_empty() {
-            let matched = self.expected_fps.iter().any(|fp| fp == &digest);
-            if matched {
-                return Ok(());
-            }
-            return Err(RelayTransportError::HostKeyMismatch {
-                host: self.ssh_host.clone(),
-                port: self.ssh_port,
-                observed_fp,
-                detail: "server host key does not match any pinned `&fp=` fingerprint".to_string(),
-            });
-        }
-
-        let known_hosts_path = match &self.known_hosts_path {
-            Some(path) => path.clone(),
-            None => resolve_default_known_hosts_path().ok_or_else(|| {
-                RelayTransportError::HostKeyUnknown {
-                    host: self.ssh_host.clone(),
-                    port: self.ssh_port,
-                    observed_fp: observed_fp.clone(),
-                    known_hosts_path: "~/.ssh/known_hosts (home directory unavailable)".to_string(),
-                    ssh_hint: format_ssh_trust_hint(&self.ssh_host, self.ssh_port),
-                }
-            })?,
-        };
-
-        verify_against_known_hosts_file(
-            &self.ssh_host,
-            self.ssh_port,
-            &pk,
-            &digest,
-            &known_hosts_path,
-            &observed_fp,
-        )
-    }
-}
-
 impl Handler for OrbitSshHandler {
     type Error = RelayTransportError;
 
@@ -606,8 +639,58 @@ impl Handler for OrbitSshHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        let result = self.verify_server_key(server_public_key).map(|()| true);
-        async move { result }
+        let ssh_host = self.ssh_host.clone();
+        let ssh_port = self.ssh_port;
+        let expected_fps = self.expected_fps.clone();
+        let configured_kh_path = self.known_hosts_path.clone();
+        let pk = server_public_key.public_key();
+
+        async move {
+            let digest = pk.fingerprint(HashAlg::Sha256).sha256().ok_or_else(|| {
+                RelayTransportError::HostKeyVerification(format!(
+                    "failed to compute SHA-256 fingerprint for {ssh_host}:{ssh_port}"
+                ))
+            })?;
+            let observed_fp = format_openssh_sha256_fingerprint(&digest);
+
+            if !expected_fps.is_empty() {
+                if expected_fps.iter().any(|fp| fp == &digest) {
+                    return Ok(true);
+                }
+                return Err(RelayTransportError::HostKeyMismatch {
+                    host: ssh_host,
+                    port: ssh_port,
+                    observed_fp,
+                    detail: "server host key does not match any pinned `&fp=` fingerprint"
+                        .to_string(),
+                });
+            }
+
+            let known_hosts_path = match configured_kh_path {
+                Some(path) => path,
+                None => resolve_default_known_hosts_path().ok_or_else(|| {
+                    RelayTransportError::HostKeyUnknown {
+                        host: ssh_host.clone(),
+                        port: ssh_port,
+                        observed_fp: observed_fp.clone(),
+                        known_hosts_path: "~/.ssh/known_hosts (home directory unavailable)"
+                            .to_string(),
+                        ssh_hint: format_ssh_trust_hint(&ssh_host, ssh_port),
+                    }
+                })?,
+            };
+
+            verify_against_known_hosts_file_async(
+                &ssh_host,
+                ssh_port,
+                &pk,
+                &digest,
+                &known_hosts_path,
+                &observed_fp,
+            )
+            .await?;
+            Ok(true)
+        }
     }
 }
 
@@ -626,10 +709,9 @@ fn format_ssh_trust_hint(host: &str, port: u16) -> String {
     }
 }
 
-/// Pure-Rust OpenSSH `known_hosts` verification with strict `@revoked` precedence, multi-key
-/// rotation support, space/tab field parsing, HMAC-SHA1 hashed (`|1|...`) host matching, and
-/// explicit propagation of non-`NotFound` I/O errors.
-fn verify_against_known_hosts_file(
+/// Non-blocking OpenSSH `known_hosts` verification using `tokio::fs::read_to_string` so Tokio
+/// worker threads never stall on filesystem I/O during SSH host-key verification.
+async fn verify_against_known_hosts_file_async(
     host: &str,
     port: u16,
     pubkey: &russh::keys::ssh_key::PublicKey,
@@ -637,10 +719,8 @@ fn verify_against_known_hosts_file(
     known_hosts_path: &Path,
     observed_fp: &str,
 ) -> Result<(), RelayTransportError> {
-    use std::io::BufRead;
-
-    let file = match std::fs::File::open(known_hosts_path) {
-        Ok(f) => f,
+    let content = match tokio::fs::read_to_string(known_hosts_path).await {
+        Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(RelayTransportError::HostKeyUnknown {
                 host: host.to_string(),
@@ -661,32 +741,35 @@ fn verify_against_known_hosts_file(
         }
     };
 
-    let mut reader = std::io::BufReader::new(file);
-    let mut line_buf = String::new();
-    let mut line_no: usize = 0;
+    verify_against_known_hosts_content(
+        host,
+        port,
+        pubkey,
+        server_sha256,
+        known_hosts_path,
+        observed_fp,
+        &content,
+    )
+}
 
+/// Pure-Rust OpenSSH `known_hosts` content verification with strict `@revoked` precedence, multi-key
+/// rotation support, space/tab field parsing, and HMAC-SHA1 hashed (`|1|...`) host matching.
+fn verify_against_known_hosts_content(
+    host: &str,
+    port: u16,
+    pubkey: &russh::keys::ssh_key::PublicKey,
+    server_sha256: &[u8; 32],
+    known_hosts_path: &Path,
+    observed_fp: &str,
+    content: &str,
+) -> Result<(), RelayTransportError> {
     let mut revoked_line: Option<usize> = None;
     let mut matched_valid = false;
     let mut first_mismatch_line: Option<usize> = None;
 
-    loop {
-        line_buf.clear();
-        let bytes_read = reader.read_line(&mut line_buf).map_err(|err| {
-            RelayTransportError::HostKeyVerification(format!(
-                "I/O error reading {} at line {} while verifying {}:{} (observed fingerprint: {}): {err}",
-                known_hosts_path.display(),
-                line_no + 1,
-                host,
-                port,
-                observed_fp
-            ))
-        })?;
-        if bytes_read == 0 {
-            break;
-        }
-        line_no += 1;
-
-        let trimmed = line_buf.trim();
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -1012,6 +1095,30 @@ pub enum RelayConnector {
     },
 }
 
+impl fmt::Debug for RelayConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct {
+                base_url,
+                fleet_token,
+            } => f
+                .debug_struct("Direct")
+                .field("base_url", &redact_relay_url(base_url))
+                .field("fleet_token", &fleet_token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Ssh {
+                relay_port,
+                fleet_token,
+                ..
+            } => f
+                .debug_struct("Ssh")
+                .field("relay_port", relay_port)
+                .field("fleet_token", &fleet_token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+        }
+    }
+}
+
 impl RelayConnector {
     /// Establish a reusable Relay connector for `relay_base` (`ws://`, `wss://`, or `ssh+relay://`).
     pub async fn connect(relay_base: &str) -> Result<Self, RelayTransportError> {
@@ -1086,7 +1193,7 @@ impl RelayConnector {
                 }
                 let (ws, _) = tokio::time::timeout(
                     connect_timeout,
-                    connect_async_with_config(req, Some(ws_cfg), false),
+                    connect_async_with_config(req, Some(ws_cfg), true),
                 )
                 .await
                 .map_err(|_| RelayTransportError::WsTimeout)??;
@@ -2123,5 +2230,117 @@ mod tests {
             start.elapsed()
         );
         accept_task.abort();
+    }
+
+    #[test]
+    fn normalize_relay_url_preserves_reverse_proxy_prefix_and_rejects_invalid_schemes() {
+        assert_eq!(
+            normalize_relay_url("wss://example.com/orbit-relay")
+                .ok()
+                .as_deref(),
+            Some("wss://example.com/orbit-relay")
+        );
+        assert_eq!(
+            normalize_relay_url("wss://example.com/orbit-relay/")
+                .ok()
+                .as_deref(),
+            Some("wss://example.com/orbit-relay")
+        );
+        assert_eq!(
+            normalize_relay_url("https://example.com/api/orbit-relay/?ft=tok_abc")
+                .ok()
+                .as_deref(),
+            Some("wss://example.com/api/orbit-relay?ft=tok_abc")
+        );
+        assert_eq!(
+            normalize_relay_url("https://example.com/orbit-relay/v1/daemon/control")
+                .ok()
+                .as_deref(),
+            Some("wss://example.com/orbit-relay")
+        );
+        assert_eq!(
+            normalize_relay_url("https://example.com/orbit-relay/v1/client/pubkey123")
+                .ok()
+                .as_deref(),
+            Some("wss://example.com/orbit-relay")
+        );
+        assert_eq!(
+            normalize_relay_url("https://example.com/v1/client/pubkey123")
+                .ok()
+                .as_deref(),
+            Some("wss://example.com")
+        );
+        assert_eq!(
+            normalize_relay_url("ws://[::1]:7878/orbit-relay/")
+                .ok()
+                .as_deref(),
+            Some("ws://[::1]:7878/orbit-relay")
+        );
+
+        for invalid in [
+            "ftp://relay.example.com",
+            "FTP://relay.example.com/orbit-relay",
+            "ftp://",
+            "file:///etc/passwd",
+            "gopher://example.com:70",
+            "http://",
+            "https://",
+            "ws://",
+            "wss://",
+            "   ",
+        ] {
+            assert!(
+                matches!(
+                    normalize_relay_url(invalid),
+                    Err(RelayTransportError::InvalidUrl(_))
+                ),
+                "expected InvalidUrl for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_impls_redact_ssh_keys_and_fleet_tokens() {
+        let key = generate_ssh_tunnel_key().expect("keygen");
+        let fleet_tok = "fleet_secret_token_never_log";
+
+        let key_dbg = format!("{key:?}");
+        assert!(key_dbg.contains(&key.openssh_pubkey));
+        assert!(key_dbg.contains("<redacted>"));
+        assert!(!key_dbg.contains(&key.seed_b64));
+
+        let spec = SshRelaySpec {
+            user: "ec2-user".into(),
+            ssh_host: "relay.example.com".into(),
+            ssh_port: 22,
+            relay_port: 7878,
+            key_seed_b64: key.seed_b64.clone(),
+            host_key_fps_b64: vec!["fp_public_ok".into()],
+            fleet_token: Some(fleet_tok.into()),
+        };
+        let spec_dbg = format!("{spec:?}");
+        assert!(spec_dbg.contains("relay.example.com"));
+        assert!(spec_dbg.contains("<redacted>"));
+        assert!(!spec_dbg.contains(&key.seed_b64));
+        assert!(!spec_dbg.contains(fleet_tok));
+
+        let ep_ssh = RelayEndpoint::SshTunnel(spec);
+        let ep_ssh_dbg = format!("{ep_ssh:?}");
+        assert!(!ep_ssh_dbg.contains(&key.seed_b64));
+        assert!(!ep_ssh_dbg.contains(fleet_tok));
+
+        let ep_ws = RelayEndpoint::DirectWs(format!(
+            "wss://relay.example.com/orbit-relay?ft={fleet_tok}"
+        ));
+        let ep_ws_dbg = format!("{ep_ws:?}");
+        assert!(ep_ws_dbg.contains("wss://relay.example.com/orbit-relay?ft=<redacted>"));
+        assert!(!ep_ws_dbg.contains(fleet_tok));
+    }
+
+    #[test]
+    fn ssh_relay_session_is_send_and_sync_without_outer_mutex() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SshRelaySession>();
+        assert_send_sync::<RelayConnector>();
     }
 }

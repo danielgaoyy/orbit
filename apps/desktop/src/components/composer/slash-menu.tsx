@@ -1,35 +1,9 @@
 import { useEffect, useMemo, useRef } from "react";
-import {
-  Check,
-  Copy,
-  Download,
-  FilePenLine,
-  FileSearch,
-  FoldVertical,
-  FolderTree,
-  GitCompareArrows,
-  GitFork,
-  Globe,
-  Layers,
-  ListTodo,
-  MessageCircleQuestion,
-  Send,
-  Settings,
-  Shield,
-  ShieldCheck,
-  ShieldOff,
-  Sparkles,
-  SquarePen,
-  SquareTerminal,
-  Target,
-  Terminal,
-  Users,
-  Zap,
-  type LucideIcon,
-} from "lucide-react";
+import { Check } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 import { modSymbol } from "@/lib/keybindings";
 import type { SessionMode, SlashCommandView } from "@/lib/orbit-ipc";
+import { resolveSlashCommandIcon } from "@/lib/slash-command-icon";
 import {
   SLASH_GROUP_LABEL_KEY,
   filterSlashCommands,
@@ -46,6 +20,7 @@ export {
   filterSlashCommands,
   isSlashCommandSessionRequired,
   resolveSlashCommandGroup,
+  resolveSlashCommandIcon,
   resolveSlashDescription,
   type SlashCommandGroupId,
 };
@@ -54,69 +29,6 @@ export const SLASH_MENU_LISTBOX_ID = "orbit-composer-slash-menu";
 
 export function slashOptionId(index: number): string {
   return `orbit-slash-opt-${index}`;
-}
-
-export function resolveSlashCommandIcon(id: string, iconKey = ""): LucideIcon {
-  if (iconKey === "command" || id.startsWith("cmd:")) {
-    return Terminal;
-  }
-  if (iconKey === "skill" || id.startsWith("skill:")) {
-    return Sparkles;
-  }
-  switch (id || iconKey) {
-    case "fork":
-      return GitFork;
-    case "btw":
-      return MessageCircleQuestion;
-    case "plan":
-      return ListTodo;
-    case "goal":
-      return Target;
-    case "review":
-      return FileSearch;
-    case "verify":
-      return ShieldCheck;
-    case "diff":
-      return GitCompareArrows;
-    case "files":
-      return FolderTree;
-    case "browser":
-      return Globe;
-    case "compact":
-      return FoldVertical;
-    case "export":
-      return Download;
-    case "copy":
-      return Copy;
-    case "fast":
-    case "zap":
-      return Zap;
-    case "orbit":
-      return Layers;
-    case "orbit-handoff":
-      return Send;
-    case "orbit-committee":
-      return Users;
-    case "orbit-advisor":
-      return Sparkles;
-    case "supervised":
-      return Shield;
-    case "auto":
-      return ShieldCheck;
-    case "edits":
-    case "file_pen":
-      return FilePenLine;
-    case "full":
-      return ShieldOff;
-    case "terminal":
-      return SquareTerminal;
-    case "new":
-      return SquarePen;
-    case "settings":
-      return Settings;
-    default:
-      return Terminal;
-  }
 }
 
 interface SlashCommandMenuProps {

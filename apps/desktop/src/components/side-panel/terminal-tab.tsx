@@ -1,5 +1,10 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Columns2, PictureInPicture2, Plus, Rows2, X } from "lucide-react";
+import {
+  SidePanelHeader,
+  SidePanelIconBtn,
+  handleWheelHorizontalScroll,
+} from "@/components/side-panel/side-panel-primitives";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { DragShield } from "@/components/ui/drag-feedback";
 import {
@@ -9,7 +14,6 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuTrigger,
-  SimpleTooltip,
 } from "@/components/ui/overlays";
 import { ResizeSash } from "@/components/ui/resize-sash";
 import { useInlineSortable } from "@/lib/drag/use-inline-sortable";
@@ -23,18 +27,10 @@ import {
   orbitActions,
   useOrbitSelector,
 } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { cn, shortDir } from "@/lib/utils";
 
 const LazyXtermPane = lazy(() => import("@/components/xterm-pane"));
 const EMPTY_TERMINALS: readonly TerminalSummary[] = [];
-
-function shortDir(p: string): string {
-  if (!p || p === "~") return "~";
-  if (/^[A-Za-z]:[\\/]*$/.test(p)) return `${p[0].toUpperCase()}:/`;
-  const clean = p.replace(/[\\/]+$/, "");
-  if (!clean) return "/";
-  return clean.split(/[\\/]/).pop() || clean;
-}
 
 /**
  * Multi-Host Detached PTY Surface inside the Right Side Panel.
@@ -157,16 +153,10 @@ export const TerminalTab = memo(function TerminalTab({
       <DragShield active={termTabSortable.isDragging} cursor="grabbing" />
 
       {/* Compact PTY Session Sub-Bar — seamless with Workbench chrome */}
-      <div className="border-border-subtle bg-surface-base flex h-[36px] shrink-0 items-center justify-between gap-1.5 border-b px-2.5">
+      <SidePanelHeader className="border-border-subtle bg-surface-base gap-1.5 px-2.5">
         <div
           ref={terminalTabStripRef}
-          onWheel={(e) => {
-            const el = terminalTabStripRef.current;
-            if (!el || el.scrollWidth <= el.clientWidth) return;
-            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-              el.scrollLeft += e.deltaY;
-            }
-          }}
+          onWheel={handleWheelHorizontalScroll(terminalTabStripRef)}
           className="flex h-full min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
           {hostTabs.map((tab, idx) => {
@@ -251,16 +241,14 @@ export const TerminalTab = memo(function TerminalTab({
             );
           })}
 
-          <SimpleTooltip label={t("terminal.newShell")}>
-            <button
-              type="button"
-              aria-label={t("terminal.newShell")}
-              onClick={() => orbitActions.spawnNewTerminalTab(selectedHostId, selectedCwd || "~")}
-              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors"
-            >
-              <Plus className="h-[14px] w-[14px]" />
-            </button>
-          </SimpleTooltip>
+          <SidePanelIconBtn
+            size="md"
+            tooltip={t("terminal.newShell")}
+            aria-label={t("terminal.newShell")}
+            onClick={() => orbitActions.spawnNewTerminalTab(selectedHostId, selectedCwd || "~")}
+          >
+            <Plus className="size-[14px]" />
+          </SidePanelIconBtn>
 
           {detachedTerminals.length > 0 && (
             <DropdownMenu>
@@ -302,57 +290,49 @@ export const TerminalTab = memo(function TerminalTab({
         <div className="flex shrink-0 items-center gap-0.5">
           {activeHostTab && (
             <>
-              <SimpleTooltip label={t("terminal.splitRight")} shortcut={splitRightShortcut}>
-                <button
-                  type="button"
-                  aria-label={t("terminal.splitRight")}
-                  onClick={() => handleRequestSplit("horizontal")}
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors"
-                >
-                  <Columns2 className="h-[13.5px] w-[13.5px]" />
-                </button>
-              </SimpleTooltip>
-              <SimpleTooltip label={t("terminal.splitDown")} shortcut={splitDownShortcut}>
-                <button
-                  type="button"
-                  aria-label={t("terminal.splitDown")}
-                  onClick={() => handleRequestSplit("vertical")}
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors"
-                >
-                  <Rows2 className="h-[13.5px] w-[13.5px]" />
-                </button>
-              </SimpleTooltip>
+              <SidePanelIconBtn
+                size="md"
+                tooltip={t("terminal.splitRight")}
+                shortcut={splitRightShortcut}
+                aria-label={t("terminal.splitRight")}
+                onClick={() => handleRequestSplit("horizontal")}
+              >
+                <Columns2 className="size-[13.5px]" />
+              </SidePanelIconBtn>
+              <SidePanelIconBtn
+                size="md"
+                tooltip={t("terminal.splitDown")}
+                shortcut={splitDownShortcut}
+                aria-label={t("terminal.splitDown")}
+                onClick={() => handleRequestSplit("vertical")}
+              >
+                <Rows2 className="size-[13.5px]" />
+              </SidePanelIconBtn>
             </>
           )}
 
           {activeHostTab?.terminalId && (
-            <SimpleTooltip label={t("terminal.detachToWindow")}>
-              <button
-                type="button"
-                aria-label={t("terminal.detachToWindow")}
-                onClick={() => {
-                  const target = activeHostTab;
-                  if (!target.terminalId) return;
-                  const tid = target.terminalId;
-                  void orbitIpc
-                    .openDetachedTerminalWindow(target.hostId, tid, target.title, target.cwd)
-                    .then((label) => {
-                      if (label) {
-                        void orbitActions.closeTerminalTab(target.key, false, tid);
-                      }
-                    })
-                    .catch((err) => {
-                      orbitActions.showToast(String(err));
-                    });
-                }}
-                className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors"
-              >
-                <PictureInPicture2 className="h-[13.5px] w-[13.5px]" />
-              </button>
-            </SimpleTooltip>
+            <SidePanelIconBtn
+              size="md"
+              tooltip={t("terminal.detachToWindow")}
+              aria-label={t("terminal.detachToWindow")}
+              onClick={() => {
+                const target = activeHostTab;
+                if (!target.terminalId) return;
+                const tid = target.terminalId;
+                void orbitIpc
+                  .openDetachedTerminalWindow(target.hostId, tid, target.title, target.cwd)
+                  .then((label) => {
+                    if (label) void orbitActions.closeTerminalTab(target.key, false, tid);
+                  })
+                  .catch((err) => orbitActions.showToast(String(err)));
+              }}
+            >
+              <PictureInPicture2 className="size-[13.5px]" />
+            </SidePanelIconBtn>
           )}
         </div>
-      </div>
+      </SidePanelHeader>
 
       {/* Persistent Multi-Host WebGL Xterm Pool — flat CSS-ordered flex container keeps every
           live XtermPane mounted across host switches, split/unsplit, and direction flips. */}

@@ -30,6 +30,13 @@ import {
 const LazyWorkspaceCodeEditor = lazy(
   () => import("@/components/side-panel/workspace-code-editor"),
 );
+import {
+  SidePanelEmptyState,
+  SidePanelHeader,
+  SidePanelIconBtn,
+  SidePanelSegmented,
+  useTransientCopied,
+} from "@/components/side-panel/side-panel-primitives";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { MediaPlayer } from "@/components/viewers/media-player";
 import { PdfViewer } from "@/components/viewers/pdf-viewer";
@@ -110,7 +117,7 @@ export const FileViewerTab = memo(function FileViewerTab({
   );
   const [logWrapLines, setLogWrapLines] = useState(true);
   const [logFollow, setLogFollow] = useState(isTaskLogPath);
-  const [copied, setCopied] = useState(false);
+  const { copied, copyText } = useTransientCopied(1400);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
@@ -613,16 +620,10 @@ export const FileViewerTab = memo(function FileViewerTab({
   const handleCopyContent = async () => {
     const sourceText = isEditMode && draft ? draft.content : data?.content;
     if (sourceText == null) return;
-    try {
-      const textToCopy = isLogFile
-        ? logLines.map((l) => l.plain).join("\n")
-        : sourceText;
-      await navigator.clipboard.writeText(textToCopy);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
-    } catch {
-      orbitActions.showToast("Failed to copy file contents");
-    }
+    await copyText(
+      isLogFile ? logLines.map((l) => l.plain).join("\n") : sourceText,
+      "Failed to copy file contents",
+    );
   };
 
   const closeFindBar = useCallback(() => {
@@ -718,7 +719,7 @@ export const FileViewerTab = memo(function FileViewerTab({
       className="orbit-stage-enter flex min-h-0 flex-1 flex-col overflow-hidden outline-none"
     >
       {/* Slim File Breadcrumb & Actions Sub-Bar */}
-      <div className="border-border flex h-[36px] shrink-0 items-center justify-between gap-2 border-b px-3">
+      <SidePanelHeader>
         <div className="flex min-w-0 items-center gap-2">
           {isTaskLogPath && (
             <span
@@ -816,105 +817,49 @@ export const FileViewerTab = memo(function FileViewerTab({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {isMarkdown ? (
-            <div className="bg-muted inline-flex h-[24px] items-center rounded-md p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => {
+          {(isMarkdown || isEditable) && (
+            <SidePanelSegmented
+              size="xs"
+              value={isEditMode ? "edit" : isMarkdown ? markdownMode : "source"}
+              onChange={(nextMode) => {
+                if (nextMode === "edit") {
+                  enterEditPreservingLine();
+                  return;
+                }
+                if (isMarkdown) {
                   if (isEditMode) {
-                    if (isDirty) {
-                      setPendingMarkdownTarget("preview");
-                    } else {
-                      setMarkdownMode("preview");
-                    }
+                    if (isDirty) setPendingMarkdownTarget(nextMode);
+                    else setMarkdownMode(nextMode);
                     orbitActions.requestFileViewMode(hostId, cwd, path);
                   } else {
-                    setMarkdownMode("preview");
+                    setMarkdownMode(nextMode);
                   }
-                }}
-                className={cn(
-                  "inline-flex h-[20px] cursor-pointer items-center gap-1 rounded px-1.5 font-medium transition-colors",
-                  !isEditMode && markdownMode === "preview"
-                    ? "bg-background text-foreground shadow-2xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <Eye className="h-[11.5px] w-[11.5px]" />
-                Preview
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (isEditMode) {
-                    if (isDirty) {
-                      setPendingMarkdownTarget("source");
-                    } else {
-                      setMarkdownMode("source");
-                    }
-                    orbitActions.requestFileViewMode(hostId, cwd, path);
-                  } else {
-                    setMarkdownMode("source");
-                  }
-                }}
-                className={cn(
-                  "inline-flex h-[20px] cursor-pointer items-center gap-1 rounded px-1.5 font-medium transition-colors",
-                  !isEditMode && markdownMode === "source"
-                    ? "bg-background text-foreground shadow-2xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <Code2 className="h-[11.5px] w-[11.5px]" />
-                View
-              </button>
-              {isEditable && (
-                <SimpleTooltip label="Edit file" shortcut={`${mod}E`}>
-                  <button
-                    type="button"
-                    onClick={() => enterEditPreservingLine()}
-                    className={cn(
-                      "inline-flex h-[20px] cursor-pointer items-center gap-1 rounded px-1.5 font-medium transition-colors",
-                      isEditMode
-                        ? "bg-background text-foreground shadow-2xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    <Pencil className="h-[11px] w-[11px]" />
-                    Edit
-                  </button>
-                </SimpleTooltip>
-              )}
-            </div>
-          ) : (
-            isEditable && (
-              <div className="bg-muted inline-flex h-[24px] items-center rounded-md p-0.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => orbitActions.requestFileViewMode(hostId, cwd, path)}
-                  className={cn(
-                    "inline-flex h-[20px] cursor-pointer items-center gap-1 rounded px-1.5 font-medium transition-colors",
-                    !isEditMode
-                      ? "bg-background text-foreground shadow-2xs"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  View
-                </button>
-                <SimpleTooltip label="Edit file" shortcut={`${mod}E`}>
-                  <button
-                    type="button"
-                    onClick={() => enterEditPreservingLine()}
-                    className={cn(
-                      "inline-flex h-[20px] cursor-pointer items-center gap-1 rounded px-1.5 font-medium transition-colors",
-                      isEditMode
-                        ? "bg-background text-foreground shadow-2xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    Edit
-                  </button>
-                </SimpleTooltip>
-              </div>
-            )
+                } else {
+                  orbitActions.requestFileViewMode(hostId, cwd, path);
+                }
+              }}
+              options={[
+                ...(isMarkdown
+                  ? [{ value: "preview" as const, icon: <Eye className="size-[11.5px]" />, label: "Preview" }]
+                  : []),
+                {
+                  value: "source" as const,
+                  icon: isMarkdown ? <Code2 className="size-[11.5px]" /> : undefined,
+                  label: "View",
+                },
+                ...(isEditable
+                  ? [
+                      {
+                        value: "edit" as const,
+                        icon: isMarkdown ? <Pencil className="size-[11px]" /> : undefined,
+                        label: "Edit",
+                        tooltip: "Edit file",
+                        shortcut: `${mod}E`,
+                      },
+                    ]
+                  : []),
+              ]}
+            />
           )}
 
           {isEditMode && (
@@ -930,11 +875,7 @@ export const FileViewerTab = memo(function FileViewerTab({
                     : "text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
-                {draft?.saving ? (
-                  <OrbitSpinner size={12} />
-                ) : (
-                  <Save className="h-[12px] w-[12px]" />
-                )}
+                {draft?.saving ? <OrbitSpinner size={12} /> : <Save className="size-[12px]" />}
                 Save
               </button>
             </SimpleTooltip>
@@ -947,80 +888,51 @@ export const FileViewerTab = memo(function FileViewerTab({
               onClick={() => orbitActions.openReviewTab({ path: relPath, scope: "working_tree" })}
               className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors"
             >
-              <GitCompareArrows className="h-[13px] w-[13px]" />
+              <GitCompareArrows className="size-[13px]" />
               <span>Diff</span>
             </button>
           )}
 
           {data?.content_kind === "text" && isLogFile && (
-            <button
-              type="button"
+            <SidePanelIconBtn
               title={logWrapLines ? "Disable line wrap" : "Wrap long lines"}
               onClick={() => setLogWrapLines((v) => !v)}
-              className={cn(
-                "inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-accent hover:text-foreground",
-                logWrapLines ? "text-foreground/85" : "text-muted-foreground/65",
-              )}
+              className={logWrapLines ? "text-foreground/85" : "text-muted-foreground/65"}
             >
-              <WrapText className="h-[13px] w-[13px]" />
-            </button>
+              <WrapText className="size-[13px]" />
+            </SidePanelIconBtn>
           )}
 
           {data?.content_kind === "text" && (
             <>
               {!isEditMode && (
-                <SimpleTooltip label="Find in file" shortcut={`${mod}F`}>
-                  <button
-                    type="button"
-                    onClick={openFind}
-                    className={cn(
-                      "inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors",
-                      findOpen
-                        ? "bg-accent text-foreground"
-                        : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                    )}
-                  >
-                    <Search className="h-[13px] w-[13px]" />
-                  </button>
-                </SimpleTooltip>
-              )}
-              <SimpleTooltip label={t("sideQuestion.askAboutFile")}>
-                <button
-                  type="button"
-                  aria-label={t("sideQuestion.askAboutFile")}
-                  onClick={handleAskSideQuestion}
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors"
+                <SidePanelIconBtn
+                  active={findOpen}
+                  tooltip="Find in file"
+                  shortcut={`${mod}F`}
+                  onClick={openFind}
                 >
-                  <MessageCircleQuestion className="h-[13px] w-[13px]" />
-                </button>
-              </SimpleTooltip>
-              <button
-                type="button"
-                title="Copy file contents"
-                onClick={() => void handleCopyContent()}
-                className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors"
+                  <Search className="size-[13px]" />
+                </SidePanelIconBtn>
+              )}
+              <SidePanelIconBtn
+                tooltip={t("sideQuestion.askAboutFile")}
+                aria-label={t("sideQuestion.askAboutFile")}
+                onClick={handleAskSideQuestion}
               >
-                {copied ? (
-                  <Check className="h-[13px] w-[13px] text-emerald-500" />
-                ) : (
-                  <Copy className="h-[13px] w-[13px]" />
-                )}
-              </button>
+                <MessageCircleQuestion className="size-[13px]" />
+              </SidePanelIconBtn>
+              <SidePanelIconBtn title="Copy file contents" onClick={() => void handleCopyContent()}>
+                {copied ? <Check className="size-[13px] text-emerald-500" /> : <Copy className="size-[13px]" />}
+              </SidePanelIconBtn>
             </>
           )}
 
-          <button
-            type="button"
-            title="Reload file"
-            onClick={() => orbitActions.requestFileReload(hostId, cwd, path)}
-            className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors"
-          >
-            <RefreshCw
-              className={cn("h-[13px] w-[13px]", cacheEntry?.status === "loading" && "animate-spin")}
-            />
-          </button>
+          <SidePanelIconBtn title="Reload file" onClick={() => orbitActions.requestFileReload(hostId, cwd, path)}>
+            <RefreshCw className={cn("size-[13px]", cacheEntry?.status === "loading" && "animate-spin")} />
+          </SidePanelIconBtn>
         </div>
-      </div>
+      </SidePanelHeader>
 
       {/* Collapsible LSP Diagnostics Drawer */}
       {diagDrawerOpen && diagnostics.length > 0 && (
@@ -1130,29 +1042,15 @@ export const FileViewerTab = memo(function FileViewerTab({
                 : "0"}
             </span>
           )}
-          <button
-            type="button"
-            onClick={() => stepMatch(-1)}
-            disabled={matchLineNumbers.length === 0}
-            className="text-muted-foreground hover:text-foreground inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded disabled:opacity-35"
-          >
-            <ChevronUp className="h-[13px] w-[13px]" />
-          </button>
-          <button
-            type="button"
-            onClick={() => stepMatch(1)}
-            disabled={matchLineNumbers.length === 0}
-            className="text-muted-foreground hover:text-foreground inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded disabled:opacity-35"
-          >
-            <ChevronDown className="h-[13px] w-[13px]" />
-          </button>
-          <button
-            type="button"
-            onClick={closeFindBar}
-            className="text-muted-foreground hover:text-foreground inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded"
-          >
-            <X className="h-[13px] w-[13px]" />
-          </button>
+          <SidePanelIconBtn size="xs" onClick={() => stepMatch(-1)} disabled={matchLineNumbers.length === 0}>
+            <ChevronUp className="size-[13px]" />
+          </SidePanelIconBtn>
+          <SidePanelIconBtn size="xs" onClick={() => stepMatch(1)} disabled={matchLineNumbers.length === 0}>
+            <ChevronDown className="size-[13px]" />
+          </SidePanelIconBtn>
+          <SidePanelIconBtn size="xs" onClick={closeFindBar}>
+            <X className="size-[13px]" />
+          </SidePanelIconBtn>
         </div>
       )}
 
@@ -1167,20 +1065,20 @@ export const FileViewerTab = memo(function FileViewerTab({
           <div className="flex flex-1" />
         )
       ) : cacheEntry?.status === "error" && !data ? (
-        <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-          <FileWarning className="h-5 w-5 opacity-60" />
-          <div className="text-foreground/85 text-[13px] font-medium">Unable to open file</div>
-          <div className="selectable-text max-w-sm font-mono text-[11.5px] opacity-75">
-            {cacheEntry.error}
-          </div>
-          <button
-            type="button"
-            onClick={() => void orbitActions.loadWorkspaceFile(hostId, cwd, path, true)}
-            className="border-border hover:bg-accent text-foreground mt-1 cursor-pointer rounded-lg border px-3 py-1 text-[12px] transition-colors"
-          >
-            Retry
-          </button>
-        </div>
+        <SidePanelEmptyState
+          icon={<FileWarning className="size-5 opacity-60" />}
+          title="Unable to open file"
+          description={<span className="selectable-text font-mono text-[11.5px] opacity-75">{cacheEntry.error}</span>}
+          action={
+            <button
+              type="button"
+              onClick={() => void orbitActions.loadWorkspaceFile(hostId, cwd, path, true)}
+              className="border-border hover:bg-accent text-foreground mt-1 cursor-pointer rounded-lg border px-3 py-1 text-[12px] transition-colors"
+            >
+              Retry
+            </button>
+          }
+        />
       ) : !data ? null : data.content_kind === "image" && data.mime_type ? (
         <ScrollArea
           className="min-h-0 flex-1"
@@ -1217,13 +1115,11 @@ export const FileViewerTab = memo(function FileViewerTab({
           hideHeaderTitle
         />
       ) : data.content_kind === "binary" ? (
-        <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-          <FileWarning className="h-5 w-5 opacity-60" />
-          <div className="text-foreground/85 text-[13px] font-medium">Binary file</div>
-          <div className="text-[12px]">
-            {relPath} ({formatFileSizeCompact(data.size_bytes)}) cannot be displayed as text.
-          </div>
-        </div>
+        <SidePanelEmptyState
+          icon={<FileWarning className="size-5 opacity-60" />}
+          title="Binary file"
+          description={`${relPath} (${formatFileSizeCompact(data.size_bytes)}) cannot be displayed as text.`}
+        />
       ) : isEditMode && draft ? (
         <Suspense
           fallback={

@@ -1,11 +1,14 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowUp } from "lucide-react";
 import { SimpleTooltip } from "@/components/ui/overlays";
+import {
+  useDoubleEscInterrupt,
+  useElementWidthObserver,
+} from "@/components/composer/use-composer-helpers";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { modSymbol } from "@/lib/keybindings";
-import { resolveTypography } from "@/lib/typography";
-import { useOrbitSelector } from "@/state/orbit-store";
+import { useTypography } from "@/lib/use-typography";
 import { cn } from "@/lib/utils";
 
 export interface ConversationComposerProps {
@@ -56,29 +59,14 @@ export const ConversationComposer = memo(function ConversationComposer({
   const effectivePlaceholder = placeholder ?? t("composer.conversationFallbackPlaceholder");
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mirrorRef = useRef<HTMLDivElement | null>(null);
-  const lastEscTimeRef = useRef<number>(0);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [widthTick, setWidthTick] = useState(0);
   const [composerWidthPx, setComposerWidthPx] = useState(0);
   const savedDraftRef = useRef<string>("");
   const ime = useImeCompositionGuard();
+  const handleDoubleEsc = useDoubleEscInterrupt(isBusy, onInterrupt);
 
-  const conversationFontSize = useOrbitSelector((s) => s.conversationFontSize);
-  const uiFontId = useOrbitSelector((s) => s.uiFontId);
-  const contentFontId = useOrbitSelector((s) => s.contentFontId);
-  const uiFontCustom = useOrbitSelector((s) => s.uiFontCustom);
-  const contentFontCustom = useOrbitSelector((s) => s.contentFontCustom);
-  const { typographyKey, readScale } = useMemo(
-    () =>
-      resolveTypography({
-        conversationFontSize,
-        uiFontId,
-        contentFontId,
-        uiFontCustom,
-        contentFontCustom,
-      }),
-    [conversationFontSize, uiFontId, contentFontId, uiFontCustom, contentFontCustom],
-  );
+  const { typographyKey, readScale } = useTypography();
 
   const minHeight = variant === "compact" ? 38 : Math.max(46, Math.round(22 * readScale) + 24);
   const maxHeight = variant === "compact" ? 180 : Math.round(220 * readScale);
@@ -89,30 +77,14 @@ export const ConversationComposer = memo(function ConversationComposer({
     return () => cancelAnimationFrame(raf);
   }, [focusNonce]);
 
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    let lastW = el.clientWidth;
-    setComposerWidthPx(lastW);
-    let rafId: number | null = null;
-    const ro = new ResizeObserver((entries) => {
-      const nextW = Math.round(entries[0]?.contentRect.width ?? 0);
-      if (nextW > 0 && nextW !== lastW) {
-        lastW = nextW;
-        if (rafId !== null) window.cancelAnimationFrame(rafId);
-        rafId = window.requestAnimationFrame(() => {
-          rafId = null;
-          setComposerWidthPx(nextW);
-          setWidthTick((n) => n + 1);
-        });
-      }
-    });
-    ro.observe(el);
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      ro.disconnect();
-    };
-  }, []);
+  useElementWidthObserver(
+    textareaRef,
+    (nextW) => {
+      setComposerWidthPx(nextW);
+      setWidthTick((n) => n + 1);
+    },
+    { initialRead: true },
+  );
 
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -150,17 +122,7 @@ export const ConversationComposer = memo(function ConversationComposer({
       return;
     }
 
-    if (e.key === "Escape" && isBusy && onInterrupt) {
-      const now = Date.now();
-      if (now - lastEscTimeRef.current < 420) {
-        lastEscTimeRef.current = 0;
-        e.preventDefault();
-        onInterrupt();
-      } else {
-        lastEscTimeRef.current = now;
-      }
-      return;
-    }
+    if (handleDoubleEsc(e)) return;
 
     if (e.key === "Escape" && !isBusy && value.trim().length === 0 && onEscapeWhenIdle) {
       e.preventDefault();

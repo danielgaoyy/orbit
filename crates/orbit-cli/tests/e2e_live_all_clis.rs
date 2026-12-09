@@ -27,40 +27,19 @@
 //! 6. Verifies all 3 real CLIs (`claude`, `codex`, `agy`) coexist inside ONE multi-agent Mission Workspace
 //!    with live `<orbit-workspace>` roster awareness, shared `BOARD.md` updates from all 3 CLIs, and passing tests.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::time::Duration;
 
-use orbit_client_core::app_core::{CreateAgentRequest, OrbitAppCore};
-use orbit_client_core::contract::SpawnWorkspacePeerRequest;
+use common::{
+    app_create_agent_req, assert_wait_sync, drop_core, find_agent_card, init_git_repo_with_files,
+    new_temp_dir as temp_dir, open_and_connect_core as open_and_connect, spawn_daemon_with_uri,
+    spawn_peer_req, wait_agent_card, wait_until_sync_poll,
+};
 use orbit_client_core::sidebar::{SidebarProjectSort, SidebarThreadFilter};
-use orbit_daemon::spawn_embedded_daemon;
 use orbit_protocol::{AttentionState, ProviderKind, SessionMode};
-use uuid::Uuid;
-
-struct TempDirGuard(PathBuf);
-
-impl std::ops::Deref for TempDirGuard {
-    type Target = Path;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        orbit_shim::kill_all_shims_in_dir_sync(&self.0.join("shims"));
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_dir(prefix: &str) -> TempDirGuard {
-    let uid = &Uuid::new_v4().simple().to_string()[..8];
-    let dir = std::env::temp_dir().join(format!("ol_{prefix}_{uid}"));
-    std::fs::create_dir_all(&dir).expect("mkdir temp");
-    TempDirGuard(dir)
-}
 
 const BUGGY_LIMITER_PY: &str = r#""""Rate limiter primitives for Orbit live 3-CLI mission benchmark."""
 
@@ -146,66 +125,15 @@ if __name__ == "__main__":
 "#;
 
 fn init_nested_rate_limiter_repo(repo: &Path) {
-    std::fs::create_dir_all(repo).expect("mkdir repo");
-    std::fs::write(repo.join("limiter.py"), BUGGY_LIMITER_PY).expect("write limiter.py");
-    std::fs::write(repo.join("test_limiter.py"), INITIAL_TEST_LIMITER_PY)
-        .expect("write test_limiter.py");
-    let run = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run(&["init", "-b", "main"]);
-    run(&["config", "user.email", "mission@orbit.local"]);
-    run(&["config", "user.name", "Orbit Mission"]);
-    run(&["add", "."]);
-    run(&["commit", "-m", "initial buggy rate limiter"]);
-}
-
-async fn wait_until<F, Fut>(timeout: Duration, mut pred: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if pred().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    false
-}
-
-async fn open_and_connect(db: PathBuf, uri: String) -> (Arc<OrbitAppCore>, String) {
-    let core = tokio::task::spawn_blocking(move || OrbitAppCore::open(&db, false).expect("core"))
-        .await
-        .expect("open core");
-    let card = core.pair_host(&uri).expect("pair");
-    let hid = card.host_id.clone();
-    core.connect_host_async(hid.clone());
-    let ok = wait_until(Duration::from_secs(15), || {
-        let c = Arc::clone(&core);
-        let h = hid.clone();
-        async move {
-            c.host_detail(&h)
-                .map(|d| {
-                    d.host.connection_state == orbit_client_core::HostConnectionState::OnlineDirect
-                })
-                .unwrap_or(false)
-        }
-    })
-    .await;
-    assert!(ok, "core must connect to daemon");
-    (core, hid)
+    init_git_repo_with_files(
+        repo,
+        "main",
+        &[
+            ("limiter.py", BUGGY_LIMITER_PY),
+            ("test_limiter.py", INITIAL_TEST_LIMITER_PY),
+        ],
+        "initial buggy rate limiter",
+    );
 }
 
 async fn wait_for_peer_idle(
@@ -213,31 +141,24 @@ async fn wait_for_peer_idle(
     handle: &str,
     timeout: Duration,
 ) -> orbit_protocol::AgentSummary {
-    let done = wait_until(timeout, || {
-        let store = rt.store.clone();
-        let h = handle.to_string();
-        async move {
-            let Ok(agents) = store.list_agents_filtered(None, false, false, None) else {
-                return false;
-            };
-            let Some(ag) = agents
-                .iter()
-                .find(|a| a.handle.as_deref() == Some(h.as_str()))
-            else {
-                return false;
-            };
-            let has_reply = store
-                .last_assistant_message_text(&ag.agent_id)
-                .ok()
-                .flatten()
-                .map(|t| !t.trim().is_empty())
-                .unwrap_or(false);
-            let settled = matches!(
-                ag.status,
-                orbit_protocol::AgentStatus::Idle | orbit_protocol::AgentStatus::Error { .. }
-            );
-            settled && has_reply
-        }
+    let done = wait_until_sync_poll(timeout, Duration::from_millis(500), || {
+        let Ok(agents) = rt.store.list_agents_filtered(None, false, false, None) else {
+            return false;
+        };
+        let Some(ag) = agents.iter().find(|a| a.handle.as_deref() == Some(handle)) else {
+            return false;
+        };
+        let has_reply = rt
+            .store
+            .last_assistant_message_text(&ag.agent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| !t.trim().is_empty());
+        let settled = matches!(
+            ag.status,
+            orbit_protocol::AgentStatus::Idle | orbit_protocol::AgentStatus::Error { .. }
+        );
+        settled && has_reply
     })
     .await;
 
@@ -315,15 +236,7 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
         "Pre-mission unit tests must fail to prove the bugs are real"
     );
 
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("pairing offer")
-        .to_qr_uri()
-        .expect("pair uri");
-
+    let (_addr, rt, uri) = spawn_daemon_with_uri(&home, None).await;
     let (device_a, host_id) = open_and_connect(home.join("device_a.db"), uri.clone()).await;
     let (device_b, _) = open_and_connect(home.join("device_b.db"), uri).await;
 
@@ -363,53 +276,43 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
         ])
         .expect("reorder");
 
-    let order_synced = wait_until(Duration::from_secs(12), || {
-        let b = Arc::clone(&device_b);
-        let hid = host_id.clone();
-        async move {
-            let sb = b.fleet_sidebar(
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let sb = device_b.fleet_sidebar(
                 SidebarProjectSort::Manual,
                 SidebarThreadFilter::All,
                 "",
-                Some(hid.as_str()),
+                Some(host_id.as_str()),
                 None,
                 None,
             );
             let names: Vec<&str> = sb.projects.iter().map(|p| p.name.as_str()).collect();
-            let pos_other = names.iter().position(|n| *n == "Secondary Folder");
-            let pos_sb = names.iter().position(|n| *n == "Mission Sandbox");
-            matches!((pos_other, pos_sb), (Some(o), Some(s)) if o < s)
-        }
-    })
+            matches!(
+                (
+                    names.iter().position(|n| *n == "Secondary Folder"),
+                    names.iter().position(|n| *n == "Mission Sandbox"),
+                ),
+                (Some(o), Some(s)) if o < s
+            )
+        },
+        "Manual project drag order must sync to Device B",
+    )
     .await;
-    assert!(
-        order_synced,
-        "Manual project drag order must sync to Device B"
-    );
     println!("[LIVE E2E] Step 2 PASS: Manual project reorder synced to Device B");
 
     // Step 3: CLI #1 — Claude Code (`@architect`, Local in nested repo) writes spec to BOARD.md
-    device_a.create_agent_with_profile(
-        CreateAgentRequest {
-            host_id: &host_id,
-            cwd: &nested_repo.to_string_lossy(),
-            extra_dirs: vec![parent_str.clone()],
-            provider: ProviderKind::ClaudeCode,
-            acp_agent_id: None,
-            model: None,
-            effort: None,
-            fast_mode: None,
-            mode: SessionMode::FullAccess,
-            initial_prompt: "You are @architect in this Orbit Mission Workspace. Read `limiter.py` and `test_limiter.py` in the current directory (do NOT edit any Python files yet). Identify the two bugs in `TokenBucket`, design a concise `SlidingWindowLog(max_requests: int, window_seconds: float, clock=time.monotonic)` class with `allow() -> bool` and `remaining() -> int`, and publish your specification to the shared Mission Board by calling the Orbit MCP tool `workspace_board_update` with `section: \"Architecture Spec\"`. Keep your final reply under 6 lines.",
-            initial_display_prompt: None,
-            initial_badges: Vec::new(),
-            worktree_branch: None,
-            workspace_id: None,
-            handle: Some("architect".into()),
-            auto_cluster: Some(false),
-        },
-        None,
+    let nested_str = nested_repo.to_string_lossy().to_string();
+    let mut arch_req = app_create_agent_req(
+        &host_id,
+        &nested_str,
+        ProviderKind::ClaudeCode,
+        SessionMode::FullAccess,
+        "You are @architect in this Orbit Mission Workspace. Read `limiter.py` and `test_limiter.py` in the current directory (do NOT edit any Python files yet). Identify the two bugs in `TokenBucket`, design a concise `SlidingWindowLog(max_requests: int, window_seconds: float, clock=time.monotonic)` class with `allow() -> bool` and `remaining() -> int`, and publish your specification to the shared Mission Board by calling the Orbit MCP tool `workspace_board_update` with `section: \"Architecture Spec\"`. Keep your final reply under 6 lines.",
     );
+    arch_req.extra_dirs = vec![parent_str.clone()];
+    arch_req.handle = Some("architect".into());
+    device_a.create_agent_with_profile(arch_req, None);
 
     let architect = wait_for_peer_idle(&rt, "architect", Duration::from_secs(180)).await;
     let ws_id = architect.workspace_id.clone();
@@ -428,88 +331,56 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
     );
 
     // Cross-device read/unread + ManualUnread + Pin verification on real agent!
-    let both_unread = wait_until(Duration::from_secs(10), || {
-        let a = Arc::clone(&device_a);
-        let b = Arc::clone(&device_b);
-        let hid = host_id.clone();
-        let aid = architect.agent_id.clone();
-        async move {
-            let ua = a
-                .host_detail(&hid)
-                .and_then(|d| d.agents.into_iter().find(|x| x.agent_id == aid))
-                .map(|x| x.is_unread)
-                .unwrap_or(false);
-            let ub = b
-                .host_detail(&hid)
-                .and_then(|d| d.agents.into_iter().find(|x| x.agent_id == aid))
-                .map(|x| x.is_unread)
-                .unwrap_or(false);
-            ua && ub
-        }
-    })
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            find_agent_card(&device_a, &host_id, &architect.agent_id).is_some_and(|x| x.is_unread)
+                && find_agent_card(&device_b, &host_id, &architect.agent_id)
+                    .is_some_and(|x| x.is_unread)
+        },
+        "Real finished Claude turn must be unread on both Device A and Device B",
+    )
     .await;
-    assert!(
-        both_unread,
-        "Real finished Claude turn must be unread on both Device A and Device B"
-    );
 
     device_a.mark_agent_seen(&host_id, &architect.agent_id, architect.latest_seq);
-    let b_read_ok = wait_until(Duration::from_secs(10), || {
-        let b = Arc::clone(&device_b);
-        let hid = host_id.clone();
-        let aid = architect.agent_id.clone();
-        async move {
-            b.host_detail(&hid)
-                .and_then(|d| d.agents.into_iter().find(|x| x.agent_id == aid))
-                .map(|x| !x.is_unread)
-                .unwrap_or(false)
-        }
-    })
+    wait_agent_card(
+        &device_b,
+        &host_id,
+        &architect.agent_id,
+        Duration::from_secs(10),
+        |x| !x.is_unread,
+        "Marking read on Device A must clear unread on Device B",
+    )
     .await;
-    assert!(
-        b_read_ok,
-        "Marking read on Device A must clear unread on Device B"
-    );
 
     device_b.mark_agent_unread(&host_id, &architect.agent_id);
-    let a_manual_ok = wait_until(Duration::from_secs(10), || {
-        let a = Arc::clone(&device_a);
-        let hid = host_id.clone();
-        let aid = architect.agent_id.clone();
-        async move {
-            a.host_detail(&hid)
-                .and_then(|d| d.agents.into_iter().find(|x| x.agent_id == aid))
-                .map(|x| x.is_unread && x.attention == AttentionState::ManualUnread)
-                .unwrap_or(false)
-        }
-    })
+    wait_agent_card(
+        &device_a,
+        &host_id,
+        &architect.agent_id,
+        Duration::from_secs(10),
+        |x| x.is_unread && x.attention == AttentionState::ManualUnread,
+        "ManualUnread from Device B must sync to Device A",
+    )
     .await;
-    assert!(
-        a_manual_ok,
-        "ManualUnread from Device B must sync to Device A"
-    );
     device_a.mark_agent_seen(&host_id, &architect.agent_id, architect.latest_seq);
     println!(
         "[LIVE E2E] Step 3 PASS: Claude (@architect) updated BOARD.md + cross-device sync verified"
     );
 
     // Step 4: CLI #2 — Codex (`@impl`, ISOLATED WORKTREE of nested repo inside SAME Mission Workspace!)
-    device_a.spawn_workspace_peer(SpawnWorkspacePeerRequest {
-        host_id: host_id.clone(),
-        workspace_id: ws_id.clone(),
-        cwd: nested_repo.to_string_lossy().to_string(),
-        extra_dirs: vec![parent_str.clone()],
-        provider: ProviderKind::Codex,
-        acp_agent_id: None,
-        model: None,
-        effort: None,
-        fast_mode: None,
-        mode: SessionMode::FullAccess,
-        initial_prompt: "You are @impl in this Orbit Mission Workspace, running in an isolated Git worktree. 1) Call the Orbit MCP tool `workspace_board_read` to read @architect's Architecture Spec. 2) Fix the bugs in `limiter.py` and implement `SlidingWindowLog` per the spec. 3) Add thorough unit tests for both `TokenBucket` (including backward clock skew & exact capacity) and `SlidingWindowLog` in `test_limiter.py`. 4) Run `python3 -m unittest discover -v` and make sure every test passes. 5) Call `workspace_board_update` with `section: \"Implementation Summary\"` listing what you changed and the test result.".to_string(),
-        worktree_branch: Some("feat/rate-limiter-impl".into()),
-        handle: Some("impl".into()),
-        profile_id: None,
-    });
+    let mut impl_req = spawn_peer_req(
+        &host_id,
+        &ws_id,
+        &nested_repo,
+        ProviderKind::Codex,
+        SessionMode::FullAccess,
+        "You are @impl in this Orbit Mission Workspace, running in an isolated Git worktree. 1) Call the Orbit MCP tool `workspace_board_read` to read @architect's Architecture Spec. 2) Fix the bugs in `limiter.py` and implement `SlidingWindowLog` per the spec. 3) Add thorough unit tests for both `TokenBucket` (including backward clock skew & exact capacity) and `SlidingWindowLog` in `test_limiter.py`. 4) Run `python3 -m unittest discover -v` and make sure every test passes. 5) Call `workspace_board_update` with `section: \"Implementation Summary\"` listing what you changed and the test result.",
+        Some("impl"),
+        Some("feat/rate-limiter-impl"),
+    );
+    impl_req.extra_dirs = vec![parent_str.clone()];
+    device_a.spawn_workspace_peer(impl_req);
 
     let impl_peer = wait_for_peer_idle(&rt, "impl", Duration::from_secs(240)).await;
     assert_eq!(
@@ -539,34 +410,27 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
         "Codex (@impl) worktree unit tests MUST pass!"
     );
 
-    // Verify nested-repo worktree folds under `Mission Sandbox` in sidebar!
-    let folded_ok = wait_until(Duration::from_secs(10), || {
-        let a = Arc::clone(&device_a);
-        let hid = host_id.clone();
-        let wid = ws_id.clone();
-        let pstr = parent_str.clone();
-        async move {
-            let sb = a.fleet_sidebar(
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            let sb = device_a.fleet_sidebar(
                 SidebarProjectSort::Manual,
                 SidebarThreadFilter::All,
                 "",
-                Some(hid.as_str()),
+                Some(host_id.as_str()),
                 None,
-                Some(pstr.as_str()),
+                Some(parent_str.as_str()),
             );
             sb.projects.iter().any(|p| {
-                p.primary_cwd == pstr
+                p.primary_cwd == parent_str
                     && p.workspaces
                         .iter()
-                        .any(|w| w.workspace_id == wid && w.is_multi_agent && w.peer_count >= 2)
+                        .any(|w| w.workspace_id == ws_id && w.is_multi_agent && w.peer_count >= 2)
             })
-        }
-    })
+        },
+        "Codex nested-repo worktree peer must fold under Mission Sandbox inside the multi-agent workspace card",
+    )
     .await;
-    assert!(
-        folded_ok,
-        "Codex nested-repo worktree peer must fold under Mission Sandbox inside the multi-agent workspace card"
-    );
     let board_after_codex = rt
         .orchestrator
         .get_workspace_board(&ws_id)
@@ -584,25 +448,21 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
     );
 
     // Step 5: CLI #3 — Antigravity (`@reviewer`, Plan/Read-Only inside SAME Mission Workspace!)
-    device_a.spawn_workspace_peer(SpawnWorkspacePeerRequest {
-        host_id: host_id.clone(),
-        workspace_id: ws_id.clone(),
-        cwd: impl_peer.cwd.clone(),
-        extra_dirs: vec![parent_str.clone()],
-        provider: ProviderKind::Antigravity,
-        acp_agent_id: None,
-        model: None,
-        effort: None,
-        fast_mode: None,
-        mode: SessionMode::FullAccess,
-        initial_prompt: format!(
+    let mut rev_req = spawn_peer_req(
+        &host_id,
+        &ws_id,
+        Path::new(&impl_peer.cwd),
+        ProviderKind::Antigravity,
+        SessionMode::FullAccess,
+        &format!(
             "You are @reviewer in this Orbit Mission Workspace. 1) Call `workspace_peers`, `workspace_board_read`, and `read_peer_context` for handle `impl`. 2) Inspect `limiter.py` and `test_limiter.py` in `{}` (the worktree edited by @impl) and verify the fixes and SlidingWindowLog edge cases. 3) Call `workspace_board_update` with `section: \"Review Verdict\"` containing a concise verdict (APPROVE or CHANGES_REQUESTED + 2-3 bullet points). Keep your final reply under 6 lines.",
             impl_peer.cwd
         ),
-        worktree_branch: None,
-        handle: Some("reviewer".into()),
-        profile_id: None,
-    });
+        Some("reviewer"),
+        None,
+    );
+    rev_req.extra_dirs = vec![parent_str.clone()];
+    device_a.spawn_workspace_peer(rev_req);
 
     let reviewer = wait_for_peer_idle(&rt, "reviewer", Duration::from_secs(240)).await;
     assert_eq!(
@@ -625,22 +485,20 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
     );
 
     // Verify all 3 providers coexist inside ONE multi-agent Mission Workspace in client sidebar!
-    let all_three_in_ws = wait_until(Duration::from_secs(10), || {
-        let b = Arc::clone(&device_b);
-        let hid = host_id.clone();
-        let wid = ws_id.clone();
-        async move {
-            let sb = b.fleet_sidebar(
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            let sb = device_b.fleet_sidebar(
                 SidebarProjectSort::Manual,
                 SidebarThreadFilter::All,
                 "",
-                Some(hid.as_str()),
+                Some(host_id.as_str()),
                 None,
                 None,
             );
             sb.projects.iter().any(|p| {
                 p.workspaces.iter().any(|w| {
-                    w.workspace_id == wid
+                    w.workspace_id == ws_id
                         && w.is_multi_agent
                         && w.peer_count == 3
                         && w.conversations
@@ -654,16 +512,12 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
                             .any(|c| c.agent.provider == ProviderKind::Antigravity)
                 })
             })
-        }
-    })
+        },
+        "Device B sidebar must display all 3 CLIs (Claude + Codex + Antigravity) united inside one multi-agent Mission Workspace",
+    )
     .await;
-    assert!(
-        all_three_in_ws,
-        "Device B sidebar must display all 3 CLIs (Claude + Codex + Antigravity) united inside one multi-agent Mission Workspace"
-    );
 
     // Step 6: Live Real-LLM Semantic Summarization, Tab Lock, Manual Workspace CRUD & AI Auto-Triage!
-    // 6A. Create an empty curated Workspace manually + rename it, and verify sync to Device B
     device_a.create_mission_workspace(
         &host_id,
         &parent_str,
@@ -674,15 +528,14 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
         None,
     );
     let empty_ws_id = {
-        let ok = wait_until(Duration::from_secs(10), || {
-            let b = Arc::clone(&device_b);
-            let hid = host_id.clone();
-            async move {
-                let sb = b.fleet_sidebar(
+        assert_wait_sync(
+            Duration::from_secs(10),
+            || {
+                let sb = device_b.fleet_sidebar(
                     SidebarProjectSort::Manual,
                     SidebarThreadFilter::All,
                     "",
-                    Some(hid.as_str()),
+                    Some(host_id.as_str()),
                     None,
                     None,
                 );
@@ -691,10 +544,10 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
                         .iter()
                         .any(|w| w.title == "缓存优化临时名" && w.is_curated && w.peer_count == 0)
                 })
-            }
-        })
+            },
+            "Empty manually created Workspace must sync to Device B",
+        )
         .await;
-        assert!(ok, "Empty manually created Workspace must sync to Device B");
         rt.store
             .list_workspaces_filtered(false, false)
             .expect("ws")
@@ -705,74 +558,42 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
     };
     device_a.rename_workspace(&host_id, &empty_ws_id, "缓存与限流专题");
 
-    // 6B. Launch 2 fresh unclassified sessions (no manual handle, no workspace_id, auto_cluster=false)
-    //     on a shared topic using Claude + Antigravity, then trigger REAL LLM `organize_project_workspaces`!
     let initial_ids = [
         architect.agent_id.clone(),
         impl_peer.agent_id.clone(),
         reviewer.agent_id.clone(),
     ];
-    device_a.create_agent_with_profile(
-        CreateAgentRequest {
-            host_id: &host_id,
-            cwd: &nested_repo.to_string_lossy(),
-            extra_dirs: vec![parent_str.clone()],
-            provider: ProviderKind::ClaudeCode,
-            acp_agent_id: None,
-            model: None,
-            effort: None,
-            fast_mode: None,
-            mode: SessionMode::FullAccess,
-            initial_prompt: "请用 2 句话说明如何在 TokenBucket 限流器前增加一层内存 TTL 缓存以减少热点 key 竞争（纯问答，不要读写或修改任何文件）。",
-            initial_display_prompt: None,
-            initial_badges: Vec::new(),
-            worktree_branch: None,
-            workspace_id: None,
-            handle: None,
-            auto_cluster: Some(false),
-        },
-        None,
-    );
-    device_a.create_agent_with_profile(
-        CreateAgentRequest {
-            host_id: &host_id,
-            cwd: &nested_repo.to_string_lossy(),
-            extra_dirs: vec![parent_str.clone()],
-            provider: ProviderKind::Antigravity,
-            acp_agent_id: None,
-            model: None,
-            effort: None,
-            fast_mode: None,
-            mode: SessionMode::FullAccess,
-            initial_prompt: "请用 2 句话列出为 TokenBucket 前置内存 TTL 缓存编写单元测试时最关键的 3 个边界用例（纯问答，不要读写或修改任何文件）。",
-            initial_display_prompt: None,
-            initial_badges: Vec::new(),
-            worktree_branch: None,
-            workspace_id: None,
-            handle: None,
-            auto_cluster: Some(false),
-        },
-        None,
-    );
+    for (prov, prompt) in [
+        (
+            ProviderKind::ClaudeCode,
+            "请用 2 句话说明如何在 TokenBucket 限流器前增加一层内存 TTL 缓存以减少热点 key 竞争（纯问答，不要读写或修改任何文件）。",
+        ),
+        (
+            ProviderKind::Antigravity,
+            "请用 2 句话列出为 TokenBucket 前置内存 TTL 缓存编写单元测试时最关键的 3 个边界用例（纯问答，不要读写或修改任何文件）。",
+        ),
+    ] {
+        let mut req =
+            app_create_agent_req(&host_id, &nested_str, prov, SessionMode::FullAccess, prompt);
+        req.extra_dirs = vec![parent_str.clone()];
+        device_a.create_agent_with_profile(req, None);
+    }
 
-    let two_unclassified_settled = wait_until(Duration::from_secs(180), || {
-        let store = rt.store.clone();
-        let known = initial_ids.clone();
-        async move {
-            let Ok(all) = store.list_agents_filtered(None, false, false, None) else {
+    let two_unclassified_settled =
+        wait_until_sync_poll(Duration::from_secs(180), Duration::from_millis(500), || {
+            let Ok(all) = rt.store.list_agents_filtered(None, false, false, None) else {
                 return false;
             };
             let newcomers: Vec<_> = all
                 .into_iter()
-                .filter(|a| !known.iter().any(|id| id == &a.agent_id))
+                .filter(|a| !initial_ids.iter().any(|id| id == &a.agent_id))
                 .collect();
             newcomers.len() == 2
                 && newcomers
                     .iter()
                     .all(|a| matches!(a.status, orbit_protocol::AgentStatus::Idle))
-        }
-    })
-    .await;
+        })
+        .await;
     if !two_unclassified_settled {
         let snap = rt
             .store
@@ -799,26 +620,21 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
         .collect();
     let nc_ids: Vec<String> = newcomers.iter().map(|a| a.agent_id.clone()).collect();
 
-    // Trigger REAL LLM `organize_project_workspaces` across the two live sessions!
     device_a.organize_project_workspaces(&host_id, &parent_str, nc_ids.clone(), true);
-    let ai_triage_done = wait_until(Duration::from_secs(120), || {
-        let b = Arc::clone(&device_b);
-        let hid = host_id.clone();
-        let root = parent_str.clone();
-        async move {
-            b.host_detail(&hid)
-                .and_then(|d| d.workspace_organize_status.get(&root).cloned())
+    assert_wait_sync(
+        Duration::from_secs(120),
+        || {
+            device_b
+                .host_detail(&host_id)
+                .and_then(|d| d.workspace_organize_status.get(&parent_str).cloned())
                 .is_some_and(|ev| {
                     ev.request_id.is_some()
                         && ev.phase == orbit_protocol::WorkspaceOrganizePhase::Completed
                 })
-        }
-    })
+        },
+        "Real LLM organize_project_workspaces must complete cleanly",
+    )
     .await;
-    assert!(
-        ai_triage_done,
-        "Real LLM organize_project_workspaces must complete cleanly"
-    );
 
     for aid in &nc_ids {
         let ag = rt.store.get_agent(aid).expect("get").expect("agent");
@@ -858,16 +674,12 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
         true,
         false,
     );
-    let _ = wait_until(Duration::from_secs(10), || {
-        let store = rt.store.clone();
-        let aid = first_nc.clone();
-        async move {
-            store
-                .get_agent(&aid)
-                .ok()
-                .flatten()
-                .is_some_and(|a| a.handle.as_deref() == Some("热点缓存设计"))
-        }
+    let _ = common::wait_until_sync(Duration::from_secs(10), || {
+        rt.store
+            .get_agent(first_nc)
+            .ok()
+            .flatten()
+            .is_some_and(|a| a.handle.as_deref() == Some("热点缓存设计"))
     })
     .await;
     let resum = rt
@@ -892,10 +704,7 @@ async fn live_all_three_clis_mission_workspace_sync_and_nested_worktree() {
         final_board.revision
     );
 
-    let _ = tokio::task::spawn_blocking(move || {
-        drop(device_a);
-        drop(device_b);
-    })
-    .await;
+    drop_core(device_a).await;
+    drop_core(device_b).await;
     drop(rt);
 }

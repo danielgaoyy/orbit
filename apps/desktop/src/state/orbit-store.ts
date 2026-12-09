@@ -529,6 +529,30 @@ function runAutoRefreshGit(hostId: string, gateKey: string): void {
     });
 }
 
+const HOST_CHANGED_STREAMING_THROTTLE_MS = 350;
+const hostChangedThrottles = new Map<string, { lastFiredAt: number; timerId: number | null }>();
+
+function isGitSurfaceVisibleForCwd(
+  state: OrbitUiState,
+  hostId: string,
+  cwd: string | null | undefined,
+): boolean {
+  if (!state.sidePanelOpen || !cwd) return false;
+  const activeTab = state.sidePanelTabs.find((t) => t.id === state.activeSidePanelTabId);
+  const secondaryTab =
+    state.sidePanelSplit && activeTab && state.sidePanelSplit.secondaryTabId !== activeTab.id
+      ? state.sidePanelTabs.find((t) => t.id === state.sidePanelSplit?.secondaryTabId)
+      : null;
+  const normTarget = normalizeCwdForCompare(cwd);
+  const matchesTab = (tab: (typeof state.sidePanelTabs)[number] | null | undefined): boolean => {
+    if (!tab || (tab.kind !== "review" && tab.kind !== "files")) return false;
+    const tabHost = tab.hostId ?? state.selectedHostId;
+    const tabCwd = tab.cwd ?? state.selectedWorkspaceCwd;
+    return tabHost === hostId && normalizeCwdForCompare(tabCwd) === normTarget;
+  };
+  return matchesTab(activeTab) || matchesTab(secondaryTab);
+}
+
 function scheduleAutoRefreshGit(
   hostId: string | null | undefined,
   cwd: string | null | undefined,
@@ -541,6 +565,7 @@ function scheduleAutoRefreshGit(
   if (disposed || typeof window === "undefined") return;
   if (!hostId || !isAutoRefreshableCwd(cwd)) return;
   if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  if (!isGitSurfaceVisibleForCwd(kernel.getState(), hostId, cwd)) return;
 
   const normCwd = normalizeCwdForCompare(cwd);
   if (!normCwd) return;
@@ -595,36 +620,6 @@ function scheduleAutoRefreshGit(
     gate!.timerDueAt = 0;
     runAutoRefreshGit(hostId, gateKey);
   }, effectiveDelay);
-}
-
-function scheduleStreamAutoRefreshGit(
-  hostId: string | null | undefined,
-  cwd: string | null | undefined,
-): void {
-  if (disposed || typeof window === "undefined") return;
-  if (!hostId || !isAutoRefreshableCwd(cwd)) return;
-  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-
-  scheduleAutoRefreshGit(hostId, cwd, {
-    delayMs: 1800,
-    minIntervalMs: 5000,
-    reason: "stream",
-  });
-
-  const normCwd = normalizeCwdForCompare(cwd);
-  const gateKey = `${hostId}::${normCwd}`;
-  const gate = autoGitRefreshGates.get(gateKey);
-  if (!gate) return;
-  if (gate.trailingTimerId !== null) {
-    window.clearTimeout(gate.trailingTimerId);
-  }
-  gate.trailingTimerId = window.setTimeout(() => {
-    gate.trailingTimerId = null;
-    if (disposed) return;
-    if (Date.now() - gate.lastStartedAt >= 1200) {
-      runAutoRefreshGit(hostId, gateKey);
-    }
-  }, 1200);
 }
 
 function flushPendingSeenMarks(onlyKey?: string): void {
@@ -903,13 +898,52 @@ function subscribeCoreEvents(): Promise<void> {
       if (ev.kind === "fleet_changed") {
         scheduleCoalescedGate(fleetSyncGate, () => orbitActions.reloadFleetAndHosts(false, true));
       } else if (ev.kind === "host_changed") {
-        let gate = hostSyncGates.get(ev.host_id);
-        if (!gate) {
-          gate = { inFlight: false, queued: false, rafId: null };
-          hostSyncGates.set(ev.host_id, gate);
-        }
         const hostId = ev.host_id;
-        scheduleCoalescedGate(gate, () => orbitActions.reloadHostDetail(hostId, true));
+        const triggerHostReload = () => {
+          let gate = hostSyncGates.get(hostId);
+          if (!gate) {
+            gate = { inFlight: false, queued: false, rafId: null };
+            hostSyncGates.set(hostId, gate);
+          }
+          const curThrottle = hostChangedThrottles.get(hostId);
+          if (curThrottle) {
+            curThrottle.lastFiredAt = Date.now();
+          } else {
+            hostChangedThrottles.set(hostId, { lastFiredAt: Date.now(), timerId: null });
+          }
+          scheduleCoalescedGate(gate, () => orbitActions.reloadHostDetail(hostId, false));
+        };
+
+        const hostDetail = snap.hostDetails[hostId];
+        const isStreamingOnHost = Boolean(
+          hostDetail?.agents.some((a) => isAgentForegroundRunning(a)),
+        );
+        let throttle = hostChangedThrottles.get(hostId);
+        if (!throttle) {
+          throttle = { lastFiredAt: 0, timerId: null };
+          hostChangedThrottles.set(hostId, throttle);
+        }
+        const elapsed = Date.now() - throttle.lastFiredAt;
+        if (
+          !isStreamingOnHost ||
+          elapsed >= HOST_CHANGED_STREAMING_THROTTLE_MS ||
+          typeof window === "undefined"
+        ) {
+          if (throttle.timerId !== null && typeof window !== "undefined") {
+            window.clearTimeout(throttle.timerId);
+            throttle.timerId = null;
+          }
+          triggerHostReload();
+        } else if (throttle.timerId === null) {
+          const remaining = HOST_CHANGED_STREAMING_THROTTLE_MS - elapsed;
+          throttle.timerId = window.setTimeout(() => {
+            const cur = hostChangedThrottles.get(hostId);
+            if (cur) cur.timerId = null;
+            if (!disposed) {
+              triggerHostReload();
+            }
+          }, remaining);
+        }
       } else if (ev.kind === "timeline_changed") {
         const isMainStage =
           !snap.isDraftNewSession &&
@@ -925,9 +959,6 @@ function subscribeCoreEvents(): Promise<void> {
           );
         if (isMainStage || isOpenTimelineTab) {
           scheduleCoalescedTimelinePull(ev.host_id, ev.agent_id);
-        }
-        if (isMainStage && snap.selectedWorkspaceCwd) {
-          scheduleStreamAutoRefreshGit(ev.host_id, snap.selectedWorkspaceCwd);
         }
       } else if (ev.kind === "git_changed") {
         if (
@@ -1223,6 +1254,12 @@ if (viteHot) {
       }
     }
     autoGitRefreshGates.clear();
+    for (const entry of hostChangedThrottles.values()) {
+      if (entry.timerId !== null && typeof window !== "undefined") {
+        window.clearTimeout(entry.timerId);
+      }
+    }
+    hostChangedThrottles.clear();
     for (const entry of pendingSeenTimers.values()) {
       if (typeof window !== "undefined") {
         window.clearTimeout(entry.timerId);
@@ -1281,13 +1318,19 @@ function noopSubscribe(): () => void {
 const isDevSelectorGuard = Boolean(
   (import.meta as { env?: { DEV?: boolean } }).env?.DEV,
 );
-let didWarnUnstableSelector = false;
+const MAX_WARNED_UNSTABLE_SELECTORS = 64;
+const warnedUnstableSelectorFns = new WeakSet<Function>();
+const warnedUnstableSelectorKeys = new Set<string>();
 
-function warnUnstableSelectorOnce(): void {
-  if (didWarnUnstableSelector) return;
-  didWarnUnstableSelector = true;
+function warnUnstableSelectorOnce(selector: (s: OrbitUiState) => unknown): void {
+  if (warnedUnstableSelectorFns.has(selector)) return;
+  warnedUnstableSelectorFns.add(selector);
+  const key = selector.name || selector.toString().slice(0, 240);
+  if (warnedUnstableSelectorKeys.has(key)) return;
+  if (warnedUnstableSelectorKeys.size >= MAX_WARNED_UNSTABLE_SELECTORS) return;
+  warnedUnstableSelectorKeys.add(key);
   console.error(
-    "[orbit-store] useOrbitSelector selector returned a non-stable reference for identical state. Use a module-level constant (e.g. EMPTY_*) for fallback arrays/objects.",
+    `[orbit-store] useOrbitSelector selector returned a non-stable reference for identical state. Use a module-level constant (e.g. EMPTY_*) for fallback arrays/objects.\nSelector: ${key}`,
   );
 }
 
@@ -1371,10 +1414,14 @@ export function useOrbitSelector<T>(
       nextValue = value;
     }
 
-    if (isDevSelectorGuard && !didWarnUnstableSelector) {
+    if (
+      isDevSelectorGuard &&
+      !warnedUnstableSelectorFns.has(currentSelector) &&
+      warnedUnstableSelectorKeys.size < MAX_WARNED_UNSTABLE_SELECTORS
+    ) {
       const checkValue = currentSelector(currentState);
       if (!Object.is(nextValue, checkValue)) {
-        warnUnstableSelectorOnce();
+        warnUnstableSelectorOnce(currentSelector);
       }
     }
 

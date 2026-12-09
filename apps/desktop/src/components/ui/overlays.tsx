@@ -8,6 +8,41 @@ import { cn } from "@/lib/utils";
 
 export { Kbd, KbdGroup, ShortcutKbd };
 
+/**
+ * Tags the trigger immediately preceding any trailing `<span data-base-ui-focus-guard>:last-child`
+ * inside a `space-*` / `divide-*` container ONLY while a popup/menu is mounted, replacing global
+ * CSS `:has()` rules that otherwise force ancestor scans on every scroll virtualization frame.
+ * Rendered as a child component inside Portals so direct unit-test calls to `PopoverContent(...)`
+ * remain hook-free.
+ */
+function FocusGuardSiblingFix(): null {
+  React.useLayoutEffect(() => {
+    if (typeof document === "undefined") return;
+    const tagged: Element[] = [];
+    const guards = document.querySelectorAll("[data-base-ui-focus-guard]:last-child");
+    for (const guard of guards) {
+      const parentClass = guard.parentElement?.getAttribute("class");
+      const prev = guard.previousElementSibling;
+      if (!parentClass || !prev) continue;
+      const tokens: string[] = [];
+      if (parentClass.includes("space-y-")) tokens.push("space-y");
+      if (parentClass.includes("space-x-")) tokens.push("space-x");
+      if (parentClass.includes("divide-y")) tokens.push("divide-y");
+      if (parentClass.includes("divide-x")) tokens.push("divide-x");
+      if (tokens.length > 0 && !prev.hasAttribute("data-orbit-focus-guard-prev")) {
+        prev.setAttribute("data-orbit-focus-guard-prev", tokens.join(" "));
+        tagged.push(prev);
+      }
+    }
+    return () => {
+      for (const el of tagged) {
+        el.removeAttribute("data-orbit-focus-guard-prev");
+      }
+    };
+  }, []);
+  return null;
+}
+
 function resolveTriggerRender(
   asChild: boolean | undefined,
   children: React.ReactNode,
@@ -103,6 +138,7 @@ export function PopoverContent({
   const isFrameless = surface === "none";
   return (
     <BasePopover.Portal>
+      <FocusGuardSiblingFix />
       <BasePopover.Positioner
         side={side}
         align={align}
@@ -184,6 +220,7 @@ export function DropdownMenuContent({
 }: DropdownMenuContentProps) {
   return (
     <BaseMenu.Portal>
+      <FocusGuardSiblingFix />
       <BaseMenu.Positioner
         side={side}
         align={align}

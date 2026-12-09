@@ -1,13 +1,30 @@
-import { useRef, useState } from "react";
+import { Suspense, lazy, useRef, useState } from "react";
 import { useSettingsWorkspaces } from "./settings-workspaces";
 import { Folder } from "lucide-react";
-import { HostMemorySection } from "./host-memory-section";
-import { HostRulesSection } from "./host-rules-section";
-import { InstructionsSection, type InstructionsGuard } from "./instructions-section";
+import type { InstructionsGuard } from "./instructions-section";
 import { SettingPageHeader, SettingSelect } from "./settings-primitives";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/dialog-tabs";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { useI18n } from "@/lib/i18n";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+
+const InstructionsSection = lazy(() =>
+  import("./instructions-section").then((m) => ({ default: m.InstructionsSection })),
+);
+const HostRulesSection = lazy(() =>
+  import("./host-rules-section").then((m) => ({ default: m.HostRulesSection })),
+);
+const HostMemorySection = lazy(() =>
+  import("./host-memory-section").then((m) => ({ default: m.HostMemorySection })),
+);
+
+function ContextTabFallback() {
+  return (
+    <div className="flex min-h-[140px] w-full items-center justify-center">
+      <OrbitSpinner size={16} />
+    </div>
+  );
+}
 
 type ContextTab = "instructions" | "rules" | "memory";
 
@@ -76,15 +93,25 @@ export function InstructionsMemorySection({
       </div>
       <TabsContent value="instructions" className="flex min-h-0 min-w-0 flex-1 flex-col">
         {tab === "instructions" && (
-          <InstructionsSection key={JSON.stringify([hostId, cwd])} hostId={hostId} cwd={cwd}
-            headerActions={headerActions} ref={instructionGuard} />
+          <Suspense fallback={<ContextTabFallback />}>
+            <InstructionsSection key={JSON.stringify([hostId, cwd])} hostId={hostId} cwd={cwd}
+              headerActions={headerActions} ref={instructionGuard} />
+          </Suspense>
         )}
       </TabsContent>
       <TabsContent value="rules">
-        {tab === "rules" && hostId && <HostRulesSection key={JSON.stringify([hostId, cwd])} hostId={hostId} cwd={cwd ?? "~"} />}
+        {tab === "rules" && hostId && (
+          <Suspense fallback={<ContextTabFallback />}>
+            <HostRulesSection key={JSON.stringify([hostId, cwd])} hostId={hostId} cwd={cwd ?? "~"} />
+          </Suspense>
+        )}
       </TabsContent>
       <TabsContent value="memory">
-        {tab === "memory" && hostId && <HostMemorySection key={JSON.stringify([hostId, cwd])} hostId={hostId} cwd={cwd ?? ""} />}
+        {tab === "memory" && hostId && (
+          <Suspense fallback={<ContextTabFallback />}>
+            <HostMemorySection key={JSON.stringify([hostId, cwd])} hostId={hostId} cwd={cwd ?? ""} />
+          </Suspense>
+        )}
       </TabsContent>
     </Tabs>
   );

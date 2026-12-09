@@ -2,6 +2,7 @@
 //! OpenCode, Gemini CLI, Cursor Agent, GitHub Copilot, Goose, Pi, Kimi CLI, Cline, Mistral Vibe,
 //! Augment) plus Universal ACP (`acp_generic` + curated 34-agent ACP Registry).
 
+pub(crate) mod acp;
 pub mod acp_callbacks;
 pub mod acp_generic;
 pub mod acp_providers;

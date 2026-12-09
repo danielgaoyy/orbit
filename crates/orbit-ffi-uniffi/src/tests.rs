@@ -1,0 +1,487 @@
+use std::sync::Arc;
+
+use orbit_client_core::app_core::{AgentCardView, GitReviewView};
+use orbit_protocol::{
+    AttentionState, ConditionalTimerRecord, ConditionalTimerState, GoalControlAction,
+    GoalCriterion, GoalRunRecord, GoalStatus, MonitorKind, MonitorStatus, MonitorWatchRecord,
+    ProviderKind, SessionMode, TimerCondition, WorkflowKind, WorkflowRunRecord, WorkflowRunStatus,
+    WorkflowStepRecord, WorkflowStepStatus,
+};
+
+use crate::*;
+
+#[test]
+fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
+    let core = OrbitMobileCore::open_in_memory().expect("open");
+    let cat = fallback_provider_catalog(FfiProviderKind::ClaudeCode);
+    assert!(!cat.models.is_empty());
+    assert_eq!(
+        format_catalog_model_label(cat, Some("claude-opus-5-5".into())),
+        "Opus 5.5"
+    );
+    assert_eq!(
+        core.fallback_provider_catalogs().len(),
+        ProviderKind::all().len()
+    );
+
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keypair");
+    let offer = orbit_crypto::PairingOffer {
+        host_id: "host_1".into(),
+        hostname: "orbit-dev".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "secret".into(),
+    };
+    core.pair_host(offer.to_qr_uri().expect("uri"))
+        .expect("pair host");
+
+    let info = core.bridge_info();
+    assert_eq!(info.protocol_version, 2);
+    assert!(info.capabilities.contains(&"composer_v2".to_string()));
+
+    let proj = core
+        .upsert_project(
+            None,
+            "host_1".into(),
+            "orbit".into(),
+            vec!["/Users/jess/Code/orbit".into()],
+        )
+        .expect("upsert project");
+    assert_eq!(proj.name, "orbit");
+    assert_eq!(core.fleet_overview().projects.len(), 1);
+
+    let opt_id = core.create_session(FfiCreateSessionRequest {
+        host_id: "host_1".into(),
+        cwd: "/Users/jess/Code/orbit".into(),
+        extra_dirs: Vec::new(),
+        provider: FfiProviderKind::ClaudeCode,
+        acp_agent_id: None,
+        model: None,
+        effort: None,
+        fast_mode: None,
+        mode: FfiSessionMode::Default,
+        initial_prompt: "Verify sidebar & stage delta".into(),
+        initial_display_prompt: None,
+        initial_badges: Vec::new(),
+        worktree_branch: None,
+        workspace_id: None,
+        handle: None,
+        auto_cluster: None,
+    });
+    let delta0 = core.agent_stage_delta_request(FfiAgentStageDeltaRequest {
+        host_id: "host_1".into(),
+        agent_id: opt_id.clone(),
+        since_revision: 0,
+        since_aux_revision: None,
+        turn_limit: None,
+        since_window_start_turn_index: None,
+    });
+    assert_eq!(delta0.host_id, "host_1");
+    assert_eq!(delta0.total_turn_count, 1);
+
+    assert!(core.toggle_pin_agent("host_1".into(), "ag_seed".into()));
+    core.mark_agent_seen("host_1".into(), "ag_seed".into(), 5);
+    core.seed_thread_prefs(vec![FfiThreadPrefSeed {
+        host_id: "host_1".into(),
+        agent_id: "ag_seed_2".into(),
+        seen_seq: 9,
+        is_pinned: true,
+        pinned_order: 2,
+        updated_at_ms: 1000,
+    }]);
+
+    let sidebar = core.fleet_sidebar_request(FfiFleetSidebarRequest {
+        sort: FfiSidebarProjectSort::Recent,
+        filter: FfiSidebarThreadFilter::All,
+        query: String::new(),
+        active_host_id: Some("host_1".into()),
+        active_agent_id: Some(opt_id),
+        active_cwd: Some("/Users/jess/Code/orbit".into()),
+        use_persisted_prefs: false,
+    });
+    assert_eq!(sidebar.projects.len(), 1);
+    assert!(!sidebar.launchpad_projects.is_empty());
+
+    let sel = core.resolve_model_selection(FfiModelSelectionRequest {
+        host_id: Some("host_1".into()),
+        provider: FfiProviderKind::ClaudeCode,
+        desired_model: Some("sonnet".into()),
+        desired_effort: None,
+    });
+    assert_eq!(sel.selected_model_id.as_deref(), Some("claude-opus-5-5"));
+
+    let cmds = core.slash_commands(FfiClientPlatform::Ios, None);
+    assert!(cmds.iter().any(|c| c.id == "btw"));
+    assert!(cmds.iter().any(|c| c.id == "files"));
+
+    let blocks = parse_markdown_preview("# Board\n\n- Task **one**".into(), false);
+    assert_eq!(blocks.len(), 2);
+
+    let reordered = core
+        .reorder_projects(vec!["host_1::/Users/jess/Code/orbit".into()])
+        .expect("reorder projects");
+    assert_eq!(reordered, vec!["host_1::/Users/jess/Code/orbit"]);
+    assert_eq!(core.project_order(), reordered);
+
+    let mentions_ws = core.rank_mention_candidates_with_workspace(
+        "host_1".into(),
+        "/Users/jess/Code/orbit".into(),
+        "diff".into(),
+        10,
+        None,
+        None,
+    );
+    assert!(mentions_ws.iter().any(|m| m.token_label == "@working-diff"));
+
+    let composed = core.compose_prompt(FfiComposePromptRequest {
+        provider: FfiProviderKind::Codex,
+        raw_text: "/plan ship contract v2".into(),
+        explicit_directive: None,
+        host_id: Some("host_1".into()),
+        cwd: Some("/Users/jess/Code/orbit".into()),
+        contexts: Vec::new(),
+        quotes: Vec::new(),
+        pastes: Vec::new(),
+    });
+    assert!(
+        composed
+            .wire_prompt
+            .contains("<WORKFLOW_INSTRUCTION command=\"/plan\">")
+    );
+
+    let mentions = core.rank_mention_candidates(FfiMentionRankRequest {
+        host_id: "host_1".into(),
+        cwd: "/Users/jess/Code/orbit".into(),
+        query: "diff".into(),
+        limit: 10,
+        workspace_id: None,
+        active_agent_id: None,
+    });
+    assert!(mentions.iter().any(|m| m.token_label == "@working-diff"));
+
+    assert_eq!(
+        detect_diagram_kind("mermaid".into(), "flowchart LR; A-->B".into()),
+        Some(FfiDiagramKind::Mermaid)
+    );
+    let diag = core.render_diagram(FfiRenderDiagramRequest {
+        kind: FfiDiagramKind::Mermaid,
+        source: "flowchart LR\n  A-->B".into(),
+        theme: FfiDiagramTheme::Dark,
+    });
+    assert!(diag.error.is_none());
+    assert!(diag.svg.as_deref().is_some_and(|s| s.contains("<svg")));
+
+    core.on_app_background();
+    core.on_app_foreground();
+    core.on_network_changed();
+}
+
+#[test]
+fn automation_records_and_push_bridge_roundtrip() {
+    let timer = ConditionalTimerRecord {
+        timer_id: "tmr_1".into(),
+        agent_id: "ag_1".into(),
+        workspace_id: "ws_1".into(),
+        prompt: "Check build status".into(),
+        duration_seconds: 120,
+        condition: TimerCondition::AllSubagentsSettled,
+        state: ConditionalTimerState::Armed,
+        created_at_ms: 1000,
+        fire_at_ms: 121_000,
+        resolved_at_ms: None,
+        resolved_reason: None,
+    };
+    let ffi_timer: FfiConditionalTimerRecord = timer.into();
+    assert_eq!(ffi_timer.state, FfiConditionalTimerState::Armed);
+    assert_eq!(ffi_timer.condition, FfiTimerCondition::AllSubagentsSettled);
+    assert_eq!(ffi_timer.condition_label, "until subagents settle");
+
+    let goal = GoalRunRecord {
+        goal_id: "goal_1".into(),
+        agent_id: "ag_1".into(),
+        workspace_id: "ws_1".into(),
+        objective: "Keep all tests green".into(),
+        criteria: vec![GoalCriterion {
+            id: "c1".into(),
+            label: "cargo test passes".into(),
+            passed: true,
+        }],
+        verify_command: Some("cargo test".into()),
+        max_iterations: 10,
+        current_iteration: 2,
+        max_duration_secs: 3600,
+        status: GoalStatus::Running,
+        last_verify_exit_code: Some(0),
+        last_verify_output: Some("ok".into()),
+        consecutive_identical_failures: 0,
+        pause_reason: None,
+        paused_by_user: false,
+        active_duration_secs: 15,
+        started_at_ms: 1000,
+        updated_at_ms: 2000,
+        finished_at_ms: None,
+    };
+    let ffi_goal: FfiGoalRunRecord = goal.into();
+    assert_eq!(ffi_goal.status, FfiGoalStatus::Running);
+    assert_eq!(ffi_goal.criteria.len(), 1);
+    assert_eq!(
+        GoalControlAction::from(FfiGoalControlAction::Pause),
+        GoalControlAction::Pause
+    );
+
+    let monitor = MonitorWatchRecord {
+        monitor_id: "mon_1".into(),
+        agent_id: "ag_1".into(),
+        name: "Health Check".into(),
+        kind: MonitorKind::HttpHealth {
+            url: "https://example.com/health".into(),
+            expect_status: 200,
+            interval_secs: 30,
+        },
+        status: MonitorStatus::Active,
+        match_count: 3,
+        last_event_preview: Some("200 OK".into()),
+        last_triggered_at_ms: Some(1500),
+        expires_at_ms: None,
+        created_at_ms: 1000,
+    };
+    let ffi_monitor: FfiMonitorWatchRecord = monitor.into();
+    assert_eq!(ffi_monitor.status, FfiMonitorStatus::Active);
+
+    let workflow = WorkflowRunRecord {
+        run_id: "wf_1".into(),
+        name: "Nightly DAG".into(),
+        kind: WorkflowKind::Dag,
+        workspace_cwd: "/tmp/repo".into(),
+        owner_agent_id: Some("ag_1".into()),
+        status: WorkflowRunStatus::Running,
+        max_concurrency: 4,
+        verify_command: None,
+        winner_step_id: None,
+        steps: vec![WorkflowStepRecord {
+            run_id: "wf_1".into(),
+            step_id: "step_1".into(),
+            name: "Lint".into(),
+            status: WorkflowStepStatus::Succeeded,
+            depends_on: Vec::new(),
+            agent_id: Some("ag_2".into()),
+            worktree_cwd: None,
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            output_preview: Some("clean".into()),
+            diff_additions: 10,
+            diff_deletions: 2,
+            diff_files: 1,
+            verify_passed: Some(true),
+            verify_output: None,
+            error: None,
+            is_winner: false,
+            started_at_ms: Some(1000),
+            finished_at_ms: Some(1500),
+        }],
+        created_at_ms: 1000,
+        updated_at_ms: 1500,
+        finished_at_ms: None,
+    };
+    let ffi_wf: FfiWorkflowRunRecord = workflow.into();
+    assert_eq!(ffi_wf.kind, FfiWorkflowKind::Dag);
+    assert_eq!(ffi_wf.steps.len(), 1);
+
+    let core = OrbitMobileCore::open_in_memory().expect("open in-memory");
+    assert!(!core.push_registration_status().token_registered);
+    let registered = core
+        .register_push_token("android_fcm".into(), "fcm_token_1234567890abcdef".into())
+        .expect("register push token");
+    assert!(registered.token_registered);
+    assert_eq!(registered.platform, "android_fcm");
+    assert_eq!(registered.token_preview.as_deref(), Some("fcm_to…cdef"));
+
+    // Short ASCII and short multi-byte UTF-8 tokens must never leak plaintext.
+    let preview = |token: &str| {
+        core.register_push_token("android_fcm".into(), token.into())
+            .expect("register")
+            .token_preview
+            .unwrap_or_default()
+    };
+    assert_eq!(preview("short_tok"), "••••");
+    assert_eq!(preview("🔑令牌测试"), "••••");
+    assert_eq!(preview("🔑令牌测试数据1234567890"), "🔑令牌测试数…7890");
+
+    core.unregister_push_token("android_fcm".into())
+        .expect("unregister push token");
+    assert!(!core.push_registration_status().token_registered);
+}
+
+#[test]
+fn ffi_git_review_projects_status_reverify_pending_true_and_false() {
+    let make_view = |status_reverify_pending: bool| GitReviewView {
+        revision: 7,
+        host_id: "host_1".into(),
+        cwd: "/tmp/repo".into(),
+        status: Some(orbit_protocol::GitStatusSnapshot {
+            cwd: "/tmp/repo".into(),
+            is_git_repo: true,
+            branch: Some("main".into()),
+            upstream: Some("origin/main".into()),
+            ahead: 1,
+            behind: 0,
+            files: vec![orbit_protocol::GitFileEntry {
+                path: "f".into(),
+                status: "M".into(),
+                staged: false,
+                untracked: false,
+            }],
+            nested_git_repos: Vec::new(),
+            repo_prefix: Some(String::new()),
+            repo_root: Some("/private/tmp/repo".into()),
+        }),
+        selected_path: Some("f".into()),
+        staged: false,
+        diff_revision: 2,
+        diff_in_flight: true,
+        status_revision: 3,
+        status_identity_epoch: 0,
+        status_reverify_pending,
+        cwd_identity_epoch: 0,
+        last_diff_error_revision: 0,
+        last_diff_error_status_revision: 0,
+        raw_diff: "diff --git a/f b/f\n+edited-after-stage\n".into(),
+        diff_files: Vec::new(),
+    };
+
+    let pending = FfiGitReview::from(make_view(true));
+    assert!(pending.status_reverify_pending);
+    assert_eq!(pending.selected_path.as_deref(), Some("f"));
+    assert!(pending.raw_diff.contains("+edited-after-stage"));
+    assert_eq!(pending.changed_files.len(), 1);
+    assert!(pending.is_git_repo);
+
+    let settled = FfiGitReview::from(make_view(false));
+    assert!(!settled.status_reverify_pending);
+    assert_eq!(settled.selected_path.as_deref(), Some("f"));
+    assert!(settled.raw_diff.contains("+edited-after-stage"));
+
+    // Default cold `OrbitMobileCore::git_review` path reports `status_reverify_pending = false`.
+    let core = OrbitMobileCore::open_in_memory().expect("open in-memory");
+    let cold = core.git_review("host_1".into(), "/tmp/repo".into(), Some("f".into()));
+    assert!(!cold.status_reverify_pending);
+}
+
+#[test]
+fn ffi_agent_card_is_personal_router_matches_core_canonical_classifier() {
+    let make_card = |title: &str, handle: Option<&str>, role_label: Option<&str>| {
+        let mut labels = std::collections::HashMap::new();
+        if let Some(role) = role_label {
+            labels.insert(
+                orbit_protocol::LABEL_AGENT_ROLE.to_string(),
+                role.to_string(),
+            );
+        }
+        AgentCardView {
+            agent_id: "ag_1".into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/tmp".into(),
+            title: title.into(),
+            provider: ProviderKind::Antigravity,
+            provider_label: "Antigravity".into(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: orbit_protocol::AgentStatus::Idle,
+            status_label: "Idle".into(),
+            is_running: false,
+            is_foreground_running: false,
+            is_background_waiting: false,
+            supports_fast_mode: false,
+            has_background_tasks: false,
+            has_armed_timers: false,
+            has_running_subagents: false,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
+            is_awaiting_permission: false,
+            parent_agent_id: None,
+            parent_host_id: None,
+            profile_id: None,
+            background: false,
+            auto_archive: false,
+            attention: AttentionState::None,
+            archived_at_rfc3339: None,
+            labels,
+            latest_seq: 0,
+            created_at_rfc3339: Some("2026-12-06T00:00:00Z".into()),
+            last_human_prompt_at_rfc3339: None,
+            updated_at_rfc3339: "2026-12-06T00:00:00Z".into(),
+            is_pinned: false,
+            seen_seq: 0,
+            read_seq: 0,
+            is_unread: false,
+            queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
+            handle: handle.map(str::to_string),
+            cluster_suggestion: None,
+            worktree_branch: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        }
+    };
+
+    assert!(
+        FfiAgentCard::from(make_card("Assistant", None, Some("personal_router")))
+            .is_personal_router
+    );
+    assert!(
+        FfiAgentCard::from(make_card("Assistant", None, Some("chief_of_staff"))).is_personal_router
+    );
+    assert!(FfiAgentCard::from(make_card("Assistant", Some("router"), None)).is_personal_router);
+    assert!(FfiAgentCard::from(make_card("Personal Router", None, None)).is_personal_router);
+    assert!(!FfiAgentCard::from(make_card("Fix bug", None, None)).is_personal_router);
+}
+#[test]
+fn subscribe_and_subscribe_throttled_replace_previous_listener_without_leaking() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingListener {
+        hits: Arc<AtomicUsize>,
+        _guard: Arc<()>,
+    }
+
+    impl MobileCoreListener for CountingListener {
+        fn on_core_event(&self, _event: FfiCoreEvent) {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let core = OrbitMobileCore::open_in_memory().expect("open in-memory");
+    let first_hits = Arc::new(AtomicUsize::new(0));
+    let first_guard = Arc::new(());
+    let first_weak = Arc::downgrade(&first_guard);
+    core.subscribe(Arc::new(CountingListener {
+        hits: Arc::clone(&first_hits),
+        _guard: first_guard,
+    }));
+    assert_eq!(first_weak.strong_count(), 1);
+
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let second_guard = Arc::new(());
+    let second_weak = Arc::downgrade(&second_guard);
+    core.subscribe_throttled(
+        Arc::new(CountingListener {
+            hits: Arc::clone(&second_hits),
+            _guard: second_guard,
+        }),
+        0,
+    );
+
+    // Previous foreign listener must be dropped immediately and never receive future events.
+    assert_eq!(first_weak.strong_count(), 0);
+    assert_eq!(second_weak.strong_count(), 1);
+    assert!(core.toggle_pin_agent("host_1".into(), "ag_sub".into()));
+    assert_eq!(first_hits.load(Ordering::SeqCst), 0);
+    assert!(second_hits.load(Ordering::SeqCst) >= 1);
+}

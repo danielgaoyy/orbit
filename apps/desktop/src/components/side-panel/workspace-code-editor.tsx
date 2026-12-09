@@ -90,6 +90,7 @@ import {
 import { createCodeMirrorLanguageExtension } from "@/lib/codemirror-languages";
 import { createOrbitCodeMirrorTheme } from "@/lib/codemirror-theme";
 import { FimSettingsPopover } from "@/components/side-panel/fim-settings-popover";
+import { SidePanelErrorBar, useTransientCopied } from "@/components/side-panel/side-panel-primitives";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ShortcutKbd } from "@/components/ui/kbd";
@@ -99,8 +100,8 @@ import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { modSymbol } from "@/lib/keybindings";
 import { formatFileSizeCompact } from "@/lib/session-insights";
-import { resolveTypography } from "@/lib/typography";
-import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+import { useTypography } from "@/lib/use-typography";
+import { orbitActions } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
 
 export interface WorkspaceCodeEditorProps {
@@ -223,13 +224,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
   const mod = modSymbol();
   const imeAi = useImeCompositionGuard();
   const imeRename = useImeCompositionGuard();
-  const codeFontSize = useOrbitSelector((s) => s.codeFontSize);
-  const codeFontId = useOrbitSelector((s) => s.codeFontId);
-  const codeFontCustom = useOrbitSelector((s) => s.codeFontCustom);
-  const codeMetrics = useMemo(
-    () => resolveTypography({ codeFontSize, codeFontId, codeFontCustom }).codeMetrics,
-    [codeFontSize, codeFontId, codeFontCustom],
-  );
+  const { codeMetrics } = useTypography();
   const codeMetricsRef = useRef(codeMetrics);
   codeMetricsRef.current = codeMetrics;
 
@@ -240,7 +235,6 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
   const languageCompartmentRef = useRef<Compartment>(new Compartment());
   const ghostTextCompartmentRef = useRef<Compartment>(new Compartment());
   const lastEmittedValueRef = useRef<string>(value);
-  const copiedMineTimerRef = useRef<number | null>(null);
   const aiInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const codeActionsMenuRef = useRef<HTMLDivElement | null>(null);
@@ -263,7 +257,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
     cursors: 1,
     selectedChars: 0,
   });
-  const [copiedMine, setCopiedMine] = useState(false);
+  const { copied: copiedMine, triggerCopied: triggerCopiedMine } = useTransientCopied(1400);
 
   // Inline Cmd+K AI Edit popover state
   const [aiEdit, setAiEdit] = useState<InlineAiEditState | null>(null);
@@ -331,14 +325,6 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
 
   const returnFocusToEditor = useCallback(() => {
     viewRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (copiedMineTimerRef.current !== null) {
-        window.clearTimeout(copiedMineTimerRef.current);
-      }
-    };
   }, []);
 
   const computeAnchorTopPx = useCallback((view: EditorView, pos: number, overlayHeight = 64) => {
@@ -1268,14 +1254,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
                 size="xs"
                 onClick={() => {
                   onCopyMine();
-                  setCopiedMine(true);
-                  if (copiedMineTimerRef.current !== null) {
-                    window.clearTimeout(copiedMineTimerRef.current);
-                  }
-                  copiedMineTimerRef.current = window.setTimeout(() => {
-                    copiedMineTimerRef.current = null;
-                    setCopiedMine(false);
-                  }, 1400);
+                  triggerCopiedMine();
                 }}
                 className="h-[24px] px-2 text-[11.5px]"
               >
@@ -1293,17 +1272,11 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
 
       {/* Save Error Banner */}
       {saveError && (
-        <div className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex items-center justify-between gap-2 border-b px-3 py-1.5 text-[11.5px]">
-          <span className="min-w-0 truncate">{saveError}</span>
-          <button
-            type="button"
-            onClick={onDismissError}
-            aria-label={t("sidePanel.editorDismissError")}
-            className="hover:bg-signal-danger/15 inline-flex size-[20px] shrink-0 cursor-pointer items-center justify-center rounded"
-          >
-            <X className="size-[12px]" />
-          </button>
-        </div>
+        <SidePanelErrorBar
+          message={saveError}
+          onDismiss={onDismissError}
+          dismissLabel={t("sidePanel.editorDismissError")}
+        />
       )}
 
       {/* Main CodeMirror 6 Editor Surface + Anchored Inline Overlays */}

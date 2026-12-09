@@ -854,20 +854,33 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
             });
 
             // Wait for the spawned agent's initial turn to settle (Idle / Error / Closed)
+            // via broadcast wakeup (+ 5s safety fallback offloaded via `spawn_blocking`)
             // or timeout / cancel.
             let deadline = tokio::time::Instant::now() + req.timeout;
-            let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
-            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut safety_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(5),
+            );
+            safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            let mut final_status: Option<AgentStatus> = None;
+            let check_agent_settled = |store: &Arc<OrbitStore>, aid: &str| {
+                let store = Arc::clone(store);
+                let aid = aid.to_string();
+                async move {
+                    tokio::task::spawn_blocking(move || store.get_agent(&aid))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .flatten()
+                        .filter(|cur| is_agent_step_settled(&cur.status))
+                        .map(|cur| cur.status)
+                }
+            };
+
+            let mut final_status: Option<AgentStatus> =
+                check_agent_settled(&store, &agent_id).await;
             let mut timed_out = false;
             let mut was_canceled = false;
-
-            if let Ok(Some(cur)) = store.get_agent(&agent_id)
-                && is_agent_step_settled(&cur.status)
-            {
-                final_status = Some(cur.status);
-            }
 
             while final_status.is_none() {
                 tokio::select! {
@@ -891,27 +904,30 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
-                                if let Ok(Some(cur)) = store.get_agent(&agent_id)
-                                    && is_agent_step_settled(&cur.status)
-                                {
-                                    final_status = Some(cur.status);
+                                if let Some(status) = check_agent_settled(&store, &agent_id).await {
+                                    final_status = Some(status);
                                 }
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
                             _ => {}
                         }
                     }
-                    _ = poll_tick.tick() => {
-                        if let Ok(Some(cur)) = store.get_agent(&agent_id)
-                            && is_agent_step_settled(&cur.status)
-                        {
-                            final_status = Some(cur.status);
+                    _ = safety_tick.tick() => {
+                        if let Some(status) = check_agent_settled(&store, &agent_id).await {
+                            final_status = Some(status);
                         }
                     }
                 }
             }
 
-            let output_preview = extract_latest_assistant_preview(&store, &agent_id);
+            let store_preview = Arc::clone(&store);
+            let aid_preview = agent_id.clone();
+            let output_preview = tokio::task::spawn_blocking(move || {
+                extract_latest_assistant_preview(&store_preview, &aid_preview)
+            })
+            .await
+            .ok()
+            .flatten();
             let step_dir = PathBuf::from(&agent.cwd);
             let (diff_additions, diff_deletions, diff_files) =
                 compute_git_diff_stats(&step_dir, base_head.as_deref()).await;
@@ -1823,8 +1839,8 @@ impl WorkflowEngine {
         let run_id = run.run_id.clone();
         let owner_agent_id = run.owner_agent_id.clone();
 
-        // Atomically check global & per-owner active workflow run caps under `active_runs` lock
-        // BEFORE persisting to SQLite or spawning the driver task.
+        // Atomically check global & per-owner active workflow run caps and reserve slot under
+        // `active_runs` lock, then drop the lock BEFORE persisting to SQLite via `spawn_blocking`.
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (finished_tx, finished_rx) = watch::channel(false);
         let run_state = Arc::new(Mutex::new(run.clone()));
@@ -1850,41 +1866,60 @@ impl WorkflowEngine {
                 }
             }
 
-            if let Err(e) = self.store.upsert_workflow_run(&run) {
-                return Err(format!("failed to persist workflow run: {e}"));
-            }
-            self.emit_run_event(&run);
-
-            let engine = Arc::clone(self);
-            let rs_task = Arc::clone(&run_state);
-            let pgids_task = Arc::clone(&active_pgids);
-            let aborts_task = Arc::clone(&step_aborts);
-            let join_handle = tokio::spawn(async move {
-                engine
-                    .drive_workflow_run(
-                        rs_task,
-                        exec_steps,
-                        authorized_cwd,
-                        cancel_rx,
-                        finished_tx,
-                        pgids_task,
-                        aborts_task,
-                    )
-                    .await;
-            });
-
             active.insert(
-                run_id,
+                run_id.clone(),
                 ActiveRunHandle {
                     owner_agent_id,
                     cancel_tx,
                     finished_rx,
-                    run_state,
-                    active_pgids,
-                    step_aborts,
-                    driver_abort: Some(join_handle.abort_handle()),
+                    run_state: Arc::clone(&run_state),
+                    active_pgids: Arc::clone(&active_pgids),
+                    step_aborts: Arc::clone(&step_aborts),
+                    driver_abort: None,
                 },
             );
+        }
+
+        let store_up = Arc::clone(&self.store);
+        let run_up = run.clone();
+        let persist_res =
+            tokio::task::spawn_blocking(move || store_up.upsert_workflow_run(&run_up)).await;
+        match persist_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.active_runs.lock().await.remove(&run_id);
+                return Err(format!("failed to persist workflow run: {e}"));
+            }
+            Err(e) => {
+                self.active_runs.lock().await.remove(&run_id);
+                return Err(format!("workflow persistence task failed: {e}"));
+            }
+        }
+        self.emit_run_event(&run);
+
+        let engine = Arc::clone(self);
+        let rs_task = Arc::clone(&run_state);
+        let pgids_task = Arc::clone(&active_pgids);
+        let aborts_task = Arc::clone(&step_aborts);
+        let join_handle = tokio::spawn(async move {
+            engine
+                .drive_workflow_run(
+                    rs_task,
+                    exec_steps,
+                    authorized_cwd,
+                    cancel_rx,
+                    finished_tx,
+                    pgids_task,
+                    aborts_task,
+                )
+                .await;
+        });
+
+        let mut active = self.active_runs.lock().await;
+        if let Some(slot) = active.get_mut(&run_id) {
+            slot.driver_abort = Some(join_handle.abort_handle());
+        } else {
+            join_handle.abort();
         }
 
         Ok(run)

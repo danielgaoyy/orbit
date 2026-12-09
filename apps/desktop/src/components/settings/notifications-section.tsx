@@ -2,38 +2,30 @@ import { memo, useEffect, useState } from "react";
 import { Bell, Check, Send, Volume2 } from "lucide-react";
 import {
   SettingCard,
-  SettingGroupLabel,
+  SettingGroup,
   SettingRow,
   SettingSectionHeader,
   SettingSelect,
+  SettingToggleRow,
   type SettingSelectOption,
-  ToggleSwitch,
 } from "@/components/settings/settings-primitives";
 import { Button } from "@/components/ui/button";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { playSoftNotificationChime } from "@/lib/notification-sound";
 import { cn } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
-const HOURS = Array.from({ length: 24 }, (_, h) => h);
-
-function formatHour(hour: number): string {
-  return `${String(hour).padStart(2, "0")}:00`;
-}
-
-const HOUR_OPTIONS: readonly SettingSelectOption<number>[] = HOURS.map((h) => ({
+const HOUR_OPTIONS: readonly SettingSelectOption<number>[] = Array.from({ length: 24 }, (_, h) => ({
   value: h,
-  label: formatHour(h),
+  label: `${String(h).padStart(2, "0")}:00`,
   mono: true,
 }));
 
-function readNotificationPermission(): string {
-  return typeof window !== "undefined" && "Notification" in window
-    ? Notification.permission
-    : "unsupported";
-}
+const readNotificationPermission = () =>
+  typeof window !== "undefined" && "Notification" in window ? Notification.permission : "unsupported";
 
 export const NotificationsSection = memo(function NotificationsSection() {
+  const { t } = useI18n();
   const notifyOnApproval = useOrbitSelector((s) => s.notifyOnApproval);
   const notifyOnTurnComplete = useOrbitSelector((s) => s.notifyOnTurnComplete);
   const notifyOnAgentError = useOrbitSelector((s) => s.notifyOnAgentError);
@@ -42,261 +34,128 @@ export const NotificationsSection = memo(function NotificationsSection() {
   const notifyQuietHoursEnabled = useOrbitSelector((s) => s.notifyQuietHoursEnabled);
   const notifyQuietStartHour = useOrbitSelector((s) => s.notifyQuietStartHour);
   const notifyQuietEndHour = useOrbitSelector((s) => s.notifyQuietEndHour);
-
   const [permission, setPermission] = useState<string>(readNotificationPermission);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const syncPermission = () => {
-      setPermission(readNotificationPermission());
-    };
-    window.addEventListener("focus", syncPermission);
-    return () => {
-      window.removeEventListener("focus", syncPermission);
-    };
+    const sync = () => setPermission(readNotificationPermission());
+    window.addEventListener("focus", sync);
+    return () => window.removeEventListener("focus", sync);
   }, []);
 
   const ensurePermissionIfDefault = async () => {
-    if (
-      typeof window === "undefined" ||
-      !("Notification" in window) ||
-      Notification.permission !== "default"
-    ) {
-      return;
-    }
-    try {
-      const res = await Notification.requestPermission();
-      setPermission(res);
-    } catch {
-      setPermission(readNotificationPermission());
-    }
+    if (typeof window === "undefined" || !("Notification" in window) || Notification.permission !== "default") return;
+    try { setPermission(await Notification.requestPermission()); }
+    catch { setPermission(readNotificationPermission()); }
   };
 
-  const { t } = useI18n();
   const isBlocked = permission === "denied" || permission === "unsupported";
+  const alertCategories: { id: MessageKey; desc: MessageKey; checked: boolean; prefKey: "notifyOnApproval" | "notifyOnTurnComplete" | "notifyOnAgentError" | "notifyOnGoalFinished" }[] = [
+    { id: "settings.notifyApproval", desc: "settings.notifyApprovalDesc", checked: notifyOnApproval, prefKey: "notifyOnApproval" },
+    { id: "settings.notifyTurnComplete", desc: "settings.notifyTurnCompleteDesc", checked: notifyOnTurnComplete, prefKey: "notifyOnTurnComplete" },
+    { id: "settings.notifyAgentError", desc: "settings.notifyAgentErrorDesc", checked: notifyOnAgentError, prefKey: "notifyOnAgentError" },
+    { id: "settings.notifyGoalFinished", desc: "settings.notifyGoalFinishedDesc", checked: notifyOnGoalFinished, prefKey: "notifyOnGoalFinished" },
+  ];
 
   return (
-    <div className="space-y-6">
-      <SettingSectionHeader
-        title={t("settings.notificationsTitle")}
-        description={t("settings.notificationsDesc")}
-      />
+    <div className="flex flex-col gap-6">
+      <SettingSectionHeader title={t("settings.notificationsTitle")} description={t("settings.notificationsDesc")} />
 
-      {/* Desktop System Permission */}
-      <div className="space-y-3">
-        <SettingGroupLabel>{t("settings.notifyPermissionGroup")}</SettingGroupLabel>
+      <SettingGroup title={t("settings.notifyPermissionGroup")}>
         <SettingCard>
           <SettingRow
             settingId="settings.desktopNotificationPermission"
             title={t("settings.desktopNotificationPermission")}
-            description={
-              permission === "granted"
-                ? t("settings.notifyPermissionGranted")
-                : permission === "denied"
-                  ? t("settings.notifyPermissionDenied")
-                  : t("settings.notifyPermissionDefault")
-            }
+            description={t(
+              permission === "granted" ? "settings.notifyPermissionGranted"
+                : permission === "denied" ? "settings.notifyPermissionDenied"
+                : "settings.notifyPermissionDefault",
+            )}
           >
             {permission === "granted" ? (
               <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  onClick={() => orbitActions.sendTestDesktopNotification()}
-                  className="h-[28px] gap-2 text-[13px]"
-                >
-                  <Send className="h-[12px] w-[12px]" />
-                  <span>{t("settings.notifyTest")}</span>
+                <Button type="button" variant="outline" size="xs" onClick={() => orbitActions.sendTestDesktopNotification()} className="h-[28px] gap-2 text-[13px]">
+                  <Send className="size-[12px]" /><span>{t("settings.notifyTest")}</span>
                 </Button>
                 <span className="text-signal-success inline-flex items-center gap-2 text-[13px] font-medium">
-                  <Check className="h-[14px] w-[14px]" />
-                  {t("settings.notifyEnabled")}
+                  <Check className="size-[14px]" />{t("settings.notifyEnabled")}
                 </span>
               </div>
             ) : permission === "default" ? (
-              <Button
-                type="button"
-                size="sm"
-                className="text-[13px]"
-                onClick={() => void ensurePermissionIfDefault()}
-              >
-                <Bell className="h-[14px] w-[14px]" />
-                <span>{t("settings.notifyEnable")}</span>
+              <Button type="button" size="sm" className="text-[13px]" onClick={() => void ensurePermissionIfDefault()}>
+                <Bell className="size-[14px]" /><span>{t("settings.notifyEnable")}</span>
               </Button>
             ) : (
-              <span className="text-ink-muted text-[13px]">
-                {permission === "denied" ? t("settings.notifyBlocked") : t("settings.notifyUnavailable")}
-              </span>
+              <span className="text-ink-muted text-[13px]">{t(permission === "denied" ? "settings.notifyBlocked" : "settings.notifyUnavailable")}</span>
             )}
           </SettingRow>
         </SettingCard>
-      </div>
+      </SettingGroup>
 
-      {/* Desktop Alert Categories & Sound */}
-      <div className="space-y-3">
-        <SettingGroupLabel>{t("settings.notifyDesktopEvents")}</SettingGroupLabel>
+      <SettingGroup title={t("settings.notifyDesktopEvents")}>
         <SettingCard>
-          <SettingRow
-            settingId="settings.notifyApproval"
-            title={t("settings.notifyApproval")}
-            description={t("settings.notifyApprovalDesc")}
-            disabled={isBlocked}
-          >
-            <ToggleSwitch
-              ariaLabel={t("settings.notifyApproval")}
-              checked={notifyOnApproval}
+          {alertCategories.map((cat) => (
+            <SettingToggleRow
+              key={cat.id}
+              settingId={cat.id}
+              title={t(cat.id)}
+              description={t(cat.desc)}
+              checked={cat.checked}
               disabled={isBlocked}
               onChange={(v) => {
-                orbitActions.setNotificationPrefs({ notifyOnApproval: v });
+                orbitActions.setNotificationPrefs({ [cat.prefKey]: v });
                 if (v) void ensurePermissionIfDefault();
               }}
             />
-          </SettingRow>
+          ))}
 
-          <SettingRow
-            settingId="settings.notifyTurnComplete"
-            title={t("settings.notifyTurnComplete")}
-            description={t("settings.notifyTurnCompleteDesc")}
-            disabled={isBlocked}
-          >
-            <ToggleSwitch
-              ariaLabel={t("settings.notifyTurnComplete")}
-              checked={notifyOnTurnComplete}
-              disabled={isBlocked}
-              onChange={(v) => {
-                orbitActions.setNotificationPrefs({ notifyOnTurnComplete: v });
-                if (v) void ensurePermissionIfDefault();
-              }}
-            />
-          </SettingRow>
-
-          <SettingRow
-            settingId="settings.notifyAgentError"
-            title={t("settings.notifyAgentError")}
-            description={t("settings.notifyAgentErrorDesc")}
-            disabled={isBlocked}
-          >
-            <ToggleSwitch
-              ariaLabel={t("settings.notifyAgentError")}
-              checked={notifyOnAgentError}
-              disabled={isBlocked}
-              onChange={(v) => {
-                orbitActions.setNotificationPrefs({ notifyOnAgentError: v });
-                if (v) void ensurePermissionIfDefault();
-              }}
-            />
-          </SettingRow>
-
-          <SettingRow
-            settingId="settings.notifyGoalFinished"
-            title={t("settings.notifyGoalFinished")}
-            description={t("settings.notifyGoalFinishedDesc")}
-            disabled={isBlocked}
-          >
-            <ToggleSwitch
-              ariaLabel={t("settings.notifyGoalFinished")}
-              checked={notifyOnGoalFinished}
-              disabled={isBlocked}
-              onChange={(v) => {
-                orbitActions.setNotificationPrefs({ notifyOnGoalFinished: v });
-                if (v) void ensurePermissionIfDefault();
-              }}
-            />
-          </SettingRow>
-
-          <SettingRow
+          <SettingToggleRow
             settingId="settings.notificationSoundTitle"
             title={t("settings.notificationSoundTitle")}
             description={t("settings.notificationSoundDesc")}
+            checked={notifySoundEnabled}
             disabled={isBlocked}
-          >
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={isBlocked}
-                onClick={() => void playSoftNotificationChime("default")}
-                className="border-border-default text-ink-primary hover:bg-surface-recessed inline-flex h-[28px] cursor-pointer items-center gap-2 rounded-lg border px-3 text-[13px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
-              >
-                <Volume2 className="text-ink-muted h-[13px] w-[13px]" />
-                <span>{t("settings.testSound")}</span>
-              </button>
-              <ToggleSwitch
-                ariaLabel={t("settings.notificationSoundTitle")}
-                checked={notifySoundEnabled}
-                disabled={isBlocked}
-                onChange={(v) => orbitActions.setNotificationPrefs({ notifySoundEnabled: v })}
-              />
-            </div>
-          </SettingRow>
+            onChange={(v) => orbitActions.setNotificationPrefs({ notifySoundEnabled: v })}
+            extra={
+              <Button type="button" variant="outline" size="xs" disabled={isBlocked} onClick={() => void playSoftNotificationChime("default")} className="h-[28px] gap-2 text-[13px]">
+                <Volume2 className="text-ink-muted size-[13px]" /><span>{t("settings.testSound")}</span>
+              </Button>
+            }
+          />
 
-          <SettingRow
+          <SettingToggleRow
             settingId="settings.notifyQuietHours"
             title={t("settings.notifyQuietHours")}
             description={t("settings.notifyQuietHoursDesc")}
+            checked={notifyQuietHoursEnabled}
             disabled={isBlocked}
-          >
-            <ToggleSwitch
-              ariaLabel={t("settings.notifyQuietHours")}
-              checked={notifyQuietHoursEnabled}
-              disabled={isBlocked}
-              onChange={(v) => orbitActions.setNotificationPrefs({ notifyQuietHoursEnabled: v })}
-            />
-          </SettingRow>
+            onChange={(v) => orbitActions.setNotificationPrefs({ notifyQuietHoursEnabled: v })}
+          />
 
           {notifyQuietHoursEnabled && (
-            <div
-              data-disabled={isBlocked ? "" : undefined}
-              className="bg-surface-recessed/35 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3"
-            >
-              <div className="flex items-center gap-2">
-                <span
-                  className={cn(
-                    "text-ink-secondary text-[13px] transition-opacity",
-                    isBlocked && "opacity-55",
-                  )}
-                >
-                  {t("settings.notifyQuietStart")}
-                </span>
-                <SettingSelect<number>
-                  size="sm"
-                  ariaLabel={t("settings.notifyQuietStart")}
-                  value={notifyQuietStartHour}
-                  options={HOUR_OPTIONS}
-                  disabled={isBlocked}
-                  triggerClassName="min-w-[86px]"
-                  menuClassName="min-w-[104px]"
-                  onChange={(hour) =>
-                    orbitActions.setNotificationPrefs({ notifyQuietStartHour: hour })
-                  }
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={cn(
-                    "text-ink-secondary text-[13px] transition-opacity",
-                    isBlocked && "opacity-55",
-                  )}
-                >
-                  {t("settings.notifyQuietEnd")}
-                </span>
-                <SettingSelect<number>
-                  size="sm"
-                  ariaLabel={t("settings.notifyQuietEnd")}
-                  value={notifyQuietEndHour}
-                  options={HOUR_OPTIONS}
-                  disabled={isBlocked}
-                  triggerClassName="min-w-[86px]"
-                  menuClassName="min-w-[104px]"
-                  onChange={(hour) =>
-                    orbitActions.setNotificationPrefs({ notifyQuietEndHour: hour })
-                  }
-                />
-              </div>
+            <div data-disabled={isBlocked ? "" : undefined} className="bg-surface-recessed/35 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3">
+              {[
+                { label: t("settings.notifyQuietStart"), value: notifyQuietStartHour, key: "notifyQuietStartHour" as const },
+                { label: t("settings.notifyQuietEnd"), value: notifyQuietEndHour, key: "notifyQuietEndHour" as const },
+              ].map((item) => (
+                <div key={item.key} className="flex items-center gap-2">
+                  <span className={cn("text-ink-secondary text-[13px] transition-opacity", isBlocked && "opacity-55")}>{item.label}</span>
+                  <SettingSelect<number>
+                    size="sm"
+                    ariaLabel={item.label}
+                    value={item.value}
+                    options={HOUR_OPTIONS}
+                    disabled={isBlocked}
+                    triggerClassName="min-w-[86px]"
+                    menuClassName="min-w-[104px]"
+                    onChange={(hour) => orbitActions.setNotificationPrefs({ [item.key]: hour })}
+                  />
+                </div>
+              ))}
             </div>
           )}
         </SettingCard>
-      </div>
+      </SettingGroup>
     </div>
   );
 });

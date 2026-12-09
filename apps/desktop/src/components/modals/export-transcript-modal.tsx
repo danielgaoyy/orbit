@@ -15,7 +15,7 @@ import {
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { orbitActions, threadScopeKey, useOrbitSelector } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { basenameOfPath, cn, errorMessage } from "@/lib/utils";
 
 const FORMAT_OPTIONS: ReadonlyArray<{ id: ExportFormat; label: string }> = [
   { id: "markdown", label: "Markdown" },
@@ -114,7 +114,7 @@ export function ExportTranscriptModal() {
       .catch((err) => {
         if (reqSeqRef.current !== seq) return;
         setPreview(null);
-        setError(err instanceof Error ? err.message : String(err));
+        setError(errorMessage(err));
       })
       .finally(() => {
         if (reqSeqRef.current === seq) {
@@ -157,16 +157,14 @@ export function ExportTranscriptModal() {
         initialDir,
       );
       if (savedPath) {
-        const basename = savedPath.split(/[\\/]/).pop() || savedPath;
-        orbitActions.showToast(`Saved ${basename}`);
+        orbitActions.showToast(`Saved ${basenameOfPath(savedPath, savedPath)}`);
         if (saveSeqRef.current === mySaveSeq && activeIdentityRef.current === myIdentity) {
           orbitActions.closeExportDialog();
         }
       }
     } catch (err) {
       if (saveSeqRef.current === mySaveSeq && activeIdentityRef.current === myIdentity) {
-        const message = err instanceof Error ? err.message : String(err);
-        setError(message);
+        setError(errorMessage(err));
       }
     } finally {
       if (saveSeqRef.current === mySaveSeq) {

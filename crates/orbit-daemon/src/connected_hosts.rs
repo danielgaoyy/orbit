@@ -1006,14 +1006,14 @@ impl ConnectedHostsManager {
                                         let _ = self.remote_events_tx.send(RemoteHostEvent::AgentUpdated {
                                             mesh_id: row.mesh_id.clone(),
                                             host_id: remote_host_id.clone(),
-                                            agent: Box::new(agent),
+                                            agent: Box::new(*agent),
                                         });
                                     }
                                     WireMessage::TimelineLive { event } => {
                                         let _ = self.remote_events_tx.send(RemoteHostEvent::TimelineLive {
                                             mesh_id: row.mesh_id.clone(),
                                             host_id: remote_host_id.clone(),
-                                            event: Box::new(event),
+                                            event: Box::new(*event),
                                         });
                                     }
                                     _ => {}
@@ -1146,137 +1146,7 @@ fn build_summary(row: &StoredConnectedHost, link: Option<&LiveHostLink>) -> Conn
 }
 
 fn extract_response_request_id(msg: &WireMessage) -> Option<Uuid> {
-    match msg {
-        WireMessage::DiscoveredProjectsSnapshot { request_id, .. }
-        | WireMessage::DirectoryEntriesResponse { request_id, .. }
-        | WireMessage::ModelsSnapshot { request_id, .. }
-        | WireMessage::WorkspacesSnapshot { request_id, .. }
-        | WireMessage::WorkspaceCreated { request_id, .. }
-        | WireMessage::WorkspaceScriptsSnapshot { request_id, .. }
-        | WireMessage::GitStatusResponse { request_id, .. }
-        | WireMessage::GitDiffResponse { request_id, .. }
-        | WireMessage::GitMutationResult { request_id, .. }
-        | WireMessage::GitCollabResponse { request_id, .. }
-        | WireMessage::WorkspaceFilesResponse { request_id, .. }
-        | WireMessage::WorkspaceSymbolsResponse { request_id, .. }
-        | WireMessage::SearchMessagesResult { request_id, .. }
-        | WireMessage::WorkspaceFileContentResponse { request_id, .. }
-        | WireMessage::WorkspaceFileWritten { request_id, .. }
-        | WireMessage::WorkspaceEntryMutated { request_id, .. }
-        | WireMessage::AgentsSnapshot { request_id, .. }
-        | WireMessage::AgentCreated { request_id, .. }
-        | WireMessage::AgentForked { request_id, .. }
-        | WireMessage::PendingPermissionsSnapshot { request_id, .. }
-        | WireMessage::Ack { request_id }
-        | WireMessage::TimelineCatchup { request_id, .. }
-        | WireMessage::TimelineHistoryPage { request_id, .. }
-        | WireMessage::HostRelayConfigured { request_id, .. }
-        | WireMessage::PersonalRouterStatusSnapshot { request_id, .. }
-        | WireMessage::RouterCapabilitiesResponse { request_id, .. }
-        | WireMessage::FleetRouterHostsSnapshot { request_id, .. }
-        | WireMessage::HermesBridgeConfigResponse { request_id, .. }
-        | WireMessage::ProjectContextResponse { request_id, .. }
-        | WireMessage::TerminalsSnapshot { request_id, .. }
-        | WireMessage::TerminalAttached { request_id, .. }
-        | WireMessage::TerminalCaptured { request_id, .. }
-        | WireMessage::ProviderModelsSnapshot { request_id, .. }
-        | WireMessage::AttachmentStaged { request_id, .. }
-        | WireMessage::ProfilesSnapshot { request_id, .. }
-        | WireMessage::ProfileUpserted { request_id, .. }
-        | WireMessage::SchedulesSnapshot { request_id, .. }
-        | WireMessage::ScheduleCreated { request_id, .. }
-        | WireMessage::ScheduleRunsSnapshot { request_id, .. }
-        | WireMessage::ConnectedHostsSnapshot { request_id, .. }
-        | WireMessage::ConnectedHostAdded { request_id, .. }
-        | WireMessage::MeshTokenIssued { request_id, .. }
-        | WireMessage::MeshTokensSnapshot { request_id, .. }
-        | WireMessage::OrchestrationConfigSnapshot { request_id, .. }
-        | WireMessage::OrchestrationSkillsSnapshot { request_id, .. }
-        | WireMessage::PluginsList { request_id, .. }
-        | WireMessage::PluginInstalled { request_id, .. }
-        | WireMessage::PluginUiRendered { request_id, .. }
-        | WireMessage::PluginOpResult { request_id, .. }
-        | WireMessage::ManagedSkillsSnapshot { request_id, .. }
-        | WireMessage::ManagedSkillContentResponse { request_id, .. }
-        | WireMessage::KeepAwakeStatusSnapshot { request_id, .. }
-        | WireMessage::ProviderSubagentsSnapshot { request_id, .. }
-        | WireMessage::ProviderSubagentTimelineCatchup { request_id, .. }
-        | WireMessage::WorktreeHandoffPreviewResult { request_id, .. }
-        | WireMessage::WorktreeHandoffExecuted { request_id, .. }
-        | WireMessage::ArtifactsSnapshot { request_id, .. }
-        | WireMessage::ProjectMemorySaved { request_id, .. }
-        | WireMessage::ProjectMemoriesList { request_id, .. }
-        | WireMessage::ProjectMemoryRecallResult { request_id, .. }
-        | WireMessage::ProjectMemoryDeleted { request_id, .. }
-        | WireMessage::ArtifactContent { request_id, .. }
-        | WireMessage::InstructionFilesSnapshot { request_id, .. }
-        | WireMessage::InstructionFileContentResponse { request_id, .. }
-        | WireMessage::InstructionFileSavedResponse { request_id, .. }
-        | WireMessage::ExternalMcpServersSnapshot { request_id, .. }
-        | WireMessage::ExternalMcpProbeResponse { request_id, .. }
-        | WireMessage::PathRulesSnapshot { request_id, .. }
-        | WireMessage::MatchedPathRulesResponse { request_id, .. }
-        | WireMessage::LspServersSnapshot { request_id, .. }
-        | WireMessage::LspSymbolsResponse { request_id, .. }
-        | WireMessage::LspDiagnosticsResponse { request_id, .. }
-        | WireMessage::LspLocationsResponse { request_id, .. }
-        | WireMessage::LspHoverResponse { request_id, .. }
-        | WireMessage::LspReferencesResponse { request_id, .. }
-        | WireMessage::LspCompletionResponse { request_id, .. }
-        | WireMessage::LspCodeActionResponse { request_id, .. }
-        | WireMessage::LspWorkspaceEditResponse { request_id, .. }
-        | WireMessage::UsageInsightsResponse { request_id, .. }
-        | WireMessage::ContextOccupancyResponse { request_id, .. }
-        | WireMessage::ControlOperationStatus { request_id, .. }
-        | WireMessage::LifecycleHooksSnapshot { request_id, .. }
-        | WireMessage::HookTestResultResponse { request_id, .. }
-        | WireMessage::ConditionalTimerCreated { request_id, .. }
-        | WireMessage::ConditionalTimersSnapshot { request_id, .. }
-        | WireMessage::ConditionalTimerUpdated { request_id, .. }
-        | WireMessage::WorkspaceBoardSnapshot { request_id, .. }
-        | WireMessage::WorkspaceEventsSnapshot { request_id, .. }
-        | WireMessage::AcpAgentsSnapshot { request_id, .. }
-        | WireMessage::AcpAgentProbeResult { request_id, .. }
-        | WireMessage::ConversationHarvested { request_id, .. }
-        | WireMessage::GuardianConfigSnapshot { request_id, .. }
-        | WireMessage::PermissionRulesSnapshot { request_id, .. }
-        | WireMessage::PermissionRuleUpdated { request_id, .. }
-        | WireMessage::PermissionRuleDeleted { request_id, .. }
-        | WireMessage::PermissionsBatchResolved { request_id, .. }
-        | WireMessage::GoalRunUpdated { request_id, .. }
-        | WireMessage::GoalRunsSnapshot { request_id, .. }
-        | WireMessage::MonitorWatchUpdated { request_id, .. }
-        | WireMessage::MonitorWatchesSnapshot { request_id, .. }
-        | WireMessage::EventTriggersSnapshot { request_id, .. }
-        | WireMessage::EventTriggerTestResponse { request_id, .. }
-        | WireMessage::BrowserSessionsSnapshot { request_id, .. }
-        | WireMessage::BrowserSessionUpdated { request_id, .. }
-        | WireMessage::BrowserActionResponse { request_id, .. }
-        | WireMessage::WorkflowRunUpdated { request_id, .. }
-        | WireMessage::WorkflowRunsSnapshot { request_id, .. }
-        | WireMessage::ImChannelsSnapshot { request_id, .. }
-        | WireMessage::ImChannelTestResponse { request_id, .. }
-        | WireMessage::PushDevicesSnapshot { request_id, .. }
-        | WireMessage::PushTestResponse { request_id, .. }
-        | WireMessage::PeerBridgeOpened { request_id, .. }
-        | WireMessage::PreviewTunnelOpened { request_id, .. }
-        | WireMessage::McpResourceResponse { request_id, .. }
-        | WireMessage::ArtifactMcpToolResponse { request_id, .. }
-        | WireMessage::PersonalAgentActivitySnapshot { request_id, .. }
-        | WireMessage::TaskRoutingPolicySnapshot { request_id, .. }
-        | WireMessage::TaskRouteResolved { request_id, .. }
-        | WireMessage::AccountSlotCreated { request_id, .. }
-        | WireMessage::ConversationAccountSwitched { request_id, .. }
-        | WireMessage::RewindPreviewResult { request_id, .. } => Some(*request_id),
-        WireMessage::QuotaReport { request_id, .. }
-        | WireMessage::ArtifactUpdated { request_id, .. }
-        | WireMessage::ArtifactDeleted { request_id, .. }
-        | WireMessage::QaVerificationSnapshot { request_id, .. }
-        | WireMessage::AccountSlotsSnapshot { request_id, .. }
-        | WireMessage::ConversationFailoverUpdated { request_id, .. }
-        | WireMessage::RpcError { request_id, .. } => *request_id,
-        _ => None,
-    }
+    msg.response_request_id()
 }
 
 pub(crate) struct SshForwardGuard {
@@ -1681,7 +1551,7 @@ async fn connect_direct_peer(
         }
     });
 
-    Ok((host_info, out_tx, in_rx))
+    Ok((*host_info, out_tx, in_rx))
 }
 
 async fn connect_relay_peer(
@@ -1817,7 +1687,7 @@ async fn connect_relay_peer(
         }
     });
 
-    Ok((host_info, out_tx, in_rx))
+    Ok((*host_info, out_tx, in_rx))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2026,7 +1896,7 @@ mod tests {
         let now = Utc::now();
         let msg = WireMessage::AgentForked {
             request_id: req_id,
-            agent: orbit_protocol::AgentSummary {
+            agent: Box::new(orbit_protocol::AgentSummary {
                 agent_id: "ag_fork".into(),
                 workspace_id: "ws_1".into(),
                 cwd: "/tmp/repo".into(),
@@ -2064,7 +1934,7 @@ mod tests {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
-            },
+            }),
             workspace: None,
         };
         assert_eq!(extract_response_request_id(&msg), Some(req_id));
@@ -2073,24 +1943,26 @@ mod tests {
     #[test]
     fn extract_response_request_id_recognizes_workspace_file_responses() {
         let req_id = Uuid::new_v4();
-        let read_resp = WireMessage::WorkspaceFileContentResponse {
-            request_id: req_id,
-            cwd: "/tmp/repo".into(),
-            path: "a.rs".into(),
-            resolved_path: "/tmp/repo/a.rs".into(),
-            content_kind: "text".into(),
-            mime_type: Some("text/plain".into()),
-            content: "fn main() {}\n".into(),
-            size_bytes: 13,
-            truncated: false,
-            etag: Some("abc".into()),
-            mtime_unix_ms: Some(1),
-            writable: true,
-            line_ending: Some("lf".into()),
-            offset_bytes: 0,
-            next_offset_bytes: 13,
-            etag_mismatch: false,
-        };
+        let read_resp = WireMessage::WorkspaceFileContentResponse(Box::new(
+            orbit_protocol::WorkspaceFileContentResponsePayload {
+                request_id: req_id,
+                cwd: "/tmp/repo".into(),
+                path: "a.rs".into(),
+                resolved_path: "/tmp/repo/a.rs".into(),
+                content_kind: "text".into(),
+                mime_type: Some("text/plain".into()),
+                content: "fn main() {}\n".into(),
+                size_bytes: 13,
+                truncated: false,
+                etag: Some("abc".into()),
+                mtime_unix_ms: Some(1),
+                writable: true,
+                line_ending: Some("lf".into()),
+                offset_bytes: 0,
+                next_offset_bytes: 13,
+                etag_mismatch: false,
+            },
+        ));
         let write_resp = WireMessage::WorkspaceFileWritten {
             request_id: req_id,
             cwd: "/tmp/repo".into(),
@@ -2122,7 +1994,7 @@ mod tests {
         let probe = WireMessage::ExternalMcpProbeResponse {
             request_id: req_id,
             server_id: "orbit_user:github".into(),
-            result: orbit_protocol::McpProbeResult {
+            result: Box::new(orbit_protocol::McpProbeResult {
                 ok: true,
                 server_name: Some("github".into()),
                 server_version: Some("1.0.0".into()),
@@ -2131,7 +2003,7 @@ mod tests {
                 latency_ms: 12,
                 error: None,
                 probed_at_ms: 1_760_000_000_000,
-            },
+            }),
         };
         assert_eq!(extract_response_request_id(&snap), Some(req_id));
         assert_eq!(extract_response_request_id(&probe), Some(req_id));
@@ -2156,7 +2028,7 @@ mod tests {
         assert_eq!(
             extract_response_request_id(&WireMessage::ConditionalTimerCreated {
                 request_id: req_id,
-                timer: rec.clone(),
+                timer: Box::new(rec.clone()),
             }),
             Some(req_id)
         );
@@ -2170,7 +2042,7 @@ mod tests {
         assert_eq!(
             extract_response_request_id(&WireMessage::ConditionalTimerUpdated {
                 request_id: req_id,
-                timer: rec,
+                timer: Box::new(rec),
             }),
             Some(req_id)
         );
@@ -2205,14 +2077,14 @@ mod tests {
         assert_eq!(
             extract_response_request_id(&WireMessage::BrowserSessionUpdated {
                 request_id: req_id,
-                session: sess.clone(),
+                session: Box::new(sess.clone()),
             }),
             Some(req_id)
         );
         assert_eq!(
             extract_response_request_id(&WireMessage::BrowserActionResponse {
                 request_id: req_id,
-                session: sess,
+                session: Box::new(sess),
                 elements: Vec::new(),
                 screenshot_base64: None,
                 text_excerpt: None,
@@ -2252,7 +2124,7 @@ mod tests {
         assert_eq!(
             extract_response_request_id(&WireMessage::WorkflowRunUpdated {
                 request_id: req_id,
-                run: run.clone(),
+                run: Box::new(run.clone()),
             }),
             Some(req_id)
         );
@@ -2303,7 +2175,7 @@ mod tests {
         assert_eq!(
             extract_response_request_id(&WireMessage::MeshTokenIssued {
                 request_id: req_id,
-                token: summary.clone(),
+                token: Box::new(summary.clone()),
                 secret: "tok_secret".into(),
             }),
             Some(req_id)

@@ -136,7 +136,8 @@ pub struct SideSessionManager {
     orch_config: Arc<RwLock<orbit_protocol::OrchestrationConfig>>,
     sessions: AsyncMutex<HashMap<String, WarmPoolEntry>>,
     spawn_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    shared_codex: AsyncMutex<Option<Arc<SharedCodexSideServer>>>,
+    shared_codex: RwLock<Option<Arc<SharedCodexSideServer>>>,
+    shared_codex_init: AsyncMutex<()>,
     in_flight: AsyncMutex<HashMap<Uuid, Arc<WarmSideSessionHandle>>>,
 }
 
@@ -165,7 +166,8 @@ impl SideSessionManager {
             orch_config,
             sessions: AsyncMutex::new(HashMap::new()),
             spawn_locks: AsyncMutex::new(HashMap::new()),
-            shared_codex: AsyncMutex::new(None),
+            shared_codex: RwLock::new(None),
+            shared_codex_init: AsyncMutex::new(()),
             in_flight: AsyncMutex::new(HashMap::new()),
         });
         Self::spawn_idle_reaper(Arc::clone(&mgr));
@@ -220,12 +222,15 @@ impl SideSessionManager {
                 .any(|e| e.worker_key.provider == ProviderKind::Codex && e.handle.is_alive())
         };
         if !has_codex {
-            let mut guard = self.shared_codex.lock().await;
-            if let Some(ref srv) = *guard
+            let candidate = self.shared_codex.read().await.clone();
+            if let Some(srv) = candidate
                 && (!srv.is_alive() || srv.last_used_elapsed().await > IDLE_ACTIVE_TTL)
             {
-                srv.shutdown_now();
-                *guard = None;
+                let mut guard = self.shared_codex.write().await;
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &srv)) {
+                    srv.shutdown_now();
+                    *guard = None;
+                }
             }
         }
 
@@ -360,14 +365,27 @@ impl SideSessionManager {
         executable: &Path,
         cwd: &Path,
     ) -> Result<Arc<SharedCodexSideServer>, String> {
-        let mut guard = self.shared_codex.lock().await;
-        if let Some(ref existing) = *guard
-            && existing.is_alive()
+        // Fast path: concurrent readers never block on `shared_codex_init`.
         {
-            return Ok(Arc::clone(existing));
+            let guard = self.shared_codex.read().await;
+            if let Some(ref existing) = *guard
+                && existing.is_alive()
+            {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        // Serialize initialization without holding `shared_codex` across child process spawn/handshake.
+        let _init_guard = self.shared_codex_init.lock().await;
+        {
+            let guard = self.shared_codex.read().await;
+            if let Some(ref existing) = *guard
+                && existing.is_alive()
+            {
+                return Ok(Arc::clone(existing));
+            }
         }
         let fresh = Arc::new(SharedCodexSideServer::spawn(executable, cwd).await?);
-        *guard = Some(Arc::clone(&fresh));
+        *self.shared_codex.write().await = Some(Arc::clone(&fresh));
         Ok(fresh)
     }
 
@@ -931,7 +949,7 @@ impl SideSessionManager {
     pub async fn ask_side_question(
         &self,
         params: DaemonAskSideQuestionParams,
-        event_tx: mpsc::UnboundedSender<(String, String, String, SideQuestionEventPayload)>,
+        event_tx: mpsc::Sender<(String, String, String, SideQuestionEventPayload)>,
     ) -> Result<SideAskOutcome, String> {
         let question = params.question.trim().to_string();
         if question.is_empty() {
@@ -1119,21 +1137,23 @@ impl SideSessionManager {
         };
 
         // Emit SessionMeta immediately so UI displays exact provenance (`NativeFork` / `Synced`).
-        let _ = event_tx.send((
-            target.scope_key.clone(),
-            side_thread_id.clone(),
-            entry_id.clone(),
-            SideQuestionEventPayload::SessionMeta {
-                strategy,
-                synced_parent_seq: new_synced_seq,
-                parent_latest_seq: parent_latest_seq.max(new_synced_seq),
-                cache_eligible: handle.meta.cache_eligible,
-                effective_provider: handle.meta.effective_provider,
-                effective_acp_agent_id: handle.meta.effective_acp_agent_id.clone(),
-                effective_model: handle.meta.effective_model.clone(),
-                warm_reused,
-            },
-        ));
+        let _ = event_tx
+            .send((
+                target.scope_key.clone(),
+                side_thread_id.clone(),
+                entry_id.clone(),
+                SideQuestionEventPayload::SessionMeta {
+                    strategy,
+                    synced_parent_seq: new_synced_seq,
+                    parent_latest_seq: parent_latest_seq.max(new_synced_seq),
+                    cache_eligible: handle.meta.cache_eligible,
+                    effective_provider: handle.meta.effective_provider,
+                    effective_acp_agent_id: handle.meta.effective_acp_agent_id.clone(),
+                    effective_model: handle.meta.effective_model.clone(),
+                    warm_reused,
+                },
+            ))
+            .await;
 
         let prompt = build_warm_side_turn_prompt(
             &question,
@@ -1156,13 +1176,23 @@ impl SideSessionManager {
             .await
             .insert(params.request_id, Arc::clone(&handle));
 
+        struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+
         let (turn_ev_tx, mut turn_ev_rx) = mpsc::unbounded_channel::<SideTurnEvent>();
         let forward_scope = target.scope_key.clone();
         let forward_tid = side_thread_id.clone();
         let forward_eid = entry_id.clone();
         let forward_out = event_tx.clone();
 
-        // Forward events while accumulating steps/thinking/write_blocks for SQLite persistence.
+        // Forward events over the bounded channel while accumulating steps/thinking/write_blocks
+        // for SQLite persistence. Aborted automatically if the turn future is dropped/cancelled.
         let collect_task = tokio::spawn(async move {
             let mut thinking = String::new();
             let mut steps: Vec<SideQuestionStepRecord> = Vec::new();
@@ -1194,15 +1224,22 @@ impl SideSessionManager {
                         SideQuestionEventPayload::WriteBlocked { notice }
                     }
                 };
-                let _ = forward_out.send((
-                    forward_scope.clone(),
-                    forward_tid.clone(),
-                    forward_eid.clone(),
-                    wire_payload,
-                ));
+                if forward_out
+                    .send((
+                        forward_scope.clone(),
+                        forward_tid.clone(),
+                        forward_eid.clone(),
+                        wire_payload,
+                    ))
+                    .await
+                    .is_err()
+                {
+                    // Downstream session closed; continue accumulating for persistence without blocking.
+                }
             }
             (thinking, steps, write_blocks)
         });
+        let mut collect_abort = AbortOnDrop(Some(collect_task.abort_handle()));
 
         let turn_res = handle
             .run_turn(
@@ -1218,6 +1255,7 @@ impl SideSessionManager {
             .await;
 
         self.in_flight.lock().await.remove(&params.request_id);
+        collect_abort.0.take();
         let (thinking_acc, steps_acc, write_blocks_acc) = collect_task
             .await
             .unwrap_or_else(|_| (String::new(), Vec::new(), Vec::new()));
@@ -1316,7 +1354,7 @@ impl SideSessionManager {
                 owned.shutdown().await;
             }
         }
-        if let Some(srv) = self.shared_codex.lock().await.take() {
+        if let Some(srv) = self.shared_codex.write().await.take() {
             srv.shutdown_now();
         }
     }

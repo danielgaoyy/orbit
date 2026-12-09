@@ -66,7 +66,7 @@ import { isMacDesktop, type ConversationSearchHit, orbitIpc } from "@/lib/orbit-
 import type { ShortcutActionId } from "@/lib/shortcut-registry";
 import { orbitActions, threadScopeKey, useOrbitSelector } from "@/state/orbit-store";
 import { selectPersonalAgentRef } from "@/state/selectors/personal-agent-selectors";
-import { cn } from "@/lib/utils";
+import { cn, splitDisplayPath } from "@/lib/utils";
 
 type PaletteMode = "all" | "commands" | "threads" | "files";
 type PaletteItemKind = "command" | "thread" | "file";
@@ -103,20 +103,31 @@ const MAX_RECENT_SECTION_ITEMS = 5;
 const MAX_FILE_RESULTS = 60;
 const CJK_CHAR_RE = /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/;
 
+const MODE_META: Record<
+  Exclude<PaletteMode, "all">,
+  { prefix: string; Icon: typeof Terminal; labelKey: MessageKey; placeholderKey: MessageKey }
+> = {
+  commands: { prefix: ">", Icon: Terminal, labelKey: "palette.modeCommands", placeholderKey: "palette.placeholderCommands" },
+  threads: { prefix: "@", Icon: AtSign, labelKey: "palette.modeThreads", placeholderKey: "palette.placeholderThreads" },
+  files: { prefix: "#", Icon: Hash, labelKey: "palette.modeFiles", placeholderKey: "palette.placeholderFiles" },
+};
+const MODE_PILLS: ReadonlyArray<Exclude<PaletteMode, "all">> = ["commands", "threads", "files"];
+const ROLE_PREFIX_KEYS: Record<string, MessageKey> = {
+  user: "palette.roleYou",
+  tool: "palette.roleTool",
+  agent: "palette.roleAgent",
+};
+
 function meetsFtsQueryThreshold(trimmed: string): boolean {
   return trimmed.length >= FTS_MIN_QUERY_LEN || (trimmed.length >= 1 && CJK_CHAR_RE.test(trimmed));
 }
 
 function parsePaletteQuery(raw: string): { mode: PaletteMode; term: string } {
   const leading = raw.trimStart();
-  if (leading.startsWith(">")) {
-    return { mode: "commands", term: leading.slice(1).trim() };
-  }
-  if (leading.startsWith("@")) {
-    return { mode: "threads", term: leading.slice(1).trim() };
-  }
-  if (leading.startsWith("#")) {
-    return { mode: "files", term: leading.slice(1).trim() };
+  for (const m of MODE_PILLS) {
+    if (leading.startsWith(MODE_META[m].prefix)) {
+      return { mode: m, term: leading.slice(1).trim() };
+    }
   }
   return { mode: "all", term: raw.trim() };
 }
@@ -129,15 +140,6 @@ function parseFileTermAndLine(raw: string): { pathQuery: string; line: number | 
     return { pathQuery: match[1].trim(), line: Number.isNaN(line) ? null : line };
   }
   return { pathQuery: trimmed, line: null };
-}
-
-function splitFilePath(filePath: string): { name: string; dir: string } {
-  const slashIdx = filePath.lastIndexOf("/");
-  if (slashIdx < 0) return { name: filePath, dir: "" };
-  return {
-    name: filePath.slice(slashIdx + 1) || filePath,
-    dir: filePath.slice(0, slashIdx),
-  };
 }
 
 function FuzzyHighlightedText({
@@ -240,10 +242,8 @@ function formatRolePrefix(
   role: string | undefined,
   t: (key: MessageKey) => string,
 ): string | null {
-  if (role === "user") return t("palette.roleYou");
-  if (role === "tool") return t("palette.roleTool");
-  if (role === "agent") return t("palette.roleAgent");
-  return null;
+  const key = role ? ROLE_PREFIX_KEYS[role] : undefined;
+  return key ? t(key) : null;
 }
 
 export function CommandPalette() {
@@ -266,6 +266,11 @@ function CommandPaletteDialog() {
   const selectedWorkspaceCwd = useOrbitSelector((s) => s.selectedWorkspaceCwd);
   const isDraftNewSession = useOrbitSelector((s) => s.isDraftNewSession);
   const externalEditors = useOrbitSelector((s) => s.externalEditors);
+  useEffect(() => {
+    if (externalEditors.length === 0) {
+      void orbitActions.refreshExternalEditors();
+    }
+  }, [externalEditors.length]);
   const theme = useOrbitSelector((s) => s.theme);
   const enterToSend = useOrbitSelector((s) => s.enterToSend);
   const threadCustomTitles = useOrbitSelector((s) => s.threadCustomTitles);
@@ -431,313 +436,152 @@ function CommandPaletteDialog() {
     }
 
     // 2. Core Workspace & Layout Actions
+    const cmd = (
+      sectionKey: MessageKey,
+      section: string,
+      id: string,
+      title: string,
+      Icon: typeof FolderTree,
+      run: () => void,
+      opts?: { subtitle?: string; keywords?: string; shortcut?: string; icon?: ReactNode },
+    ): PaletteItem => ({
+      id,
+      kind: "command",
+      sectionKey,
+      section,
+      title,
+      subtitle: opts?.subtitle,
+      keywords: opts?.keywords,
+      shortcut: opts?.shortcut,
+      icon: opts?.icon ?? <Icon className="size-3.5" />,
+      run,
+    });
     const actionsSection = t("palette.sectionActions");
     const openInSection = t("palette.sectionOpenIn");
     const settingsSection = t("palette.sectionSettings");
     const fleetSection = t("palette.sectionFleet");
+    const act = (
+      id: string,
+      title: string,
+      Icon: typeof FolderTree,
+      run: () => void,
+      opts?: { subtitle?: string; keywords?: string; shortcut?: string },
+    ) => cmd("palette.sectionActions", actionsSection, id, title, Icon, run, opts);
+    const pref = (
+      id: string,
+      title: string,
+      Icon: typeof FolderTree,
+      run: () => void,
+      opts?: { subtitle?: string; keywords?: string; shortcut?: string },
+    ) => cmd("palette.sectionSettings", settingsSection, id, title, Icon, run, opts);
+
     list.push(
-      {
-        id: "act-workspace-directory",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("settings.scWorkspaceDirectory"),
+      act("act-workspace-directory", t("settings.scWorkspaceDirectory"), FolderTree, () => orbitActions.openWorkspaceDirectory(), {
         subtitle: t("nav.workspaceDirectory"),
         shortcut: shortcutOf("open_workspace_directory"),
-        icon: <FolderTree className="size-3.5" />,
-        run: () => orbitActions.openWorkspaceDirectory(),
-      },
-      {
-        id: "act-prev-workspace-session",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("settings.scPrevWorkspaceSession"),
+      }),
+      act("act-prev-workspace-session", t("settings.scPrevWorkspaceSession"), Compass, () => orbitActions.stepWorkspaceSession(-1), {
         shortcut: shortcutOf("prev_workspace_session"),
-        icon: <Compass className="size-3.5" />,
-        run: () => {
-          orbitActions.stepWorkspaceSession(-1);
-        },
-      },
-      {
-        id: "act-next-workspace-session",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("settings.scNextWorkspaceSession"),
+      }),
+      act("act-next-workspace-session", t("settings.scNextWorkspaceSession"), Compass, () => orbitActions.stepWorkspaceSession(1), {
         shortcut: shortcutOf("next_workspace_session"),
-        icon: <Compass className="size-3.5" />,
-        run: () => {
-          orbitActions.stepWorkspaceSession(1);
-        },
-      },
-      {
-        id: "act-new-thread",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("common.newConversation"),
+      }),
+      act("act-new-thread", t("common.newConversation"), Plus, () => orbitActions.startNewThreadDraft(), {
         subtitle: t("palette.newConversationSub"),
         keywords: "new chat thread conversation",
         shortcut: shortcutOf("new_conversation"),
-        icon: <Plus className="size-3.5" />,
-        run: () => orbitActions.startNewThreadDraft(),
-      },
-      {
-        id: "act-global-overview",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("overview.globalOverviewTooltip"),
-        subtitle: activePersonalAgent
-          ? activePersonalAgent.hostName
-          : t("briefing.setupTitle"),
+      }),
+      act("act-global-overview", t("overview.globalOverviewTooltip"), Bot, () => orbitActions.openGlobalOverview(), {
+        subtitle: activePersonalAgent ? activePersonalAgent.hostName : t("briefing.setupTitle"),
         keywords: "overview briefing fleet inbox triage personal agent router control",
         shortcut: shortcutOf("open_global_overview"),
-        icon: <Bot className="size-3.5" />,
-        run: () => orbitActions.openGlobalOverview(),
-      },
-      {
-        id: "act-add-project",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.addProjectFolder"),
-        subtitle: t("palette.addProjectFolderSub"),
-        keywords: "add folder repo repository project",
-        icon: <FolderPlus className="size-3.5" />,
-        run: () => {
-          orbitActions.setCommandPaletteOpen(false);
-          void orbitActions.promptAddProject();
-        },
-      },
-      {
-        id: "act-automations",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.openAutomations"),
+      }),
+      act("act-add-project", t("palette.addProjectFolder"), FolderPlus, () => {
+        orbitActions.setCommandPaletteOpen(false);
+        void orbitActions.promptAddProject();
+      }, { subtitle: t("palette.addProjectFolderSub"), keywords: "add folder repo repository project" }),
+      act("act-automations", t("palette.openAutomations"), Clock, () => orbitActions.openAutomations(), {
         subtitle: t("palette.openAutomationsSub"),
         keywords: "cron schedule workflow automation",
-        icon: <Clock className="size-3.5" />,
-        run: () => orbitActions.openAutomations(),
-      },
-      {
-        id: "act-cycle-mode",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.cyclePermissions"),
+      }),
+      act("act-cycle-mode", t("palette.cyclePermissions"), Sparkles, () => orbitActions.cycleActiveMode(), {
         subtitle: t("palette.cyclePermissionsSub"),
         keywords: "permission mode auto approve full access",
         shortcut: "⇧Tab",
-        icon: <Sparkles className="size-3.5" />,
-        run: () => orbitActions.cycleActiveMode(),
-      },
-      {
-        id: "act-toggle-fast",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.toggleFastMode"),
+      }),
+      act("act-toggle-fast", t("palette.toggleFastMode"), Zap, () => orbitActions.toggleActiveFastMode(), {
         subtitle: t("palette.toggleFastModeSub"),
         keywords: "fast speed latency",
-        icon: <Zap className="size-3.5" />,
-        run: () => orbitActions.toggleActiveFastMode(),
-      },
+      }),
       ...(selectedHostId && selectedAgentId && !isDraftNewSession
         ? [
-            {
-              id: "act-find-in-conversation",
-              kind: "command" as const,
-              sectionKey: "palette.sectionActions" as const,
-              section: actionsSection,
-              title: t("palette.findInConversation"),
+            act("act-find-in-conversation", t("palette.findInConversation"), Search, () => orbitActions.openStageFind(), {
               subtitle: t("palette.findInConversationSub"),
               keywords: "find search transcript history messages cmd+f",
               shortcut: shortcutOf("find"),
-              icon: <Search className="size-3.5" />,
-              run: () => orbitActions.openStageFind(),
-            },
-            {
-              id: "act-fork-thread",
-              kind: "command" as const,
-              sectionKey: "palette.sectionActions" as const,
-              section: actionsSection,
-              title: t("palette.forkCurrent"),
-              subtitle: t("palette.forkCurrentSub"),
-              keywords: "fork branch clone thread",
-              icon: <GitFork className="size-3.5" />,
-              run: () => {
-                void orbitActions.forkAgent({
-                  hostId: selectedHostId,
-                  sourceAgentId: selectedAgentId,
-                });
-              },
-            },
-            {
-              id: "act-export-thread",
-              kind: "command" as const,
-              sectionKey: "palette.sectionActions" as const,
-              section: actionsSection,
-              title: t("palette.exportConversation"),
+            }),
+            act("act-fork-thread", t("palette.forkCurrent"), GitFork, () => {
+              void orbitActions.forkAgent({ hostId: selectedHostId, sourceAgentId: selectedAgentId });
+            }, { subtitle: t("palette.forkCurrentSub"), keywords: "fork branch clone thread" }),
+            act("act-export-thread", t("palette.exportConversation"), Download, () => orbitActions.openExportDialog(selectedHostId, selectedAgentId), {
               subtitle: t("palette.exportConversationSub"),
               keywords: "export markdown html json save transcript",
-              icon: <Download className="size-3.5" />,
-              run: () => orbitActions.openExportDialog(selectedHostId, selectedAgentId),
-            },
-            {
-              id: "act-copy-code-block",
-              kind: "command" as const,
-              sectionKey: "palette.sectionActions" as const,
-              section: actionsSection,
-              title: t("palette.copyCodeBlock"),
-              subtitle: t("palette.copyCodeBlockSub"),
-              keywords: "copy code snippet block",
-              icon: <Code2 className="size-3.5" />,
-              run: () => {
-                void orbitActions.openCopyCodeBlocksModal(selectedHostId, selectedAgentId);
-              },
-            },
+            }),
+            act("act-copy-code-block", t("palette.copyCodeBlock"), Code2, () => {
+              void orbitActions.openCopyCodeBlocksModal(selectedHostId, selectedAgentId);
+            }, { subtitle: t("palette.copyCodeBlockSub"), keywords: "copy code snippet block" }),
           ]
         : []),
       ...(selectedHostId
         ? [
-            {
-              id: "act-open-artifacts",
-              kind: "command" as const,
-              sectionKey: "palette.sectionActions" as const,
-              section: actionsSection,
-              title: t("palette.openArtifacts"),
+            act("act-open-artifacts", t("palette.openArtifacts"), Blocks, () => orbitActions.openArtifactsTab({ hostId: selectedHostId }), {
               subtitle: t("palette.openArtifactsSub"),
               keywords: "artifacts preview html diagram mcp",
-              icon: <Blocks className="size-3.5" />,
-              run: () => orbitActions.openArtifactsTab({ hostId: selectedHostId }),
-            },
+            }),
           ]
         : []),
-      {
-        id: "act-toggle-overview",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.toggleOverview"),
+      act("act-toggle-overview", t("palette.toggleOverview"), LayoutList, () => orbitActions.toggleOverviewPanel(), {
         keywords: "overview summary outline",
         shortcut: shortcutOf("toggle_overview_hud"),
-        icon: <LayoutList className="size-3.5" />,
-        run: () => orbitActions.toggleOverviewPanel(),
-      },
-      {
-        id: "act-toggle-side-panel",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.toggleSidePanel"),
+      }),
+      act("act-toggle-side-panel", t("palette.toggleSidePanel"), PanelRight, () => orbitActions.toggleSidePanel(), {
         keywords: "right side panel drawer",
         shortcut: shortcutOf("toggle_side_panel"),
-        icon: <PanelRight className="size-3.5" />,
-        run: () => orbitActions.toggleSidePanel(),
-      },
-      {
-        id: "act-quick-open-file",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.openFileInSidePanel"),
-        keywords: "quick open file jump",
-        shortcut: shortcutOf("quick_open_file"),
-        icon: <Search className="size-3.5" />,
-        run: () => {
-          orbitActions.setCommandPaletteOpen(false);
-          orbitActions.setQuickOpenFilesOpen(true);
-        },
-      },
-      {
-        id: "act-files-explorer",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.openFilesExplorer"),
+      }),
+      act("act-quick-open-file", t("palette.openFileInSidePanel"), Search, () => {
+        orbitActions.setCommandPaletteOpen(false);
+        orbitActions.setQuickOpenFilesOpen(true);
+      }, { keywords: "quick open file jump", shortcut: shortcutOf("quick_open_file") }),
+      act("act-files-explorer", t("palette.openFilesExplorer"), FolderTree, () => orbitActions.openFilesExplorerTab(), {
         keywords: "files tree explorer sidebar",
-        icon: <FolderTree className="size-3.5" />,
-        run: () => orbitActions.openFilesExplorerTab(),
-      },
-      {
-        id: "act-project-instructions",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.projectInstructions"),
+      }),
+      act("act-project-instructions", t("palette.projectInstructions"), FileCode2, () => orbitActions.openProjectInstructions(), {
         subtitle: t("palette.projectInstructionsSub"),
         keywords: "agents.md claude.md instructions rules",
-        icon: <FileCode2 className="size-3.5" />,
-        run: () => orbitActions.openProjectInstructions(),
-      },
-      {
-        id: "act-toggle-diff",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.toggleDiffReview"),
+      }),
+      act("act-toggle-diff", t("palette.toggleDiffReview"), GitCompareArrows, () => orbitActions.toggleReviewTab(), {
         keywords: "git diff review changes",
         shortcut: shortcutOf("toggle_diff"),
-        icon: <GitCompareArrows className="size-3.5" />,
-        run: () => orbitActions.toggleReviewTab(),
-      },
-      {
-        id: "act-toggle-term",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.toggleTerminal"),
+      }),
+      act("act-toggle-term", t("palette.toggleTerminal"), SquareTerminal, () => orbitActions.toggleTerminalTab(), {
         keywords: "terminal pty shell console",
         shortcut: shortcutOf("toggle_terminal"),
-        icon: <SquareTerminal className="size-3.5" />,
-        run: () => orbitActions.toggleTerminalTab(),
-      },
-      {
-        id: "act-open-browser",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.openBrowserPreview"),
+      }),
+      act("act-open-browser", t("palette.openBrowserPreview"), Globe, () => orbitActions.openBrowserTab(), {
         keywords: "browser web localhost preview",
-        icon: <Globe className="size-3.5" />,
-        run: () => orbitActions.openBrowserTab(),
-      },
-      {
-        id: "act-side-question",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.askSideQuestion"),
+      }),
+      act("act-side-question", t("palette.askSideQuestion"), MessageCircleQuestion, () => orbitActions.openSideQuestionTab(), {
         keywords: "btw side question ask",
         shortcut: shortcutOf("toggle_side_question"),
-        icon: <MessageCircleQuestion className="size-3.5" />,
-        run: () => orbitActions.openSideQuestionTab(),
-      },
-      {
-        id: "act-reopen-closed-side-tab",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.reopenClosedSideTab"),
+      }),
+      act("act-reopen-closed-side-tab", t("palette.reopenClosedSideTab"), History, () => orbitActions.reopenClosedSidePanelTab(), {
         keywords: "reopen undo closed side panel tab restore",
         shortcut: shortcutOf("reopen_closed_side_tab"),
-        icon: <History className="size-3.5" />,
-        run: () => orbitActions.reopenClosedSidePanelTab(),
-      },
-      {
-        id: "act-toggle-sidebar",
-        kind: "command",
-        sectionKey: "palette.sectionActions",
-        section: actionsSection,
-        title: t("palette.toggleSidebar"),
+      }),
+      act("act-toggle-sidebar", t("palette.toggleSidebar"), PanelLeft, () => orbitActions.toggleSidebar(), {
         keywords: "left sidebar toggle collapse",
         shortcut: shortcutOf("toggle_sidebar"),
-        icon: <PanelLeft className="size-3.5" />,
-        run: () => orbitActions.toggleSidebar(),
-      },
+      }),
     );
 
     // 2b. Workspace Services & Scripts (only present when workspace defines orbit.json/paseo.json)
@@ -745,46 +589,39 @@ function CommandPaletteDialog() {
       const scriptsSection = t("palette.sectionScripts");
       for (const script of workspaceScripts) {
         const isRunning = script.status === "running";
-        list.push({
-          id: `script-${activeWorkspaceId}-${script.name}`,
-          kind: "command",
-          sectionKey: "palette.sectionScripts",
-          section: scriptsSection,
-          title: isRunning
-            ? t("palette.stopScript", { name: script.name })
-            : t("palette.startScript", { name: script.name }),
-          subtitle: script.proxy_url || script.command,
-          keywords: `service script ${script.name} ${script.kind} localhost`,
-          icon: isRunning ? (
-            <Square className="size-3.5 text-emerald-500" />
-          ) : (
-            <Play className="size-3.5" />
+        list.push(
+          cmd(
+            "palette.sectionScripts",
+            scriptsSection,
+            `script-${activeWorkspaceId}-${script.name}`,
+            isRunning ? t("palette.stopScript", { name: script.name }) : t("palette.startScript", { name: script.name }),
+            Play,
+            () => {
+              const action = isRunning
+                ? orbitIpc.stopWorkspaceScript(selectedHostId, activeWorkspaceId, script.name)
+                : orbitIpc.startWorkspaceScript(selectedHostId, activeWorkspaceId, script.name);
+              void action
+                .then(() => orbitIpc.listWorkspaceScripts(selectedHostId, activeWorkspaceId))
+                .catch(() => orbitActions.showToast(t("common.actionFailed")));
+            },
+            {
+              subtitle: script.proxy_url || script.command,
+              keywords: `service script ${script.name} ${script.kind} localhost`,
+              icon: isRunning ? <Square className="size-3.5 text-emerald-500" /> : <Play className="size-3.5" />,
+            },
           ),
-          run: () => {
-            const action = isRunning
-              ? orbitIpc.stopWorkspaceScript(selectedHostId, activeWorkspaceId, script.name)
-              : orbitIpc.startWorkspaceScript(selectedHostId, activeWorkspaceId, script.name);
-            void action
-              .then(() => orbitIpc.listWorkspaceScripts(selectedHostId, activeWorkspaceId))
-              .catch(() => orbitActions.showToast(t("common.actionFailed")));
-          },
-        });
+        );
       }
     }
 
     // 3. External Editor Handoff
     for (const ed of externalEditors) {
-      list.push({
-        id: `editor-${ed.kind}`,
-        kind: "command",
-        sectionKey: "palette.sectionOpenIn",
-        section: openInSection,
-        title: t("palette.openInEditor", { editor: ed.label }),
-        keywords: `open editor ${ed.label} ${ed.kind}`,
-        shortcut: ed.kind === "cursor" ? shortcutOf("open_external_editor") : undefined,
-        icon: <FolderOpen className="size-3.5" />,
-        run: () => void orbitActions.openWorkspaceInEditor(ed.kind),
-      });
+      list.push(
+        cmd("palette.sectionOpenIn", openInSection, `editor-${ed.kind}`, t("palette.openInEditor", { editor: ed.label }), FolderOpen, () => void orbitActions.openWorkspaceInEditor(ed.kind), {
+          keywords: `open editor ${ed.label} ${ed.kind}`,
+          shortcut: ed.kind === "cursor" ? shortcutOf("open_external_editor") : undefined,
+        }),
+      );
     }
 
     // 4. All Agent Threads Across Multi-Host Fleet (Active first, Archived in separate section)
@@ -794,13 +631,12 @@ function CommandPaletteDialog() {
       for (const ag of detail.agents) {
         const tKey = threadScopeKey(h.host_id, ag.agent_id);
         const isArchived = Boolean(archivedThreads[tKey] || ag.archived_at_rfc3339);
-        const effectiveTitle = threadCustomTitles[tKey] || ag.title;
         list.push({
           id: `thread-${h.host_id}-${ag.agent_id}`,
           kind: "thread",
           sectionKey: isArchived ? "palette.sectionArchived" : "palette.sectionSessions",
           section: isArchived ? t("palette.sectionArchived") : t("palette.sectionSessions"),
-          title: effectiveTitle,
+          title: threadCustomTitles[tKey] || ag.title,
           subtitle: `${h.display_name} · ${ag.provider_label} · ${ag.cwd}`,
           keywords: ag.handle || undefined,
           relativeTime: formatCompactRelativeTime(ag.updated_at_rfc3339, t),
@@ -813,183 +649,65 @@ function CommandPaletteDialog() {
 
     // 5. Settings & Fleet
     const effectiveSettingsHostId = selectedHostId ?? fleet.hosts[0]?.host_id ?? null;
+    const hostSettingsShortcuts: Array<
+      [string, MessageKey, MessageKey, string, typeof Plug, "agents" | "usage" | "rules" | "mcp" | "guardian" | "im_channels"]
+    > = [
+      ["fleet-quotas", "palette.settingsModels", "palette.settingsModelsSub", "models providers claude codex acp", Plug, "agents"],
+      ["settings-usage", "palette.settingsUsage", "palette.settingsUsageSub", "usage tokens quotas spend", Activity, "usage"],
+      ["settings-rules", "palette.settingsRules", "palette.settingsRulesSub", "rules skills instructions", BookOpen, "rules"],
+      ["settings-mcp", "palette.settingsMcp", "palette.settingsMcpSub", "mcp hooks lsp language servers", Webhook, "mcp"],
+      ["settings-guardian", "palette.settingsGuardian", "palette.settingsGuardianSub", "guardian approval risk policy", ShieldCheck, "guardian"],
+      ["settings-im", "palette.settingsIm", "palette.settingsImSub", "im channels lark slack telegram discord", MessageSquare, "im_channels"],
+    ];
     list.push(
-      {
-        id: "settings-open",
-        kind: "command",
-        sectionKey: "palette.sectionSettings",
-        section: settingsSection,
-        title: t("palette.openSettings"),
+      pref("settings-open", t("palette.openSettings"), Settings2, () => orbitActions.openSettings("general"), {
         subtitle: t("palette.openSettingsSub"),
         keywords: "preferences settings config",
         shortcut: shortcutOf("open_settings"),
-        icon: <Settings2 className="size-3.5" />,
-        run: () => orbitActions.openSettings("general"),
-      },
-      {
-        id: "settings-setup-guide",
-        kind: "command",
-        sectionKey: "palette.sectionSettings",
-        section: settingsSection,
-        title: t("palette.setupGuide"),
+      }),
+      pref("settings-setup-guide", t("palette.setupGuide"), Compass, () => orbitActions.openOnboardingGuide(), {
         subtitle: t("palette.setupGuideSub"),
         keywords: "onboarding setup qr guide",
-        icon: <Compass className="size-3.5" />,
-        run: () => orbitActions.openOnboardingGuide(),
-      },
-      {
-        id: "settings-archived",
-        kind: "command",
-        sectionKey: "palette.sectionSettings",
-        section: settingsSection,
-        title: t("palette.openArchived"),
+      }),
+      pref("settings-archived", t("palette.openArchived"), Archive, () => orbitActions.openSettings("archived"), {
         subtitle: t("palette.openArchivedSub"),
         keywords: "archived restore deleted threads",
-        icon: <Archive className="size-3.5" />,
-        run: () => orbitActions.openSettings("archived"),
-      },
-      {
-        id: "fleet-pair",
-        kind: "command",
-        sectionKey: "palette.sectionSettings",
-        section: settingsSection,
-        title: t("palette.settingsHosts"),
+      }),
+      pref("fleet-pair", t("palette.settingsHosts"), Radio, () => orbitActions.openSettings(effectiveSettingsHostId ? "hosts" : "add_host"), {
         subtitle: t("palette.settingsHostsSub"),
         keywords: "hosts pair ssh remote relay",
-        icon: <Radio className="size-3.5" />,
-        run: () => orbitActions.openSettings(effectiveSettingsHostId ? "hosts" : "add_host"),
-      },
+      }),
       ...(effectiveSettingsHostId
-        ? [
-            {
-              id: "fleet-quotas",
-              kind: "command" as const,
-              sectionKey: "palette.sectionSettings" as const,
-              section: settingsSection,
-              title: t("palette.settingsModels"),
-              subtitle: t("palette.settingsModelsSub"),
-              keywords: "models providers claude codex acp",
-              icon: <Plug className="size-3.5" />,
-              run: () => orbitActions.openSettings(`host:${effectiveSettingsHostId}:agents`),
-            },
-            {
-              id: "settings-usage",
-              kind: "command" as const,
-              sectionKey: "palette.sectionSettings" as const,
-              section: settingsSection,
-              title: t("palette.settingsUsage"),
-              subtitle: t("palette.settingsUsageSub"),
-              keywords: "usage tokens quotas spend",
-              icon: <Activity className="size-3.5" />,
-              run: () => orbitActions.openSettings(`host:${effectiveSettingsHostId}:usage`),
-            },
-            {
-              id: "settings-rules",
-              kind: "command" as const,
-              sectionKey: "palette.sectionSettings" as const,
-              section: settingsSection,
-              title: t("palette.settingsRules"),
-              subtitle: t("palette.settingsRulesSub"),
-              keywords: "rules skills instructions",
-              icon: <BookOpen className="size-3.5" />,
-              run: () => orbitActions.openSettings(`host:${effectiveSettingsHostId}:rules`),
-            },
-            {
-              id: "settings-mcp",
-              kind: "command" as const,
-              sectionKey: "palette.sectionSettings" as const,
-              section: settingsSection,
-              title: t("palette.settingsMcp"),
-              subtitle: t("palette.settingsMcpSub"),
-              keywords: "mcp hooks lsp language servers",
-              icon: <Webhook className="size-3.5" />,
-              run: () => orbitActions.openSettings(`host:${effectiveSettingsHostId}:mcp`),
-            },
-            {
-              id: "settings-guardian",
-              kind: "command" as const,
-              sectionKey: "palette.sectionSettings" as const,
-              section: settingsSection,
-              title: t("palette.settingsGuardian"),
-              subtitle: t("palette.settingsGuardianSub"),
-              keywords: "guardian approval risk policy",
-              icon: <ShieldCheck className="size-3.5" />,
-              run: () => orbitActions.openSettings(`host:${effectiveSettingsHostId}:guardian`),
-            },
-            {
-              id: "settings-im",
-              kind: "command" as const,
-              sectionKey: "palette.sectionSettings" as const,
-              section: settingsSection,
-              title: t("palette.settingsIm"),
-              subtitle: t("palette.settingsImSub"),
-              keywords: "im channels lark slack telegram discord",
-              icon: <MessageSquare className="size-3.5" />,
-              run: () => orbitActions.openSettings(`host:${effectiveSettingsHostId}:im_channels`),
-            },
-          ]
+        ? hostSettingsShortcuts.map(([id, titleKey, subKey, keywords, Icon, sectionSlug]) =>
+            pref(id, t(titleKey), Icon, () => orbitActions.openSettings(`host:${effectiveSettingsHostId}:${sectionSlug}`), {
+              subtitle: t(subKey),
+              keywords,
+            }),
+          )
         : []),
-      {
-        id: "pref-theme-system",
-        kind: "command",
-        sectionKey: "palette.sectionSettings",
-        section: settingsSection,
-        title: t("palette.themeFollowSystem"),
-        subtitle:
-          theme === "system" ? t("palette.themeCurrentlyActive") : t("palette.themeFollowSystemSub"),
+      pref("pref-theme-system", t("palette.themeFollowSystem"), Monitor, () => orbitActions.setTheme("system"), {
+        subtitle: theme === "system" ? t("palette.themeCurrentlyActive") : t("palette.themeFollowSystemSub"),
         keywords: "theme appearance system auto",
-        icon: <Monitor className="size-3.5" />,
-        run: () => orbitActions.setTheme("system"),
-      },
-      {
-        id: "pref-theme-light",
-        kind: "command",
-        sectionKey: "palette.sectionSettings",
-        section: settingsSection,
-        title: t("palette.themeLight"),
+      }),
+      pref("pref-theme-light", t("palette.themeLight"), Sun, () => orbitActions.setTheme("light"), {
         keywords: "theme appearance light mode",
-        icon: <Sun className="size-3.5" />,
-        run: () => orbitActions.setTheme("light"),
-      },
-      {
-        id: "pref-theme-dark",
-        kind: "command",
-        sectionKey: "palette.sectionSettings",
-        section: settingsSection,
-        title: t("palette.themeDark"),
+      }),
+      pref("pref-theme-dark", t("palette.themeDark"), Moon, () => orbitActions.setTheme("dark"), {
         keywords: "theme appearance dark mode",
-        icon: <Moon className="size-3.5" />,
-        run: () => orbitActions.setTheme("dark"),
-      },
-      {
-        id: "pref-enter",
-        kind: "command",
-        sectionKey: "palette.sectionSettings",
-        section: settingsSection,
-        title: enterToSend
-          ? t("palette.requireModEnter", { mod })
-          : t("palette.useEnterToSend"),
+      }),
+      pref("pref-enter", enterToSend ? t("palette.requireModEnter", { mod }) : t("palette.useEnterToSend"), Sparkles, () => orbitActions.setEnterToSend(!enterToSend), {
         keywords: "enter send prompt shortcut",
-        icon: <Sparkles className="size-3.5" />,
-        run: () => orbitActions.setEnterToSend(!enterToSend),
-      },
+      }),
     );
 
     if (selectedHostId) {
-      list.push({
-        id: "fleet-refresh",
-        kind: "command",
-        sectionKey: "palette.sectionFleet",
-        section: fleetSection,
-        title: t("palette.reconnectCurrentHost"),
-        keywords: "reconnect refresh sync host",
-        icon: <RefreshCw className="size-3.5" />,
-        run: () => {
+      list.push(
+        cmd("palette.sectionFleet", fleetSection, "fleet-refresh", t("palette.reconnectCurrentHost"), RefreshCw, () => {
           void orbitIpc.connectHost(selectedHostId);
           void orbitIpc.refreshHost(selectedHostId);
           void orbitIpc.refreshQuotas(selectedHostId);
-        },
-      });
+        }, { keywords: "reconnect refresh sync host" }),
+      );
     }
 
     return list;
@@ -1028,7 +746,7 @@ function CommandPaletteDialog() {
         subtitleIndices?: number[],
       ): PaletteItem => {
         const FileIcon = resolveSemanticFileIcon(filePath);
-        const { name, dir } = splitFilePath(filePath);
+        const { name, dir } = splitDisplayPath(filePath);
         const gitStatus = gitStatusMap.get(filePath);
         return {
           id: `file:${filePath}`,
@@ -1081,7 +799,7 @@ function CommandPaletteDialog() {
       }> = [];
 
       for (const filePath of workspaceFiles) {
-        const { name, dir } = splitFilePath(filePath);
+        const { name, dir } = splitDisplayPath(filePath);
         const baseMatch = fuzzyMatch(pathQuery, name);
         const fullMatch = fuzzyMatch(pathQuery, filePath);
         if (!baseMatch && !fullMatch) continue;
@@ -1314,24 +1032,14 @@ function CommandPaletteDialog() {
   }, [filtered.length]);
 
   const applyModePrefix = (targetMode: Exclude<PaletteMode, "all">) => {
-    const prefixMap: Record<Exclude<PaletteMode, "all">, string> = {
-      commands: ">",
-      threads: "@",
-      files: "#",
-    };
-    if (mode === targetMode) {
-      setQuery(term);
-    } else {
-      const nextPrefix = prefixMap[targetMode];
-      setQuery(term ? `${nextPrefix}${term}` : nextPrefix);
-    }
+    const nextPrefix = MODE_META[targetMode].prefix;
+    setQuery(mode === targetMode ? term : term ? `${nextPrefix}${term}` : nextPrefix);
     window.requestAnimationFrame(() => {
       const el = inputRef.current;
-      if (el) {
-        el.focus();
-        const len = el.value.length;
-        el.setSelectionRange(len, len);
-      }
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
     });
   };
 
@@ -1342,25 +1050,18 @@ function CommandPaletteDialog() {
 
   const executeItem = (item: PaletteItem | undefined) => {
     if (!item) return;
-    const nextRecents = recordPaletteRecent(item.recentId ?? item.id);
-    setRecents(nextRecents);
+    setRecents(recordPaletteRecent(item.recentId ?? item.id));
     orbitActions.setCommandPaletteOpen(false);
     item.run();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (ime.shouldIgnoreKeyDown(e)) return;
-    if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
       setActiveIndex((prev) => {
-        const next = filtered.length > 0 ? (prev + 1) % filtered.length : 0;
-        itemRefs.current.get(next)?.scrollIntoView({ block: "nearest" });
-        return next;
-      });
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setActiveIndex((prev) => {
-        const next = filtered.length > 0 ? (prev - 1 + filtered.length) % filtered.length : 0;
+        const next = filtered.length > 0 ? (prev + delta + filtered.length) % filtered.length : 0;
         itemRefs.current.get(next)?.scrollIntoView({ block: "nearest" });
         return next;
       });
@@ -1370,14 +1071,7 @@ function CommandPaletteDialog() {
     }
   };
 
-  const activePlaceholder =
-    mode === "commands"
-      ? t("palette.placeholderCommands")
-      : mode === "threads"
-        ? t("palette.placeholderThreads")
-        : mode === "files"
-          ? t("palette.placeholderFiles")
-          : t("palette.placeholder");
+  const activePlaceholder = t(mode === "all" ? "palette.placeholder" : MODE_META[mode].placeholderKey);
 
   const isAnyMessageSearchPending = isSearchingMessages || isSearchingRemoteMessages;
   const emptyMessage =
@@ -1419,30 +1113,21 @@ function CommandPaletteDialog() {
           className="text-foreground placeholder:text-muted-foreground min-w-0 flex-1 bg-transparent text-[14px] outline-none"
         />
 
-        {mode !== "all" && (
-          <button
-            type="button"
-            onClick={clearModePrefix}
-            title={t("palette.clearMode")}
-            className="text-foreground/80 bg-foreground/[0.06] hover:bg-foreground/[0.1] dark:bg-foreground/[0.1] dark:hover:bg-foreground/[0.16] inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium transition-colors"
-          >
-            {mode === "commands" ? (
-              <Terminal className="h-[11px] w-[11px] opacity-75" />
-            ) : mode === "threads" ? (
-              <AtSign className="h-[11px] w-[11px] opacity-75" />
-            ) : (
-              <Hash className="h-[11px] w-[11px] opacity-75" />
-            )}
-            <span>
-              {mode === "commands"
-                ? t("palette.modeCommands")
-                : mode === "threads"
-                  ? t("palette.modeThreads")
-                  : t("palette.modeFiles")}
-            </span>
-            <X className="h-[10px] w-[10px] opacity-60" />
-          </button>
-        )}
+        {mode !== "all" && (() => {
+          const { Icon, labelKey } = MODE_META[mode];
+          return (
+            <button
+              type="button"
+              onClick={clearModePrefix}
+              title={t("palette.clearMode")}
+              className="text-foreground/80 bg-foreground/[0.06] hover:bg-foreground/[0.1] dark:bg-foreground/[0.1] dark:hover:bg-foreground/[0.16] inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium transition-colors"
+            >
+              <Icon className="h-[11px] w-[11px] opacity-75" />
+              <span>{t(labelKey)}</span>
+              <X className="h-[10px] w-[10px] opacity-60" />
+            </button>
+          );
+        })()}
 
         {mode === "files" && parsedFile.line != null && (
           <span className="bg-signal-info/12 text-signal-info shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] font-medium">
@@ -1592,19 +1277,14 @@ function CommandPaletteDialog() {
       {/* Restrained Raycast/Linear-grade Footer with Prefix Modes & Keyboard Hints */}
       <div className="border-border/80 flex h-[32px] items-center justify-between gap-2 border-t px-3 text-[11px] select-none">
         <div className="flex items-center gap-1">
-          {(
-            [
-              { key: "commands", prefix: ">", label: t("palette.modeCommands") },
-              { key: "threads", prefix: "@", label: t("palette.modeThreads") },
-              { key: "files", prefix: "#", label: t("palette.modeFiles") },
-            ] as const
-          ).map((pill) => {
-            const active = mode === pill.key;
+          {MODE_PILLS.map((key) => {
+            const { prefix, labelKey } = MODE_META[key];
+            const active = mode === key;
             return (
               <button
-                key={pill.key}
+                key={key}
                 type="button"
-                onClick={() => applyModePrefix(pill.key)}
+                onClick={() => applyModePrefix(key)}
                 className={cn(
                   "inline-flex h-[20px] cursor-pointer items-center gap-1 rounded-[5px] px-1.5 transition-colors",
                   active
@@ -1612,8 +1292,8 @@ function CommandPaletteDialog() {
                     : "text-muted-foreground/75 hover:text-foreground hover:bg-foreground/[0.045] dark:hover:bg-foreground/[0.07]",
                 )}
               >
-                <span className="font-mono text-[10.5px] opacity-80">{pill.prefix}</span>
-                <span>{pill.label}</span>
+                <span className="font-mono text-[10.5px] opacity-80">{prefix}</span>
+                <span>{t(labelKey)}</span>
               </button>
             );
           })}

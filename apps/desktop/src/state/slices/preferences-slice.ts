@@ -35,9 +35,11 @@ import {
 import { waitForNextDevicePoll } from "../cloud-sync-device-poll";
 import {
   applyDocumentTheme,
+  clampHour,
   formatCloudSyncToast,
   loadPrefs,
   markOnboardingCompleted,
+  normalizeStepDisplayPrefs,
   resolveSettingsSectionTarget,
   resolveTheme,
 } from "../store-helpers";
@@ -45,6 +47,7 @@ import type { OrbitStoreContext } from "../store-runtime";
 import type {
   ActiveTurnSendBehavior,
   InstructionsTarget,
+  ResolvedTheme,
   SettingsSection,
   SettingsSectionTarget,
   TerminalCursorStyle,
@@ -74,6 +77,66 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     await orbitIpc.updateUiPreferences(patch);
   }
 
+  const applyThemeWithUnlockSync = (theme: ThemeMode): ResolvedTheme => {
+    const resolved = resolveTheme(theme);
+    applyDocumentTheme(resolved, theme, (unlockedResolved) => {
+      if (getState().theme === "system" && getState().resolvedTheme !== unlockedResolved) {
+        setState((s) => (s.theme === "system" ? { ...s, resolvedTheme: unlockedResolved } : s));
+      }
+    });
+    return resolved;
+  };
+
+  const toTrueMap = (keys: readonly string[]): Record<string, boolean> => {
+    const out: Record<string, boolean> = {};
+    for (const k of keys) out[k] = true;
+    return out;
+  };
+
+  const isValidLocale = (v: unknown): v is OrbitLocale =>
+    v === "en" || v === "zh-CN" || v === "ja";
+  const isValidTheme = (v: unknown): v is ThemeMode =>
+    v === "light" || v === "dark" || v === "system";
+  const isValidDraftMode = (v: unknown): v is "default" | "auto" | "accept_edits" | "full_access" =>
+    v === "default" || v === "auto" || v === "accept_edits" || v === "full_access";
+
+  async function refreshCloudAndPrefs(): Promise<void> {
+    await ctx.actions.reloadFleetAndHosts();
+    await ctx.actions.hydrateSyncedPreferencesFromCore();
+  }
+
+  async function runCloudSyncResultOp(
+    fn: () => Promise<import("@/lib/orbit-ipc").CloudSyncResultView>,
+    opts?: { abortDeviceFlow?: boolean },
+  ): Promise<boolean> {
+    if (opts?.abortDeviceFlow) abortActiveDeviceFlow();
+    setState((s) => ({ ...s, cloudSyncBusy: true, cloudSyncError: null }));
+    try {
+      const result = await fn();
+      const status = await orbitIpc.getCloudSyncStatus();
+      setState((s) => ({
+        ...s,
+        cloudSyncBusy: false,
+        cloudSyncStatus: status,
+        cloudSyncLastResult: result,
+        cloudSyncError: null,
+        ...(opts?.abortDeviceFlow ? { cloudSyncDeviceFlow: null } : {}),
+      }));
+      await refreshCloudAndPrefs();
+      notifyToast(formatCloudSyncToast(result));
+      return true;
+    } catch (err) {
+      const status = await orbitIpc.getCloudSyncStatus().catch(() => getState().cloudSyncStatus);
+      setState((s) => ({
+        ...s,
+        cloudSyncBusy: false,
+        cloudSyncStatus: status,
+        cloudSyncError: String(err),
+      }));
+      return false;
+    }
+  }
+
   return {
 
 
@@ -89,14 +152,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         setI18nLocale(nextLocale);
       }
       const nextTheme: ThemeMode = fresh.theme ?? cur.theme;
-      const nextResolved = resolveTheme(nextTheme);
-      applyDocumentTheme(nextResolved, nextTheme, (unlockedResolved) => {
-        if (getState().theme === "system" && getState().resolvedTheme !== unlockedResolved) {
-          setState((s) =>
-            s.theme === "system" ? { ...s, resolvedTheme: unlockedResolved } : s,
-          );
-        }
-      });
+      const nextResolved = applyThemeWithUnlockSync(nextTheme);
 
       const nextConversationFontSize = normalizeConversationFontSize(
         fresh.conversationFontSize ?? cur.conversationFontSize,
@@ -162,15 +218,47 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
 
 
     openSettings(section?: SettingsSectionTarget): void {
+      const snap = getState();
       void orbitIpc.listSshHosts().then((sshList) => {
         setState((s) => ({ ...s, sshHosts: sshList }));
       });
+      if (snap.externalEditors.length === 0) {
+        void orbitIpc
+          .listExternalEditors()
+          .then((editors) => setState((s) => ({ ...s, externalEditors: editors })))
+          .catch(() => {});
+      }
+      if (snap.cloudSyncStatus === null) {
+        void orbitIpc
+          .getCloudSyncStatus()
+          .then((status) => setState((s) => ({ ...s, cloudSyncStatus: status })))
+          .catch(() => {});
+      }
+      if (snap.appVersion === null) {
+        void orbitIpc
+          .getAppVersion()
+          .then((version) => setState((s) => (s.appVersion === null ? { ...s, appVersion: version } : s)))
+          .catch(() => {});
+      }
       setState((s) => ({
         ...s,
         activeView: "settings",
         settingsSection: resolveSettingsSectionTarget(s, section),
         commandPaletteOpen: false,
       }));
+    },
+
+    async refreshExternalEditors(): Promise<void> {
+      const editors = await orbitIpc.listExternalEditors().catch(() => []);
+      setState((s) => ({ ...s, externalEditors: editors }));
+    },
+
+    async ensureSlashCommandsLoaded(): Promise<void> {
+      if (getState().slashCommands.length > 0) return;
+      const slashCommands = await orbitIpc.getSlashCommands("desktop").catch(() => []);
+      if (slashCommands.length > 0) {
+        setState((s) => (s.slashCommands.length > 0 ? s : { ...s, slashCommands }));
+      }
     },
 
 
@@ -262,14 +350,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
 
 
     setTheme(theme: ThemeMode): void {
-      const resolved = resolveTheme(theme);
-      applyDocumentTheme(resolved, theme, (unlockedResolved) => {
-        if (getState().theme === "system" && getState().resolvedTheme !== unlockedResolved) {
-          setState((s) =>
-            s.theme === "system" ? { ...s, resolvedTheme: unlockedResolved } : s,
-          );
-        }
-      });
+      const resolved = applyThemeWithUnlockSync(theme);
       setState((s) => ({ ...s, theme, resolvedTheme: resolved }), true);
       void pushUiPrefPatch({ theme_mode: theme });
     },
@@ -405,6 +486,10 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       notifyQuietStartHour?: number;
       notifyQuietEndHour?: number;
     }): void {
+      const startHour =
+        patch.notifyQuietStartHour !== undefined ? clampHour(patch.notifyQuietStartHour) : undefined;
+      const endHour =
+        patch.notifyQuietEndHour !== undefined ? clampHour(patch.notifyQuietEndHour) : undefined;
       setState(
         (s) => ({
           ...s,
@@ -414,43 +499,21 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
           notifyOnGoalFinished: patch.notifyOnGoalFinished ?? s.notifyOnGoalFinished,
           notifySoundEnabled: patch.notifySoundEnabled ?? s.notifySoundEnabled,
           notifyQuietHoursEnabled: patch.notifyQuietHoursEnabled ?? s.notifyQuietHoursEnabled,
-          notifyQuietStartHour:
-            patch.notifyQuietStartHour !== undefined
-              ? Math.min(23, Math.max(0, Math.round(patch.notifyQuietStartHour)))
-              : s.notifyQuietStartHour,
-          notifyQuietEndHour:
-            patch.notifyQuietEndHour !== undefined
-              ? Math.min(23, Math.max(0, Math.round(patch.notifyQuietEndHour)))
-              : s.notifyQuietEndHour,
+          notifyQuietStartHour: startHour ?? s.notifyQuietStartHour,
+          notifyQuietEndHour: endHour ?? s.notifyQuietEndHour,
         }),
         true,
       );
-      void pushUiPrefPatch({
-        ...(patch.notifyOnApproval !== undefined
-          ? { notify_on_approval: patch.notifyOnApproval }
-          : {}),
-        ...(patch.notifyOnTurnComplete !== undefined
-          ? { notify_on_turn_complete: patch.notifyOnTurnComplete }
-          : {}),
-        ...(patch.notifyOnAgentError !== undefined
-          ? { notify_on_agent_error: patch.notifyOnAgentError }
-          : {}),
-        ...(patch.notifyOnGoalFinished !== undefined
-          ? { notify_on_goal_finished: patch.notifyOnGoalFinished }
-          : {}),
-        ...(patch.notifySoundEnabled !== undefined
-          ? { notify_sound_enabled: patch.notifySoundEnabled }
-          : {}),
-        ...(patch.notifyQuietHoursEnabled !== undefined
-          ? { notify_quiet_hours_enabled: patch.notifyQuietHoursEnabled }
-          : {}),
-        ...(patch.notifyQuietStartHour !== undefined
-          ? { notify_quiet_start_hour: Math.min(23, Math.max(0, Math.round(patch.notifyQuietStartHour))) }
-          : {}),
-        ...(patch.notifyQuietEndHour !== undefined
-          ? { notify_quiet_end_hour: Math.min(23, Math.max(0, Math.round(patch.notifyQuietEndHour))) }
-          : {}),
-      });
+      const wire: ClientUiPreferencesPatch = {};
+      if (patch.notifyOnApproval !== undefined) wire.notify_on_approval = patch.notifyOnApproval;
+      if (patch.notifyOnTurnComplete !== undefined) wire.notify_on_turn_complete = patch.notifyOnTurnComplete;
+      if (patch.notifyOnAgentError !== undefined) wire.notify_on_agent_error = patch.notifyOnAgentError;
+      if (patch.notifyOnGoalFinished !== undefined) wire.notify_on_goal_finished = patch.notifyOnGoalFinished;
+      if (patch.notifySoundEnabled !== undefined) wire.notify_sound_enabled = patch.notifySoundEnabled;
+      if (patch.notifyQuietHoursEnabled !== undefined) wire.notify_quiet_hours_enabled = patch.notifyQuietHoursEnabled;
+      if (startHour !== undefined) wire.notify_quiet_start_hour = startHour;
+      if (endHour !== undefined) wire.notify_quiet_end_hour = endHour;
+      void pushUiPrefPatch(wire);
     },
 
 
@@ -595,40 +658,17 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       try {
         const ui = await orbitIpc.getUiPreferences();
         if (ui && ui.updated_at_ms > 0) {
-          let nextLocale: OrbitLocale | null = null;
-          if (ui.locale === "en" || ui.locale === "zh-CN" || ui.locale === "ja") {
-            nextLocale = ui.locale;
-          }
-          if (nextLocale && nextLocale !== getState().locale) {
-            setI18nLocale(nextLocale);
-          }
-          const nextTheme: ThemeMode =
-            ui.theme_mode === "light" || ui.theme_mode === "dark" || ui.theme_mode === "system"
-              ? ui.theme_mode
-              : getState().theme;
-          if (nextTheme !== getState().theme) {
-            applyDocumentTheme(resolveTheme(nextTheme), nextTheme, (unlockedResolved) => {
-              if (getState().theme === "system" && getState().resolvedTheme !== unlockedResolved) {
-                setState((s) =>
-                  s.theme === "system" ? { ...s, resolvedTheme: unlockedResolved } : s,
-                );
-              }
-            });
-          }
+          const nextLocale = isValidLocale(ui.locale) ? ui.locale : null;
+          if (nextLocale && nextLocale !== getState().locale) setI18nLocale(nextLocale);
+          const nextTheme: ThemeMode = isValidTheme(ui.theme_mode)
+            ? ui.theme_mode
+            : getState().theme;
+          if (nextTheme !== getState().theme) applyThemeWithUnlockSync(nextTheme);
 
           const prevSnap = getState();
-          const nextCollapsedProjects: Record<string, boolean> = {};
-          for (const id of ui.collapsed_project_ids) {
-            nextCollapsedProjects[id] = true;
-          }
-          const nextCollapsedWorkspaces: Record<string, boolean> = {};
-          for (const id of ui.collapsed_workspace_ids) {
-            nextCollapsedWorkspaces[id] = true;
-          }
-          const nextHiddenProjects: Record<string, boolean> = {};
-          for (const key of ui.hidden_project_keys) {
-            nextHiddenProjects[key] = true;
-          }
+          const nextCollapsedProjects = toTrueMap(ui.collapsed_project_ids);
+          const nextCollapsedWorkspaces = toTrueMap(ui.collapsed_workspace_ids);
+          const nextHiddenProjects = toTrueMap(ui.hidden_project_keys);
           const nextDraftModels: Partial<Record<ProviderKind, string | null>> = {};
           for (const key of Object.keys(prevSnap.draftModels) as ProviderKind[]) {
             nextDraftModels[key] = null;
@@ -644,9 +684,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
 
           const prevManualWithoutPinned: Record<string, string[]> = {};
           for (const [scope, ids] of Object.entries(prevSnap.threadManualOrder)) {
-            if (scope !== "__pinned__") {
-              prevManualWithoutPinned[scope] = ids;
-            }
+            if (scope !== "__pinned__") prevManualWithoutPinned[scope] = ids;
           }
           const sidebarChanged =
             prevSnap.sidebarProjectSort !== ui.sidebar_sort_mode ||
@@ -656,8 +694,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
             JSON.stringify(prevSnap.collapsedWorkspaceIds) !==
               JSON.stringify(nextCollapsedWorkspaces) ||
             JSON.stringify(prevSnap.hiddenProjectKeys) !== JSON.stringify(nextHiddenProjects) ||
-            JSON.stringify(prevManualWithoutPinned) !==
-              JSON.stringify(ui.thread_manual_order);
+            JSON.stringify(prevManualWithoutPinned) !== JSON.stringify(ui.thread_manual_order);
 
           setState(
             (s) => ({
@@ -687,30 +724,17 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
               notifyQuietHoursEnabled: ui.notify_quiet_hours_enabled,
               notifyQuietStartHour: ui.notify_quiet_start_hour,
               notifyQuietEndHour: ui.notify_quiet_end_hour,
-              stepDisplayMode:
-                ui.step_display_mode === "always_collapsed" ||
-                ui.step_display_mode === "expand_active" ||
-                ui.step_display_mode === "always_expanded"
-                  ? ui.step_display_mode
-                  : ui.coalesce_exploration === false
-                    ? "always_expanded"
-                    : "expand_active",
-              coalesceExploration:
-                ui.step_display_mode === "always_expanded"
-                  ? false
-                  : ui.step_display_mode === "always_collapsed" ||
-                      ui.step_display_mode === "expand_active"
-                    ? true
-                    : ui.coalesce_exploration,
+              ...normalizeStepDisplayPrefs(
+                ui.step_display_mode,
+                ui.coalesce_exploration,
+                "expand_active",
+                ui.coalesce_exploration,
+              ),
               worktreeBranchPrefix: ui.worktree_branch_prefix,
               draftUseWorktree: ui.default_use_worktree,
-              draftMode:
-                ui.default_session_mode === "default" ||
-                ui.default_session_mode === "auto" ||
-                ui.default_session_mode === "accept_edits" ||
-                ui.default_session_mode === "full_access"
-                  ? ui.default_session_mode
-                  : s.draftMode,
+              draftMode: isValidDraftMode(ui.default_session_mode)
+                ? ui.default_session_mode
+                : s.draftMode,
               draftModeUpdatedAtMs:
                 typeof ui.updated_at_ms === "number" &&
                 Number.isFinite(ui.updated_at_ms) &&
@@ -725,53 +749,28 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
             }),
             true,
           );
-          if (ui.dismissed_goal_ids.length > 0) {
-            mergeSyncedDismissedGoalIds(ui.dismissed_goal_ids);
-          }
-          if (Object.keys(ui.pa_last_visit_ms).length > 0) {
-            mergeSyncedPaLastVisitMs(ui.pa_last_visit_ms);
-          }
-          if (sidebarChanged) {
-            ctx.actions.refreshSidebarView();
-          }
+          if (ui.dismissed_goal_ids.length > 0) mergeSyncedDismissedGoalIds(ui.dismissed_goal_ids);
+          if (Object.keys(ui.pa_last_visit_ms).length > 0) mergeSyncedPaLastVisitMs(ui.pa_last_visit_ms);
+          if (sidebarChanged) ctx.actions.refreshSidebarView();
           return;
         }
 
-        // Legacy fallback when talking to an older runtime without `get_ui_preferences`
+        // Legacy fallback ONLY when cloud sync is actively signed in and `get_ui_preferences`
+        // returned no core record (avoids eager boot IPC on local-only installs).
+        if (ui !== null || !getState().cloudSyncStatus?.account_login) return;
         const prefs = await orbitIpc.cloudSyncGetPreferences();
         if (!prefs || Object.keys(prefs).length === 0) return;
-        let nextLocale: OrbitLocale | null = null;
-        if (prefs.locale === "en" || prefs.locale === "zh-CN" || prefs.locale === "ja") {
-          nextLocale = prefs.locale;
-        }
-        if (nextLocale) {
-          setI18nLocale(nextLocale);
-        }
-        let nextTheme: ThemeMode | null = null;
-        if (prefs.theme === "system" || prefs.theme === "light" || prefs.theme === "dark") {
-          nextTheme = prefs.theme;
-        }
-        if (nextTheme) {
-          const syncedTheme = nextTheme;
-          applyDocumentTheme(resolveTheme(syncedTheme), syncedTheme, (unlockedResolved) => {
-            if (getState().theme === "system" && getState().resolvedTheme !== unlockedResolved) {
-              setState((s) =>
-                s.theme === "system" ? { ...s, resolvedTheme: unlockedResolved } : s,
-              );
-            }
-          });
-        }
+        const nextLocale = isValidLocale(prefs.locale) ? prefs.locale : null;
+        if (nextLocale) setI18nLocale(nextLocale);
+        const nextTheme = isValidTheme(prefs.theme) ? prefs.theme : null;
+        if (nextTheme) applyThemeWithUnlockSync(nextTheme);
         const cloudUpdatedAt =
-          typeof prefs.draftModeUpdatedAtMs === "number" && Number.isFinite(prefs.draftModeUpdatedAtMs)
+          typeof prefs.draftModeUpdatedAtMs === "number" &&
+          Number.isFinite(prefs.draftModeUpdatedAtMs)
             ? Math.trunc(prefs.draftModeUpdatedAtMs)
             : 0;
-        const validCloudDraftMode =
-          prefs.draftMode === "default" ||
-          prefs.draftMode === "auto" ||
-          prefs.draftMode === "accept_edits" ||
-          prefs.draftMode === "full_access"
-            ? prefs.draftMode
-            : null;
+        const validCloudDraftMode = isValidDraftMode(prefs.draftMode) ? prefs.draftMode : null;
+        const boolOr = (val: unknown, fb: boolean) => (typeof val === "boolean" ? val : fb);
         setState(
           (s) => {
             const acceptCloudMode =
@@ -784,72 +783,40 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
               locale: nextLocale ?? s.locale,
               theme: nextTheme ?? s.theme,
               resolvedTheme: nextTheme ? resolveTheme(nextTheme) : s.resolvedTheme,
-              enterToSend: typeof prefs.enterToSend === "boolean" ? prefs.enterToSend : s.enterToSend,
+              enterToSend: boolOr(prefs.enterToSend, s.enterToSend),
               activeTurnSendBehavior:
-                prefs.activeTurnSendBehavior === "steer" || prefs.activeTurnSendBehavior === "queue"
+                prefs.activeTurnSendBehavior === "steer" ||
+                prefs.activeTurnSendBehavior === "queue"
                   ? prefs.activeTurnSendBehavior
                   : s.activeTurnSendBehavior,
-              notifyOnApproval:
-                typeof prefs.notifyOnApproval === "boolean"
-                  ? prefs.notifyOnApproval
-                  : s.notifyOnApproval,
-              notifyOnTurnComplete:
-                typeof prefs.notifyOnTurnComplete === "boolean"
-                  ? prefs.notifyOnTurnComplete
-                  : s.notifyOnTurnComplete,
-              notifyOnAgentError:
-                typeof prefs.notifyOnAgentError === "boolean"
-                  ? prefs.notifyOnAgentError
-                  : s.notifyOnAgentError,
-              notifyOnGoalFinished:
-                typeof prefs.notifyOnGoalFinished === "boolean"
-                  ? prefs.notifyOnGoalFinished
-                  : s.notifyOnGoalFinished,
-              notifySoundEnabled:
-                typeof prefs.notifySoundEnabled === "boolean"
-                  ? prefs.notifySoundEnabled
-                  : s.notifySoundEnabled,
-              notifyQuietHoursEnabled:
-                typeof prefs.notifyQuietHoursEnabled === "boolean"
-                  ? prefs.notifyQuietHoursEnabled
-                  : s.notifyQuietHoursEnabled,
+              notifyOnApproval: boolOr(prefs.notifyOnApproval, s.notifyOnApproval),
+              notifyOnTurnComplete: boolOr(prefs.notifyOnTurnComplete, s.notifyOnTurnComplete),
+              notifyOnAgentError: boolOr(prefs.notifyOnAgentError, s.notifyOnAgentError),
+              notifyOnGoalFinished: boolOr(prefs.notifyOnGoalFinished, s.notifyOnGoalFinished),
+              notifySoundEnabled: boolOr(prefs.notifySoundEnabled, s.notifySoundEnabled),
+              notifyQuietHoursEnabled: boolOr(
+                prefs.notifyQuietHoursEnabled,
+                s.notifyQuietHoursEnabled,
+              ),
               notifyQuietStartHour:
                 typeof prefs.notifyQuietStartHour === "number"
-                  ? Math.min(23, Math.max(0, Math.round(prefs.notifyQuietStartHour)))
+                  ? clampHour(prefs.notifyQuietStartHour)
                   : s.notifyQuietStartHour,
               notifyQuietEndHour:
                 typeof prefs.notifyQuietEndHour === "number"
-                  ? Math.min(23, Math.max(0, Math.round(prefs.notifyQuietEndHour)))
+                  ? clampHour(prefs.notifyQuietEndHour)
                   : s.notifyQuietEndHour,
-              stepDisplayMode:
-                prefs.stepDisplayMode === "always_collapsed" ||
-                prefs.stepDisplayMode === "expand_active" ||
-                prefs.stepDisplayMode === "always_expanded"
-                  ? prefs.stepDisplayMode
-                  : typeof prefs.coalesceExploration === "boolean"
-                    ? prefs.coalesceExploration
-                      ? s.stepDisplayMode === "always_expanded"
-                        ? "expand_active"
-                        : s.stepDisplayMode
-                      : "always_expanded"
-                    : s.stepDisplayMode,
-              coalesceExploration:
-                prefs.stepDisplayMode === "always_expanded"
-                  ? false
-                  : prefs.stepDisplayMode === "always_collapsed" ||
-                      prefs.stepDisplayMode === "expand_active"
-                    ? true
-                    : typeof prefs.coalesceExploration === "boolean"
-                      ? prefs.coalesceExploration
-                      : s.coalesceExploration,
+              ...normalizeStepDisplayPrefs(
+                prefs.stepDisplayMode,
+                prefs.coalesceExploration,
+                s.stepDisplayMode,
+                s.coalesceExploration,
+              ),
               worktreeBranchPrefix:
                 typeof prefs.worktreeBranchPrefix === "string"
                   ? prefs.worktreeBranchPrefix
                   : s.worktreeBranchPrefix,
-              draftUseWorktree:
-                typeof prefs.draftUseWorktree === "boolean"
-                  ? prefs.draftUseWorktree
-                  : s.draftUseWorktree,
+              draftUseWorktree: boolOr(prefs.draftUseWorktree, s.draftUseWorktree),
               draftMode: acceptCloudMode ? validCloudDraftMode : s.draftMode,
               draftModeUpdatedAtMs:
                 acceptCloudMode && cloudUpdatedAt > 0 ? cloudUpdatedAt : s.draftModeUpdatedAtMs,
@@ -1041,33 +1008,9 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     },
 
     async importCloudSyncDeviceLinkUri(uri: string): Promise<boolean> {
-      abortActiveDeviceFlow();
-      setState((s) => ({ ...s, cloudSyncBusy: true, cloudSyncError: null }));
-      try {
-        const result = await orbitIpc.cloudSyncImportDeviceLinkUri(uri.trim());
-        const status = await orbitIpc.getCloudSyncStatus();
-        setState((s) => ({
-          ...s,
-          cloudSyncBusy: false,
-          cloudSyncStatus: status,
-          cloudSyncLastResult: result,
-          cloudSyncError: null,
-          cloudSyncDeviceFlow: null,
-        }));
-        await ctx.actions.reloadFleetAndHosts();
-        await ctx.actions.hydrateSyncedPreferencesFromCore();
-        notifyToast(formatCloudSyncToast(result));
-        return true;
-      } catch (err) {
-        const status = await orbitIpc.getCloudSyncStatus().catch(() => getState().cloudSyncStatus);
-        setState((s) => ({
-          ...s,
-          cloudSyncBusy: false,
-          cloudSyncStatus: status,
-          cloudSyncError: String(err),
-        }));
-        return false;
-      }
+      return runCloudSyncResultOp(() => orbitIpc.cloudSyncImportDeviceLinkUri(uri.trim()), {
+        abortDeviceFlow: true,
+      });
     },
 
     async enableCloudSyncManualPassphrase(
@@ -1114,20 +1057,13 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         );
         return true;
       } catch (err) {
-        setState((s) => ({
-          ...s,
-          cloudSyncBusy: false,
-          cloudSyncError: String(err),
-        }));
+        setState((s) => ({ ...s, cloudSyncBusy: false, cloudSyncError: String(err) }));
         return false;
       }
     },
 
-
     async unlockCloudSyncWithPassphrase(passphrase: string): Promise<boolean> {
-      setState((s) => ({ ...s, cloudSyncBusy: true, cloudSyncError: null }));
-      try {
-        // Seed current local syncable prefs before first unlock so a brand-new vault captures them
+      return runCloudSyncResultOp(async () => {
         const cur = getState();
         await orbitIpc.seedUiPreferences({
           sidebar_sort_mode: cur.sidebarProjectSort,
@@ -1156,58 +1092,12 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
               ? cur.draftMode
               : undefined,
         });
-        const result = await orbitIpc.cloudSyncUnlockWithPassphrase(passphrase);
-        const status = await orbitIpc.getCloudSyncStatus();
-        setState((s) => ({
-          ...s,
-          cloudSyncBusy: false,
-          cloudSyncStatus: status,
-          cloudSyncLastResult: result,
-          cloudSyncError: null,
-        }));
-        await ctx.actions.reloadFleetAndHosts();
-        await ctx.actions.hydrateSyncedPreferencesFromCore();
-        notifyToast(formatCloudSyncToast(result));
-        return true;
-      } catch (err) {
-        const status = await orbitIpc.getCloudSyncStatus().catch(() => getState().cloudSyncStatus);
-        setState((s) => ({
-          ...s,
-          cloudSyncBusy: false,
-          cloudSyncStatus: status,
-          cloudSyncError: String(err),
-        }));
-        return false;
-      }
+        return orbitIpc.cloudSyncUnlockWithPassphrase(passphrase);
+      });
     },
 
-
     async syncCloudNow(): Promise<boolean> {
-      setState((s) => ({ ...s, cloudSyncBusy: true, cloudSyncError: null }));
-      try {
-        const result = await orbitIpc.cloudSyncNow();
-        const status = await orbitIpc.getCloudSyncStatus();
-        setState((s) => ({
-          ...s,
-          cloudSyncBusy: false,
-          cloudSyncStatus: status,
-          cloudSyncLastResult: result,
-          cloudSyncError: null,
-        }));
-        await ctx.actions.reloadFleetAndHosts();
-        await ctx.actions.hydrateSyncedPreferencesFromCore();
-        notifyToast(formatCloudSyncToast(result));
-        return true;
-      } catch (err) {
-        const status = await orbitIpc.getCloudSyncStatus().catch(() => getState().cloudSyncStatus);
-        setState((s) => ({
-          ...s,
-          cloudSyncBusy: false,
-          cloudSyncStatus: status,
-          cloudSyncError: String(err),
-        }));
-        return false;
-      }
+      return runCloudSyncResultOp(() => orbitIpc.cloudSyncNow());
     },
 
 

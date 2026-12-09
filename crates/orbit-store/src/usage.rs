@@ -181,7 +181,7 @@ impl OrbitStore {
 
     pub fn record_usage_entry(&self, entry: &UsageLedgerEntry) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let estimated_cost_usd = sanitize_non_negative_f64(entry.estimated_cost_usd);
         let cache_savings_usd = sanitize_non_negative_f64(entry.cache_savings_usd);
         tx.execute(
@@ -222,7 +222,7 @@ impl OrbitStore {
         &self,
         since_ms: i64,
     ) -> Result<Vec<UsageLedgerEntry>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, workspace_cwd, provider, account_slot_id, model,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -240,7 +240,7 @@ impl OrbitStore {
         &self,
         agent_id: &str,
     ) -> Result<orbit_protocol::SessionUsage, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         Ok(conn.query_row("SELECT COUNT(*),COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),COALESCE(SUM(cache_read_tokens),0),COALESCE(SUM(cache_write_tokens),0),TOTAL(estimated_cost_usd),TOTAL(cache_savings_usd) FROM usage_ledger WHERE agent_id=?1",[agent_id],|r| Ok(orbit_protocol::SessionUsage{agent_id:agent_id.into(),turns:r.get(0)?,input_tokens:r.get(1)?,output_tokens:r.get(2)?,cache_read_tokens:r.get(3)?,cache_write_tokens:r.get(4)?,estimated_cost_usd:r.get(5)?,cache_savings_usd:r.get(6)?}))?)
     }
 
@@ -248,7 +248,7 @@ impl OrbitStore {
         &self,
         agent_id: &str,
     ) -> Result<Option<UsageLedgerEntry>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id, agent_id, workspace_cwd, provider, account_slot_id, model,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -270,7 +270,7 @@ impl OrbitStore {
             return Ok(());
         }
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut max_ts = 0i64;
         for sample in samples {
             if !sample.used_percent.is_finite() {
@@ -307,7 +307,7 @@ impl OrbitStore {
         &self,
         since_ms: i64,
     ) -> Result<Vec<QuotaSampleRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT provider, account_slot_id, window_label, used_percent, resets_at_ms, sampled_at_ms
              FROM quota_samples
@@ -353,7 +353,7 @@ impl OrbitStore {
         &self,
         agent_id: &str,
     ) -> Result<Option<AgentContextTelemetry>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT prompt_tokens, context_window_tokens, recorded_at_ms
              FROM agent_context_telemetry

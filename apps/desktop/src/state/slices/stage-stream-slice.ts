@@ -44,6 +44,8 @@ import {
   type ReasoningEffort,
   type SessionMode,
   type SlashDirective,
+  type StageTurnView,
+  type TimelineItemView,
   orbitIpc,
   resolvePromptDispatchMode,
 } from "@/lib/orbit-ipc";
@@ -68,6 +70,7 @@ import {
   composerScopeKey,
   isLikelyTextFile,
   isOfflineUploadError,
+  prependUniqueBy,
   resolveAvailableDraftProvider,
   slugifyPrefixedBranch,
   syncStageRunningSubagentMeta,
@@ -84,6 +87,52 @@ import type {
   QueuedPromptItem,
   WindowedAgentStageView,
 } from "../store-types";
+
+function collectSettledFileMutatingStepKeys(
+  turn: StageTurnView | undefined,
+): Set<string> {
+  const keys = new Set<string>();
+  if (!turn) return keys;
+  const visitItem = (item: TimelineItemView) => {
+    if (item.item_type !== "tool_call") return;
+    if (item.status !== "completed" && item.status !== "failed") return;
+    const kind = item.detail.kind;
+    if (kind === "file_edit" || kind === "shell") {
+      keys.add(`${item.call_id}:${item.seq}`);
+    }
+  };
+  for (const item of turn.folded_steps) visitItem(item);
+  for (const seg of turn.live_segments) {
+    if (seg.kind === "step_group") {
+      for (const item of seg.items) visitItem(item);
+    }
+  }
+  return keys;
+}
+
+function deltaHasSettledFileMutatingStep(
+  prevTurns: readonly StageTurnView[] | undefined,
+  changedTurns: readonly StageTurnView[],
+): boolean {
+  if (changedTurns.length === 0) return false;
+  const prevByKey = new Map<string, StageTurnView>();
+  if (prevTurns) {
+    for (const t of prevTurns) prevByKey.set(t.key, t);
+  }
+  for (const nextTurn of changedTurns) {
+    const prevTurn = prevByKey.get(nextTurn.key);
+    if (nextTurn.turn_diffs.length > (prevTurn?.turn_diffs.length ?? 0)) {
+      return true;
+    }
+    const nextMutating = collectSettledFileMutatingStepKeys(nextTurn);
+    if (nextMutating.size === 0) continue;
+    const prevMutating = collectSettledFileMutatingStepKeys(prevTurn);
+    for (const k of nextMutating) {
+      if (!prevMutating.has(k)) return true;
+    }
+  }
+  return false;
+}
 
 export function createStageStreamSlice(ctx: OrbitStoreContext) {
   const {
@@ -183,55 +232,78 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     void orbitIpc.syncComposerDraft(hostId, agentId, text, null, immediate);
   }
 
+  function clearScopeDraft(scopeKey: string, clearDirective = false): void {
+    setState((s) => ({
+      ...s,
+      composerDrafts: { ...s.composerDrafts, [scopeKey]: "" },
+      ...(clearDirective ? { slashDirectives: { ...s.slashDirectives, [scopeKey]: null } } : {}),
+    }));
+    draftPersistence.flushNow();
+    publishComposerDraftForScope(scopeKey, "", true);
+  }
+
+  function stripPendingPreviewUrls(
+    contexts: readonly ContextMentionItem[],
+    pendingRevokeUrls: ReadonlySet<string>,
+  ): ContextMentionItem[] {
+    return contexts.map((ctx) => {
+      if (ctx.kind === "file" && ctx.previewUrl && pendingRevokeUrls.has(ctx.previewUrl)) {
+        return { ...ctx, previewUrl: undefined };
+      }
+      if (ctx.kind === "image" && ctx.previewUrl && pendingRevokeUrls.has(ctx.previewUrl)) {
+        return { ...ctx, previewUrl: "" };
+      }
+      return ctx;
+    });
+  }
+
   function restoreComposerDraftSnapshot(
     scopeKey: string,
     snapshot: ComposerDraftSnapshot,
   ): void {
     let restoredText = "";
     setState((s) => {
-      const currentDraft = s.composerDrafts[scopeKey] ?? "";
-      const mergedDraft = mergeRestoredDraftText(snapshot.draft, currentDraft);
+      const mergedDraft = mergeRestoredDraftText(snapshot.draft, s.composerDrafts[scopeKey] ?? "");
       restoredText = mergedDraft;
-
-      const currentDirective = s.slashDirectives[scopeKey] ?? null;
-      const mergedDirective = currentDirective ?? snapshot.slashDirective;
-
-      const currentInline = s.inlineMentions[scopeKey] ?? [];
-      const seenInlineTokens = new Set(currentInline.map((m) => m.token));
-      const mergedInline = [
-        ...snapshot.inlineMentions.filter((m) => !seenInlineTokens.has(m.token)),
-        ...currentInline,
-      ];
-
-      const currentContexts = s.contextItems[scopeKey] ?? [];
-      const seenContextIds = new Set(currentContexts.map((c) => c.id));
-      const mergedContexts = [
-        ...snapshot.contextItems.filter((c) => !seenContextIds.has(c.id)),
-        ...currentContexts,
-      ];
-
-      const currentPastes = s.pastedAttachments[scopeKey] ?? [];
-      const seenPasteIds = new Set(currentPastes.map((p) => p.id));
-      const mergedPastes = [
-        ...snapshot.pastedAttachments.filter((p) => !seenPasteIds.has(p.id)),
-        ...currentPastes,
-      ];
-
-      const currentQuotes = s.diffQuotes[scopeKey] ?? [];
-      const seenQuoteIds = new Set(currentQuotes.map((q) => q.id));
-      const mergedQuotes = [
-        ...snapshot.diffQuotes.filter((q) => !seenQuoteIds.has(q.id)),
-        ...currentQuotes,
-      ];
-
       return {
         ...s,
         composerDrafts: { ...s.composerDrafts, [scopeKey]: mergedDraft },
-        slashDirectives: { ...s.slashDirectives, [scopeKey]: mergedDirective },
-        inlineMentions: { ...s.inlineMentions, [scopeKey]: mergedInline },
-        contextItems: { ...s.contextItems, [scopeKey]: mergedContexts },
-        pastedAttachments: { ...s.pastedAttachments, [scopeKey]: mergedPastes },
-        diffQuotes: { ...s.diffQuotes, [scopeKey]: mergedQuotes },
+        slashDirectives: {
+          ...s.slashDirectives,
+          [scopeKey]: s.slashDirectives[scopeKey] ?? snapshot.slashDirective,
+        },
+        inlineMentions: {
+          ...s.inlineMentions,
+          [scopeKey]: prependUniqueBy(
+            snapshot.inlineMentions,
+            s.inlineMentions[scopeKey] ?? [],
+            (m) => m.token,
+          ),
+        },
+        contextItems: {
+          ...s.contextItems,
+          [scopeKey]: prependUniqueBy(
+            snapshot.contextItems,
+            s.contextItems[scopeKey] ?? [],
+            (c) => c.id,
+          ),
+        },
+        pastedAttachments: {
+          ...s.pastedAttachments,
+          [scopeKey]: prependUniqueBy(
+            snapshot.pastedAttachments,
+            s.pastedAttachments[scopeKey] ?? [],
+            (p) => p.id,
+          ),
+        },
+        diffQuotes: {
+          ...s.diffQuotes,
+          [scopeKey]: prependUniqueBy(
+            snapshot.diffQuotes,
+            s.diffQuotes[scopeKey] ?? [],
+            (q) => q.id,
+          ),
+        },
       };
     });
     draftPersistence.flushNow();
@@ -498,6 +570,27 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             }
             if (latestSeqToMark !== null) {
               markThreadSeenInCore(hostId, agentId, latestSeqToMark);
+            }
+            if (
+              !isReset &&
+              delta.changed_turns.length > 0 &&
+              deltaHasSettledFileMutatingStep(existing?.turns, delta.changed_turns)
+            ) {
+              const postSnap = getState();
+              if (
+                !postSnap.isDraftNewSession &&
+                postSnap.selectedHostId === hostId &&
+                postSnap.selectedAgentId === agentId
+              ) {
+                const targetCwd = delta.agent?.cwd || postSnap.selectedWorkspaceCwd;
+                if (targetCwd) {
+                  ctx.scheduleAutoRefreshGit(hostId, targetCwd, {
+                    delayMs: 900,
+                    minIntervalMs: 3000,
+                    reason: "stream",
+                  });
+                }
+              }
             }
           }
 
@@ -1738,97 +1831,61 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         /^\/[a-z0-9_-]+$/i.test(rawDraft)
       ) {
         const standaloneCmd = rawDraft.toLowerCase();
-        const clearBareCommand = () => {
-          setState((s) => ({
-            ...s,
-            composerDrafts: { ...s.composerDrafts, [submitTarget.scopeKey]: "" },
-          }));
-          draftPersistence.flushNow();
-          publishComposerDraftForScope(submitTarget.scopeKey, "", true);
+        const modeMap: Record<string, SessionMode> = {
+          "/ask": "default",
+          "/supervised": "default",
+          "/auto": "auto",
+          "/edits": "accept_edits",
+          "/full": "full_access",
         };
-        const applyImmediateMode = async (nextMode: SessionMode) => {
-          clearBareCommand();
+        const immediateMode = modeMap[standaloneCmd];
+        if (immediateMode) {
+          clearScopeDraft(submitTarget.scopeKey);
+          const toast = translateGlobal("composer.modeSwitchedToast", {
+            mode: modeLabel(immediateMode, translateGlobal),
+          });
           if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
-            ctx.actions.setDraftConfig({ mode: nextMode });
-            notifyToast(
-              translateGlobal("composer.modeSwitchedToast", {
-                mode: modeLabel(nextMode, translateGlobal),
-              }),
-            );
+            ctx.actions.setDraftConfig({ mode: immediateMode });
+            notifyToast(toast);
           } else {
             try {
-              await orbitIpc.setSessionMode(submitTarget.hostId, submitTarget.agentId, nextMode);
-              notifyToast(
-                translateGlobal("composer.modeSwitchedToast", {
-                  mode: modeLabel(nextMode, translateGlobal),
-                }),
-              );
+              await orbitIpc.setSessionMode(submitTarget.hostId, submitTarget.agentId, immediateMode);
+              notifyToast(toast);
             } catch (err) {
               notifyToast(translateGlobal("composer.modeSwitchFailed", { error: String(err) }));
             }
           }
+          return;
+        }
+        const uiActions: Record<string, () => void> = {
+          "/diff": () => ctx.actions.toggleReviewTab(),
+          "/files": () => ctx.actions.openFilesExplorerTab(),
+          "/browser": () => ctx.actions.openBrowserTab(),
+          "/terminal": () => ctx.actions.toggleTerminalTab(),
+          "/new": () => ctx.actions.startNewThreadDraft(),
+          "/settings": () => ctx.actions.openSettings(),
         };
-        if (standaloneCmd === "/ask" || standaloneCmd === "/supervised") {
-          await applyImmediateMode("default");
+        if (uiActions[standaloneCmd]) {
+          clearScopeDraft(submitTarget.scopeKey);
+          uiActions[standaloneCmd]();
           return;
         }
-        if (standaloneCmd === "/auto") {
-          await applyImmediateMode("auto");
-          return;
-        }
-        if (standaloneCmd === "/edits") {
-          await applyImmediateMode("accept_edits");
-          return;
-        }
-        if (standaloneCmd === "/full") {
-          await applyImmediateMode("full_access");
-          return;
-        }
-        if (standaloneCmd === "/diff") {
-          clearBareCommand();
-          ctx.actions.toggleReviewTab();
-          return;
-        }
-        if (standaloneCmd === "/files") {
-          clearBareCommand();
-          ctx.actions.openFilesExplorerTab();
-          return;
-        }
-        if (standaloneCmd === "/browser") {
-          clearBareCommand();
-          ctx.actions.openBrowserTab();
-          return;
-        }
-        if (standaloneCmd === "/terminal") {
-          clearBareCommand();
-          ctx.actions.toggleTerminalTab();
-          return;
-        }
-        if (standaloneCmd === "/new") {
-          clearBareCommand();
-          ctx.actions.startNewThreadDraft();
-          return;
-        }
-        if (standaloneCmd === "/settings") {
-          clearBareCommand();
-          ctx.actions.openSettings();
-          return;
-        }
-        if (standaloneCmd === "/export") {
+        if (standaloneCmd === "/export" || standaloneCmd === "/copy") {
           if (!submitTarget.isDraftNewSession && submitTarget.agentId) {
-            clearBareCommand();
-            ctx.actions.openExportDialog(submitTarget.hostId, submitTarget.agentId);
+            clearScopeDraft(submitTarget.scopeKey);
+            if (standaloneCmd === "/export") {
+              ctx.actions.openExportDialog(submitTarget.hostId, submitTarget.agentId);
+            } else {
+              void ctx.actions.openCopyCodeBlocksModal(submitTarget.hostId, submitTarget.agentId);
+            }
           } else {
-            notifyToast(translateGlobal("composer.toastSessionRequiredExport"));
-          }
-          return;
-        }
-        if (standaloneCmd === "/copy") {
-          if (!submitTarget.isDraftNewSession && submitTarget.agentId) {
-            clearBareCommand();
-            void ctx.actions.openCopyCodeBlocksModal(submitTarget.hostId, submitTarget.agentId);
-          } else {
-            notifyToast(translateGlobal("composer.toastSessionRequiredCopy"));
+            notifyToast(
+              translateGlobal(
+                standaloneCmd === "/export"
+                  ? "composer.toastSessionRequiredExport"
+                  : "composer.toastSessionRequiredCopy",
+              ),
+            );
           }
           return;
         }
@@ -2185,18 +2242,18 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       );
       const nonSkillContexts = mergedContexts.filter((c) => c.kind !== "skill");
 
+      const isStillOnSubmitOrigin = () =>
+        getState().selectedHostId === submitTarget.hostId &&
+        (getState().isDraftNewSession || !getState().selectedAgentId) ===
+          submitTarget.isDraftNewSession &&
+        (submitTarget.isDraftNewSession || getState().selectedAgentId === submitTarget.agentId);
+
       if (composed.is_fork) {
         if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
           notifyToast(translateGlobal("composer.toastSessionRequiredFork"));
           return;
         }
-        setState((s) => ({
-          ...s,
-          composerDrafts: { ...s.composerDrafts, [submitTarget.scopeKey]: "" },
-          slashDirectives: { ...s.slashDirectives, [submitTarget.scopeKey]: null },
-        }));
-        draftPersistence.flushNow();
-        publishComposerDraftForScope(submitTarget.scopeKey, "", true);
+        clearScopeDraft(submitTarget.scopeKey, true);
         void ctx.actions.forkAgent({
           hostId: submitTarget.hostId,
           sourceAgentId: submitTarget.agentId,
@@ -2208,37 +2265,14 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       }
 
       if (composed.fast_mode_action) {
-        setState((s) => ({
-          ...s,
-          composerDrafts: { ...s.composerDrafts, [submitTarget.scopeKey]: "" },
-          slashDirectives: { ...s.slashDirectives, [submitTarget.scopeKey]: null },
-        }));
-        draftPersistence.flushNow();
-        publishComposerDraftForScope(submitTarget.scopeKey, "", true);
-        const stillOnOrigin =
-          getState().selectedHostId === submitTarget.hostId &&
-          (getState().isDraftNewSession || !getState().selectedAgentId) === submitTarget.isDraftNewSession &&
-          (submitTarget.isDraftNewSession || getState().selectedAgentId === submitTarget.agentId);
-        if (stillOnOrigin) {
-          ctx.actions.toggleActiveFastMode(composed.fast_mode_action);
-        }
+        clearScopeDraft(submitTarget.scopeKey, true);
+        if (isStillOnSubmitOrigin()) ctx.actions.toggleActiveFastMode(composed.fast_mode_action);
         return;
       }
 
       if (composed.is_btw) {
-        setState((s) => ({
-          ...s,
-          composerDrafts: { ...s.composerDrafts, [submitTarget.scopeKey]: "" },
-        }));
-        draftPersistence.flushNow();
-        publishComposerDraftForScope(submitTarget.scopeKey, "", true);
-        const stillOnOrigin =
-          getState().selectedHostId === submitTarget.hostId &&
-          (getState().isDraftNewSession || !getState().selectedAgentId) === submitTarget.isDraftNewSession &&
-          (submitTarget.isDraftNewSession || getState().selectedAgentId === submitTarget.agentId);
-        if (stillOnOrigin) {
-          ctx.actions.openSideQuestionTab({ source: "auto" });
-        }
+        clearScopeDraft(submitTarget.scopeKey);
+        if (isStillOnSubmitOrigin()) ctx.actions.openSideQuestionTab({ source: "auto" });
         if (composed.btw_question) {
           void ctx.actions.submitSideQuestion(composed.btw_question, {
             hostId: submitTarget.hostId,
@@ -2261,13 +2295,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         }
         const prevCompactDraft = getState().composerDrafts[submitTarget.scopeKey] ?? "";
         const prevCompactDirective = getState().slashDirectives[submitTarget.scopeKey] ?? null;
-        setState((s) => ({
-          ...s,
-          composerDrafts: { ...s.composerDrafts, [submitTarget.scopeKey]: "" },
-          slashDirectives: { ...s.slashDirectives, [submitTarget.scopeKey]: null },
-        }));
-        draftPersistence.flushNow();
-        publishComposerDraftForScope(submitTarget.scopeKey, "", true);
+        clearScopeDraft(submitTarget.scopeKey, true);
         try {
           const detail = getState().hostDetails[submitTarget.hostId];
           const activeAgent = detail?.agents.find((a) => a.agent_id === submitTarget.agentId);
@@ -2743,15 +2771,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             });
             commitSubmissionSuccess();
           } else if (dispatchMode === "enqueue_server") {
-            const queuedContexts: ContextMentionItem[] = mergedContexts.map((ctx) => {
-              if (ctx.kind === "file" && ctx.previewUrl && pendingRevokeUrls.has(ctx.previewUrl)) {
-                return { ...ctx, previewUrl: undefined };
-              }
-              if (ctx.kind === "image" && ctx.previewUrl && pendingRevokeUrls.has(ctx.previewUrl)) {
-                return { ...ctx, previewUrl: "" };
-              }
-              return ctx;
-            });
+            const queuedContexts = stripPendingPreviewUrls(mergedContexts, pendingRevokeUrls);
             const queueId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
             rememberLocalQueuedDraftExtras(queueId, {
               slashDirective: effectiveDirective,
@@ -2771,22 +2791,13 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             }
             commitSubmissionSuccess();
           } else {
-            const queuedContexts: ContextMentionItem[] = mergedContexts.map((ctx) => {
-              if (ctx.kind === "file" && ctx.previewUrl && pendingRevokeUrls.has(ctx.previewUrl)) {
-                return { ...ctx, previewUrl: undefined };
-              }
-              if (ctx.kind === "image" && ctx.previewUrl && pendingRevokeUrls.has(ctx.previewUrl)) {
-                return { ...ctx, previewUrl: "" };
-              }
-              return ctx;
-            });
             const queuedItem: QueuedPromptItem = {
               id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               wirePrompt: assembledWirePrompt,
               displayText: cleanUserText,
               badges,
               slashDirective: effectiveDirective,
-              contexts: queuedContexts,
+              contexts: stripPendingPreviewUrls(mergedContexts, pendingRevokeUrls),
               pastes,
               quotes,
             };
@@ -2856,6 +2867,49 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       const hostId = getState().selectedHostId;
       const agentId = getState().selectedAgentId;
       const detail = hostId ? getState().hostDetails[hostId] : undefined;
+
+      const appendToDraft = (opts: {
+        displayText: string;
+        slashDirective?: SlashDirective | null;
+        contexts: ContextMentionItem[];
+        pastes: PastedAttachment[];
+        quotes: DiffQuoteSnippet[];
+        nextLocalQueue?: QueuedPromptItem[];
+      }) => {
+        setState((s) => ({
+          ...s,
+          composerDrafts: {
+            ...s.composerDrafts,
+            [key]:
+              s.composerDrafts[key] && opts.displayText
+                ? `${s.composerDrafts[key]}\n${opts.displayText}`
+                : opts.displayText || s.composerDrafts[key] || "",
+          },
+          slashDirectives: {
+            ...s.slashDirectives,
+            [key]: opts.slashDirective ?? s.slashDirectives[key] ?? null,
+          },
+          contextItems: {
+            ...s.contextItems,
+            [key]: [...(s.contextItems[key] ?? []), ...opts.contexts],
+          },
+          pastedAttachments: {
+            ...s.pastedAttachments,
+            [key]: [...(s.pastedAttachments[key] ?? []), ...opts.pastes],
+          },
+          diffQuotes: {
+            ...s.diffQuotes,
+            [key]: [...(s.diffQuotes[key] ?? []), ...opts.quotes],
+          },
+          ...(opts.nextLocalQueue
+            ? { queuedPrompts: { ...s.queuedPrompts, [key]: opts.nextLocalQueue } }
+            : {}),
+        }));
+        publishComposerDraftForScope(key, getState().composerDrafts[key] ?? "", true);
+        ctx.actions.refreshSidebarView();
+        if (composerScopeKey(getState()) === key) ctx.actions.focusComposer();
+      };
+
       if (hostId && agentId && detail?.host.supports_server_queue && queueId) {
         const activeAgent = detail.agents.find((a) => a.agent_id === agentId);
         const serverTarget = activeAgent?.queued_prompts?.find((q) => q.queue_id === queueId);
@@ -2883,76 +2937,27 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               path: b.path as string,
               filename: b.label,
             }));
-        setState((s) => ({
-          ...s,
-          composerDrafts: {
-            ...s.composerDrafts,
-            [key]:
-              s.composerDrafts[key] && serverTarget.display_text
-                ? `${s.composerDrafts[key]}\n${serverTarget.display_text}`
-                : serverTarget.display_text || s.composerDrafts[key] || "",
-          },
-          slashDirectives: {
-            ...s.slashDirectives,
-            [key]: extras?.slashDirective ?? s.slashDirectives[key] ?? null,
-          },
-          contextItems: {
-            ...s.contextItems,
-            [key]: [...(s.contextItems[key] ?? []), ...restoredContexts],
-          },
-          pastedAttachments: {
-            ...s.pastedAttachments,
-            [key]: [...(s.pastedAttachments[key] ?? []), ...(extras?.pastes ?? [])],
-          },
-          diffQuotes: {
-            ...s.diffQuotes,
-            [key]: [...(s.diffQuotes[key] ?? []), ...(extras?.quotes ?? [])],
-          },
-        }));
-        publishComposerDraftForScope(key, getState().composerDrafts[key] ?? "", true);
-        ctx.actions.refreshSidebarView();
-        if (composerScopeKey(getState()) === key) {
-          ctx.actions.focusComposer();
-        }
+        appendToDraft({
+          displayText: serverTarget.display_text,
+          slashDirective: extras?.slashDirective,
+          contexts: restoredContexts,
+          pastes: extras?.pastes ?? [],
+          quotes: extras?.quotes ?? [],
+        });
         return;
       }
 
       const list = getState().queuedPrompts[key] ?? [];
       const target = list[index];
       if (!target) return;
-      setState((s) => ({
-        ...s,
-        composerDrafts: {
-          ...s.composerDrafts,
-          [key]:
-            s.composerDrafts[key] && target.displayText
-              ? `${s.composerDrafts[key]}\n${target.displayText}`
-              : target.displayText || s.composerDrafts[key] || "",
-        },
-        slashDirectives: {
-          ...s.slashDirectives,
-          [key]: target.slashDirective ?? s.slashDirectives[key] ?? null,
-        },
-        contextItems: {
-          ...s.contextItems,
-          [key]: [...(s.contextItems[key] ?? []), ...target.contexts],
-        },
-        pastedAttachments: {
-          ...s.pastedAttachments,
-          [key]: [...(s.pastedAttachments[key] ?? []), ...target.pastes],
-        },
-        diffQuotes: {
-          ...s.diffQuotes,
-          [key]: [...(s.diffQuotes[key] ?? []), ...target.quotes],
-        },
-        queuedPrompts: {
-          ...s.queuedPrompts,
-          [key]: list.filter((_, idx) => idx !== index),
-        },
-      }));
-      publishComposerDraftForScope(key, getState().composerDrafts[key] ?? "", true);
-      ctx.actions.refreshSidebarView();
-      ctx.actions.focusComposer();
+      appendToDraft({
+        displayText: target.displayText,
+        slashDirective: target.slashDirective,
+        contexts: target.contexts,
+        pastes: target.pastes,
+        quotes: target.quotes,
+        nextLocalQueue: list.filter((_, idx) => idx !== index),
+      });
     },
 
 

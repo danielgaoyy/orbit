@@ -39,11 +39,7 @@ import {
   StageRailHeader,
   StageRailScrollBody,
 } from "@/components/ui/stage-rail-primitives";
-import {
-  cancelHoverPrefetch,
-  scheduleHoverPrefetch,
-  shouldPrefetchOnPointerDown,
-} from "@/lib/file-prefetch";
+import { cancelHoverPrefetch, makePrefetchTriggerProps } from "@/lib/file-prefetch";
 import { useI18n } from "@/lib/i18n";
 import { useActionShortcutDisplay } from "@/lib/keybindings";
 import {
@@ -257,13 +253,21 @@ const StageOverviewBody = memo(function StageOverviewBody({
 
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({});
   const [stoppingBg, setStoppingBg] = useState(false);
-  const [showAllPrs, setShowAllPrs] = useState(false);
-  const [showAllSubagents, setShowAllSubagents] = useState(false);
-  const [showAllSideQuestions, setShowAllSideQuestions] = useState(false);
-  const [showAllTasks, setShowAllTasks] = useState(false);
-  const [showAllArtifacts, setShowAllArtifacts] = useState(false);
-  const [showAllLinks, setShowAllLinks] = useState(false);
-  const [showAllTouchedFiles, setShowAllTouchedFiles] = useState(false);
+  const [expandedLists, setExpandedLists] = useState<Record<string, boolean>>({});
+  const paginate = <T,>(key: string, items: readonly T[], limit: number) => {
+    const expanded = Boolean(expandedLists[key]);
+    const visible = expanded ? items : items.slice(0, limit);
+    const hiddenCount = Math.max(0, items.length - visible.length);
+    const footer =
+      items.length > limit ? (
+        <OverviewExpandFooter
+          expanded={expanded}
+          hiddenCount={hiddenCount}
+          onToggle={() => setExpandedLists((prev) => ({ ...prev, [key]: !prev[key] }))}
+        />
+      ) : undefined;
+    return { visible, footer };
+  };
 
   const workspaceArtifacts = useMemo(
     () => selectWorkspaceArtifactsList(hostArtifacts, resolvedWorkspaceId, agentId),
@@ -310,10 +314,7 @@ const StageOverviewBody = memo(function StageOverviewBody({
     () => mergeSessionPullRequests(insights.pull_requests, createdPrs),
     [insights.pull_requests, createdPrs],
   );
-  const visiblePrs = showAllPrs
-    ? pullRequests
-    : pullRequests.slice(0, DEFAULT_VISIBLE_LIST_ITEMS);
-  const hiddenPrCount = Math.max(0, pullRequests.length - visiblePrs.length);
+  const prsPage = paginate("prs", pullRequests, DEFAULT_VISIBLE_LIST_ITEMS);
 
   const orderedSideQuestions = useMemo(
     () =>
@@ -326,27 +327,14 @@ const StageOverviewBody = memo(function StageOverviewBody({
     () => orderedSideQuestions.some((q) => q.status === "streaming"),
     [orderedSideQuestions],
   );
-  const visibleSideQuestions = showAllSideQuestions
-    ? orderedSideQuestions
-    : orderedSideQuestions.slice(0, DEFAULT_VISIBLE_LIST_ITEMS);
-  const hiddenSideQuestionCount = Math.max(
-    0,
-    orderedSideQuestions.length - visibleSideQuestions.length,
-  );
-
-  const visibleArtifacts = showAllArtifacts
-    ? workspaceArtifacts
-    : workspaceArtifacts.slice(0, DEFAULT_VISIBLE_LIST_ITEMS);
-  const hiddenArtifactCount = Math.max(0, workspaceArtifacts.length - visibleArtifacts.length);
+  const sideQuestionsPage = paginate("sideQuestions", orderedSideQuestions, DEFAULT_VISIBLE_LIST_ITEMS);
+  const artifactsPage = paginate("artifacts", workspaceArtifacts, DEFAULT_VISIBLE_LIST_ITEMS);
 
   const overviewLinks = useMemo(
     () => buildOverviewLinkItems(insights.detected_local_urls, insights.detected_links),
     [insights.detected_local_urls, insights.detected_links],
   );
-  const visibleLinks = showAllLinks
-    ? overviewLinks
-    : overviewLinks.slice(0, DEFAULT_VISIBLE_LIST_ITEMS);
-  const hiddenLinkCount = Math.max(0, overviewLinks.length - visibleLinks.length);
+  const linksPage = paginate("links", overviewLinks, DEFAULT_VISIBLE_LIST_ITEMS);
 
   const armedTimers = useMemo(
     () =>
@@ -397,13 +385,7 @@ const StageOverviewBody = memo(function StageOverviewBody({
   }, [agentId, runningTaskCount]);
 
   useEffect(() => {
-    setShowAllPrs(false);
-    setShowAllSubagents(false);
-    setShowAllSideQuestions(false);
-    setShowAllTasks(false);
-    setShowAllArtifacts(false);
-    setShowAllLinks(false);
-    setShowAllTouchedFiles(false);
+    setExpandedLists({});
     setExpandedTasks({});
   }, [agentId]);
 
@@ -423,10 +405,7 @@ const StageOverviewBody = memo(function StageOverviewBody({
   const hasArmedTimers = armedTimers.length > 0;
   const defaultVisibleTaskCount =
     runningTaskCount > 0 ? Math.min(Math.max(runningTaskCount, 2), 3) : 2;
-  const visibleTasks = showAllTasks
-    ? orderedTasks
-    : orderedTasks.slice(0, defaultVisibleTaskCount);
-  const hiddenTaskCount = Math.max(0, orderedTasks.length - visibleTasks.length);
+  const tasksPage = paginate("tasks", orderedTasks, defaultVisibleTaskCount);
 
   const settledSubagents = useMemo(
     () =>
@@ -435,11 +414,7 @@ const StageOverviewBody = memo(function StageOverviewBody({
       ),
     [subagentSummary.visible],
   );
-  const defaultVisibleSubagentCount = Math.max(subagentSummary.activeCount, 5);
-  const displayedSubagents = showAllSubagents
-    ? subagentSummary.visible
-    : subagentSummary.visible.slice(0, defaultVisibleSubagentCount);
-  const hiddenSubagentCount = Math.max(0, subagentSummary.visible.length - displayedSubagents.length);
+  const subagentsPage = paginate("subagents", subagentSummary.visible, Math.max(subagentSummary.activeCount, 5));
 
   const formattedTouchedFiles = useMemo(
     () => formatTouchedFilesForOverview(toolSummary.touchedFiles),
@@ -451,10 +426,7 @@ const StageOverviewBody = memo(function StageOverviewBody({
   );
   const hasModifiedFiles = modifiedFiles.length > 0;
   const activeFileList = hasModifiedFiles ? modifiedFiles : readFiles;
-  const visibleTouchedFiles = showAllTouchedFiles
-    ? activeFileList
-    : activeFileList.slice(0, DEFAULT_VISIBLE_TOUCHED_FILES);
-  const hiddenTouchedFileCount = Math.max(0, activeFileList.length - visibleTouchedFiles.length);
+  const touchedFilesPage = paginate("touchedFiles", activeFileList, DEFAULT_VISIBLE_TOUCHED_FILES);
 
   const hasGoalOrTimers = Boolean(activeGoal) || hasArmedTimers;
   const goalSectionLabel =
@@ -608,20 +580,12 @@ const StageOverviewBody = memo(function StageOverviewBody({
                   </button>
                 ) : undefined
               }
-              footer={
-                subagentSummary.visible.length > defaultVisibleSubagentCount ? (
-                  <OverviewExpandFooter
-                    expanded={showAllSubagents}
-                    hiddenCount={hiddenSubagentCount}
-                    onToggle={() => setShowAllSubagents((v) => !v)}
-                  />
-                ) : undefined
-              }
+              footer={subagentsPage.footer}
             >
               <SubagentCrewList
                 hostId={hostId}
                 agentId={agentId}
-                subagents={displayedSubagents}
+                subagents={subagentsPage.visible}
               />
             </OverviewSection>
           )}
@@ -683,18 +647,10 @@ const StageOverviewBody = memo(function StageOverviewBody({
                   </SimpleTooltip>
                 ) : undefined
               }
-              footer={
-                orderedTasks.length > defaultVisibleTaskCount ? (
-                  <OverviewExpandFooter
-                    expanded={showAllTasks}
-                    hiddenCount={hiddenTaskCount}
-                    onToggle={() => setShowAllTasks((v) => !v)}
-                  />
-                ) : undefined
-              }
+              footer={tasksPage.footer}
             >
               <div className="flex flex-col gap-0.5 pb-1">
-                {visibleTasks.map((task) => (
+                {tasksPage.visible.map((task) => (
                   <OverviewBackgroundTaskRow
                     key={task.id}
                     hostId={hostId}
@@ -717,18 +673,10 @@ const StageOverviewBody = memo(function StageOverviewBody({
               label={t("overview.pullRequests")}
               count={pullRequests.length}
               collapsed={collapsedSections.pull_requests}
-              footer={
-                pullRequests.length > DEFAULT_VISIBLE_LIST_ITEMS ? (
-                  <OverviewExpandFooter
-                    expanded={showAllPrs}
-                    hiddenCount={hiddenPrCount}
-                    onToggle={() => setShowAllPrs((v) => !v)}
-                  />
-                ) : undefined
-              }
+              footer={prsPage.footer}
             >
               <div className="flex flex-col gap-0.5 pb-1">
-                {visiblePrs.map((pr) => (
+                {prsPage.visible.map((pr) => (
                   <OverviewPullRequestRow key={pr.url} pr={pr} />
                 ))}
               </div>
@@ -742,18 +690,10 @@ const StageOverviewBody = memo(function StageOverviewBody({
               label={t("overview.artifacts")}
               count={workspaceArtifacts.length}
               collapsed={collapsedSections.artifacts}
-              footer={
-                workspaceArtifacts.length > DEFAULT_VISIBLE_LIST_ITEMS ? (
-                  <OverviewExpandFooter
-                    expanded={showAllArtifacts}
-                    hiddenCount={hiddenArtifactCount}
-                    onToggle={() => setShowAllArtifacts((v) => !v)}
-                  />
-                ) : undefined
-              }
+              footer={artifactsPage.footer}
             >
               <div className="flex flex-col gap-0.5 pb-1">
-                {visibleArtifacts.map((artifact) => (
+                {artifactsPage.visible.map((artifact) => (
                   <OverviewArtifactRow
                     key={artifact.artifact_id}
                     hostId={hostId}
@@ -775,18 +715,10 @@ const StageOverviewBody = memo(function StageOverviewBody({
               label={t("overview.links")}
               count={overviewLinks.length}
               collapsed={collapsedSections.links}
-              footer={
-                overviewLinks.length > DEFAULT_VISIBLE_LIST_ITEMS ? (
-                  <OverviewExpandFooter
-                    expanded={showAllLinks}
-                    hiddenCount={hiddenLinkCount}
-                    onToggle={() => setShowAllLinks((v) => !v)}
-                  />
-                ) : undefined
-              }
+              footer={linksPage.footer}
             >
               <div className="flex flex-col gap-0.5 pb-1">
-                {visibleLinks.map((item) => (
+                {linksPage.visible.map((item) => (
                   <OverviewLinkRow
                     key={`${item.kind}:${item.url}`}
                     item={item}
@@ -811,18 +743,10 @@ const StageOverviewBody = memo(function StageOverviewBody({
               count={orderedSideQuestions.length}
               collapsed={collapsedSections.side_questions}
               isRunning={hasStreamingSideQuestion}
-              footer={
-                orderedSideQuestions.length > DEFAULT_VISIBLE_LIST_ITEMS ? (
-                  <OverviewExpandFooter
-                    expanded={showAllSideQuestions}
-                    hiddenCount={hiddenSideQuestionCount}
-                    onToggle={() => setShowAllSideQuestions((v) => !v)}
-                  />
-                ) : undefined
-              }
+              footer={sideQuestionsPage.footer}
             >
               <div className="flex flex-col gap-0.5 pb-1">
-                {visibleSideQuestions.map((entry) => (
+                {sideQuestionsPage.visible.map((entry) => (
                   <OverviewSideQuestionRow
                     key={entry.id}
                     entry={entry}
@@ -851,18 +775,10 @@ const StageOverviewBody = memo(function StageOverviewBody({
                   />
                 ) : undefined
               }
-              footer={
-                activeFileList.length > DEFAULT_VISIBLE_TOUCHED_FILES ? (
-                  <OverviewExpandFooter
-                    expanded={showAllTouchedFiles}
-                    hiddenCount={hiddenTouchedFileCount}
-                    onToggle={() => setShowAllTouchedFiles((v) => !v)}
-                  />
-                ) : undefined
-              }
+              footer={touchedFilesPage.footer}
             >
               <div className="flex flex-col gap-0.5 pb-1">
-                {visibleTouchedFiles.map(({ file, basename, dirHint }) => {
+                {touchedFilesPage.visible.map(({ file, basename, dirHint }) => {
                   const isModified = file.action === "created" || file.action === "edited";
                   const actionLabel =
                     file.action === "created"
@@ -882,33 +798,11 @@ const StageOverviewBody = memo(function StageOverviewBody({
                             doesTouchedFileMatchOpenPath(activeSideTab.filePath, file, cwd)
                       }
                       title={`${actionLabel} · ${file.display_path}`}
-                      onMouseEnter={
+                      {...makePrefetchTriggerProps(
                         !isModified
-                          ? () =>
-                              scheduleHoverPrefetch(() =>
-                                orbitActions.prefetchWorkspaceFile(file.path, {
-                                  hostId,
-                                  cwd,
-                                  intent: "hover",
-                                }),
-                              )
-                          : undefined
-                      }
-                      onMouseLeave={!isModified ? cancelHoverPrefetch : undefined}
-                      onPointerDown={
-                        !isModified
-                          ? (e) => {
-                              if (shouldPrefetchOnPointerDown(e)) {
-                                cancelHoverPrefetch();
-                                orbitActions.prefetchWorkspaceFile(file.path, {
-                                  hostId,
-                                  cwd,
-                                  intent: "press",
-                                });
-                              }
-                            }
-                          : undefined
-                      }
+                          ? (intent) => orbitActions.prefetchWorkspaceFile(file.path, { hostId, cwd, intent })
+                          : null,
+                      )}
                       onClick={() => {
                         cancelHoverPrefetch();
                         if (isModified) {

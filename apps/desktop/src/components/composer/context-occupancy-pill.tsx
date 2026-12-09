@@ -5,6 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/overlay
 import type { ContextOccupancyBreakdown } from "@/lib/orbit-ipc";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { scheduleIdleTask } from "@/lib/idle-schedule";
 import { cn } from "@/lib/utils";
 
 function formatTokenShort(tokens: number): string {
@@ -218,7 +219,9 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     if (isDraft || !hostId || !agentId) {
       return;
     }
-    void fetchBreakdown(hostId, agentId);
+    return scheduleIdleTask(() => {
+      void fetchBreakdown(hostId, agentId);
+    }, 1200);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDraft, hostId, agentId, fetchBreakdown, clearTimers]);
 

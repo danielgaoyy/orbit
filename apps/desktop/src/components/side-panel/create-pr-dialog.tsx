@@ -16,6 +16,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { orbitIpc, type GitCreatePrResult } from "@/lib/orbit-ipc";
+import { errorMessage as formatError } from "@/lib/utils";
 
 export interface CreatePrDialogProps {
   open: boolean;
@@ -50,9 +51,7 @@ export function CreatePrDialog({
 
   const mountedRef = useRef(true);
   const submitGenRef = useRef(0);
-  const titleIme = useImeCompositionGuard();
-  const bodyIme = useImeCompositionGuard();
-  const baseIme = useImeCompositionGuard();
+  const ime = useImeCompositionGuard();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -97,12 +96,19 @@ export function CreatePrDialog({
       onCreated(result);
     } catch (err) {
       if (!mountedRef.current || submitGenRef.current !== gen) return;
-      const message = err instanceof Error ? err.message : String(err);
-      setErrorMessage(message.trim() || t("common.actionFailed"));
+      setErrorMessage(formatError(err, t("common.actionFailed")));
     } finally {
       if (mountedRef.current && submitGenRef.current === gen) {
         setSubmitting(false);
       }
+    }
+  };
+
+  const submitShortcutKeyDown = (e: React.KeyboardEvent) => {
+    if (ime.shouldIgnoreKeyDown(e)) return;
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      void handleSubmit();
     }
   };
 
@@ -118,13 +124,11 @@ export function CreatePrDialog({
       <DialogContent closeDisabled={submitting} className="max-w-[460px] gap-4 p-5">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-[15px]">
-            <GitPullRequest className="text-muted-foreground h-[15px] w-[15px] shrink-0" />
+            <GitPullRequest className="text-muted-foreground size-[15px] shrink-0" />
             <span>{t("review.createPrModalTitle")}</span>
           </DialogTitle>
           <DialogDescription className="text-[12.5px]">
-            {branch
-              ? t("review.createPrModalDesc", { branch })
-              : t("review.createPrModalDescDetached")}
+            {branch ? t("review.createPrModalDesc", { branch }) : t("review.createPrModalDescDetached")}
           </DialogDescription>
         </DialogHeader>
 
@@ -138,14 +142,8 @@ export function CreatePrDialog({
               disabled={submitting}
               value={title}
               onChange={(e) => setTitle(e.target.value.replace(/[\r\n]+/g, " "))}
-              {...titleIme.compositionProps}
-              onKeyDown={(e) => {
-                if (titleIme.shouldIgnoreKeyDown(e)) return;
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                  e.preventDefault();
-                  void handleSubmit();
-                }
-              }}
+              {...ime.compositionProps}
+              onKeyDown={submitShortcutKeyDown}
               placeholder={t("review.prTitlePlaceholder")}
             />
           </Field>
@@ -158,14 +156,8 @@ export function CreatePrDialog({
               disabled={submitting}
               value={body}
               onChange={(e) => setBody(e.target.value)}
-              {...bodyIme.compositionProps}
-              onKeyDown={(e) => {
-                if (bodyIme.shouldIgnoreKeyDown(e)) return;
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                  e.preventDefault();
-                  void handleSubmit();
-                }
-              }}
+              {...ime.compositionProps}
+              onKeyDown={submitShortcutKeyDown}
               placeholder={t("review.prBodyPlaceholder")}
               className="resize-y leading-relaxed"
             />
@@ -179,14 +171,8 @@ export function CreatePrDialog({
               disabled={submitting}
               value={base}
               onChange={(e) => setBase(e.target.value)}
-              {...baseIme.compositionProps}
-              onKeyDown={(e) => {
-                if (baseIme.shouldIgnoreKeyDown(e)) return;
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                  e.preventDefault();
-                  void handleSubmit();
-                }
-              }}
+              {...ime.compositionProps}
+              onKeyDown={submitShortcutKeyDown}
               placeholder={t("review.prBasePlaceholder")}
               className="h-[30px] font-mono text-[12px]"
             />

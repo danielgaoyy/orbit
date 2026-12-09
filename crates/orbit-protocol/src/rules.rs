@@ -158,7 +158,7 @@ mod tests {
                 total_always_tokens: 120,
                 token_budget_warning: false,
             },
-            WireMessage::UpsertPathRule {
+            WireMessage::UpsertPathRule(Box::new(crate::UpsertPathRuleRequest {
                 request_id: req_id,
                 cwd: "/repo".into(),
                 scope: RuleScope::ProjectCursor,
@@ -169,7 +169,7 @@ mod tests {
                 enabled: true,
                 body: "Keep UI minimal and restrained.".into(),
                 expected_etag: Some("deadbeef".into()),
-            },
+            })),
             WireMessage::DeletePathRule {
                 request_id: req_id,
                 cwd: "/repo".into(),

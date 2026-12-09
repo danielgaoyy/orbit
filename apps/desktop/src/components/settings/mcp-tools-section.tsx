@@ -1,10 +1,24 @@
-import { useMemo, useState } from "react";
-import { HostHooksSection } from "./host-hooks-section";
-import { HostMcpSection } from "./host-mcp-section";
+import { Suspense, lazy, useMemo, useState } from "react";
 import { SettingPageHeader, SettingSelect } from "./settings-primitives";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Segmented, type SegmentedOption } from "@/components/ui/segmented";
 import { useI18n } from "@/lib/i18n";
 import { useSettingsWorkspaces } from "./settings-workspaces";
+
+const HostMcpSection = lazy(() =>
+  import("./host-mcp-section").then((m) => ({ default: m.HostMcpSection })),
+);
+const HostHooksSection = lazy(() =>
+  import("./host-hooks-section").then((m) => ({ default: m.HostHooksSection })),
+);
+
+function ToolsSectionFallback() {
+  return (
+    <div className="flex min-h-[140px] w-full items-center justify-center">
+      <OrbitSpinner size={16} />
+    </div>
+  );
+}
 
 function useScopedWorkspace(hostId: string) {
   const { t } = useI18n();
@@ -62,15 +76,17 @@ export function McpSection({ hostId }: { hostId: string }) {
       />
       {scopeBar}
       <div key={JSON.stringify([hostId, cwd])}>
-        <HostMcpSection
-          hostId={hostId}
-          workspaceCwd={cwd}
-          importProjects={projects}
-          onSelectDestination={(next) => {
-            setPicked(next);
-            setScope("project");
-          }}
-        />
+        <Suspense fallback={<ToolsSectionFallback />}>
+          <HostMcpSection
+            hostId={hostId}
+            workspaceCwd={cwd}
+            importProjects={projects}
+            onSelectDestination={(next) => {
+              setPicked(next);
+              setScope("project");
+            }}
+          />
+        </Suspense>
       </div>
     </div>
   );
@@ -88,7 +104,9 @@ export function HooksSection({ hostId }: { hostId: string }) {
       />
       {scopeBar}
       <div key={JSON.stringify([hostId, cwd])}>
-        <HostHooksSection hostId={hostId} workspaceCwd={cwd} />
+        <Suspense fallback={<ToolsSectionFallback />}>
+          <HostHooksSection hostId={hostId} workspaceCwd={cwd} />
+        </Suspense>
       </div>
     </div>
   );

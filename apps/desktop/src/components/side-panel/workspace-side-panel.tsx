@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import {
   Blocks,
   Columns2,
@@ -12,22 +22,11 @@ import {
   SquareTerminal,
   X,
 } from "lucide-react";
-import { ArtifactsTab } from "@/components/artifacts/artifacts-tab";
-import { resolveSemanticFileIcon } from "@/components/composer/mention-menu";
-import { BrowserTab } from "@/components/side-panel/browser-tab";
-import { FileViewerTab } from "@/components/side-panel/file-viewer-tab";
-import { FilesExplorerTab } from "@/components/side-panel/files-explorer-tab";
-import { PeerSplitTab } from "@/components/side-panel/peer-split-tab";
-import { ReviewTab } from "@/components/side-panel/review-tab";
+import { handleWheelHorizontalScroll } from "@/components/side-panel/side-panel-primitives";
+import { resolveSemanticFileIcon } from "@/lib/semantic-file-icon";
 import { useWorkspaceMotion } from "@/components/layout/workspace-motion";
-import { SideQuestionTab } from "@/components/side-panel/side-question-tab";
-import { SubagentTab } from "@/components/side-panel/subagent-tab";
-import { TerminalTab } from "@/components/side-panel/terminal-tab";
-import { WorkspaceBoardTab } from "@/components/side-panel/workspace-board-tab";
-import { SidePanelLaunchpad } from "@/components/side-panel/side-panel-launchpad";
-import { WorkspacePluginsPopover } from "@/components/side-panel/workspace-plugins-popover";
-import { WorkspaceScriptsPopover } from "@/components/side-panel/scripts-panel";
 import { DragShield } from "@/components/ui/drag-feedback";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { SimpleTooltip } from "@/components/ui/overlays";
 import { PanelErrorBoundary } from "@/components/ui/panel-error-boundary";
 import { ResizeSash } from "@/components/ui/resize-sash";
@@ -54,7 +53,67 @@ import {
   sidePanelTabScopeKey,
   useOrbitSelector,
 } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
+
+const ArtifactsTab = lazy(() =>
+  import("@/components/artifacts/artifacts-tab").then((m) => ({ default: m.ArtifactsTab })),
+);
+const BrowserTab = lazy(() =>
+  import("@/components/side-panel/browser-tab").then((m) => ({ default: m.BrowserTab })),
+);
+const FileViewerTab = lazy(() =>
+  import("@/components/side-panel/file-viewer-tab").then((m) => ({ default: m.FileViewerTab })),
+);
+const FilesExplorerTab = lazy(() =>
+  import("@/components/side-panel/files-explorer-tab").then((m) => ({
+    default: m.FilesExplorerTab,
+  })),
+);
+const PeerSplitTab = lazy(() =>
+  import("@/components/side-panel/peer-split-tab").then((m) => ({ default: m.PeerSplitTab })),
+);
+const ReviewTab = lazy(() =>
+  import("@/components/side-panel/review-tab").then((m) => ({ default: m.ReviewTab })),
+);
+const SideQuestionTab = lazy(() =>
+  import("@/components/side-panel/side-question-tab").then((m) => ({
+    default: m.SideQuestionTab,
+  })),
+);
+const SubagentTab = lazy(() =>
+  import("@/components/side-panel/subagent-tab").then((m) => ({ default: m.SubagentTab })),
+);
+const TerminalTab = lazy(() =>
+  import("@/components/side-panel/terminal-tab").then((m) => ({ default: m.TerminalTab })),
+);
+const WorkspaceBoardTab = lazy(() =>
+  import("@/components/side-panel/workspace-board-tab").then((m) => ({
+    default: m.WorkspaceBoardTab,
+  })),
+);
+const SidePanelLaunchpad = lazy(() =>
+  import("@/components/side-panel/side-panel-launchpad").then((m) => ({
+    default: m.SidePanelLaunchpad,
+  })),
+);
+const WorkspacePluginsPopover = lazy(() =>
+  import("@/components/side-panel/workspace-plugins-popover").then((m) => ({
+    default: m.WorkspacePluginsPopover,
+  })),
+);
+const WorkspaceScriptsPopover = lazy(() =>
+  import("@/components/side-panel/scripts-panel").then((m) => ({
+    default: m.WorkspaceScriptsPopover,
+  })),
+);
+
+function SidePanelChunkFallback() {
+  return (
+    <div className="flex h-full min-h-[120px] w-full flex-1 items-center justify-center">
+      <OrbitSpinner size={16} />
+    </div>
+  );
+}
 
 const EMPTY_INSIGHT_SUBAGENTS: readonly SessionSubagentEntryView[] = [];
 const EMPTY_HOST_DETAILS: Record<string, HostDetailView> = {};
@@ -165,149 +224,123 @@ const SubagentSidePanelTabAvatar = memo(function SubagentSidePanelTabAvatar({
   );
 });
 
+const TAB_ICON_CLASS = "size-[13.5px] shrink-0 stroke-[1.75]";
+
+const STATIC_TAB_ICONS: Partial<Record<SidePanelTab["kind"], typeof FileDiff>> = {
+  review: FileDiff,
+  files: File,
+  terminal: SquareTerminal,
+  browser: Globe,
+  side_question: MessageCircleQuestion,
+  board: FileText,
+  peer: Columns2,
+  artifacts: Blocks,
+};
+
 function SidePanelTabIcon({ tab }: { tab: SidePanelTab }) {
-  switch (tab.kind) {
-    case "review":
-      return <FileDiff className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
-    case "files":
-      return <File className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
-    case "file": {
-      const Icon = tab.filePath ? resolveSemanticFileIcon(tab.filePath) : FileCode2;
-      return <Icon className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
-    }
-    case "terminal":
-      return <SquareTerminal className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
-    case "browser":
-      return <Globe className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
-    case "side_question":
-      return <MessageCircleQuestion className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
-    case "subagent":
-      return <SubagentSidePanelTabAvatar tab={tab} />;
-    case "board":
-      return <FileText className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
-    case "peer":
-      return <Columns2 className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
-    case "artifacts":
-      return <Blocks className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />;
+  if (tab.kind === "subagent") return <SubagentSidePanelTabAvatar tab={tab} />;
+  if (tab.kind === "file") {
+    const Icon = tab.filePath ? resolveSemanticFileIcon(tab.filePath) : FileCode2;
+    return <Icon className={TAB_ICON_CLASS} />;
   }
+  const Icon = STATIC_TAB_ICONS[tab.kind] ?? File;
+  return <Icon className={TAB_ICON_CLASS} />;
 }
 
-function resolveSidePanelTabTitle(
-  tab: SidePanelTab,
-  t: (key: MessageKey) => string,
-): string {
-  switch (tab.kind) {
-    case "review":
-      return tab.title === "Review" ? t("sidePanel.actionReview") : tab.title;
-    case "files":
-      return tab.title === "Files" ? t("composer.files") : tab.title;
-    case "artifacts":
-      return tab.title === "Artifacts" ? t("sidePanel.actionArtifacts") : tab.title;
-    case "terminal":
-      return tab.title === "Terminal" ? t("sidePanel.actionTerminal") : tab.title;
-    case "browser":
-      return tab.title === "Browser" ? t("sidePanel.actionBrowser") : tab.title;
-    case "side_question":
-      return tab.title === "Side Question" ? t("sidePanel.actionSideQuestion") : tab.title;
-    default:
-      return tab.title;
-  }
+const DEFAULT_TAB_TITLES: Partial<Record<SidePanelTab["kind"], [string, MessageKey]>> = {
+  review: ["Review", "sidePanel.actionReview"],
+  files: ["Files", "composer.files"],
+  artifacts: ["Artifacts", "sidePanel.actionArtifacts"],
+  terminal: ["Terminal", "sidePanel.actionTerminal"],
+  browser: ["Browser", "sidePanel.actionBrowser"],
+  side_question: ["Side Question", "sidePanel.actionSideQuestion"],
+};
+
+function resolveSidePanelTabTitle(tab: SidePanelTab, t: (key: MessageKey) => string): string {
+  const entry = DEFAULT_TAB_TITLES[tab.kind];
+  return entry && tab.title === entry[0] ? t(entry[1]) : tab.title;
 }
 
 function renderTransientTabBody(
   tab: SidePanelTab,
+  selectedHostId: string,
   scopeResetPrefix: string,
   paneStyle: CSSProperties | undefined,
   paneClassName: string,
 ) {
+  const scopeTabKey = `${scopeResetPrefix}:${tab.id}`;
+  let divKey = tab.id;
+  let resetKey = scopeTabKey;
+  let panelName = "";
+  let keyBoundary = true;
+  let body: React.ReactNode = null;
+
   switch (tab.kind) {
+    case "review":
+      divKey = `${scopeResetPrefix}:${tab.hostId ?? selectedHostId}:${tab.cwd ?? ""}:${tab.id}`;
+      resetKey = `${scopeResetPrefix}:${tab.hostId ?? selectedHostId}:${tab.cwd ?? ""}`;
+      panelName = "Review";
+      keyBoundary = false;
+      body = <ReviewTab tab={tab} selectedHostId={tab.hostId ?? selectedHostId} visible />;
+      break;
+    case "board":
+      divKey = scopeTabKey;
+      panelName = "Workspace Notes";
+      keyBoundary = false;
+      body = <WorkspaceBoardTab tab={tab} visible />;
+      break;
     case "files":
-      return (
-        <div key={`${scopeResetPrefix}:${tab.id}`} style={paneStyle} className={paneClassName}>
-          <PanelErrorBoundary
-            panelName="Files"
-            resetKey={`${scopeResetPrefix}:${tab.hostId ?? ""}:${tab.cwd ?? ""}`}
-          >
-            <FilesExplorerTab tab={tab} />
-          </PanelErrorBoundary>
-        </div>
-      );
+      divKey = scopeTabKey;
+      resetKey = `${scopeResetPrefix}:${tab.hostId ?? ""}:${tab.cwd ?? ""}`;
+      panelName = "Files";
+      keyBoundary = false;
+      body = <FilesExplorerTab tab={tab} />;
+      break;
     case "file":
-      return (
-        <div
-          key={`${scopeResetPrefix}:${tab.id}:${tab.filePath ?? ""}`}
-          style={paneStyle}
-          className={paneClassName}
-        >
-          <PanelErrorBoundary
-            key={`${scopeResetPrefix}:${tab.id}:${tab.filePath ?? ""}`}
-            panelName="File Viewer"
-            resetKey={`${scopeResetPrefix}:${tab.id}:${tab.filePath ?? ""}`}
-          >
-            <FileViewerTab tab={tab} />
-          </PanelErrorBoundary>
-        </div>
-      );
+      divKey = `${scopeTabKey}:${tab.filePath ?? ""}`;
+      resetKey = divKey;
+      panelName = "File Viewer";
+      body = <FileViewerTab tab={tab} />;
+      break;
     case "side_question":
-      return (
-        <div key={tab.id} style={paneStyle} className={paneClassName}>
-          <PanelErrorBoundary
-            panelName="Side Question"
-            resetKey={`${scopeResetPrefix}:${tab.id}`}
-          >
-            <SideQuestionTab tab={tab} />
-          </PanelErrorBoundary>
-        </div>
-      );
+      panelName = "Side Question";
+      keyBoundary = false;
+      body = <SideQuestionTab tab={tab} />;
+      break;
     case "subagent":
-      return (
-        <div key={tab.id} style={paneStyle} className={paneClassName}>
-          <PanelErrorBoundary
-            key={`${scopeResetPrefix}:${tab.id}`}
-            panelName="Subagent"
-            resetKey={`${scopeResetPrefix}:${tab.id}`}
-          >
-            <SubagentTab tab={tab} />
-          </PanelErrorBoundary>
-        </div>
-      );
+      panelName = "Subagent";
+      body = <SubagentTab tab={tab} />;
+      break;
     case "peer":
-      return (
-        <div key={tab.id} style={paneStyle} className={paneClassName}>
-          <PanelErrorBoundary
-            key={`${scopeResetPrefix}:${tab.id}`}
-            panelName="Peer Split"
-            resetKey={`${scopeResetPrefix}:${tab.id}`}
-          >
-            <PeerSplitTab tab={tab} />
-          </PanelErrorBoundary>
-        </div>
-      );
+      panelName = "Peer Split";
+      body = <PeerSplitTab tab={tab} />;
+      break;
     case "artifacts":
-      return (
-        <div key={tab.id} style={paneStyle} className={paneClassName}>
-          <PanelErrorBoundary
-            key={`${scopeResetPrefix}:${tab.id}`}
-            panelName="Artifacts"
-            resetKey={`${scopeResetPrefix}:${tab.id}`}
-          >
-            <ArtifactsTab tab={tab} />
-          </PanelErrorBoundary>
-        </div>
-      );
+      panelName = "Artifacts";
+      body = <ArtifactsTab tab={tab} />;
+      break;
     default:
       return null;
   }
+
+  return (
+    <div key={divKey} style={paneStyle} className={paneClassName}>
+      <PanelErrorBoundary key={keyBoundary ? resetKey : undefined} panelName={panelName} resetKey={resetKey}>
+        {body}
+      </PanelErrorBoundary>
+    </div>
+  );
 }
 
 export function WorkspaceSidePanel() {
   const selectedHostId = useOrbitSelector((s) => s.selectedHostId);
+  // Keep ONLY truly stateful surfaces (WebGL xterm terminal & live browser webview) persistently
+  // mounted when inactive or closed; inactive Review/Board tabs unmount cleanly while preserving
+  // their draft/scroll state in cache/store.
   const hasPersistentTab = useOrbitSelector(
     (s) =>
       s.terminalTabs.length > 0 ||
-      s.sidePanelTabs.some(
-        (t) => t.kind === "terminal" || t.kind === "review" || t.kind === "board",
-      ),
+      s.sidePanelTabs.some((t) => t.kind === "terminal" || t.kind === "browser"),
   );
   const { rightVisible } = useWorkspaceMotion();
 
@@ -415,13 +448,10 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
   useEffect(() => {
     if (!activeTabId || !tabStripRef.current) return;
     const activeEl = tabStripRef.current.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
-    const prefersReducedMotion =
-      typeof window !== "undefined" &&
-      Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
     activeEl?.scrollIntoView({
       block: "nearest",
       inline: "nearest",
-      behavior: prefersReducedMotion ? "auto" : "smooth",
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
   }, [activeTabId, tabs.length]);
 
@@ -451,13 +481,6 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
   const hasAnyPtySession = totalTerminalCount > 0;
   const terminalSlot = terminalTab ? paneSlotForTab(terminalTab.id) : null;
   const isTerminalVisible = terminalSlot !== null;
-
-  const hasReviewTab = tabs.some((t) => t.kind === "review");
-  const reviewTab = tabs.find((t) => t.kind === "review") ?? null;
-  const reviewSlot = reviewTab ? paneSlotForTab(reviewTab.id) : null;
-  const isReviewVisible = reviewSlot !== null;
-
-  const boardTabs = tabs.filter((t) => t.kind === "board");
 
   const splitRatioRef = useRef(splitRatio);
   splitRatioRef.current = splitRatio;
@@ -537,6 +560,7 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
         transform: panelTransform,
         transition: panelTransition,
         visibility: panelVisible ? "visible" : "hidden",
+        contentVisibility: panelVisible ? undefined : "hidden",
       }}
       className={cn(
         "orbit-panel-right border-border-subtle bg-surface-base absolute inset-y-0 right-0 z-20 flex h-full shrink-0 flex-col overflow-hidden border-l outline-none [contain:layout_style] select-none",
@@ -572,13 +596,7 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
                   <div
                     ref={tabStripRef}
                     role="tablist"
-                    onWheel={(e) => {
-                      const el = tabStripRef.current;
-                      if (!el || el.scrollWidth <= el.clientWidth) return;
-                      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                        el.scrollLeft += e.deltaY;
-                      }
-                    }}
+                    onWheel={handleWheelHorizontalScroll(tabStripRef)}
                     className="flex h-full min-w-0 items-center gap-0.5 overflow-x-auto pr-2.5 [mask-image:linear-gradient(to_right,black_calc(100%-10px),transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                   >
                     {tabs.map((tab, idx) => {
@@ -740,8 +758,12 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
               ) : (
                 <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
               )}
-              {tabs.length > 0 && <WorkspacePluginsPopover hostId={selectedHostId} />}
-              {tabs.length > 0 && <WorkspaceScriptsPopover hostId={selectedHostId} />}
+              {tabs.length > 0 && (
+                <Suspense fallback={null}>
+                  <WorkspacePluginsPopover hostId={selectedHostId} />
+                  <WorkspaceScriptsPopover hostId={selectedHostId} />
+                </Suspense>
+              )}
             </div>
 
             {/* Tab Body Area (Single-pane flex-col OR Dual-split flex-row with zero teardown!) */}
@@ -752,6 +774,7 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
                 isSplitActive ? "flex-row" : "flex-col",
               )}
             >
+              <Suspense fallback={<SidePanelChunkFallback />}>
               {/* Persistent WebGL Terminal Pool (never unmounts on tab switch or split toggle!) */}
               {(hasTerminalTabInBar || hasAnyPtySession) && (
                 <div
@@ -799,54 +822,8 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
                   );
                 })}
 
-              {/* Persistent Review Pool */}
-              {hasReviewTab && reviewTab && (
-                <div
-                  style={styleForSlot(reviewSlot)}
-                  className={cn(
-                    "min-h-0 min-w-0 flex-col overflow-hidden",
-                    isReviewVisible ? "flex flex-1" : "hidden",
-                  )}
-                >
-                  <PanelErrorBoundary
-                    panelName="Review"
-                    resetKey={`${scopeResetPrefix}:${reviewTab.hostId ?? selectedHostId}:${reviewTab.cwd ?? ""}`}
-                  >
-                    <ReviewTab
-                      key={`${scopeResetPrefix}:${reviewTab.hostId ?? selectedHostId}:${reviewTab.cwd ?? ""}`}
-                      tab={reviewTab}
-                      selectedHostId={reviewTab.hostId ?? selectedHostId}
-                      visible={isReviewVisible}
-                    />
-                  </PanelErrorBoundary>
-                </div>
-              )}
-
-              {/* Persistent Workspace Board Pool */}
-              {boardTabs.map((boardTab) => {
-                const slot = paneSlotForTab(boardTab.id);
-                const isBoardVisible = slot !== null;
-                return (
-                  <div
-                    key={boardTab.id}
-                    style={styleForSlot(slot)}
-                    className={cn(
-                      "min-h-0 min-w-0 flex-col overflow-hidden",
-                      isBoardVisible ? "flex flex-1" : "hidden",
-                    )}
-                  >
-                    <PanelErrorBoundary
-                      panelName="Workspace Notes"
-                      resetKey={`${scopeResetPrefix}:${boardTab.id}`}
-                    >
-                      <WorkspaceBoardTab tab={boardTab} visible={isBoardVisible} />
-                    </PanelErrorBoundary>
-                  </div>
-                );
-              })}
-
               {/* Resizable Dual-Split Center Divider (order: 2 between Primary=1 and Secondary=3) */}
-              {isSplitActive && (
+              {panelVisible && isSplitActive && (
                 <ResizeSash
                   orientation="vertical"
                   variant="split"
@@ -862,25 +839,29 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
                 />
               )}
 
-              {/* Transient Primary Tab Body */}
-              {activeTab &&
+              {/* Transient Primary Tab Body (unmounted when panel closed or tab inactive) */}
+              {panelVisible &&
+                activeTab &&
                 renderTransientTabBody(
                   activeTab,
+                  selectedHostId,
                   scopeResetPrefix,
                   primaryPaneStyle,
                   transientClass,
                 )}
 
               {/* Transient Secondary Tab Body (when dual split active) */}
-              {secondaryTab &&
+              {panelVisible &&
+                secondaryTab &&
                 renderTransientTabBody(
                   secondaryTab,
+                  selectedHostId,
                   scopeResetPrefix,
                   secondaryPaneStyle,
                   transientClass,
                 )}
 
-              {!activeTab && (
+              {panelVisible && !activeTab && (
                 <PanelErrorBoundary
                   panelName="Side Panel"
                   resetKey={`${scopeResetPrefix}:${selectedHostId}`}
@@ -892,6 +873,7 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
                   />
                 </PanelErrorBoundary>
               )}
+              </Suspense>
             </div>
           </>
         )}

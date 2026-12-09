@@ -17,1861 +17,55 @@
 //! 16. Daemon hot-upgrade restart clears wedged `AwaitingPermission` shim & stale timeline gate while keeping sibling `Idle` shim alive at original PID
 //! 19. Caller-initiated archive/kill suppresses "was closed" echo, queued mid-turn AgentMessage does not split ToolCall coalescing, and timer-waiting parent settles unbound ghost subagents
 
-use std::collections::{HashMap, HashSet};
+mod common;
+
+#[cfg(unix)]
+use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use chrono::Utc;
+#[cfg(unix)]
+use common::{
+    app_create_agent_req, connect_direct_scoped, ensure_mock_antigravity_installed,
+    ensure_mock_antigravity_with_data_dir, ensure_mock_claude_installed,
+    ensure_mock_codex_installed, exec_tool_ok, find_agent_card, init_git_repo,
+    init_orbit_exe_override, issue_mesh_token_rpc, member_spec_direct, revoke_mesh_token_rpc,
+    stage_has_text, stage_settled_with_text, start_daemon_and_core, wait_agent_card,
+    wait_first_real_agent_idle, wait_session_disconnected, wait_stage_settled, wait_until,
+    wait_until_sync,
+};
+use common::{
+    assert_wait, assert_wait_sync, direct_pairing_uri, drop_core, make_seed_agent,
+    make_seed_workspace, new_temp_dir, open_and_connect_core, open_core, spawn_daemon_with_uri,
+    start_allowlisted_relay, turn_reply_texts, turn_user_prompt_text, wait_stage_text,
+};
+#[cfg(unix)]
 use orbit_client_core::app_core::{OrbitAppCore, TimelineItemView};
 use orbit_client_core::contract::AgentStageDeltaRequest;
+#[cfg(unix)]
 use orbit_client_core::sidebar::{SidebarProjectSort, SidebarThreadFilter};
+#[cfg(unix)]
 use orbit_client_core::stage::TurnLiveSegmentView;
 use orbit_client_core::{HostConnectionState, connect_via_relay};
 use orbit_daemon::manager::DaemonBroadcast;
 use orbit_daemon::{DaemonRuntime, spawn_embedded_daemon};
+#[cfg(unix)]
 use orbit_protocol::{
-    AgentMessageDeliveryStatus, AgentStatus, AgentSummary, AttentionState, ProviderKind,
-    ProviderSubagentStatus, SessionMode, TimelinePayload, ToolCallDetail, ToolCallStatus,
-    WorkspaceIsolation, WorkspaceSetupStatus, WorkspaceSummary,
+    AgentMessageDeliveryStatus, AgentStatus, AttentionState, ProviderKind, ProviderSubagentStatus,
+    SessionMode, WorkspaceIsolation,
 };
-use orbit_relay::{RelayConfig, run_relay};
+use orbit_protocol::{TimelinePayload, ToolCallDetail, ToolCallStatus};
+#[cfg(unix)]
 use orbit_store::OrbitStore;
+#[cfg(unix)]
 use uuid::Uuid;
-
-#[cfg(unix)]
-static ORBIT_EXE_INIT: std::sync::Once = std::sync::Once::new();
-#[cfg(unix)]
-static MOCK_CLAUDE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-#[cfg(unix)]
-static MOCK_CODEX_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-#[cfg(unix)]
-static MOCK_ANTIGRAVITY_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-#[cfg(unix)]
-fn init_orbit_exe_override() {
-    ORBIT_EXE_INIT.call_once(|| {
-        orbit_daemon::manager::set_orbit_exe_override(PathBuf::from(env!("CARGO_BIN_EXE_orbit")));
-        orbit_shim::set_test_parent_pid_watchdog(Some(std::process::id()));
-    });
-}
-
-#[cfg(unix)]
-const MOCK_CLAUDE_SCRIPT: &str = r#"#!/usr/bin/env python3
-import collections
-import json
-import os
-import select
-import sys
-import time
-import urllib.request
-
-if "--version" in sys.argv[1:]:
-    sys.stdout.write("2.1.0 (mock-claude-reg)\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
-def parse_args():
-    args = sys.argv[1:]
-    mcp_cfg = None
-    session_id = None
-    resume_id = None
-    i = 0
-    while i < len(args):
-        if args[i] == "--mcp-config" and i + 1 < len(args):
-            raw_mcp = args[i + 1]
-            if not os.path.isfile(raw_mcp):
-                sys.stderr.write(f"expected --mcp-config to be a readable file path, got: {raw_mcp}\n")
-                sys.exit(2)
-            with open(raw_mcp, "r", encoding="utf-8") as fh:
-                mcp_cfg = json.load(fh)
-            i += 2
-        elif args[i].startswith("--session-id="):
-            session_id = args[i].split("=", 1)[1]
-            i += 1
-        elif args[i] == "--session-id" and i + 1 < len(args):
-            session_id = args[i + 1]
-            i += 2
-        elif args[i].startswith("--resume="):
-            resume_id = args[i].split("=", 1)[1]
-            i += 1
-        elif args[i] == "--resume" and i + 1 < len(args):
-            resume_id = args[i + 1]
-            i += 2
-        else:
-            i += 1
-    return mcp_cfg, resume_id or session_id or "mock-claude-reg-1"
-
-MCP_CFG, SESSION_ID = parse_args()
-STDIN_FD = sys.stdin.fileno()
-READ_BUF = bytearray()
-PENDING_LINES = collections.deque()
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-def mcp_call(tool_name, arguments):
-    srv = (MCP_CFG or {}).get("mcpServers", {}).get("orbit", {})
-    url = srv.get("url") or os.environ.get("ORBIT_MCP_URL")
-    headers = dict(srv.get("headers") or {})
-    if "Authorization" not in headers and os.environ.get("ORBIT_MCP_TOKEN"):
-        headers["Authorization"] = "Bearer " + os.environ["ORBIT_MCP_TOKEN"]
-    headers["Content-Type"] = "application/json"
-    body = json.dumps({
-        "jsonrpc": "2.0",
-        "id": int(time.time() * 1000) % 1000000,
-        "method": "tools/call",
-        "params": {"name": tool_name, "arguments": arguments}
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-def read_line(timeout_sec):
-    if PENDING_LINES:
-        return PENDING_LINES.popleft()
-    deadline = None if timeout_sec is None else (time.monotonic() + timeout_sec)
-    while True:
-        nl = READ_BUF.find(b"\n")
-        if nl != -1:
-            line = bytes(READ_BUF[:nl + 1]).decode("utf-8", errors="replace")
-            del READ_BUF[:nl + 1]
-            return line
-        wait = None if deadline is None else max(0.0, deadline - time.monotonic())
-        if wait is not None and wait <= 0.0:
-            return None
-        rlist, _, _ = select.select([STDIN_FD], [], [], wait)
-        if not rlist:
-            return None
-        chunk = os.read(STDIN_FD, 4096)
-        if not chunk:
-            if READ_BUF:
-                line = bytes(READ_BUF).decode("utf-8", errors="replace")
-                READ_BUF.clear()
-                return line
-            return ""
-        READ_BUF.extend(chunk)
-
-def strip_mock_envelopes(raw):
-    import re
-    s = re.sub(r"<orbit-workspace(?:\s[^>]*)?>[\s\S]*?</orbit-workspace>", "", raw)
-    s = re.sub(r"<orbit-workspace-delta(?:\s[^>]*)?>[\s\S]*?</orbit-workspace-delta>", "", s)
-    s = re.sub(r"<WORKSPACE_RULES>[\s\S]*?</WORKSPACE_RULES>", "", s)
-    s = re.sub(r"</?orbit-system[^>]*>", "", s)
-    return s.strip()
-
-def extract_text(frame):
-    content = frame.get("message", {}).get("content", "")
-    if isinstance(content, str):
-        raw = content
-    elif isinstance(content, list):
-        raw = "\n".join(
-            b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
-        )
-    else:
-        raw = ""
-    return strip_mock_envelopes(raw)
-
-def parse_kv_tokens(text):
-    out = {}
-    for tok in text.split():
-        if "=" in tok:
-            k, v = tok.split("=", 1)
-            out[k.strip()] = v.strip()
-    return out
-
-def handle_control_request(frame):
-    req_id = frame.get("request_id", "ctrl_1")
-    sub = frame.get("request", {}).get("subtype", "")
-    emit({
-        "type": "control_response",
-        "response": {"subtype": "success", "request_id": req_id, "response": {"ok": True}}
-    })
-    if sub == "initialize":
-        emit({"type": "system", "subtype": "init", "session_id": SESSION_ID, "model": "mock-claude-reg"})
-    return sub
-
-turn_counter = 0
-deferred_frames = collections.deque()
-bg_watch_file = None
-
-while True:
-    if bg_watch_file and os.path.exists(bg_watch_file):
-        bg_watch_file = None
-        emit({
-            "type": "system",
-            "subtype": "task_notification",
-            "task_id": "bg_reg_1",
-            "status": "completed",
-            "summary": "bg_reg_1 completed"
-        })
-    if deferred_frames:
-        line = deferred_frames.popleft()
-    else:
-        line = read_line(0.05 if bg_watch_file else None)
-        if line is None:
-            continue
-        if line == "":
-            break
-    try:
-        frame = json.loads(line)
-    except Exception:
-        continue
-
-    ftype = frame.get("type")
-    if ftype == "control_request":
-        handle_control_request(frame)
-        continue
-    if ftype != "user":
-        continue
-
-    turn_counter += 1
-    text = extract_text(frame)
-    kv = parse_kv_tokens(text)
-    echo_tok = kv.get("ECHO", "")
-    reply_parts = []
-
-    sleep_ms_str = kv.get("SLEEP_MS")
-    if sleep_ms_str:
-        msg_id = f"stream_{turn_counter}"
-        emit({
-            "type": "stream_event",
-            "event": {"type": "message_start", "message": {"id": msg_id}}
-        })
-        emit({
-            "type": "stream_event",
-            "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}
-        })
-        emit({
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "text_delta", "text": f"STREAMING={echo_tok}"}
-            }
-        })
-        deadline = time.monotonic() + (float(sleep_ms_str) / 1000.0)
-        interrupted = False
-        while time.monotonic() < deadline:
-            remaining = max(0.0, deadline - time.monotonic())
-            nxt = read_line(min(0.02, remaining))
-            if nxt is None:
-                continue
-            if nxt == "":
-                sys.exit(0)
-            try:
-                nf = json.loads(nxt)
-            except Exception:
-                continue
-            if nf.get("type") == "control_request":
-                sub = handle_control_request(nf)
-                if sub == "interrupt":
-                    emit({
-                        "type": "result",
-                        "subtype": "error_during_execution",
-                        "is_error": True,
-                        "result": "interrupted",
-                        "session_id": SESSION_ID
-                    })
-                    interrupted = True
-                    break
-            elif nf.get("type") == "user":
-                deferred_frames.append(nxt)
-        if interrupted:
-            continue
-
-    if "[MOCK:FORK_WORKTREE]" in text:
-        res = mcp_call("spawn_workspace_peer", {
-            "handle": "beta",
-            "title": "Worker Session",
-            "worktree": True,
-            "initial_prompt": "ECHO=BETA_INIT",
-            "notify_on_finish": False
-        })
-        sc = res.get("result", {}).get("structuredContent", {})
-        reply_parts.append(f"FORK_OK={sc.get('agent_id', '')}")
-
-    if "[MOCK:CHECK_PEERS]" in text:
-        res = mcp_call("workspace_peers", {})
-        sc = res.get("result", {}).get("structuredContent", {})
-        shared = sc.get("shared_checkout_peers", [])
-        peers = sc.get("peers", [])
-        beta_isolated = any(
-            p.get("handle") == "beta" and bool(p.get("is_worktree_isolated"))
-            for p in peers
-        )
-        reply_parts.append(f"SHARED_COUNT={len(shared)} BETA_ISOLATED={beta_isolated}")
-
-    if "[MOCK:MSG_PEER]" in text:
-        target = kv.get("TARGET", "beta")
-        msg_text = kv.get("TEXT", "PING")
-        res = mcp_call("message_peer", {
-            "handle": target,
-            "message": msg_text,
-            "notify_on_finish": False
-        })
-        sc = res.get("result", {}).get("structuredContent", {})
-        delivered = sc.get("delivered", [])
-        resolved_via_alias = any(bool(d.get("resolved_via_alias")) for d in delivered)
-        reply_parts.append(f"MSG_OK={bool(sc.get('ok'))} RESOLVED_VIA_ALIAS={resolved_via_alias}")
-
-    if "[MOCK:SEND_AGENT_PROMPT]" in text:
-        target_id = kv.get("TARGET_ID", "")
-        msg_text = kv.get("MSG", "PING")
-        res = mcp_call("send_agent_prompt", {
-            "agent_id": target_id,
-            "prompt": msg_text,
-        })
-        result_obj = res.get("result", {})
-        ok = "error" not in res and not bool(result_obj.get("isError", False))
-        reply_parts.append(f"SEND_OK={ok}")
-
-    bg_wait_path = kv.get("BG_WAIT_FILE")
-    if bg_wait_path:
-        bg_watch_file = bg_wait_path
-        emit({
-            "type": "system",
-            "subtype": "task_started",
-            "task_id": "bg_reg_1",
-            "tool_use_id": "tu_bg_reg_1",
-            "task_type": "local_bash",
-            "description": "npm run dev"
-        })
-        reply_parts.append("LAUNCHED_CLAUDE_BG")
-
-    if echo_tok and not reply_parts:
-        reply_parts.append(f"REPLY={echo_tok}")
-    elif not reply_parts:
-        reply_parts.append(f"ACK_TURN={turn_counter}")
-
-    final_text = " | ".join(reply_parts)
-    emit({
-        "type": "assistant",
-        "message": {
-            "id": f"msg_{turn_counter}",
-            "content": [{"type": "text", "text": final_text}]
-        }
-    })
-    emit({
-        "type": "result",
-        "subtype": "success",
-        "is_error": False,
-        "result": final_text,
-        "session_id": SESSION_ID
-    })
-"#;
-
-#[cfg(unix)]
-const MOCK_CODEX_SCRIPT: &str = r#"#!/usr/bin/env python3
-import collections
-import json
-import os
-import select
-import sys
-import time
-
-if "--version" in sys.argv[1:]:
-    sys.stdout.write("0.1.0 (mock-codex-reg)\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
-STDIN_FD = sys.stdin.fileno()
-READ_BUF = bytearray()
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-def read_line(timeout_sec):
-    deadline = None if timeout_sec is None else (time.monotonic() + timeout_sec)
-    while True:
-        nl = READ_BUF.find(b"\n")
-        if nl != -1:
-            line = bytes(READ_BUF[:nl + 1]).decode("utf-8", errors="replace")
-            del READ_BUF[:nl + 1]
-            return line
-        wait = None if deadline is None else max(0.0, deadline - time.monotonic())
-        if wait is not None and wait <= 0.0:
-            return None
-        rlist, _, _ = select.select([STDIN_FD], [], [], wait)
-        if not rlist:
-            return None
-        chunk = os.read(STDIN_FD, 4096)
-        if not chunk:
-            if READ_BUF:
-                line = bytes(READ_BUF).decode("utf-8", errors="replace")
-                READ_BUF.clear()
-                return line
-            return ""
-        READ_BUF.extend(chunk)
-
-def extract_input_text(params):
-    items = params.get("input", [])
-    parts = []
-    for item in items:
-        if isinstance(item, dict) and item.get("type") == "text":
-            parts.append(item.get("text", ""))
-    return "\n".join(parts)
-
-def parse_kv_tokens(text):
-    out = {}
-    for tok in text.split():
-        if "=" in tok:
-            k, v = tok.split("=", 1)
-            out[k.strip()] = v.strip()
-    return out
-
-turn_seq = 0
-
-while True:
-    line = read_line(None)
-    if line == "":
-        break
-    try:
-        msg = json.loads(line)
-    except Exception:
-        continue
-
-    rpc_id = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params", {})
-
-    if method == "initialize":
-        emit({"id": rpc_id, "result": {}})
-    elif method == "initialized":
-        continue
-    elif method == "thread/start":
-        emit({
-            "id": rpc_id,
-            "result": {
-                "thread": {"id": "thr_mock_codex_reg"},
-                "model": "mock-codex-reg"
-            }
-        })
-    elif method == "turn/start":
-        turn_seq += 1
-        nt = f"nt_{turn_seq}"
-        item_id = f"msg_{turn_seq}"
-        text = extract_input_text(params)
-        kv = parse_kv_tokens(text)
-        echo_tok = kv.get("ECHO", f"TURN_{turn_seq}")
-        sleep_ms_str = kv.get("SLEEP_MS")
-
-        emit({"id": rpc_id, "result": {"turn": {"id": nt}}})
-        emit({"method": "turn/started", "params": {"turn": {"id": nt}}})
-        emit({
-            "method": "item/agentMessage/delta",
-            "params": {"itemId": item_id, "delta": f"STREAMING={echo_tok}"}
-        })
-
-        interrupted = False
-        reply_tokens = [echo_tok]
-        if sleep_ms_str:
-            deadline = time.monotonic() + (float(sleep_ms_str) / 1000.0)
-            while time.monotonic() < deadline:
-                remaining = max(0.0, deadline - time.monotonic())
-                nxt = read_line(min(0.02, remaining))
-                if nxt is None:
-                    continue
-                if nxt == "":
-                    sys.exit(0)
-                try:
-                    nmsg = json.loads(nxt)
-                except Exception:
-                    continue
-                nmethod = nmsg.get("method")
-                nrid = nmsg.get("id")
-                nparams = nmsg.get("params", {})
-                if nmethod == "turn/interrupt":
-                    if nrid is not None:
-                        emit({"id": nrid, "result": {}})
-                    emit({
-                        "method": "turn/completed",
-                        "params": {"turn": {"id": nt, "status": "interrupted"}}
-                    })
-                    interrupted = True
-                    break
-                elif nmethod == "turn/steer":
-                    if nrid is not None:
-                        emit({"id": nrid, "result": {"turnId": nt}})
-                    skv = parse_kv_tokens(extract_input_text(nparams))
-                    stok = skv.get("ECHO", "")
-                    if stok:
-                        reply_tokens.append(stok)
-
-        if interrupted:
-            continue
-
-        if kv.get("PROPOSE_PLAN") == "1":
-            emit({
-                "method": "item/completed",
-                "params": {
-                    "item": {
-                        "id": f"plan_{turn_seq}",
-                        "type": "proposedPlan",
-                        "text": '# Reg Plan\n\n- Step 1'
-                    }
-                }
-            })
-
-        joined = "+".join(reply_tokens)
-        emit({
-            "method": "item/completed",
-            "params": {
-                "item": {
-                    "id": item_id,
-                    "type": "agentMessage",
-                    "text": f"REPLY={joined}"
-                }
-            }
-        })
-        emit({
-            "method": "turn/completed",
-            "params": {"turn": {"id": nt, "status": "completed"}}
-        })
-"#;
-
-#[cfg(unix)]
-const MOCK_ANTIGRAVITY_SCRIPT: &str = r#"#!/usr/bin/env python3
-import collections
-import json
-import os
-import re
-import select
-import sys
-import threading
-import time
-import urllib.request
-
-if "--version" in sys.argv[1:]:
-    sys.stdout.write("1.0.0 (mock-agy)\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
-STDIN_FD = sys.stdin.fileno()
-READ_BUF = bytearray()
-PENDING_LINES = collections.deque()
-SESSION_ID = f"mock-agy-sess-{os.getpid()}"
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agy_data")
-STEP_SEQ = 0
-CWD = os.getcwd()
-TRACE_PATH = os.path.join(CWD, ".mock_acp_trace.jsonl")
-MCP_URL = os.environ.get("ORBIT_MCP_URL")
-MCP_HEADERS = {}
-if os.environ.get("ORBIT_MCP_TOKEN"):
-    MCP_HEADERS["Authorization"] = "Bearer " + os.environ["ORBIT_MCP_TOKEN"]
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-def append_transcript(session_id, steps):
-    logs_dir = os.path.join(DATA_DIR, "brain", session_id, ".system_generated", "logs")
-    os.makedirs(logs_dir, exist_ok=True)
-    path = os.path.join(logs_dir, "transcript_full.jsonl")
-    with open(path, "a", encoding="utf-8") as fh:
-        for st in steps:
-            fh.write(json.dumps(st) + "\n")
-        fh.flush()
-
-def log_trace(entry):
-    with open(TRACE_PATH, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry) + "\n")
-        fh.flush()
-
-def read_line(timeout_sec):
-    if PENDING_LINES:
-        return PENDING_LINES.popleft()
-    deadline = None if timeout_sec is None else (time.monotonic() + timeout_sec)
-    while True:
-        nl = READ_BUF.find(b"\n")
-        if nl != -1:
-            line = bytes(READ_BUF[:nl + 1]).decode("utf-8", errors="replace")
-            del READ_BUF[:nl + 1]
-            return line
-        wait = None if deadline is None else max(0.0, deadline - time.monotonic())
-        if wait is not None and wait <= 0.0:
-            return None
-        rlist, _, _ = select.select([STDIN_FD], [], [], wait)
-        if not rlist:
-            return None
-        chunk = os.read(STDIN_FD, 4096)
-        if not chunk:
-            if READ_BUF:
-                line = bytes(READ_BUF).decode("utf-8", errors="replace")
-                READ_BUF.clear()
-                return line
-            return ""
-        READ_BUF.extend(chunk)
-
-def configure_mcp(mcp_servers):
-    global MCP_URL, MCP_HEADERS
-    if not isinstance(mcp_servers, list):
-        return
-    for srv in mcp_servers:
-        if isinstance(srv, dict) and srv.get("type") == "http" and srv.get("url"):
-            MCP_URL = srv.get("url")
-            hdrs = {}
-            raw_hdrs = srv.get("headers")
-            if isinstance(raw_hdrs, list):
-                for h in raw_hdrs:
-                    if isinstance(h, dict) and h.get("name"):
-                        hdrs[h["name"]] = h.get("value", "")
-            elif isinstance(raw_hdrs, dict):
-                hdrs.update(raw_hdrs)
-            if hdrs:
-                MCP_HEADERS = hdrs
-            return
-
-def mcp_call(tool_name, arguments):
-    headers = dict(MCP_HEADERS)
-    if "Authorization" not in headers and os.environ.get("ORBIT_MCP_TOKEN"):
-        headers["Authorization"] = "Bearer " + os.environ["ORBIT_MCP_TOKEN"]
-    url = MCP_URL or os.environ.get("ORBIT_MCP_URL")
-    headers["Content-Type"] = "application/json"
-    body = json.dumps({
-        "jsonrpc": "2.0",
-        "id": int(time.time() * 1000) % 1000000,
-        "method": "tools/call",
-        "params": {"name": tool_name, "arguments": arguments},
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-def extract_prompt_text(params):
-    parts = []
-    for block in params.get("prompt", []) or []:
-        if isinstance(block, dict) and block.get("type") == "text":
-            parts.append(block.get("text", ""))
-    return "\n".join(parts)
-
-def strip_envelopes(raw):
-    s = re.sub(r"<orbit-workspace(?:\s[^>]*)?>[\s\S]*?</orbit-workspace>", "", raw)
-    s = re.sub(r"<orbit-workspace-delta(?:\s[^>]*)?>[\s\S]*?</orbit-workspace-delta>", "", s)
-    s = re.sub(r"<WORKSPACE_RULES>[\s\S]*?</WORKSPACE_RULES>", "", s)
-    return s
-
-def parse_kv(text):
-    out = {}
-    for tok in text.split():
-        if "=" in tok:
-            k, v = tok.split("=", 1)
-            out[k.strip()] = v.strip()
-    return out
-
-while True:
-    line = read_line(None)
-    if line == "":
-        break
-    try:
-        msg = json.loads(line)
-    except Exception:
-        continue
-
-    rid = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params", {}) or {}
-
-    if method == "initialize":
-        emit({
-            "jsonrpc": "2.0",
-            "id": rid,
-            "result": {"protocolVersion": 1, "agentCapabilities": {}},
-        })
-        continue
-
-    if method in ("session/new", "session/load", "session/fork"):
-        if params.get("cwd"):
-            CWD = params["cwd"]
-            TRACE_PATH = os.path.join(CWD, ".mock_acp_trace.jsonl")
-        if method == "session/load" and params.get("sessionId"):
-            SESSION_ID = params["sessionId"]
-        configure_mcp(params.get("mcpServers"))
-        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": SESSION_ID}})
-        continue
-
-    if method == "session/cancel":
-        log_trace({"method": "session/cancel"})
-        if rid is not None:
-            emit({"jsonrpc": "2.0", "id": rid, "result": {}})
-        continue
-
-    if method != "session/prompt":
-        if rid is not None and method is not None:
-            emit({"jsonrpc": "2.0", "id": rid, "result": {}})
-        continue
-
-    raw_text = extract_prompt_text(params)
-    text = strip_envelopes(raw_text)
-    kv = parse_kv(text)
-    log_trace({"method": "session/prompt", "text": text})
-
-    if kv.get("TITLE"):
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "session_info_update",
-                    "title": kv["TITLE"].replace("_", " "),
-                },
-            },
-        })
-
-    if kv.get("STDERR_MSG"):
-        sys.stderr.write(kv["STDERR_MSG"].replace("_", " ") + "\n")
-        sys.stderr.flush()
-
-    if kv.get("HOLD_PERM"):
-        perm_rpc_id = 9000 + STEP_SEQ
-        STEP_SEQ += 1
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": f"call_hold_perm_{perm_rpc_id}",
-                    "title": kv["HOLD_PERM"].replace("_", " "),
-                    "kind": "execute",
-                    "status": "in_progress",
-                    "rawInput": {"CommandLine": kv["HOLD_PERM"].replace("_", " ")},
-                },
-            },
-        })
-        emit({
-            "jsonrpc": "2.0",
-            "id": perm_rpc_id,
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": SESSION_ID,
-                "toolCall": {
-                    "toolCallId": f"call_hold_perm_{perm_rpc_id}",
-                    "title": kv["HOLD_PERM"].replace("_", " "),
-                    "kind": "execute",
-                    "rawInput": {"CommandLine": kv["HOLD_PERM"].replace("_", " ")},
-                },
-                "options": [
-                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
-                    {"optionId": "reject_once", "name": "Deny", "kind": "reject_once"},
-                ],
-            },
-        })
-        # Block waiting for JSON-RPC response on stdin (exact real `agy acp` behavior while awaiting approval).
-        while True:
-            resp_line = sys.stdin.readline()
-            if not resp_line:
-                sys.exit(0)
-            try:
-                resp_msg = json.loads(resp_line.strip())
-            except Exception:
-                continue
-            if resp_msg.get("id") == perm_rpc_id:
-                break
-        emit({
-            "jsonrpc": "2.0",
-            "id": rid,
-            "result": {"stopReason": "end_turn"},
-        })
-        continue
-
-    if kv.get("WAKEUP_LATE_REPLY_MARKER"):
-        marker_path = kv["WAKEUP_LATE_REPLY_MARKER"]
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call_upgrade_1",
-                    "kind": "execute",
-                    "status": "in_progress",
-                    "rawInput": {"CommandLine": "pipx upgrade hermes-agent"},
-                },
-            },
-        })
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "call_upgrade_1",
-                    "kind": "execute",
-                    "status": "completed",
-                    "rawInput": {"CommandLine": "pipx upgrade hermes-agent"},
-                    "rawOutput": (
-                        f"Tool is running as a background task with task id: {SESSION_ID}/task-upgrade\n"
-                        "Task Description: Upgrade Hermes Agent\n"
-                        "Task logs are available at: file:///tmp/upgrade.log\n"
-                    ),
-                },
-            },
-        })
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": 0,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "",
-                "tool_calls": [
-                    {"id": "wake_init_0", "name": "run_command", "args": {"CommandLine": "pipx upgrade hermes-agent"}}
-                ],
-            },
-            {
-                "step_index": 1,
-                "type": "GENERIC",
-                "status": "RUNNING",
-                "content": (
-                    f"Tool is running as a background task with task id: {SESSION_ID}/task-upgrade\n"
-                    "Task Description: Upgrade Hermes Agent\n"
-                    "Task logs are available at: file:///tmp/upgrade.log\n"
-                ),
-            },
-        ])
-        STEP_SEQ = max(STEP_SEQ, 10)
-
-        def _late_wakeup_worker(sess_id, mpath):
-            time.sleep(0.35)
-            append_transcript(sess_id, [
-                {
-                    "step_index": 2,
-                    "type": "SYSTEM_MESSAGE",
-                    "status": "DONE",
-                    "content": f"[Message] timestamp=2026-11-25T06:02:57Z sender={sess_id}/task-upgrade status=completed",
-                },
-                {
-                    "step_index": 3,
-                    "type": "PLANNER_RESPONSE",
-                    "status": "DONE",
-                    "content": "",
-                    "tool_calls": [
-                        {"name": "run_command", "args": {"CommandLine": "hermes --version"}},
-                        {"name": "run_command", "args": {"CommandLine": "hermes auth add --device"}},
-                    ],
-                },
-                {
-                    "step_index": 4,
-                    "type": "GENERIC",
-                    "status": "DONE",
-                    "content": "v0.23.4\n",
-                },
-                {
-                    "step_index": 5,
-                    "type": "GENERIC",
-                    "status": "RUNNING",
-                    "content": (
-                        f"Tool is running as a background task with task id: {sess_id}/task-oauth\n"
-                        "Task Description: OpenAI OAuth login\n"
-                        "Task logs are available at: file:///tmp/oauth.log\n"
-                    ),
-                },
-            ])
-            # Sleep past WAKEUP_IDLE_SETTLE_GRACE (3s) so UI settles into `bgwait_*`
-            # BEFORE the delayed PLANNER_RESPONSE(DONE) lands on disk.
-            time.sleep(3.5)
-            append_transcript(sess_id, [
-                {
-                    "step_index": 6,
-                    "type": "PLANNER_RESPONSE",
-                    "status": "DONE",
-                    "thinking": "Finished upgrade and started OAuth.",
-                    "content": "WAKEUP_OAUTH_CODE=1NGP-5WS34 — open https://auth.openai.com/codex/device",
-                    "tool_calls": [],
-                },
-            ])
-            with open(mpath, "w", encoding="utf-8") as mfh:
-                mfh.write("done\n")
-
-        threading.Thread(
-            target=_late_wakeup_worker,
-            args=(SESSION_ID, marker_path),
-            daemon=True,
-        ).start()
-
-    if kv.get("REPLAY_WAKEUP_ON_PROMPT") == "1":
-        # Replay prior post-turn wakeup thinking, tools (settled + running bg), and split message
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "agent_thought_chunk",
-                    "content": {"type": "text", "text": "Finished upgrade and started OAuth."},
-                },
-            },
-        })
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call_replay_ver",
-                    "kind": "execute",
-                    "status": "in_progress",
-                    "rawInput": {"CommandLine": "hermes --version"},
-                },
-            },
-        })
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "call_replay_ver",
-                    "kind": "execute",
-                    "status": "completed",
-                    "rawInput": {"CommandLine": "hermes --version"},
-                },
-            },
-        })
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call_replay_oauth",
-                    "kind": "execute",
-                    "status": "in_progress",
-                    "rawInput": {"CommandLine": "hermes auth add --device"},
-                    "rawOutput": (
-                        f"Tool is running as a background task with task id: {SESSION_ID}/task-oauth\n"
-                        "Task Description: OpenAI OAuth login\n"
-                        "Task logs are available at: file:///tmp/oauth.log\n"
-                    ),
-                },
-            },
-        })
-        for part in [
-            "WAKEUP_OAUTH_CODE=1NGP-5WS34 — ",
-            "open https://auth.openai.com/codex/device",
-        ]:
-            emit({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": SESSION_ID,
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": part},
-                    },
-                },
-            })
-        # Genuine Turn 2 thinking + new tool before final Turn 2 reply (`ECHO=TURN2_OK`).
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "agent_thought_chunk",
-                    "content": {"type": "text", "text": "Checking OAuth process now."},
-                },
-            },
-        })
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call_turn2_ps",
-                    "kind": "execute",
-                    "status": "in_progress",
-                    "rawInput": {"CommandLine": "ps aux | grep hermes"},
-                },
-            },
-        })
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "call_turn2_ps",
-                    "kind": "execute",
-                    "status": "completed",
-                    "rawInput": {"CommandLine": "ps aux | grep hermes"},
-                    "rawOutput": {"exitCode": 0, "stdout": "pid 943613\n"},
-                },
-            },
-        })
-
-    if kv.get("BG_SHELL_GATE"):
-        call_suffix = kv.get("BG_TAG", "1")
-        bg_cmd = f'python3 -c "import time; time.sleep(60) # {call_suffix}"'
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": f"call_done_py_{call_suffix}",
-                    "kind": "execute",
-                    "status": "completed",
-                    "rawInput": {"CommandLine": 'python3 -c "print(1)"'},
-                    "rawOutput": {"exitCode": 0, "stdout": "1\n"},
-                },
-            },
-        })
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": f"call_bg_py_{call_suffix}",
-                    "kind": "execute",
-                    "status": "in_progress",
-                    "rawInput": {"CommandLine": bg_cmd},
-                },
-            },
-        })
-        s0, s1, s2 = STEP_SEQ, STEP_SEQ + 1, STEP_SEQ + 2
-        STEP_SEQ += 3
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s0,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "",
-                "tool_calls": [
-                    {"id": f"tp_done_{s0}", "name": "run_command", "args": {"CommandLine": 'python3 -c "print(1)"'}},
-                    {"id": f"tp_bg_{s0}", "name": "run_command", "args": {"CommandLine": bg_cmd}},
-                ],
-            },
-            {"step_index": s1, "type": "GENERIC", "status": "DONE", "content": "1\n"},
-            {
-                "step_index": s2,
-                "type": "GENERIC",
-                "status": "RUNNING",
-                "content": f"Tool is running as a background task with task id: {SESSION_ID}/task-{s2}\nTask Description: python3 -c",
-            },
-        ])
-        if kv.get("EMIT_UNCOMMITTED_PROSE") == "1":
-            emit({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": SESSION_ID,
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": "PARTIAL_P9_ROLLBACK"},
-                    },
-                },
-            })
-
-    if kv.get("SUBAGENT_CANCEL_ID"):
-        sub_c = kv["SUBAGENT_CANCEL_ID"]
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call_sub_cancel",
-                    "title": "Invoke subagent",
-                    "status": "completed",
-                    "rawInput": {"Role": "P9 Live Worker", "Prompt": "Analyze runtime"},
-                    "content": [{
-                        "type": "content",
-                        "content": {
-                            "type": "text",
-                            "text": f"Created subagent: conversationId={sub_c}",
-                        },
-                    }],
-                },
-            },
-        })
-        append_transcript(sub_c, [
-            {
-                "step_index": 0,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "thinking": "P9 live subagent inspecting",
-                "content": "",
-                "tool_calls": [{"id": "p9_sub_tool", "name": "run_command", "args": {"CommandLine": "sleep 30"}}],
-            },
-            {
-                "step_index": 1,
-                "type": "GENERIC",
-                "status": "RUNNING",
-                "content": f"Tool is running as a background task with task id: {sub_c}/task-1\nTask Description: sleep 30",
-            },
-        ])
-
-    if kv.get("SUBAGENT_DONE_ID"):
-        sub_d = kv["SUBAGENT_DONE_ID"]
-        s0, s1 = STEP_SEQ, STEP_SEQ + 1
-        STEP_SEQ += 2
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s0,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "",
-                "tool_calls": [{"id": f"call_sub_done_{s0}", "name": "invoke_subagent", "args": {"Role": "P9 Done Worker", "Prompt": "Summarize module"}}],
-            },
-            {
-                "step_index": s1,
-                "type": "GENERIC",
-                "status": "DONE",
-                "content": f'Created the following subagent: {{"conversationId": "{sub_d}"}}',
-            },
-        ])
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": f"call_sub_done_{s0}",
-                    "title": "Invoke subagent",
-                    "status": "completed",
-                    "rawInput": {"Role": "P9 Done Worker", "Prompt": "Summarize module"},
-                    "content": [{
-                        "type": "content",
-                        "content": {
-                            "type": "text",
-                            "text": f'Created the following subagent: {{"conversationId": "{sub_d}"}}',
-                        },
-                    }],
-                },
-            },
-        })
-        append_transcript(sub_d, [
-            {
-                "step_index": 0,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "thinking": "P9 done thinking",
-                "content": "",
-                "tool_calls": [{"id": "p9_done_tool", "name": "read_file", "args": {"Path": "/repo/Cargo.toml"}}],
-            },
-            {
-                "step_index": 1,
-                "type": "GENERIC",
-                "status": "DONE",
-                "content": "read Cargo.toml ok",
-            },
-            {
-                "step_index": 2,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "P9 done summary",
-            },
-        ])
-
-    if kv.get("SPAWN_CODEX_PROMPT"):
-        mcp_call("create_agent", {
-            "provider": "codex",
-            "cwd": CWD,
-            "initial_prompt": kv["SPAWN_CODEX_PROMPT"],
-            "notify_on_finish": True,
-            "mode": "accept_edits",
-        })
-
-    wait_file = kv.get("WAIT_FILE")
-    open_rpc_wake_file = kv.get("OPEN_RPC_WAKE_FILE")
-    think_loop = kv.get("THINK_LOOP") == "1"
-    cancelled = False
-    if open_rpc_wake_file:
-        open_rpc_done_file = kv.get("OPEN_RPC_DONE_FILE")
-        s0, s1, s2 = STEP_SEQ, STEP_SEQ + 1, STEP_SEQ + 2
-        STEP_SEQ += 3
-        timer_tid = f"{SESSION_ID}/task-{s1}"
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": f"call_sched_{s0}",
-                    "title": "Schedule",
-                    "status": "completed",
-                    "rawInput": {"DurationSeconds": 1800, "Prompt": "check status"},
-                },
-            },
-        })
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s0,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "",
-                "tool_calls": [{
-                    "id": f"tp_sched_{s0}",
-                    "name": "schedule",
-                    "args": {"DurationSeconds": 1800, "Prompt": "check status"},
-                }],
-            },
-            {
-                "step_index": s1,
-                "type": "GENERIC",
-                "status": "RUNNING",
-                "content": f"Tool is running as a background task with task id: {timer_tid}\nTask Description: One-shot timer (30m)",
-            },
-        ])
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "INITIAL_TIMER_ARMED"},
-                },
-            },
-        })
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s2,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "INITIAL_TIMER_ARMED",
-            },
-        ])
-        while not os.path.exists(open_rpc_wake_file):
-            nxt = read_line(0.025)
-            if nxt == "":
-                sys.exit(0)
-            if nxt is None:
-                continue
-            try:
-                nmsg = json.loads(nxt)
-            except Exception:
-                continue
-            nmethod = nmsg.get("method")
-            nrid = nmsg.get("id")
-            if nmethod == "session/cancel":
-                log_trace({"method": "session/cancel"})
-                if nrid is not None:
-                    emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
-                cancelled = True
-                break
-            elif nrid is not None and nmethod is not None:
-                emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-        if cancelled:
-            continue
-        s3, s4 = STEP_SEQ, STEP_SEQ + 1
-        STEP_SEQ += 2
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s3,
-                "type": "SYSTEM_MESSAGE",
-                "status": "DONE",
-                "content": f"[Message] Task id \"{timer_tid}\" finished.\nsender={timer_tid}\nTimer fired.",
-            },
-        ])
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "WAKEUP_TIMER_DONE"},
-                },
-            },
-        })
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s4,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "WAKEUP_TIMER_DONE",
-            },
-        ])
-        if open_rpc_done_file:
-            while not os.path.exists(open_rpc_done_file):
-                nxt = read_line(0.025)
-                if nxt == "":
-                    sys.exit(0)
-                if nxt is None:
-                    continue
-                try:
-                    nmsg = json.loads(nxt)
-                except Exception:
-                    continue
-                nmethod = nmsg.get("method")
-                nrid = nmsg.get("id")
-                if nmethod == "session/cancel":
-                    log_trace({"method": "session/cancel"})
-                    if nrid is not None:
-                        emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-                    emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
-                    cancelled = True
-                    break
-                elif nrid is not None and nmethod is not None:
-                    emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-            if cancelled:
-                continue
-        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
-        continue
-    open_rpc_bg_still_running_file = kv.get("OPEN_RPC_BG_STILL_RUNNING_FILE")
-    if open_rpc_bg_still_running_file:
-        open_rpc_bg_finish_file = kv.get("OPEN_RPC_BG_FINISH_FILE")
-        s0, s1, s2 = STEP_SEQ, STEP_SEQ + 1, STEP_SEQ + 2
-        STEP_SEQ += 3
-        bg_tid = f"{SESSION_ID}/task-{s1}"
-        bg_call_id = f"call_bg_cmd_{s0}"
-        bg_log_path = f"/tmp/{SESSION_ID}-task-{s1}.log"
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": bg_call_id,
-                    "kind": "execute",
-                    "status": "completed",
-                    "rawInput": {
-                        "CommandLine": "./bench.py",
-                        "NotificationTimeoutSeconds": 180,
-                        "WaitMsBeforeAsync": 5000,
-                    },
-                    "rawOutput": (
-                        f"Tool is running as a background task with task id: {bg_tid}\n"
-                        f"Task Description: ./bench.py\n"
-                        f"Task logs are available at: file://{bg_log_path}\n"
-                    ),
-                },
-            },
-        })
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s0,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "",
-                "tool_calls": [{
-                    "id": f"tp_cmd_{s0}",
-                    "name": "run_command",
-                    "args": {
-                        "CommandLine": "./bench.py",
-                        "NotificationTimeoutSeconds": 180,
-                        "WaitMsBeforeAsync": 5000,
-                    },
-                }],
-            },
-            {
-                "step_index": s1,
-                "type": "GENERIC",
-                "status": "RUNNING",
-                "content": (
-                    f"Tool is running as a background task with task id: {bg_tid}\n"
-                    f"Task Description: ./bench.py\n"
-                    f"Task logs are available at: file://{bg_log_path}\n"
-                ),
-            },
-        ])
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "BG_CMD_STARTED"},
-                },
-            },
-        })
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s2,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "BG_CMD_STARTED",
-            },
-        ])
-        while not os.path.exists(open_rpc_bg_still_running_file):
-            nxt = read_line(0.025)
-            if nxt == "":
-                sys.exit(0)
-            if nxt is None:
-                continue
-            try:
-                nmsg = json.loads(nxt)
-            except Exception:
-                continue
-            nmethod = nmsg.get("method")
-            nrid = nmsg.get("id")
-            if nmethod == "session/cancel":
-                log_trace({"method": "session/cancel"})
-                if nrid is not None:
-                    emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
-                cancelled = True
-                break
-            elif nrid is not None and nmethod is not None:
-                emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-        if cancelled:
-            continue
-        s3, s4, s5, s6 = STEP_SEQ, STEP_SEQ + 1, STEP_SEQ + 2, STEP_SEQ + 3
-        STEP_SEQ += 4
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s3,
-                "type": "SYSTEM_MESSAGE",
-                "status": "DONE",
-                "content": (
-                    f"<SYSTEM_MESSAGE>\n"
-                    f"[Message] timestamp=2026-12-03T14:00:00Z sender={bg_tid} "
-                    f"priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 180s: ./bench.py\n"
-                    f"</SYSTEM_MESSAGE>"
-                ),
-            },
-        ])
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": f"call_mt_{s4}",
-                    "title": "Run manage_task",
-                    "status": "completed",
-                    "rawInput": {"Action": "status", "TaskId": bg_tid},
-                    "rawOutput": f"Task: {bg_tid}\nStatus: RUNNING\n",
-                },
-            },
-        })
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "STILL_RUNNING_CHECKED"},
-                },
-            },
-        })
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s4,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "",
-                "tool_calls": [{
-                    "id": f"tp_mt_{s4}",
-                    "name": "manage_task",
-                    "args": {"Action": "status", "TaskId": bg_tid},
-                }],
-            },
-            {
-                "step_index": s5,
-                "type": "GENERIC",
-                "status": "DONE",
-                "content": f"Task: {bg_tid}\nStatus: RUNNING\n",
-            },
-            {
-                "step_index": s6,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "STILL_RUNNING_CHECKED",
-            },
-        ])
-        if open_rpc_bg_finish_file:
-            while not os.path.exists(open_rpc_bg_finish_file):
-                nxt = read_line(0.025)
-                if nxt == "":
-                    sys.exit(0)
-                if nxt is None:
-                    continue
-                try:
-                    nmsg = json.loads(nxt)
-                except Exception:
-                    continue
-                nmethod = nmsg.get("method")
-                nrid = nmsg.get("id")
-                if nmethod == "session/cancel":
-                    log_trace({"method": "session/cancel"})
-                    if nrid is not None:
-                        emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-                    emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
-                    cancelled = True
-                    break
-                elif nrid is not None and nmethod is not None:
-                    emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-            if cancelled:
-                continue
-        s7, s8 = STEP_SEQ, STEP_SEQ + 1
-        STEP_SEQ += 2
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s7,
-                "type": "SYSTEM_MESSAGE",
-                "status": "DONE",
-                "content": (
-                    f"<SYSTEM_MESSAGE>\n"
-                    f"[Message] timestamp=2026-12-03T14:05:00Z sender={bg_tid} "
-                    f"priority=MESSAGE_PRIORITY_HIGH content=Task id \"{bg_tid}\" finished with result:\n"
-                    f"Command exited with code 0.\n"
-                    f"</SYSTEM_MESSAGE>"
-                ),
-            },
-        ])
-        emit({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": SESSION_ID,
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "BG_CMD_FINISHED"},
-                },
-            },
-        })
-        append_transcript(SESSION_ID, [
-            {
-                "step_index": s8,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "BG_CMD_FINISHED",
-            },
-        ])
-        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
-        continue
-    if wait_file:
-        next_think_at = time.monotonic() + 0.15
-        think_step = 0
-        while not os.path.exists(wait_file):
-            now_m = time.monotonic()
-            if think_loop and now_m >= next_think_at:
-                think_step += 1
-                emit({
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": {
-                        "sessionId": SESSION_ID,
-                        "update": {
-                            "sessionUpdate": "agent_thought_chunk",
-                            "content": {"type": "text", "text": f"thinking step {think_step}\n"},
-                        },
-                    },
-                })
-                next_think_at = now_m + 0.15
-            slice_sec = 0.025
-            if think_loop:
-                slice_sec = min(slice_sec, max(0.005, next_think_at - time.monotonic()))
-            nxt = read_line(slice_sec)
-            if nxt == "":
-                sys.exit(0)
-            if nxt is None:
-                continue
-            try:
-                nmsg = json.loads(nxt)
-            except Exception:
-                continue
-            nmethod = nmsg.get("method")
-            nrid = nmsg.get("id")
-            if nmethod == "session/cancel":
-                log_trace({"method": "session/cancel"})
-                if nrid is not None:
-                    emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
-                cancelled = True
-                break
-            elif nmethod == "session/prompt":
-                # Real `agy acp` completes the prior `session/prompt` RPC immediately with
-                # `stopReason: "end_turn"` and seamlessly injects the concurrent steer prompt
-                # without force cancellation.
-                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
-                PENDING_LINES.appendleft(nxt)
-                cancelled = True
-                break
-            elif nrid is not None and nmethod is not None:
-                emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
-
-    if cancelled:
-        continue
-
-    tag_match = re.search(r"NOTIFY_TAG=([A-Za-z0-9_]+)", text)
-    if tag_match:
-        reply = f"REPLY={tag_match.group(1)}"
-    elif "CODEX_NOTIFY" in text:
-        reply = "REPLY=CODEX_NOTIFY"
-    elif kv.get("ECHO"):
-        reply = f"REPLY={kv['ECHO']}"
-    else:
-        reply = "REPLY=ACK_TURN"
-
-    emit({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {
-            "sessionId": SESSION_ID,
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": reply},
-            },
-        },
-    })
-    emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
-"#;
-
-#[cfg(unix)]
-fn install_mock_script(
-    slot: &std::sync::OnceLock<PathBuf>,
-    kind: ProviderKind,
-    filename: &str,
-    contents: &str,
-) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    init_orbit_exe_override();
-    slot.get_or_init(|| {
-        let dir = base_tmp_dir().join(format!("orb_reg_mocks_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create mock dir");
-        let script = dir.join(filename);
-        std::fs::write(&script, contents).expect("write mock script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod mock script");
-        orbit_providers::set_provider_executable_override(kind, script.clone());
-        script
-    })
-    .clone()
-}
-
-fn base_tmp_dir() -> PathBuf {
-    if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    }
-}
-
-struct TempTestDir(PathBuf);
-
-impl std::ops::Deref for TempTestDir {
-    type Target = Path;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        orbit_shim::kill_all_shims_in_dir_sync(&self.0.join("shims"));
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn new_temp_dir(tag: &str) -> TempTestDir {
-    let uid = &Uuid::new_v4().simple().to_string()[..8];
-    let dir = base_tmp_dir().join(format!("orb_reg_{tag}_{uid}"));
-    std::fs::create_dir_all(&dir).expect("mkdir temp");
-    TempTestDir(dir)
-}
-
-async fn wait_until<F, Fut>(timeout: Duration, mut pred: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if pred().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
-    false
-}
-
-async fn open_core(db_path: PathBuf) -> Arc<OrbitAppCore> {
-    tokio::task::spawn_blocking(move || OrbitAppCore::open(&db_path, false).expect("open core"))
-        .await
-        .expect("spawn_blocking open")
-}
-
-async fn open_and_connect_core(db_path: PathBuf, uri: String) -> (Arc<OrbitAppCore>, String) {
-    let core = open_core(db_path).await;
-    let card = core.pair_host(&uri).expect("pair host");
-    let host_id = card.host_id.clone();
-    core.connect_host_async(host_id.clone());
-    let online = wait_until(Duration::from_secs(12), || {
-        let c = Arc::clone(&core);
-        let hid = host_id.clone();
-        async move {
-            c.host_detail(&hid)
-                .map(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
-                .unwrap_or(false)
-        }
-    })
-    .await;
-    assert!(online, "OrbitAppCore must connect directly to daemon");
-    (core, host_id)
-}
-
-async fn drop_core(core: Arc<OrbitAppCore>) {
-    let _ = tokio::task::spawn_blocking(move || drop(core)).await;
-}
-
-#[cfg(unix)]
-fn init_git_repo(dir: &Path) {
-    std::fs::create_dir_all(dir).expect("mkdir repo");
-    let run = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run(&["init", "-b", "main"]);
-    run(&["config", "user.email", "test@orbit.local"]);
-    run(&["config", "user.name", "Orbit Test"]);
-    std::fs::write(dir.join("README.md"), "# Pitfall Regression Repo\n").expect("write readme");
-    run(&["add", "."]);
-    run(&["commit", "-m", "initial commit"]);
-}
-
-fn turn_user_prompt_text(turn: &orbit_client_core::stage::StageTurnView) -> String {
-    match &turn.user_prompt {
-        Some(orbit_client_core::app_core::TimelineItemView::UserPrompt { text, .. }) => {
-            text.clone()
-        }
-        _ => String::new(),
-    }
-}
-
-fn turn_reply_texts(turn: &orbit_client_core::stage::StageTurnView) -> Vec<String> {
-    let mut texts = Vec::new();
-    for seg in &turn.live_segments {
-        if let orbit_client_core::stage::TurnLiveSegmentView::AssistantMessage { item, .. } = seg
-            && let orbit_client_core::app_core::TimelineItemView::AssistantMessage { text, .. } =
-                item
-        {
-            texts.push(text.clone());
-        }
-    }
-    if let Some(orbit_client_core::app_core::TimelineItemView::AssistantMessage { text, .. }) =
-        &turn.terminal_reply
-        && !texts.iter().any(|t| t == text)
-    {
-        texts.push(text.clone());
-    }
-    texts
-}
-
-fn stage_has_text(core: &OrbitAppCore, host_id: &str, agent_id: &str, needle: &str) -> bool {
-    let stage = core.agent_stage(host_id, agent_id);
-    stage
-        .turns
-        .iter()
-        .any(|t| turn_reply_texts(t).iter().any(|txt| txt.contains(needle)))
-}
-
-fn stage_settled_with_text(
-    core: &OrbitAppCore,
-    host_id: &str,
-    agent_id: &str,
-    needle: &str,
-) -> bool {
-    let settled = core
-        .host_detail(host_id)
-        .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == agent_id))
-        .is_some_and(|a| !a.is_running && !a.is_awaiting_permission);
-    settled && stage_has_text(core, host_id, agent_id, needle)
-}
-
-fn make_seed_workspace(ws_id: &str, cwd: &str, title: &str) -> WorkspaceSummary {
-    let now = Utc::now();
-    WorkspaceSummary {
-        workspace_id: ws_id.into(),
-        title: title.into(),
-        cwd: cwd.into(),
-        git_branch: None,
-        is_worktree: false,
-        updated_at: now,
-        source_cwd: None,
-        base_ref: None,
-        parent_workspace_id: None,
-        archived_at: None,
-        background: false,
-        setup_status: WorkspaceSetupStatus::Idle,
-        mission_goal: None,
-        project_root: None,
-        board_revision: 0,
-        title_locked: false,
-        auto_clustered: false,
-        is_curated: false,
-    }
-}
-
-fn make_seed_agent(agent_id: &str, ws_id: &str, cwd: &str, title: &str) -> AgentSummary {
-    let now = Utc::now();
-    AgentSummary {
-        agent_id: agent_id.into(),
-        workspace_id: ws_id.into(),
-        cwd: cwd.into(),
-        title: title.into(),
-        provider: ProviderKind::ClaudeCode,
-        model: None,
-        effort: None,
-        fast_mode: false,
-        mode: SessionMode::AcceptEdits,
-        status: orbit_protocol::AgentStatus::Idle,
-        parent_agent_id: None,
-        parent_host_id: None,
-        latest_seq: 0,
-        timeline_epoch: 0,
-        created_at: now,
-        updated_at: now,
-        archived_at: None,
-        background: false,
-        auto_archive: false,
-        profile_id: None,
-        labels: HashMap::new(),
-        attention: AttentionState::None,
-        last_activity_at: Some(now),
-        last_human_prompt_at: None,
-        queued_prompts: Vec::new(),
-        read_seq: 0,
-        is_pinned: false,
-        pinned_order: 0,
-        handle: None,
-        cluster_suggestion: None,
-        task_summary: None,
-        forked_from_agent_id: None,
-        forked_at_seq: None,
-        acp_agent_id: None,
-        has_pending_async_work: false,
-        waiting_on: None,
-        foreground_started_at_ms: None,
-    }
-}
 
 // ============================================================================
 // PITFALL 1: Claude Multi-Turn Interrupt + Queue Flush (No Off-By-One)
@@ -1879,24 +73,11 @@ fn make_seed_agent(agent_id: &str, ws_id: &str, cwd: &str, title: &str) -> Agent
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_01_claude_no_off_by_one_on_multi_turn_interrupt_and_queue_flush() {
-    install_mock_script(
-        &MOCK_CLAUDE_PATH,
-        ProviderKind::ClaudeCode,
-        "mock_claude_reg.py",
-        MOCK_CLAUDE_SCRIPT,
-    );
+    ensure_mock_claude_installed();
     let home = new_temp_dir("p1_h");
     let work = new_temp_dir("p1_w");
 
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c1.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c1.db").await;
 
     core.create_agent(
         &host_id,
@@ -1906,67 +87,46 @@ async fn pitfall_01_claude_no_off_by_one_on_multi_turn_interrupt_and_queue_flush
         "ECHO=ALPHA",
         None,
     );
-
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_") && !a.is_running && a.latest_seq > 0
-                    })
-                })
-            }
-        })
-        .await,
-        "Turn 1 (ALPHA) must finish idle"
-    );
-    let agent_id = core
-        .host_detail(&host_id)
-        .expect("detail")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_"))
-        .expect("real agent")
-        .agent_id;
-    core.open_agent_timeline(&host_id, &agent_id);
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=ALPHA") }
-        })
-        .await,
-        "Turn 1 reply must contain REPLY=ALPHA"
-    );
+    let agent_id = wait_first_real_agent_idle(
+        &core,
+        &host_id,
+        Duration::from_secs(12),
+        "Turn 1 (ALPHA) must finish idle",
+    )
+    .await;
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_id,
+        "REPLY=ALPHA",
+        Duration::from_secs(8),
+        "Turn 1 reply must contain REPLY=ALPHA",
+    )
+    .await;
 
     // Turn 2: normal sequential turn
     core.send_prompt(&host_id, &agent_id, "ECHO=BETA");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=BETA") }
-        })
-        .await,
-        "Turn 2 must finish with REPLY=BETA"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_id,
+        "REPLY=BETA",
+        Duration::from_secs(10),
+        "Turn 2 must finish with REPLY=BETA",
+    )
+    .await;
 
     // Turn 3: slow active turn -> wait until streaming chunk arrives -> explicit interrupt replacement
     core.send_prompt(&host_id, &agent_id, "ECHO=SLOW_CANCEL SLEEP_MS=4000");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_has_text(&c, &hid, &aid, "STREAMING=SLOW_CANCEL") }
-        })
-        .await,
-        "Slow turn must begin streaming before interrupt-flush"
-    );
+    wait_stage_text(
+        &core,
+        &host_id,
+        &agent_id,
+        "STREAMING=SLOW_CANCEL",
+        Duration::from_secs(10),
+        "Slow turn must begin streaming before interrupt-flush",
+    )
+    .await;
 
     core.send_prompt_with_behavior(
         &host_id,
@@ -1976,17 +136,15 @@ async fn pitfall_01_claude_no_off_by_one_on_multi_turn_interrupt_and_queue_flush
         Vec::new(),
         orbit_protocol::ActiveTurnBehavior::Interrupt,
     );
-
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=FLUSH_WINNER") }
-        })
-        .await,
-        "Flushed prompt must complete cleanly with REPLY=FLUSH_WINNER"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_id,
+        "REPLY=FLUSH_WINNER",
+        Duration::from_secs(12),
+        "Flushed prompt must complete cleanly with REPLY=FLUSH_WINNER",
+    )
+    .await;
 
     let after_flush = core.agent_stage(&host_id, &agent_id);
     assert!(
@@ -1998,16 +156,15 @@ async fn pitfall_01_claude_no_off_by_one_on_multi_turn_interrupt_and_queue_flush
 
     // Turn 4: subsequent turn after interrupt-flush must align 1:1 (zero off-by-one shift!)
     core.send_prompt(&host_id, &agent_id, "ECHO=POST_FLUSH_FINAL");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=POST_FLUSH_FINAL") }
-        })
-        .await,
-        "Final turn must complete with REPLY=POST_FLUSH_FINAL"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_id,
+        "REPLY=POST_FLUSH_FINAL",
+        Duration::from_secs(10),
+        "Final turn must complete with REPLY=POST_FLUSH_FINAL",
+    )
+    .await;
 
     let final_stage = core.agent_stage(&host_id, &agent_id);
     let last_turn = final_stage.turns.last().expect("final turn");
@@ -2035,24 +192,11 @@ async fn pitfall_01_claude_no_off_by_one_on_multi_turn_interrupt_and_queue_flush
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt() {
-    install_mock_script(
-        &MOCK_CODEX_PATH,
-        ProviderKind::Codex,
-        "mock_codex_reg.py",
-        MOCK_CODEX_SCRIPT,
-    );
+    ensure_mock_codex_installed();
     let home = new_temp_dir("p2_h");
     let work = new_temp_dir("p2_w");
 
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c2.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c2.db").await;
 
     core.create_agent(
         &host_id,
@@ -2062,55 +206,34 @@ async fn pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt() {
         "ECHO=CODEX_1",
         None,
     );
-
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_") && !a.is_running && a.latest_seq > 0
-                    })
-                })
-            }
-        })
-        .await,
-        "Codex Turn 1 must finish idle"
-    );
-    let agent_id = core
-        .host_detail(&host_id)
-        .expect("detail")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_"))
-        .expect("codex agent")
-        .agent_id;
-    core.open_agent_timeline(&host_id, &agent_id);
-
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=CODEX_1") }
-        })
-        .await,
-        "Codex Turn 1 must reply with REPLY=CODEX_1"
-    );
+    let agent_id = wait_first_real_agent_idle(
+        &core,
+        &host_id,
+        Duration::from_secs(12),
+        "Codex Turn 1 must finish idle",
+    )
+    .await;
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_id,
+        "REPLY=CODEX_1",
+        Duration::from_secs(8),
+        "Codex Turn 1 must reply with REPLY=CODEX_1",
+    )
+    .await;
 
     // Slow turn -> steer active turn mid-flight
     core.send_prompt(&host_id, &agent_id, "ECHO=CODEX_STEER_BASE SLEEP_MS=2000");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_has_text(&c, &hid, &aid, "STREAMING=CODEX_STEER_BASE") }
-        })
-        .await,
-        "Codex slow steer base turn must start streaming"
-    );
+    wait_stage_text(
+        &core,
+        &host_id,
+        &agent_id,
+        "STREAMING=CODEX_STEER_BASE",
+        Duration::from_secs(10),
+        "Codex slow steer base turn must start streaming",
+    )
+    .await;
     core.send_prompt_with_behavior(
         &host_id,
         &agent_id,
@@ -2119,31 +242,27 @@ async fn pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt() {
         Vec::new(),
         orbit_protocol::ActiveTurnBehavior::Steer,
     );
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                stage_settled_with_text(&c, &hid, &aid, "REPLY=CODEX_STEER_BASE+CODEX_STEERED")
-            }
-        })
-        .await,
-        "Steered Codex turn must incorporate CODEX_STEERED and settle idle"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_id,
+        "REPLY=CODEX_STEER_BASE+CODEX_STEERED",
+        Duration::from_secs(10),
+        "Steered Codex turn must incorporate CODEX_STEERED and settle idle",
+    )
+    .await;
 
     // Slow turn -> interrupt replacement
     core.send_prompt(&host_id, &agent_id, "ECHO=CODEX_SLOW SLEEP_MS=4000");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_has_text(&c, &hid, &aid, "STREAMING=CODEX_SLOW") }
-        })
-        .await,
-        "Codex slow turn must start streaming before interrupt"
-    );
+    wait_stage_text(
+        &core,
+        &host_id,
+        &agent_id,
+        "STREAMING=CODEX_SLOW",
+        Duration::from_secs(10),
+        "Codex slow turn must start streaming before interrupt",
+    )
+    .await;
     core.send_prompt_with_behavior(
         &host_id,
         &agent_id,
@@ -2152,16 +271,15 @@ async fn pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt() {
         Vec::new(),
         orbit_protocol::ActiveTurnBehavior::Interrupt,
     );
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=CODEX_REPLACE") }
-        })
-        .await,
-        "Interrupt replacement turn must finish with REPLY=CODEX_REPLACE"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_id,
+        "REPLY=CODEX_REPLACE",
+        Duration::from_secs(12),
+        "Interrupt replacement turn must finish with REPLY=CODEX_REPLACE",
+    )
+    .await;
     assert!(
         !stage_has_text(&core, &host_id, &agent_id, "REPLY=CODEX_SLOW"),
         "Interrupted Codex slow turn must not finish with REPLY=CODEX_SLOW"
@@ -2169,16 +287,15 @@ async fn pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt() {
 
     // Final turn after steer + interrupt must align 1:1
     core.send_prompt(&host_id, &agent_id, "ECHO=CODEX_AFTER");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=CODEX_AFTER") }
-        })
-        .await,
-        "Post-interrupt Codex turn must finish with REPLY=CODEX_AFTER"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_id,
+        "REPLY=CODEX_AFTER",
+        Duration::from_secs(10),
+        "Post-interrupt Codex turn must finish with REPLY=CODEX_AFTER",
+    )
+    .await;
 
     let final_stage = core.agent_stage(&host_id, &agent_id);
     let last_turn = final_stage.turns.last().expect("final codex turn");
@@ -2203,9 +320,7 @@ async fn pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_03_tail_first_pagination_fetch_before_and_lazy_tool_diff() {
     let home = new_temp_dir("p3_h");
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
+    let (_addr, rt, uri) = spawn_daemon_with_uri(&home, None).await;
 
     let ws_id = "ws_pag_1";
     let agent_id = "ag_pag_1";
@@ -2217,7 +332,6 @@ async fn pitfall_03_tail_first_pagination_fetch_before_and_lazy_tool_diff() {
         .upsert_agent(&make_seed_agent(agent_id, ws_id, &cwd, "Big Session"), None)
         .expect("upsert agent");
 
-    // Construct a 500-line unified diff on Turn 209
     let mut big_diff = String::from(
         "diff --git a/src/big.rs b/src/big.rs\n--- a/src/big.rs\n+++ b/src/big.rs\n@@ -1,0 +1,500 @@\n",
     );
@@ -2276,60 +390,31 @@ async fn pitfall_03_tail_first_pagination_fetch_before_and_lazy_tool_diff() {
     }
     assert!(diff_seq > 0, "diff_seq must be recorded");
 
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
     let (core, host_id) = open_and_connect_core(home.join("c3.db"), uri).await;
-
     core.open_agent_timeline(&host_id, agent_id);
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                let d = c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
-                    host_id: hid,
-                    agent_id: agent_id.into(),
-                    since_revision: 0,
-                    since_aux_revision: None,
-                    turn_limit: Some(40),
-                    since_window_start_turn_index: None,
-                });
-                d.latest_seq >= 421 && !d.changed_turns.is_empty()
-            }
-        })
-        .await,
-        "Initial tail catchup must load tail turns with latest_seq >= 421"
-    );
-
-    let initial_delta = core.agent_stage_delta_by_request(&AgentStageDeltaRequest {
+    let mk_req = || AgentStageDeltaRequest {
         host_id: host_id.clone(),
         agent_id: agent_id.into(),
         since_revision: 0,
         since_aux_revision: None,
         turn_limit: Some(40),
         since_window_start_turn_index: None,
-    });
-    assert!(
-        initial_delta.changed_turns.len() <= 40,
-        "Initial windowed delta must return at most 40 turns, got {}",
-        initial_delta.changed_turns.len()
-    );
-    assert!(
-        initial_delta.has_older_turns,
-        "has_older_turns must be true"
-    );
-    assert!(
-        initial_delta.has_older_history,
-        "has_older_history must be true"
-    );
-    assert!(
-        initial_delta.oldest_loaded_seq > 1,
-        "Tail catchup must start after seq 1, got {}",
-        initial_delta.oldest_loaded_seq
-    );
+    };
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            let d = core.agent_stage_delta_by_request(&mk_req());
+            d.latest_seq >= 421 && !d.changed_turns.is_empty()
+        },
+        "Initial tail catchup must load tail turns with latest_seq >= 421",
+    )
+    .await;
+
+    let initial_delta = core.agent_stage_delta_by_request(&mk_req());
+    assert!(initial_delta.changed_turns.len() <= 40);
+    assert!(initial_delta.has_older_turns);
+    assert!(initial_delta.has_older_history);
+    assert!(initial_delta.oldest_loaded_seq > 1);
     let last_turn = initial_delta.changed_turns.last().expect("tail turn");
     assert!(turn_user_prompt_text(last_turn).contains("PROMPT_210"));
     assert!(
@@ -2339,46 +424,26 @@ async fn pitfall_03_tail_first_pagination_fetch_before_and_lazy_tool_diff() {
     );
 
     let opts_delta = core.agent_stage_delta_with_options(&host_id, agent_id, 0, None, Some(40));
-    assert!(
-        opts_delta.has_older_history,
-        "agent_stage_delta_with_options must propagate has_older_history"
-    );
+    assert!(opts_delta.has_older_history);
 
-    // Lazy on-demand tool diff must recover the full 500-line FileEdit diff
     let diffs = core.get_tool_call_diff(&host_id, agent_id, diff_seq);
-    assert!(
-        !diffs.is_empty(),
-        "get_tool_call_diff must return parsed FileEdit diff"
-    );
-    assert!(
-        diffs[0].additions >= 500 || diffs.iter().map(|d| d.lines.len()).sum::<usize>() >= 400,
-        "Lazy diff must preserve full additions/rendered lines, got {:?}",
-        (diffs[0].additions, diffs[0].lines.len())
-    );
+    assert!(!diffs.is_empty());
+    assert!(diffs[0].additions >= 500 || diffs.iter().map(|d| d.lines.len()).sum::<usize>() >= 400);
 
-    // Paginate backward over FetchTimelineBefore until all 210 turns reach seq 1
     let mut prev_oldest = initial_delta.oldest_loaded_seq;
     for _ in 0..10 {
-        if prev_oldest <= 1 {
+        if prev_oldest <= 1 || !core.load_older_agent_timeline(&host_id, agent_id, 150) {
             break;
         }
-        let dispatched = core.load_older_agent_timeline(&host_id, agent_id, 150);
-        if !dispatched {
-            break;
-        }
-        let decreased = wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                let d = c.agent_stage_delta_with_options(&hid, agent_id, 0, None, Some(40));
+        assert_wait_sync(
+            Duration::from_secs(8),
+            || {
+                let d = core.agent_stage_delta_with_options(&host_id, agent_id, 0, None, Some(40));
                 d.oldest_loaded_seq > 0 && d.oldest_loaded_seq < prev_oldest
-            }
-        })
+            },
+            &format!("FetchTimelineBefore must lower oldest_loaded_seq below {prev_oldest}"),
+        )
         .await;
-        assert!(
-            decreased,
-            "FetchTimelineBefore must lower oldest_loaded_seq below {prev_oldest}"
-        );
         prev_oldest = core
             .agent_stage_delta_with_options(&host_id, agent_id, 0, None, Some(40))
             .oldest_loaded_seq;
@@ -2389,24 +454,11 @@ async fn pitfall_03_tail_first_pagination_fetch_before_and_lazy_tool_diff() {
     assert!(!full_delta.has_older_history);
 
     let full_stage = core.agent_stage(&host_id, agent_id);
-    assert_eq!(
-        full_stage.turns.len(),
-        210,
-        "All 210 turns must be reconstructed after paging"
-    );
+    assert_eq!(full_stage.turns.len(), 210);
     for (idx, turn) in full_stage.turns.iter().enumerate() {
-        let expected = format!("PROMPT_{}", idx + 1);
-        assert_eq!(
-            turn_user_prompt_text(turn),
-            expected,
-            "Missing or out-of-order turn {}",
-            idx + 1
-        );
+        assert_eq!(turn_user_prompt_text(turn), format!("PROMPT_{}", idx + 1));
         if idx > 0 {
-            assert!(
-                turn.anchor_seq > full_stage.turns[idx - 1].anchor_seq,
-                "anchor_seq must strictly increase across paginated history"
-            );
+            assert!(turn.anchor_seq > full_stage.turns[idx - 1].anchor_seq);
         }
     }
 
@@ -2437,26 +489,7 @@ async fn pitfall_04_off_lan_relay_propagation_and_fleet_configure_host_relay() {
         .keypair
         .public_key_b64
         .clone();
-
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay");
-    let relay_addr = relay_listener.local_addr().expect("relay addr");
-    drop(relay_listener);
-    let relay_url = format!("ws://{relay_addr}");
-
-    let mut allowed = HashSet::new();
-    allowed.insert(pubkey_a);
-    allowed.insert(pubkey_b);
-    let relay_handle = tokio::spawn(async move {
-        let _ = run_relay(RelayConfig {
-            listen_addr: relay_addr,
-            allowed_pubkeys: Arc::new(allowed),
-            fleet_token: None,
-        })
-        .await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (relay_url, relay_handle) = start_allowlisted_relay(&[pubkey_a, pubkey_b]).await;
 
     let (addr_a, rt_a) = spawn_embedded_daemon(home_a.clone(), None)
         .await
@@ -2464,87 +497,74 @@ async fn pitfall_04_off_lan_relay_propagation_and_fleet_configure_host_relay() {
     let (addr_b, rt_b) = spawn_embedded_daemon(home_b.clone(), None)
         .await
         .expect("spawn daemon b");
-
     assert!(rt_a.effective_host_info().await.relay_url.is_none());
     assert!(rt_b.effective_host_info().await.relay_url.is_none());
 
-    // Desktop core #1 pairs with both daemons directly (without relay initially)
     let core1 = open_core(tmp_root.join("c1.db")).await;
-    let uri_a = rt_a
-        .build_pairing_offer(vec![format!("ws://{addr_a}/ws")], None)
-        .expect("offer a")
-        .to_qr_uri()
-        .expect("uri a");
-    let uri_b = rt_b
-        .build_pairing_offer(vec![format!("ws://{addr_b}/ws")], None)
-        .expect("offer b")
-        .to_qr_uri()
-        .expect("uri b");
-    let hid_a = core1.pair_host(&uri_a).expect("pair a").host_id;
-    let hid_b = core1.pair_host(&uri_b).expect("pair b").host_id;
-    core1.connect_all_hosts();
+    let hid_a = core1
+        .pair_host(&direct_pairing_uri(&rt_a, addr_a, None))
+        .expect("pair a")
+        .host_id;
+    let hid_b = core1
+        .pair_host(&direct_pairing_uri(&rt_b, addr_b, None))
+        .expect("pair b")
+        .host_id;
 
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core1);
-            let ha = hid_a.clone();
-            let hb = hid_b.clone();
-            async move {
-                let a_ok = c
-                    .host_detail(&ha)
-                    .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect);
-                let b_ok = c
-                    .host_detail(&hb)
-                    .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect);
-                a_ok && b_ok
-            }
-        })
-        .await,
-        "Desktop core1 must connect directly to both daemons"
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            core1
+                .host_detail(&hid_a)
+                .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
+                && core1
+                    .host_detail(&hid_b)
+                    .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
+        },
+        "Desktop core1 must connect directly to both daemons",
+    )
+    .await;
+
+    assert_eq!(
+        core1
+            .apply_relay_to_fleet(&relay_url)
+            .expect("apply_relay_to_fleet"),
+        2
     );
 
-    let updated = core1
-        .apply_relay_to_fleet(&relay_url)
-        .expect("apply_relay_to_fleet");
-    assert_eq!(updated, 2);
+    assert_wait(
+        Duration::from_secs(10),
+        || async {
+            rt_a.effective_host_info().await.relay_url.as_deref() == Some(relay_url.as_str())
+                && rt_b.effective_host_info().await.relay_url.as_deref() == Some(relay_url.as_str())
+        },
+        "Both daemons must receive ConfigureHostRelay and expose effective_host_info().relay_url",
+    )
+    .await;
 
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let ra = Arc::clone(&rt_a);
-            let rb = Arc::clone(&rt_b);
-            let rurl = relay_url.clone();
-            async move {
-                ra.effective_host_info().await.relay_url.as_deref() == Some(rurl.as_str())
-                    && rb.effective_host_info().await.relay_url.as_deref() == Some(rurl.as_str())
-            }
-        })
-        .await,
-        "Both daemons must receive ConfigureHostRelay and expose effective_host_info().relay_url"
-    );
+    assert_wait(
+        Duration::from_secs(8),
+        || async {
+            connect_via_relay(
+                &relay_url,
+                &rt_a.keypair.public_key_b64,
+                &rt_a.pairing_secret,
+                None,
+            )
+            .await
+            .is_ok()
+                && connect_via_relay(
+                    &relay_url,
+                    &rt_b.keypair.public_key_b64,
+                    &rt_b.pairing_secret,
+                    None,
+                )
+                .await
+                .is_ok()
+        },
+        "Both daemons must finish outbound registration on relay",
+    )
+    .await;
 
-    // Wait briefly until both daemons finish outbound relay registration
-    let secret_a = rt_a.pairing_secret.clone();
-    let secret_b = rt_b.pairing_secret.clone();
-    let pk_a = rt_a.keypair.public_key_b64.clone();
-    let pk_b = rt_b.keypair.public_key_b64.clone();
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let rurl = relay_url.clone();
-            let pka = pk_a.clone();
-            let sa = secret_a.clone();
-            let pkb = pk_b.clone();
-            let sb = secret_b.clone();
-            async move {
-                let ok_a = connect_via_relay(&rurl, &pka, &sa, None).await.is_ok();
-                let ok_b = connect_via_relay(&rurl, &pkb, &sb, None).await.is_ok();
-                ok_a && ok_b
-            }
-        })
-        .await,
-        "Both daemons must finish outbound registration on relay"
-    );
-
-    // Off-LAN Mobile core #2 has unreachable direct LAN endpoints and must connect to BOTH via OnlineRelay
     let core2 = open_core(tmp_root.join("c2.db")).await;
     let mob_uri_a = rt_a
         .build_pairing_offer(vec!["ws://127.0.0.1:1/ws".into()], Some(relay_url.clone()))
@@ -2558,57 +578,42 @@ async fn pitfall_04_off_lan_relay_propagation_and_fleet_configure_host_relay() {
         .expect("mob uri b");
     let mob_ha = core2.pair_host(&mob_uri_a).expect("mob pair a").host_id;
     let mob_hb = core2.pair_host(&mob_uri_b).expect("mob pair b").host_id;
-    core2.connect_all_hosts();
 
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core2);
-            let ha = mob_ha.clone();
-            let hb = mob_hb.clone();
-            async move {
-                let a_ok = c
-                    .host_detail(&ha)
-                    .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineRelay);
-                let b_ok = c
-                    .host_detail(&hb)
-                    .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineRelay);
-                a_ok && b_ok
-            }
-        })
-        .await,
-        "Off-LAN client must reach both fleet hosts over OnlineRelay"
-    );
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            core2
+                .host_detail(&mob_ha)
+                .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineRelay)
+                && core2
+                    .host_detail(&mob_hb)
+                    .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineRelay)
+        },
+        "Off-LAN client must reach both fleet hosts over OnlineRelay",
+    )
+    .await;
 
-    // Fresh core #3 connecting directly without relay_url must auto-adopt Daemon A's relay_url from Welcome
     let core3 = open_core(tmp_root.join("c3.db")).await;
-    let welcome_uri_a = rt_a
-        .build_pairing_offer(vec![format!("ws://{addr_a}/ws")], None)
-        .expect("welcome offer a")
-        .to_qr_uri()
-        .expect("welcome uri a");
-    let w_ha = core3.pair_host(&welcome_uri_a).expect("pair c3").host_id;
-    core3.connect_host_async(w_ha.clone());
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core3);
-            let ha = w_ha.clone();
-            let rurl = relay_url.clone();
-            async move {
-                c.host_detail(&ha).is_some_and(|d| {
-                    d.host.connection_state == HostConnectionState::OnlineDirect
-                        && d.host.relay_url.as_deref() == Some(rurl.as_str())
-                })
-            }
-        })
-        .await,
-        "Client pairing directly without relay_url must auto-adopt host's relay_url from Welcome"
-    );
+    let w_ha = core3
+        .pair_host(&direct_pairing_uri(&rt_a, addr_a, None))
+        .expect("pair c3")
+        .host_id;
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            core3.host_detail(&w_ha).is_some_and(|d| {
+                d.host.connection_state == HostConnectionState::OnlineDirect
+                    && d.host.relay_url.as_deref() == Some(relay_url.as_str())
+            })
+        },
+        "Client pairing directly without relay_url must auto-adopt host's relay_url from Welcome",
+    )
+    .await;
 
     drop_core(core1).await;
     drop_core(core2).await;
     drop_core(core3).await;
-    drop(rt_a);
-    drop(rt_b);
+    drop((rt_a, rt_b));
     relay_handle.abort();
 }
 
@@ -2618,77 +623,37 @@ async fn pitfall_04_off_lan_relay_propagation_and_fleet_configure_host_relay() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_05_mission_workspace_parallel_worktree_isolation_and_handle_alias() {
-    install_mock_script(
-        &MOCK_CLAUDE_PATH,
-        ProviderKind::ClaudeCode,
-        "mock_claude_reg.py",
-        MOCK_CLAUDE_SCRIPT,
-    );
+    ensure_mock_claude_installed();
     let home = new_temp_dir("p5_h");
     let repo = new_temp_dir("p5_repo");
     init_git_repo(&repo);
 
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c5.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c5.db").await;
 
-    core.create_agent_with_profile(
-        orbit_client_core::app_core::CreateAgentRequest {
-            host_id: &host_id,
-            cwd: &repo.to_string_lossy(),
-            extra_dirs: Vec::new(),
-            provider: ProviderKind::ClaudeCode,
-            acp_agent_id: None,
-            model: None,
-            effort: None,
-            fast_mode: None,
-            mode: SessionMode::AcceptEdits,
-            initial_prompt: "[MOCK:FORK_WORKTREE]",
-            initial_display_prompt: None,
-            initial_badges: Vec::new(),
-            worktree_branch: None,
-            workspace_id: None,
-            handle: Some("alpha".into()),
-            auto_cluster: Some(false),
+    let repo_s = repo.to_string_lossy().to_string();
+    let mut alpha_req = app_create_agent_req(
+        &host_id,
+        &repo_s,
+        ProviderKind::ClaudeCode,
+        SessionMode::AcceptEdits,
+        "[MOCK:FORK_WORKTREE]",
+    );
+    alpha_req.handle = Some("alpha".into());
+    core.create_agent_with_profile(alpha_req, None);
+
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            let Some(d) = core.host_detail(&host_id) else {
+                return false;
+            };
+            let alpha = d.agents.iter().find(|a| !a.agent_id.starts_with("opt_") && a.handle.as_deref() == Some("alpha"));
+            let beta = d.agents.iter().find(|a| !a.agent_id.starts_with("opt_") && a.handle.as_deref() == Some("beta"));
+            matches!((alpha, beta), (Some(a), Some(b)) if !a.is_running && !b.is_running && a.latest_seq > 0 && b.latest_seq > 0 && a.workspace_id == b.workspace_id)
         },
-        None,
-    );
-
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                let Some(d) = c.host_detail(&hid) else {
-                    return false;
-                };
-                let alpha = d.agents.iter().find(|a| {
-                    !a.agent_id.starts_with("opt_") && a.handle.as_deref() == Some("alpha")
-                });
-                let beta = d.agents.iter().find(|a| {
-                    !a.agent_id.starts_with("opt_") && a.handle.as_deref() == Some("beta")
-                });
-                match (alpha, beta) {
-                    (Some(a), Some(b)) => {
-                        !a.is_running
-                            && !b.is_running
-                            && a.latest_seq > 0
-                            && b.latest_seq > 0
-                            && a.workspace_id == b.workspace_id
-                    }
-                    _ => false,
-                }
-            }
-        })
-        .await,
-        "@alpha and worktree-isolated @beta must both finish in the same Mission Workspace"
-    );
+        "@alpha and worktree-isolated @beta must both finish in the same Mission Workspace",
+    )
+    .await;
 
     let detail = core.host_detail(&host_id).expect("detail");
     let alpha = detail
@@ -2712,22 +677,17 @@ async fn pitfall_05_mission_workspace_parallel_worktree_isolation_and_handle_ali
     core.open_agent_timeline(&host_id, &alpha_id);
     core.open_agent_timeline(&host_id, &beta_id);
 
-    // Check workspace_peers reports 0 shared checkout peers and beta isolated
     core.send_prompt(&host_id, &alpha_id, "[MOCK:CHECK_PEERS]");
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = alpha_id.clone();
-            async move {
-                stage_settled_with_text(&c, &hid, &aid, "SHARED_COUNT=0 BETA_ISOLATED=True")
-            }
-        })
-        .await,
-        "workspace_peers must report zero shared_checkout_peers and BETA_ISOLATED=True"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &alpha_id,
+        "SHARED_COUNT=0 BETA_ISOLATED=True",
+        Duration::from_secs(12),
+        "workspace_peers must report zero shared_checkout_peers and BETA_ISOLATED=True",
+    )
+    .await;
 
-    // Rename @beta -> @beta-renamed and ensure @alpha messaging legacy `TARGET=beta` still resolves
     core.update_agent_with_handle(
         &host_id,
         &beta_id,
@@ -2738,51 +698,43 @@ async fn pitfall_05_mission_workspace_parallel_worktree_isolation_and_handle_ali
         None,
         Some("beta-renamed".into()),
     );
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let store = Arc::clone(&rt.store);
-            let bid = beta_id.clone();
-            async move {
-                store.get_agent(&bid).ok().flatten().is_some_and(|a| {
-                    a.handle.as_deref() == Some("beta-renamed")
-                        && a.labels
-                            .get(orbit_store::LABEL_HANDLE_ALIASES)
-                            .is_some_and(|raw| raw.split(',').any(|x| x.trim() == "beta"))
-                })
-            }
-        })
-        .await,
-        "Updating handle via UpdateAgent must persist `beta-renamed` and preserve old handle `beta` in orbit.handle_aliases"
-    );
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            rt.store.get_agent(&beta_id).ok().flatten().is_some_and(|a| {
+                a.handle.as_deref() == Some("beta-renamed")
+                    && a.labels
+                        .get(orbit_store::LABEL_HANDLE_ALIASES)
+                        .is_some_and(|raw| raw.split(',').any(|x| x.trim() == "beta"))
+            })
+        },
+        "Updating handle via UpdateAgent must persist `beta-renamed` and preserve old handle `beta` in orbit.handle_aliases",
+    )
+    .await;
 
     core.send_prompt(
         &host_id,
         &alpha_id,
         "[MOCK:MSG_PEER] TARGET=beta TEXT=ECHO=ALIAS_PING",
     );
-    let alpha_ok = wait_until(Duration::from_secs(15), || {
-        let c = Arc::clone(&core);
-        let hid = host_id.clone();
-        let aid = alpha_id.clone();
-        async move {
-            stage_settled_with_text(&c, &hid, &aid, "MSG_OK=True RESOLVED_VIA_ALIAS=True")
-        }
-    })
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &alpha_id,
+        "MSG_OK=True RESOLVED_VIA_ALIAS=True",
+        Duration::from_secs(15),
+        "message_peer with legacy handle `@beta` must succeed and report resolved_via_alias=true",
+    )
     .await;
-    assert!(
-        alpha_ok,
-        "message_peer with legacy handle `@beta` must succeed and report resolved_via_alias=true"
-    );
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let bid = beta_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &bid, "REPLY=ALIAS_PING") }
-        })
-        .await,
-        "@beta-renamed must receive the peer message via historical handle alias and reply with REPLY=ALIAS_PING"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &beta_id,
+        "REPLY=ALIAS_PING",
+        Duration::from_secs(20),
+        "@beta-renamed must receive the peer message via historical handle alias and reply with REPLY=ALIAS_PING",
+    )
+    .await;
 
     drop_core(core).await;
     drop(rt);
@@ -2794,9 +746,7 @@ async fn pitfall_05_mission_workspace_parallel_worktree_isolation_and_handle_ali
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
     let home = new_temp_dir("p6_h");
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
+    let (_addr, rt, uri) = spawn_daemon_with_uri(&home, None).await;
 
     let ws_id = "ws_dedup_1";
     let agent_id = "ag_dedup_1";
@@ -2811,15 +761,9 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
         )
         .expect("upsert agent");
 
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
     let (core1, host_id) = open_and_connect_core(home.join("c6_1.db"), uri.clone()).await;
     core1.open_agent_timeline(&host_id, agent_id);
 
-    // Turn 1 user prompt + streaming partial reply
     let ev_u1 = rt
         .store
         .append_timeline_event(
@@ -2857,17 +801,16 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
         .broadcast_tx
         .send(DaemonBroadcast::TimelineLive(ev_m1_partial));
 
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core1);
-            let hid = host_id.clone();
-            async move { stage_has_text(&c, &hid, agent_id, "Answer 1 partial") }
-        })
-        .await,
-        "core1 must observe live Turn 1 partial streaming message"
-    );
+    wait_stage_text(
+        &core1,
+        &host_id,
+        agent_id,
+        "Answer 1 partial",
+        Duration::from_secs(8),
+        "core1 must observe live Turn 1 partial streaming message",
+    )
+    .await;
 
-    // Turn 2 user prompt arrives BEFORE Turn 1 assistant finalization
     let ev_u2 = rt
         .store
         .append_timeline_event(
@@ -2886,7 +829,6 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
         .broadcast_tx
         .send(DaemonBroadcast::TimelineLive(ev_u2));
 
-    // Late Turn 1 finalization for item_id="m1" must update pre-boundary seq IN PLACE
     let (ev_m1_final, mutated) = rt
         .store
         .append_timeline_event_deduped(
@@ -2900,18 +842,13 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
             },
         )
         .expect("late finalization m1");
-    assert!(mutated, "Late finalization must update persisted row");
-    assert_eq!(
-        ev_m1_final.seq, m1_seq,
-        "Late finalization must update pre-boundary seq {} in place instead of jumping after Question 2",
-        m1_seq
-    );
+    assert!(mutated);
+    assert_eq!(ev_m1_final.seq, m1_seq);
     let _ = rt
         .orchestrator
         .broadcast_tx
         .send(DaemonBroadcast::TimelineLive(ev_m1_final));
 
-    // Turn 2 assistant finalization
     let ev_m2_final = rt
         .store
         .append_timeline_event(
@@ -2930,37 +867,33 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
         .broadcast_tx
         .send(DaemonBroadcast::TimelineLive(ev_m2_final));
 
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core1);
-            let hid = host_id.clone();
-            async move {
-                let st = c.agent_stage(&hid, agent_id);
-                st.turns.len() == 2
-                    && turn_reply_texts(&st.turns[0])
-                        .iter()
-                        .any(|s| s == "Answer 1 final")
-                    && turn_reply_texts(&st.turns[1])
-                        .iter()
-                        .any(|s| s == "Answer 2 final")
-            }
-        })
-        .await,
-        "Live core1 must keep Answer 1 final inside Turn 1 and Answer 2 final inside Turn 2"
-    );
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            let st = core1.agent_stage(&host_id, agent_id);
+            st.turns.len() == 2
+                && turn_reply_texts(&st.turns[0])
+                    .iter()
+                    .any(|s| s == "Answer 1 final")
+                && turn_reply_texts(&st.turns[1])
+                    .iter()
+                    .any(|s| s == "Answer 2 final")
+        },
+        "Live core1 must keep Answer 1 final inside Turn 1 and Answer 2 final inside Turn 2",
+    )
+    .await;
 
-    // Fresh core2 connecting over WS must receive identical non-duplicated 2-turn stage
     let (core2, host_id2) = open_and_connect_core(home.join("c6_2.db"), uri).await;
     core2.open_agent_timeline(&host_id2, agent_id);
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            async move { stage_has_text(&c, &hid, agent_id, "Answer 2 final") }
-        })
-        .await,
-        "Fresh core2 catchup must load both turns"
-    );
+    wait_stage_text(
+        &core2,
+        &host_id2,
+        agent_id,
+        "Answer 2 final",
+        Duration::from_secs(8),
+        "Fresh core2 catchup must load both turns",
+    )
+    .await;
 
     for (label, st) in [
         ("core1", core1.agent_stage(&host_id, agent_id)),
@@ -2969,18 +902,14 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
         assert_eq!(st.turns.len(), 2, "{label} must have exactly 2 turns");
         assert_eq!(turn_user_prompt_text(&st.turns[0]), "Question 1");
         assert_eq!(turn_user_prompt_text(&st.turns[1]), "Question 2");
-        let t1_replies = turn_reply_texts(&st.turns[0]);
-        let t2_replies = turn_reply_texts(&st.turns[1]);
         assert!(
-            t1_replies.iter().any(|s| s == "Answer 1 final"),
-            "{label} Turn 1 must contain Answer 1 final, got {:?}",
-            t1_replies
+            turn_reply_texts(&st.turns[0])
+                .iter()
+                .any(|s| s == "Answer 1 final")
         );
+        let t2 = turn_reply_texts(&st.turns[1]);
         assert!(
-            t2_replies.iter().any(|s| s == "Answer 2 final")
-                && !t2_replies.iter().any(|s| s.contains("Answer 1")),
-            "{label} Turn 2 must contain only Answer 2 final without leaking Answer 1, got {:?}",
-            t2_replies
+            t2.iter().any(|s| s == "Answer 2 final") && !t2.iter().any(|s| s.contains("Answer 1"))
         );
         assert_eq!(
             st.turns[0].turn_diffs.len() + st.turns[1].turn_diffs.len(),
@@ -3055,27 +984,14 @@ fn parse_shim_pid_record(pid_path: &Path) -> Option<(u32, Option<u32>)> {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_07_archive_agent_terminates_only_target_shim_pgid_without_signaling_siblings() {
-    install_mock_script(
-        &MOCK_CLAUDE_PATH,
-        ProviderKind::ClaudeCode,
-        "mock_claude_reg.py",
-        MOCK_CLAUDE_SCRIPT,
-    );
+    ensure_mock_claude_installed();
 
     let home = new_temp_dir("p7_h");
     let work = home.join("work");
     std::fs::create_dir_all(&work).expect("create work dir");
     let shims_dir = home.join("shims");
 
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c7.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c7.db").await;
 
     // 1. Spawn Agent A and wait until its shim .pid file and initial turn settle.
     core.create_agent(
@@ -3086,26 +1002,22 @@ async fn pitfall_07_archive_agent_terminates_only_target_shim_pgid_without_signa
         "ECHO=AGENT_A",
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let sd = shims_dir.clone();
-            async move {
-                let agents_ready = c.host_detail(&hid).is_some_and(|d| {
-                    let real: Vec<_> = d
-                        .agents
-                        .iter()
-                        .filter(|a| !a.agent_id.starts_with("opt_"))
-                        .collect();
-                    real.len() == 1 && real[0].latest_seq > 0 && !real[0].is_running
-                });
-                agents_ready && list_shim_pid_files(&sd).len() == 1
-            }
-        })
-        .await,
-        "Agent A should spawn, write its shim .pid, and finish initial turn"
-    );
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            let agents_ready = core.host_detail(&host_id).is_some_and(|d| {
+                let real: Vec<_> = d
+                    .agents
+                    .iter()
+                    .filter(|a| !a.agent_id.starts_with("opt_"))
+                    .collect();
+                real.len() == 1 && real[0].latest_seq > 0 && !real[0].is_running
+            });
+            agents_ready && list_shim_pid_files(&shims_dir).len() == 1
+        },
+        "Agent A should spawn, write its shim .pid, and finish initial turn",
+    )
+    .await;
 
     let agent_a_id = core
         .host_detail(&host_id)
@@ -3113,7 +1025,7 @@ async fn pitfall_07_archive_agent_terminates_only_target_shim_pgid_without_signa
         .agents
         .into_iter()
         .find(|a| !a.agent_id.starts_with("opt_"))
-        .expect("agent A summary")
+        .expect("agent A")
         .agent_id;
     let a_pid_path = list_shim_pid_files(&shims_dir)
         .into_iter()
@@ -3133,26 +1045,22 @@ async fn pitfall_07_archive_agent_terminates_only_target_shim_pgid_without_signa
         "ECHO=AGENT_B",
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let sd = shims_dir.clone();
-            async move {
-                let agents_ready = c.host_detail(&hid).is_some_and(|d| {
-                    let real: Vec<_> = d
-                        .agents
-                        .iter()
-                        .filter(|a| !a.agent_id.starts_with("opt_"))
-                        .collect();
-                    real.len() == 2 && real.iter().all(|a| a.latest_seq > 0 && !a.is_running)
-                });
-                agents_ready && list_shim_pid_files(&sd).len() == 2
-            }
-        })
-        .await,
-        "Agent B should spawn, write its distinct shim .pid, and finish initial turn"
-    );
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            let agents_ready = core.host_detail(&host_id).is_some_and(|d| {
+                let real: Vec<_> = d
+                    .agents
+                    .iter()
+                    .filter(|a| !a.agent_id.starts_with("opt_"))
+                    .collect();
+                real.len() == 2 && real.iter().all(|a| a.latest_seq > 0 && !a.is_running)
+            });
+            agents_ready && list_shim_pid_files(&shims_dir).len() == 2
+        },
+        "Agent B should spawn, write its distinct shim .pid, and finish initial turn",
+    )
+    .await;
 
     let agent_b_id = core
         .host_detail(&host_id)
@@ -3160,7 +1068,7 @@ async fn pitfall_07_archive_agent_terminates_only_target_shim_pgid_without_signa
         .agents
         .into_iter()
         .find(|a| !a.agent_id.starts_with("opt_") && a.agent_id != agent_a_id)
-        .expect("agent B summary")
+        .expect("agent B")
         .agent_id;
     let b_pid_path = list_shim_pid_files(&shims_dir)
         .into_iter()
@@ -3169,8 +1077,7 @@ async fn pitfall_07_archive_agent_terminates_only_target_shim_pgid_without_signa
     let b_sock_path = b_pid_path.with_extension("sock");
     let (b_shim_pid, b_child_pid) =
         parse_shim_pid_record(&b_pid_path).expect("parse agent B shim pid record");
-    assert!(b_shim_pid > 1);
-    assert_ne!(a_shim_pid, b_shim_pid);
+    assert!(b_shim_pid > 1 && a_shim_pid != b_shim_pid);
 
     // 3. Spawn an independent sibling canary in its own PGID to guard against kill(-1, SIGTERM).
     let mut canary = tokio::process::Command::new("sleep")
@@ -3184,80 +1091,56 @@ async fn pitfall_07_archive_agent_terminates_only_target_shim_pgid_without_signa
 
     // 4. Archive Agent A and verify ONLY Agent A's shim/PGID terminates.
     core.archive_agent(&host_id, &agent_a_id);
-
-    let store_ref = rt.store.clone();
-    let aid_check = agent_a_id.clone();
-    let a_pid_check = a_pid_path.clone();
-    let a_sock_check = a_sock_path.clone();
-    let a_archived_and_dead = wait_until(Duration::from_secs(15), || {
-        let store = store_ref.clone();
-        let aid = aid_check.clone();
-        let pid_p = a_pid_check.clone();
-        let sock_p = a_sock_check.clone();
-        async move {
-            let archived = store
-                .get_agent(&aid)
-                .ok()
-                .flatten()
-                .is_some_and(|a| a.archived_at.is_some());
-            if !archived || pid_p.exists() {
-                return false;
-            }
-            if orbit_shim::probe_existing_shim(&sock_p).await {
-                return false;
-            }
-            if is_non_zombie_pid_alive(a_shim_pid) {
-                return false;
-            }
-            a_child_pid.is_none_or(|p| p <= 1 || !is_non_zombie_pid_alive(p))
+    let a_archived_and_dead = wait_until(Duration::from_secs(15), || async {
+        let archived = rt
+            .store
+            .get_agent(&agent_a_id)
+            .ok()
+            .flatten()
+            .is_some_and(|a| a.archived_at.is_some());
+        if !archived
+            || a_pid_path.exists()
+            || orbit_shim::probe_existing_shim(&a_sock_path).await
+            || is_non_zombie_pid_alive(a_shim_pid)
+        {
+            return false;
         }
+        a_child_pid.is_none_or(|p| p <= 1 || !is_non_zombie_pid_alive(p))
     })
     .await;
 
     let canary_status = canary.try_wait();
-
-    // Clean up canary unconditionally before any assertions so no sleep process leaks on failure.
     let _ = canary.kill().await;
     let _ = canary.wait().await;
 
     assert!(
         a_archived_and_dead,
-        "Agent A ({agent_a_id}) should be archived with dead shim {a_shim_pid} and removed .pid/.sock"
+        "Agent A ({agent_a_id}) should be archived with dead shim {a_shim_pid}"
     );
     assert!(
         matches!(canary_status, Ok(None)),
-        "external sibling canary must remain running when Agent A is archived, got {canary_status:?}"
+        "external sibling canary must remain running, got {canary_status:?}"
     );
 
     // 5. Verify Agent B's shim + provider remain intact and functional.
-    assert!(b_pid_path.exists(), "Agent B .pid must remain intact");
-    assert!(
-        orbit_shim::probe_existing_shim(&b_sock_path).await,
-        "Agent B shim socket must remain reachable"
-    );
-    assert!(
-        is_non_zombie_pid_alive(b_shim_pid),
-        "Agent B shim PID {b_shim_pid} must stay alive"
-    );
+    assert!(b_pid_path.exists());
+    assert!(orbit_shim::probe_existing_shim(&b_sock_path).await);
+    assert!(is_non_zombie_pid_alive(b_shim_pid));
     if let Some(cpid) = b_child_pid {
-        assert!(
-            is_non_zombie_pid_alive(cpid),
-            "Agent B child PID {cpid} must stay alive"
-        );
+        assert!(is_non_zombie_pid_alive(cpid));
     }
 
     core.open_agent_timeline(&host_id, &agent_b_id);
     core.send_prompt(&host_id, &agent_b_id, "ECHO=STILL_ALIVE");
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_b_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=STILL_ALIVE") }
-        })
-        .await,
-        "Agent B should still process prompts cleanly after Agent A is archived"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_b_id,
+        "REPLY=STILL_ALIVE",
+        Duration::from_secs(15),
+        "Agent B should still process prompts cleanly after Agent A is archived",
+    )
+    .await;
 
     drop_core(core).await;
     drop(rt);
@@ -3301,40 +1184,92 @@ fn read_mock_acp_trace(trace_path: &Path) -> Vec<serde_json::Value> {
 }
 
 #[cfg(unix)]
+fn count_acp_cancels(trace_path: &Path) -> usize {
+    read_mock_acp_trace(trace_path)
+        .iter()
+        .filter(|e| e.get("method").and_then(|v| v.as_str()) == Some("session/cancel"))
+        .count()
+}
+
+#[cfg(unix)]
+async fn wait_real_agent_by_provider(
+    core: &Arc<OrbitAppCore>,
+    host_id: &str,
+    provider: ProviderKind,
+    require_idle: bool,
+    open_timeline: bool,
+    timeout: Duration,
+    msg: &str,
+) -> String {
+    assert_wait_sync(
+        timeout,
+        || {
+            core.host_detail(host_id).is_some_and(|d| {
+                d.agents.iter().any(|a| {
+                    !a.agent_id.starts_with("opt_")
+                        && a.provider == provider
+                        && (!require_idle || (!a.is_running && a.latest_seq > 0))
+                })
+            })
+        },
+        msg,
+    )
+    .await;
+    let agent_id = core
+        .host_detail(host_id)
+        .expect("host detail")
+        .agents
+        .into_iter()
+        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == provider)
+        .expect("provider agent card")
+        .agent_id;
+    if open_timeline {
+        core.open_agent_timeline(host_id, &agent_id);
+    }
+    agent_id
+}
+
+#[cfg(unix)]
+fn collect_settled_assistant_replies(
+    stage: &orbit_client_core::stage::AgentStageView,
+) -> Vec<(String, String)> {
+    stage
+        .turns
+        .iter()
+        .flat_map(|t| t.live_segments.iter())
+        .filter_map(|seg| match seg {
+            TurnLiveSegmentView::AssistantMessage {
+                item:
+                    TimelineItemView::AssistantMessage {
+                        item_id,
+                        text,
+                        streaming,
+                        ..
+                    },
+                ..
+            } => {
+                assert!(
+                    !*streaming,
+                    "all finalized segments must have streaming: false"
+                );
+                Some((item_id.clone(), text.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
-    install_mock_script(
-        &MOCK_ANTIGRAVITY_PATH,
-        ProviderKind::Antigravity,
-        "mock_agy_reg.py",
-        MOCK_ANTIGRAVITY_SCRIPT,
-    );
-    install_mock_script(
-        &MOCK_CODEX_PATH,
-        ProviderKind::Codex,
-        "mock_codex_reg.py",
-        MOCK_CODEX_SCRIPT,
-    );
-    install_mock_script(
-        &MOCK_CLAUDE_PATH,
-        ProviderKind::ClaudeCode,
-        "mock_claude_reg.py",
-        MOCK_CLAUDE_SCRIPT,
-    );
+    ensure_mock_antigravity_installed();
+    ensure_mock_codex_installed();
+    ensure_mock_claude_installed();
 
     let home = new_temp_dir("p8_h");
     let work = new_temp_dir("p8_w");
     let trace_path = work.join(".mock_acp_trace.jsonl");
-
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c8.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c8.db").await;
 
     // Spawn Antigravity parent & wait until idle.
     core.create_agent(
@@ -3345,43 +1280,25 @@ async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
         "ECHO=PARENT_BOOT",
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_")
-                            && a.provider == ProviderKind::Antigravity
-                            && !a.is_running
-                            && a.latest_seq > 0
-                    })
-                })
-            }
-        })
-        .await,
-        "Antigravity parent must boot and finish initial turn"
-    );
-    let parent_id = core
-        .host_detail(&host_id)
-        .expect("host detail")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity)
-        .expect("parent summary")
-        .agent_id;
-    core.open_agent_timeline(&host_id, &parent_id);
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = parent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=PARENT_BOOT") }
-        })
-        .await,
-        "Parent boot turn should render REPLY=PARENT_BOOT"
-    );
+    let parent_id = wait_real_agent_by_provider(
+        &core,
+        &host_id,
+        ProviderKind::Antigravity,
+        true,
+        true,
+        Duration::from_secs(15),
+        "Antigravity parent must boot and finish initial turn",
+    )
+    .await;
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &parent_id,
+        "REPLY=PARENT_BOOT",
+        Duration::from_secs(8),
+        "Parent boot turn should render REPLY=PARENT_BOOT",
+    )
+    .await;
 
     // Verify Scenario B baseline invariant on settled turn: latest_visible_progress_ms == latest_activity_ms.
     let boot_stage = core.agent_stage(&host_id, &parent_id);
@@ -3401,32 +1318,16 @@ async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
         "ECHO=CLAUDE_BOOT",
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_")
-                            && a.provider == ProviderKind::ClaudeCode
-                            && !a.is_running
-                            && a.latest_seq > 0
-                    })
-                })
-            }
-        })
-        .await,
-        "Claude peer must boot and finish initial turn"
-    );
-    let claude_id = core
-        .host_detail(&host_id)
-        .expect("host detail after claude")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::ClaudeCode)
-        .expect("claude summary")
-        .agent_id;
+    let claude_id = wait_real_agent_by_provider(
+        &core,
+        &host_id,
+        ProviderKind::ClaudeCode,
+        true,
+        false,
+        Duration::from_secs(15),
+        "Claude peer must boot and finish initial turn",
+    )
+    .await;
 
     // ------------------------------------------------------------------------
     // Scenario A: Non-interrupting multi-provider queueing & FIFO settlement
@@ -3442,14 +1343,39 @@ async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
     );
 
     // Wait for Codex child to finish AND its finish notification to coalesce & enter Queued state.
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let pid = parent_id.clone();
-            async move {
-                let st = c.agent_stage(&hid, &pid);
-                collect_stage_agent_messages(&st).iter().any(|it| {
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            let st = core.agent_stage(&host_id, &parent_id);
+            collect_stage_agent_messages(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::AgentMessage {
+                        delivery_status: Some(AgentMessageDeliveryStatus::Queued),
+                        blocking_turn_id: Some(_),
+                        ..
+                    }
+                )
+            })
+        },
+        "Codex finish notification must enqueue as Queued while parent turn is active",
+    )
+    .await;
+
+    // Now have Claude peer call MCP `send_agent_prompt` omitting `active_turn_behavior` (defaults to queue).
+    core.send_prompt(
+        &host_id,
+        &claude_id,
+        &format!("[MOCK:SEND_AGENT_PROMPT] TARGET_ID={parent_id} MSG=NOTIFY_TAG=CLAUDE_PEER"),
+    );
+
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let st = core.agent_stage(&host_id, &parent_id);
+            collect_stage_agent_messages(&st)
+                .iter()
+                .filter(|it| {
                     matches!(
                         it,
                         TimelineItemView::AgentMessage {
@@ -3459,90 +1385,46 @@ async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
                         }
                     )
                 })
-            }
-        })
-        .await,
-        "Codex finish notification must enqueue as Queued while parent turn is active"
-    );
+                .count()
+                >= 2
+        },
+        "Both Codex finish notification and Claude peer message must queue without interrupting parent",
+    )
+    .await;
 
-    // Now have Claude peer call MCP `send_agent_prompt` omitting `active_turn_behavior` (defaults to queue).
-    core.send_prompt(
-        &host_id,
-        &claude_id,
-        &format!("[MOCK:SEND_AGENT_PROMPT] TARGET_ID={parent_id} MSG=NOTIFY_TAG=CLAUDE_PEER"),
-    );
-
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let pid = parent_id.clone();
-            async move {
-                let st = c.agent_stage(&hid, &pid);
-                let queued_count = collect_stage_agent_messages(&st)
-                    .iter()
-                    .filter(|it| {
-                        matches!(
-                            it,
-                            TimelineItemView::AgentMessage {
-                                delivery_status: Some(AgentMessageDeliveryStatus::Queued),
-                                blocking_turn_id: Some(_),
-                                ..
-                            }
-                        )
-                    })
-                    .count();
-                queued_count >= 2
-            }
-        })
-        .await,
-        "Both Codex finish notification and Claude peer message must queue without interrupting parent"
-    );
-
-    let cancel_count_before_release = read_mock_acp_trace(&trace_path)
-        .iter()
-        .filter(|e| e.get("method").and_then(|v| v.as_str()) == Some("session/cancel"))
-        .count();
     assert_eq!(
-        cancel_count_before_release, 0,
+        count_acp_cancels(&trace_path),
+        0,
         "agent notifications must trigger 0 session/cancel calls while parent is busy"
     );
 
     // Release gate1 -> parent finishes turn 1 and drains both queued items FIFO.
     std::fs::write(&gate1, "go").expect("write gate1");
 
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let pid = parent_id.clone();
-            async move {
-                let parent_idle = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == pid))
-                    .is_some_and(|a| !a.is_running);
-                if !parent_idle {
-                    return false;
-                }
-                let st = c.agent_stage(&hid, &pid);
-                let msgs = collect_stage_agent_messages(&st);
-                msgs.len() >= 2
-                    && msgs.iter().take(2).all(|it| {
-                        matches!(
-                            it,
-                            TimelineItemView::AgentMessage {
-                                delivery_status: Some(AgentMessageDeliveryStatus::Settled),
-                                ..
-                            }
-                        )
-                    })
-                    && stage_has_text(&c, &hid, &pid, "REPLY=CODEX_NOTIFY")
-                    && stage_has_text(&c, &hid, &pid, "REPLY=CLAUDE_PEER")
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            if !find_agent_card(&core, &host_id, &parent_id).is_some_and(|a| !a.is_running) {
+                return false;
             }
-        })
-        .await,
-        "Both queued notifications must drain FIFO and settle cleanly after gate1 release"
-    );
+            let st = core.agent_stage(&host_id, &parent_id);
+            let msgs = collect_stage_agent_messages(&st);
+            msgs.len() >= 2
+                && msgs.iter().take(2).all(|it| {
+                    matches!(
+                        it,
+                        TimelineItemView::AgentMessage {
+                            delivery_status: Some(AgentMessageDeliveryStatus::Settled),
+                            ..
+                        }
+                    )
+                })
+                && stage_has_text(&core, &host_id, &parent_id, "REPLY=CODEX_NOTIFY")
+                && stage_has_text(&core, &host_id, &parent_id, "REPLY=CLAUDE_PEER")
+        },
+        "Both queued notifications must drain FIFO and settle cleanly after gate1 release",
+    )
+    .await;
 
     let st_after_a = core.agent_stage(&host_id, &parent_id);
     let msgs_a = collect_stage_agent_messages(&st_after_a);
@@ -3572,10 +1454,7 @@ async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
 
     let trace_a = read_mock_acp_trace(&trace_path);
     assert_eq!(
-        trace_a
-            .iter()
-            .filter(|e| e.get("method").and_then(|v| v.as_str()) == Some("session/cancel"))
-            .count(),
+        count_acp_cancels(&trace_path),
         0,
         "Scenario A must have zero session/cancel calls"
     );
@@ -3618,30 +1497,25 @@ async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
         &format!("[MOCK:SEND_AGENT_PROMPT] TARGET_ID={parent_id} MSG=NOTIFY_TAG=STALL_QUEUED"),
     );
 
-    let reached_stall = wait_until(Duration::from_secs(15), || {
-        let c = Arc::clone(&core);
-        let hid = host_id.clone();
-        let pid = parent_id.clone();
-        async move {
-            let st = c.agent_stage(&hid, &pid);
-            let thinking_stalled = st.turns.last().is_some_and(|t| {
-                matches!(
-                    (t.latest_activity_ms, t.latest_visible_progress_ms),
-                    (Some(act), Some(vis)) if act > vis
-                )
-            });
-            let has_queued = collect_stage_agent_messages(&st).iter().any(|it| {
-                matches!(
-                    it,
-                    TimelineItemView::AgentMessage {
-                        text,
-                        delivery_status: Some(AgentMessageDeliveryStatus::Queued),
-                        ..
-                    } if text.contains("STALL_QUEUED")
-                )
-            });
-            thinking_stalled && has_queued
-        }
+    let reached_stall = wait_until_sync(Duration::from_secs(15), || {
+        let st = core.agent_stage(&host_id, &parent_id);
+        let thinking_stalled = st.turns.last().is_some_and(|t| {
+            matches!(
+                (t.latest_activity_ms, t.latest_visible_progress_ms),
+                (Some(act), Some(vis)) if act > vis
+            )
+        });
+        let has_queued = collect_stage_agent_messages(&st).iter().any(|it| {
+            matches!(
+                it,
+                TimelineItemView::AgentMessage {
+                    text,
+                    delivery_status: Some(AgentMessageDeliveryStatus::Queued),
+                    ..
+                } if text.contains("STALL_QUEUED")
+            )
+        });
+        thinking_stalled && has_queued
     })
     .await;
     if !reached_stall {
@@ -3682,43 +1556,32 @@ async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
 
     core.interrupt_agent_and_continue(&host_id, &parent_id);
 
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let pid = parent_id.clone();
-            async move {
-                let parent_idle = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == pid))
-                    .is_some_and(|a| !a.is_running);
-                if !parent_idle {
-                    return false;
-                }
-                let st = c.agent_stage(&hid, &pid);
-                let settled = collect_stage_agent_messages(&st).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::AgentMessage {
-                            text,
-                            delivery_status: Some(AgentMessageDeliveryStatus::Settled),
-                            ..
-                        } if text.contains("STALL_QUEUED")
-                    )
-                });
-                settled && stage_has_text(&c, &hid, &pid, "REPLY=STALL_QUEUED")
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            if !find_agent_card(&core, &host_id, &parent_id).is_some_and(|a| !a.is_running) {
+                return false;
             }
-        })
-        .await,
-        "interrupt_agent_and_continue must cancel thinking turn and deliver queued STALL_QUEUED message"
-    );
+            let st = core.agent_stage(&host_id, &parent_id);
+            let settled = collect_stage_agent_messages(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::AgentMessage {
+                        text,
+                        delivery_status: Some(AgentMessageDeliveryStatus::Settled),
+                        ..
+                    } if text.contains("STALL_QUEUED")
+                )
+            });
+            settled && stage_has_text(&core, &host_id, &parent_id, "REPLY=STALL_QUEUED")
+        },
+        "interrupt_agent_and_continue must cancel thinking turn and deliver queued STALL_QUEUED message",
+    )
+    .await;
 
-    let cancel_after_b = read_mock_acp_trace(&trace_path)
-        .iter()
-        .filter(|e| e.get("method").and_then(|v| v.as_str()) == Some("session/cancel"))
-        .count();
     assert_eq!(
-        cancel_after_b, 1,
+        count_acp_cancels(&trace_path),
+        1,
         "Scenario B must issue exactly 1 session/cancel via interrupt_agent_and_continue"
     );
 
@@ -3737,33 +1600,26 @@ async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
         &format!("[MOCK:SEND_AGENT_PROMPT] TARGET_ID={parent_id} MSG=NOTIFY_TAG=SUB_AFTER_HUMAN"),
     );
 
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let pid = parent_id.clone();
-            async move {
-                let st = c.agent_stage(&hid, &pid);
-                collect_stage_agent_messages(&st).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::AgentMessage {
-                            text,
-                            delivery_status: Some(AgentMessageDeliveryStatus::Queued),
-                            ..
-                        } if text.contains("SUB_AFTER_HUMAN")
-                    )
-                })
-            }
-        })
-        .await,
-        "SUB_AFTER_HUMAN must enter Queued state without interrupting PARENT_T3"
-    );
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let st = core.agent_stage(&host_id, &parent_id);
+            collect_stage_agent_messages(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::AgentMessage {
+                        text,
+                        delivery_status: Some(AgentMessageDeliveryStatus::Queued),
+                        ..
+                    } if text.contains("SUB_AFTER_HUMAN")
+                )
+            })
+        },
+        "SUB_AFTER_HUMAN must enter Queued state without interrupting PARENT_T3",
+    )
+    .await;
     assert_eq!(
-        read_mock_acp_trace(&trace_path)
-            .iter()
-            .filter(|e| e.get("method").and_then(|v| v.as_str()) == Some("session/cancel"))
-            .count(),
+        count_acp_cancels(&trace_path),
         1,
         "queuing SUB_AFTER_HUMAN must not add any session/cancel"
     );
@@ -3771,45 +1627,34 @@ async fn pitfall_08_multi_agent_non_interrupting_delivery_and_stall_recovery() {
     // Now human sends preemption prompt while PARENT_T3 is still blocked and SUB_AFTER_HUMAN is queued.
     core.send_prompt(&host_id, &parent_id, "ECHO=HUMAN_PREEMPT");
 
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let pid = parent_id.clone();
-            async move {
-                let parent_idle = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == pid))
-                    .is_some_and(|a| !a.is_running);
-                if !parent_idle {
-                    return false;
-                }
-                let st = c.agent_stage(&hid, &pid);
-                let sub_settled = collect_stage_agent_messages(&st).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::AgentMessage {
-                            text,
-                            delivery_status: Some(AgentMessageDeliveryStatus::Settled),
-                            ..
-                        } if text.contains("SUB_AFTER_HUMAN")
-                    )
-                });
-                sub_settled
-                    && stage_has_text(&c, &hid, &pid, "REPLY=HUMAN_PREEMPT")
-                    && stage_has_text(&c, &hid, &pid, "REPLY=SUB_AFTER_HUMAN")
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            if !find_agent_card(&core, &host_id, &parent_id).is_some_and(|a| !a.is_running) {
+                return false;
             }
-        })
-        .await,
-        "Human preemption must execute immediately and still deliver queued SUB_AFTER_HUMAN afterward"
-    );
+            let st = core.agent_stage(&host_id, &parent_id);
+            let sub_settled = collect_stage_agent_messages(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::AgentMessage {
+                        text,
+                        delivery_status: Some(AgentMessageDeliveryStatus::Settled),
+                        ..
+                    } if text.contains("SUB_AFTER_HUMAN")
+                )
+            });
+            sub_settled
+                && stage_has_text(&core, &host_id, &parent_id, "REPLY=HUMAN_PREEMPT")
+                && stage_has_text(&core, &host_id, &parent_id, "REPLY=SUB_AFTER_HUMAN")
+        },
+        "Human preemption must execute immediately and still deliver queued SUB_AFTER_HUMAN afterward",
+    )
+    .await;
 
     let trace_c = read_mock_acp_trace(&trace_path);
     assert_eq!(
-        trace_c
-            .iter()
-            .filter(|e| e.get("method").and_then(|v| v.as_str()) == Some("session/cancel"))
-            .count(),
+        count_acp_cancels(&trace_path),
         1,
         "human steer must use non-destructive concurrent session/prompt with zero additional session/cancel (total stays 1 from Scenario B)"
     );
@@ -3880,33 +1725,33 @@ fn collect_stage_items(stage: &orbit_client_core::stage::AgentStageView) -> Vec<
 }
 
 #[cfg(unix)]
+fn assert_subagent_3_events(evs: &[orbit_protocol::ProviderSubagentEvent]) {
+    assert!(matches!(
+        evs[0].payload,
+        TimelinePayload::AssistantThinking { .. }
+    ));
+    assert!(matches!(
+        evs[1].payload,
+        TimelinePayload::ToolCall {
+            status: ToolCallStatus::Completed,
+            ..
+        }
+    ));
+    assert!(matches!(
+        evs[2].payload,
+        TimelinePayload::AssistantMessage { .. }
+    ));
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_stderr() {
-    install_mock_script(
-        &MOCK_ANTIGRAVITY_PATH,
-        ProviderKind::Antigravity,
-        "mock_agy_reg.py",
-        MOCK_ANTIGRAVITY_SCRIPT,
-    );
-    let agy_data_dir = base_tmp_dir()
-        .join(format!("orb_reg_mocks_{}", std::process::id()))
-        .join("agy_data");
-    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
-    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir.clone()));
+    ensure_mock_antigravity_with_data_dir();
 
     let home = new_temp_dir("p9_h");
     let work = new_temp_dir("p9_w");
     let trace_path = work.join(".mock_acp_trace.jsonl");
-
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c9_1.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c9_1.db").await;
 
     // ------------------------------------------------------------------------
     // Scenario 1: `session_info_update` updates title + usage ledger recorded
@@ -3919,67 +1764,39 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
         "TITLE=Fix_auth_token_refresh ECHO=P9_BOOT",
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_")
-                            && a.provider == ProviderKind::Antigravity
-                            && !a.is_running
-                            && a.latest_seq > 0
-                    })
-                })
-            }
-        })
-        .await,
-        "Antigravity agent must boot and finish initial turn"
-    );
-    let agent_id = core
-        .host_detail(&host_id)
-        .expect("host detail")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity)
-        .expect("agent card")
-        .agent_id;
-    core.open_agent_timeline(&host_id, &agent_id);
+    let agent_id = wait_real_agent_by_provider(
+        &core,
+        &host_id,
+        ProviderKind::Antigravity,
+        true,
+        true,
+        Duration::from_secs(15),
+        "Antigravity agent must boot and finish initial turn",
+    )
+    .await;
 
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let title_ok = c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .into_iter()
-                        .find(|a| a.agent_id == aid)
-                        .is_some_and(|a| a.title == "Fix auth token refresh")
-                });
-                title_ok && stage_settled_with_text(&c, &hid, &aid, "REPLY=P9_BOOT")
-            }
-        })
-        .await,
-        "session_info_update must update title to 'Fix auth token refresh'"
-    );
-    assert!(
-        wait_until(Duration::from_secs(5), || {
-            let store = Arc::clone(&rt.store);
-            let aid = agent_id.clone();
-            async move {
-                store
-                    .list_usage_entries_since(0)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|u| u.agent_id == aid)
-            }
-        })
-        .await,
-        "Turn 1 fallback usage ledger entry must be recorded"
-    );
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            let title_ok = find_agent_card(&core, &host_id, &agent_id)
+                .is_some_and(|a| a.title == "Fix auth token refresh");
+            title_ok && stage_settled_with_text(&core, &host_id, &agent_id, "REPLY=P9_BOOT")
+        },
+        "session_info_update must update title to 'Fix auth token refresh'",
+    )
+    .await;
+    assert_wait_sync(
+        Duration::from_secs(5),
+        || {
+            rt.store
+                .list_usage_entries_since(0)
+                .unwrap_or_default()
+                .iter()
+                .any(|u| u.agent_id == agent_id)
+        },
+        "Turn 1 fallback usage ledger entry must be recorded",
+    )
+    .await;
 
     // ------------------------------------------------------------------------
     // Scenario 2: Multi-command shell isolation + Human Steer rollback handoff
@@ -4001,47 +1818,43 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
             gate_steer.display()
         ),
     );
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let st = c.agent_stage(&hid, &aid);
-                let items = collect_stage_items(&st);
-                let done_ok = items.iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            call_id,
-                            status: ToolCallStatus::Completed,
-                            background_task: None,
-                            ..
-                        } if call_id == "call_done_py_s2"
-                    )
-                });
-                let bg_running = items.iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            call_id,
-                            status: ToolCallStatus::Running,
-                            background_task: Some(_),
-                            ..
-                        } if call_id == "call_bg_py_s2"
-                    )
-                });
-                let partial_ok = st.turns.iter().any(|t| {
-                    turn_reply_texts(t)
-                        .iter()
-                        .any(|txt| txt.contains("PARTIAL_P9_ROLLBACK"))
-                });
-                done_ok && bg_running && partial_ok
-            }
-        })
-        .await,
-        "call_done_py_s2 must stay Completed without hijack while call_bg_py_s2 binds bg task and PARTIAL_P9_ROLLBACK streams"
-    );
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let st = core.agent_stage(&host_id, &agent_id);
+            let items = collect_stage_items(&st);
+            let done_ok = items.iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::ToolCall {
+                        call_id,
+                        status: ToolCallStatus::Completed,
+                        background_task: None,
+                        ..
+                    } if call_id == "call_done_py_s2"
+                )
+            });
+            let bg_running = items.iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::ToolCall {
+                        call_id,
+                        status: ToolCallStatus::Running,
+                        background_task: Some(_),
+                        ..
+                    } if call_id == "call_bg_py_s2"
+                )
+            });
+            let partial_ok = st.turns.iter().any(|t| {
+                turn_reply_texts(t)
+                    .iter()
+                    .any(|txt| txt.contains("PARTIAL_P9_ROLLBACK"))
+            });
+            done_ok && bg_running && partial_ok
+        },
+        "call_done_py_s2 must stay Completed without hijack while call_bg_py_s2 binds bg task and PARTIAL_P9_ROLLBACK streams",
+    )
+    .await;
 
     // Explicit Interrupt cancels Turn 2 mid-stream (unlike non-destructive Steer).
     core.send_prompt_with_behavior(
@@ -4052,28 +1865,24 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
         Vec::new(),
         orbit_protocol::ActiveTurnBehavior::Interrupt,
     );
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                if !stage_settled_with_text(&c, &hid, &aid, "REPLY=AFTER_STEER_2") {
-                    return false;
-                }
-                let st = c.agent_stage(&hid, &aid);
-                st.turns
-                    .iter()
-                    .any(|t| turn_user_prompt_text(t).contains("BG_TAG=s2"))
-                    && st
-                        .turns
-                        .iter()
-                        .any(|t| turn_user_prompt_text(t).contains("ECHO=AFTER_STEER_2"))
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            if !stage_settled_with_text(&core, &host_id, &agent_id, "REPLY=AFTER_STEER_2") {
+                return false;
             }
-        })
-        .await,
-        "Human steer must cancel Turn 2 and complete Turn 3 REPLY=AFTER_STEER_2"
-    );
+            let st = core.agent_stage(&host_id, &agent_id);
+            st.turns
+                .iter()
+                .any(|t| turn_user_prompt_text(t).contains("BG_TAG=s2"))
+                && st
+                    .turns
+                    .iter()
+                    .any(|t| turn_user_prompt_text(t).contains("ECHO=AFTER_STEER_2"))
+        },
+        "Human steer must cancel Turn 2 and complete Turn 3 REPLY=AFTER_STEER_2",
+    )
+    .await;
 
     let st_after_steer = core.agent_stage(&host_id, &agent_id);
     let turn_idx_done = st_after_steer
@@ -4134,23 +1943,20 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
             && steer_prompt_entry.contains("PARTIAL_P9_ROLLBACK"),
         "Steer turn must carry rollback handoff of uncommitted Turn 2 partial prose, got: {steer_prompt_entry}"
     );
-    assert!(
-        wait_until(Duration::from_secs(5), || {
-            let store = Arc::clone(&rt.store);
-            let aid = agent_id.clone();
-            async move {
-                store
-                    .list_usage_entries_since(0)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|u| u.agent_id == aid)
-                    .count()
-                    >= usage_before_steer + 2
-            }
-        })
-        .await,
-        "preempted Turn 2 AND Turn 3 must both record fallback usage_ledger entries"
-    );
+    assert_wait_sync(
+        Duration::from_secs(5),
+        || {
+            rt.store
+                .list_usage_entries_since(0)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|u| u.agent_id == agent_id)
+                .count()
+                >= usage_before_steer + 2
+        },
+        "preempted Turn 2 AND Turn 3 must both record fallback usage_ledger entries",
+    )
+    .await;
 
     // ------------------------------------------------------------------------
     // Scenario 3: Empty-queue `interrupt_agent_and_continue` settles to Idle (not bgwait)
@@ -4164,59 +1970,47 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
             gate_empty_iq.display()
         ),
     );
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let st = c.agent_stage(&hid, &aid);
-                collect_stage_items(&st).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            call_id,
-                            status: ToolCallStatus::Running,
-                            background_task: Some(_),
-                            ..
-                        } if call_id == "call_bg_py_s3"
-                    )
-                })
-            }
-        })
-        .await,
-        "call_bg_py_s3 must attach background task"
-    );
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let st = core.agent_stage(&host_id, &agent_id);
+            collect_stage_items(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::ToolCall {
+                        call_id,
+                        status: ToolCallStatus::Running,
+                        background_task: Some(_),
+                        ..
+                    } if call_id == "call_bg_py_s3"
+                )
+            })
+        },
+        "call_bg_py_s3 must attach background task",
+    )
+    .await;
     core.interrupt_agent_and_continue(&host_id, &agent_id);
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let card_idle = c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .into_iter()
-                        .find(|a| a.agent_id == aid)
-                        .is_some_and(|a| !a.is_running && !a.has_background_tasks)
-                });
-                let st = c.agent_stage(&hid, &aid);
-                let bg_failed = collect_stage_items(&st).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            call_id,
-                            status: ToolCallStatus::Failed,
-                            ..
-                        } if call_id == "call_bg_py_s3"
-                    )
-                });
-                card_idle && bg_failed
-            }
-        })
-        .await,
-        "empty-queue InterruptAndDrainQueue must settle open bg task Failed and reach Idle without phantom bgwait"
-    );
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let card_idle = find_agent_card(&core, &host_id, &agent_id)
+                .is_some_and(|a| !a.is_running && !a.has_background_tasks);
+            let st = core.agent_stage(&host_id, &agent_id);
+            let bg_failed = collect_stage_items(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::ToolCall {
+                        call_id,
+                        status: ToolCallStatus::Failed,
+                        ..
+                    } if call_id == "call_bg_py_s3"
+                )
+            });
+            card_idle && bg_failed
+        },
+        "empty-queue InterruptAndDrainQueue must settle open bg task Failed and reach Idle without phantom bgwait",
+    )
+    .await;
 
     // ------------------------------------------------------------------------
     // Scenario 4: Subagent live foreground polling + mid-flight cancel +
@@ -4230,37 +2024,19 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
     );
     core.list_provider_subagents(&host_id, &agent_id);
     core.open_provider_subagent_timeline(&host_id, &agent_id, &sub_done_id);
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            let sid = sub_done_id.clone();
-            async move {
-                c.list_provider_subagents(&hid, &aid);
-                let evs = c.provider_subagent_timeline(&hid, &aid, &sid);
-                evs.len() == 3 && stage_settled_with_text(&c, &hid, &aid, "REPLY=SUB_DONE_PARENT")
-            }
-        })
-        .await,
-        "SUBAGENT_DONE_ID must record 3 events [thinking, tool(Completed), msg]"
-    );
-    let pre_restart_evs = core.provider_subagent_timeline(&host_id, &agent_id, &sub_done_id);
-    assert!(matches!(
-        pre_restart_evs[0].payload,
-        TimelinePayload::AssistantThinking { .. }
-    ));
-    assert!(matches!(
-        pre_restart_evs[1].payload,
-        TimelinePayload::ToolCall {
-            status: ToolCallStatus::Completed,
-            ..
-        }
-    ));
-    assert!(matches!(
-        pre_restart_evs[2].payload,
-        TimelinePayload::AssistantMessage { .. }
-    ));
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            core.list_provider_subagents(&host_id, &agent_id);
+            core.provider_subagent_timeline(&host_id, &agent_id, &sub_done_id)
+                .len()
+                == 3
+                && stage_settled_with_text(&core, &host_id, &agent_id, "REPLY=SUB_DONE_PARENT")
+        },
+        "SUBAGENT_DONE_ID must record 3 events [thinking, tool(Completed), msg]",
+    )
+    .await;
+    assert_subagent_3_events(&core.provider_subagent_timeline(&host_id, &agent_id, &sub_done_id));
 
     // Now launch live subagent + background shell that stay active until explicitly interrupted.
     let sub_cancel_id = Uuid::new_v4().to_string();
@@ -4274,61 +2050,54 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
         ),
     );
     core.open_provider_subagent_timeline(&host_id, &agent_id, &sub_cancel_id);
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            let sid = sub_cancel_id.clone();
-            async move {
-                c.list_provider_subagents(&hid, &aid);
-                let is_running_desc = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.provider_subagents.get(&aid).cloned())
-                    .is_some_and(|list| {
-                        list.iter().any(|s| {
-                            s.subagent_id == sid && s.status == ProviderSubagentStatus::Running
-                        })
-                    });
-                let evs = c.provider_subagent_timeline(&hid, &aid, &sid);
-                let has_th = evs
-                    .iter()
-                    .any(|e| matches!(e.payload, TimelinePayload::AssistantThinking { .. }));
-                let has_tool = evs.iter().any(|e| {
-                    matches!(
-                        e.payload,
-                        TimelinePayload::ToolCall {
-                            ref call_id,
-                            status: ToolCallStatus::Running,
-                            ..
-                        } if call_id == "p9_sub_tool"
-                    )
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            core.list_provider_subagents(&host_id, &agent_id);
+            let is_running_desc = core
+                .host_detail(&host_id)
+                .and_then(|d| d.provider_subagents.get(&agent_id).cloned())
+                .is_some_and(|list| {
+                    list.iter().any(|s| {
+                        s.subagent_id == sub_cancel_id
+                            && s.status == ProviderSubagentStatus::Running
+                    })
                 });
-                let st = c.agent_stage(&hid, &aid);
-                let has_bg = collect_stage_items(&st).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            call_id,
-                            status: ToolCallStatus::Running,
-                            background_task: Some(_),
-                            ..
-                        } if call_id == "call_bg_py_s4"
-                    )
-                });
-                is_running_desc && has_th && has_tool && has_bg
-            }
-        })
-        .await,
-        "native subagent and background task must stream live while parent is STILL running"
-    );
+            let evs = core.provider_subagent_timeline(&host_id, &agent_id, &sub_cancel_id);
+            let has_th = evs
+                .iter()
+                .any(|e| matches!(e.payload, TimelinePayload::AssistantThinking { .. }));
+            let has_tool = evs.iter().any(|e| {
+                matches!(
+                    e.payload,
+                    TimelinePayload::ToolCall {
+                        ref call_id,
+                        status: ToolCallStatus::Running,
+                        ..
+                    } if call_id == "p9_sub_tool"
+                )
+            });
+            let st = core.agent_stage(&host_id, &agent_id);
+            let has_bg = collect_stage_items(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::ToolCall {
+                        call_id,
+                        status: ToolCallStatus::Running,
+                        background_task: Some(_),
+                        ..
+                    } if call_id == "call_bg_py_s4"
+                )
+            });
+            is_running_desc && has_th && has_tool && has_bg
+        },
+        "native subagent and background task must stream live while parent is STILL running",
+    )
+    .await;
 
     // Steering via queue-strip flush (`flush_queued_prompt_now`) while subagent + bg task run
     // MUST NOT send `session/cancel` and MUST keep both subagent and bg task Running!
-    let cancels_before_steer = read_mock_acp_trace(&trace_path)
-        .iter()
-        .filter(|e| e.get("method").and_then(|v| v.as_str()) == Some("session/cancel"))
-        .count();
+    let cancels_before_steer = count_acp_cancels(&trace_path);
     let gate_steer_keep = work.join("p9_gate_steer_keep.flag");
     let qid_keep = core.enqueue_prompt(
         &host_id,
@@ -4342,27 +2111,22 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
         None,
     );
     core.flush_queued_prompt_now(&host_id, &agent_id, &qid_keep);
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let tp = trace_path.clone();
-            async move {
-                read_mock_acp_trace(&tp).iter().any(|e| {
-                    e.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
-                        && e.get("text")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| s.contains("STEER_KEEP_SUB_BG"))
-                })
-            }
-        })
-        .await,
-        "queue-strip steer must dispatch STEER_KEEP_SUB_BG via concurrent session/prompt"
-    );
-    let cancels_after_steer = read_mock_acp_trace(&trace_path)
-        .iter()
-        .filter(|e| e.get("method").and_then(|v| v.as_str()) == Some("session/cancel"))
-        .count();
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            read_mock_acp_trace(&trace_path).iter().any(|e| {
+                e.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
+                    && e.get("text")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains("STEER_KEEP_SUB_BG"))
+            })
+        },
+        "queue-strip steer must dispatch STEER_KEEP_SUB_BG via concurrent session/prompt",
+    )
+    .await;
     assert_eq!(
-        cancels_after_steer, cancels_before_steer,
+        count_acp_cancels(&trace_path),
+        cancels_before_steer,
         "queue-strip steer MUST emit zero session/cancel while subagent and bg task are running"
     );
     core.list_provider_subagents(&host_id, &agent_id);
@@ -4394,39 +2158,35 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
     );
 
     core.interrupt_agent(&host_id, &agent_id);
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            let sid = sub_cancel_id.clone();
-            async move {
-                c.list_provider_subagents(&hid, &aid);
-                let canceled_desc = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.provider_subagents.get(&aid).cloned())
-                    .is_some_and(|list| {
-                        list.iter().any(|s| {
-                            s.subagent_id == sid && s.status == ProviderSubagentStatus::Canceled
-                        })
-                    });
-                let evs = c.provider_subagent_timeline(&hid, &aid, &sid);
-                let settled_tool = evs.iter().any(|e| {
-                    matches!(
-                        e.payload,
-                        TimelinePayload::ToolCall {
-                            ref call_id,
-                            status: ToolCallStatus::Failed,
-                            ..
-                        } if call_id == "p9_sub_tool"
-                    )
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            core.list_provider_subagents(&host_id, &agent_id);
+            let canceled_desc = core
+                .host_detail(&host_id)
+                .and_then(|d| d.provider_subagents.get(&agent_id).cloned())
+                .is_some_and(|list| {
+                    list.iter().any(|s| {
+                        s.subagent_id == sub_cancel_id
+                            && s.status == ProviderSubagentStatus::Canceled
+                    })
                 });
-                canceled_desc && settled_tool
-            }
-        })
-        .await,
-        "interrupting parent must cancel subagent and settle open subagent tool Failed"
-    );
+            let evs = core.provider_subagent_timeline(&host_id, &agent_id, &sub_cancel_id);
+            let settled_tool = evs.iter().any(|e| {
+                matches!(
+                    e.payload,
+                    TimelinePayload::ToolCall {
+                        ref call_id,
+                        status: ToolCallStatus::Failed,
+                        ..
+                    } if call_id == "p9_sub_tool"
+                )
+            });
+            canceled_desc && settled_tool
+        },
+        "interrupting parent must cancel subagent and settle open subagent tool Failed",
+    )
+    .await;
 
     // ------------------------------------------------------------------------
     // Scenario 5: Stderr fatal error notice surfaces as Notice { level: "error" }
@@ -4436,26 +2196,22 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
         &agent_id,
         "STDERR_MSG=FATAL:_No_space_left_on_device ECHO=ERR_SURFACED",
     );
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let st = c.agent_stage(&hid, &aid);
-                let has_notice = collect_stage_items(&st).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::Notice { level, message, .. }
-                            if level == "error" && message.contains("No space left on device")
-                    )
-                });
-                has_notice && stage_settled_with_text(&c, &hid, &aid, "REPLY=ERR_SURFACED")
-            }
-        })
-        .await,
-        "stderr disk-full line must surface as error Notice in timeline"
-    );
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            let st = core.agent_stage(&host_id, &agent_id);
+            let has_notice = collect_stage_items(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::Notice { level, message, .. }
+                        if level == "error" && message.contains("No space left on device")
+                )
+            });
+            has_notice && stage_settled_with_text(&core, &host_id, &agent_id, "REPLY=ERR_SURFACED")
+        },
+        "stderr disk-full line must surface as error Notice in timeline",
+    )
+    .await;
 
     // Restart embedded daemon against same `home` (`orbit.db` + `agy_data` transcripts) and
     // verify `sub_done_id` replay preserves `[thinking, tool(Completed), msg]` order & zero dupes!
@@ -4463,50 +2219,28 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
     drop(rt);
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    let (addr2, rt2) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("respawn daemon");
-    let uri2 = rt2
-        .build_pairing_offer(vec![format!("ws://{addr2}/ws")], None)
-        .expect("offer 2")
-        .to_qr_uri()
-        .expect("uri 2");
-    let (core2, host_id2) = open_and_connect_core(home.join("c9_2.db"), uri2).await;
+    let (_addr2, rt2, core2, host_id2) = start_daemon_and_core(&home, "c9_2.db").await;
     core2.open_agent_timeline(&host_id2, &agent_id);
     core2.list_provider_subagents(&host_id2, &agent_id);
     core2.open_provider_subagent_timeline(&host_id2, &agent_id, &sub_done_id);
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            let aid = agent_id.clone();
-            let sid = sub_done_id.clone();
-            async move { c.provider_subagent_timeline(&hid, &aid, &sid).len() >= 3 }
-        })
-        .await,
-        "restarted daemon + fresh client must hydrate replayed subagent timeline"
-    );
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            core2
+                .provider_subagent_timeline(&host_id2, &agent_id, &sub_done_id)
+                .len()
+                >= 3
+        },
+        "restarted daemon + fresh client must hydrate replayed subagent timeline",
+    )
+    .await;
     let post_restart_evs = core2.provider_subagent_timeline(&host_id2, &agent_id, &sub_done_id);
     assert_eq!(
         post_restart_evs.len(),
         3,
         "daemon restart replay must produce zero duplicates, got: {post_restart_evs:?}"
     );
-    assert!(matches!(
-        post_restart_evs[0].payload,
-        TimelinePayload::AssistantThinking { .. }
-    ));
-    assert!(matches!(
-        post_restart_evs[1].payload,
-        TimelinePayload::ToolCall {
-            status: ToolCallStatus::Completed,
-            ..
-        }
-    ));
-    assert!(matches!(
-        post_restart_evs[2].payload,
-        TimelinePayload::AssistantMessage { .. }
-    ));
+    assert_subagent_3_events(&post_restart_evs);
 
     drop_core(core2).await;
     drop(rt2);
@@ -4518,12 +2252,7 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_10_nonblocking_workspace_watcher_and_initializing_cancel() {
-    install_mock_script(
-        &MOCK_ANTIGRAVITY_PATH,
-        ProviderKind::Antigravity,
-        "mock_agy_reg.py",
-        MOCK_ANTIGRAVITY_SCRIPT,
-    );
+    ensure_mock_antigravity_installed();
 
     let home = new_temp_dir("p10_h");
     let work = new_temp_dir("p10_w");
@@ -4539,15 +2268,7 @@ async fn pitfall_10_nonblocking_workspace_watcher_and_initializing_cancel() {
         std::fs::create_dir_all(work.join(format!("data_shard_{i}/sub"))).expect("mkdir shard");
     }
 
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c10.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c10.db").await;
 
     // 1. Create a session in the large/noisy directory and confirm it replies quickly.
     core.create_agent(
@@ -4558,64 +2279,40 @@ async fn pitfall_10_nonblocking_workspace_watcher_and_initializing_cancel() {
         "ECHO=P10_FAST_CREATE",
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_")
-                            && a.provider == ProviderKind::Antigravity
-                            && !a.is_running
-                            && a.latest_seq > 0
-                    })
-                })
-            }
-        })
-        .await,
-        "CreateAgent in noisy workspace must resolve and finish promptly"
-    );
-    let fast_ag = core
-        .host_detail(&host_id)
-        .expect("detail")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_"))
-        .expect("fast agent");
-    core.open_agent_timeline(&host_id, &fast_ag.agent_id);
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = fast_ag.agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=P10_FAST_CREATE") }
-        })
-        .await,
-        "first agent must receive REPLY=P10_FAST_CREATE"
-    );
+    let fast_agent_id = wait_real_agent_by_provider(
+        &core,
+        &host_id,
+        ProviderKind::Antigravity,
+        true,
+        true,
+        Duration::from_secs(12),
+        "CreateAgent in noisy workspace must resolve and finish promptly",
+    )
+    .await;
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &fast_agent_id,
+        "REPLY=P10_FAST_CREATE",
+        Duration::from_secs(8),
+        "first agent must receive REPLY=P10_FAST_CREATE",
+    )
+    .await;
 
     // 2. Create a second session that would block on WAIT_FILE and immediately cancel while it is
     //    still optimistic (`opt_*`) / `Initializing`.
     let never_gate = work.join("p10_never_gate.flag");
-    let opt_id = core.create_agent_with_config(orbit_client_core::app_core::CreateAgentRequest {
-        host_id: &host_id,
-        cwd: &work.to_string_lossy(),
-        extra_dirs: Vec::new(),
-        provider: ProviderKind::Antigravity,
-        model: None,
-        effort: None,
-        fast_mode: None,
-        mode: SessionMode::FullAccess,
-        initial_prompt: &format!("WAIT_FILE={} ECHO=SHOULD_CANCEL", never_gate.display()),
-        initial_display_prompt: None,
-        initial_badges: Vec::new(),
-        worktree_branch: None,
-        workspace_id: None,
-        handle: None,
-        auto_cluster: None,
-        acp_agent_id: None,
-    });
+    let cwd_str = work.to_string_lossy().to_string();
+    let prompt = format!("WAIT_FILE={} ECHO=SHOULD_CANCEL", never_gate.display());
+    let mut cancel_req = app_create_agent_req(
+        &host_id,
+        &cwd_str,
+        ProviderKind::Antigravity,
+        SessionMode::FullAccess,
+        &prompt,
+    );
+    cancel_req.auto_cluster = None;
+    let opt_id = core.create_agent_with_config(cancel_req);
     assert!(opt_id.starts_with("opt_"));
 
     core.interrupt_agent(&host_id, &opt_id);
@@ -4635,32 +2332,25 @@ async fn pitfall_10_nonblocking_workspace_watcher_and_initializing_cancel() {
     );
 
     // Wait until the daemon creates the real agent and settles it cleanly to Idle.
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let store = Arc::clone(&rt.store);
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let first_id = fast_ag.agent_id.clone();
-            async move {
-                let db_agents = store
-                    .list_agents_filtered(None, false, false, None)
-                    .unwrap_or_default();
-                let Some(second_db) = db_agents.into_iter().find(|a| a.agent_id != first_id) else {
-                    return false;
-                };
-                let db_idle = second_db.status == orbit_protocol::AgentStatus::Idle;
-                let ui_idle = c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .iter()
-                        .find(|a| a.agent_id == second_db.agent_id)
-                        .is_some_and(|a| !a.is_running)
-                });
-                db_idle && ui_idle
-            }
-        })
-        .await,
-        "daemon and client must both settle cancelled optimistic/initializing session to Idle"
-    );
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let db_agents = rt
+                .store
+                .list_agents_filtered(None, false, false, None)
+                .unwrap_or_default();
+            let Some(second_db) = db_agents.into_iter().find(|a| a.agent_id != fast_agent_id)
+            else {
+                return false;
+            };
+            let db_idle = second_db.status == AgentStatus::Idle;
+            let ui_idle = find_agent_card(&core, &host_id, &second_db.agent_id)
+                .is_some_and(|a| !a.is_running);
+            db_idle && ui_idle
+        },
+        "daemon and client must both settle cancelled optimistic/initializing session to Idle",
+    )
+    .await;
 
     drop_core(core).await;
     drop(rt);
@@ -4672,31 +2362,12 @@ async fn pitfall_10_nonblocking_workspace_watcher_and_initializing_cancel() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_11_antigravity_open_rpc_background_wait_settles_and_wakes_without_stall() {
-    install_mock_script(
-        &MOCK_ANTIGRAVITY_PATH,
-        ProviderKind::Antigravity,
-        "mock_agy_reg.py",
-        MOCK_ANTIGRAVITY_SCRIPT,
-    );
-    let agy_data_dir = base_tmp_dir()
-        .join(format!("orb_reg_mocks_{}", std::process::id()))
-        .join("agy_data");
-    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
-    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir));
+    ensure_mock_antigravity_with_data_dir();
 
     let home = new_temp_dir("p11_h");
     let work = new_temp_dir("p11_w");
     let wake_file = work.join("p11_wake.flag");
-
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c11.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c11.db").await;
 
     core.create_agent(
         &host_id,
@@ -4706,121 +2377,68 @@ async fn pitfall_11_antigravity_open_rpc_background_wait_settles_and_wakes_witho
         &format!("OPEN_RPC_WAKE_FILE={}", wake_file.display()),
         None,
     );
-
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity
-                    })
-                })
-            }
-        })
-        .await,
-        "Antigravity agent must be created"
-    );
-    let agent_id = core
-        .host_detail(&host_id)
-        .expect("host detail")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity)
-        .expect("agent card")
-        .agent_id;
-    core.open_agent_timeline(&host_id, &agent_id);
+    let agent_id = wait_real_agent_by_provider(
+        &core,
+        &host_id,
+        ProviderKind::Antigravity,
+        false,
+        true,
+        Duration::from_secs(15),
+        "Antigravity agent must be created",
+    )
+    .await;
 
     // Phase 1: While `session/prompt` stays open, Orbit must finalize the initial reply and
     // transition into `Waiting for 1 timer` (`!is_running && !has_background_tasks && has_armed_timers && has_pending_async_work`).
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let card_waiting = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == aid))
-                    .is_some_and(|a| {
-                        !a.is_running
-                            && !a.has_background_tasks
-                            && a.has_armed_timers
-                            && a.is_background_waiting
-                            && a.has_pending_async_work
-                            && !a.is_unread
-                            && a.status_label == "Waiting for 1 timer"
-                    });
-                let st = c.agent_stage(&hid, &aid);
-                let reply_settled = st.turns.iter().any(|t| {
-                    t.live_segments.iter().any(|seg| {
-                        matches!(
-                            seg,
-                            TurnLiveSegmentView::AssistantMessage {
-                                item: TimelineItemView::AssistantMessage {
-                                    text,
-                                    streaming: false,
-                                    ..
-                                },
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let card_waiting = find_agent_card(&core, &host_id, &agent_id).is_some_and(|a| {
+                !a.is_running
+                    && !a.has_background_tasks
+                    && a.has_armed_timers
+                    && a.is_background_waiting
+                    && a.has_pending_async_work
+                    && !a.is_unread
+                    && a.status_label == "Waiting for 1 timer"
+            });
+            let st = core.agent_stage(&host_id, &agent_id);
+            let reply_settled = st.turns.iter().any(|t| {
+                t.live_segments.iter().any(|seg| {
+                    matches!(
+                        seg,
+                        TurnLiveSegmentView::AssistantMessage {
+                            item: TimelineItemView::AssistantMessage {
+                                text,
+                                streaming: false,
                                 ..
-                            } if text.contains("INITIAL_TIMER_ARMED")
-                        )
-                    })
-                });
-                card_waiting && reply_settled
-            }
-        })
-        .await,
-        "open-RPC turn with settled reply + running timer must transition to Waiting for 1 timer with streaming: false"
-    );
+                            },
+                            ..
+                        } if text.contains("INITIAL_TIMER_ARMED")
+                    )
+                })
+            });
+            card_waiting && reply_settled
+        },
+        "open-RPC turn with settled reply + running timer must transition to Waiting for 1 timer with streaming: false",
+    )
+    .await;
 
     // Phase 2: Fire the timer while the original `session/prompt` RPC is still open.
     std::fs::write(&wake_file, "wake\n").expect("write wake flag");
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let idle_clean = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == aid))
-                    .is_some_and(|a| {
-                        !a.is_running && !a.has_background_tasks && a.status_label == "Idle"
-                    });
-                idle_clean && stage_settled_with_text(&c, &hid, &aid, "WAKEUP_TIMER_DONE")
-            }
-        })
-        .await,
-        "timer wakeup over open RPC must stream WAKEUP_TIMER_DONE and settle cleanly to Idle"
-    );
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let idle_clean = find_agent_card(&core, &host_id, &agent_id).is_some_and(|a| {
+                !a.is_running && !a.has_background_tasks && a.status_label == "Idle"
+            });
+            idle_clean && stage_settled_with_text(&core, &host_id, &agent_id, "WAKEUP_TIMER_DONE")
+        },
+        "timer wakeup over open RPC must stream WAKEUP_TIMER_DONE and settle cleanly to Idle",
+    )
+    .await;
 
-    let st_final = core.agent_stage(&host_id, &agent_id);
-    let reply_ids: Vec<(String, String)> = st_final
-        .turns
-        .iter()
-        .flat_map(|t| t.live_segments.iter())
-        .filter_map(|seg| match seg {
-            TurnLiveSegmentView::AssistantMessage {
-                item:
-                    TimelineItemView::AssistantMessage {
-                        item_id,
-                        text,
-                        streaming,
-                        ..
-                    },
-                ..
-            } => {
-                assert!(
-                    !*streaming,
-                    "all finalized segments must have streaming: false"
-                );
-                Some((item_id.clone(), text.clone()))
-            }
-            _ => None,
-        })
-        .collect();
+    let reply_ids = collect_settled_assistant_replies(&core.agent_stage(&host_id, &agent_id));
     let initial_entry = reply_ids
         .iter()
         .find(|(_, txt)| txt.contains("INITIAL_TIMER_ARMED"))
@@ -4847,32 +2465,13 @@ async fn pitfall_12_antigravity_event_driven_wakeup_late_reply_and_acp_replay_de
     use std::collections::HashSet;
     use std::time::Instant;
 
-    install_mock_script(
-        &MOCK_ANTIGRAVITY_PATH,
-        ProviderKind::Antigravity,
-        "mock_agy_reg.py",
-        MOCK_ANTIGRAVITY_SCRIPT,
-    );
-    let agy_data_dir = base_tmp_dir()
-        .join(format!("orb_reg_mocks_{}", std::process::id()))
-        .join("agy_data");
-    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
-    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir.clone()));
+    ensure_mock_antigravity_with_data_dir();
 
     let home = new_temp_dir("p12_h");
     let work = new_temp_dir("p12_w");
     let marker_path = work.join(".late_reply_written");
     let _ = std::fs::remove_file(&marker_path);
-
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c12.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c12.db").await;
 
     // 1. Turn 1 launches background upgrade task + delayed multi-step post-turn wakeup.
     core.create_agent(
@@ -4886,63 +2485,40 @@ async fn pitfall_12_antigravity_event_driven_wakeup_late_reply_and_acp_replay_de
         ),
         None,
     );
-
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity
-                    })
-                })
-            }
-        })
-        .await,
-        "Antigravity agent must register"
-    );
-    let agent_id = core
-        .host_detail(&host_id)
-        .expect("host detail")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity)
-        .expect("agent card")
-        .agent_id;
-    core.open_agent_timeline(&host_id, &agent_id);
+    let agent_id = wait_real_agent_by_provider(
+        &core,
+        &host_id,
+        ProviderKind::Antigravity,
+        false,
+        true,
+        Duration::from_secs(15),
+        "Antigravity agent must register",
+    )
+    .await;
 
     // 2. Wakeup runs `hermes --version` and `hermes auth add --device`, then settles into
     //    background-wait (`!is_running && has_background_tasks`) past the 3s grace BEFORE the late reply.
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let waiting_bg = c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .into_iter()
-                        .find(|a| a.agent_id == aid)
-                        .is_some_and(|a| !a.is_running && a.has_background_tasks)
-                });
-                let st = c.agent_stage(&hid, &aid);
-                let has_oauth_tool = collect_stage_items(&st).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            detail: ToolCallDetail::Shell { command, .. },
-                            status: ToolCallStatus::Running,
-                            ..
-                        } if command.contains("hermes auth add --device")
-                    )
-                });
-                waiting_bg && has_oauth_tool
-            }
-        })
-        .await,
-        "wakeup should execute oauth start and settle into background waiting state"
-    );
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let waiting_bg = find_agent_card(&core, &host_id, &agent_id)
+                .is_some_and(|a| !a.is_running && a.has_background_tasks);
+            let st = core.agent_stage(&host_id, &agent_id);
+            let has_oauth_tool = collect_stage_items(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::ToolCall {
+                        detail: ToolCallDetail::Shell { command, .. },
+                        status: ToolCallStatus::Running,
+                        ..
+                    } if command.contains("hermes auth add --device")
+                )
+            });
+            waiting_bg && has_oauth_tool
+        },
+        "wakeup should execute oauth start and settle into background waiting state",
+    )
+    .await;
     assert!(
         !marker_path.exists(),
         "late PLANNER_RESPONSE marker should not exist yet when wakeup settles to waiting:*"
@@ -4950,21 +2526,16 @@ async fn pitfall_12_antigravity_event_driven_wakeup_late_reply_and_acp_replay_de
 
     // 3. Wait for delayed PLANNER_RESPONSE(DONE) to hit disk past WAKEUP_IDLE_SETTLE_GRACE, then
     //    verify OS-native AgyBrainWatcher flushes it BEFORE Turn 2 in < 1.3s (faster than 2s safety net).
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let mp = marker_path.clone();
-            async move { mp.exists() }
-        })
-        .await,
-        "delayed PLANNER_RESPONSE marker must be written"
-    );
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || marker_path.exists(),
+        "delayed PLANNER_RESPONSE marker must be written",
+    )
+    .await;
     let marker_seen_at = Instant::now();
     assert!(
-        wait_until(Duration::from_millis(1300), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move { stage_has_text(&c, &hid, &aid, "WAKEUP_OAUTH_CODE=1NGP-5WS34") }
+        wait_until_sync(Duration::from_millis(1300), || {
+            stage_has_text(&core, &host_id, &agent_id, "WAKEUP_OAUTH_CODE=1NGP-5WS34")
         })
         .await,
         "event-driven watcher must flush late post-turn wakeup reply before Turn 2 (elapsed={:?})",
@@ -4978,29 +2549,25 @@ async fn pitfall_12_antigravity_event_driven_wakeup_late_reply_and_acp_replay_de
         &agent_id,
         "REPLAY_WAKEUP_ON_PROMPT=1 ECHO=TURN2_OK",
     );
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let st = c.agent_stage(&hid, &aid);
-                let has_ps = collect_stage_items(&st).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            detail: ToolCallDetail::Shell { command, .. },
-                            status: ToolCallStatus::Completed,
-                            ..
-                        } if command.contains("ps aux | grep hermes")
-                    )
-                });
-                has_ps && stage_has_text(&c, &hid, &aid, "REPLY=TURN2_OK")
-            }
-        })
-        .await,
-        "Turn 2 must complete new tool and new reply cleanly"
-    );
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let st = core.agent_stage(&host_id, &agent_id);
+            let has_ps = collect_stage_items(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::ToolCall {
+                        detail: ToolCallDetail::Shell { command, .. },
+                        status: ToolCallStatus::Completed,
+                        ..
+                    } if command.contains("ps aux | grep hermes")
+                )
+            });
+            has_ps && stage_has_text(&core, &host_id, &agent_id, "REPLY=TURN2_OK")
+        },
+        "Turn 2 must complete new tool and new reply cleanly",
+    )
+    .await;
 
     // 5. Audit entire timeline across turns to guarantee zero duplicates for replayed items.
     let final_stage = core.agent_stage(&host_id, &agent_id);
@@ -5106,31 +2673,12 @@ async fn pitfall_12_antigravity_event_driven_wakeup_late_reply_and_acp_replay_de
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_14_cross_provider_bg_wait_synthetic_plan_gate_and_permission_steer() {
-    install_mock_script(
-        &MOCK_CLAUDE_PATH,
-        ProviderKind::ClaudeCode,
-        "mock_claude_reg.py",
-        MOCK_CLAUDE_SCRIPT,
-    );
-    install_mock_script(
-        &MOCK_CODEX_PATH,
-        ProviderKind::Codex,
-        "mock_codex_reg.py",
-        MOCK_CODEX_SCRIPT,
-    );
+    ensure_mock_claude_installed();
+    ensure_mock_codex_installed();
 
     let home = new_temp_dir("p11_h");
     let work = new_temp_dir("p11_w");
-
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c11.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c11.db").await;
 
     // ------------------------------------------------------------------------
     // Scenario 1: Claude background bash task enters `bgwait_*` (`waiting:*`)
@@ -5146,24 +2694,21 @@ async fn pitfall_14_cross_provider_bg_wait_synthetic_plan_gate_and_permission_st
         &format!("BG_WAIT_FILE={}", bg_done_flag.display()),
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_")
-                            && a.provider == ProviderKind::ClaudeCode
-                            && !a.is_running
-                            && a.has_background_tasks
-                    })
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            core.host_detail(&host_id).is_some_and(|d| {
+                d.agents.iter().any(|a| {
+                    !a.agent_id.starts_with("opt_")
+                        && a.provider == ProviderKind::ClaudeCode
+                        && !a.is_running
+                        && a.has_background_tasks
                 })
-            }
-        })
-        .await,
-        "Claude agent must enter waiting:* bgwait state (is_running=false, has_background_tasks=true) while bg bash runs"
-    );
+            })
+        },
+        "Claude agent must enter waiting:* bgwait state (is_running=false, has_background_tasks=true) while bg bash runs",
+    )
+    .await;
     let claude_id = core
         .host_detail(&host_id)
         .expect("host detail")
@@ -5173,50 +2718,38 @@ async fn pitfall_14_cross_provider_bg_wait_synthetic_plan_gate_and_permission_st
         .expect("claude agent")
         .agent_id;
     core.open_agent_timeline(&host_id, &claude_id);
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = claude_id.clone();
-            async move {
-                let st = c.agent_stage(&hid, &aid);
-                st.insights.background_tasks.len() == 1
-                    && st.turns.iter().any(|t| {
-                        turn_reply_texts(t)
-                            .iter()
-                            .any(|txt| txt.contains("LAUNCHED_CLAUDE_BG"))
-                    })
-            }
-        })
-        .await,
-        "Stage insights.background_tasks must preserve running Claude bg bash task while in bgwait_*"
-    );
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            let st = core.agent_stage(&host_id, &claude_id);
+            st.insights.background_tasks.len() == 1
+                && st.turns.iter().any(|t| {
+                    turn_reply_texts(t)
+                        .iter()
+                        .any(|txt| txt.contains("LAUNCHED_CLAUDE_BG"))
+                })
+        },
+        "Stage insights.background_tasks must preserve running Claude bg bash task while in bgwait_*",
+    )
+    .await;
 
     // Signal background bash completion -> must settle cleanly to Idle and clear background_tasks!
     std::fs::write(&bg_done_flag, "done").expect("write bg done flag");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = claude_id.clone();
-            async move {
-                let card_idle = c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .into_iter()
-                        .find(|a| a.agent_id == aid)
-                        .is_some_and(|a| !a.is_running && !a.has_background_tasks)
-                });
-                let insights_empty = c
-                    .agent_stage(&hid, &aid)
-                    .insights
-                    .background_tasks
-                    .is_empty();
-                card_idle && insights_empty
-            }
-        })
-        .await,
-        "Claude agent must transition to Idle and clear background_tasks once last bg bash completes"
-    );
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            let card_idle = find_agent_card(&core, &host_id, &claude_id)
+                .is_some_and(|a| !a.is_running && !a.has_background_tasks);
+            let insights_empty = core
+                .agent_stage(&host_id, &claude_id)
+                .insights
+                .background_tasks
+                .is_empty();
+            card_idle && insights_empty
+        },
+        "Claude agent must transition to Idle and clear background_tasks once last bg bash completes",
+    )
+    .await;
 
     // ------------------------------------------------------------------------
     // Scenario 2: Codex synthetic plan gate + Queue Strip `flush_queued_prompt_now`
@@ -5231,23 +2764,20 @@ async fn pitfall_14_cross_provider_bg_wait_synthetic_plan_gate_and_permission_st
         "PROPOSE_PLAN=1 ECHO=P11_PLAN",
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_")
-                            && a.provider == ProviderKind::Codex
-                            && a.is_awaiting_permission
-                    })
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            core.host_detail(&host_id).is_some_and(|d| {
+                d.agents.iter().any(|a| {
+                    !a.agent_id.starts_with("opt_")
+                        && a.provider == ProviderKind::Codex
+                        && a.is_awaiting_permission
                 })
-            }
-        })
-        .await,
-        "Codex Plan-mode turn must open synthetic plan gate (AwaitingPermission)"
-    );
+            })
+        },
+        "Codex Plan-mode turn must open synthetic plan gate (AwaitingPermission)",
+    )
+    .await;
     let codex_id = core
         .host_detail(&host_id)
         .expect("host detail")
@@ -5267,41 +2797,28 @@ async fn pitfall_14_cross_provider_bg_wait_synthetic_plan_gate_and_permission_st
         Vec::new(),
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = codex_id.clone();
-            let q = qid.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .into_iter()
-                        .find(|a| a.agent_id == aid)
-                        .is_some_and(|a| {
-                            a.is_awaiting_permission
-                                && a.queued_prompts.iter().any(|item| item.queue_id == q)
-                        })
-                })
-            }
-        })
-        .await,
-        "Queued prompt must remain parked in Queue Strip while Codex synthetic plan gate is open"
-    );
+    wait_agent_card(
+        &core,
+        &host_id,
+        &codex_id,
+        Duration::from_secs(8),
+        |a| a.is_awaiting_permission && a.queued_prompts.iter().any(|item| item.queue_id == qid),
+        "Queued prompt must remain parked in Queue Strip while Codex synthetic plan gate is open",
+    )
+    .await;
 
     // Click Send Now (`flush_queued_prompt_now`) -> cancels synthetic plan gate and immediately
     // dispatches replacement turn (`REPLY=P11_UNBLOCKED_BY_FLUSH`), settling cleanly to Idle!
     core.flush_queued_prompt_now(&host_id, &codex_id, &qid);
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = codex_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=P11_UNBLOCKED_BY_FLUSH") }
-        })
-        .await,
-        "flush_queued_prompt_now on Codex synthetic plan gate must unblock and complete replacement turn with zero deadlock"
-    );
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &codex_id,
+        "REPLY=P11_UNBLOCKED_BY_FLUSH",
+        Duration::from_secs(12),
+        "flush_queued_prompt_now on Codex synthetic plan gate must unblock and complete replacement turn with zero deadlock",
+    )
+    .await;
 
     drop_core(core).await;
     drop(rt);
@@ -5313,17 +2830,7 @@ async fn pitfall_14_cross_provider_bg_wait_synthetic_plan_gate_and_permission_st
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_archive_ack() {
-    install_mock_script(
-        &MOCK_ANTIGRAVITY_PATH,
-        ProviderKind::Antigravity,
-        "mock_agy_reg.py",
-        MOCK_ANTIGRAVITY_SCRIPT,
-    );
-    let agy_data_dir = base_tmp_dir()
-        .join(format!("orb_reg_mocks_{}", std::process::id()))
-        .join("agy_data");
-    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
-    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir.clone()));
+    let agy_data_dir = ensure_mock_antigravity_with_data_dir();
 
     let home = new_temp_dir("p13_h");
     let work = new_temp_dir("p13_w");
@@ -5342,15 +2849,7 @@ async fn pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_ar
             .build()
             .expect("build rt1");
         let agent_id = rt1_tokio.block_on(async {
-            let (addr, rt1) = spawn_embedded_daemon(home_rt1.clone(), None)
-                .await
-                .expect("spawn daemon 1");
-            let uri = rt1
-                .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-                .expect("offer 1")
-                .to_qr_uri()
-                .expect("uri 1");
-            let (core1, host_id1) = open_and_connect_core(home_rt1.join("c13_1.db"), uri).await;
+            let (_addr, rt1, core1, host_id1) = start_daemon_and_core(&home_rt1, "c13_1.db").await;
 
             core1.create_agent(
                 &host_id1,
@@ -5360,23 +2859,20 @@ async fn pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_ar
                 "",
                 None,
             );
-            assert!(
-                wait_until(Duration::from_secs(12), || {
-                    let store = Arc::clone(&rt1.store);
-                    async move {
-                        store
-                            .list_agents_filtered(None, false, false, None)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .any(|a| {
-                                a.provider == ProviderKind::Antigravity
-                                    && a.status == AgentStatus::Idle
-                            })
-                    }
-                })
-                .await,
-                "initial Antigravity agent must reach Idle with live shim"
-            );
+            assert_wait_sync(
+                Duration::from_secs(12),
+                || {
+                    rt1.store
+                        .list_agents_filtered(None, false, false, None)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|a| {
+                            a.provider == ProviderKind::Antigravity && a.status == AgentStatus::Idle
+                        })
+                },
+                "initial Antigravity agent must reach Idle with live shim",
+            )
+            .await;
             let aid = rt1
                 .store
                 .list_agents_filtered(None, false, false, None)
@@ -5420,56 +2916,60 @@ async fn pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_ar
 
     // Boot Daemon #2 on the same `$ORBIT_HOME`: it must reattach the surviving shim, transition
     // out of `Initializing` to `Idle`, surface the recovery warning Notice, and accept prompts.
-    let (addr2, rt2) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon 2");
-    let uri2 = rt2
-        .build_pairing_offer(vec![format!("ws://{addr2}/ws")], None)
-        .expect("offer 2")
-        .to_qr_uri()
-        .expect("uri 2");
-    let (core2, host_id2) = open_and_connect_core(home.join("c13_2.db"), uri2).await;
+    let (_addr2, rt2, core2, host_id2) = start_daemon_and_core(&home, "c13_2.db").await;
     core2.open_agent_timeline(&host_id2, &agent_id);
 
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let store = Arc::clone(&rt2.store);
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            let aid = agent_id.clone();
-            async move {
-                let db_idle = store
-                    .get_agent(&aid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|a| a.status == AgentStatus::Idle);
-                let stage = c.agent_stage(&hid, &aid);
-                let has_warning = collect_stage_items(&stage).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::Notice { level, message, .. }
-                            if level == "warning"
-                                && message.contains("Daemon restarted while this session was still initializing")
-                    )
-                });
-                db_idle && has_warning
-            }
-        })
-        .await,
-        "reattached Initializing session must recover to Idle and emit recovery Notice"
-    );
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let db_idle = rt2
+                .store
+                .get_agent(&agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.status == AgentStatus::Idle);
+            let stage = core2.agent_stage(&host_id2, &agent_id);
+            let has_warning = collect_stage_items(&stage).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::Notice { level, message, .. }
+                        if level == "warning"
+                            && message.contains("Daemon restarted while this session was still initializing")
+                )
+            });
+            db_idle && has_warning
+        },
+        "reattached Initializing session must recover to Idle and emit recovery Notice",
+    )
+    .await;
 
     core2.send_prompt(&host_id2, &agent_id, "ECHO=POST_REATTACH_OK");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=POST_REATTACH_OK") }
-        })
-        .await,
-        "reattached session must accept and reply to new prompts after recovery"
-    );
+    wait_stage_settled(
+        &core2,
+        &host_id2,
+        &agent_id,
+        "REPLY=POST_REATTACH_OK",
+        Duration::from_secs(10),
+        "reattached session must accept and reply to new prompts after recovery",
+    )
+    .await;
+
+    let find_sidebar_ws_id = |title: &str| -> Option<String> {
+        core2
+            .fleet_sidebar(
+                SidebarProjectSort::Recent,
+                SidebarThreadFilter::All,
+                "",
+                Some(host_id2.as_str()),
+                None,
+                None,
+            )
+            .projects
+            .into_iter()
+            .flat_map(|p| p.workspaces)
+            .find(|w| w.title == title)
+            .map(|w| w.workspace_id)
+    };
 
     // Part B: Curated workspace creation + confirmed Archive Group ACK & error propagation.
     core2.create_mission_workspace(
@@ -5481,70 +2981,38 @@ async fn pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_ar
         None,
         None,
     );
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            async move {
-                let sb = c.fleet_sidebar(
-                    SidebarProjectSort::Recent,
-                    SidebarThreadFilter::All,
-                    "",
-                    Some(hid.as_str()),
-                    None,
-                    None,
-                );
-                sb.projects
-                    .iter()
-                    .any(|p| p.workspaces.iter().any(|w| w.title == "P13 Archive Target"))
-            }
-        })
-        .await,
-        "created curated workspace must appear in sidebar"
-    );
-    let ws_id = core2
-        .fleet_sidebar(
-            SidebarProjectSort::Recent,
-            SidebarThreadFilter::All,
-            "",
-            Some(host_id2.as_str()),
-            None,
-            None,
-        )
-        .projects
-        .into_iter()
-        .flat_map(|p| p.workspaces)
-        .find(|w| w.title == "P13 Archive Target")
-        .expect("workspace present")
-        .workspace_id;
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || find_sidebar_ws_id("P13 Archive Target").is_some(),
+        "created curated workspace must appear in sidebar",
+    )
+    .await;
+    let ws_id = find_sidebar_ws_id("P13 Archive Target").expect("workspace present");
 
     core2
         .archive_workspace_confirmed(&host_id2, &ws_id, false)
         .await
         .expect("archive_workspace_confirmed must succeed with Ack");
 
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            let target_ws = ws_id.clone();
-            async move {
-                let sb = c.fleet_sidebar(
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            !core2
+                .fleet_sidebar(
                     SidebarProjectSort::Recent,
                     SidebarThreadFilter::All,
                     "",
-                    Some(hid.as_str()),
+                    Some(host_id2.as_str()),
                     None,
                     None,
-                );
-                !sb.projects
-                    .iter()
-                    .any(|p| p.workspaces.iter().any(|w| w.workspace_id == target_ws))
-            }
-        })
-        .await,
-        "archived curated workspace must disappear from sidebar"
-    );
+                )
+                .projects
+                .iter()
+                .any(|p| p.workspaces.iter().any(|w| w.workspace_id == ws_id))
+        },
+        "archived curated workspace must disappear from sidebar",
+    )
+    .await;
 
     let err = core2
         .archive_workspace_confirmed(&host_id2, "ws_nonexistent_p13", false)
@@ -5593,51 +3061,22 @@ async fn pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_ar
         );
         core2.send_prompt(&host_id2, &agent_id, "ECHO=UNDER_WATCH_FLOOD_OK");
 
-        assert!(
-            wait_until(Duration::from_secs(10), || {
-                let c = Arc::clone(&core2);
-                let hid = host_id2.clone();
-                let aid = agent_id.clone();
-                async move {
-                    let ws_ready = c
-                        .fleet_sidebar(
-                            SidebarProjectSort::Recent,
-                            SidebarThreadFilter::All,
-                            "",
-                            Some(hid.as_str()),
-                            None,
-                            None,
-                        )
-                        .projects
-                        .iter()
-                        .any(|p| {
-                            p.workspaces
-                                .iter()
-                                .any(|w| w.title == "P13 Flood Workspace")
-                        });
-                    ws_ready
-                        && stage_settled_with_text(&c, &hid, &aid, "REPLY=UNDER_WATCH_FLOOD_OK")
-                }
-            })
-            .await,
-            "prompt and workspace creation must finish promptly during brain watcher write flood"
-        );
+        assert_wait_sync(
+            Duration::from_secs(10),
+            || {
+                find_sidebar_ws_id("P13 Flood Workspace").is_some()
+                    && stage_settled_with_text(
+                        &core2,
+                        &host_id2,
+                        &agent_id,
+                        "REPLY=UNDER_WATCH_FLOOD_OK",
+                    )
+            },
+            "prompt and workspace creation must finish promptly during brain watcher write flood",
+        )
+        .await;
 
-        let flood_ws_id = core2
-            .fleet_sidebar(
-                SidebarProjectSort::Recent,
-                SidebarThreadFilter::All,
-                "",
-                Some(host_id2.as_str()),
-                None,
-                None,
-            )
-            .projects
-            .into_iter()
-            .flat_map(|p| p.workspaces)
-            .find(|w| w.title == "P13 Flood Workspace")
-            .expect("flood workspace")
-            .workspace_id;
+        let flood_ws_id = find_sidebar_ws_id("P13 Flood Workspace").expect("flood workspace");
 
         core2
             .archive_workspace_confirmed(&host_id2, &flood_ws_id, false)
@@ -5657,9 +3096,7 @@ async fn pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_ar
 #[tokio::test]
 async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backward() {
     let home = new_temp_dir("p15_stale_jump");
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
+    let (_addr, rt, uri) = spawn_daemon_with_uri(&home, None).await;
 
     let ws_id = "ws_p15";
     let agent_id = "ag_p15";
@@ -5674,49 +3111,47 @@ async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backwar
         )
         .expect("upsert agent");
 
-    // Seed initial 5 turns (10 events) and connect client to record contiguous seq = 10.
-    for turn_no in 1..=5_u32 {
-        rt.store
-            .append_timeline_event(
-                agent_id,
-                1,
-                Some(&format!("t_{turn_no}")),
-                TimelinePayload::UserPrompt {
-                    message_id: format!("u_{turn_no}"),
-                    text: format!("INITIAL_PROMPT_{turn_no}"),
-                    badges: Vec::new(),
-                },
-            )
-            .expect("append initial prompt");
-        rt.store
-            .append_timeline_event(
-                agent_id,
-                1,
-                Some(&format!("t_{turn_no}")),
-                TimelinePayload::AssistantMessage {
-                    item_id: format!("a_{turn_no}"),
-                    text: format!("INITIAL_ANSWER_{turn_no}"),
-                    streaming: false,
-                },
-            )
-            .expect("append initial answer");
-    }
+    let seed_turns = |range: std::ops::RangeInclusive<u32>, prefix: &str| {
+        for turn_no in range {
+            rt.store
+                .append_timeline_event(
+                    agent_id,
+                    1,
+                    Some(&format!("t_{turn_no}")),
+                    TimelinePayload::UserPrompt {
+                        message_id: format!("u_{turn_no}"),
+                        text: format!("{prefix}_PROMPT_{turn_no}"),
+                        badges: Vec::new(),
+                    },
+                )
+                .expect("append prompt");
+            rt.store
+                .append_timeline_event(
+                    agent_id,
+                    1,
+                    Some(&format!("t_{turn_no}")),
+                    TimelinePayload::AssistantMessage {
+                        item_id: format!("a_{turn_no}"),
+                        text: format!("{prefix}_ANSWER_{turn_no}"),
+                        streaming: false,
+                    },
+                )
+                .expect("append answer");
+        }
+    };
 
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
+    // Seed initial 5 turns (10 events) and connect client to record contiguous seq = 10.
+    seed_turns(1..=5, "INITIAL");
+
     let client_db = home.join("c15.db");
-    let (core1, host_id1) = open_and_connect_core(client_db.clone(), uri.clone()).await;
+    let (core1, host_id1) = open_and_connect_core(client_db.clone(), uri).await;
     core1.open_agent_timeline(&host_id1, agent_id);
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core1);
-            let hid = host_id1.clone();
-            async move {
-                c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
-                    host_id: hid,
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            core1
+                .agent_stage_delta_by_request(&AgentStageDeltaRequest {
+                    host_id: host_id1.clone(),
                     agent_id: agent_id.into(),
                     since_revision: 0,
                     since_aux_revision: None,
@@ -5724,77 +3159,46 @@ async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backwar
                     since_window_start_turn_index: None,
                 })
                 .latest_seq
-                    >= 10
-            }
-        })
-        .await,
-        "client1 must sync initial seq 10"
-    );
+                >= 10
+        },
+        "client1 must sync initial seq 10",
+    )
+    .await;
     drop_core(core1).await;
 
     // Daemon accumulates 400 more turns (800 more events -> latest_seq = 810) while client is offline.
-    for turn_no in 6..=405_u32 {
-        rt.store
-            .append_timeline_event(
-                agent_id,
-                1,
-                Some(&format!("t_{turn_no}")),
-                TimelinePayload::UserPrompt {
-                    message_id: format!("u_{turn_no}"),
-                    text: format!("LATE_PROMPT_{turn_no}"),
-                    badges: Vec::new(),
-                },
-            )
-            .expect("append late prompt");
-        rt.store
-            .append_timeline_event(
-                agent_id,
-                1,
-                Some(&format!("t_{turn_no}")),
-                TimelinePayload::AssistantMessage {
-                    item_id: format!("a_{turn_no}"),
-                    text: format!("LATE_ANSWER_{turn_no}"),
-                    streaming: false,
-                },
-            )
-            .expect("append late answer");
-    }
+    seed_turns(6..=405, "LATE");
 
     // Reopen same client DB with stale since_seq=10: daemon tail_limit=300 must jump straight to 511..810.
     let core2 = open_core(client_db).await;
     core2.connect_host_async(host_id1.clone());
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id1.clone();
-            async move {
-                c.host_detail(&hid)
-                    .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
-            }
-        })
-        .await,
-        "client2 reconnects"
-    );
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            core2
+                .host_detail(&host_id1)
+                .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
+        },
+        "client2 reconnects",
+    )
+    .await;
     core2.open_agent_timeline(&host_id1, agent_id);
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id1.clone();
-            async move {
-                let d = c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
-                    host_id: hid,
-                    agent_id: agent_id.into(),
-                    since_revision: 0,
-                    since_aux_revision: None,
-                    turn_limit: Some(50),
-                    since_window_start_turn_index: None,
-                });
-                d.latest_seq == 810 && d.has_older_history && d.oldest_loaded_seq >= 500
-            }
-        })
-        .await,
-        "stale cursor reopen must tail-jump to 511..810 with has_older_history=true"
-    );
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            let d = core2.agent_stage_delta_by_request(&AgentStageDeltaRequest {
+                host_id: host_id1.clone(),
+                agent_id: agent_id.into(),
+                since_revision: 0,
+                since_aux_revision: None,
+                turn_limit: Some(50),
+                since_window_start_turn_index: None,
+            });
+            d.latest_seq == 810 && d.has_older_history && d.oldest_loaded_seq >= 500
+        },
+        "stale cursor reopen must tail-jump to 511..810 with has_older_history=true",
+    )
+    .await;
 
     let before_oldest = core2
         .agent_stage_delta_by_request(&AgentStageDeltaRequest {
@@ -5811,25 +3215,22 @@ async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backwar
         "tail-jumped window starts at >=500, got {before_oldest}"
     );
     assert!(core2.load_older_agent_timeline(&host_id1, agent_id, 200));
-    assert!(
-        wait_until(Duration::from_secs(8), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id1.clone();
-            async move {
-                let d = c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
-                    host_id: hid,
-                    agent_id: agent_id.into(),
-                    since_revision: 0,
-                    since_aux_revision: None,
-                    turn_limit: Some(400),
-                    since_window_start_turn_index: None,
-                });
-                d.oldest_loaded_seq > 0 && d.oldest_loaded_seq < before_oldest
-            }
-        })
-        .await,
-        "load_older_agent_timeline must paginate backwards cleanly from tail-jumped cursor"
-    );
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            let d = core2.agent_stage_delta_by_request(&AgentStageDeltaRequest {
+                host_id: host_id1.clone(),
+                agent_id: agent_id.into(),
+                since_revision: 0,
+                since_aux_revision: None,
+                turn_limit: Some(400),
+                since_window_start_turn_index: None,
+            });
+            d.oldest_loaded_seq > 0 && d.oldest_loaded_seq < before_oldest
+        },
+        "load_older_agent_timeline must paginate backwards cleanly from tail-jumped cursor",
+    )
+    .await;
 
     drop_core(core2).await;
     drop(rt);
@@ -5842,17 +3243,7 @@ async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backwar
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_preserves_siblings() {
-    install_mock_script(
-        &MOCK_ANTIGRAVITY_PATH,
-        ProviderKind::Antigravity,
-        "mock_agy_reg.py",
-        MOCK_ANTIGRAVITY_SCRIPT,
-    );
-    let agy_data_dir = base_tmp_dir()
-        .join(format!("orb_reg_mocks_{}", std::process::id()))
-        .join("agy_data");
-    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
-    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir.clone()));
+    ensure_mock_antigravity_with_data_dir();
 
     let home = new_temp_dir("p16_h");
     let work = new_temp_dir("p16_w");
@@ -5864,7 +3255,6 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
     //   2) `idle_agent_id`: healthy `Idle` sibling whose shim MUST stay alive & reattach across restart
     let home_rt1 = home.to_path_buf();
     let work_rt1 = work_str.clone();
-    let shims_dir = home.join("shims");
     let (perm_agent_id, idle_pid_path, idle_shim_pid_before, perm_shim_pid) =
         tokio::task::spawn_blocking(move || -> (String, PathBuf, u32, u32) {
             let rt1_tokio = tokio::runtime::Builder::new_multi_thread()
@@ -5874,15 +3264,8 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
                 .expect("build rt1");
             let out = rt1_tokio.block_on(async {
                 let shims_rt1 = home_rt1.join("shims");
-                let (addr, rt1) = spawn_embedded_daemon(home_rt1.clone(), None)
-                    .await
-                    .expect("spawn daemon 1");
-                let uri = rt1
-                    .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-                    .expect("offer 1")
-                    .to_qr_uri()
-                    .expect("uri 1");
-                let (core1, host_id1) = open_and_connect_core(home_rt1.join("c16_1.db"), uri).await;
+                let (_addr, rt1, core1, host_id1) =
+                    start_daemon_and_core(&home_rt1, "c16_1.db").await;
 
                 // 1) Sibling healthy Idle agent
                 core1.create_agent(
@@ -5893,26 +3276,24 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
                     "ECHO=P16_SIBLING_ALIVE",
                     None,
                 );
-                assert!(
-                    wait_until(Duration::from_secs(15), || {
-                        let store = Arc::clone(&rt1.store);
-                        let sd = shims_rt1.clone();
-                        async move {
-                            let settled = store
-                                .list_agents_filtered(None, false, false, None)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .any(|a| {
-                                    a.provider == ProviderKind::Antigravity
-                                        && a.status == AgentStatus::Idle
-                                        && a.latest_seq >= 2
-                                });
-                            settled && list_shim_pid_files(&sd).len() == 1
-                        }
-                    })
-                    .await,
-                    "sibling agent must settle to Idle with live shim"
-                );
+                assert_wait_sync(
+                    Duration::from_secs(15),
+                    || {
+                        let settled = rt1
+                            .store
+                            .list_agents_filtered(None, false, false, None)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .any(|a| {
+                                a.provider == ProviderKind::Antigravity
+                                    && a.status == AgentStatus::Idle
+                                    && a.latest_seq >= 2
+                            });
+                        settled && list_shim_pid_files(&shims_rt1).len() == 1
+                    },
+                    "sibling agent must settle to Idle with live shim",
+                )
+                .await;
                 let idle_id = rt1
                     .store
                     .list_agents_filtered(None, false, false, None)
@@ -5937,32 +3318,30 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
                     "HOLD_PERM=ls_protected_dir",
                     None,
                 );
-                assert!(
-                    wait_until(Duration::from_secs(15), || {
-                        let store = Arc::clone(&rt1.store);
-                        let orch = Arc::clone(&rt1.orchestrator);
-                        let idle_ref = idle_id.clone();
-                        let sd = shims_rt1.clone();
-                        async move {
-                            let awaiting_in_db = store
-                                .list_agents_filtered(None, false, false, None)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .any(|a| {
-                                    a.agent_id != idle_ref
-                                        && matches!(
-                                            a.status,
-                                            AgentStatus::AwaitingPermission { .. }
-                                        )
-                                });
-                            let has_live_perm =
-                                !orch.list_pending_permissions(None).await.is_empty();
-                            awaiting_in_db && has_live_perm && list_shim_pid_files(&sd).len() == 2
-                        }
-                    })
-                    .await,
-                    "permission agent must pause in AwaitingPermission with live pending gate"
-                );
+                assert_wait(
+                    Duration::from_secs(15),
+                    || async {
+                        let awaiting_in_db = rt1
+                            .store
+                            .list_agents_filtered(None, false, false, None)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .any(|a| {
+                                a.agent_id != idle_id
+                                    && matches!(a.status, AgentStatus::AwaitingPermission { .. })
+                            });
+                        let has_live_perm = !rt1
+                            .orchestrator
+                            .list_pending_permissions(None)
+                            .await
+                            .is_empty();
+                        awaiting_in_db
+                            && has_live_perm
+                            && list_shim_pid_files(&shims_rt1).len() == 2
+                    },
+                    "permission agent must pause in AwaitingPermission with live pending gate",
+                )
+                .await;
                 let perm_id = rt1
                     .store
                     .list_agents_filtered(None, false, false, None)
@@ -5988,7 +3367,6 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
         })
         .await
         .expect("daemon 1 thread");
-    let _ = &shims_dir;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     // Simulate a legacy / unroutable wedged `AwaitingPermission` shim (no durable SQLite
@@ -6008,57 +3386,50 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
     //   timeline `PermissionRequest` as `"cancelled"`, emit recovery warning notice, keep
     //   `needs_you == 0`, AND allow a follow-up prompt to resume cleanly.
     // - Must KEEP the sibling `Idle` shim alive with the exact same PID (zero hot-upgrade impact).
-    let (addr2, rt2) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon 2");
-    let uri2 = rt2
-        .build_pairing_offer(vec![format!("ws://{addr2}/ws")], None)
-        .expect("offer 2")
-        .to_qr_uri()
-        .expect("uri 2");
-    let (core2, host_id2) = open_and_connect_core(home.join("c16_2.db"), uri2).await;
+    let (_addr2, rt2, core2, host_id2) = start_daemon_and_core(&home, "c16_2.db").await;
     core2.open_agent_timeline(&host_id2, &perm_agent_id);
 
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let store = Arc::clone(&rt2.store);
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            let pid = perm_agent_id.clone();
-            async move {
-                let db_ok = store.get_agent(&pid).ok().flatten().is_some_and(|a| {
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let db_ok = rt2
+                .store
+                .get_agent(&perm_agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| {
                     a.status == AgentStatus::Closed && a.attention == AttentionState::None
                 });
-                let open_gates_cleared = store
-                    .list_unresolved_timeline_gates(&pid)
-                    .ok()
-                    .is_some_and(|(p, q)| p.is_empty() && q.is_empty());
-                let stage = c.agent_stage(&hid, &pid);
-                let has_notice = collect_stage_items(&stage).iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::Notice { level, message, .. }
-                            if level == "warning"
-                                && message.contains("Daemon restarted while awaiting approval")
-                    )
-                });
-                let briefing = c.personal_agent_briefing(None);
-                db_ok
-                    && open_gates_cleared
-                    && has_notice
-                    && stage.pending_permissions.is_empty()
-                    && briefing.counts.needs_you == 0
-            }
-        })
-        .await,
-        "Daemon #2 must clear wedged AwaitingPermission shim, settle open timeline gate, and drop needs_you to 0"
-    );
+            let open_gates_cleared = rt2
+                .store
+                .list_unresolved_timeline_gates(&perm_agent_id)
+                .ok()
+                .is_some_and(|(p, q)| p.is_empty() && q.is_empty());
+            let stage = core2.agent_stage(&host_id2, &perm_agent_id);
+            let has_notice = collect_stage_items(&stage).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::Notice { level, message, .. }
+                        if level == "warning"
+                            && message.contains("Daemon restarted while awaiting approval")
+                )
+            });
+            let briefing = core2.personal_agent_briefing(None);
+            db_ok
+                && open_gates_cleared
+                && has_notice
+                && stage.pending_permissions.is_empty()
+                && briefing.counts.needs_you == 0
+        },
+        "Daemon #2 must clear wedged AwaitingPermission shim, settle open timeline gate, and drop needs_you to 0",
+    )
+    .await;
 
     // Verify wedged shim exited while healthy sibling Idle shim survived with the exact same PID
     assert!(
-        wait_until(Duration::from_secs(5), || async move {
-            !is_non_zombie_pid_alive(perm_shim_pid)
-        })
+        wait_until_sync(Duration::from_secs(5), || !is_non_zombie_pid_alive(
+            perm_shim_pid
+        ))
         .await,
         "Wedged AwaitingPermission shim (pid={perm_shim_pid}) must be stopped on restart"
     );
@@ -6075,16 +3446,15 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
 
     // Follow-up prompt on the recovered agent must seamlessly resume and reply!
     core2.send_prompt(&host_id2, &perm_agent_id, "ECHO=P16_RESUMED_OK");
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            let pid = perm_agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &pid, "REPLY=P16_RESUMED_OK") }
-        })
-        .await,
-        "recovered session must resume cleanly and complete follow-up prompt"
-    );
+    wait_stage_settled(
+        &core2,
+        &host_id2,
+        &perm_agent_id,
+        "REPLY=P16_RESUMED_OK",
+        Duration::from_secs(12),
+        "recovered session must resume cleanly and complete follow-up prompt",
+    )
+    .await;
 
     drop_core(core2).await;
     drop(rt2);
@@ -6097,18 +3467,10 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pitfall_17_shared_devbox_mesh_isolation_and_token_revocation() {
-    use orbit_client_core::{
-        ClientInboundEvent, HostRouteMode, SavedHostProfile, connect_smart_with_mesh_and_progress,
-    };
-    use orbit_protocol::{MeshMemberSpec, MeshScope, WireMessage};
+    use orbit_protocol::{MeshScope, WireMessage};
 
     init_orbit_exe_override();
-    install_mock_script(
-        &MOCK_CLAUDE_PATH,
-        ProviderKind::ClaudeCode,
-        "mock_claude_p17.py",
-        MOCK_CLAUDE_SCRIPT,
-    );
+    ensure_mock_claude_installed();
 
     let home_dev = new_temp_dir("p17_dev");
     let home_a = new_temp_dir("p17_a");
@@ -6126,112 +3488,49 @@ async fn pitfall_17_shared_devbox_mesh_isolation_and_token_revocation() {
         .await
         .expect("spawn b");
 
-    let mk_peer = |rt: &Arc<DaemonRuntime>, addr: std::net::SocketAddr| MeshMemberSpec {
-        host_id: rt.host_info.host_id.clone(),
-        label: "MacBook Pro".into(),
-        daemon_pubkey_b64: rt.keypair.public_key_b64.clone(),
-        direct_endpoints: vec![format!("ws://{addr}/ws")],
-        relay_url: None,
-        auth_secret: rt.active_pairing_secret().expect("sec"),
-        token_id: None,
-        ssh_alias: None,
-        remote_daemon_port: None,
-        hostname: Some(rt.host_info.hostname.clone()),
-        available_providers: vec![ProviderKind::ClaudeCode],
-        updated_at_ms: 1_000,
-    };
-
     rt_dev
         .connected_hosts
-        .sync_mesh_members("mesh_a", vec![mk_peer(&rt_a, a_addr)], HashMap::new())
+        .sync_mesh_members(
+            "mesh_a",
+            vec![member_spec_direct(&rt_a, a_addr, "MacBook Pro", 1_000)],
+            HashMap::new(),
+        )
         .await
         .expect("sync a");
     rt_dev
         .connected_hosts
-        .sync_mesh_members("mesh_b", vec![mk_peer(&rt_b, b_addr)], HashMap::new())
+        .sync_mesh_members(
+            "mesh_b",
+            vec![member_spec_direct(&rt_b, b_addr, "MacBook Pro", 1_000)],
+            HashMap::new(),
+        )
         .await
         .expect("sync b");
 
     let dev_sec = rt_dev.active_pairing_secret().expect("dev sec");
-    let mk_prof = |secret: &str| SavedHostProfile {
-        host_id: rt_dev.host_info.host_id.clone(),
-        hostname: rt_dev.host_info.hostname.clone(),
-        custom_name: None,
-        ssh_alias: None,
-        route_mode: HostRouteMode::DirectOnly,
-        remote_daemon_port: 6868,
-        custom_direct_endpoint: None,
-        daemon_pubkey_b64: rt_dev.keypair.public_key_b64.clone(),
-        direct_endpoints: vec![format!("ws://{dev_addr}/ws")],
-        relay_url: None,
-        pairing_secret: secret.to_string(),
-        pairing_secret_updated_at_ms: 0,
-        mesh_participate: true,
-        state: HostConnectionState::Disconnected,
-    };
-
-    let master_a =
-        connect_smart_with_mesh_and_progress(&mk_prof(&dev_sec), &[], None, Some("mesh_a"), |_| {})
-            .await
-            .expect("master_a");
-    let master_b =
-        connect_smart_with_mesh_and_progress(&mk_prof(&dev_sec), &[], None, Some("mesh_b"), |_| {})
-            .await
-            .expect("master_b");
+    let master_a = connect_direct_scoped(&rt_dev, dev_addr, &dev_sec, Some("mesh_a")).await;
+    let master_b = connect_direct_scoped(&rt_dev, dev_addr, &dev_sec, Some("mesh_b")).await;
 
     // Issue mesh tokens for mesh_a and mesh_b
-    let req_ta = Uuid::new_v4();
-    let (tok_a, tok_a_sec) = match master_a
-        .request(
-            WireMessage::IssueMeshToken {
-                request_id: req_ta,
-                mesh_id: "mesh_a".into(),
-                peer_host_id: rt_a.host_info.host_id.clone(),
-                label: Some("A".into()),
-                allowed_host_ids: Vec::new(),
-                ttl_secs: Some(600),
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_ta),
-        )
-        .await
-        .expect("issue tok_a")
-    {
-        WireMessage::MeshTokenIssued { token, secret, .. } => (token, secret),
-        other => panic!("unexpected: {other:?}"),
-    };
-
-    let req_tb = Uuid::new_v4();
-    let (tok_b, _tok_b_sec) = match master_b
-        .request(
-            WireMessage::IssueMeshToken {
-                request_id: req_tb,
-                mesh_id: "mesh_b".into(),
-                peer_host_id: rt_b.host_info.host_id.clone(),
-                label: Some("B".into()),
-                allowed_host_ids: Vec::new(),
-                ttl_secs: Some(600),
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_tb),
-        )
-        .await
-        .expect("issue tok_b")
-    {
-        WireMessage::MeshTokenIssued { token, secret, .. } => (token, secret),
-        other => panic!("unexpected: {other:?}"),
-    };
-
-    let sess_a = connect_smart_with_mesh_and_progress(
-        &mk_prof(&tok_a_sec),
-        &[],
-        None,
-        Some("mesh_a"),
-        |_| {},
+    let (tok_a, tok_a_sec) = issue_mesh_token_rpc(
+        &master_a,
+        "mesh_a",
+        &rt_a.host_info.host_id,
+        Some("A".into()),
+        Some(600),
     )
-    .await
-    .expect("connect with mesh token A");
-    let mut rx_a = sess_a.subscribe();
+    .await;
+    let (tok_b, _tok_b_sec) = issue_mesh_token_rpc(
+        &master_b,
+        "mesh_b",
+        &rt_b.host_info.host_id,
+        Some("B".into()),
+        Some(600),
+    )
+    .await;
+
+    let sess_a = connect_direct_scoped(&rt_dev, dev_addr, &tok_a_sec, Some("mesh_a")).await;
+    let rx_a = sess_a.subscribe();
 
     // Host-wide RPCs blocked on tok_a
     let lreq = Uuid::new_v4();
@@ -6262,20 +3561,7 @@ async fn pitfall_17_shared_devbox_mesh_isolation_and_token_revocation() {
     assert!(!hosts_a.iter().any(|h| h.host_id == rt_b.host_info.host_id));
 
     // Cross-mesh revoke by master_a (mesh_id omitted) MUST NOT revoke tok_b
-    let xrev = Uuid::new_v4();
-    let _ = master_a
-        .request(
-            WireMessage::RevokeMeshToken {
-                request_id: xrev,
-                token_id: Some(tok_b.token_id.clone()),
-                mesh_id: None,
-                peer_host_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == xrev),
-        )
-        .await
-        .expect("xrev ack");
+    revoke_mesh_token_rpc(&master_a, Some(tok_b.token_id.clone()), None).await;
     assert!(
         rt_dev
             .store
@@ -6286,35 +3572,9 @@ async fn pitfall_17_shared_devbox_mesh_isolation_and_token_revocation() {
     );
 
     // Revoking tok_a disconnects sess_a immediately
-    let rrev = Uuid::new_v4();
-    let _ = master_a
-        .request(
-            WireMessage::RevokeMeshToken {
-                request_id: rrev,
-                token_id: Some(tok_a.token_id),
-                mesh_id: Some("mesh_a".into()),
-                peer_host_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == rrev),
-        )
-        .await
-        .expect("revoke tok_a");
-
-    let mut closed = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(250), rx_a.recv()).await {
-            Ok(Ok(ClientInboundEvent::Disconnected))
-            | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
-                closed = true;
-                break;
-            }
-            _ => {}
-        }
-    }
+    revoke_mesh_token_rpc(&master_a, Some(tok_a.token_id), Some("mesh_a".into())).await;
     assert!(
-        closed,
+        wait_session_disconnected(rx_a, Duration::from_secs(6)).await,
         "revoking mesh token A must immediately close session"
     );
 
@@ -6328,32 +3588,13 @@ async fn pitfall_17_shared_devbox_mesh_isolation_and_token_revocation() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_18_antigravity_bg_still_running_notification_preserves_bg_wait() {
-    install_mock_script(
-        &MOCK_ANTIGRAVITY_PATH,
-        ProviderKind::Antigravity,
-        "mock_agy_reg.py",
-        MOCK_ANTIGRAVITY_SCRIPT,
-    );
-    let agy_data_dir = base_tmp_dir()
-        .join(format!("orb_reg_mocks_{}", std::process::id()))
-        .join("agy_data");
-    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
-    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir));
+    ensure_mock_antigravity_with_data_dir();
 
     let home = new_temp_dir("p18_h");
     let work = new_temp_dir("p18_w");
     let still_running_file = work.join("p18_still_running.flag");
     let finish_file = work.join("p18_finish.flag");
-
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c18.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c18.db").await;
 
     core.create_agent(
         &host_id,
@@ -6367,182 +3608,97 @@ async fn pitfall_18_antigravity_bg_still_running_notification_preserves_bg_wait(
         ),
         None,
     );
+    let agent_id = wait_real_agent_by_provider(
+        &core,
+        &host_id,
+        ProviderKind::Antigravity,
+        false,
+        true,
+        Duration::from_secs(15),
+        "Antigravity agent must be created",
+    )
+    .await;
 
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity
-                    })
-                })
-            }
-        })
-        .await,
-        "Antigravity agent must be created"
-    );
-    let agent_id = core
-        .host_detail(&host_id)
-        .expect("host detail")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity)
-        .expect("agent card")
-        .agent_id;
-    core.open_agent_timeline(&host_id, &agent_id);
+    let is_waiting_bg_cmd = |reply_needle: &str| {
+        let card_waiting = find_agent_card(&core, &host_id, &agent_id).is_some_and(|a| {
+            !a.is_running
+                && a.has_background_tasks
+                && !a.has_armed_timers
+                && a.is_background_waiting
+                && a.has_pending_async_work
+                && !a.is_unread
+                && a.status_label == "Waiting for 1 background task"
+        });
+        let st = core.agent_stage(&host_id, &agent_id);
+        let bg_running = collect_stage_items(&st).iter().any(|it| {
+            matches!(
+                it,
+                TimelineItemView::ToolCall {
+                    call_id,
+                    status: ToolCallStatus::Running,
+                    background_task: Some(_),
+                    ..
+                } if call_id.starts_with("call_bg_cmd_")
+            )
+        });
+        card_waiting
+            && bg_running
+            && stage_settled_with_text(&core, &host_id, &agent_id, reply_needle)
+    };
 
     // Phase 1: Background command launched; session settles reply and enters `Waiting for 1 background task`.
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let card_waiting = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == aid))
-                    .is_some_and(|a| {
-                        !a.is_running
-                            && a.has_background_tasks
-                            && !a.has_armed_timers
-                            && a.is_background_waiting
-                            && a.has_pending_async_work
-                            && !a.is_unread
-                            && a.status_label == "Waiting for 1 background task"
-                    });
-                let st = c.agent_stage(&hid, &aid);
-                let items = collect_stage_items(&st);
-                let bg_running = items.iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            call_id,
-                            status: ToolCallStatus::Running,
-                            background_task: Some(_),
-                            ..
-                        } if call_id.starts_with("call_bg_cmd_")
-                    )
-                });
-                let reply_settled = stage_settled_with_text(&c, &hid, &aid, "BG_CMD_STARTED");
-                card_waiting && bg_running && reply_settled
-            }
-        })
-        .await,
-        "Phase 1: background shell command must settle reply and enter Waiting for 1 background task"
-    );
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || is_waiting_bg_cmd("BG_CMD_STARTED"),
+        "Phase 1: background shell command must settle reply and enter Waiting for 1 background task",
+    )
+    .await;
 
     // Phase 2: Trigger `NotificationTimeoutSeconds` ("Background command is still running...").
     // Orbit must wake, keep the background shell tool Running, finalize `STILL_RUNNING_CHECKED`
     // (`streaming: false`), and re-enter `Waiting for 1 background task` (NOT get stuck Working...).
     std::fs::write(&still_running_file, "still_running\n").expect("write still_running flag");
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let card_waiting = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == aid))
-                    .is_some_and(|a| {
-                        !a.is_running
-                            && a.has_background_tasks
-                            && !a.has_armed_timers
-                            && a.is_background_waiting
-                            && a.has_pending_async_work
-                            && !a.is_unread
-                            && a.status_label == "Waiting for 1 background task"
-                    });
-                let st = c.agent_stage(&hid, &aid);
-                let items = collect_stage_items(&st);
-                let bg_still_running = items.iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            call_id,
-                            status: ToolCallStatus::Running,
-                            background_task: Some(_),
-                            ..
-                        } if call_id.starts_with("call_bg_cmd_")
-                    )
-                });
-                let checked_settled =
-                    stage_settled_with_text(&c, &hid, &aid, "STILL_RUNNING_CHECKED");
-                card_waiting && bg_still_running && checked_settled
-            }
-        })
-        .await,
-        "Phase 2: after NotificationTimeoutSeconds alert, background shell tool must remain Running, STILL_RUNNING_CHECKED must finalize, and session must re-enter Waiting for 1 background task"
-    );
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || is_waiting_bg_cmd("STILL_RUNNING_CHECKED"),
+        "Phase 2: after NotificationTimeoutSeconds alert, background shell tool must remain Running, STILL_RUNNING_CHECKED must finalize, and session must re-enter Waiting for 1 background task",
+    )
+    .await;
 
     // Phase 3: Genuine completion arrives -> background shell tool completes and session settles Idle.
     std::fs::write(&finish_file, "finish\n").expect("write finish flag");
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = agent_id.clone();
-            async move {
-                let idle_clean = c
-                    .host_detail(&hid)
-                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == aid))
-                    .is_some_and(|a| {
-                        !a.is_running
-                            && !a.has_background_tasks
-                            && !a.has_armed_timers
-                            && !a.is_background_waiting
-                            && !a.has_pending_async_work
-                            && a.status_label == "Idle"
-                    });
-                let st = c.agent_stage(&hid, &aid);
-                let items = collect_stage_items(&st);
-                let bg_completed = items.iter().any(|it| {
-                    matches!(
-                        it,
-                        TimelineItemView::ToolCall {
-                            call_id,
-                            status: ToolCallStatus::Completed,
-                            background_task: Some(_),
-                            ..
-                        } if call_id.starts_with("call_bg_cmd_")
-                    )
-                });
-                idle_clean
-                    && bg_completed
-                    && stage_settled_with_text(&c, &hid, &aid, "BG_CMD_FINISHED")
-            }
-        })
-        .await,
-        "Phase 3: genuine finish must complete background shell tool and settle cleanly to Idle"
-    );
-
-    let st_final = core.agent_stage(&host_id, &agent_id);
-    let reply_ids: Vec<(String, String)> = st_final
-        .turns
-        .iter()
-        .flat_map(|t| t.live_segments.iter())
-        .filter_map(|seg| match seg {
-            TurnLiveSegmentView::AssistantMessage {
-                item:
-                    TimelineItemView::AssistantMessage {
-                        item_id,
-                        text,
-                        streaming,
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let idle_clean = find_agent_card(&core, &host_id, &agent_id).is_some_and(|a| {
+                !a.is_running
+                    && !a.has_background_tasks
+                    && !a.has_armed_timers
+                    && !a.is_background_waiting
+                    && !a.has_pending_async_work
+                    && a.status_label == "Idle"
+            });
+            let st = core.agent_stage(&host_id, &agent_id);
+            let bg_completed = collect_stage_items(&st).iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::ToolCall {
+                        call_id,
+                        status: ToolCallStatus::Completed,
+                        background_task: Some(_),
                         ..
-                    },
-                ..
-            } => {
-                assert!(
-                    !*streaming,
-                    "all finalized segments must have streaming: false"
-                );
-                Some((item_id.clone(), text.clone()))
-            }
-            _ => None,
-        })
-        .collect();
+                    } if call_id.starts_with("call_bg_cmd_")
+                )
+            });
+            idle_clean
+                && bg_completed
+                && stage_settled_with_text(&core, &host_id, &agent_id, "BG_CMD_FINISHED")
+        },
+        "Phase 3: genuine finish must complete background shell tool and settle cleanly to Idle",
+    )
+    .await;
+
+    let reply_ids = collect_settled_assistant_replies(&core.agent_stage(&host_id, &agent_id));
     let started_entry = reply_ids
         .iter()
         .find(|(_, txt)| txt.contains("BG_CMD_STARTED"))
@@ -6570,24 +3726,10 @@ async fn pitfall_18_antigravity_bg_still_running_notification_preserves_bg_wait(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo() {
     init_orbit_exe_override();
-    install_mock_script(
-        &MOCK_CLAUDE_PATH,
-        ProviderKind::ClaudeCode,
-        "mock_claude_p19.py",
-        MOCK_CLAUDE_SCRIPT,
-    );
+    ensure_mock_claude_installed();
     let home = new_temp_dir("p19_h");
     let work = new_temp_dir("p19_w");
-
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c19.db"), uri).await;
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c19.db").await;
 
     core.create_agent(
         &host_id,
@@ -6597,45 +3739,29 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
         "ECHO=PARENT_P19_READY",
         None,
     );
-
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::ClaudeCode
-                    })
-                })
-            }
-        })
-        .await,
-        "parent agent must be created"
-    );
-    let parent_id = core
-        .host_detail(&host_id)
-        .expect("host detail")
-        .agents
-        .into_iter()
-        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::ClaudeCode)
-        .expect("parent card")
-        .agent_id;
-    core.open_agent_timeline(&host_id, &parent_id);
-    assert!(
-        wait_until(Duration::from_secs(12), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let pid = parent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &pid, "REPLY=PARENT_P19_READY") }
-        })
-        .await,
-        "parent must finish initial turn"
-    );
+    let parent_id = wait_real_agent_by_provider(
+        &core,
+        &host_id,
+        ProviderKind::ClaudeCode,
+        false,
+        true,
+        Duration::from_secs(12),
+        "parent agent must be created",
+    )
+    .await;
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &parent_id,
+        "REPLY=PARENT_P19_READY",
+        Duration::from_secs(12),
+        "parent must finish initial turn",
+    )
+    .await;
 
     // Phase A: Caller spawns R1 (notify_on_finish=true), archives R1 mid-flight, and spawns R2 (wait=true).
     // Assert zero "was closed" echo lands in parent's timeline and no dangling finish subscription remains.
-    let spawn_r1 = orbit_daemon::tools::execute_tool(
+    let spawn_r1 = exec_tool_ok(
         &rt,
         Some(&parent_id),
         "create_agent",
@@ -6648,25 +3774,20 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
         }),
     )
     .await;
-    assert!(!spawn_r1.is_error, "spawn R1 failed: {}", spawn_r1.text);
     let r1_id = spawn_r1.structured["agent_id"]
         .as_str()
         .expect("r1 agent_id")
         .to_string();
 
-    let arch_r1 = orbit_daemon::tools::execute_tool(
+    exec_tool_ok(
         &rt,
         Some(&parent_id),
         "orbit_agent",
-        serde_json::json!({
-            "action": "archive",
-            "agent_id": r1_id
-        }),
+        serde_json::json!({ "action": "archive", "agent_id": r1_id }),
     )
     .await;
-    assert!(!arch_r1.is_error, "archive R1 failed: {}", arch_r1.text);
 
-    let spawn_r2 = orbit_daemon::tools::execute_tool(
+    let spawn_r2 = exec_tool_ok(
         &rt,
         Some(&parent_id),
         "create_agent",
@@ -6681,11 +3802,6 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
         }),
     )
     .await;
-    assert!(
-        !spawn_r2.is_error,
-        "spawn R2 wait failed: {}",
-        spawn_r2.text
-    );
     assert_eq!(spawn_r2.structured["outcome"], "completed");
     assert!(
         spawn_r2.structured["last_assistant_message"]
@@ -6701,12 +3817,10 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
 
     // Give any would-be background finish watch plenty of time to misfire; confirm zero close echoes.
     tokio::time::sleep(Duration::from_millis(800)).await;
-    let has_sub = rt
-        .store
-        .has_finish_subscriptions_for_caller(&parent_id)
-        .expect("check subs");
     assert!(
-        !has_sub,
+        !rt.store
+            .has_finish_subscriptions_for_caller(&parent_id)
+            .expect("check subs"),
         "caller-initiated archive of R1 + barrier wait on R2 must leave zero dangling finish subscriptions"
     );
     let (events_a, _) = rt
@@ -6732,33 +3846,31 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
     // Subagent ToolCall(call_r2_split, child=Some(r2_id), Completed) ->
     // Parent archives R2 and arms conditional timer (waiting:1 timer).
     core.send_prompt(&host_id, &parent_id, "SLEEP_MS=800 ECHO=ACTIVE_P19_SPLIT");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let r = Arc::clone(&rt);
-            let pid = parent_id.clone();
-            async move {
-                r.store
-                    .get_agent(&pid)
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            rt.store
+                .get_agent(&parent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Running { .. }))
+                && rt
+                    .store
+                    .fetch_timeline_tail_budgeted(&parent_id, 4, usize::MAX)
                     .ok()
-                    .flatten()
-                    .is_some_and(|a| matches!(a.status, AgentStatus::Running { .. }))
-                    && r.store
-                        .fetch_timeline_tail_budgeted(&pid, 4, usize::MAX)
-                        .ok()
-                        .is_some_and(|(evs, _)| {
-                            evs.iter().any(|e| {
-                                matches!(
-                                    &e.payload,
-                                    TimelinePayload::UserPrompt { text, .. }
-                                        if text.contains("ACTIVE_P19_SPLIT")
-                                )
-                            })
+                    .is_some_and(|(evs, _)| {
+                        evs.iter().any(|e| {
+                            matches!(
+                                &e.payload,
+                                TimelinePayload::UserPrompt { text, .. }
+                                    if text.contains("ACTIVE_P19_SPLIT")
+                            )
                         })
-            }
-        })
-        .await,
-        "parent must enter running turn with ACTIVE_P19_SPLIT UserPrompt persisted"
-    );
+                    })
+        },
+        "parent must enter running turn with ACTIVE_P19_SPLIT UserPrompt persisted",
+    )
+    .await;
 
     let parent_now = rt
         .store
@@ -6771,80 +3883,53 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
         _ => None,
     };
 
-    let ev_start = rt
-        .store
-        .append_timeline_event(
-            &parent_id,
-            epoch,
-            active_turn_id.as_deref(),
-            TimelinePayload::ToolCall {
-                call_id: "call_r2_split".into(),
-                status: ToolCallStatus::Running,
-                detail: ToolCallDetail::Subagent {
-                    child_agent_id: None,
-                    role: "Debate R2 Split".into(),
-                    prompt_preview: "Run R2".into(),
-                },
-                background_task: None,
+    for payload in [
+        TimelinePayload::ToolCall {
+            call_id: "call_r2_split".into(),
+            status: ToolCallStatus::Running,
+            detail: ToolCallDetail::Subagent {
+                child_agent_id: None,
+                role: "Debate R2 Split".into(),
+                prompt_preview: "Run R2".into(),
             },
-        )
-        .expect("append running subagent");
-    let _ = rt
-        .orchestrator
-        .broadcast_tx
-        .send(DaemonBroadcast::TimelineLive(ev_start));
-
-    let ev_queued = rt
-        .store
-        .append_timeline_event(
-            &parent_id,
-            epoch,
-            active_turn_id.as_deref(),
-            TimelinePayload::AgentMessage {
-                message_id: "am_queued_split_mid".into(),
-                kind: orbit_protocol::AgentMessageKind::FinishNotification,
-                source_agent_id: Some(r1_id.clone()),
-                source_host_id: None,
-                source_title: Some("Debate R1".into()),
-                event: Some("finished".into()),
-                text: "queued mid turn".into(),
-                permission_context: None,
-                delivery_status: Some(AgentMessageDeliveryStatus::Queued),
-                delivery_turn_id: None,
-                blocking_turn_id: Some(active_turn_id.clone().unwrap_or_else(|| "turn_mid".into())),
-                queued_at_ms: Some(1_700_000_000_000),
-                dispatched_at_ms: None,
-                settled_at_ms: None,
+            background_task: None,
+        },
+        TimelinePayload::AgentMessage {
+            message_id: "am_queued_split_mid".into(),
+            kind: orbit_protocol::AgentMessageKind::FinishNotification,
+            source_agent_id: Some(r1_id.clone()),
+            source_host_id: None,
+            source_title: Some("Debate R1".into()),
+            event: Some("finished".into()),
+            text: "queued mid turn".into(),
+            permission_context: None,
+            delivery_status: Some(AgentMessageDeliveryStatus::Queued),
+            delivery_turn_id: None,
+            blocking_turn_id: Some(active_turn_id.clone().unwrap_or_else(|| "turn_mid".into())),
+            queued_at_ms: Some(1_700_000_000_000),
+            dispatched_at_ms: None,
+            settled_at_ms: None,
+        },
+        TimelinePayload::ToolCall {
+            call_id: "call_r2_split".into(),
+            status: ToolCallStatus::Completed,
+            detail: ToolCallDetail::Subagent {
+                child_agent_id: Some(r2_id.clone()),
+                role: "Debate R2 Split".into(),
+                prompt_preview: "Run R2".into(),
             },
-        )
-        .expect("append queued mid-turn agent message");
-    let _ = rt
-        .orchestrator
-        .broadcast_tx
-        .send(DaemonBroadcast::TimelineLive(ev_queued));
-
-    let ev_finish = rt
-        .store
-        .append_timeline_event(
-            &parent_id,
-            epoch,
-            active_turn_id.as_deref(),
-            TimelinePayload::ToolCall {
-                call_id: "call_r2_split".into(),
-                status: ToolCallStatus::Completed,
-                detail: ToolCallDetail::Subagent {
-                    child_agent_id: Some(r2_id.clone()),
-                    role: "Debate R2 Split".into(),
-                    prompt_preview: "Run R2".into(),
-                },
-                background_task: None,
-            },
-        )
-        .expect("append completed subagent");
-    let _ = rt
-        .orchestrator
-        .broadcast_tx
-        .send(DaemonBroadcast::TimelineLive(ev_finish));
+            background_task: None,
+        },
+    ] {
+        let ev = rt
+            .store
+            .append_timeline_event(&parent_id, epoch, active_turn_id.as_deref(), payload)
+            .expect("append live event");
+        let _ = rt
+            .orchestrator
+            .broadcast_tx
+            .send(DaemonBroadcast::TimelineLive(ev));
+    }
 
     let _ = orbit_daemon::tools::execute_tool(
         &rt,
@@ -6854,26 +3939,18 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
     )
     .await;
 
-    let settled_split = wait_until(Duration::from_secs(12), || {
-        let c = Arc::clone(&core);
-        let hid = host_id.clone();
-        let pid = parent_id.clone();
-        async move { stage_settled_with_text(&c, &hid, &pid, "STREAMING=ACTIVE_P19_SPLIT") }
+    let settled_split = wait_until_sync(Duration::from_secs(12), || {
+        stage_settled_with_text(&core, &host_id, &parent_id, "STREAMING=ACTIVE_P19_SPLIT")
     })
     .await;
     if !settled_split {
-        let detail_dbg = core.host_detail(&host_id).and_then(|d| {
-            d.agents
-                .into_iter()
-                .find(|a| a.agent_id == parent_id)
-                .map(|a| {
-                    (
-                        a.status,
-                        a.is_running,
-                        a.is_foreground_running,
-                        a.latest_seq,
-                    )
-                })
+        let detail_dbg = find_agent_card(&core, &host_id, &parent_id).map(|a| {
+            (
+                a.status,
+                a.is_running,
+                a.is_foreground_running,
+                a.latest_seq,
+            )
         });
         let store_evs = rt.store.fetch_timeline_since(&parent_id, 0, 500).ok();
         let stage_dbg = core.agent_stage(&host_id, &parent_id);
@@ -6885,7 +3962,7 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
     }
 
     // Arm conditional timer so parent enters `AutonomousWakeup { source: "waiting:1 timer" }`
-    let arm_timer = orbit_daemon::tools::execute_tool(
+    exec_tool_ok(
         &rt,
         Some(&parent_id),
         "orbit_timer",
@@ -6897,24 +3974,16 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
         }),
     )
     .await;
-    assert!(!arm_timer.is_error, "arm timer failed: {}", arm_timer.text);
 
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let pid = parent_id.clone();
-            async move {
-                c.host_detail(&hid)
-                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == pid))
-                    .is_some_and(|a| {
-                        a.has_armed_timers && !a.has_running_subagents && !a.is_foreground_running
-                    })
-            }
-        })
-        .await,
-        "parent waiting on timer must report has_armed_timers=true and has_running_subagents=false"
-    );
+    wait_agent_card(
+        &core,
+        &host_id,
+        &parent_id,
+        Duration::from_secs(10),
+        |a| a.has_armed_timers && !a.has_running_subagents && !a.is_foreground_running,
+        "parent waiting on timer must report has_armed_timers=true and has_running_subagents=false",
+    )
+    .await;
 
     // 1. Daemon store coalescing must have collapsed `call_r2_split` across the queued AgentMessage!
     let (events_b, _) = rt
@@ -6972,65 +4041,37 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_working() {
     init_orbit_exe_override();
-    install_mock_script(
-        &MOCK_CLAUDE_PATH,
-        ProviderKind::ClaudeCode,
-        "mock_claude_p20.py",
-        MOCK_CLAUDE_SCRIPT,
-    );
+    ensure_mock_claude_installed();
     let home = new_temp_dir("p20_h");
     let work = new_temp_dir("p20_w");
-
-    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon");
-    let uri = rt
-        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
-    let (core, host_id) = open_and_connect_core(home.join("c20.db"), uri).await;
+    let cwd_str = work.to_string_lossy().to_string();
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c20.db").await;
 
     // 1. Create two independent top-level sibling conversations (@alpha and @beta) in the same workspace.
-    core.create_agent_with_profile(
-        orbit_client_core::app_core::CreateAgentRequest {
-            host_id: &host_id,
-            cwd: &work.to_string_lossy(),
-            extra_dirs: Vec::new(),
-            provider: ProviderKind::ClaudeCode,
-            acp_agent_id: None,
-            model: None,
-            effort: None,
-            fast_mode: None,
-            mode: SessionMode::AcceptEdits,
-            initial_prompt: "ECHO=ALPHA_P20_READY",
-            initial_display_prompt: None,
-            initial_badges: Vec::new(),
-            worktree_branch: None,
-            workspace_id: None,
-            handle: Some("alpha".into()),
-            auto_cluster: Some(false),
-        },
-        None,
+    let mut alpha_req = app_create_agent_req(
+        &host_id,
+        &cwd_str,
+        ProviderKind::ClaudeCode,
+        SessionMode::AcceptEdits,
+        "ECHO=ALPHA_P20_READY",
     );
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_")
-                            && a.handle.as_deref() == Some("alpha")
-                            && !a.is_running
-                            && a.latest_seq > 0
-                    })
+    alpha_req.handle = Some("alpha".into());
+    core.create_agent_with_profile(alpha_req, None);
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            core.host_detail(&host_id).is_some_and(|d| {
+                d.agents.iter().any(|a| {
+                    !a.agent_id.starts_with("opt_")
+                        && a.handle.as_deref() == Some("alpha")
+                        && !a.is_running
+                        && a.latest_seq > 0
                 })
-            }
-        })
-        .await,
-        "@alpha must finish initial turn"
-    );
+            })
+        },
+        "@alpha must finish initial turn",
+    )
+    .await;
     let alpha_card = core
         .host_detail(&host_id)
         .expect("detail")
@@ -7041,45 +4082,31 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
     let alpha_id = alpha_card.agent_id.clone();
     let ws_id = alpha_card.workspace_id.clone();
 
-    core.create_agent_with_profile(
-        orbit_client_core::app_core::CreateAgentRequest {
-            host_id: &host_id,
-            cwd: &work.to_string_lossy(),
-            extra_dirs: Vec::new(),
-            provider: ProviderKind::ClaudeCode,
-            acp_agent_id: None,
-            model: None,
-            effort: None,
-            fast_mode: None,
-            mode: SessionMode::AcceptEdits,
-            initial_prompt: "ECHO=BETA_P20_READY",
-            initial_display_prompt: None,
-            initial_badges: Vec::new(),
-            worktree_branch: None,
-            workspace_id: Some(&ws_id),
-            handle: Some("beta".into()),
-            auto_cluster: Some(false),
-        },
-        None,
+    let mut beta_req = app_create_agent_req(
+        &host_id,
+        &cwd_str,
+        ProviderKind::ClaudeCode,
+        SessionMode::AcceptEdits,
+        "ECHO=BETA_P20_READY",
     );
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents.iter().any(|a| {
-                        !a.agent_id.starts_with("opt_")
-                            && a.handle.as_deref() == Some("beta")
-                            && !a.is_running
-                            && a.latest_seq > 0
-                    })
+    beta_req.workspace_id = Some(&ws_id);
+    beta_req.handle = Some("beta".into());
+    core.create_agent_with_profile(beta_req, None);
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            core.host_detail(&host_id).is_some_and(|d| {
+                d.agents.iter().any(|a| {
+                    !a.agent_id.starts_with("opt_")
+                        && a.handle.as_deref() == Some("beta")
+                        && !a.is_running
+                        && a.latest_seq > 0
                 })
-            }
-        })
-        .await,
-        "@beta must finish initial turn in same workspace"
-    );
+            })
+        },
+        "@beta must finish initial turn in same workspace",
+    )
+    .await;
     let beta_card = core
         .host_detail(&host_id)
         .expect("detail")
@@ -7094,7 +4121,7 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
 
     // Phase A: `message_peer` without explicit `notify_on_finish` defaults to `false` -> 0 subs,
     // no working spinner on idle @alpha while @beta runs.
-    let msg_default = orbit_daemon::tools::execute_tool(
+    let msg_default = exec_tool_ok(
         &rt,
         Some(&alpha_id),
         "message_peer",
@@ -7105,11 +4132,6 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
         }),
     )
     .await;
-    assert!(
-        !msg_default.is_error,
-        "default message_peer failed: {}",
-        msg_default.text
-    );
     assert_eq!(
         msg_default.structured["notify_on_finish"],
         serde_json::json!(false),
@@ -7122,11 +4144,8 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
             .is_empty(),
         "default message_peer must not register a finish subscription"
     );
-    let beta_default_settled = wait_until(Duration::from_secs(15), || {
-        let c = Arc::clone(&core);
-        let hid = host_id.clone();
-        let bid = beta_id.clone();
-        async move { stage_settled_with_text(&c, &hid, &bid, "BETA_DEFAULT_PING") }
+    let beta_default_settled = wait_until_sync(Duration::from_secs(15), || {
+        stage_settled_with_text(&core, &host_id, &beta_id, "BETA_DEFAULT_PING")
     })
     .await;
     if !beta_default_settled {
@@ -7134,13 +4153,7 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
         let detail = core.host_detail(&host_id);
         panic!("@beta must settle default message_peer turn; detail={detail:?}, beta_evs={evs:?}");
     }
-    let alpha_after_default = core
-        .host_detail(&host_id)
-        .expect("detail")
-        .agents
-        .into_iter()
-        .find(|a| a.agent_id == alpha_id)
-        .expect("alpha");
+    let alpha_after_default = find_agent_card(&core, &host_id, &alpha_id).expect("alpha");
     assert!(
         !alpha_after_default.is_running && !alpha_after_default.has_pending_async_work,
         "idle @alpha must not show working state after default message_peer"
@@ -7150,7 +4163,7 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
     // a busy sibling peer must leave strictly 1 SQLite row (0 orphans), MUST NOT mark idle
     // @alpha as `has_pending_async_work=true` while @beta is running, and MUST still deliver
     // the async wakeup and drain to 0 rows when @beta finishes!
-    let msg_slow = orbit_daemon::tools::execute_tool(
+    exec_tool_ok(
         &rt,
         Some(&alpha_id),
         "message_peer",
@@ -7162,13 +4175,8 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
         }),
     )
     .await;
-    assert!(
-        !msg_slow.is_error,
-        "slow peer msg 1 failed: {}",
-        msg_slow.text
-    );
     for idx in 2..=4u32 {
-        let rep = orbit_daemon::tools::execute_tool(
+        exec_tool_ok(
             &rt,
             Some(&alpha_id),
             "message_peer",
@@ -7180,7 +4188,6 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
             }),
         )
         .await;
-        assert!(!rep.is_error, "slow peer msg {idx} failed: {}", rep.text);
     }
 
     // Confirm strictly 1 active subscription row for `(alpha, beta)` — zero orphan leak!
@@ -7195,19 +4202,15 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
     );
 
     // Wait until @beta is observed running, and assert idle @alpha stays non-working!
-    assert!(
-        wait_until(Duration::from_secs(6), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let bid = beta_id.clone();
-            async move {
-                c.host_detail(&hid)
-                    .is_some_and(|d| d.agents.iter().any(|a| a.agent_id == bid && a.is_running))
-            }
-        })
-        .await,
-        "@beta should enter Running while processing slow peer turn"
-    );
+    wait_agent_card(
+        &core,
+        &host_id,
+        &beta_id,
+        Duration::from_secs(6),
+        |a| a.is_running,
+        "@beta should enter Running while processing slow peer turn",
+    )
+    .await;
     let alpha_summary_raw = rt.store.get_agent(&alpha_id).expect("get").expect("alpha");
     let enriched_alpha = rt
         .orchestrator
@@ -7217,73 +4220,57 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
         !enriched_alpha[0].has_pending_async_work,
         "idle sibling @alpha waiting on visible peer @beta must report has_pending_async_work=false"
     );
-    let alpha_card_mid = core
-        .host_detail(&host_id)
-        .expect("detail")
-        .agents
-        .into_iter()
-        .find(|a| a.agent_id == alpha_id)
-        .expect("alpha card mid");
+    let alpha_card_mid = find_agent_card(&core, &host_id, &alpha_id).expect("alpha card mid");
     assert!(
         !alpha_card_mid.is_running && !alpha_card_mid.has_pending_async_work,
         "OrbitAppCore sidebar card for idle sibling @alpha must not spin while @beta runs"
     );
 
+    let both_idle_no_subs = || {
+        let subs_empty = rt
+            .store
+            .list_finish_subscriptions()
+            .map(|v| v.is_empty())
+            .unwrap_or(false);
+        let a_ok = find_agent_card(&core, &host_id, &alpha_id)
+            .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
+        let b_ok = find_agent_card(&core, &host_id, &beta_id)
+            .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
+        subs_empty && a_ok && b_ok
+    };
+
     // Wait for @beta to finish and @alpha's finish subscription to deliver & clear to 0 rows.
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let rt_c = Arc::clone(&rt);
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = alpha_id.clone();
-            let bid = beta_id.clone();
-            async move {
-                let subs_empty = rt_c
-                    .store
-                    .list_finish_subscriptions()
-                    .map(|v| v.is_empty())
-                    .unwrap_or(false);
-                let both_idle = c.host_detail(&hid).is_some_and(|d| {
-                    let a_ok = d
-                        .agents
-                        .iter()
-                        .find(|a| a.agent_id == aid)
-                        .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
-                    let b_ok = d
-                        .agents
-                        .iter()
-                        .find(|a| a.agent_id == bid)
-                        .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
-                    a_ok && b_ok
-                });
-                let saw_finish_notif = rt_c
-                    .store
-                    .fetch_timeline_since(&aid, 0, 500)
-                    .map(|(evs, _)| {
-                        evs.iter().any(|ev| {
-                            matches!(
-                                &ev.payload,
-                                TimelinePayload::AgentMessage {
-                                    kind: orbit_protocol::AgentMessageKind::FinishNotification,
-                                    source_agent_id: Some(src),
-                                    event: Some(evt),
-                                    ..
-                                } if src == &bid && evt == "finished"
-                            )
-                        })
-                    })
-                    .unwrap_or(false);
-                subs_empty && both_idle && saw_finish_notif
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            if !both_idle_no_subs() {
+                return false;
             }
-        })
-        .await,
-        "Phase B must deliver @beta finish notification to @alpha and clear all finish_subscriptions to 0"
-    );
+            rt.store
+                .fetch_timeline_since(&alpha_id, 0, 500)
+                .map(|(evs, _)| {
+                    evs.iter().any(|ev| {
+                        matches!(
+                            &ev.payload,
+                            TimelinePayload::AgentMessage {
+                                kind: orbit_protocol::AgentMessageKind::FinishNotification,
+                                source_agent_id: Some(src),
+                                event: Some(evt),
+                                ..
+                            } if src == &beta_id && evt == "finished"
+                        )
+                    })
+                })
+                .unwrap_or(false)
+        },
+        "Phase B must deliver @beta finish notification to @alpha and clear all finish_subscriptions to 0",
+    )
+    .await;
 
     // Phase C: Mutual `message_peer(notify_on_finish=true)` cycle (@alpha <-> @beta) must settle
     // cleanly with 0 rows left and without deadlocking `orbit_agent(action="wait")`.
-    let (m_ab, m_ba) = tokio::join!(
-        orbit_daemon::tools::execute_tool(
+    let _ = tokio::join!(
+        exec_tool_ok(
             &rt,
             Some(&alpha_id),
             "message_peer",
@@ -7294,7 +4281,7 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
                 "notify_on_finish": true
             }),
         ),
-        orbit_daemon::tools::execute_tool(
+        exec_tool_ok(
             &rt,
             Some(&beta_id),
             "message_peer",
@@ -7306,41 +4293,13 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
             }),
         )
     );
-    assert!(!m_ab.is_error, "mutual alpha->beta failed: {}", m_ab.text);
-    assert!(!m_ba.is_error, "mutual beta->alpha failed: {}", m_ba.text);
 
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            let rt_c = Arc::clone(&rt);
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = alpha_id.clone();
-            let bid = beta_id.clone();
-            async move {
-                let subs_empty = rt_c
-                    .store
-                    .list_finish_subscriptions()
-                    .map(|v| v.is_empty())
-                    .unwrap_or(false);
-                let both_settled = c.host_detail(&hid).is_some_and(|d| {
-                    let a_ok = d
-                        .agents
-                        .iter()
-                        .find(|a| a.agent_id == aid)
-                        .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
-                    let b_ok = d
-                        .agents
-                        .iter()
-                        .find(|a| a.agent_id == bid)
-                        .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
-                    a_ok && b_ok
-                });
-                subs_empty && both_settled
-            }
-        })
-        .await,
-        "mutual @alpha <-> @beta finish subscriptions must settle cleanly with zero deadlock"
-    );
+    assert_wait_sync(
+        Duration::from_secs(20),
+        both_idle_no_subs,
+        "mutual @alpha <-> @beta finish subscriptions must settle cleanly with zero deadlock",
+    )
+    .await;
 
     // Also verify `orbit_agent(action="wait")` from @alpha on @beta does not deadlock when
     // @beta holds a reverse FinishSubscription pointing back at @alpha.
@@ -7355,7 +4314,7 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
             created_at: chrono::Utc::now(),
         })
         .expect("seed reverse sub");
-    let wait_res = orbit_daemon::tools::execute_tool(
+    let wait_res = exec_tool_ok(
         &rt,
         Some(&alpha_id),
         "orbit_agent",
@@ -7366,7 +4325,6 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
         }),
     )
     .await;
-    assert!(!wait_res.is_error, "wait failed: {}", wait_res.text);
     assert_eq!(
         wait_res.structured["timed_out"],
         serde_json::json!(false),
@@ -7376,7 +4334,7 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
     let _ = rt.store.delete_finish_subscription("fs_wait_cycle_ba");
 
     // Phase D: Owned hidden subagent parity + repeated `send_agent_prompt` zero orphans!
-    let spawn_sub = orbit_daemon::tools::execute_tool(
+    let spawn_sub = exec_tool_ok(
         &rt,
         Some(&alpha_id),
         "create_agent",
@@ -7389,14 +4347,13 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
         }),
     )
     .await;
-    assert!(!spawn_sub.is_error, "spawn sub failed: {}", spawn_sub.text);
     let sub_id = spawn_sub.structured["agent_id"]
         .as_str()
         .expect("sub agent_id")
         .to_string();
 
     // Send a second follow-up prompt with notify_on_finish=true while subagent is still running.
-    let send_sub2 = orbit_daemon::tools::execute_tool(
+    exec_tool_ok(
         &rt,
         Some(&alpha_id),
         "send_agent_prompt",
@@ -7407,7 +4364,6 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
         }),
     )
     .await;
-    assert!(!send_sub2.is_error, "send sub2 failed: {}", send_sub2.text);
     assert_eq!(
         rt.store
             .list_finish_subscriptions_for_caller(&alpha_id)
@@ -7418,47 +4374,32 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
     );
 
     // While owned hidden subagent runs, parent @alpha MUST report `has_pending_async_work=true`!
-    assert!(
-        wait_until(Duration::from_secs(6), || {
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = alpha_id.clone();
-            async move {
-                c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .iter()
-                        .any(|a| a.agent_id == aid && a.has_pending_async_work)
-                })
-            }
-        })
-        .await,
-        "parent @alpha MUST retain has_pending_async_work=true while owned hidden subagent runs"
-    );
+    wait_agent_card(
+        &core,
+        &host_id,
+        &alpha_id,
+        Duration::from_secs(6),
+        |a| a.has_pending_async_work,
+        "parent @alpha MUST retain has_pending_async_work=true while owned hidden subagent runs",
+    )
+    .await;
 
     // Once owned subagent completes and @alpha processes the wakeup, everything clears cleanly.
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            let rt_c = Arc::clone(&rt);
-            let c = Arc::clone(&core);
-            let hid = host_id.clone();
-            let aid = alpha_id.clone();
-            async move {
-                let subs_empty = rt_c
-                    .store
-                    .list_finish_subscriptions()
-                    .map(|v| v.is_empty())
-                    .unwrap_or(false);
-                let alpha_clean = c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .iter()
-                        .any(|a| a.agent_id == aid && !a.is_running && !a.has_pending_async_work)
-                });
-                subs_empty && alpha_clean
-            }
-        })
-        .await,
-        "parent @alpha must settle with 0 subscriptions and has_pending_async_work=false after owned subagent finishes"
-    );
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            let subs_empty = rt
+                .store
+                .list_finish_subscriptions()
+                .map(|v| v.is_empty())
+                .unwrap_or(false);
+            let alpha_clean = find_agent_card(&core, &host_id, &alpha_id)
+                .is_some_and(|a| !a.is_running && !a.has_pending_async_work);
+            subs_empty && alpha_clean
+        },
+        "parent @alpha must settle with 0 subscriptions and has_pending_async_work=false after owned subagent finishes",
+    )
+    .await;
 
     drop_core(core).await;
     drop(rt);
@@ -7477,17 +4418,7 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_silent_thinking() {
-    install_mock_script(
-        &MOCK_ANTIGRAVITY_PATH,
-        ProviderKind::Antigravity,
-        "mock_agy_reg.py",
-        MOCK_ANTIGRAVITY_SCRIPT,
-    );
-    let agy_data_dir = base_tmp_dir()
-        .join(format!("orb_reg_mocks_{}", std::process::id()))
-        .join("agy_data");
-    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
-    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir.clone()));
+    ensure_mock_antigravity_with_data_dir();
 
     let home = new_temp_dir("p21_h");
     let work = new_temp_dir("p21_w");
@@ -7511,15 +4442,8 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
                 .build()
                 .expect("build rt1");
             let out = rt1_tokio.block_on(async {
-                let (addr, rt1) = spawn_embedded_daemon(home_rt1.clone(), None)
-                    .await
-                    .expect("spawn daemon 1");
-                let uri = rt1
-                    .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
-                    .expect("offer 1")
-                    .to_qr_uri()
-                    .expect("uri 1");
-                let (core1, host_id1) = open_and_connect_core(home_rt1.join("c21_1.db"), uri).await;
+                let (_addr, rt1, core1, host_id1) =
+                    start_daemon_and_core(&home_rt1, "c21_1.db").await;
 
                 // 1) Agent that runs a real cross-turn `schedule` timer (`OPEN_RPC_WAKE_FILE`)
                 //    and settles to `Idle` once the timer fires.
@@ -7531,20 +4455,18 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
                     &format!("OPEN_RPC_WAKE_FILE={}", wake_rt1.display()),
                     None,
                 );
-                assert!(
-                    wait_until(Duration::from_secs(12), || {
-                        let store = Arc::clone(&rt1.store);
-                        async move {
-                            store
-                                .list_agents_filtered(None, false, false, None)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .any(|a| a.status.is_background_waiting())
-                        }
-                    })
-                    .await,
-                    "idle_bg agent must enter waiting:* after scheduling timer"
-                );
+                assert_wait_sync(
+                    Duration::from_secs(12),
+                    || {
+                        rt1.store
+                            .list_agents_filtered(None, false, false, None)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .any(|a| a.status.is_background_waiting())
+                    },
+                    "idle_bg agent must enter waiting:* after scheduling timer",
+                )
+                .await;
                 let idle_bg_id = rt1
                     .store
                     .list_agents_filtered(None, false, false, None)
@@ -7554,21 +4476,18 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
                     .expect("bg waiting agent")
                     .agent_id;
                 std::fs::write(&wake_rt1, "go").expect("trigger timer wake");
-                assert!(
-                    wait_until(Duration::from_secs(15), || {
-                        let store = Arc::clone(&rt1.store);
-                        let id = idle_bg_id.clone();
-                        async move {
-                            store
-                                .get_agent(&id)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|a| a.status == AgentStatus::Idle)
-                        }
-                    })
-                    .await,
-                    "idle_bg agent must settle to Idle after cross-turn schedule completion"
-                );
+                assert_wait_sync(
+                    Duration::from_secs(15),
+                    || {
+                        rt1.store
+                            .get_agent(&idle_bg_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|a| a.status == AgentStatus::Idle)
+                    },
+                    "idle_bg agent must settle to Idle after cross-turn schedule completion",
+                )
+                .await;
 
                 // 2) Agent that settles cleanly to Idle (will be pre-contaminated with a phantom
                 //    `Running { old_turn }` before Daemon #2 starts).
@@ -7580,25 +4499,22 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
                     "ECHO=P21_CONTAMINATED",
                     None,
                 );
-                assert!(
-                    wait_until(Duration::from_secs(12), || {
-                        let store = Arc::clone(&rt1.store);
-                        let skip = idle_bg_id.clone();
-                        async move {
-                            store
-                                .list_agents_filtered(None, false, false, None)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .any(|a| {
-                                    a.agent_id != skip
-                                        && a.status == AgentStatus::Idle
-                                        && a.latest_seq >= 2
-                                })
-                        }
-                    })
-                    .await,
-                    "contaminated agent must settle to Idle"
-                );
+                assert_wait_sync(
+                    Duration::from_secs(12),
+                    || {
+                        rt1.store
+                            .list_agents_filtered(None, false, false, None)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .any(|a| {
+                                a.agent_id != idle_bg_id
+                                    && a.status == AgentStatus::Idle
+                                    && a.latest_seq >= 2
+                            })
+                    },
+                    "contaminated agent must settle to Idle",
+                )
+                .await;
                 let contaminated_id = rt1
                     .store
                     .list_agents_filtered(None, false, false, None)
@@ -7620,26 +4536,22 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
                     ),
                     None,
                 );
-                assert!(
-                    wait_until(Duration::from_secs(12), || {
-                        let store = Arc::clone(&rt1.store);
-                        let s1 = idle_bg_id.clone();
-                        let s2 = contaminated_id.clone();
-                        async move {
-                            store
-                                .list_agents_filtered(None, false, false, None)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .any(|a| {
-                                    a.agent_id != s1
-                                        && a.agent_id != s2
-                                        && matches!(a.status, AgentStatus::Running { .. })
-                                })
-                        }
-                    })
-                    .await,
-                    "silent thinking agent must enter Running while waiting on WAIT_FILE"
-                );
+                assert_wait_sync(
+                    Duration::from_secs(12),
+                    || {
+                        rt1.store
+                            .list_agents_filtered(None, false, false, None)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .any(|a| {
+                                a.agent_id != idle_bg_id
+                                    && a.agent_id != contaminated_id
+                                    && matches!(a.status, AgentStatus::Running { .. })
+                            })
+                    },
+                    "silent thinking agent must enter Running while waiting on WAIT_FILE",
+                )
+                .await;
                 let silent_id = rt1
                     .store
                     .list_agents_filtered(None, false, false, None)
@@ -7709,41 +4621,28 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
     }
 
     // Daemon #2 hot-restarts on the exact same `$ORBIT_HOME`, reattaching all 3 live shims.
-    let (addr2, rt2) = spawn_embedded_daemon(home.to_path_buf(), None)
-        .await
-        .expect("spawn daemon 2");
-    let uri2 = rt2
-        .build_pairing_offer(vec![format!("ws://{addr2}/ws")], None)
-        .expect("offer 2")
-        .to_qr_uri()
-        .expect("uri 2");
-    let (core2, host_id2) = open_and_connect_core(home.join("c21_2.db"), uri2).await;
+    let (_addr2, rt2, core2, host_id2) = start_daemon_and_core(&home, "c21_2.db").await;
     core2.open_agent_timeline(&host_id2, &silent_id);
     core2.open_agent_timeline(&host_id2, &contaminated_id);
     core2.open_agent_timeline(&host_id2, &idle_bg_id);
 
+    let is_db_and_card_idle = |id: &str| {
+        let db_idle =
+            rt2.store.get_agent(id).ok().flatten().is_some_and(|a| {
+                a.status == AgentStatus::Idle && a.foreground_started_at_ms.is_none()
+            });
+        let card_idle = find_agent_card(&core2, &host_id2, id)
+            .is_some_and(|a| !a.is_running && !a.is_foreground_running);
+        db_idle && card_idle
+    };
+
     // 1. Pre-contaminated session MUST self-heal to Idle cleanly on automatic boot cold reattach!
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let store = Arc::clone(&rt2.store);
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            let cid = contaminated_id.clone();
-            async move {
-                let db_idle = store.get_agent(&cid).ok().flatten().is_some_and(|a| {
-                    a.status == AgentStatus::Idle && a.foreground_started_at_ms.is_none()
-                });
-                let card_idle = c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .iter()
-                        .any(|a| a.agent_id == cid && !a.is_running && !a.is_foreground_running)
-                });
-                db_idle && card_idle
-            }
-        })
-        .await,
-        "pre-contaminated phantom Running session MUST self-heal to Idle on cold reattach"
-    );
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || is_db_and_card_idle(&contaminated_id),
+        "pre-contaminated phantom Running session MUST self-heal to Idle on cold reattach",
+    )
+    .await;
 
     // 2. Idle cross-turn background-tool session MUST remain Idle (ZERO phantom resurrection)!
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -7777,16 +4676,15 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
     );
 
     std::fs::write(&silent_gate, "release").expect("unblock silent thinking turn");
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            let sid = silent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &sid, "REPLY=P21_SILENT_DONE") }
-        })
-        .await,
-        "genuine silent long-thinking turn must finish and settle to Idle once unblocked"
-    );
+    wait_stage_settled(
+        &core2,
+        &host_id2,
+        &silent_id,
+        "REPLY=P21_SILENT_DONE",
+        Duration::from_secs(15),
+        "genuine silent long-thinking turn must finish and settle to Idle once unblocked",
+    )
+    .await;
 
     // 4. Stop (`interrupt_agent`) on a silent Running turn MUST always settle to Idle!
     core2.send_prompt(
@@ -7794,43 +4692,25 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
         &idle_bg_id,
         &format!("WAIT_FILE={} ECHO=P21_SHOULD_STOP", stop_gate.display()),
     );
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            let store = Arc::clone(&rt2.store);
-            let id = idle_bg_id.clone();
-            async move {
-                store
-                    .get_agent(&id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|a| matches!(a.status, AgentStatus::Running { .. }))
-            }
-        })
-        .await,
-        "idle_bg agent must enter Running for Stop test"
-    );
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            rt2.store
+                .get_agent(&idle_bg_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Running { .. }))
+        },
+        "idle_bg agent must enter Running for Stop test",
+    )
+    .await;
     core2.interrupt_agent(&host_id2, &idle_bg_id);
-    assert!(
-        wait_until(Duration::from_secs(15), || {
-            let store = Arc::clone(&rt2.store);
-            let c = Arc::clone(&core2);
-            let hid = host_id2.clone();
-            let id = idle_bg_id.clone();
-            async move {
-                let db_idle = store.get_agent(&id).ok().flatten().is_some_and(|a| {
-                    a.status == AgentStatus::Idle && a.foreground_started_at_ms.is_none()
-                });
-                let card_idle = c.host_detail(&hid).is_some_and(|d| {
-                    d.agents
-                        .iter()
-                        .any(|a| a.agent_id == id && !a.is_running && !a.is_foreground_running)
-                });
-                db_idle && card_idle
-            }
-        })
-        .await,
-        "clicking Stop on a silent Running turn MUST reliably settle back to Idle"
-    );
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || is_db_and_card_idle(&idle_bg_id),
+        "clicking Stop on a silent Running turn MUST reliably settle back to Idle",
+    )
+    .await;
 
     // Cleanly archive all 3 test agents so detached shims exit without leaking processes.
     for aid in [&idle_bg_id, &contaminated_id, &silent_id] {

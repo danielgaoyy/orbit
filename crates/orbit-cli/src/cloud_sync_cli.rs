@@ -25,6 +25,7 @@ use orbit_relay_transport::redact_relay_url;
 use orbit_store::{OrbitStore, StoredHostMeta, StoredHostProfile};
 use uuid::Uuid;
 
+use crate::cli::connection::{OrbitClient, advertised_direct_endpoints, read_local_host_identity};
 use crate::service::{
     PortOwnership, default_daemon_listen, find_live_daemon_port_for_host, probe_daemon_port,
 };
@@ -53,6 +54,50 @@ fn hosts_to_cli_json_views(hosts: &[SyncedHostEntry]) -> Vec<serde_json::Value> 
         .collect()
 }
 
+#[derive(clap::Args)]
+pub struct LoginArgs {
+    /// Optional GitHub Personal Access Token (`gist` scope) for non-interactive or fallback sign-in.
+    #[arg(long, env = "ORBIT_GITHUB_TOKEN")]
+    pub token: Option<String>,
+    /// Optional GitHub OAuth App Client ID for RFC 8628 Device Flow.
+    #[arg(long, env = "ORBIT_GITHUB_CLIENT_ID")]
+    pub client_id: Option<String>,
+    /// Optional Sync Passphrase to unlock or initialize the encrypted Vault non-interactively.
+    #[arg(long, env = "ORBIT_SYNC_PASSPHRASE")]
+    pub passphrase: Option<String>,
+    /// Import an `orbit://sync-login?...` Device Link URI from an existing Orbit device without burning a GitHub OAuth token.
+    #[arg(long, env = "ORBIT_DEVICE_LINK_URI")]
+    pub device_link: Option<String>,
+    /// Read an `orbit://sync-login?...` Device Link URI from stdin (recommended over passing secrets in argv).
+    #[arg(long)]
+    pub device_link_stdin: bool,
+    /// Force a new GitHub OAuth Device Flow even if a valid cached GitHub session already exists locally.
+    #[arg(long)]
+    pub reauth: bool,
+    /// Require manual Sync Passphrase entry on new devices instead of Dual-Gist Instant Unlock.
+    #[arg(long)]
+    pub manual_passphrase: bool,
+    /// Skip registering this machine's local Orbit Daemon into the synced fleet.
+    #[arg(long)]
+    pub no_register_host: bool,
+    /// Also wire all other synced hosts into this machine's local Daemon Connected Hosts mesh.
+    #[arg(long)]
+    pub mesh: bool,
+}
+
+#[derive(clap::Args)]
+pub struct SyncArgs {
+    /// Pull/merge without pushing this machine's local Daemon identity.
+    #[arg(long)]
+    pub no_register_host: bool,
+    /// Also wire all other synced hosts into this machine's local Daemon Connected Hosts mesh.
+    #[arg(long)]
+    pub mesh: bool,
+    /// Print an `orbit://sync-login?...` 1-scan Device Link URI for onboarding another phone/laptop without consuming a GitHub token slot.
+    #[arg(long)]
+    pub export_device_link: bool,
+}
+
 pub struct LoginOptions {
     pub token: Option<String>,
     pub client_id: Option<String>,
@@ -66,11 +111,39 @@ pub struct LoginOptions {
     pub json_mode: bool,
 }
 
+impl LoginOptions {
+    pub fn from_args(args: LoginArgs, json_mode: bool) -> Self {
+        Self {
+            token: args.token,
+            client_id: args.client_id,
+            passphrase: args.passphrase,
+            device_link: args.device_link,
+            device_link_stdin: args.device_link_stdin,
+            reauth: args.reauth,
+            manual_passphrase: args.manual_passphrase,
+            no_register_host: args.no_register_host,
+            sync_mesh: args.mesh,
+            json_mode,
+        }
+    }
+}
+
 pub struct SyncOptions {
     pub no_register_host: bool,
     pub sync_mesh: bool,
     pub export_device_link: bool,
     pub json_mode: bool,
+}
+
+impl SyncOptions {
+    pub fn from_args(args: SyncArgs, json_mode: bool) -> Self {
+        Self {
+            no_register_host: args.no_register_host,
+            sync_mesh: args.mesh,
+            export_device_link: args.export_device_link,
+            json_mode,
+        }
+    }
 }
 
 pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()> {
@@ -732,7 +805,7 @@ async fn execute_cli_sync(
 
     // Optionally snapshot this machine's Orbit Daemon identity & active endpoints into the sync payload!
     let mut registered_host_id = None;
-    let local_identity = crate::read_local_host_identity(home_dir);
+    let local_identity = read_local_host_identity(home_dir);
     let local_daemon_secret = orbit_daemon::read_pairing_secret(home_dir);
     if register_this_host {
         let local_rec =
@@ -1006,7 +1079,7 @@ async fn build_this_machine_sync_record(
     } else {
         configured_listen.ip()
     };
-    let raw_endpoints = crate::advertised_direct_endpoints(bind_ip, port);
+    let raw_endpoints = advertised_direct_endpoints(bind_ip, port);
     let endpoints = filter_shareable_endpoints(&raw_endpoints);
     let os_arch = format!("{}/{}", runtime.host_info.os, runtime.host_info.arch);
     let pairing_secret = runtime.active_pairing_secret().ok_or_else(|| {
@@ -1070,7 +1143,7 @@ async fn register_synced_hosts_into_local_daemon_mesh(
 ) -> usize {
     let owned_local_id = self_host_id
         .map(ToOwned::to_owned)
-        .or_else(|| crate::read_local_host_identity(home_dir).map(|(hid, _)| hid));
+        .or_else(|| read_local_host_identity(home_dir).map(|(hid, _)| hid));
     let Some(local_host_id) = owned_local_id else {
         return 0;
     };
@@ -1086,9 +1159,7 @@ async fn register_synced_hosts_into_local_daemon_mesh(
         return 0;
     };
     let ws_url = format!("ws://127.0.0.1:{port}/ws");
-    let Ok(conn) =
-        orbit_client_core::connect_direct_verified(&local_host_id, &ws_url, &local_secret, None)
-            .await
+    let Ok(conn) = OrbitClient::connect_verified(&local_host_id, &ws_url, &local_secret).await
     else {
         return 0;
     };
@@ -1102,13 +1173,13 @@ async fn register_synced_hosts_into_local_daemon_mesh(
     {
         let req_id = Uuid::new_v4();
         let _ = conn
-            .request(
+            .rpc(
+                req_id,
                 WireMessage::ConfigureHostRelay {
                     request_id: req_id,
                     relay_url: Some(relay_url.to_string()),
                 },
                 Duration::from_secs(5),
-                |w| matches!(w, WireMessage::HostRelayConfigured { request_id: r, .. } if *r == req_id),
             )
             .await;
     }
@@ -1145,7 +1216,8 @@ async fn register_synced_hosts_into_local_daemon_mesh(
             .clone()
             .or_else(|| Some(host.hostname.clone()));
         let res = conn
-            .request(
+            .rpc(
+                req_id,
                 WireMessage::AddConnectedHost {
                     request_id: req_id,
                     label,
@@ -1156,14 +1228,6 @@ async fn register_synced_hosts_into_local_daemon_mesh(
                     token_id: None,
                 },
                 Duration::from_secs(5),
-                |w| {
-                    matches!(
-                        w,
-                        WireMessage::ConnectedHostAdded { request_id: r, .. }
-                            | WireMessage::ConnectedHostsSnapshot { request_id: r, .. }
-                            if *r == req_id
-                    )
-                },
             )
             .await;
         if res.is_ok() {

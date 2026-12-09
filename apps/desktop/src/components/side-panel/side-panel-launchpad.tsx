@@ -16,18 +16,14 @@ import {
   WorkspaceScriptsSection,
   useWorkspaceScripts,
 } from "@/components/side-panel/scripts-panel";
+import { makeFilePrefetchProps } from "@/components/side-panel/side-panel-primitives";
 import { DiffStat } from "@/components/ui/diff-stat";
-import {
-  cancelHoverPrefetch,
-  scheduleHoverPrefetch,
-  shouldPrefetchOnPointerDown,
-} from "@/lib/file-prefetch";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { orbitActions, sideQuestionScopeKey, useOrbitSelector } from "@/state/orbit-store";
 import type { DiffFileView, SessionInsightsView } from "@/lib/orbit-ipc";
-import { cn } from "@/lib/utils";
+import { cn, splitDisplayPath } from "@/lib/utils";
 
 const EMPTY_DIFFS: readonly DiffFileView[] = [];
 const EMPTY_FILES: string[] = [];
@@ -125,20 +121,9 @@ function scoreLaunchpadPathMatch(path: string, query: string): number {
   return qi === q.length ? score : -1;
 }
 
-function splitDisplayPath(filePath: string): { name: string; dir: string } {
-  const normalized = filePath.replace(/\/+$/, "");
-  const slashIdx = normalized.lastIndexOf("/");
-  if (slashIdx < 0) return { name: normalized, dir: "" };
-  return {
-    name: normalized.slice(slashIdx + 1) || normalized,
-    dir: normalized.slice(0, slashIdx),
-  };
-}
-
 function formatCompactHostLabel(rawUrl: string): string {
   try {
-    const parsed = new URL(rawUrl);
-    return parsed.host;
+    return new URL(rawUrl).host;
   } catch {
     return rawUrl.replace(/^https?:\/\//i, "");
   }
@@ -483,52 +468,31 @@ export const SidePanelLaunchpad = memo(function SidePanelLaunchpad({
 
   const handleInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (ime.shouldIgnoreKeyDown(e)) return;
-    if (isSearching) {
-      if (e.key === "ArrowDown") {
-        if (searchEntries.length === 0) return;
-        e.preventDefault();
-        setHighlightedIndex((prev) => (prev + 1) % searchEntries.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        if (searchEntries.length === 0) return;
-        e.preventDefault();
-        setHighlightedIndex((prev) => (prev <= 0 ? searchEntries.length - 1 : prev - 1));
-        return;
-      }
-      if (e.key === "Enter") {
-        const idx = highlightedIndex >= 0 && highlightedIndex < searchEntries.length ? highlightedIndex : 0;
-        const entry = searchEntries[idx];
+    const count = isSearching ? searchEntries.length : primaryActions.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (count === 0) return;
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      setHighlightedIndex((prev) =>
+        prev < 0 ? (delta > 0 ? 0 : count - 1) : (prev + delta + count) % count,
+      );
+      return;
+    }
+    if (e.key === "Escape" && isSearching) {
+      e.preventDefault();
+      setQuery("");
+      return;
+    }
+    if (e.key === "Enter") {
+      if (isSearching) {
+        const entry = searchEntries[highlightedIndex >= 0 && highlightedIndex < count ? highlightedIndex : 0];
         if (!entry) return;
         e.preventDefault();
-        if (entry.kind === "action") {
-          entry.action.onSelect();
-        } else {
-          entry.onSelect();
-        }
-        return;
-      }
-      if (e.key === "Escape") {
+        (entry.kind === "action" ? entry.action.onSelect : entry.onSelect)();
+      } else if (highlightedIndex >= 0 && highlightedIndex < count) {
         e.preventDefault();
-        setQuery("");
-        return;
+        primaryActions[highlightedIndex].onSelect();
       }
-      return;
-    }
-
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setHighlightedIndex((prev) => (prev < 0 ? 0 : (prev + 1) % primaryActions.length));
-      return;
-    }
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setHighlightedIndex((prev) => (prev <= 0 ? primaryActions.length - 1 : prev - 1));
-      return;
-    }
-    if (e.key === "Enter" && highlightedIndex >= 0 && highlightedIndex < primaryActions.length) {
-      e.preventDefault();
-      primaryActions[highlightedIndex].onSelect();
     }
   };
 
@@ -755,22 +719,9 @@ export const SidePanelLaunchpad = memo(function SidePanelLaunchpad({
                             key={file.path}
                             type="button"
                             title={file.path}
-                            onMouseEnter={() =>
-                              scheduleHoverPrefetch(() =>
-                                orbitActions.prefetchWorkspaceFile(file.path, { intent: "hover" }),
-                              )
-                            }
-                            onMouseLeave={cancelHoverPrefetch}
-                            onPointerDown={(e) => {
-                              if (shouldPrefetchOnPointerDown(e)) {
-                                cancelHoverPrefetch();
-                                orbitActions.prefetchWorkspaceFile(file.path, { intent: "press" });
-                              }
-                            }}
-                            onClick={() => {
-                              cancelHoverPrefetch();
-                              orbitActions.openFileInSidePanel(file.path);
-                            }}
+                            {...makeFilePrefetchProps(file.path, {
+                              onOpen: () => orbitActions.openFileInSidePanel(file.path),
+                            })}
                             className="text-foreground/85 flex h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 text-left text-[12.5px] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
                           >
                             <span className="flex min-w-0 flex-1 items-center gap-2.5">

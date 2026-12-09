@@ -1,62 +1,50 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronRight, Copy, Pencil, Play, Plus, RefreshCw, Trash2, Webhook } from "lucide-react";
 import {
-  ArrowUpRight,
-  Check,
-  ChevronRight,
-  Copy,
-  Pencil,
-  Play,
-  Plus,
-  RefreshCw,
-  Trash2,
-  Webhook,
-} from "lucide-react";
-import {
-  PROVIDER_LIST,
   formatProviderLabel,
   type EventTriggerDelivery,
   type EventTriggerRecord,
   type ProviderKind,
-  type SessionMode,
   type TriggerDispatchTarget,
   type TriggerSourceKind,
   type UpsertEventTriggerRequest,
 } from "@/lib/orbit-ipc";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog-tabs";
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { SimpleTooltip } from "@/components/ui/overlays";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Textarea } from "@/components/ui/textarea";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { SimpleTooltip } from "@/components/ui/overlays";
 import {
-  SettingSelect,
+  SettingSelectField,
+  SettingTextField,
+  SettingTextareaField,
   ToggleSwitch,
+  useCopyFeedback,
   type SettingSelectOption,
 } from "@/components/settings/settings-primitives";
+import {
+  AUTOMATION_CARD_CLASS,
+  AUTOMATION_ROW_CLASS,
+  AutomationFormDialog,
+  AutomationSection,
+  InlineDeleteConfirm,
+  OpenAgentButton,
+  PERMISSION_OPTIONS,
+  RowIconAction,
+  buildProjectOptions,
+  buildProviderOptions,
+  shortWorkspaceName,
+  toDefaultSimpleMode,
+  type ProjectChoice,
+  type SimpleSessionMode,
+} from "@/components/automations/automation-primitives";
+import { useI18n } from "@/lib/i18n";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
-
-type SimpleSessionMode = "auto" | "accept_edits" | "full_access" | "plan" | "default";
+import { cn, formatRelativeTime, splitCommaList } from "@/lib/utils";
 
 interface AgentChoice {
   agent_id: string;
   title: string;
   cwd: string;
-}
-
-interface ProjectChoice {
-  path: string;
-  name: string;
-  branch: string | null;
 }
 
 interface EventTriggersSectionProps {
@@ -68,109 +56,55 @@ interface EventTriggersSectionProps {
   defaultProvider: ProviderKind;
 }
 
-const SOURCE_OPTIONS: SettingSelectOption<TriggerSourceKind>[] = [
-  { value: "github", label: "GitHub", description: "HMAC-SHA256 webhook + PR polling" },
-  { value: "slack", label: "Slack", description: "v0 signature + 5m replay window" },
-  { value: "linear", label: "Linear", description: "Linear-Signature HMAC-SHA256" },
-  { value: "generic_webhook", label: "Webhook", description: "HMAC-SHA256 or Bearer token" },
-];
+const SOURCE_META: Record<
+  TriggerSourceKind,
+  { label: string; desc: string; badgeClass: string; defaultPrompt: string; defaultFilter: string }
+> = {
+  github: {
+    label: "GitHub",
+    desc: "HMAC-SHA256 webhook + PR polling",
+    badgeClass: "bg-foreground/8 text-foreground/85 border-border/75",
+    defaultPrompt: "Handle GitHub {{event}} on {{repo}} by {{actor}}.\nTitle: {{title}}\nURL: {{url}}\n\n{{body}}",
+    defaultFilter: "pull_request.opened, pull_request.synchronize",
+  },
+  slack: {
+    label: "Slack",
+    desc: "v0 signature + 5m replay window",
+    badgeClass: "bg-violet-500/10 text-violet-600 dark:text-violet-300 border-violet-500/20",
+    defaultPrompt: "Respond to Slack {{event}} in {{repo}} from {{actor}}:\n\n{{body}}",
+    defaultFilter: "app_mention",
+  },
+  linear: {
+    label: "Linear",
+    desc: "Linear-Signature HMAC-SHA256",
+    badgeClass: "bg-sky-500/10 text-sky-600 dark:text-sky-300 border-sky-500/20",
+    defaultPrompt: "Triage Linear {{event}} ({{repo}}) by {{actor}}.\nTitle: {{title}}\nURL: {{url}}\n\n{{body}}",
+    defaultFilter: "Issue.create",
+  },
+  generic_webhook: {
+    label: "Webhook",
+    desc: "HMAC-SHA256 or Bearer token",
+    badgeClass: "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20",
+    defaultPrompt: "Process webhook event `{{event}}`:\nTitle: {{title}}\n\n{{body}}",
+    defaultFilter: "",
+  },
+};
+
+const SOURCE_OPTIONS: SettingSelectOption<TriggerSourceKind>[] = (
+  Object.keys(SOURCE_META) as TriggerSourceKind[]
+).map((value) => ({ value, label: SOURCE_META[value].label, description: SOURCE_META[value].desc }));
 
 const TARGET_KIND_OPTIONS: SettingSelectOption<"spawn_workspace_agent" | "existing_agent">[] = [
-  {
-    value: "spawn_workspace_agent",
-    label: "Spawn workspace agent",
-    description: "Start a fresh session in a project directory",
-  },
-  {
-    value: "existing_agent",
-    label: "Existing agent",
-    description: "Queue event prompt into an active session",
-  },
+  { value: "spawn_workspace_agent", label: "Spawn workspace agent", description: "Start a fresh session in a project directory" },
+  { value: "existing_agent", label: "Existing agent", description: "Queue event prompt into an active session" },
 ];
-
-const PERMISSION_OPTIONS: SettingSelectOption<SimpleSessionMode>[] = [
-  { value: "auto", label: "Auto", description: "Guardian risk filter" },
-  { value: "accept_edits", label: "Accept Edits", description: "Auto-approve file edits" },
-  { value: "full_access", label: "Full Access", description: "Unattended edits & commands" },
-  { value: "plan", label: "Plan (Read-only)", description: "Inspect without modifying files" },
-  { value: "default", label: "Ask", description: "Prompt before tool calls" },
-];
-
-const DEFAULT_PROMPT_TEMPLATES: Record<TriggerSourceKind, string> = {
-  github:
-    "Handle GitHub {{event}} on {{repo}} by {{actor}}.\nTitle: {{title}}\nURL: {{url}}\n\n{{body}}",
-  slack: "Respond to Slack {{event}} in {{repo}} from {{actor}}:\n\n{{body}}",
-  linear:
-    "Triage Linear {{event}} ({{repo}}) by {{actor}}.\nTitle: {{title}}\nURL: {{url}}\n\n{{body}}",
-  generic_webhook: "Process webhook event `{{event}}`:\nTitle: {{title}}\n\n{{body}}",
-};
-
-const DEFAULT_EVENT_FILTERS: Record<TriggerSourceKind, string> = {
-  github: "pull_request.opened, pull_request.synchronize",
-  slack: "app_mention",
-  linear: "Issue.create",
-  generic_webhook: "",
-};
-
-function sourceBadgeLabel(source: TriggerSourceKind): string {
-  switch (source) {
-    case "github":
-      return "GitHub";
-    case "slack":
-      return "Slack";
-    case "linear":
-      return "Linear";
-    case "generic_webhook":
-      return "Webhook";
-  }
-}
-
-function sourceBadgeClass(source: TriggerSourceKind): string {
-  switch (source) {
-    case "github":
-      return "bg-foreground/8 text-foreground/85 border-border/75";
-    case "slack":
-      return "bg-violet-500/10 text-violet-600 dark:text-violet-300 border-violet-500/20";
-    case "linear":
-      return "bg-sky-500/10 text-sky-600 dark:text-sky-300 border-sky-500/20";
-    case "generic_webhook":
-      return "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20";
-  }
-}
 
 function deliveryStatusClass(status: string): string {
-  switch (status) {
-    case "dispatched":
-      return "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400";
-    case "filtered":
-    case "duplicate":
-      return "bg-muted/80 text-muted-foreground";
-    case "rejected_signature":
-    case "rate_limited":
-    case "error":
-      return "bg-rose-500/12 text-rose-600 dark:text-rose-400";
-    default:
-      return "bg-muted/80 text-muted-foreground";
+  if (status === "dispatched") return "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400";
+  if (status === "rejected_signature" || status === "rate_limited" || status === "error") {
+    return "bg-rose-500/12 text-rose-600 dark:text-rose-400";
   }
-}
-
-function shortWorkspaceName(cwd: string): string {
-  if (!cwd || cwd === "~") return "~";
-  if (/^[A-Za-z]:[\\/]*$/.test(cwd)) return `${cwd[0].toUpperCase()}:/`;
-  const clean = cwd.replace(/[\\/]+$/, "");
-  if (!clean) return "/";
-  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
-  return idx >= 0 ? clean.slice(idx + 1) || "/" : clean;
-}
-
-function formatRelativeTime(ms: number): string {
-  const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (diffSec < 60) return `${diffSec}s ago`;
-  const mins = Math.round(diffSec / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.round(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return new Date(ms).toLocaleDateString();
+  return "bg-muted/80 text-muted-foreground";
 }
 
 function buildSampleTestEvent(trigger: EventTriggerRecord): {
@@ -179,65 +113,98 @@ function buildSampleTestEvent(trigger: EventTriggerRecord): {
 } {
   const firstFilter = trigger.event_filters.find((f) => f.trim() && f.trim() !== "*");
   const cleanFilter = firstFilter?.replace(/\.\*$/, ".opened") ?? null;
-  switch (trigger.source) {
-    case "github":
-      return {
-        eventType: cleanFilter ?? "pull_request.opened",
-        payload: {
-          action: "opened",
-          pull_request: {
-            title: "Sample pull request verification",
-            body: "Triggered via Orbit Event Trigger test.",
-            html_url: `https://github.com/${trigger.github_poll?.repo || "owner/repo"}/pull/1`,
-          },
-          sender: { login: "orbit-test" },
-          repository: { full_name: trigger.github_poll?.repo || "owner/repo" },
-        },
-      };
-    case "slack":
-      return {
-        eventType: cleanFilter ?? "app_mention",
-        payload: {
-          type: "event_callback",
-          event: {
-            type: cleanFilter ?? "app_mention",
-            user: "U_TEST",
-            channel: "C_ENG",
-            text: "@orbit Please check the latest staging status.",
-          },
-        },
-      };
-    case "linear":
-      return {
-        eventType: cleanFilter ?? "Issue.create",
-        payload: {
-          type: "Issue",
-          action: "create",
-          url: "https://linear.app/team/issue/ENG-1",
-          actor: { name: "orbit-test" },
-          data: {
-            title: "Sample Linear issue",
-            description: "Triggered via Orbit Event Trigger test.",
-            team: { key: "ENG" },
-          },
-        },
-      };
-    case "generic_webhook":
-      return {
-        eventType: cleanFilter ?? "webhook.test",
-        payload: {
-          event: cleanFilter ?? "webhook.test",
-          title: "Sample webhook event",
-          body: "Triggered via Orbit Event Trigger test.",
-          actor: "orbit-test",
-        },
-      };
+  if (trigger.source === "github") {
+    const repo = trigger.github_poll?.repo || "owner/repo";
+    return {
+      eventType: cleanFilter ?? "pull_request.opened",
+      payload: {
+        action: "opened",
+        pull_request: { title: "Sample pull request verification", body: "Triggered via Orbit Event Trigger test.", html_url: `https://github.com/${repo}/pull/1` },
+        sender: { login: "orbit-test" },
+        repository: { full_name: repo },
+      },
+    };
   }
+  if (trigger.source === "slack") {
+    const eventType = cleanFilter ?? "app_mention";
+    return {
+      eventType,
+      payload: { type: "event_callback", event: { type: eventType, user: "U_TEST", channel: "C_ENG", text: "@orbit Please check the latest staging status." } },
+    };
+  }
+  if (trigger.source === "linear") {
+    return {
+      eventType: cleanFilter ?? "Issue.create",
+      payload: {
+        type: "Issue",
+        action: "create",
+        url: "https://linear.app/team/issue/ENG-1",
+        actor: { name: "orbit-test" },
+        data: { title: "Sample Linear issue", description: "Triggered via Orbit Event Trigger test.", team: { key: "ENG" } },
+      },
+    };
+  }
+  const eventType = cleanFilter ?? "webhook.test";
+  return {
+    eventType,
+    payload: { event: eventType, title: "Sample webhook event", body: "Triggered via Orbit Event Trigger test.", actor: "orbit-test" },
+  };
 }
 
-function normalizeSimpleMode(mode: SessionMode): SimpleSessionMode {
-  if (typeof mode !== "string") return "accept_edits";
-  return mode;
+interface TriggerFormDraft {
+  name: string;
+  source: TriggerSourceKind;
+  eventFiltersText: string;
+  secret: string;
+  keepExistingSecret: boolean;
+  enabled: boolean;
+  targetKind: "spawn_workspace_agent" | "existing_agent";
+  targetAgentId: string;
+  targetCwd: string;
+  targetProvider: ProviderKind;
+  targetModel: string;
+  targetMode: SimpleSessionMode;
+  promptTemplate: string;
+  pollEnabled: boolean;
+  pollRepo: string;
+  pollIntervalSecs: string;
+  pollWatchPrs: boolean;
+  pollWatchIssues: boolean;
+  pollWatchCi: boolean;
+  githubToken: string;
+  keepExistingToken: boolean;
+}
+
+function emptyTriggerDraft(
+  hostProjects: ProjectChoice[],
+  activeAgents: AgentChoice[],
+  defaultCwd: string,
+  defaultProvider: ProviderKind,
+  defaultMode: SimpleSessionMode,
+): TriggerFormDraft {
+  return {
+    name: "",
+    source: "github",
+    eventFiltersText: SOURCE_META.github.defaultFilter,
+    secret: "",
+    keepExistingSecret: false,
+    enabled: true,
+    targetKind: hostProjects.length > 0 ? "spawn_workspace_agent" : "existing_agent",
+    targetAgentId: activeAgents[0]?.agent_id ?? "",
+    targetCwd: hostProjects[0]?.path ?? (defaultCwd !== "~" ? defaultCwd : ""),
+    targetProvider: defaultProvider,
+    targetModel: "",
+    targetMode: defaultMode,
+    promptTemplate: SOURCE_META.github.defaultPrompt,
+    pollEnabled: false,
+    pollRepo: "",
+    pollIntervalSecs: "120",
+    pollWatchPrs: true,
+    pollWatchIssues: false,
+    pollWatchCi: false,
+    githubToken: "",
+    keepExistingToken: false,
+  };
 }
 
 export const EventTriggersSection = memo(function EventTriggersSection({
@@ -248,15 +215,10 @@ export const EventTriggersSection = memo(function EventTriggersSection({
   defaultCwd,
   defaultProvider,
 }: EventTriggersSectionProps) {
+  const { locale } = useI18n();
   const entry = useOrbitSelector((s) => (hostId ? s.eventTriggersByHost[hostId] : undefined));
   const draftMode = useOrbitSelector((s) => s.draftMode);
-  const defaultSimpleMode: SimpleSessionMode =
-    draftMode === "default" ||
-    draftMode === "auto" ||
-    draftMode === "accept_edits" ||
-    draftMode === "full_access"
-      ? draftMode
-      : "accept_edits";
+  const defaultSimpleMode = toDefaultSimpleMode(draftMode);
   const triggers = entry?.triggers ?? [];
   const recentDeliveries = entry?.recentDeliveries ?? [];
   const baseWebhookUrl = entry?.baseWebhookUrl || "http://127.0.0.1:6868";
@@ -265,43 +227,21 @@ export const EventTriggersSection = memo(function EventTriggersSection({
   const hostIdRef = useRef<string | null>(hostId);
   hostIdRef.current = hostId;
 
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copiedKey: copiedId, copy: copyUrlWithFeedback } = useCopyFeedback<string>(1500);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deliveriesOpen, setDeliveriesOpen] = useState(false);
 
-  // Create / Edit modal state
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingTrigger, setEditingTrigger] = useState<EventTriggerRecord | null>(null);
   const [saving, setSaving] = useState(false);
-
-  const [name, setName] = useState("");
-  const [source, setSource] = useState<TriggerSourceKind>("github");
-  const [eventFiltersText, setEventFiltersText] = useState(DEFAULT_EVENT_FILTERS.github);
-  const [secret, setSecret] = useState("");
-  const [keepExistingSecret, setKeepExistingSecret] = useState(false);
-  const [enabled, setEnabled] = useState(true);
-
-  const [targetKind, setTargetKind] = useState<"spawn_workspace_agent" | "existing_agent">(
-    "spawn_workspace_agent",
+  const [form, setForm] = useState<TriggerFormDraft>(() =>
+    emptyTriggerDraft(hostProjects, activeAgents, defaultCwd, defaultProvider, defaultSimpleMode),
   );
-  const [targetAgentId, setTargetAgentId] = useState("");
-  const [targetCwd, setTargetCwd] = useState("");
-  const [targetProvider, setTargetProvider] = useState<ProviderKind>(defaultProvider);
-  const [targetModel, setTargetModel] = useState("");
-  const [targetMode, setTargetMode] = useState<SimpleSessionMode>(defaultSimpleMode);
-  const [promptTemplate, setPromptTemplate] = useState(DEFAULT_PROMPT_TEMPLATES.github);
-
-  // GitHub PR Polling Fallback state
-  const [pollEnabled, setPollEnabled] = useState(false);
-  const [pollRepo, setPollRepo] = useState("");
-  const [pollIntervalSecs, setPollIntervalSecs] = useState("120");
-  const [pollWatchPrs, setPollWatchPrs] = useState(true);
-  const [pollWatchIssues, setPollWatchIssues] = useState(false);
-  const [pollWatchCi, setPollWatchCi] = useState(false);
-  const [githubToken, setGithubToken] = useState("");
-  const [keepExistingToken, setKeepExistingToken] = useState(false);
+  const patchForm = useCallback((patch: Partial<TriggerFormDraft>) => {
+    setForm((prev) => ({ ...prev, ...patch }));
+  }, []);
 
   useEffect(() => {
     setDialogOpen(false);
@@ -309,157 +249,96 @@ export const EventTriggersSection = memo(function EventTriggersSection({
     setConfirmDeleteId(null);
     setDeliveriesOpen(false);
     setSaving(false);
-    if (!hostId) return;
-    void orbitActions.loadEventTriggers(hostId);
+    if (hostId) void orbitActions.loadEventTriggers(hostId);
   }, [hostId]);
 
-  const providerOptions = useMemo<SettingSelectOption<ProviderKind>[]>(() => {
-    const base =
-      availableProviders.length > 0
-        ? PROVIDER_LIST.filter((p) => availableProviders.includes(p.id)).map((p) => ({
-            value: p.id,
-            label: p.label,
-          }))
-        : PROVIDER_LIST.map((p) => ({ value: p.id, label: p.label }));
-    if (!base.some((o) => o.value === targetProvider)) {
-      base.push({ value: targetProvider, label: formatProviderLabel(targetProvider) });
-    }
-    return base;
-  }, [availableProviders, targetProvider]);
-
-  const projectOptions = useMemo<SettingSelectOption<string>[]>(() => {
-    const opts: SettingSelectOption<string>[] = hostProjects.map((p) => ({
-      value: p.path,
-      label: p.name,
-      description: p.branch ?? undefined,
-    }));
-    if (targetCwd && !opts.some((o) => o.value === targetCwd)) {
-      opts.unshift({ value: targetCwd, label: shortWorkspaceName(targetCwd) });
-    }
-    return opts;
-  }, [hostProjects, targetCwd]);
-
+  const providerOptions = useMemo(
+    () => buildProviderOptions(availableProviders, form.targetProvider),
+    [availableProviders, form.targetProvider],
+  );
+  const projectOptions = useMemo(
+    () => buildProjectOptions(hostProjects, form.targetCwd),
+    [hostProjects, form.targetCwd],
+  );
   const agentOptions = useMemo<SettingSelectOption<string>[]>(() => {
     const opts: SettingSelectOption<string>[] = activeAgents.map((a) => ({
       value: a.agent_id,
       label: a.title || a.agent_id,
       description: shortWorkspaceName(a.cwd),
     }));
-    if (targetAgentId && !opts.some((o) => o.value === targetAgentId)) {
-      opts.unshift({
-        value: targetAgentId,
-        label: targetAgentId,
-        description: "Not currently active",
-      });
+    if (form.targetAgentId && !opts.some((o) => o.value === form.targetAgentId)) {
+      opts.unshift({ value: form.targetAgentId, label: form.targetAgentId, description: "Not currently active" });
     }
     return opts;
-  }, [activeAgents, targetAgentId]);
+  }, [activeAgents, form.targetAgentId]);
 
   const openCreateDialog = useCallback(() => {
     setEditingTrigger(null);
-    setName("");
-    setSource("github");
-    setEventFiltersText(DEFAULT_EVENT_FILTERS.github);
-    setSecret("");
-    setKeepExistingSecret(false);
-    setEnabled(true);
-    setTargetKind(hostProjects.length > 0 ? "spawn_workspace_agent" : "existing_agent");
-    setTargetAgentId(activeAgents[0]?.agent_id ?? "");
-    setTargetCwd(hostProjects[0]?.path ?? (defaultCwd !== "~" ? defaultCwd : ""));
-    setTargetProvider(defaultProvider);
-    setTargetModel("");
-    setTargetMode(defaultSimpleMode);
-    setPromptTemplate(DEFAULT_PROMPT_TEMPLATES.github);
-    setPollEnabled(false);
-    setPollRepo("");
-    setPollIntervalSecs("120");
-    setPollWatchPrs(true);
-    setPollWatchIssues(false);
-    setPollWatchCi(false);
-    setGithubToken("");
-    setKeepExistingToken(false);
+    setForm(emptyTriggerDraft(hostProjects, activeAgents, defaultCwd, defaultProvider, defaultSimpleMode));
     setDialogOpen(true);
   }, [activeAgents, defaultCwd, defaultProvider, defaultSimpleMode, hostProjects]);
 
   const openEditDialog = useCallback(
     (trigger: EventTriggerRecord) => {
+      const base = emptyTriggerDraft(hostProjects, activeAgents, defaultCwd, defaultProvider, defaultSimpleMode);
+      const t = trigger.target;
+      const gp = trigger.github_poll;
       setEditingTrigger(trigger);
-      setName(trigger.name);
-      setSource(trigger.source);
-      setEventFiltersText(trigger.event_filters.join(", "));
-      setSecret("");
-      setKeepExistingSecret(trigger.has_secret);
-      setEnabled(trigger.enabled);
-      if (trigger.target.type === "existing_agent") {
-        setTargetKind("existing_agent");
-        setTargetAgentId(trigger.target.agent_id);
-        setTargetCwd(hostProjects[0]?.path ?? "");
-        setTargetProvider(defaultProvider);
-        setTargetModel("");
-        setTargetMode(defaultSimpleMode);
-      } else {
-        setTargetKind("spawn_workspace_agent");
-        setTargetAgentId(activeAgents[0]?.agent_id ?? "");
-        setTargetCwd(trigger.target.cwd);
-        setTargetProvider(trigger.target.provider);
-        setTargetModel(trigger.target.model ?? "");
-        setTargetMode(normalizeSimpleMode(trigger.target.mode));
-      }
-      setPromptTemplate(trigger.prompt_template);
-      if (trigger.github_poll) {
-        setPollEnabled(true);
-        setPollRepo(trigger.github_poll.repo);
-        setPollIntervalSecs(String(trigger.github_poll.poll_interval_secs));
-        setPollWatchPrs(trigger.github_poll.watch_prs);
-        setPollWatchIssues(trigger.github_poll.watch_issues);
-        setPollWatchCi(trigger.github_poll.watch_ci_failures);
-        setGithubToken("");
-        setKeepExistingToken(trigger.github_poll.has_token);
-      } else {
-        setPollEnabled(false);
-        setPollRepo("");
-        setPollIntervalSecs("120");
-        setPollWatchPrs(true);
-        setPollWatchIssues(false);
-        setPollWatchCi(false);
-        setGithubToken("");
-        setKeepExistingToken(false);
-      }
+      setForm({
+        ...base,
+        name: trigger.name,
+        source: trigger.source,
+        eventFiltersText: trigger.event_filters.join(", "),
+        keepExistingSecret: trigger.has_secret,
+        enabled: trigger.enabled,
+        ...(t.type === "existing_agent"
+          ? { targetKind: "existing_agent" as const, targetAgentId: t.agent_id }
+          : {
+              targetKind: "spawn_workspace_agent" as const,
+              targetCwd: t.cwd,
+              targetProvider: t.provider,
+              targetModel: t.model ?? "",
+              targetMode: typeof t.mode === "string" ? t.mode : "accept_edits",
+            }),
+        promptTemplate: trigger.prompt_template,
+        pollEnabled: Boolean(gp),
+        pollRepo: gp?.repo ?? "",
+        pollIntervalSecs: gp ? String(gp.poll_interval_secs) : "120",
+        pollWatchPrs: gp?.watch_prs ?? true,
+        pollWatchIssues: gp?.watch_issues ?? false,
+        pollWatchCi: gp?.watch_ci_failures ?? false,
+        keepExistingToken: Boolean(gp?.has_token),
+      });
       setDialogOpen(true);
     },
-    [activeAgents, defaultProvider, hostProjects],
+    [activeAgents, defaultCwd, defaultProvider, defaultSimpleMode, hostProjects],
   );
 
   const handleSourceChange = useCallback(
     (next: TriggerSourceKind) => {
-      if (!editingTrigger) {
-        if (promptTemplate.trim() === DEFAULT_PROMPT_TEMPLATES[source].trim()) {
-          setPromptTemplate(DEFAULT_PROMPT_TEMPLATES[next]);
-        }
-        if (eventFiltersText.trim() === DEFAULT_EVENT_FILTERS[source].trim()) {
-          setEventFiltersText(DEFAULT_EVENT_FILTERS[next]);
-        }
-      }
-      setSource(next);
+      setForm((prev) => ({
+        ...prev,
+        source: next,
+        promptTemplate:
+          !editingTrigger && prev.promptTemplate.trim() === SOURCE_META[prev.source].defaultPrompt.trim()
+            ? SOURCE_META[next].defaultPrompt
+            : prev.promptTemplate,
+        eventFiltersText:
+          !editingTrigger && prev.eventFiltersText.trim() === SOURCE_META[prev.source].defaultFilter.trim()
+            ? SOURCE_META[next].defaultFilter
+            : prev.eventFiltersText,
+      }));
     },
-    [editingTrigger, eventFiltersText, promptTemplate, source],
+    [editingTrigger],
   );
 
   const copyWebhookUrl = useCallback(
     async (trigger: EventTriggerRecord) => {
       const fullUrl = `${baseWebhookUrl.replace(/\/+$/, "")}${trigger.webhook_path}`;
-      try {
-        await navigator.clipboard.writeText(fullUrl);
-        setCopiedId(trigger.trigger_id);
-        orbitActions.showToast("Webhook URL copied");
-        window.setTimeout(() => {
-          setCopiedId((cur) => (cur === trigger.trigger_id ? null : cur));
-        }, 1500);
-      } catch {
-        orbitActions.showToast("Failed to copy webhook URL");
-      }
+      const ok = await copyUrlWithFeedback(fullUrl, trigger.trigger_id);
+      orbitActions.showToast(ok ? "Webhook URL copied" : "Failed to copy webhook URL");
     },
-    [baseWebhookUrl],
+    [baseWebhookUrl, copyUrlWithFeedback],
   );
 
   const handleToggleEnabled = useCallback(
@@ -498,15 +377,8 @@ export const EventTriggersSection = memo(function EventTriggersSection({
       setTestingId(trigger.trigger_id);
       try {
         const sample = buildSampleTestEvent(trigger);
-        await orbitActions.testEventTrigger(
-          reqHostId,
-          trigger.trigger_id,
-          sample.eventType,
-          sample.payload,
-        );
-        if (hostIdRef.current === reqHostId) {
-          setDeliveriesOpen(true);
-        }
+        await orbitActions.testEventTrigger(reqHostId, trigger.trigger_id, sample.eventType, sample.payload);
+        if (hostIdRef.current === reqHostId) setDeliveriesOpen(true);
       } catch {
         // Error toast already surfaced by orbitActions.testEventTrigger
       } finally {
@@ -531,66 +403,45 @@ export const EventTriggersSection = memo(function EventTriggersSection({
 
   const handleSubmit = useCallback(async () => {
     if (!hostId || saving) return;
-    const cleanName = name.trim();
-    if (!cleanName) {
-      orbitActions.showToast("Enter a trigger name");
-      return;
-    }
-    const cleanPrompt = promptTemplate.trim();
-    if (!cleanPrompt) {
-      orbitActions.showToast("Enter a prompt template");
-      return;
-    }
+    const cleanName = form.name.trim();
+    const cleanPrompt = form.promptTemplate.trim();
+    if (!cleanName) return orbitActions.showToast("Enter a trigger name");
+    if (!cleanPrompt) return orbitActions.showToast("Enter a prompt template");
 
-    const isGithubPollActive = source === "github" && pollEnabled;
-    const hasEffectiveSecret = Boolean(secret.trim() || keepExistingSecret);
-    if (!isGithubPollActive && !hasEffectiveSecret) {
-      orbitActions.showToast("Enter a signing secret to authenticate inbound webhooks");
-      return;
+    const isGithubPollActive = form.source === "github" && form.pollEnabled;
+    if (!isGithubPollActive && !form.secret.trim() && !form.keepExistingSecret) {
+      return orbitActions.showToast("Enter a signing secret to authenticate inbound webhooks");
     }
 
     let target: TriggerDispatchTarget;
-    if (targetKind === "existing_agent") {
-      if (!targetAgentId) {
-        orbitActions.showToast("Select a target agent");
-        return;
-      }
-      target = { type: "existing_agent", agent_id: targetAgentId };
+    if (form.targetKind === "existing_agent") {
+      if (!form.targetAgentId) return orbitActions.showToast("Select a target agent");
+      target = { type: "existing_agent", agent_id: form.targetAgentId };
     } else {
-      const cleanCwd = targetCwd.trim();
-      if (!cleanCwd || cleanCwd === "~") {
-        orbitActions.showToast("Select a registered project workspace");
-        return;
-      }
+      const cleanCwd = form.targetCwd.trim();
+      if (!cleanCwd || cleanCwd === "~") return orbitActions.showToast("Select a registered project workspace");
       target = {
         type: "spawn_workspace_agent",
         cwd: cleanCwd,
-        provider: targetProvider,
-        model: targetModel.trim() || null,
-        mode: targetMode,
+        provider: form.targetProvider,
+        model: form.targetModel.trim() || null,
+        mode: form.targetMode,
       };
     }
 
-    const parsedFilters = eventFiltersText
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-
     let githubPollPayload: UpsertEventTriggerRequest["github_poll"] = null;
     if (isGithubPollActive) {
-      const cleanRepo = pollRepo.trim();
+      const cleanRepo = form.pollRepo.trim();
       if (!cleanRepo || !cleanRepo.includes("/")) {
-        orbitActions.showToast("Enter GitHub repository as owner/repo");
-        return;
+        return orbitActions.showToast("Enter GitHub repository as owner/repo");
       }
-      const interval = Math.max(30, Math.min(3600, Math.floor(Number(pollIntervalSecs) || 120)));
       githubPollPayload = {
         repo: cleanRepo,
-        poll_interval_secs: interval,
-        watch_prs: pollWatchPrs,
-        watch_issues: pollWatchIssues,
-        watch_ci_failures: pollWatchCi,
-        has_token: Boolean(githubToken.trim() || keepExistingToken),
+        poll_interval_secs: Math.max(30, Math.min(3600, Math.floor(Number(form.pollIntervalSecs) || 120))),
+        watch_prs: form.pollWatchPrs,
+        watch_issues: form.pollWatchIssues,
+        watch_ci_failures: form.pollWatchCi,
+        has_token: Boolean(form.githubToken.trim() || form.keepExistingToken),
       };
     }
 
@@ -598,16 +449,16 @@ export const EventTriggersSection = memo(function EventTriggersSection({
       host_id: hostId,
       trigger_id: editingTrigger?.trigger_id ?? null,
       name: cleanName,
-      source,
-      event_filters: parsedFilters,
+      source: form.source,
+      event_filters: splitCommaList(form.eventFiltersText),
       prompt_template: cleanPrompt,
       target,
-      secret: secret.trim() ? secret.trim() : null,
-      keep_existing_secret: !secret.trim() && keepExistingSecret,
+      secret: form.secret.trim() || null,
+      keep_existing_secret: !form.secret.trim() && form.keepExistingSecret,
       github_poll: githubPollPayload,
-      github_token: isGithubPollActive && githubToken.trim() ? githubToken.trim() : null,
-      keep_existing_token: isGithubPollActive && !githubToken.trim() && keepExistingToken,
-      enabled,
+      github_token: isGithubPollActive && form.githubToken.trim() ? form.githubToken.trim() : null,
+      keep_existing_token: isGithubPollActive && !form.githubToken.trim() && form.keepExistingToken,
+      enabled: form.enabled,
     };
 
     setSaving(true);
@@ -620,82 +471,41 @@ export const EventTriggersSection = memo(function EventTriggersSection({
     } finally {
       setSaving(false);
     }
-  }, [
-    editingTrigger,
-    enabled,
-    eventFiltersText,
-    githubToken,
-    hostId,
-    keepExistingSecret,
-    keepExistingToken,
-    name,
-    pollEnabled,
-    pollIntervalSecs,
-    pollRepo,
-    pollWatchCi,
-    pollWatchIssues,
-    pollWatchPrs,
-    promptTemplate,
-    saving,
-    secret,
-    source,
-    targetAgentId,
-    targetCwd,
-    targetKind,
-    targetMode,
-    targetModel,
-    targetProvider,
-  ]);
+  }, [editingTrigger, form, hostId, saving]);
 
-  const activeTriggerCount = useMemo(
-    () => triggers.filter((t) => t.enabled).length,
-    [triggers],
-  );
+  const activeTriggerCount = useMemo(() => triggers.filter((t) => t.enabled).length, [triggers]);
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2 px-0.5">
-        <div className="text-muted-foreground/80 flex items-center gap-1.5 text-[11.5px] font-medium">
-          <span>Event Triggers</span>
-          {triggers.length > 0 && (
-            <span className="text-muted-foreground/60 tabular-nums">
-              {activeTriggerCount}/{triggers.length} active
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-1.5">
-          {hostId && (
-            <SimpleTooltip label="Refresh triggers">
-              <button
-                type="button"
-                aria-label="Refresh triggers"
+    <div className="flex flex-col gap-2">
+      <AutomationSection
+        title="Event Triggers"
+        count={triggers.length > 0 ? `${activeTriggerCount}/${triggers.length} active` : undefined}
+        empty={triggers.length === 0}
+        emptyMessage="No external event triggers yet. Connect GitHub, Slack, Linear, or generic webhooks to dispatch agents automatically."
+        actions={
+          <div className="flex items-center gap-1.5">
+            {hostId && (
+              <RowIconAction
+                label="Refresh triggers"
                 disabled={loading}
                 onClick={() => void orbitActions.loadEventTriggers(hostId)}
-                className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:opacity-40"
               >
                 <RefreshCw className={cn("size-3.5 stroke-[1.75]", loading && "animate-spin")} />
-              </button>
-            </SimpleTooltip>
-          )}
-          <button
-            type="button"
-            disabled={!hostId}
-            onClick={openCreateDialog}
-            className="border-border/80 bg-elevated/50 hover:bg-accent text-foreground/85 inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[7px] border px-2 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Plus className="size-3 stroke-[2]" />
-            <span>New Trigger</span>
-          </button>
-        </div>
-      </div>
-
-      {triggers.length === 0 ? (
-        <div className="border-border/65 text-muted-foreground/75 rounded-xl border border-dashed px-4 py-3 text-[12px]">
-          No external event triggers yet. Connect GitHub, Slack, Linear, or generic webhooks to
-          dispatch agents automatically.
-        </div>
-      ) : (
-        <div className="border-border/80 bg-elevated/35 divide-border/70 divide-y overflow-hidden rounded-xl border">
+              </RowIconAction>
+            )}
+            <button
+              type="button"
+              disabled={!hostId}
+              onClick={openCreateDialog}
+              className="border-border/80 bg-elevated/50 hover:bg-accent text-foreground/85 inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[7px] border px-2 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Plus className="size-3 stroke-[2]" />
+              <span>New Trigger</span>
+            </button>
+          </div>
+        }
+      >
+        <div className={AUTOMATION_CARD_CLASS}>
           {triggers.map((trigger) => {
             const fullUrl = `${baseWebhookUrl.replace(/\/+$/, "")}${trigger.webhook_path}`;
             const isConfirming = confirmDeleteId === trigger.trigger_id;
@@ -704,15 +514,11 @@ export const EventTriggersSection = memo(function EventTriggersSection({
             const target = trigger.target;
             const targetDesc =
               target.type === "existing_agent"
-                ? activeAgents.find((a) => a.agent_id === target.agent_id)?.title ??
-                  target.agent_id
+                ? activeAgents.find((a) => a.agent_id === target.agent_id)?.title ?? target.agent_id
                 : `${shortWorkspaceName(target.cwd)} · ${formatProviderLabel(target.provider)}`;
 
             return (
-              <div
-                key={trigger.trigger_id}
-                className="group flex items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-black/[0.02] dark:hover:bg-white/[0.025]"
-              >
+              <div key={trigger.trigger_id} className={AUTOMATION_ROW_CLASS}>
                 <div className="flex min-w-0 items-start gap-2.5">
                   <Webhook
                     className={cn(
@@ -720,7 +526,7 @@ export const EventTriggersSection = memo(function EventTriggersSection({
                       trigger.enabled ? "text-foreground/75" : "text-muted-foreground/45",
                     )}
                   />
-                  <div className="min-w-0 space-y-0.5">
+                  <div className="flex min-w-0 flex-col gap-0.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span
                         className={cn(
@@ -733,10 +539,10 @@ export const EventTriggersSection = memo(function EventTriggersSection({
                       <span
                         className={cn(
                           "shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium",
-                          sourceBadgeClass(trigger.source),
+                          SOURCE_META[trigger.source].badgeClass,
                         )}
                       >
-                        {sourceBadgeLabel(trigger.source)}
+                        {SOURCE_META[trigger.source].label}
                       </span>
                       {trigger.github_poll && (
                         <span
@@ -747,8 +553,7 @@ export const EventTriggersSection = memo(function EventTriggersSection({
                         </span>
                       )}
                       <span className="text-muted-foreground/70 tabular-nums shrink-0 text-[11px]">
-                        {trigger.trigger_count}{" "}
-                        {trigger.trigger_count === 1 ? "delivery" : "deliveries"}
+                        {trigger.trigger_count} {trigger.trigger_count === 1 ? "delivery" : "deliveries"}
                       </span>
                     </div>
 
@@ -760,28 +565,19 @@ export const EventTriggersSection = memo(function EventTriggersSection({
                         className="hover:text-foreground inline-flex max-w-[280px] cursor-pointer items-center gap-1 truncate font-mono text-[11px] transition-colors"
                       >
                         <span className="truncate">{fullUrl}</span>
-                        {isCopied ? (
-                          <Check className="size-3 shrink-0 text-emerald-500" />
-                        ) : (
-                          <Copy className="size-3 shrink-0 opacity-60" />
-                        )}
+                        {isCopied ? <Check className="size-3 shrink-0 text-emerald-500" /> : <Copy className="size-3 shrink-0 opacity-60" />}
                       </button>
                       <span>·</span>
                       <span className="max-w-[200px] truncate">{targetDesc}</span>
+                      <span>·</span>
                       {trigger.has_secret ? (
-                        <>
-                          <span>·</span>
-                          <span className="font-mono text-[10.5px] opacity-75">
-                            HMAC {trigger.masked_secret ?? "••••"}
-                          </span>
-                        </>
+                        <span className="font-mono text-[10.5px] opacity-75">
+                          HMAC {trigger.masked_secret ?? "••••"}
+                        </span>
                       ) : (
-                        <>
-                          <span>·</span>
-                          <span className="text-[10.5px] text-amber-600 dark:text-amber-400">
-                            No secret (polling only)
-                          </span>
-                        </>
+                        <span className="text-[10.5px] text-amber-600 dark:text-amber-400">
+                          No secret (polling only)
+                        </span>
                       )}
                     </div>
                   </div>
@@ -790,22 +586,10 @@ export const EventTriggersSection = memo(function EventTriggersSection({
                 {hostId && (
                   <div className="flex shrink-0 items-center gap-1.5">
                     {isConfirming ? (
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void handleDelete(trigger.trigger_id)}
-                          className="cursor-pointer rounded-md bg-rose-500/12 px-2 py-1 text-[11.5px] font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-400"
-                        >
-                          Delete
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="text-muted-foreground hover:text-foreground cursor-pointer rounded-md px-1.5 py-1 text-[11.5px]"
-                        >
-                          Cancel
-                        </button>
-                      </div>
+                      <InlineDeleteConfirm
+                        onConfirm={() => void handleDelete(trigger.trigger_id)}
+                        onCancel={() => setConfirmDeleteId(null)}
+                      />
                     ) : (
                       <>
                         <SimpleTooltip label="Send sample test event">
@@ -819,35 +603,18 @@ export const EventTriggersSection = memo(function EventTriggersSection({
                             <span>{isTesting ? "Testing…" : "Test"}</span>
                           </button>
                         </SimpleTooltip>
-
                         <ToggleSwitch
                           checked={trigger.enabled}
                           disabled={togglingId === trigger.trigger_id}
                           onChange={(next) => void handleToggleEnabled(trigger, next)}
                           ariaLabel={`Toggle ${trigger.name}`}
                         />
-
-                        <SimpleTooltip label="Edit trigger">
-                          <button
-                            type="button"
-                            aria-label="Edit trigger"
-                            onClick={() => openEditDialog(trigger)}
-                            className="text-muted-foreground/75 hover:text-foreground hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors"
-                          >
-                            <Pencil className="size-3.5 stroke-[1.75]" />
-                          </button>
-                        </SimpleTooltip>
-
-                        <SimpleTooltip label="Delete">
-                          <button
-                            type="button"
-                            aria-label="Delete"
-                            onClick={() => setConfirmDeleteId(trigger.trigger_id)}
-                            className="text-muted-foreground/75 hover:bg-accent inline-flex size-[26px] cursor-pointer items-center justify-center rounded-md transition-colors hover:text-rose-500"
-                          >
-                            <Trash2 className="size-3.5 stroke-[1.75]" />
-                          </button>
-                        </SimpleTooltip>
+                        <RowIconAction label="Edit trigger" onClick={() => openEditDialog(trigger)}>
+                          <Pencil className="size-3.5 stroke-[1.75]" />
+                        </RowIconAction>
+                        <RowIconAction label="Delete" danger onClick={() => setConfirmDeleteId(trigger.trigger_id)}>
+                          <Trash2 className="size-3.5 stroke-[1.75]" />
+                        </RowIconAction>
                       </>
                     )}
                   </div>
@@ -856,7 +623,7 @@ export const EventTriggersSection = memo(function EventTriggersSection({
             );
           })}
         </div>
-      )}
+      </AutomationSection>
 
       {/* Collapsible Recent Deliveries Log */}
       {recentDeliveries.length > 0 && (
@@ -866,57 +633,29 @@ export const EventTriggersSection = memo(function EventTriggersSection({
             onClick={() => setDeliveriesOpen((v) => !v)}
             className="text-muted-foreground/80 hover:text-foreground inline-flex cursor-pointer items-center gap-1 px-0.5 text-[11.5px] font-medium transition-colors"
           >
-            <ChevronRight
-              className={cn(
-                "size-3.5 transition-transform duration-150",
-                deliveriesOpen && "rotate-90",
-              )}
-            />
+            <ChevronRight className={cn("size-3.5 transition-transform duration-150", deliveriesOpen && "rotate-90")} />
             <span>Recent Deliveries</span>
-            <span className="text-muted-foreground/60 tabular-nums">
-              ({recentDeliveries.length})
-            </span>
+            <span className="text-muted-foreground/60 tabular-nums">({recentDeliveries.length})</span>
           </button>
 
           {deliveriesOpen && (
             <div className="border-border/75 bg-elevated/25 divide-border/65 mt-1.5 divide-y overflow-hidden rounded-xl border">
               {recentDeliveries.slice(0, 20).map((d: EventTriggerDelivery) => (
-                <div
-                  key={d.delivery_id}
-                  className="flex items-center justify-between gap-3 px-3.5 py-2 text-[11.5px]"
-                >
+                <div key={d.delivery_id} className="flex items-center justify-between gap-3 px-3.5 py-2 text-[11.5px]">
                   <div className="flex min-w-0 items-center gap-2">
-                    <span
-                      className={cn(
-                        "shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-medium",
-                        deliveryStatusClass(d.status),
-                      )}
-                    >
+                    <span className={cn("shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-medium", deliveryStatusClass(d.status))}>
                       {d.status}
                     </span>
-                    <span className="text-muted-foreground/80 shrink-0">
-                      {sourceBadgeLabel(d.source)}
-                    </span>
-                    <span className="text-foreground/90 shrink-0 font-mono text-[11px]">
-                      {d.event_type}
-                    </span>
+                    <span className="text-muted-foreground/80 shrink-0">{SOURCE_META[d.source].label}</span>
+                    <span className="text-foreground/90 shrink-0 font-mono text-[11px]">{d.event_type}</span>
                     <span className="text-muted-foreground truncate">{d.summary}</span>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
                     <span className="text-muted-foreground/65 tabular-nums text-[11px]">
-                      {formatRelativeTime(d.received_at_ms)}
+                      {formatRelativeTime(d.received_at_ms, locale)}
                     </span>
                     {hostId && d.dispatched_agent_id && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          orbitActions.selectAgent(hostId, d.dispatched_agent_id!)
-                        }
-                        className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-0.5 font-medium transition-colors"
-                      >
-                        <span>Open</span>
-                        <ArrowUpRight className="size-3" />
-                      </button>
+                      <OpenAgentButton hostId={hostId} agentId={d.dispatched_agent_id} compact />
                     )}
                   </div>
                 </div>
@@ -927,337 +666,247 @@ export const EventTriggersSection = memo(function EventTriggersSection({
       )}
 
       {/* Create / Edit Trigger Dialog */}
-      <Dialog
+      <AutomationFormDialog
         open={dialogOpen}
-        onOpenChange={(nextOpen) => {
-          if (!saving) setDialogOpen(nextOpen);
-        }}
+        onOpenChange={setDialogOpen}
+        title={editingTrigger ? "Edit event trigger" : "New event trigger"}
+        description="Dispatch an agent from verified webhooks or GitHub PR polling."
+        maxWidthClass="max-w-[500px]"
+        scrollable
+        saving={saving}
+        submitLabel={saving ? "Saving…" : editingTrigger ? "Save changes" : "Create trigger"}
+        onSubmit={() => void handleSubmit()}
       >
-        <DialogContent
-          closeDisabled={saving}
-          onKeyDown={(e) => {
-            if (e.key === "Escape" && (e.nativeEvent.isComposing || e.keyCode === 229)) {
-              e.stopPropagation();
-            }
-          }}
-          className="max-w-[500px] gap-0 p-0"
-        >
-          <DialogHeader className="px-5 pt-5 pb-3">
-            <DialogTitle className="text-[15px]">
-              {editingTrigger ? "Edit event trigger" : "New event trigger"}
-            </DialogTitle>
-            <DialogDescription className="text-[12px]">
-              Dispatch an agent from verified webhooks or GitHub PR polling.
-            </DialogDescription>
-          </DialogHeader>
+        <FieldGroup>
+          <div className="grid grid-cols-2 gap-3">
+            <SettingTextField
+              id="trigger-name"
+              label="Name"
+              value={form.name}
+              onChange={(name) => patchForm({ name })}
+              placeholder="PR Auto-Review"
+              inputClassName="h-[34px] px-3"
+            />
+            <SettingSelectField
+              label="Source"
+              value={form.source}
+              onChange={handleSourceChange}
+              options={SOURCE_OPTIONS}
+            />
+          </div>
 
-          <ScrollArea viewportClassName="max-h-[min(72vh,580px)] px-5 pb-4">
-            <FieldGroup>
-              <div className="grid grid-cols-2 gap-3">
-                <Field>
-                  <FieldLabel htmlFor="trigger-name">Name</FieldLabel>
-                  <Input
-                    id="trigger-name"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="PR Auto-Review"
-                    className="h-[34px] px-3"
-                  />
-                </Field>
+          <SettingTextField
+            id="trigger-event-filters"
+            label={<>Event filters <span className="font-normal opacity-70">(comma-separated, blank = all)</span></>}
+            value={form.eventFiltersText}
+            onChange={(eventFiltersText) => patchForm({ eventFiltersText })}
+            placeholder="pull_request.opened, issues.*"
+            mono
+            inputClassName="h-[34px] px-3"
+          />
 
-                <Field>
-                  <FieldLabel>Source</FieldLabel>
-                  <SettingSelect
-                    value={source}
-                    onChange={handleSourceChange}
-                    options={SOURCE_OPTIONS}
-                  />
-                </Field>
+          <Field>
+            <div className="flex items-center justify-between gap-2">
+              <FieldLabel htmlFor="trigger-secret">
+                Signing secret{" "}
+                <span className="font-normal opacity-70">
+                  {form.keepExistingSecret
+                    ? "(stored · leave blank to keep ••••)"
+                    : form.source === "github" && form.pollEnabled
+                      ? "(required for inbound webhooks)"
+                      : "(required · HMAC-SHA256 / Bearer)"}
+                </span>
+              </FieldLabel>
+              {editingTrigger?.has_secret && form.keepExistingSecret && !form.secret.trim() && (
+                <button
+                  type="button"
+                  onClick={() => patchForm({ keepExistingSecret: false })}
+                  className="text-muted-foreground hover:text-rose-500 cursor-pointer text-[11px] font-medium transition-colors"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <Input
+              id="trigger-secret"
+              type="password"
+              value={form.secret}
+              onChange={(e) => {
+                const secret = e.target.value;
+                patchForm({
+                  secret,
+                  keepExistingSecret: secret.trim() ? false : Boolean(editingTrigger?.has_secret),
+                });
+              }}
+              placeholder={form.keepExistingSecret ? "••••" : "whsec_..."}
+              className="h-[34px] px-3 font-mono text-[12px]"
+            />
+          </Field>
+
+          {form.source === "github" && (
+            <div className="border-border/75 bg-elevated/35 flex flex-col gap-3 rounded-xl border p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-foreground text-[12px] font-medium">GitHub PR polling fallback</div>
+                  <div className="text-muted-foreground text-[11px]">
+                    Poll GitHub REST API with ETag when webhooks cannot reach this host.
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={form.pollEnabled}
+                  onChange={(pollEnabled) => patchForm({ pollEnabled })}
+                  ariaLabel="Enable GitHub polling fallback"
+                />
               </div>
 
-              <Field>
-                <FieldLabel htmlFor="trigger-event-filters">
-                  Event filters{" "}
-                  <span className="font-normal opacity-70">(comma-separated, blank = all)</span>
-                </FieldLabel>
-                <Input
-                  id="trigger-event-filters"
-                  value={eventFiltersText}
-                  onChange={(e) => setEventFiltersText(e.target.value)}
-                  placeholder="pull_request.opened, issues.*"
-                  className="h-[34px] px-3 font-mono text-[12px]"
-                />
-              </Field>
-
-              <Field>
-                <div className="flex items-center justify-between gap-2">
-                  <FieldLabel htmlFor="trigger-secret">
-                    Signing secret{" "}
-                    <span className="font-normal opacity-70">
-                      {keepExistingSecret
-                        ? "(stored · leave blank to keep ••••)"
-                        : source === "github" && pollEnabled
-                          ? "(required for inbound webhooks)"
-                          : "(required · HMAC-SHA256 / Bearer)"}
-                    </span>
-                  </FieldLabel>
-                  {editingTrigger?.has_secret && keepExistingSecret && !secret.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => setKeepExistingSecret(false)}
-                      className="text-muted-foreground hover:text-rose-500 cursor-pointer text-[11px] font-medium transition-colors"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                <Input
-                  id="trigger-secret"
-                  type="password"
-                  value={secret}
-                  onChange={(e) => {
-                    const nextVal = e.target.value;
-                    setSecret(nextVal);
-                    if (nextVal.trim()) {
-                      setKeepExistingSecret(false);
-                    } else if (editingTrigger?.has_secret) {
-                      setKeepExistingSecret(true);
-                    }
-                  }}
-                  placeholder={keepExistingSecret ? "••••" : "whsec_..."}
-                  className="h-[34px] px-3 font-mono text-[12px]"
-                />
-              </Field>
-
-              {/* Optional GitHub PR Polling Fallback */}
-              {source === "github" && (
-                <div className="border-border/75 bg-elevated/35 space-y-3 rounded-xl border p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="text-foreground text-[12px] font-medium">
-                        GitHub PR polling fallback
-                      </div>
-                      <div className="text-muted-foreground text-[11px]">
-                        Poll GitHub REST API with ETag when webhooks cannot reach this host.
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={pollEnabled}
-                      onChange={setPollEnabled}
-                      ariaLabel="Enable GitHub polling fallback"
+              {form.pollEnabled && (
+                <FieldGroup className="gap-2.5 pt-1">
+                  <div className="grid grid-cols-[1fr_110px] gap-2.5">
+                    <SettingTextField
+                      id="trigger-poll-repo"
+                      label="Repository"
+                      value={form.pollRepo}
+                      onChange={(pollRepo) => patchForm({ pollRepo })}
+                      placeholder="owner/repo"
+                      mono
+                    />
+                    <SettingTextField
+                      id="trigger-poll-interval"
+                      label="Interval (s)"
+                      type="number"
+                      value={form.pollIntervalSecs}
+                      onChange={(pollIntervalSecs) => patchForm({ pollIntervalSecs })}
+                      mono
                     />
                   </div>
 
-                  {pollEnabled && (
-                    <FieldGroup className="gap-2.5 pt-1">
-                      <div className="grid grid-cols-[1fr_110px] gap-2.5">
-                        <Field>
-                          <FieldLabel htmlFor="trigger-poll-repo" className="text-[11.5px]">
-                            Repository
-                          </FieldLabel>
-                          <Input
-                            id="trigger-poll-repo"
-                            value={pollRepo}
-                            onChange={(e) => setPollRepo(e.target.value)}
-                            placeholder="owner/repo"
-                            className="font-mono text-[12px]"
-                          />
-                        </Field>
-                        <Field>
-                          <FieldLabel htmlFor="trigger-poll-interval" className="text-[11.5px]">
-                            Interval (s)
-                          </FieldLabel>
-                          <Input
-                            id="trigger-poll-interval"
-                            type="number"
-                            min={30}
-                            max={3600}
-                            value={pollIntervalSecs}
-                            onChange={(e) => setPollIntervalSecs(e.target.value)}
-                            className="font-mono text-[12px]"
-                          />
-                        </Field>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-3.5 text-[11.5px]">
-                        <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
-                          <Checkbox
-                            size="sm"
-                            checked={pollWatchPrs}
-                            onCheckedChange={setPollWatchPrs}
-                          />
-                          <span>Pull requests</span>
-                        </label>
-                        <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
-                          <Checkbox
-                            size="sm"
-                            checked={pollWatchIssues}
-                            onCheckedChange={setPollWatchIssues}
-                          />
-                          <span>Issues</span>
-                        </label>
-                        <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
-                          <Checkbox
-                            size="sm"
-                            checked={pollWatchCi}
-                            onCheckedChange={setPollWatchCi}
-                          />
-                          <span>CI failures</span>
-                        </label>
-                      </div>
-
-                      <Field>
-                        <div className="flex items-center justify-between gap-2">
-                          <FieldLabel htmlFor="trigger-github-token" className="text-[11.5px]">
-                            GitHub token{" "}
-                            <span className="font-normal opacity-70">
-                              {keepExistingToken
-                                ? "(stored · leave blank to keep)"
-                                : "(optional · required for private repos)"}
-                            </span>
-                          </FieldLabel>
-                          {editingTrigger?.github_poll?.has_token &&
-                            keepExistingToken &&
-                            !githubToken.trim() && (
-                              <button
-                                type="button"
-                                onClick={() => setKeepExistingToken(false)}
-                                className="text-muted-foreground hover:text-rose-500 cursor-pointer text-[11px] font-medium transition-colors"
-                              >
-                                Clear
-                              </button>
-                            )}
-                        </div>
-                        <Input
-                          id="trigger-github-token"
-                          type="password"
-                          value={githubToken}
-                          onChange={(e) => {
-                            const nextVal = e.target.value;
-                            setGithubToken(nextVal);
-                            if (nextVal.trim()) {
-                              setKeepExistingToken(false);
-                            } else if (editingTrigger?.github_poll?.has_token) {
-                              setKeepExistingToken(true);
-                            }
-                          }}
-                          placeholder={keepExistingToken ? "••••" : "ghp_..."}
-                          className="font-mono text-[12px]"
+                  <div className="flex flex-wrap items-center gap-3.5 text-[11.5px]">
+                    {(
+                      [
+                        { key: "pollWatchPrs", label: "Pull requests" },
+                        { key: "pollWatchIssues", label: "Issues" },
+                        { key: "pollWatchCi", label: "CI failures" },
+                      ] as const
+                    ).map((item) => (
+                      <label key={item.key} className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                        <Checkbox
+                          size="sm"
+                          checked={form[item.key]}
+                          onCheckedChange={(checked) => patchForm({ [item.key]: checked })}
                         />
-                      </Field>
-                    </FieldGroup>
-                  )}
-                </div>
-              )}
-
-              {/* Dispatch Target */}
-              <Field>
-                <FieldLabel>Dispatch target</FieldLabel>
-                <SettingSelect
-                  value={targetKind}
-                  onChange={setTargetKind}
-                  options={TARGET_KIND_OPTIONS}
-                />
-              </Field>
-
-              {targetKind === "existing_agent" ? (
-                <Field>
-                  <FieldLabel>Target agent</FieldLabel>
-                  <SettingSelect
-                    value={targetAgentId}
-                    onChange={setTargetAgentId}
-                    options={agentOptions}
-                    placeholder="Select active agent"
-                  />
-                </Field>
-              ) : (
-                <FieldGroup className="gap-3">
-                  <Field>
-                    <FieldLabel>Project workspace</FieldLabel>
-                    <SettingSelect
-                      value={targetCwd}
-                      onChange={setTargetCwd}
-                      options={projectOptions}
-                      placeholder="Select workspace"
-                    />
-                  </Field>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <Field>
-                      <FieldLabel>Provider</FieldLabel>
-                      <SettingSelect
-                        value={targetProvider}
-                        onChange={setTargetProvider}
-                        options={providerOptions}
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel>Permissions</FieldLabel>
-                      <SettingSelect
-                        value={targetMode}
-                        onChange={setTargetMode}
-                        options={PERMISSION_OPTIONS}
-                      />
-                    </Field>
+                        <span>{item.label}</span>
+                      </label>
+                    ))}
                   </div>
 
                   <Field>
-                    <FieldLabel htmlFor="trigger-target-model">
-                      Model <span className="font-normal opacity-70">(optional)</span>
-                    </FieldLabel>
+                    <div className="flex items-center justify-between gap-2">
+                      <FieldLabel htmlFor="trigger-github-token" className="text-[11.5px]">
+                        GitHub token{" "}
+                        <span className="font-normal opacity-70">
+                          {form.keepExistingToken ? "(stored · leave blank to keep)" : "(optional · required for private repos)"}
+                        </span>
+                      </FieldLabel>
+                      {editingTrigger?.github_poll?.has_token && form.keepExistingToken && !form.githubToken.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => patchForm({ keepExistingToken: false })}
+                          className="text-muted-foreground hover:text-rose-500 cursor-pointer text-[11px] font-medium transition-colors"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
                     <Input
-                      id="trigger-target-model"
-                      value={targetModel}
-                      onChange={(e) => setTargetModel(e.target.value)}
-                      placeholder="Provider default"
-                      className="h-[34px] px-3 font-mono text-[12px]"
+                      id="trigger-github-token"
+                      type="password"
+                      value={form.githubToken}
+                      onChange={(e) => {
+                        const githubToken = e.target.value;
+                        patchForm({
+                          githubToken,
+                          keepExistingToken: githubToken.trim() ? false : Boolean(editingTrigger?.github_poll?.has_token),
+                        });
+                      }}
+                      placeholder={form.keepExistingToken ? "••••" : "ghp_..."}
+                      className="font-mono text-[12px]"
                     />
                   </Field>
                 </FieldGroup>
               )}
+            </div>
+          )}
 
-              <Field>
-                <FieldLabel htmlFor="trigger-prompt-template">Prompt template</FieldLabel>
-                <Textarea
-                  id="trigger-prompt-template"
-                  rows={4}
-                  value={promptTemplate}
-                  onChange={(e) => setPromptTemplate(e.target.value)}
-                  className="resize-none font-mono text-[12px]"
+          <SettingSelectField
+            label="Dispatch target"
+            value={form.targetKind}
+            onChange={(targetKind) => patchForm({ targetKind })}
+            options={TARGET_KIND_OPTIONS}
+          />
+
+          {form.targetKind === "existing_agent" ? (
+            <SettingSelectField
+              label="Target agent"
+              value={form.targetAgentId}
+              onChange={(targetAgentId) => patchForm({ targetAgentId })}
+              options={agentOptions}
+              placeholder="Select active agent"
+            />
+          ) : (
+            <FieldGroup className="gap-3">
+              <SettingSelectField
+                label="Project workspace"
+                value={form.targetCwd}
+                onChange={(targetCwd) => patchForm({ targetCwd })}
+                options={projectOptions}
+                placeholder="Select workspace"
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <SettingSelectField
+                  label="Provider"
+                  value={form.targetProvider}
+                  onChange={(targetProvider) => patchForm({ targetProvider })}
+                  options={providerOptions}
                 />
-                <FieldDescription className="font-mono text-[10.5px]">
-                  Variables: {"{{source}} {{event}} {{title}} {{body}} {{url}} {{actor}} {{repo}}"}
-                </FieldDescription>
-              </Field>
-
-              <Field orientation="horizontal" className="pt-0.5">
-                <FieldLabel>Enabled</FieldLabel>
-                <ToggleSwitch checked={enabled} onChange={setEnabled} ariaLabel="Trigger enabled" />
-              </Field>
+                <SettingSelectField
+                  label="Permissions"
+                  value={form.targetMode}
+                  onChange={(targetMode) => patchForm({ targetMode })}
+                  options={PERMISSION_OPTIONS}
+                />
+              </div>
+              <SettingTextField
+                id="trigger-target-model"
+                label={<>Model <span className="font-normal opacity-70">(optional)</span></>}
+                value={form.targetModel}
+                onChange={(targetModel) => patchForm({ targetModel })}
+                placeholder="Provider default"
+                mono
+                inputClassName="h-[34px] px-3"
+              />
             </FieldGroup>
-          </ScrollArea>
+          )}
 
-          <DialogFooter className="border-border-subtle border-t px-5 py-3">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={saving}
-              onClick={() => setDialogOpen(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={saving}
-              onClick={() => void handleSubmit()}
-            >
-              {saving ? "Saving…" : editingTrigger ? "Save changes" : "Create trigger"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          <SettingTextareaField
+            id="trigger-prompt-template"
+            label="Prompt template"
+            rows={4}
+            value={form.promptTemplate}
+            onChange={(promptTemplate) => patchForm({ promptTemplate })}
+            mono
+            description="Variables: {{source}} {{event}} {{title}} {{body}} {{url}} {{actor}} {{repo}}"
+          />
+
+          <Field orientation="horizontal" className="pt-0.5">
+            <FieldLabel>Enabled</FieldLabel>
+            <ToggleSwitch
+              checked={form.enabled}
+              onChange={(enabled) => patchForm({ enabled })}
+              ariaLabel="Trigger enabled"
+            />
+          </Field>
+        </FieldGroup>
+      </AutomationFormDialog>
     </div>
   );
 });

@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -36,23 +38,16 @@ import {
   Undo2,
   type LucideIcon,
 } from "lucide-react";
-import { DiffFilesViewer } from "@/components/diff-viewer";
 import { InlineDirectiveToken } from "@/components/composer/composer-directive-token";
-import { resolveSemanticFileIcon } from "@/components/composer/mention-menu";
-import { resolveSlashCommandIcon } from "@/components/composer/slash-menu";
 import { MarkdownBlocksView, useClipboardCopy } from "@/components/markdown-blocks";
-import { ImageLightbox, type ImageLightboxItem } from "@/components/viewers/image-lightbox";
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+import type { ImageLightboxItem } from "@/components/viewers/image-lightbox";
+import { resolveSemanticFileIcon } from "@/lib/semantic-file-icon";
+import { resolveSlashCommandIcon } from "@/lib/slash-command-icon";
+
+const LazyImageLightbox = lazy(() =>
+  import("@/components/viewers/image-lightbox").then((m) => ({ default: m.ImageLightbox })),
+);
 import { DiffStat } from "@/components/ui/diff-stat";
-import { OrbitSpinner } from "@/components/ui/orbit-spinner";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog-tabs";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -62,20 +57,12 @@ import {
 } from "@/components/ui/overlays";
 import { extractDirectAgentMessagePresentation } from "@/lib/agent-message-clean";
 import { openOrbitLink, prefetchOrbitLink } from "@/lib/file-links";
-import {
-  cancelHoverPrefetch,
-  scheduleHoverPrefetch,
-  shouldPrefetchOnPointerDown,
-} from "@/lib/file-prefetch";
-import { useI18n } from "@/lib/i18n";
-import { isImeKeyEvent } from "@/lib/ime";
+import { cancelHoverPrefetch, makePrefetchTriggerProps } from "@/lib/file-prefetch";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { detectRichMediaKind } from "@/lib/media-utils";
 import {
-  orbitIpc,
   type AgentCardView,
-  type DiffFileView,
   type PromptBadge,
-  type RewindPreviewView,
   type TimelineItemView,
   type TurnFileDiffSummaryView,
 } from "@/lib/orbit-ipc";
@@ -87,13 +74,12 @@ import {
 } from "@/lib/prompt-image-cache";
 import { stripWorkspacePrefix } from "@/lib/timeline-coalesce";
 import { normalizeDirectiveLabel } from "@/lib/slash-commands";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { personalAgentMatchRank } from "@/state/selectors/personal-agent-selectors";
 import {
   type PromptImagePreviewTarget,
   type PromptSourceMeta,
-  type RewindRequestTarget,
   USER_PROMPT_PREVIEW_MAX_PX,
   type ViewportAnchorHoldFn,
   extractUserPromptPresentation,
@@ -106,45 +92,39 @@ import {
 
 export type { PromptSourceMeta };
 
+const PROMPT_BADGE_ICONS: Partial<Record<PromptBadge["kind"], LucideIcon>> = {
+  skill: Sparkles,
+  command: SquareTerminal,
+  folder: Folder,
+  pr: GitPullRequest,
+  web: Globe,
+  terminal: SquareTerminal,
+  image: FileImage,
+  pdf: FileText,
+  video: Film,
+  audio: Music,
+  quote: Quote,
+  element: Crosshair,
+};
+
+const STAGE_ICON_BTN_CLASS =
+  "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md";
+
+const DELIVERY_LABEL_KEYS: Record<string, MessageKey> = {
+  queued: "stage.deliveryQueued",
+  dropped: "stage.deliveryDropped",
+  failed: "stage.deliveryFailed",
+};
+
 function resolvePromptBadgeIcon(badge: PromptBadge): LucideIcon {
-  switch (badge.kind) {
-    case "slash":
-      return resolveSlashCommandIcon(normalizeDirectiveLabel(badge.label));
-    case "skill":
-      return Sparkles;
-    case "command":
-      return SquareTerminal;
-    case "folder":
-      return Folder;
-    case "pr":
-      return GitPullRequest;
-    case "web":
-      return Globe;
-    case "file":
-      return resolveSemanticFileIcon(badge.label);
-    case "git_diff":
-      return /staged/i.test(badge.label) ? GitCompareArrows : FileDiff;
-    case "terminal":
-      return SquareTerminal;
-    case "image":
-      return FileImage;
-    case "pdf":
-      return FileText;
-    case "video":
-      return Film;
-    case "audio":
-      return Music;
-    case "quote":
-      return Quote;
-    case "element":
-      return Crosshair;
-    case "paste": {
-      const cleanName = badge.label.split("·")[0]?.trim() ?? "";
-      return cleanName.includes(".") ? resolveSemanticFileIcon(cleanName) : FileText;
-    }
-    default:
-      return FileText;
+  if (badge.kind === "slash") return resolveSlashCommandIcon(normalizeDirectiveLabel(badge.label));
+  if (badge.kind === "file") return resolveSemanticFileIcon(badge.label);
+  if (badge.kind === "git_diff") return /staged/i.test(badge.label) ? GitCompareArrows : FileDiff;
+  if (badge.kind === "paste") {
+    const cleanName = badge.label.split("·")[0]?.trim() ?? "";
+    return cleanName.includes(".") ? resolveSemanticFileIcon(cleanName) : FileText;
   }
+  return PROMPT_BADGE_ICONS[badge.kind] ?? FileText;
 }
 
 const PromptImageThumbnail = memo(function PromptImageThumbnail({
@@ -349,14 +329,18 @@ export const PromptImageLightbox = memo(function PromptImageLightbox({
     [onClose],
   );
 
+  if (target === null) return null;
+
   return (
-    <ImageLightbox
-      open={target !== null}
-      items={items}
-      initialIndex={target?.galleryIndex ?? 0}
-      onClose={onClose}
-      onOpenInSidePanel={handleOpenInSidePanel}
-    />
+    <Suspense fallback={null}>
+      <LazyImageLightbox
+        open={true}
+        items={items}
+        initialIndex={target.galleryIndex ?? 0}
+        onClose={onClose}
+        onOpenInSidePanel={handleOpenInSidePanel}
+      />
+    </Suspense>
   );
 });
 
@@ -435,11 +419,8 @@ export const HoverPillTooltip = memo(function HoverPillTooltip({
         timerRef.current = null;
         if (!el.isConnected) return;
         const rect = el.getBoundingClientRect();
-        const prefersReducedMotion =
-          typeof window !== "undefined" &&
-          window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
         setShiftX(0);
-        setEntering(!prefersReducedMotion);
+        setEntering(!prefersReducedMotion());
         setAnchorPos({ x: rect.left + rect.width / 2, y: rect.top - 6 });
       }, delay);
     },
@@ -528,10 +509,7 @@ export const CopyActionButton = memo(function CopyActionButton({
           aria-label={actionLabel}
           onClick={onClick}
           {...handlers}
-          className={cn(
-            "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md",
-            className,
-          )}
+          className={cn(STAGE_ICON_BTN_CLASS, className)}
         >
           <Copy
             className={cn(
@@ -579,10 +557,7 @@ export const UndoActionButton = memo(function UndoActionButton({
           aria-label={label}
           onClick={onClick}
           {...handlers}
-          className={cn(
-            "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md",
-            className,
-          )}
+          className={cn(STAGE_ICON_BTN_CLASS, className)}
         >
           <Undo2 className="size-[13px] stroke-[1.8]" />
         </button>
@@ -620,10 +595,7 @@ export const ForkActionButton = memo(function ForkActionButton({
             aria-label={t("stage.forkFromHere")}
             onClick={() => onFork(false)}
             {...handlers}
-            className={cn(
-              "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md",
-              className,
-            )}
+            className={cn(STAGE_ICON_BTN_CLASS, className)}
           >
             <GitFork className="size-[13px] stroke-[1.8]" />
           </button>
@@ -645,7 +617,7 @@ export const ForkActionButton = memo(function ForkActionButton({
               data-fork-menu-open={menuOpen ? "true" : undefined}
               {...handlers}
               className={cn(
-                "text-muted-foreground hover:text-foreground hover:bg-accent/65 orbit-press relative inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md",
+                STAGE_ICON_BTN_CLASS,
                 menuOpen && "bg-accent/65 text-foreground",
                 className,
               )}
@@ -876,20 +848,9 @@ export const UserPromptBubble = memo(function UserPromptBubble({
         ? item.delivery_status
         : null;
   const visibleDelivery =
-    rawDeliveryStatus === "queued" ||
-    rawDeliveryStatus === "dropped" ||
-    rawDeliveryStatus === "failed"
-      ? rawDeliveryStatus
-      : null;
+    rawDeliveryStatus && rawDeliveryStatus in DELIVERY_LABEL_KEYS ? rawDeliveryStatus : null;
   const isDeliveryFailure = visibleDelivery === "dropped" || visibleDelivery === "failed";
-  const deliveryLabel =
-    visibleDelivery === "queued"
-      ? t("stage.deliveryQueued")
-      : visibleDelivery === "dropped"
-        ? t("stage.deliveryDropped")
-        : visibleDelivery === "failed"
-          ? t("stage.deliveryFailed")
-          : null;
+  const deliveryLabel = visibleDelivery ? t(DELIVERY_LABEL_KEYS[visibleDelivery]) : null;
   const canJumpToSource = Boolean(
     sourceAgentId &&
       resolvedSourceHostId &&
@@ -1142,10 +1103,23 @@ export const UserPromptBubble = memo(function UserPromptBubble({
                     badge.kind === "web" ||
                     mediaKind !== null;
                   const fileTarget = badge.path?.trim() || badge.label;
-                  const isClickableMediaBadge = mediaKind !== null && fileTarget.trim().length > 0;
-                  const isClickableFileBadge =
-                    (badge.kind === "file" || badge.kind === "quote") &&
-                    fileTarget.trim().length > 0;
+                  const hasTarget = fileTarget.trim().length > 0;
+                  const isClickableMediaBadge = mediaKind !== null && hasTarget;
+                  const isClickableFileBadge = (badge.kind === "file" || badge.kind === "quote") && hasTarget;
+                  const baseCls =
+                    "text-ink-secondary inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-recessed px-2 py-0.5 text-[13px] leading-[18px]";
+                  const clickableCls = cn(
+                    baseCls,
+                    "hover:text-foreground cursor-pointer transition-colors hover:border-border-strong hover:bg-accent",
+                  );
+                  const badgeBody = (underline: boolean) => (
+                    <>
+                      <BadgeIcon className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
+                      <span className={cn("leading-normal font-medium", (isMono || underline) && "font-mono", underline && "hover:underline")}>
+                        {badge.label}
+                      </span>
+                    </>
+                  );
                   if (isClickableMediaBadge && mediaKind) {
                     return (
                       <button
@@ -1162,12 +1136,9 @@ export const UserPromptBubble = memo(function UserPromptBubble({
                             cwd: cwd || "~",
                           });
                         }}
-                        className="text-ink-secondary hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-recessed px-2 py-0.5 text-[13px] leading-[18px] transition-colors hover:border-border-strong hover:bg-accent"
+                        className={clickableCls}
                       >
-                        <BadgeIcon className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
-                        <span className="font-mono leading-normal font-medium hover:underline">
-                          {badge.label}
-                        </span>
+                        {badgeBody(true)}
                       </button>
                     );
                   }
@@ -1177,41 +1148,21 @@ export const UserPromptBubble = memo(function UserPromptBubble({
                         key={`${badge.kind}-${badge.label}-${idx}`}
                         type="button"
                         title={t("stage.openTargetInPanel", { target: badge.label })}
-                        onMouseEnter={() =>
-                          scheduleHoverPrefetch(() =>
-                            prefetchOrbitLink(fileTarget, { hostId, cwd, intent: "hover" }),
-                          )
-                        }
-                        onMouseLeave={cancelHoverPrefetch}
-                        onPointerDown={(e) => {
-                          if (shouldPrefetchOnPointerDown(e)) {
-                            cancelHoverPrefetch();
-                            prefetchOrbitLink(fileTarget, { hostId, cwd, intent: "press" });
-                          }
-                        }}
+                        {...makePrefetchTriggerProps((intent) => prefetchOrbitLink(fileTarget, { hostId, cwd, intent }))}
                         onClick={(e) => {
                           e.stopPropagation();
                           cancelHoverPrefetch();
                           openOrbitLink(fileTarget, { hostId, cwd });
                         }}
-                        className="text-ink-secondary hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-recessed px-2 py-0.5 text-[13px] leading-[18px] transition-colors hover:border-border-strong hover:bg-accent"
+                        className={clickableCls}
                       >
-                        <BadgeIcon className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
-                        <span className="font-mono leading-normal font-medium hover:underline">
-                          {badge.label}
-                        </span>
+                        {badgeBody(true)}
                       </button>
                     );
                   }
                   return (
-                    <span
-                      key={`${badge.kind}-${badge.label}-${idx}`}
-                      className="text-ink-secondary inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-recessed px-2 py-0.5 text-[13px] leading-[18px]"
-                    >
-                      <BadgeIcon className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
-                      <span className={cn("leading-normal font-medium", isMono && "font-mono")}>
-                        {badge.label}
-                      </span>
+                    <span key={`${badge.kind}-${badge.label}-${idx}`} className={baseCls}>
+                      {badgeBody(false)}
                     </span>
                   );
                 })}
@@ -1360,369 +1311,6 @@ export const ForkedFromBanner = memo(function ForkedFromBanner({
         </span>
       )}
     </div>
-  );
-});
-
-interface RewindSelectableFile {
-  path: string;
-  displayPath: string;
-  basename: string;
-  status: string;
-  additions: number;
-  deletions: number;
-  hasExternalConflict: boolean;
-  diffFile: DiffFileView | null;
-}
-
-export const RewindTurnDialog = memo(function RewindTurnDialog({
-  hostId,
-  agentId,
-  target,
-  isAgentRunning,
-  submitting,
-  onOpenChange,
-  onConfirm,
-}: {
-  hostId?: string | null;
-  agentId?: string | null;
-  target: RewindRequestTarget | null;
-  isAgentRunning: boolean;
-  submitting: boolean;
-  onOpenChange: (open: boolean) => void;
-  onConfirm: (restoreFiles: boolean, restorePaths?: string[] | null) => void;
-}) {
-  const { t } = useI18n();
-  const [restoreFiles, setRestoreFiles] = useState(true);
-  const [preview, setPreview] = useState<RewindPreviewView | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
-  const [inspectedPath, setInspectedPath] = useState<string | null>(null);
-
-  // Fetch file-level reverse diff preview & external conflict report from daemon on open
-  useEffect(() => {
-    if (!target) {
-      setPreview(null);
-      setPreviewLoading(false);
-      setSelectedPaths(new Set());
-      setInspectedPath(null);
-      return;
-    }
-    const fallbackPaths = target.editedFiles.map((f) => f.displayPath);
-    setRestoreFiles(fallbackPaths.length > 0);
-    setSelectedPaths(new Set(fallbackPaths));
-    setInspectedPath(null);
-
-    if (!hostId || !agentId) return;
-    let cancelled = false;
-    setPreviewLoading(true);
-    setPreview(null);
-
-    void orbitIpc
-      .previewRewindAgent(hostId, agentId, target.seq)
-      .then((res) => {
-        if (cancelled) return;
-        setPreview(res);
-        if (res.files.length > 0) {
-          setRestoreFiles(true);
-          setSelectedPaths(new Set(res.files.map((f) => f.path)));
-        }
-      })
-      .catch(() => {
-        // Older daemon or unsupported checkpoint — keep local editedFiles fallback cleanly
-      })
-      .finally(() => {
-        if (!cancelled) setPreviewLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [hostId, agentId, target]);
-
-  const files = useMemo<RewindSelectableFile[]>(() => {
-    if (preview && preview.files.length > 0) {
-      return preview.files.map((f) => {
-        const norm = f.path.replace(/\\/g, "/");
-        const basename = norm.split("/").pop() || norm;
-        return {
-          path: f.path,
-          displayPath: f.path,
-          basename,
-          status: f.action,
-          additions: f.additions,
-          deletions: f.deletions,
-          hasExternalConflict: f.has_external_conflict,
-          diffFile: f.diff_file ?? null,
-        };
-      });
-    }
-    return (target?.editedFiles ?? []).map((f) => ({
-      path: f.displayPath,
-      displayPath: f.displayPath,
-      basename: f.basename,
-      status: "restore",
-      additions: f.additions,
-      deletions: f.deletions,
-      hasExternalConflict: false,
-      diffFile: null,
-    }));
-  }, [preview, target]);
-
-  const hasFiles = files.length > 0;
-  const externalConflicts = preview?.external_conflicts ?? [];
-  const selectedCount = useMemo(
-    () => files.reduce((acc, f) => acc + (selectedPaths.has(f.path) ? 1 : 0), 0),
-    [files, selectedPaths],
-  );
-  const inspectedFile = useMemo(
-    () => (inspectedPath ? files.find((f) => f.path === inspectedPath) ?? null : null),
-    [files, inspectedPath],
-  );
-
-  const handleToggleMasterRestore = useCallback(
-    (checked: boolean) => {
-      setRestoreFiles(checked);
-      if (checked && selectedPaths.size === 0 && files.length > 0) {
-        setSelectedPaths(new Set(files.map((f) => f.path)));
-      }
-    },
-    [files, selectedPaths.size],
-  );
-
-  const handleToggleFilePath = useCallback((path: string, checked: boolean) => {
-    setSelectedPaths((prev) => {
-      const next = new Set(prev);
-      if (checked) next.add(path);
-      else next.delete(path);
-      setRestoreFiles(next.size > 0);
-      return next;
-    });
-  }, []);
-
-  const triggerConfirm = useCallback(() => {
-    if (!hasFiles || !restoreFiles || selectedCount === 0) {
-      onConfirm(false, null);
-      return;
-    }
-    const restorePaths =
-      selectedCount < files.length
-        ? files.filter((f) => selectedPaths.has(f.path)).map((f) => f.path)
-        : null;
-    onConfirm(true, restorePaths);
-  }, [files, hasFiles, onConfirm, restoreFiles, selectedCount, selectedPaths]);
-
-  useEffect(() => {
-    if (!target || submitting) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeKeyEvent(e)) return;
-      if (e.key !== "Enter" || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-      if (document.activeElement?.closest('button, input, [role="checkbox"]')) return;
-      e.preventDefault();
-      triggerConfirm();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [target, submitting, triggerConfirm]);
-
-  const basenameCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const f of files) {
-      counts.set(f.basename, (counts.get(f.basename) ?? 0) + 1);
-    }
-    return counts;
-  }, [files]);
-
-  return (
-    <Dialog open={target !== null} onOpenChange={(open) => !submitting && onOpenChange(open)}>
-      <DialogContent
-        className={cn(
-          "gap-3.5 p-5 transition-[max-width] duration-150",
-          inspectedFile?.diffFile ? "max-w-[740px]" : "max-w-[500px]",
-        )}
-      >
-        <DialogHeader className="gap-1.5 pr-6">
-          <DialogTitle className="text-[15px] font-semibold">{t("stage.confirmUndo")}</DialogTitle>
-          <DialogDescription className="text-[13px] leading-snug">
-            {target && target.affectedTurnsCount > 1
-              ? t("stage.undoTurns", { count: target.affectedTurnsCount })
-              : t("stage.undoTurn")}
-            {hasFiles && <> {t("stage.undoFiles")}</>}
-          </DialogDescription>
-        </DialogHeader>
-
-        {previewLoading && !hasFiles && (
-          <div className="text-ink-tertiary flex items-center gap-2 py-2 text-[12px]">
-            <OrbitSpinner size={13} />
-            <span>{t("stage.rewindPreviewLoading")}</span>
-          </div>
-        )}
-
-        {externalConflicts.length > 0 && restoreFiles && (
-          <div className="flex items-start gap-2 rounded-lg border border-signal-warning-border bg-signal-warning-bg px-3 py-2 text-[12px] leading-[1.45] text-signal-warning">
-            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-            <span>
-              {t("stage.rewindConflictWarning", { count: externalConflicts.length })}
-            </span>
-          </div>
-        )}
-
-        {hasFiles && (
-          <div className="flex min-w-0 flex-col gap-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <label className="inline-flex cursor-pointer items-center gap-2.5 select-none">
-                <Checkbox
-                  checked={restoreFiles && selectedCount > 0}
-                  onCheckedChange={handleToggleMasterRestore}
-                  disabled={submitting}
-                  aria-label={t("stage.revertFiles")}
-                />
-                <span className="text-foreground text-[13px] font-medium">
-                  {t("stage.revertFiles")}
-                </span>
-              </label>
-              <div className="flex items-center gap-2 text-[11px] text-ink-tertiary tabular-nums">
-                {previewLoading && <OrbitSpinner size={11} />}
-                <span>
-                  {t("stage.rewindSelectedCount", {
-                    selected: restoreFiles ? selectedCount : 0,
-                    total: files.length,
-                  })}
-                </span>
-              </div>
-            </div>
-
-            <div className="relative -mx-5 min-w-0">
-              <div
-                className={cn(
-                  "orbit-native-scroll max-h-[216px] flex flex-col gap-1 overflow-y-auto overscroll-contain px-5 transition-opacity duration-150",
-                  !restoreFiles && "opacity-45",
-                )}
-              >
-                {files.map((file) => {
-                  const FileIcon = resolveSemanticFileIcon(file.displayPath);
-                  const showRelPath = (basenameCounts.get(file.basename) ?? 0) > 1;
-                  const checked = restoreFiles && selectedPaths.has(file.path);
-                  const isInspected = inspectedPath === file.path;
-                  return (
-                    <div
-                      key={file.path}
-                      className={cn(
-                        "flex min-w-0 items-center gap-2 rounded-[6px] px-1.5 py-1 text-[13px] transition-colors",
-                        isInspected ? "bg-accent/80" : "hover:bg-accent/45",
-                      )}
-                    >
-                      <Checkbox
-                        checked={checked}
-                        disabled={submitting}
-                        aria-label={file.displayPath}
-                        onCheckedChange={(val) => handleToggleFilePath(file.path, val)}
-                      />
-                      <button
-                        type="button"
-                        disabled={!file.diffFile}
-                        title={
-                          file.diffFile
-                            ? t("stage.rewindInspectDiffHint", { path: file.displayPath })
-                            : file.displayPath
-                        }
-                        onClick={() =>
-                          setInspectedPath((cur) => (cur === file.path ? null : file.path))
-                        }
-                        className={cn(
-                          "flex min-w-0 flex-1 items-center gap-2 text-left",
-                          file.diffFile ? "cursor-pointer" : "cursor-default",
-                        )}
-                      >
-                        <FileIcon className="text-muted-foreground/85 size-3.5 shrink-0 stroke-[1.75]" />
-                        <span
-                          className={cn(
-                            "text-foreground/90 min-w-0 flex-1 truncate",
-                            !checked && "line-through opacity-60",
-                          )}
-                        >
-                          {showRelPath ? file.displayPath : file.basename}
-                        </span>
-                        {file.hasExternalConflict && (
-                          <span
-                            title={t("stage.rewindFileConflictBadge")}
-                            className="bg-signal-warning-bg text-signal-warning border-signal-warning-border inline-flex shrink-0 items-center gap-0.5 rounded-[5px] border px-1.5 py-0.25 text-[10.5px] font-medium"
-                          >
-                            <AlertTriangle className="size-2.5" />
-                            <span>{t("stage.rewindConflictShort")}</span>
-                          </span>
-                        )}
-                        {(file.additions > 0 || file.deletions > 0) && (
-                          <DiffStat additions={file.additions} deletions={file.deletions} />
-                        )}
-                        {file.diffFile && (
-                          <ChevronRight
-                            className={cn(
-                              "size-3 shrink-0 text-ink-muted transition-transform",
-                              isInspected && "rotate-90 text-ink-primary",
-                            )}
-                          />
-                        )}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-              {files.length > 7 && (
-                <div
-                  className="pointer-events-none absolute inset-x-0 bottom-0 h-7"
-                  style={{
-                    background:
-                      "linear-gradient(to top, var(--surface-elevated) 0%, transparent 100%)",
-                  }}
-                />
-              )}
-            </div>
-
-            {inspectedFile?.diffFile && (
-              <div className="border-border-subtle bg-surface-base max-h-[260px] overflow-auto rounded-lg border p-2">
-                <DiffFilesViewer
-                  files={[inspectedFile.diffFile]}
-                  layout="unified"
-                  virtualized={false}
-                />
-              </div>
-            )}
-          </div>
-        )}
-
-        {isAgentRunning && (
-          <div className="flex items-start gap-2 rounded-lg border border-signal-warning-border bg-signal-warning-bg px-3 py-2 text-[13px] leading-[1.45] text-signal-warning">
-            <span className="flex h-[1lh] shrink-0 items-center">
-              <AlertTriangle className="size-3.5 shrink-0" />
-            </span>
-            <span className="min-w-0 break-words">{t("stage.stopActiveTurn")}</span>
-          </div>
-        )}
-
-        <div className="flex items-center justify-end gap-2 pt-1">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={submitting}
-            onClick={() => onOpenChange(false)}
-          >
-            {t("common.cancel")}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            disabled={submitting}
-            onClick={triggerConfirm}
-            className="gap-1.5"
-          >
-            {submitting && <OrbitSpinner size={13} />}
-            <span>{t("common.confirm")}</span>
-            {!submitting && <span className="text-[11px] opacity-75">↵</span>}
-          </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
   );
 });
 

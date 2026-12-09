@@ -277,16 +277,37 @@ fn expand_include_pattern(pattern: &str, ssh_dir: &Path, home: &Path) -> Vec<Pat
 }
 
 fn wildcard_match(pat: &str, text: &str) -> bool {
-    if pat == "*" {
-        return !text.starts_with('.');
+    // Match POSIX shell globbing semantics for hidden dotfiles when pattern does not explicitly
+    // begin with `.`.
+    if text.starts_with('.') && !pat.starts_with('.') {
+        return false;
     }
-    if let Some(suffix) = pat.strip_prefix('*') {
-        return text.ends_with(suffix);
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(s_idx) = star_idx {
+            pi = s_idx + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
     }
-    if let Some(prefix) = pat.strip_suffix('*') {
-        return text.starts_with(prefix);
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
     }
-    pat == text
+    pi == p.len()
 }
 
 /// Remotely install/update Orbit on an SSH host from `~/.ssh/config` and start `orbit relay up`
@@ -333,6 +354,7 @@ pub fn provision_relay_via_ssh(
             "StrictHostKeyChecking=accept-new",
             "-o",
             "ConnectTimeout=12",
+            "--",
             &entry.alias,
             &remote_cmd,
         ])
@@ -395,5 +417,20 @@ Host=mini
         assert_eq!(hosts[1].alias, "mini");
         assert_eq!(hosts[1].host_name, "198.51.100.7");
         assert_eq!(hosts[1].port, Some(2222));
+    }
+
+    #[test]
+    fn test_wildcard_match_handles_middle_and_multiple_globs() {
+        assert!(wildcard_match("*", "config"));
+        assert!(!wildcard_match("*", ".hidden"));
+        assert!(wildcard_match(".*", ".hidden"));
+        assert!(wildcard_match("a*b", "ab"));
+        assert!(wildcard_match("a*b", "a123b"));
+        assert!(!wildcard_match("a*b", "a123c"));
+        assert!(wildcard_match("prod-*.conf", "prod-us-east.conf"));
+        assert!(!wildcard_match("prod-*.conf", "staging-us-east.conf"));
+        assert!(wildcard_match("host-?.cfg", "host-1.cfg"));
+        assert!(!wildcard_match("host-?.cfg", "host-12.cfg"));
+        assert!(wildcard_match("*a*b*", "xxayybzz"));
     }
 }

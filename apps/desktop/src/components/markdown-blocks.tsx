@@ -1,5 +1,7 @@
 import {
+  Suspense,
   createContext,
+  lazy,
   memo,
   useCallback,
   useContext,
@@ -11,8 +13,11 @@ import {
   type ReactNode,
 } from "react";
 import { ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Play } from "lucide-react";
-import { DiagramBlock } from "@/components/diagram-block";
 import { InlineMathSpan, MathBlockView } from "@/components/math-block";
+
+const LazyDiagramBlock = lazy(() =>
+  import("@/components/diagram-block").then((m) => ({ default: m.DiagramBlock })),
+);
 import { SimpleTooltip } from "@/components/ui/overlays";
 import { resolveTokenColor } from "@/lib/code-highlight";
 import { useI18n } from "@/lib/i18n";
@@ -1013,12 +1018,14 @@ function renderGroupedNodeContent(
             : detectDiagramKind(block.language, block.raw_code);
       if (diagramKind) {
         return (
-          <DiagramBlock
-            kind={diagramKind}
-            block={block}
-            isDark={isDark}
-            isStreamingBlock={isStreamingBlock}
-          />
+          <Suspense fallback={null}>
+            <LazyDiagramBlock
+              kind={diagramKind}
+              block={block}
+              isDark={isDark}
+              isStreamingBlock={isStreamingBlock}
+            />
+          </Suspense>
         );
       }
       return <HighlightedCodeBlock {...block} isDark={isDark} settled={settled} />;

@@ -5,7 +5,7 @@ import {
   SettingDisclosureCard,
   SettingGroup,
   SettingResourceRow,
-  SettingRow,
+  SettingToggleRow,
   ToggleSwitch,
 } from "./settings-primitives";
 import { Badge } from "@/components/ui/badge";
@@ -60,22 +60,18 @@ export function ConnectedHostMesh({ hostId }: { hostId: string }) {
       }
     >
       <SettingCard>
-        <SettingRow
+        <SettingToggleRow
           title={t("settings.meshParticipate")}
           description={t("settings.meshParticipateDesc")}
-        >
-          <ToggleSwitch
-            checked={participates}
-            disabled={busy}
-            ariaLabel={t("settings.meshParticipate")}
-            onChange={(next) =>
-              void update(async () => {
-                await orbitIpc.setHostMeshParticipate(hostId, next);
-                await orbitActions.reloadFleetAndHosts(false);
-              })
-            }
-          />
-        </SettingRow>
+          checked={participates}
+          disabled={busy}
+          onChange={(next) =>
+            void update(async () => {
+              await orbitIpc.setHostMeshParticipate(hostId, next);
+              await orbitActions.reloadFleetAndHosts(false);
+            })
+          }
+        />
         {!participates ? (
           <div className="text-ink-muted px-4 py-3 text-[12px] leading-relaxed">
             {t("settings.meshPausedNotice")}

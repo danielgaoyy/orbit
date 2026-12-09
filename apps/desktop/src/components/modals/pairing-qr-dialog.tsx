@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Check, Copy, QrCode, RefreshCw, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,7 +11,7 @@ import {
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { useI18n } from "@/lib/i18n";
 import { orbitIpc } from "@/lib/orbit-ipc";
-import { cn } from "@/lib/utils";
+import { cn, errorMessage } from "@/lib/utils";
 
 export function PairingQrCard({
   hostId,
@@ -37,47 +37,34 @@ export function PairingQrCard({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  const reqSeqRef = useRef(0);
+
   const loadQr = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const uri = await orbitIpc.exportHostPairingUri(hostId);
       const svg = await orbitIpc.renderQrSvg(uri);
+      if (reqSeqRef.current !== seq) return;
       setPairingUri(uri);
       setSvgMarkup(svg);
     } catch (err) {
+      if (reqSeqRef.current !== seq) return;
       setPairingUri(null);
       setSvgMarkup(null);
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === seq) setLoading(false);
     }
   }, [hostId]);
 
   useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError(null);
-    void (async () => {
-      try {
-        const uri = await orbitIpc.exportHostPairingUri(hostId);
-        const svg = await orbitIpc.renderQrSvg(uri);
-        if (!active) return;
-        setPairingUri(uri);
-        setSvgMarkup(svg);
-      } catch (err) {
-        if (!active) return;
-        setPairingUri(null);
-        setSvgMarkup(null);
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (active) setLoading(false);
-      }
-    })();
+    void loadQr();
     return () => {
-      active = false;
+      reqSeqRef.current += 1;
     };
-  }, [hostId]);
+  }, [loadQr]);
 
   const svgDataUri = useMemo(() => {
     if (!svgMarkup) return null;
@@ -136,6 +123,33 @@ export function PairingQrCard({
     </div>
   );
 
+  const hintAndCopy = (
+    <>
+      <div className="text-ink-muted inline-flex items-center gap-1.5 text-[11px]">
+        <ShieldCheck className="size-[13px] shrink-0 opacity-80" />
+        <span>{t("settings.pairingQrHint")}</span>
+      </div>
+      {pairingUri && (
+        <div className={layout === "inline" ? "flex flex-wrap items-center gap-2" : undefined}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void handleCopyUri()}
+            className="text-[13px]"
+          >
+            {copied ? (
+              <Check className="text-signal-success size-[13px]" />
+            ) : (
+              <Copy className="text-ink-muted size-[13px]" />
+            )}
+            <span>{copied ? t("common.copied") : t("settings.copyUri")}</span>
+          </Button>
+        </div>
+      )}
+    </>
+  );
+
   if (layout === "inline") {
     return (
       <div
@@ -153,28 +167,7 @@ export function PairingQrCard({
               </div>
             )}
           </div>
-          <div className="text-ink-muted inline-flex items-center gap-1.5 text-[11px]">
-            <ShieldCheck className="size-[13px] shrink-0 opacity-80" />
-            <span>{t("settings.pairingQrHint")}</span>
-          </div>
-          {pairingUri && (
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => void handleCopyUri()}
-                className="text-[13px]"
-              >
-                {copied ? (
-                  <Check className="text-signal-success size-[13px]" />
-                ) : (
-                  <Copy className="text-ink-muted size-[13px]" />
-                )}
-                <span>{copied ? t("common.copied") : t("settings.copyUri")}</span>
-              </Button>
-            </div>
-          )}
+          {hintAndCopy}
         </div>
         {qrPad}
       </div>
@@ -184,30 +177,7 @@ export function PairingQrCard({
   return (
     <div className={cn("flex flex-col items-center gap-3.5", className)}>
       {qrPad}
-
-      <div className="flex w-full flex-col items-center gap-2.5 text-center">
-        <div className="text-ink-muted inline-flex items-center gap-1.5 text-[11px]">
-          <ShieldCheck className="size-[13px] shrink-0 opacity-80" />
-          <span>{t("settings.pairingQrHint")}</span>
-        </div>
-
-        {pairingUri && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => void handleCopyUri()}
-            className="text-[13px]"
-          >
-            {copied ? (
-              <Check className="text-signal-success size-[13px]" />
-            ) : (
-              <Copy className="text-ink-muted size-[13px]" />
-            )}
-            <span>{copied ? t("common.copied") : t("settings.copyUri")}</span>
-          </Button>
-        )}
-      </div>
+      <div className="flex w-full flex-col items-center gap-2.5 text-center">{hintAndCopy}</div>
     </div>
   );
 }

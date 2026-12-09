@@ -150,6 +150,94 @@ describe("B3-02: selectSafeBatchPermissions & permitsAllowDecision", () => {
     assert.equal(permitsAllowDecision(["deny"]), false);
     assert.equal(permitsAllowDecision([]), false);
   });
+
+  it("enforces human_only, fail-closed Guardian verdicts, and blocks unassessed shell/destructive gates", () => {
+    const queue: SafeBatchDecisionCandidate[] = [
+      {
+        kind: "permission",
+        targetHostId: "h1",
+        targetAgentId: "a1",
+        requestId: "p_low_safe",
+        allowedDecisions: ["allow", "deny"],
+        guardianAssessment: makeAssessment("low"),
+        detail: { kind: "file_edit", path: "src/app.ts", unified_diff: null },
+      },
+      {
+        kind: "permission",
+        targetHostId: "h1",
+        targetAgentId: "a1",
+        requestId: "p_human_only",
+        allowedDecisions: ["allow", "deny"],
+        guardianAssessment: makeAssessment("low"),
+        humanOnly: true,
+      },
+      {
+        kind: "permission",
+        targetHostId: "h1",
+        targetAgentId: "a1",
+        requestId: "p_batch_ineligible",
+        allowedDecisions: ["allow", "deny"],
+        guardianAssessment: makeAssessment("low"),
+        batchEligible: false,
+      },
+      {
+        kind: "permission",
+        targetHostId: "h1",
+        targetAgentId: "a1",
+        requestId: "p_fail_closed_tier",
+        allowedDecisions: ["allow", "deny"],
+        guardianAssessment: {
+          ...makeAssessment("medium"),
+          classifier_tier: "fail_closed",
+        },
+      },
+      {
+        kind: "permission",
+        targetHostId: "h1",
+        targetAgentId: "a1",
+        requestId: "p_llm_timeout_signal",
+        allowedDecisions: ["allow", "deny"],
+        guardianAssessment: {
+          ...makeAssessment("medium"),
+          signals: ["llm_timeout"],
+        },
+      },
+      {
+        kind: "permission",
+        targetHostId: "h1",
+        targetAgentId: "a1",
+        requestId: "p_unassessed_shell",
+        allowedDecisions: ["allow", "deny"],
+        guardianAssessment: null,
+        detail: {
+          kind: "shell",
+          command: "rm -rf /tmp/build",
+          cwd: null,
+          exit_code: null,
+          output_preview: null,
+        },
+      },
+      {
+        kind: "permission",
+        targetHostId: "h1",
+        targetAgentId: "a1",
+        requestId: "p_unassessed_destructive_other",
+        allowedDecisions: ["allow", "deny"],
+        guardianAssessment: null,
+        detail: {
+          kind: "generic",
+          tool_name: "bash_exec",
+          arguments_json: '{"cmd":"rm -rf /tmp/x"}',
+        },
+      },
+    ];
+
+    const eligible = selectSafeBatchPermissions(queue);
+    assert.deepEqual(
+      eligible.map((item) => item.requestId),
+      ["p_low_safe"],
+    );
+  });
 });
 
 describe("B3-02: Permission rules selector stability & filtering", () => {

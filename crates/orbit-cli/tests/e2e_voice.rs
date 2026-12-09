@@ -1,12 +1,15 @@
 //! Real host sessions and CLI commands over the authenticated voice RPC transport.
+
+mod common;
+
 use anyhow::{Context, Result};
-use orbit_client_core::{HostConnectionState, app_core::OrbitAppCore};
-use orbit_daemon::{spawn_embedded_daemon, voice::audio};
+use common::{drop_core, start_daemon_and_core};
+use orbit_daemon::voice::audio;
 use orbit_protocol::{
     VoiceApprovalSafety, VoiceConfig, VoiceIntent, VoiceSttBackend, VoiceTtsBackend,
 };
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 use tokio::process::Command;
 
 async fn cli(home: &Path, server: &str, args: &[&str]) -> Result<Value> {
@@ -29,24 +32,8 @@ async fn cli(home: &Path, server: &str, args: &[&str]) -> Result<Value> {
 async fn voice_rpc_is_host_scoped_persisted_and_fail_closed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path().join("host");
-    let (addr, rt) = spawn_embedded_daemon(home.clone(), None).await?;
+    let (addr, _rt, core, host) = start_daemon_and_core(&home, "client.db").await;
     let server = format!("ws://{addr}/ws");
-    let uri = rt
-        .build_pairing_offer(vec![server.clone()], None)?
-        .to_qr_uri()?;
-    let db = tmp.path().join("client.db");
-    let core = tokio::task::spawn_blocking(move || OrbitAppCore::open(db, false)).await??;
-    let host = core.pair_host(&uri)?.host_id;
-    core.connect_host_async(host.clone());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !core
-            .host_detail(&host)
-            .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
-        {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await?;
     assert!(!core.get_voice_config(&host).await?.config.enabled);
     assert!(core.get_voice_config("other-host").await.is_err());
     let cfg = VoiceConfig {
@@ -128,6 +115,6 @@ async fn voice_rpc_is_host_scoped_persisted_and_fail_closed() -> Result<()> {
             .code,
         "voice_tts_disabled"
     );
-    tokio::task::spawn_blocking(move || drop(core)).await?;
+    drop_core(core).await;
     Ok(())
 }

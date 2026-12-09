@@ -628,7 +628,7 @@ impl PersonalRouterManager {
                 )
                 .await?
             {
-                WireMessage::ProjectContextResponse { context, .. } => Ok(context),
+                WireMessage::ProjectContextResponse { context, .. } => Ok(*context),
                 WireMessage::RpcError { message, .. } => {
                     anyhow::bail!(
                         "remote host `{remote_id}` inspect_project_context failed: {message}"
@@ -1667,7 +1667,7 @@ async fn probe_remote_host_capabilities(
             if capabilities.host_name.trim().is_empty() {
                 capabilities.host_name = host.label;
             }
-            capabilities
+            *capabilities
         }
         _ => RouterHostCapabilities {
             host_id: hid,

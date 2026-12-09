@@ -36,7 +36,7 @@ use orbit_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::AbortHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -72,8 +72,8 @@ const MAX_EXTRACTED_BODY_CHARS: usize = 12_000;
 const MAX_DELIVERY_SUMMARY_CHARS: usize = 240;
 /// Maximum seen items persisted per GitHub polling endpoint.
 const MAX_POLL_SEEN_ENTRIES: usize = 500;
-/// Background poller wake tick interval.
-const POLLER_TICK_INTERVAL: Duration = Duration::from_secs(5);
+/// Retry delay if SQLite listing fails inside the background GitHub poller.
+const POLLER_ERROR_RETRY_DELAY: Duration = Duration::from_secs(15);
 /// Maximum number of triggers allowed per host.
 pub const MAX_EVENT_TRIGGERS_PER_HOST: usize = 128;
 
@@ -1044,6 +1044,7 @@ pub struct EventTriggerEngine {
     home_dir: std::path::PathBuf,
     guard: Mutex<GuardState>,
     poller_abort: Mutex<Option<AbortHandle>>,
+    poller_notify: Arc<Notify>,
     enforce_registered_cwd: bool,
 }
 
@@ -1073,6 +1074,7 @@ impl EventTriggerEngine {
             home_dir: home_dir.to_path_buf(),
             guard: Mutex::new(GuardState::default()),
             poller_abort: Mutex::new(None),
+            poller_notify: Arc::new(Notify::new()),
             enforce_registered_cwd,
         })
     }
@@ -1262,9 +1264,12 @@ impl EventTriggerEngine {
             now_ms: now_unix_ms(),
         };
 
-        self.store
-            .upsert_event_trigger(&params)
+        let store_upsert = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store_upsert.upsert_event_trigger(&params))
+            .await
+            .map_err(|e| format!("event trigger save task failed: {e}"))?
             .map_err(|e| format!("failed to save event trigger: {e}"))?;
+        self.poller_notify.notify_one();
 
         self.list_snapshot().await
     }
@@ -1278,13 +1283,17 @@ impl EventTriggerEngine {
         if id.is_empty() {
             return Err("trigger_id is required".to_string());
         }
-        self.store
-            .delete_event_trigger(id)
+        let store_del = Arc::clone(&self.store);
+        let id_owned = id.to_string();
+        tokio::task::spawn_blocking(move || store_del.delete_event_trigger(&id_owned))
+            .await
+            .map_err(|e| format!("event trigger delete task failed: {e}"))?
             .map_err(|e| format!("failed to delete event trigger: {e}"))?;
         {
             let mut guard = self.guard.lock().await;
             guard.remove_trigger(id);
         }
+        self.poller_notify.notify_one();
         self.list_snapshot().await
     }
 
@@ -1647,7 +1656,10 @@ impl EventTriggerEngine {
 
     // ==================== GITHUB PR / ISSUE / CI POLLING FALLBACK ====================
 
-    /// Spawn the background GitHub REST polling loop for private/NAT-bound hosts.
+    /// Spawn the event-driven background GitHub REST polling loop for private/NAT-bound hosts.
+    ///
+    /// Sleeps indefinitely (`Notify`) when zero enabled GitHub polling triggers exist, and
+    /// otherwise sleeps directly until the earliest `next_poll_due` deadline without periodic polling.
     pub async fn spawn_background_poller(self: &Arc<Self>) {
         let mut slot = self.poller_abort.lock().await;
         if let Some(prev) = slot.take() {
@@ -1656,11 +1668,23 @@ impl EventTriggerEngine {
         let this = Arc::clone(self);
         let handle = tokio::spawn(async move {
             let mut last_polled: HashMap<String, Instant> = HashMap::new();
-            let mut ticker = tokio::time::interval(POLLER_TICK_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
-                this.poll_due_github_triggers(&mut last_polled).await;
+                let notified = this.poller_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                match this.poll_due_github_triggers(&mut last_polled).await {
+                    None => {
+                        // Zero enabled GitHub polling triggers: sleep until a trigger is created/updated.
+                        notified.await;
+                    }
+                    Some(next_due) => {
+                        tokio::select! {
+                            _ = &mut notified => {}
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_due)) => {}
+                        }
+                    }
+                }
             }
         });
         *slot = Some(handle.abort_handle());
@@ -1673,16 +1697,32 @@ impl EventTriggerEngine {
         }
     }
 
-    async fn poll_due_github_triggers(&self, last_polled: &mut HashMap<String, Instant>) {
-        let Ok(triggers) = self.store.list_stored_event_triggers() else {
-            return;
-        };
+    /// Poll any due GitHub triggers and return the earliest upcoming poll deadline across all
+    /// enabled GitHub polling triggers (`None` if none are configured).
+    async fn poll_due_github_triggers(
+        &self,
+        last_polled: &mut HashMap<String, Instant>,
+    ) -> Option<Instant> {
+        let store = Arc::clone(&self.store);
+        let triggers =
+            match tokio::task::spawn_blocking(move || store.list_stored_event_triggers()).await {
+                Ok(Ok(list)) => list,
+                Ok(Err(_)) | Err(_) => return Some(Instant::now() + POLLER_ERROR_RETRY_DELAY),
+            };
         let now = Instant::now();
         let active_ids: HashSet<String> = triggers
             .iter()
             .map(|t| t.record.trigger_id.clone())
             .collect();
         last_polled.retain(|k, _| active_ids.contains(k));
+
+        let mut next_due: Option<Instant> = None;
+        let mut record_deadline = |deadline: Instant| {
+            next_due = Some(match next_due {
+                Some(cur) => cur.min(deadline),
+                None => deadline,
+            });
+        };
 
         for stored in triggers {
             if !stored.record.enabled || stored.record.source != TriggerSourceKind::GitHub {
@@ -1694,18 +1734,22 @@ impl EventTriggerEngine {
             if !poll_cfg.watch_prs && !poll_cfg.watch_issues && !poll_cfg.watch_ci_failures {
                 continue;
             }
-            let interval_secs = poll_cfg
-                .poll_interval_secs
-                .clamp(MIN_GITHUB_POLL_INTERVAL_SECS, MAX_GITHUB_POLL_INTERVAL_SECS);
+            let interval = Duration::from_secs(
+                poll_cfg
+                    .poll_interval_secs
+                    .clamp(MIN_GITHUB_POLL_INTERVAL_SECS, MAX_GITHUB_POLL_INTERVAL_SECS),
+            );
             let due = last_polled
                 .get(&stored.record.trigger_id)
-                .is_none_or(|prev| {
-                    now.saturating_duration_since(*prev) >= Duration::from_secs(interval_secs)
-                });
+                .is_none_or(|prev| now.saturating_duration_since(*prev) >= interval);
             if !due {
+                if let Some(prev) = last_polled.get(&stored.record.trigger_id) {
+                    record_deadline(*prev + interval);
+                }
                 continue;
             }
-            last_polled.insert(stored.record.trigger_id.clone(), now);
+            let polled_at = Instant::now();
+            last_polled.insert(stored.record.trigger_id.clone(), polled_at);
             if let Err(err) = self.poll_single_github_trigger(&stored, poll_cfg).await {
                 debug!(
                     trigger_id = %stored.record.trigger_id,
@@ -1714,7 +1758,9 @@ impl EventTriggerEngine {
                     "GitHub polling tick failed"
                 );
             }
+            record_deadline(polled_at + interval);
         }
+        next_due
     }
 
     async fn poll_single_github_trigger(
@@ -1991,9 +2037,12 @@ impl EventTriggerEngine {
         }
 
         if state_changed && let Ok(serialized) = serde_json::to_string(&state) {
-            let _ = self
-                .store
-                .update_event_trigger_poll_state(&stored.record.trigger_id, &serialized);
+            let store = Arc::clone(&self.store);
+            let tid = stored.record.trigger_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store.update_event_trigger_poll_state(&tid, &serialized);
+            })
+            .await;
         }
         Ok(())
     }

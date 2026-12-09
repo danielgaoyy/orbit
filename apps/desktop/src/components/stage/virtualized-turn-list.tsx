@@ -8,13 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  observeElementOffset,
-  useVirtualizer,
-  type Range,
-  type ReactVirtualizer,
-  type Virtualizer,
-} from "@tanstack/react-virtual";
+import type { Range, ReactVirtualizer, Virtualizer } from "@tanstack/react-virtual";
 import {
   type ArtifactSummary,
   type PromptBadge,
@@ -25,9 +19,7 @@ import {
   type SubagentNameMatcher,
 } from "@/lib/subagents";
 import { useDelegationDispatches } from "./use-delegation-dispatches";
-import { resolveTypography } from "@/lib/typography";
 import { cn } from "@/lib/utils";
-import { useOrbitSelector } from "@/state/orbit-store";
 import {
   EMPTY_TURN_TIMINGS,
   FAST_FLICK_PX_PER_SEC,
@@ -45,15 +37,12 @@ import {
   type ViewportAnchorHoldFn,
   WARM_RESTING_CAP,
   WARM_SCROLLING_CAP,
-  buildTurnHeightCachePrefix,
   createTurnProseMatcherLookup,
   getCachedHistoricalThinkingSignature,
-  getCachedTurnHeight,
-  getTurnItemHeight,
-  setCachedTurnHeight,
   turnHasSubagentReferences,
 } from "./stage-helpers";
 import { TurnStageSection } from "./stage-turn-card";
+import { useTurnListAgentMeta, useTurnListVirtualizer } from "./use-turn-list-virtualizer";
 
 export interface TurnJump {
   index: number;
@@ -146,6 +135,7 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
   useImperativeHandle(jumpToTurnRef, () => setTurnJump, []);
 
   const dispatches = useDelegationDispatches(stageTurns, sessionSubagents, selectedHostId);
+  const agentMeta = useTurnListAgentMeta(selectedHostId, selectedAgentId, isLatestTurnActive);
 
   const proseMatcherForTurn = useMemo(
     () => createTurnProseMatcherLookup(sessionSubagentMatcher),
@@ -242,57 +232,8 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
     [],
   );
 
-  const conversationFontSize = useOrbitSelector((s) => s.conversationFontSize);
-  const codeFontSize = useOrbitSelector((s) => s.codeFontSize);
-  const uiFontId = useOrbitSelector((s) => s.uiFontId);
-  const contentFontId = useOrbitSelector((s) => s.contentFontId);
-  const codeFontId = useOrbitSelector((s) => s.codeFontId);
-  const uiFontCustom = useOrbitSelector((s) => s.uiFontCustom);
-  const contentFontCustom = useOrbitSelector((s) => s.contentFontCustom);
-  const codeFontCustom = useOrbitSelector((s) => s.codeFontCustom);
-  const { typographyKey, readScale, codeLinePx } = useMemo(
-    () =>
-      resolveTypography({
-        conversationFontSize,
-        codeFontSize,
-        uiFontId,
-        contentFontId,
-        codeFontId,
-        uiFontCustom,
-        contentFontCustom,
-        codeFontCustom,
-      }),
-    [
-      conversationFontSize,
-      codeFontSize,
-      uiFontId,
-      contentFontId,
-      codeFontId,
-      uiFontCustom,
-      contentFontCustom,
-      codeFontCustom,
-    ],
-  );
-  const turnSizeMetrics = useMemo(() => ({ readScale, codeLinePx }), [readScale, codeLinePx]);
-
-  const heightCachePrefix = buildTurnHeightCachePrefix(
-    selectedHostId,
-    selectedAgentId,
-    widthBucket,
-    typographyKey,
-  );
-  const getItemKey = useCallback((index: number) => rows[index].key, [rows]);
-  const estimateSize = useCallback(
-    (index: number) => {
-      const row = rows[index];
-      const contentHeight = getCachedTurnHeight(heightCachePrefix + row.key);
-      return getTurnItemHeight(turnsRef.current[index], row, contentHeight, turnSizeMetrics);
-    },
-    [rows, heightCachePrefix, turnSizeMetrics],
-  );
-
   const rangeExtractor = useCallback(
-    (range: Range): number[] => {
+    (range: Range, estimateItemSize: (index: number) => number): number[] => {
       const turns = turnsRef.current;
       const total = turns.length;
       if (total === 0) {
@@ -326,7 +267,7 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
         clampedStart - windowStart < MAX_OVERSCAN_ITEMS_PER_SIDE
       ) {
         const prevIdx = windowStart - 1;
-        accUp += measurements?.[prevIdx]?.size ?? estimateSize(prevIdx);
+        accUp += measurements?.[prevIdx]?.size ?? estimateItemSize(prevIdx);
         windowStart = prevIdx;
       }
 
@@ -338,7 +279,7 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
         windowEnd - clampedEnd < MAX_OVERSCAN_ITEMS_PER_SIDE
       ) {
         const nextIdx = windowEnd + 1;
-        accDown += measurements?.[nextIdx]?.size ?? estimateSize(nextIdx);
+        accDown += measurements?.[nextIdx]?.size ?? estimateItemSize(nextIdx);
         windowEnd = nextIdx;
       }
 
@@ -392,7 +333,9 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
       warmKeysRef.current = nextWarmKeys;
       return Array.from(merged).sort((a, b) => a - b);
     },
-    [readScrollVelocity, warmRevision, estimateSize],
+    // `warmRevision` triggers re-extraction after idle prewarm / post-scroll eviction only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [readScrollVelocity, warmRevision],
   );
 
   const handleVirtualizerChange = useCallback(
@@ -406,182 +349,39 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
     [readScrollVelocity],
   );
 
-  const initialRect = useMemo(() => {
-    const el = scrollRef.current;
-    const width =
-      el && el.clientWidth > 0
-        ? el.clientWidth
-        : typeof window !== "undefined"
-          ? Math.max(360, window.innerWidth)
-          : 1280;
-    const height =
-      el && el.clientHeight > 0
-        ? el.clientHeight
-        : typeof window !== "undefined"
-          ? Math.max(400, window.innerHeight - 160)
-          : 720;
-    return { width, height };
-    // Compute initial viewport estimate only when mounting a fresh session list
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedAgentId]);
+  const defaultViewportWidth =
+    typeof window !== "undefined" ? Math.max(360, window.innerWidth) : 1280;
+  const defaultViewportHeight =
+    typeof window !== "undefined" ? Math.max(400, window.innerHeight - 160) : 720;
 
-  const hasPendingJumpRef = useRef(hasPendingJump);
-  hasPendingJumpRef.current = hasPendingJump;
-
-  const initialBottomOffset = useMemo(() => {
-    if (hasPendingJump || stageTurns.length === 0) return 0;
-    let total = 0;
-    for (let i = 0; i < stageTurns.length; i += 1) {
-      total += estimateSize(i);
-    }
-    return Math.max(0, total - initialRect.height);
-    // Compute initial bottom anchor only when mounting a fresh session list
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedAgentId, initialRect.height, hasPendingJump]);
-
-  const observeOffsetWithBottomSeed = useCallback(
-    (
-      instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
-      cb: (offset: number, isScrolling: boolean) => void,
-    ) => {
-      const el = instance.scrollElement;
-      if (
-        el &&
-        stickToBottomRef.current &&
-        !hasPendingJumpRef.current &&
-        initialBottomOffset > 0 &&
-        el.scrollTop === 0
-      ) {
-        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-        if (maxTop > 0) {
-          el.scrollTop = maxTop;
-        }
-      }
-      return observeElementOffset(instance, cb);
-    },
-    [initialBottomOffset, stickToBottomRef],
-  );
-
-  // TanStack caches the full border box by turn key. The reusable session cache
-  // stores the content height so a prepend can give the same turn a new gap.
-  const measuredSpacing = useRef(new Map<string, number>());
-  const measureTurn = useCallback(
-    (
-      el: HTMLDivElement,
-      entry: ResizeObserverEntry | undefined,
-      instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
-    ) => {
-      const row = rows[instance.indexFromElement(el)];
-      const oldSpacing = measuredSpacing.current.get(row.key);
-      // Fractional line heights accumulate over many peer reports. Preserve the
-      // border-box precision instead of rounding every virtual row to whole pixels.
-      const cached =
-        !entry && oldSpacing === row.spacingPx ? instance.itemSizeCache.get(row.key) : undefined;
-      const size =
-        entry?.borderBoxSize?.[0]?.blockSize ?? cached ?? el.getBoundingClientRect().height;
-      measuredSpacing.current.set(row.key, row.spacingPx);
-      if (size > 0 || el.getClientRects().length > 0) {
-        setCachedTurnHeight(heightCachePrefix + row.key, size - row.spacingPx);
-      }
-      return size;
-    },
-    [heightCachePrefix, rows],
-  );
-
-  const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
-    count: stageTurns.length,
-    getScrollElement: () => scrollRef.current,
-    getItemKey,
-    estimateSize,
-    measureElement: measureTurn,
-    initialRect,
-    initialOffset: initialBottomOffset,
-    observeElementOffset: observeOffsetWithBottomSeed,
+  const { virtualizer } = useTurnListVirtualizer({
+    scopeKey: selectedAgentId,
+    cacheNamespace: selectedHostId,
+    cacheScopeId: selectedAgentId,
+    cacheWidthBucket: widthBucket,
+    turns: stageTurns,
+    rows,
+    scrollRef,
+    stickToBottomRef,
+    hasPendingJump,
+    holdActiveRef,
+    restoringPrependRef,
+    defaultViewportWidth,
+    defaultViewportHeight,
     rangeExtractor,
     onChange: handleVirtualizerChange,
-    gap: 0,
     // scrollToIndex aligns the padded border box. Advance its target to the
     // content edge (or half the inset for its center), even while remeasuring.
     scrollPaddingStart: turnJump
       ? -(rows[turnJump.index]?.topGapPx ?? 0) / (turnJump.align === "center" ? 2 : 1)
       : 0,
     overscan: 0,
-    useScrollendEvent: true,
     useAnimationFrameWithResizeObserver: true,
-    directDomUpdates: true,
   });
-
-  // A measured row may be offscreen when its predecessor changes. Correct its
-  // padded size before the parent's prepend effect snapshots the new height.
-  useLayoutEffect(() => {
-    rows.forEach((row, index) => {
-      const oldSpacing = measuredSpacing.current.get(row.key);
-      if (oldSpacing === undefined || oldSpacing === row.spacingPx) return;
-      measuredSpacing.current.set(row.key, row.spacingPx);
-      const size = virtualizer.itemSizeCache.get(row.key);
-      if (size !== undefined) {
-        virtualizer.resizeItem(
-          index,
-          getTurnItemHeight(turnsRef.current[index], row, size - oldSpacing),
-        );
-      }
-    });
-  }, [rows, virtualizer]);
 
   useLayoutEffect(() => {
     if (turnJump) virtualizer.scrollToIndex(turnJump.index, turnJump);
   }, [turnJump, virtualizer]);
-
-  const prevTypographyKeyRef = useRef(typographyKey);
-  useLayoutEffect(() => {
-    if (prevTypographyKeyRef.current === typographyKey) return;
-    prevTypographyKeyRef.current = typographyKey;
-    const el = scrollRef.current;
-    const wasStuck = stickToBottomRef.current;
-    let anchor: { index: number; offsetInItem: number } | null = null;
-    if (el && !wasStuck) {
-      const scrollTop = el.scrollTop;
-      const vItems = virtualizer.getVirtualItems();
-      const firstVisible = vItems.find((item) => item.end > scrollTop) ?? vItems[0];
-      if (firstVisible) {
-        anchor = {
-          index: firstVisible.index,
-          offsetInItem: scrollTop - firstVisible.start,
-        };
-      }
-    }
-    virtualizer.measure();
-    const rafId = window.requestAnimationFrame(() => {
-      const currentEl = scrollRef.current;
-      if (!currentEl) return;
-      if (wasStuck) {
-        currentEl.scrollTop = Math.max(0, currentEl.scrollHeight - currentEl.clientHeight);
-        return;
-      }
-      if (anchor) {
-        virtualizer.scrollToIndex(anchor.index, { align: "start" });
-        if (Math.abs(anchor.offsetInItem) > 0.5) {
-          const nextTop = currentEl.scrollTop + anchor.offsetInItem;
-          const maxTop = Math.max(0, currentEl.scrollHeight - currentEl.clientHeight);
-          currentEl.scrollTop = Math.max(0, Math.min(maxTop, nextTop));
-        }
-      }
-    });
-    return () => window.cancelAnimationFrame(rafId);
-  }, [typographyKey, virtualizer, scrollRef, stickToBottomRef]);
-
-  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
-    if (holdActiveRef.current || restoringPrependRef.current) {
-      return false;
-    }
-    const scrollOffset = instance.scrollOffset ?? 0;
-    if (stickToBottomRef.current) {
-      return item.end <= scrollOffset;
-    }
-    const key = String(item.key);
-    const alreadyMeasured = instance.itemSizeCache.has(key);
-    return alreadyMeasured ? item.end <= scrollOffset : item.start < scrollOffset;
-  };
 
   localVirtualizerRef.current = virtualizer;
   virtualizerRef.current = virtualizer;
@@ -717,6 +517,8 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
               isTurnActive={turnActive}
               isLastTurn={isLast}
               agentStatusLabel={turnActive ? agentStatusLabel : null}
+              agentForegroundStartedAtMs={turnActive ? agentMeta.foregroundStartedAtMs : null}
+              agentParentSource={turn.turn_index === 0 ? agentMeta.parentSource : null}
               hasLiveBackgroundTasks={turnActive && hasLiveBackgroundTasks}
               isNetworkOffline={isNetworkOffline}
               animatePromptEntrance={isFreshLivePrompt}

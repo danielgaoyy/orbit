@@ -341,7 +341,7 @@ mod tests {
             },
             WireMessage::BrowserSessionUpdated {
                 request_id: req_id,
-                session: session.clone(),
+                session: Box::new(session.clone()),
             },
             WireMessage::ExecuteBrowserAction {
                 request_id: req_id,
@@ -411,12 +411,12 @@ mod tests {
             },
             WireMessage::BrowserActionResponse {
                 request_id: req_id,
-                session,
+                session: Box::new(session),
                 elements: vec![element],
                 screenshot_base64: Some("iVBORw0KGgo=".into()),
                 text_excerpt: Some("Welcome to Local App".into()),
                 captcha_detected: true,
-                picked_element: Some(PickedElementInfo {
+                picked_element: Some(Box::new(PickedElementInfo {
                     selector: "button#submit".into(),
                     tag: "button".into(),
                     text_preview: "Submit".into(),
@@ -429,7 +429,7 @@ mod tests {
                     }),
                     outer_html_excerpt: "<button id=\"submit\">Submit</button>".into(),
                     page_url: "http://localhost:3000/".into(),
-                }),
+                })),
             },
             WireMessage::PreviewTunnelOpen {
                 request_id: req_id,

@@ -29,6 +29,7 @@ import {
   getCachedPromptImage,
   lookupRecentSentTurnImage,
 } from "@/lib/prompt-image-cache";
+import { scheduleIdleTask } from "@/lib/idle-schedule";
 import {
   seedFallbackProviderCatalogs,
 } from "@/lib/model-catalog";
@@ -48,6 +49,7 @@ import {
 import {
   type ClientThreadPrefSeed,
   type ExtractedCodeBlock,
+  type FleetOverviewView,
   type GitReposInspectionView,
   type HostDetailView,
   type PromptBadge,
@@ -67,12 +69,17 @@ import {
   PENDING_DRAFT_CREATE_TTL_MS,
   THREAD_PREF_MIGRATION_KEY,
   basenameFromPath,
+  captureUndoArchiveEntry,
   collectRemotelyArchivedAgentScopes,
   collectRemotelyArchivedDraftScopes,
+  collectThreadAndChildAgents,
   hasCompletedOnboarding,
   isAgentErrorState,
+  omitComposerScopeMaps,
   omitRecordKeys,
+  purgeThreadScopeMaps,
   resolveAvailableDraftProvider,
+  revokeContextPreviewUrls,
   scheduleCoalescedGate,
   subagentArchiveKey,
   threadScopeKey,
@@ -178,12 +185,42 @@ function stabilizeArrayByKey<T>(
   return reusedAny ? merged : (next as T[]);
 }
 
+const HOST_DETAIL_DEEP_EQUAL_FIELDS = [
+  "discovered_projects",
+  "directory_listing",
+  "models_by_provider",
+  "replaced_optimistic_agents",
+  "quotas",
+  "provider_catalogs",
+  "profiles",
+  "schedules",
+  "connected_hosts",
+  "orchestration_config",
+  "orchestration_skills",
+  "managed_skills",
+  "keep_awake_status",
+  "pending_permissions",
+  "host_sync_state",
+  "acp_agents",
+  "artifacts",
+  "goal_runs",
+  "monitor_watches",
+  "workflow_runs",
+] as const satisfies readonly (keyof HostDetailView)[];
+
+const HOST_DETAIL_RECORD_FIELDS = [
+  "workspace_scripts",
+  "provider_subagents",
+  "git_repos_by_cwd",
+  "workspace_boards",
+  "workspace_events",
+  "workspace_organize_status",
+] as const satisfies readonly (keyof HostDetailView)[];
+
 /**
  * Structural-sharing stabilizer for JSON-deserialized `HostDetailView` snapshots.
  * Reuses `prev.<field>` references whenever a sub-field is structurally identical across
- * `host_changed` heartbeats so targeted selectors (`provider_catalogs`, `managed_skills`,
- * `profiles`, `acp_agents`, `artifacts`, `workspace_scripts`, `terminals`, `host.available_providers`,
- * etc.) preserve referential equality and avoid unnecessary React re-renders.
+ * `host_changed` heartbeats so targeted selectors preserve referential equality.
  */
 export function stabilizeHostDetail(
   prev: HostDetailView | undefined,
@@ -197,150 +234,44 @@ export function stabilizeHostDetail(
       ? { ...next.host, available_providers: prev.host.available_providers }
       : next.host;
 
-  const discovered_projects = deepEqualJson(prev.discovered_projects, next.discovered_projects)
-    ? prev.discovered_projects
-    : next.discovered_projects;
-  const directory_listing = deepEqualJson(prev.directory_listing, next.directory_listing)
-    ? prev.directory_listing
-    : next.directory_listing;
-  const models_by_provider = deepEqualJson(prev.models_by_provider, next.models_by_provider)
-    ? prev.models_by_provider
-    : next.models_by_provider;
-  const workspaces = stabilizeArrayByKey(prev.workspaces, next.workspaces, (w) => w.workspace_id);
-  const agents = stabilizeArrayByKey(prev.agents, next.agents, (a) => a.agent_id);
-  const replaced_optimistic_agents = deepEqualJson(
-    prev.replaced_optimistic_agents,
-    next.replaced_optimistic_agents,
-  )
-    ? prev.replaced_optimistic_agents
-    : next.replaced_optimistic_agents;
-  const quotas = deepEqualJson(prev.quotas, next.quotas) ? prev.quotas : next.quotas;
-  const provider_catalogs = deepEqualJson(prev.provider_catalogs, next.provider_catalogs)
-    ? prev.provider_catalogs
-    : next.provider_catalogs;
-  const terminals = stabilizeArrayByKey(prev.terminals, next.terminals, (t) => t.terminal_id);
-  const profiles = deepEqualJson(prev.profiles, next.profiles) ? prev.profiles : next.profiles;
-  const schedules = deepEqualJson(prev.schedules, next.schedules) ? prev.schedules : next.schedules;
-  const conditional_timers =
-    prev.conditional_timers && next.conditional_timers
-      ? stabilizeArrayByKey(prev.conditional_timers, next.conditional_timers, (t) => t.timer_id)
-      : next.conditional_timers;
-  const connected_hosts = deepEqualJson(prev.connected_hosts, next.connected_hosts)
-    ? prev.connected_hosts
-    : next.connected_hosts;
-  const orchestration_config = deepEqualJson(prev.orchestration_config, next.orchestration_config)
-    ? prev.orchestration_config
-    : next.orchestration_config;
-  const orchestration_skills = deepEqualJson(prev.orchestration_skills, next.orchestration_skills)
-    ? prev.orchestration_skills
-    : next.orchestration_skills;
-  const managed_skills = deepEqualJson(prev.managed_skills, next.managed_skills)
-    ? prev.managed_skills
-    : next.managed_skills;
-  const keep_awake_status = deepEqualJson(prev.keep_awake_status, next.keep_awake_status)
-    ? prev.keep_awake_status
-    : next.keep_awake_status;
-  const workspace_scripts = stabilizeRecord(prev.workspace_scripts, next.workspace_scripts);
-  const pending_permissions = deepEqualJson(prev.pending_permissions, next.pending_permissions)
-    ? prev.pending_permissions
-    : next.pending_permissions;
-  const provider_subagents = stabilizeRecord(prev.provider_subagents, next.provider_subagents);
-  const git_repos_by_cwd = stabilizeRecord(prev.git_repos_by_cwd, next.git_repos_by_cwd);
-  const workspace_boards = stabilizeRecord(prev.workspace_boards, next.workspace_boards);
-  const workspace_events = stabilizeRecord(prev.workspace_events, next.workspace_events);
-  const workspace_organize_status = stabilizeRecord(
-    prev.workspace_organize_status,
-    next.workspace_organize_status,
-  );
-  const host_sync_state = deepEqualJson(prev.host_sync_state, next.host_sync_state)
-    ? prev.host_sync_state
-    : next.host_sync_state;
-  const acp_agents = deepEqualJson(prev.acp_agents, next.acp_agents)
-    ? prev.acp_agents
-    : next.acp_agents;
-  const artifacts = deepEqualJson(prev.artifacts, next.artifacts) ? prev.artifacts : next.artifacts;
-  const goal_runs = deepEqualJson(prev.goal_runs, next.goal_runs) ? prev.goal_runs : next.goal_runs;
-  const monitor_watches = deepEqualJson(prev.monitor_watches, next.monitor_watches)
-    ? prev.monitor_watches
-    : next.monitor_watches;
-  const workflow_runs = deepEqualJson(prev.workflow_runs, next.workflow_runs)
-    ? prev.workflow_runs
-    : next.workflow_runs;
+  const out: Record<string, unknown> = {
+    ...next,
+    host,
+    workspaces: stabilizeArrayByKey(prev.workspaces, next.workspaces, (w) => w.workspace_id),
+    agents: stabilizeArrayByKey(prev.agents, next.agents, (a) => a.agent_id),
+    terminals: stabilizeArrayByKey(prev.terminals, next.terminals, (t) => t.terminal_id),
+    conditional_timers:
+      prev.conditional_timers && next.conditional_timers
+        ? stabilizeArrayByKey(prev.conditional_timers, next.conditional_timers, (t) => t.timer_id)
+        : next.conditional_timers,
+  };
 
-  if (
+  let allSame =
     prev.revision === next.revision &&
     prev.last_created_agent_id === next.last_created_agent_id &&
     prev.active_terminal_id === next.active_terminal_id &&
     prev.active_terminal_slot === next.active_terminal_slot &&
     host === prev.host &&
-    discovered_projects === prev.discovered_projects &&
-    directory_listing === prev.directory_listing &&
-    models_by_provider === prev.models_by_provider &&
-    workspaces === prev.workspaces &&
-    agents === prev.agents &&
-    replaced_optimistic_agents === prev.replaced_optimistic_agents &&
-    quotas === prev.quotas &&
-    provider_catalogs === prev.provider_catalogs &&
-    terminals === prev.terminals &&
-    profiles === prev.profiles &&
-    schedules === prev.schedules &&
-    conditional_timers === prev.conditional_timers &&
-    connected_hosts === prev.connected_hosts &&
-    orchestration_config === prev.orchestration_config &&
-    orchestration_skills === prev.orchestration_skills &&
-    managed_skills === prev.managed_skills &&
-    keep_awake_status === prev.keep_awake_status &&
-    workspace_scripts === prev.workspace_scripts &&
-    pending_permissions === prev.pending_permissions &&
-    provider_subagents === prev.provider_subagents &&
-    git_repos_by_cwd === prev.git_repos_by_cwd &&
-    workspace_boards === prev.workspace_boards &&
-    workspace_events === prev.workspace_events &&
-    workspace_organize_status === prev.workspace_organize_status &&
-    host_sync_state === prev.host_sync_state &&
-    acp_agents === prev.acp_agents &&
-    artifacts === prev.artifacts &&
-    goal_runs === prev.goal_runs &&
-    monitor_watches === prev.monitor_watches &&
-    workflow_runs === prev.workflow_runs
-  ) {
-    return prev;
+    out.workspaces === prev.workspaces &&
+    out.agents === prev.agents &&
+    out.terminals === prev.terminals &&
+    out.conditional_timers === prev.conditional_timers;
+
+  for (const field of HOST_DETAIL_DEEP_EQUAL_FIELDS) {
+    const stabilized = deepEqualJson(prev[field], next[field]) ? prev[field] : next[field];
+    out[field] = stabilized;
+    if (stabilized !== prev[field]) allSame = false;
+  }
+  for (const field of HOST_DETAIL_RECORD_FIELDS) {
+    const stabilized = stabilizeRecord(
+      prev[field] as Record<string, unknown> | undefined,
+      next[field] as Record<string, unknown> | undefined,
+    );
+    out[field] = stabilized;
+    if (stabilized !== prev[field]) allSame = false;
   }
 
-  return {
-    ...next,
-    host,
-    discovered_projects,
-    directory_listing,
-    models_by_provider,
-    workspaces,
-    agents,
-    replaced_optimistic_agents,
-    quotas,
-    provider_catalogs,
-    terminals,
-    profiles,
-    schedules,
-    conditional_timers,
-    connected_hosts,
-    orchestration_config,
-    orchestration_skills,
-    managed_skills,
-    keep_awake_status,
-    workspace_scripts,
-    pending_permissions,
-    provider_subagents,
-    git_repos_by_cwd,
-    workspace_boards,
-    workspace_events,
-    workspace_organize_status,
-    host_sync_state,
-    acp_agents,
-    artifacts,
-    goal_runs,
-    monitor_watches,
-    workflow_runs,
-  };
+  return allSame ? prev : (out as unknown as HostDetailView);
 }
 import type { OrbitStoreContext } from "../store-runtime";
 import type {
@@ -350,9 +281,39 @@ import type {
   SidebarThreadFilter,
   SlashDirective,
   TerminalTabSession,
-  UndoArchiveEntry,
   WorktreeHandoffDialogTarget,
 } from "../store-types";
+
+function computeHostFleetSummarySignature(
+  host: HostDetailView["host"] | undefined,
+): string {
+  if (!host) return "";
+  return [
+    host.display_name,
+    host.connection_state,
+    host.daemon_version ?? "",
+    host.workspace_count,
+    host.agent_count,
+    host.pending_approval_count,
+    host.last_error ?? "",
+  ].join("\0");
+}
+
+function computeHostSidebarSignature(detail: HostDetailView | undefined): string {
+  if (!detail) return "";
+  const parts: string[] = [computeHostFleetSummarySignature(detail.host)];
+  for (const ws of detail.workspaces) {
+    parts.push(
+      `w:${ws.workspace_id}:${ws.title}:${ws.cwd}:${ws.archived_at ?? ""}:${ws.is_worktree ? 1 : 0}`,
+    );
+  }
+  for (const ag of detail.agents) {
+    parts.push(
+      `a:${ag.agent_id}:${ag.title}:${ag.handle ?? ""}:${ag.workspace_id ?? ""}:${ag.parent_agent_id ?? ""}:${ag.background ? 1 : 0}:${ag.cwd}:${ag.provider}:${ag.status_label}:${ag.is_running ? 1 : 0}:${ag.is_awaiting_permission ? 1 : 0}:${ag.is_unread ? 1 : 0}:${ag.attention ?? ""}:${ag.has_background_tasks ? 1 : 0}:${ag.has_armed_timers ? 1 : 0}:${ag.has_running_subagents ? 1 : 0}:${ag.has_pending_async_work ? 1 : 0}:${ag.archived_at_rfc3339 ?? ""}:${ag.worktree_branch ?? ""}`,
+    );
+  }
+  return parts.join("|");
+}
 
 export function createFleetSlice(ctx: OrbitStoreContext) {
   const {
@@ -384,6 +345,42 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
   let copyBlocksReqSeq = 0;
   const inFlightForks = new Set<string>();
   let onboardingAutoPromptChecked = false;
+
+  const archiveSubagentTargets = (
+    hostId: string,
+    parentAgentId: string,
+    targets: Array<{
+      id: string;
+      providerSubagentId?: string | null;
+      childAgentId?: string | null;
+    }>,
+  ): void => {
+    const managedIds = new Set<string>();
+    const keys: string[] = [];
+    for (const target of targets) {
+      for (const rawId of [target.id, target.providerSubagentId, target.childAgentId]) {
+        if (rawId) keys.push(subagentArchiveKey(hostId, parentAgentId, rawId));
+      }
+      if (
+        target.childAgentId &&
+        getState().hostDetails[hostId]?.agents.some((a) => a.agent_id === target.childAgentId)
+      ) {
+        managedIds.add(target.childAgentId);
+      }
+    }
+    for (const cid of managedIds) ctx.actions.archiveThread(hostId, cid);
+    setState(
+      (s) => {
+        const nextArchived = { ...s.archivedSubagents };
+        for (const k of keys) nextArchived[k] = true;
+        return {
+          ...removeSubagentTabsFromScopes(s, hostId, parentAgentId, targets),
+          archivedSubagents: nextArchived,
+        };
+      },
+      true,
+    );
+  };
 
   return {
 
@@ -437,24 +434,11 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         }
       }
 
-      // 2. Non-blocking secondary metadata bootstrap (never blocks or aborts fleet hydration)
+      // 2. Non-blocking secondary metadata bootstrap (never blocks or aborts fleet hydration).
+      // Non-critical boot metadata (external editors, SSH hosts, cloud sync status, app version,
+      // fallback model catalogs, slash commands) is deferred until idle or on-demand surface open.
       void (async () => {
-        const [
-          editors,
-          sshList,
-          version,
-          fallbackCatalogs,
-          slashCommands,
-          cloudSyncStatus,
-          sqliteDraftJson,
-          primaryRouterSel,
-        ] = await Promise.all([
-          orbitIpc.listExternalEditors().catch(() => []),
-          orbitIpc.listSshHosts().catch(() => []),
-          orbitIpc.getAppVersion().catch(() => null),
-          orbitIpc.getFallbackProviderCatalogs().catch(() => []),
-          orbitIpc.getSlashCommands("desktop").catch(() => []),
-          orbitIpc.getCloudSyncStatus().catch(() => null),
+        const [sqliteDraftJson, primaryRouterSel] = await Promise.all([
           orbitIpc.getComposerDraft(DRAFTS_STORAGE_KEY).catch(() => null),
           orbitIpc.getPrimaryRouterSelection().catch(() => null),
         ]);
@@ -480,16 +464,13 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             ctx.emitDraftPresenceChange();
           }
         }
-        seedFallbackProviderCatalogs(fallbackCatalogs);
-        setState((s) => ({
-          ...s,
-          externalEditors: editors,
-          sshHosts: sshList,
-          appVersion: version,
-          slashCommands,
-          cloudSyncStatus,
-          primaryRouterHostId: primaryRouterSel?.host_id ?? s.primaryRouterHostId,
-        }));
+        if (primaryRouterSel?.host_id) {
+          setState((s) =>
+            s.primaryRouterHostId === primaryRouterSel.host_id
+              ? s
+              : { ...s, primaryRouterHostId: primaryRouterSel.host_id },
+          );
+        }
         {
           const cur = getState();
           const threadManualOrderWithoutPinned: Record<string, string[]> = {};
@@ -615,36 +596,60 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           }
           await ctx.actions.hydrateSyncedPreferencesFromCore();
         }
-        maybeAutoSyncOutdatedHosts();
 
-        // Sanitize persisted draft models against Rust catalog & retired-slug table
-        const providers: ProviderKind[] = PROVIDER_LIST.map((p) => p.id);
-        const sanitizedEntries = await Promise.all(
-          providers.map(async (provider) => {
-            const current = getState().draftModels[provider] ?? null;
-            if (!current) return [provider, null] as const;
-            const resolved = await orbitIpc
-              .resolveModelSelection({
-                host_id: null,
-                provider,
-                desired_model: current,
-                desired_effort: getState().draftEffort,
-              })
-              .catch(() => null);
-            return [provider, resolved ? resolved.selected_model_id : current] as const;
-          }),
-        );
-        const nextDraftModels = { ...getState().draftModels };
-        let modelsChanged = false;
-        for (const [provider, nextModel] of sanitizedEntries) {
-          if (nextDraftModels[provider] !== nextModel) {
-            nextDraftModels[provider] = nextModel;
-            modelsChanged = true;
-          }
-        }
-        if (modelsChanged) {
-          setState((s) => ({ ...s, draftModels: nextDraftModels }), true);
-        }
+        // Defer low-priority catalog/version metadata until after cold boot settles.
+        scheduleIdleTask(() => {
+          void (async () => {
+            const curSnap = getState();
+            const [version, fallbackCatalogs, slashCommands] = await Promise.all([
+              curSnap.appVersion !== null
+                ? Promise.resolve(curSnap.appVersion)
+                : orbitIpc.getAppVersion().catch(() => null),
+              orbitIpc.getFallbackProviderCatalogs().catch(() => []),
+              curSnap.slashCommands.length > 0
+                ? Promise.resolve(curSnap.slashCommands)
+                : orbitIpc.getSlashCommands("desktop").catch(() => []),
+            ]);
+            if (fallbackCatalogs.length > 0) {
+              seedFallbackProviderCatalogs(fallbackCatalogs);
+            }
+            setState((s) => ({
+              ...s,
+              appVersion: s.appVersion ?? version,
+              slashCommands: s.slashCommands.length > 0 ? s.slashCommands : slashCommands,
+            }));
+            maybeAutoSyncOutdatedHosts();
+
+            // Sanitize persisted draft models against Rust catalog & retired-slug table
+            const providers: ProviderKind[] = PROVIDER_LIST.map((p) => p.id);
+            const sanitizedEntries = await Promise.all(
+              providers.map(async (provider) => {
+                const current = getState().draftModels[provider] ?? null;
+                if (!current) return [provider, null] as const;
+                const resolved = await orbitIpc
+                  .resolveModelSelection({
+                    host_id: null,
+                    provider,
+                    desired_model: current,
+                    desired_effort: getState().draftEffort,
+                  })
+                  .catch(() => null);
+                return [provider, resolved ? resolved.selected_model_id : current] as const;
+              }),
+            );
+            const nextDraftModels = { ...getState().draftModels };
+            let modelsChanged = false;
+            for (const [provider, nextModel] of sanitizedEntries) {
+              if (nextDraftModels[provider] !== nextModel) {
+                nextDraftModels[provider] = nextModel;
+                modelsChanged = true;
+              }
+            }
+            if (modelsChanged) {
+              setState((s) => ({ ...s, draftModels: nextDraftModels }), true);
+            }
+          })();
+        }, 2500);
       })();
 
       // 3. Highest priority: subscribe to live core events and hydrate fleet/local host immediately
@@ -665,16 +670,15 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               },
         );
       }
-      ctx.actions.refreshSidebarView();
+      if (!getState().sidebarView) {
+        ctx.actions.refreshSidebarView();
+      }
       const hydratedHostId = getState().selectedHostId;
       if (hydratedHostId) {
-        void ctx.actions.hydrateSyncedComposerDraftsForHost(hydratedHostId);
+        scheduleIdleTask(() => {
+          void ctx.actions.hydrateSyncedComposerDraftsForHost(hydratedHostId);
+        }, 1800);
       }
-      const snapForDefaultMode = getState();
-      void orbitIpc.setAccountDefaultMode(
-        snapForDefaultMode.draftMode,
-        snapForDefaultMode.draftModeUpdatedAtMs,
-      );
       await subscribePromise;
     },
 
@@ -697,16 +701,15 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               },
         );
       }
-      ctx.actions.refreshSidebarView();
+      if (!getState().sidebarView) {
+        ctx.actions.refreshSidebarView();
+      }
       const hydratedHostId = getState().selectedHostId;
       if (hydratedHostId) {
-        void ctx.actions.hydrateSyncedComposerDraftsForHost(hydratedHostId);
+        scheduleIdleTask(() => {
+          void ctx.actions.hydrateSyncedComposerDraftsForHost(hydratedHostId);
+        }, 1800);
       }
-      const retrySnapForDefaultMode = getState();
-      void orbitIpc.setAccountDefaultMode(
-        retrySnapForDefaultMode.draftMode,
-        retrySnapForDefaultMode.draftModeUpdatedAtMs,
-      );
       await subscribePromise;
     },
 
@@ -966,14 +969,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           isDraftNewSession: nextDraft,
           draftProvider: nextDraftProvider,
           ...(remotelyArchivedDraftKeys.size > 0
-            ? {
-                composerDrafts: omitRecordKeys(s.composerDrafts, remotelyArchivedDraftKeys),
-                slashDirectives: omitRecordKeys(s.slashDirectives, remotelyArchivedDraftKeys),
-                inlineMentions: omitRecordKeys(s.inlineMentions, remotelyArchivedDraftKeys),
-                pastedAttachments: omitRecordKeys(s.pastedAttachments, remotelyArchivedDraftKeys),
-                diffQuotes: omitRecordKeys(s.diffQuotes, remotelyArchivedDraftKeys),
-                sideQuestionDrafts: omitRecordKeys(s.sideQuestionDrafts, remotelyArchivedDraftKeys),
-              }
+            ? omitComposerScopeMaps(s, remotelyArchivedDraftKeys)
             : {}),
         };
       }, shouldPersistPrefs);
@@ -998,14 +994,27 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       const afterState = getState();
       if (afterState.selectedHostId) {
         if (initialBootstrap) {
-          void orbitIpc.refreshQuotas(afterState.selectedHostId);
+          scheduleIdleTask(() => {
+            const cur = getState();
+            if (cur.selectedHostId) {
+              void orbitIpc.refreshQuotas(cur.selectedHostId);
+            }
+          }, 2500);
           if (afterState.selectedWorkspaceCwd && afterState.selectedWorkspaceCwd !== "~") {
-            void ctx.actions.refreshGit(
-              afterState.selectedHostId,
-              afterState.selectedWorkspaceCwd,
-              null,
-              afterState.diffStaged,
+            const activeTab = afterState.sidePanelTabs.find(
+              (tab) => tab.id === afterState.activeSidePanelTabId,
             );
+            const gitSurfaceVisible =
+              afterState.sidePanelOpen &&
+              (activeTab?.kind === "review" || activeTab?.kind === "files");
+            if (gitSurfaceVisible) {
+              void ctx.actions.refreshGit(
+                afterState.selectedHostId,
+                afterState.selectedWorkspaceCwd,
+                null,
+                afterState.diffStaged,
+              );
+            }
           }
         }
         if (afterState.selectedAgentId && !afterState.isDraftNewSession) {
@@ -1018,7 +1027,15 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           }
           if (initialBootstrap || !afterState.stages[tlKey]) {
             void orbitIpc.openAgentTimeline(afterState.selectedHostId, afterState.selectedAgentId);
-            void orbitIpc.listProviderSubagents(afterState.selectedHostId, afterState.selectedAgentId);
+            if (initialBootstrap) {
+              const bootHostId = afterState.selectedHostId;
+              const bootAgentId = afterState.selectedAgentId;
+              scheduleIdleTask(() => {
+                void orbitIpc.listProviderSubagents(bootHostId, bootAgentId);
+              }, 1500);
+            } else {
+              void orbitIpc.listProviderSubagents(afterState.selectedHostId, afterState.selectedAgentId);
+            }
             void ctx.actions.pullStageDelta(afterState.selectedHostId, afterState.selectedAgentId, true);
           }
         }
@@ -1028,14 +1045,33 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
 
     async reloadHostDetail(hostId: string, includeFleetOverview = false): Promise<void> {
-      const [detail, overview] = includeFleetOverview
-        ? await Promise.all([orbitIpc.getHostDetail(hostId), orbitIpc.getFleetOverview()])
-        : [await orbitIpc.getHostDetail(hostId), null];
+      const prevBeforeFetch = getState().hostDetails[hostId];
+      let overview: FleetOverviewView | null = null;
+      let detail: HostDetailView | null = null;
+      if (includeFleetOverview) {
+        [detail, overview] = await Promise.all([
+          orbitIpc.getHostDetail(hostId),
+          orbitIpc.getFleetOverview(),
+        ]);
+      } else {
+        detail = await orbitIpc.getHostDetail(hostId);
+        if (
+          detail &&
+          computeHostFleetSummarySignature(prevBeforeFetch?.host) !==
+            computeHostFleetSummarySignature(detail.host)
+        ) {
+          overview = await orbitIpc.getFleetOverview().catch(() => null);
+        }
+      }
       if (!detail) return;
 
       const curSnap = getState();
       const prevHostDetail = curSnap.hostDetails[hostId];
       const prevAgents = prevHostDetail?.agents ?? [];
+      const sidebarMetadataChanged =
+        includeFleetOverview ||
+        !curSnap.sidebarView ||
+        computeHostSidebarSignature(prevHostDetail) !== computeHostSidebarSignature(detail);
 
       let settledGitRefreshCwd: string | null = null;
       if (curSnap.selectedHostId === hostId && !curSnap.isDraftNewSession && curSnap.selectedAgentId) {
@@ -1345,19 +1381,21 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           [[hostId, detail]],
           activeScopeKey,
         );
-        const remappedStages = remapScopedRecord(s.stages);
-        const remappedComposerDrafts = remapScopedRecord(s.composerDrafts);
-        const remappedSlashDirectives = remapScopedRecord(s.slashDirectives);
-        const remappedInlineMentions = remapScopedRecord(s.inlineMentions);
-        const remappedContextItems = remapScopedRecord(s.contextItems);
-        const remappedPastedAttachments = remapScopedRecord(s.pastedAttachments);
-        const remappedDiffQuotes = remapScopedRecord(s.diffQuotes);
-        const remappedSideQuestionsByScope = remapScopedRecord(s.sideQuestionsByScope);
-        const remappedSideQuestionDrafts = remapScopedRecord(s.sideQuestionDrafts);
-        const remappedSideQuestionMeta = remapScopedRecord(s.sideQuestionMetaByScope);
-        const remappedSideQuestionOverrides = remapScopedRecord(s.sideQuestionModelOverrideByScope);
-        const remappedSideQuestionQuotes = remapScopedRecord(s.sideQuestionQuotesByScope);
-        const remappedSideQuestionAttachments = remapScopedRecord(s.sideQuestionAttachmentsByScope);
+        const remappedSideQ = {
+          sideQuestionsByScope: remapScopedRecord(s.sideQuestionsByScope),
+          sideQuestionDrafts: remapScopedRecord(s.sideQuestionDrafts),
+          sideQuestionMetaByScope: remapScopedRecord(s.sideQuestionMetaByScope),
+          sideQuestionModelOverrideByScope: remapScopedRecord(s.sideQuestionModelOverrideByScope),
+          sideQuestionQuotesByScope: remapScopedRecord(s.sideQuestionQuotesByScope),
+          sideQuestionAttachmentsByScope: remapScopedRecord(s.sideQuestionAttachmentsByScope),
+        };
+        const sideQChanged =
+          remappedSideQ.sideQuestionsByScope !== s.sideQuestionsByScope ||
+          remappedSideQ.sideQuestionDrafts !== s.sideQuestionDrafts ||
+          remappedSideQ.sideQuestionMetaByScope !== s.sideQuestionMetaByScope ||
+          remappedSideQ.sideQuestionModelOverrideByScope !== s.sideQuestionModelOverrideByScope ||
+          remappedSideQ.sideQuestionQuotesByScope !== s.sideQuestionQuotesByScope ||
+          remappedSideQ.sideQuestionAttachmentsByScope !== s.sideQuestionAttachmentsByScope;
 
         const nextHostId = overview
           ? (s.selectedHostId ?? overview.hosts[0]?.host_id ?? null)
@@ -1366,23 +1404,8 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           Object.keys(replacedMap).length > 0
             ? remapOptimisticSidePanelScopes(s, hostId, replacedMap)
             : s;
-        if (
-          remappedSideQuestionsByScope !== s.sideQuestionsByScope ||
-          remappedSideQuestionDrafts !== s.sideQuestionDrafts ||
-          remappedSideQuestionMeta !== s.sideQuestionMetaByScope ||
-          remappedSideQuestionOverrides !== s.sideQuestionModelOverrideByScope ||
-          remappedSideQuestionQuotes !== s.sideQuestionQuotesByScope ||
-          remappedSideQuestionAttachments !== s.sideQuestionAttachmentsByScope
-        ) {
-          scoped = {
-            ...scoped,
-            sideQuestionsByScope: remappedSideQuestionsByScope,
-            sideQuestionDrafts: remappedSideQuestionDrafts,
-            sideQuestionMetaByScope: remappedSideQuestionMeta,
-            sideQuestionModelOverrideByScope: remappedSideQuestionOverrides,
-            sideQuestionQuotesByScope: remappedSideQuestionQuotes,
-            sideQuestionAttachmentsByScope: remappedSideQuestionAttachments,
-          };
+        if (sideQChanged) {
+          scoped = { ...scoped, ...remappedSideQ };
         }
         if (remotelyArchivedAgents.keys.size > 0) {
           scoped = dropSidePanelScopes(
@@ -1409,14 +1432,12 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           scoped = switchSidePanelScope(scoped, nextScopeKey);
         }
 
+        const pruneDrafts = <T>(rec: Record<string, T>) =>
+          remotelyArchivedDraftKeys.size > 0 ? omitRecordKeys(rec, remotelyArchivedDraftKeys) : rec;
+
         return {
           ...scoped,
-          ...(overview
-            ? {
-                fleet: overview,
-                selectedHostId: nextHostId,
-              }
-            : {}),
+          ...(overview ? { fleet: overview, selectedHostId: nextHostId } : {}),
           hostDetails: nextDetails,
           gitReposCache: nextGitReposCache,
           selectedAgentId: nextAgentId,
@@ -1425,37 +1446,14 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           draftProvider: nextDraftProvider,
           terminalTabs: nextTabs,
           activeTerminalTabKey: nextActiveTab,
-          stages: remappedStages,
-          composerDrafts:
-            remotelyArchivedDraftKeys.size > 0
-              ? omitRecordKeys(remappedComposerDrafts, remotelyArchivedDraftKeys)
-              : remappedComposerDrafts,
-          slashDirectives:
-            remotelyArchivedDraftKeys.size > 0
-              ? omitRecordKeys(remappedSlashDirectives, remotelyArchivedDraftKeys)
-              : remappedSlashDirectives,
-          inlineMentions:
-            remotelyArchivedDraftKeys.size > 0
-              ? omitRecordKeys(remappedInlineMentions, remotelyArchivedDraftKeys)
-              : remappedInlineMentions,
-          contextItems: remappedContextItems,
-          pastedAttachments:
-            remotelyArchivedDraftKeys.size > 0
-              ? omitRecordKeys(remappedPastedAttachments, remotelyArchivedDraftKeys)
-              : remappedPastedAttachments,
-          diffQuotes:
-            remotelyArchivedDraftKeys.size > 0
-              ? omitRecordKeys(remappedDiffQuotes, remotelyArchivedDraftKeys)
-              : remappedDiffQuotes,
-          sideQuestionsByScope: scoped.sideQuestionsByScope,
-          sideQuestionDrafts:
-            remotelyArchivedDraftKeys.size > 0
-              ? omitRecordKeys(scoped.sideQuestionDrafts, remotelyArchivedDraftKeys)
-              : scoped.sideQuestionDrafts,
-          sideQuestionMetaByScope: scoped.sideQuestionMetaByScope,
-          sideQuestionModelOverrideByScope: scoped.sideQuestionModelOverrideByScope,
-          sideQuestionQuotesByScope: scoped.sideQuestionQuotesByScope,
-          sideQuestionAttachmentsByScope: scoped.sideQuestionAttachmentsByScope,
+          stages: remapScopedRecord(s.stages),
+          composerDrafts: pruneDrafts(remapScopedRecord(s.composerDrafts)),
+          slashDirectives: pruneDrafts(remapScopedRecord(s.slashDirectives)),
+          inlineMentions: pruneDrafts(remapScopedRecord(s.inlineMentions)),
+          contextItems: remapScopedRecord(s.contextItems),
+          pastedAttachments: pruneDrafts(remapScopedRecord(s.pastedAttachments)),
+          diffQuotes: pruneDrafts(remapScopedRecord(s.diffQuotes)),
+          sideQuestionDrafts: pruneDrafts(scoped.sideQuestionDrafts),
         };
       });
 
@@ -1474,7 +1472,9 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       }
 
       syncAttentionIndicators(getState().fleet, getState().hostDetails);
-      ctx.actions.refreshSidebarView();
+      if (sidebarMetadataChanged) {
+        ctx.actions.refreshSidebarView();
+      }
       maybeAutoSyncOutdatedHosts();
       void drainPromptQueueIfIdle(hostId, detail);
 
@@ -2578,35 +2578,17 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           fallbackAgentId = nextCandidate?.agent_id ?? null;
         }
       }
-      const undoEntry: UndoArchiveEntry = {
+      const undoEntry = captureUndoArchiveEntry(
+        preArchive,
         hostId,
         agentId,
-        title: targetAgent?.title ?? agentId,
-        draft: preArchive.composerDrafts[tKey] ?? "",
-        slashDirective: preArchive.slashDirectives[tKey] ?? null,
-        inlineMentions: [...(preArchive.inlineMentions[tKey] ?? [])],
-        contexts: [...(preArchive.contextItems[tKey] ?? [])],
-        pastes: [...(preArchive.pastedAttachments[tKey] ?? [])],
-        quotes: [...(preArchive.diffQuotes[tKey] ?? [])],
-        sideQuestionDraft: preArchive.sideQuestionDrafts[tKey] ?? "",
-      };
-
+        targetAgent?.title ?? agentId,
+      );
       const archivedKeySet = new Set([tKey]);
-      const removedSidePanelAgents: Array<{ hostId: string; agentId: string }> = [
-        { hostId, agentId },
-      ];
-      const removedSidePanelKeys = new Set([tKey]);
-      for (const [hId, hDetail] of Object.entries(preArchive.hostDetails)) {
-        for (const ag of hDetail.agents) {
-          if (ag.parent_agent_id === agentId && (ag.parent_host_id ?? hId) === hostId) {
-            removedSidePanelAgents.push({ hostId: hId, agentId: ag.agent_id });
-            removedSidePanelKeys.add(threadScopeKey(hId, ag.agent_id));
-          }
-        }
-      }
+      const removedSidePanel = collectThreadAndChildAgents(preArchive.hostDetails, hostId, agentId);
       setState(
         (s) => {
-          let scoped = dropSidePanelScopes(s, removedSidePanelKeys, removedSidePanelAgents);
+          let scoped = dropSidePanelScopes(s, removedSidePanel.keys, removedSidePanel.agents);
           if (wasSelected && !fallbackAgentId) {
             scoped = switchSidePanelScope(scoped, `draft::${hostId}`, { dropCurrent: true });
           }
@@ -2631,13 +2613,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
                 archivedAtMs: Date.now(),
               },
             },
-            composerDrafts: omitRecordKeys(s.composerDrafts, archivedKeySet),
-            slashDirectives: omitRecordKeys(s.slashDirectives, archivedKeySet),
-            inlineMentions: omitRecordKeys(s.inlineMentions, archivedKeySet),
-            contextItems: omitRecordKeys(s.contextItems, archivedKeySet),
-            pastedAttachments: omitRecordKeys(s.pastedAttachments, archivedKeySet),
-            diffQuotes: omitRecordKeys(s.diffQuotes, archivedKeySet),
-            sideQuestionDrafts: omitRecordKeys(s.sideQuestionDrafts, archivedKeySet),
+            ...omitComposerScopeMaps(s, archivedKeySet),
             ...(wasSelected && !fallbackAgentId
               ? {
                   selectedAgentId: null,
@@ -2721,47 +2697,11 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
       setState(
         (s) => {
-          for (const tKey of deletedThreadKeys) {
-            for (const ctx of s.contextItems[tKey] ?? []) {
-              if (
-                (ctx.kind === "image" || ctx.kind === "file") &&
-                ctx.previewUrl?.startsWith("blob:")
-              ) {
-                URL.revokeObjectURL(ctx.previewUrl);
-              }
-            }
-          }
+          revokeContextPreviewUrls(s.contextItems, deletedThreadKeys);
           const scoped = dropSidePanelScopes(s, deletedThreadKeys, items);
           return {
             ...scoped,
-            archivedThreads: omitRecordKeys(s.archivedThreads, deletedThreadKeys),
-            threadCustomTitles: omitRecordKeys(s.threadCustomTitles, deletedThreadKeys),
-            stages: omitRecordKeys(s.stages, deletedThreadKeys),
-            stageRunningSubagentMeta: omitRecordKeys(
-              s.stageRunningSubagentMeta,
-              deletedThreadKeys,
-            ),
-            composerDrafts: omitRecordKeys(s.composerDrafts, deletedThreadKeys),
-            slashDirectives: omitRecordKeys(s.slashDirectives, deletedThreadKeys),
-            inlineMentions: omitRecordKeys(s.inlineMentions, deletedThreadKeys),
-            contextItems: omitRecordKeys(s.contextItems, deletedThreadKeys),
-            pastedAttachments: omitRecordKeys(s.pastedAttachments, deletedThreadKeys),
-            diffQuotes: omitRecordKeys(s.diffQuotes, deletedThreadKeys),
-            queuedPrompts: omitRecordKeys(s.queuedPrompts, deletedThreadKeys),
-            sideQuestionsByScope: omitRecordKeys(s.sideQuestionsByScope, deletedThreadKeys),
-            sideQuestionDrafts: omitRecordKeys(s.sideQuestionDrafts, deletedThreadKeys),
-            sideQuestionMetaByScope: omitRecordKeys(s.sideQuestionMetaByScope, deletedThreadKeys),
-            sideQuestionModelOverrideByScope: omitRecordKeys(
-              s.sideQuestionModelOverrideByScope,
-              deletedThreadKeys,
-            ),
-            sideQuestionQuotesByScope: omitRecordKeys(s.sideQuestionQuotesByScope, deletedThreadKeys),
-            sideQuestionAttachmentsByScope: omitRecordKeys(
-              s.sideQuestionAttachmentsByScope,
-              deletedThreadKeys,
-            ),
-            sessionCreatedPrs: omitRecordKeys(s.sessionCreatedPrs, deletedThreadKeys),
-            rewoundSessions: omitRecordKeys(s.rewoundSessions, deletedThreadKeys),
+            ...purgeThreadScopeMaps(s, deletedThreadKeys, { includeSideQuestions: true }),
           };
         },
         true,
@@ -2807,44 +2747,22 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
       if (hasDraftSnapshot) {
         setState((s) => {
-          const curDraft = s.composerDrafts[tKey] ?? "";
-          const curDirective = s.slashDirectives[tKey] ?? null;
-          const curInline = s.inlineMentions[tKey] ?? [];
-          const curContexts = s.contextItems[tKey] ?? [];
-          const curPastes = s.pastedAttachments[tKey] ?? [];
-          const curQuotes = s.diffQuotes[tKey] ?? [];
-          const curSideQuestion = s.sideQuestionDrafts[tKey] ?? "";
-
+          const restoreStr = (rec: Record<string, string>, val?: string) =>
+            !rec[tKey] && val ? { ...rec, [tKey]: val } : rec;
+          const restoreArr = <T>(rec: Record<string, T[]>, val?: T[]) =>
+            !(rec[tKey]?.length) && val?.length ? { ...rec, [tKey]: [...val] } : rec;
           return {
             ...s,
-            composerDrafts:
-              !curDraft && entry.draft
-                ? { ...s.composerDrafts, [tKey]: entry.draft }
-                : s.composerDrafts,
+            composerDrafts: restoreStr(s.composerDrafts, entry.draft),
             slashDirectives:
-              !curDirective && entry.slashDirective
+              !s.slashDirectives[tKey] && entry.slashDirective
                 ? { ...s.slashDirectives, [tKey]: entry.slashDirective }
                 : s.slashDirectives,
-            inlineMentions:
-              curInline.length === 0 && entry.inlineMentions && entry.inlineMentions.length > 0
-                ? { ...s.inlineMentions, [tKey]: [...entry.inlineMentions] }
-                : s.inlineMentions,
-            contextItems:
-              curContexts.length === 0 && entry.contexts && entry.contexts.length > 0
-                ? { ...s.contextItems, [tKey]: [...entry.contexts] }
-                : s.contextItems,
-            pastedAttachments:
-              curPastes.length === 0 && entry.pastes && entry.pastes.length > 0
-                ? { ...s.pastedAttachments, [tKey]: [...entry.pastes] }
-                : s.pastedAttachments,
-            diffQuotes:
-              curQuotes.length === 0 && entry.quotes && entry.quotes.length > 0
-                ? { ...s.diffQuotes, [tKey]: [...entry.quotes] }
-                : s.diffQuotes,
-            sideQuestionDrafts:
-              !curSideQuestion && entry.sideQuestionDraft
-                ? { ...s.sideQuestionDrafts, [tKey]: entry.sideQuestionDraft }
-                : s.sideQuestionDrafts,
+            inlineMentions: restoreArr(s.inlineMentions, entry.inlineMentions),
+            contextItems: restoreArr(s.contextItems, entry.contexts),
+            pastedAttachments: restoreArr(s.pastedAttachments, entry.pastes),
+            diffQuotes: restoreArr(s.diffQuotes, entry.quotes),
+            sideQuestionDrafts: restoreStr(s.sideQuestionDrafts, entry.sideQuestionDraft),
           };
         });
         draftPersistence.flushNow();
@@ -2883,19 +2801,12 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         fallbackAgentId = nextCandidate?.agent_id ?? null;
       }
 
-      const preArchive = getState();
-      const undoEntry: UndoArchiveEntry = {
+      const undoEntry = captureUndoArchiveEntry(
+        getState(),
         hostId,
         agentId,
-        title: targetAgent?.title ?? agentId,
-        draft: preArchive.composerDrafts[tKey] ?? "",
-        slashDirective: preArchive.slashDirectives[tKey] ?? null,
-        inlineMentions: [...(preArchive.inlineMentions[tKey] ?? [])],
-        contexts: [...(preArchive.contextItems[tKey] ?? [])],
-        pastes: [...(preArchive.pastedAttachments[tKey] ?? [])],
-        quotes: [...(preArchive.diffQuotes[tKey] ?? [])],
-        sideQuestionDraft: preArchive.sideQuestionDrafts[tKey] ?? "",
-      };
+        targetAgent?.title ?? agentId,
+      );
 
       const archivedKeySet = new Set([tKey]);
       setState(
@@ -2910,13 +2821,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               archivedAtMs: Date.now(),
             },
           },
-          composerDrafts: omitRecordKeys(s.composerDrafts, archivedKeySet),
-          slashDirectives: omitRecordKeys(s.slashDirectives, archivedKeySet),
-          inlineMentions: omitRecordKeys(s.inlineMentions, archivedKeySet),
-          contextItems: omitRecordKeys(s.contextItems, archivedKeySet),
-          pastedAttachments: omitRecordKeys(s.pastedAttachments, archivedKeySet),
-          diffQuotes: omitRecordKeys(s.diffQuotes, archivedKeySet),
-          sideQuestionDrafts: omitRecordKeys(s.sideQuestionDrafts, archivedKeySet),
+          ...omitComposerScopeMaps(s, archivedKeySet),
           ...(wasSelected && !fallbackAgentId
             ? {
                 selectedAgentId: null,
@@ -2944,6 +2849,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
     async deleteThreadPermanently(hostId: string, agentId: string): Promise<void> {
       const tKey = threadScopeKey(hostId, agentId);
+      const keySet = new Set([tKey]);
       const wasSelected =
         !getState().isDraftNewSession &&
         getState().selectedHostId === hostId &&
@@ -2951,91 +2857,15 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
       setState(
         (s) => {
-          const nextArchived = { ...s.archivedThreads };
-          delete nextArchived[tKey];
-          const nextTitles = { ...s.threadCustomTitles };
-          delete nextTitles[tKey];
-          const nextStages = { ...s.stages };
-          delete nextStages[tKey];
-          const nextDrafts = { ...s.composerDrafts };
-          delete nextDrafts[tKey];
-          const nextDirectives = { ...s.slashDirectives };
-          delete nextDirectives[tKey];
-          const nextInline = { ...s.inlineMentions };
-          delete nextInline[tKey];
-          const nextContexts = { ...s.contextItems };
-          for (const ctx of nextContexts[tKey] ?? []) {
-            if (
-              (ctx.kind === "image" || ctx.kind === "file") &&
-              ctx.previewUrl?.startsWith("blob:")
-            ) {
-              URL.revokeObjectURL(ctx.previewUrl);
-            }
-          }
-          delete nextContexts[tKey];
-          const nextPastes = { ...s.pastedAttachments };
-          delete nextPastes[tKey];
-          const nextQuotes = { ...s.diffQuotes };
-          delete nextQuotes[tKey];
-          const nextQueued = { ...s.queuedPrompts };
-          delete nextQueued[tKey];
-          const nextSideQ = { ...s.sideQuestionsByScope };
-          delete nextSideQ[tKey];
-          const nextSideQDrafts = { ...s.sideQuestionDrafts };
-          delete nextSideQDrafts[tKey];
-          const nextSideQMeta = { ...s.sideQuestionMetaByScope };
-          delete nextSideQMeta[tKey];
-          const nextSideQOverrides = { ...s.sideQuestionModelOverrideByScope };
-          delete nextSideQOverrides[tKey];
-          const nextSideQQuotes = { ...s.sideQuestionQuotesByScope };
-          delete nextSideQQuotes[tKey];
-          const nextSideQAttachments = { ...s.sideQuestionAttachmentsByScope };
-          delete nextSideQAttachments[tKey];
-          const nextCreatedPrs = { ...s.sessionCreatedPrs };
-          delete nextCreatedPrs[tKey];
-          const nextRewound = { ...s.rewoundSessions };
-          delete nextRewound[tKey];
-          const nextRunningMeta =
-            tKey in s.stageRunningSubagentMeta
-              ? omitRecordKeys(s.stageRunningSubagentMeta, new Set([tKey]))
-              : s.stageRunningSubagentMeta;
-          const removedSidePanelAgents: Array<{ hostId: string; agentId: string }> = [
-            { hostId, agentId },
-          ];
-          const removedSidePanelKeys = new Set([tKey]);
-          for (const [hId, hDetail] of Object.entries(s.hostDetails)) {
-            for (const ag of hDetail.agents) {
-              if (ag.parent_agent_id === agentId && (ag.parent_host_id ?? hId) === hostId) {
-                removedSidePanelAgents.push({ hostId: hId, agentId: ag.agent_id });
-                removedSidePanelKeys.add(threadScopeKey(hId, ag.agent_id));
-              }
-            }
-          }
-          let scoped = dropSidePanelScopes(s, removedSidePanelKeys, removedSidePanelAgents);
+          revokeContextPreviewUrls(s.contextItems, keySet);
+          const removedSidePanel = collectThreadAndChildAgents(s.hostDetails, hostId, agentId);
+          let scoped = dropSidePanelScopes(s, removedSidePanel.keys, removedSidePanel.agents);
           if (wasSelected) {
             scoped = switchSidePanelScope(scoped, `draft::${hostId}`, { dropCurrent: true });
           }
           return {
             ...scoped,
-            archivedThreads: nextArchived,
-            threadCustomTitles: nextTitles,
-            stages: nextStages,
-            stageRunningSubagentMeta: nextRunningMeta,
-            composerDrafts: nextDrafts,
-            slashDirectives: nextDirectives,
-            inlineMentions: nextInline,
-            contextItems: nextContexts,
-            pastedAttachments: nextPastes,
-            diffQuotes: nextQuotes,
-            queuedPrompts: nextQueued,
-            sideQuestionsByScope: nextSideQ,
-            sideQuestionDrafts: nextSideQDrafts,
-            sideQuestionMetaByScope: nextSideQMeta,
-            sideQuestionModelOverrideByScope: nextSideQOverrides,
-            sideQuestionQuotesByScope: nextSideQQuotes,
-            sideQuestionAttachmentsByScope: nextSideQAttachments,
-            sessionCreatedPrs: nextCreatedPrs,
-            rewoundSessions: nextRewound,
+            ...purgeThreadScopeMaps(s, keySet, { includeSideQuestions: true }),
             ...(wasSelected ? { selectedAgentId: null, isDraftNewSession: true } : {}),
           };
         },
@@ -3045,7 +2875,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
       lastReportedSeenSeq.delete(tKey);
       stagePullGates.delete(tKey);
-      ctx.pruneStageKeyAccess(new Set([tKey]));
+      ctx.pruneStageKeyAccess(keySet);
       await orbitIpc.deleteAgent(hostId, agentId);
       ctx.actions.refreshSidebarView();
       notifyToast(t("store.conversationDeleted"));
@@ -3655,21 +3485,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             isDraftNewSession: nextDraft,
             hiddenProjectKeys: nextHidden,
             collapsedProjectIds: nextCollapsed,
-            archivedThreads: omitRecordKeys(s.archivedThreads, deletedThreadKeys),
-            threadCustomTitles: omitRecordKeys(s.threadCustomTitles, deletedThreadKeys),
-            stages: omitRecordKeys(s.stages, deletedThreadKeys),
-            stageRunningSubagentMeta: omitRecordKeys(
-              s.stageRunningSubagentMeta,
-              deletedThreadKeys,
-            ),
-            composerDrafts: omitRecordKeys(s.composerDrafts, deletedThreadKeys),
-            slashDirectives: omitRecordKeys(s.slashDirectives, deletedThreadKeys),
-            inlineMentions: omitRecordKeys(s.inlineMentions, deletedThreadKeys),
-            contextItems: omitRecordKeys(s.contextItems, deletedThreadKeys),
-            pastedAttachments: omitRecordKeys(s.pastedAttachments, deletedThreadKeys),
-            diffQuotes: omitRecordKeys(s.diffQuotes, deletedThreadKeys),
-            queuedPrompts: omitRecordKeys(s.queuedPrompts, deletedThreadKeys),
-            sideQuestionDrafts: omitRecordKeys(s.sideQuestionDrafts, deletedThreadKeys),
+            ...purgeThreadScopeMaps(s, deletedThreadKeys),
           };
         }, true);
         draftPersistence.removeScopes(deletedThreadKeys, true);
@@ -3798,36 +3614,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         role?: string;
       },
     ): void {
-      const keys: string[] = [];
-      if (target.id) keys.push(subagentArchiveKey(hostId, parentAgentId, target.id));
-      if (target.providerSubagentId) {
-        keys.push(subagentArchiveKey(hostId, parentAgentId, target.providerSubagentId));
-      }
-      if (target.childAgentId) {
-        keys.push(subagentArchiveKey(hostId, parentAgentId, target.childAgentId));
-      }
-      if (target.childAgentId) {
-        const hasManaged = getState().hostDetails[hostId]?.agents.some(
-          (a) => a.agent_id === target.childAgentId,
-        );
-        if (hasManaged) {
-          ctx.actions.archiveThread(hostId, target.childAgentId);
-        }
-      }
-      setState(
-        (s) => {
-          const nextArchived = { ...s.archivedSubagents };
-          for (const k of keys) {
-            nextArchived[k] = true;
-          }
-          const scoped = removeSubagentTabsFromScopes(s, hostId, parentAgentId, [target]);
-          return {
-            ...scoped,
-            archivedSubagents: nextArchived,
-          };
-        },
-        true,
-      );
+      archiveSubagentTargets(hostId, parentAgentId, [target]);
       if (!target.childAgentId) {
         notifyToast(
           target.role
@@ -3836,7 +3623,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         );
       }
     },
-
 
     archiveFinishedSubagents(
       hostId: string,
@@ -3848,37 +3634,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       }>,
     ): void {
       if (targets.length === 0) return;
-      const managedIds = new Set<string>();
-      const keys: string[] = [];
-      for (const target of targets) {
-        if (target.id) keys.push(subagentArchiveKey(hostId, parentAgentId, target.id));
-        if (target.providerSubagentId) {
-          keys.push(subagentArchiveKey(hostId, parentAgentId, target.providerSubagentId));
-        }
-        if (target.childAgentId) {
-          keys.push(subagentArchiveKey(hostId, parentAgentId, target.childAgentId));
-          if (getState().hostDetails[hostId]?.agents.some((a) => a.agent_id === target.childAgentId)) {
-            managedIds.add(target.childAgentId);
-          }
-        }
-      }
-      for (const cid of managedIds) {
-        ctx.actions.archiveThread(hostId, cid);
-      }
-      setState(
-        (s) => {
-          const nextArchived = { ...s.archivedSubagents };
-          for (const k of keys) {
-            nextArchived[k] = true;
-          }
-          const scoped = removeSubagentTabsFromScopes(s, hostId, parentAgentId, targets);
-          return {
-            ...scoped,
-            archivedSubagents: nextArchived,
-          };
-        },
-        true,
-      );
+      archiveSubagentTargets(hostId, parentAgentId, targets);
       notifyToast(t("store.archivedFinishedSubagents", { count: targets.length }));
     },
   };

@@ -4,6 +4,7 @@ import {
   SettingCard,
   SettingGroupLabel,
   SettingResourceRow,
+  useHostIsOnline,
 } from "./settings-primitives";
 import { IconButton } from "@/components/ui/icon-button";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -28,12 +29,7 @@ export function HostLspSection({
   workspacePicker?: ReactNode;
 }) {
   const { t } = useI18n();
-  const online = useOrbitSelector((s) => {
-    const state = s.fleet.hosts.find(
-      (h) => h.host_id === hostId,
-    )?.connection_state;
-    return state === "online_direct" || state === "online_relay";
-  });
+  const online = useHostIsOnline(hostId);
   const effectiveCwd = workspaceCwd && workspaceCwd !== "~" ? workspaceCwd : null;
   const entry = useOrbitSelector((s) =>
     effectiveCwd ? s.lspServersByWorkspace[`${hostId}::${effectiveCwd}`] : null,

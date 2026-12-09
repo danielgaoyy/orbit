@@ -22,10 +22,14 @@ use uuid::Uuid;
 
 use crate::attachments::build_claude_content_blocks_async;
 use crate::driver::{
-    DeferredPromptPriority, DriverCommand, DriverEvent, OrbitMcpLaunchSpec, PromptOrigin,
-    ProviderSessionHandle, QueuedDriverPrompt, SessionLaunchConfig, emit_dropped_queued_prompts,
-    emit_prompt_delivery, emit_shim_frame_boundary, emit_turn_activated,
-    hydrate_persisted_deferred_prompts_with_settlement,
+    ActorRuntimeCore, ConfirmUncertainStep, ControlCommandReceipt, ControlOpWireKind,
+    DeferredOpenSegments, DeferredPromptPriority, DriverCommand, DriverEvent, EofAttributionStep,
+    FrameAttributionStep, FrameUncertainStep, NextShimFrameAction, OrbitMcpLaunchSpec,
+    PendingControlBatch, PlannedControlStep, PromptOrigin, ProviderSessionHandle,
+    QueuedDriverPrompt, ReattachSegmentGuard, SessionLaunchConfig, SessionRpcRegistry,
+    UncertainPreSendResolution, UncertainPromptDispatch, UncertainWakeStep, deferred_priority_for,
+    emit_prompt_delivery, emit_turn_activated, emit_turn_running_dispatched,
+    handle_query_write_status, submit_planned_control_batch, wait_deadline,
 };
 
 const CLAUDE_MCP_FILE_PREFIX: &str = "claude-mcp-";
@@ -678,7 +682,7 @@ pub async fn spawn_claude_session(
     let shim_instance_id = shim.shim_instance_id().map(ToOwned::to_owned);
     let exit_ledger_path = shim.exit_ledger_path().map(ToOwned::to_owned);
 
-    tokio::spawn(run_claude_actor(
+    tokio::spawn(Box::pin(run_claude_actor(
         cfg,
         preassigned_session_id,
         shim,
@@ -689,7 +693,7 @@ pub async fn spawn_claude_session(
         startup_fast_notice,
         cmd_rx,
         evt_tx,
-    ));
+    )));
 
     Ok(ProviderSessionHandle {
         cmd_tx,
@@ -726,15 +730,103 @@ struct PendingClaudePlanModeSwitch {
 struct SuspendedClaudeLiveTurn {
     turn_id: String,
     message_ids: Vec<String>,
+    active_msg_id: String,
     streamed_blocks: HashMap<u64, (String, String)>,
     emitted_text_in_turn: bool,
     last_call_prompt_tokens: Option<u64>,
     root_turn_model: Option<String>,
+    reattach_guard: crate::driver::ReattachSegmentGuard,
+    deferred_open_segments: crate::driver::DeferredOpenSegments,
+}
+
+const MAX_DECLARED_CLAUDE_TASKS: usize = 256;
+
+/// Evicts oldest terminal (non-`Running`) subagent descriptors from `declared_tasks` (and their
+/// reverse mappings in `tool_use_to_task`) once the map exceeds `max_entries`, while preserving
+/// every still-`Running` subagent.
+fn prune_completed_declared_tasks(
+    declared_tasks: &mut HashMap<String, ProviderSubagentDescriptor>,
+    tool_use_to_task: &mut HashMap<String, String>,
+    max_entries: usize,
+) {
+    if declared_tasks.len() <= max_entries {
+        return;
+    }
+    let mut terminal: Vec<(String, chrono::DateTime<Utc>)> = declared_tasks
+        .iter()
+        .filter(|(_, d)| d.status != ProviderSubagentStatus::Running)
+        .map(|(k, d)| (k.clone(), d.updated_at))
+        .collect();
+    terminal.sort_by_key(|(_, ts)| *ts);
+    let to_remove = declared_tasks.len().saturating_sub(max_entries);
+    let mut removed_ids: HashSet<String> = HashSet::new();
+    for (tid, _) in terminal.into_iter().take(to_remove) {
+        declared_tasks.remove(&tid);
+        removed_ids.insert(tid);
+    }
+    if !removed_ids.is_empty() {
+        tool_use_to_task.retain(|_, tid| !removed_ids.contains(tid));
+    }
+}
+
+/// Restores open (`streaming == true`) assistant message accumulators & segment provenance for a
+/// Claude turn entered during cold-reattach replay (R21-01 / R22-02), matching ACP & Pi.
+#[allow(clippy::too_many_arguments)]
+fn hydrate_claude_turn_open_segments(
+    active_msg_id: &mut String,
+    streamed_blocks: &mut HashMap<u64, (String, String)>,
+    emitted_text_in_turn: &mut bool,
+    reattach_guard: &mut crate::driver::ReattachSegmentGuard,
+    deferred_open_segments: &mut crate::driver::DeferredOpenSegments,
+    turn_id: &str,
+    boot_seq: u64,
+    historical_open_segments: &mut HashMap<String, Vec<crate::driver::PersistedOpenSegment>>,
+) {
+    streamed_blocks.clear();
+    *emitted_text_in_turn = false;
+    reattach_guard.clear();
+    deferred_open_segments.clear();
+    let Some(open_segs) = historical_open_segments.remove(turn_id) else {
+        return;
+    };
+    for seg in open_segs {
+        if seg.item_id.is_empty() {
+            continue;
+        }
+        if seg.covered_through_shim_seq > 0 {
+            reattach_guard.insert_provenance(
+                seg.item_id.clone(),
+                crate::driver::OpenSegmentReattachProvenance {
+                    covered_through_shim_seq: seg.covered_through_shim_seq,
+                    first_source_shim_seq: seg.effective_first_seq(),
+                    has_legacy_unsequenced: false,
+                    ambiguous_ring_evicted_legacy: false,
+                },
+            );
+        }
+        if seg.effective_first_seq() > boot_seq {
+            if let Some((base_id, _)) = seg.item_id.rsplit_once('_')
+                && !base_id.is_empty()
+            {
+                *active_msg_id = base_id.to_string();
+            }
+            deferred_open_segments.insert(seg.item_id, seg.text);
+            continue;
+        }
+        if let Some((base_id, idx_str)) = seg.item_id.rsplit_once('_')
+            && let Ok(idx) = idx_str.parse::<u64>()
+            && !base_id.is_empty()
+        {
+            *active_msg_id = base_id.to_string();
+            streamed_blocks.insert(idx, ("text".into(), seg.text));
+            *emitted_text_in_turn = true;
+        }
+    }
 }
 
 fn hydrate_reattached_claude_bg_tasks(
     persisted: &[crate::PersistedBackgroundTask],
-    tool_cache: &mut HashMap<String, ToolCallDetail>,
+    tool_cache: &mut crate::driver::ToolCallCache<ToolCallDetail>,
     bg_bash_tasks: &mut HashMap<String, (String, ToolCallDetail, BackgroundTaskInfo)>,
     bg_tool_use_to_task: &mut HashMap<String, String>,
     bg_tool_uses: &mut HashMap<String, BackgroundTaskInfo>,
@@ -785,9 +877,9 @@ async fn handle_claude_task_notification(
     bg_bash_tasks: &mut HashMap<String, (String, ToolCallDetail, BackgroundTaskInfo)>,
     bg_tool_use_to_task: &mut HashMap<String, String>,
     bg_tool_uses: &mut HashMap<String, BackgroundTaskInfo>,
-    tool_cache: &mut HashMap<String, ToolCallDetail>,
+    tool_cache: &mut crate::driver::ToolCallCache<ToolCallDetail>,
     declared_tasks: &mut HashMap<String, ProviderSubagentDescriptor>,
-    tool_use_to_task: &HashMap<String, String>,
+    tool_use_to_task: &mut HashMap<String, String>,
     evt_tx: &mpsc::Sender<DriverEvent>,
 ) {
     let raw_task_id = val
@@ -811,7 +903,7 @@ async fn handle_claude_task_notification(
     {
         bg_tool_use_to_task.remove(&call_id);
         bg_tool_uses.remove(&call_id);
-        tool_cache.remove(&call_id);
+        tool_cache.complete(&call_id);
         if bg_info.log_path.is_none() {
             bg_info.log_path = val
                 .get("output_file")
@@ -917,6 +1009,7 @@ async fn handle_claude_task_notification(
             declared_tasks.insert(tid.clone(), synthesized.clone());
             synthesized
         };
+        prune_completed_declared_tasks(declared_tasks, tool_use_to_task, MAX_DECLARED_CLAUDE_TASKS);
         let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
         if let Some(summary) = val.get("summary").and_then(|v| v.as_str())
             && !summary.trim().is_empty()
@@ -960,78 +1053,6 @@ fn claude_bg_waiting_source_label(
     }
 }
 
-async fn deny_pending_claude_perms(
-    shim: &orbit_shim::ShimClient,
-    pending_perms: &mut HashMap<String, PendingClaudePerm>,
-    pending_perm_order: &mut VecDeque<String>,
-    interrupt: bool,
-) {
-    pending_perm_order.clear();
-    for (_, p) in pending_perms.drain() {
-        let resp = json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success",
-                "request_id": p.control_request_id,
-                "response": {
-                    "behavior": "deny",
-                    "message": "Turn interrupted from Orbit",
-                    "interrupt": interrupt,
-                    "toolUseID": p.tool_use_id,
-                    "decisionClassification": "user_reject"
-                }
-            }
-        });
-        let _ = shim.write_stdin_line(resp.to_string()).await;
-    }
-}
-
-async fn emit_claude_post_perm_status(
-    pending_perms: &HashMap<String, PendingClaudePerm>,
-    pending_perm_order: &mut VecDeque<String>,
-    active_turn_id: &Option<String>,
-    autonomous_wakeup_turn_id: &Option<String>,
-    evt_tx: &mpsc::Sender<DriverEvent>,
-) {
-    while let Some(front) = pending_perm_order.front() {
-        if pending_perms.contains_key(front) {
-            break;
-        }
-        pending_perm_order.pop_front();
-    }
-    let next_req_id = pending_perm_order
-        .front()
-        .cloned()
-        .or_else(|| pending_perms.keys().next().cloned());
-    if let Some(req_id) = next_req_id {
-        let turn_id = active_turn_id
-            .clone()
-            .or_else(|| autonomous_wakeup_turn_id.clone())
-            .unwrap_or_default();
-        let _ = evt_tx
-            .send(DriverEvent::StatusChanged(
-                AgentStatus::AwaitingPermission {
-                    turn_id,
-                    request_id: req_id,
-                },
-            ))
-            .await;
-    } else if let Some(tid) = active_turn_id {
-        let _ = evt_tx
-            .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                turn_id: tid.clone(),
-            }))
-            .await;
-    } else if let Some(wake_tid) = autonomous_wakeup_turn_id {
-        let _ = evt_tx
-            .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                turn_id: wake_tid.clone(),
-                source: "background_task".into(),
-            }))
-            .await;
-    }
-}
-
 fn build_claude_user_frame(
     session_id: &str,
     content_blocks: Vec<Value>,
@@ -1057,22 +1078,2375 @@ fn build_claude_user_frame(
     Value::Object(obj)
 }
 
+enum ClaudeSettingEffect {
+    Mode(SessionMode),
+    Model(String),
+    Effort(ReasoningEffort),
+    FastMode(bool),
+}
+
+fn apply_settled_claude_control_field(
+    tf: &str,
+    tv: &str,
+    current_mode: &mut SessionMode,
+    emitted_model_known: &mut bool,
+    session_model: &mut Option<String>,
+    active_fast_mode: &mut bool,
+    confirmed_fast_mode: &mut bool,
+) -> Option<SessionMode> {
+    match tf {
+        "mode" => serde_json::from_str::<SessionMode>(tv).ok().inspect(|md| {
+            *current_mode = md.clone();
+        }),
+        "model" if !tv.is_empty() => {
+            *emitted_model_known = true;
+            *session_model = Some(tv.to_string());
+            None
+        }
+        "fast_mode" => {
+            let en = tv == "true" || tv == "1";
+            *active_fast_mode = en;
+            *confirmed_fast_mode = en;
+            None
+        }
+        _ => None,
+    }
+}
+
+struct ClaudeActorState {
+    cfg: SessionLaunchConfig,
+    session_id: String,
+    shim: orbit_shim::ShimClient,
+    is_reattached: bool,
+    forked_natively: bool,
+    inject_handoff_on_next_prompt: bool,
+    evt_tx: mpsc::Sender<DriverEvent>,
+    core: ActorRuntimeCore,
+    emitted_session_init: bool,
+    emitted_model_known: bool,
+    session_model: Option<String>,
+    pending_handoff_context: Option<String>,
+    pending_fork_first_prompt: Option<QueuedDriverPrompt>,
+    next_ctrl_id: i64,
+    pending_control_batches: HashMap<String, PendingControlBatch<ClaudeSettingEffect>>,
+    pending_plan_mode_switches: HashMap<String, PendingClaudePlanModeSwitch>,
+    active_turn_id: Option<String>,
+    active_msg_id: String,
+    streamed_blocks: HashMap<u64, (String, String)>,
+    emitted_text_in_turn: bool,
+    reattach_guard: ReattachSegmentGuard,
+    deferred_open_segments: DeferredOpenSegments,
+    suspended_live_turn: Option<SuspendedClaudeLiveTurn>,
+    last_call_prompt_tokens: Option<u64>,
+    root_turn_model: Option<String>,
+    managed_dispatches: HashSet<String>,
+    pending_perms: HashMap<String, PendingClaudePerm>,
+    pending_perm_order: VecDeque<String>,
+    autonomous_wakeup_turn_id: Option<String>,
+    bg_wait_turn_id: Option<String>,
+    user_interrupted: bool,
+    steer_interrupt_sent_for_turn: bool,
+    declared_tasks: HashMap<String, ProviderSubagentDescriptor>,
+    tool_use_to_task: HashMap<String, String>,
+    bg_bash_tasks: HashMap<String, (String, ToolCallDetail, BackgroundTaskInfo)>,
+    bg_tool_use_to_task: HashMap<String, String>,
+    bg_tool_uses: HashMap<String, BackgroundTaskInfo>,
+    confirmed_fast_mode: bool,
+    active_fast_mode: bool,
+    pending_fast_mode_reqs: HashMap<String, bool>,
+    current_mode: SessionMode,
+    last_plan_file_path: Option<String>,
+    last_assistant_text: Option<String>,
+}
+
+impl ClaudeActorState {
+    async fn next_ctrl_request_id(&mut self) -> String {
+        let cid = self
+            .core
+            .rpc_registry
+            .reserve_rpc_id(&mut self.next_ctrl_id)
+            .await
+            .unwrap_or_else(|_| {
+                let id = self.next_ctrl_id;
+                self.next_ctrl_id = self.next_ctrl_id.saturating_add(1);
+                id
+            });
+        format!("ctrl_{cid}")
+    }
+
+    async fn send_interrupt_control_request(&mut self, cancel_queued: bool) {
+        let rid = self.next_ctrl_request_id().await;
+        let req = json!({
+            "request_id": rid,
+            "type": "control_request",
+            "request": {
+                "subtype": "interrupt",
+                "cancel_queued": cancel_queued
+            }
+        });
+        let _ = self.shim.write_stdin_line(req.to_string()).await;
+    }
+
+    async fn deny_pending_perms(&mut self, interrupt: bool) {
+        self.pending_perm_order.clear();
+        for (_, p) in self.pending_perms.drain() {
+            let resp = json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": p.control_request_id,
+                    "response": {
+                        "behavior": "deny",
+                        "message": "Turn interrupted from Orbit",
+                        "interrupt": interrupt,
+                        "toolUseID": p.tool_use_id,
+                        "decisionClassification": "user_reject"
+                    }
+                }
+            });
+            let _ = self.shim.write_stdin_line(resp.to_string()).await;
+        }
+    }
+
+    async fn emit_post_perm_status(&mut self) {
+        while let Some(front) = self.pending_perm_order.front() {
+            if self.pending_perms.contains_key(front) {
+                break;
+            }
+            self.pending_perm_order.pop_front();
+        }
+        let next_req_id = self
+            .pending_perm_order
+            .front()
+            .cloned()
+            .or_else(|| self.pending_perms.keys().next().cloned());
+        if let Some(req_id) = next_req_id {
+            let turn_id = self
+                .active_turn_id
+                .clone()
+                .or_else(|| self.autonomous_wakeup_turn_id.clone())
+                .unwrap_or_default();
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::StatusChanged(
+                    AgentStatus::AwaitingPermission {
+                        turn_id,
+                        request_id: req_id,
+                    },
+                ))
+                .await;
+        } else if let Some(tid) = &self.active_turn_id {
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::StatusChanged(AgentStatus::Running {
+                    turn_id: tid.clone(),
+                }))
+                .await;
+        } else if let Some(wake_tid) = &self.autonomous_wakeup_turn_id {
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
+                    turn_id: wake_tid.clone(),
+                    source: "background_task".into(),
+                }))
+                .await;
+        }
+    }
+
+    fn reset_turn_accumulators(&mut self) {
+        self.bg_wait_turn_id = None;
+        self.steer_interrupt_sent_for_turn = false;
+        self.streamed_blocks.clear();
+        self.emitted_text_in_turn = false;
+        self.last_call_prompt_tokens = None;
+        self.root_turn_model = None;
+    }
+
+    fn hydrate_turn_open_segments(&mut self, turn_id: &str) {
+        hydrate_claude_turn_open_segments(
+            &mut self.active_msg_id,
+            &mut self.streamed_blocks,
+            &mut self.emitted_text_in_turn,
+            &mut self.reattach_guard,
+            &mut self.deferred_open_segments,
+            turn_id,
+            self.core.boot_seq,
+            &mut self.core.historical_open_segments,
+        );
+        self.last_call_prompt_tokens = None;
+        self.root_turn_model = None;
+    }
+
+    fn restore_suspended_turn_fields(
+        &mut self,
+        suspended: SuspendedClaudeLiveTurn,
+        fallback_message_ids: Option<Vec<String>>,
+    ) -> String {
+        let tid = suspended.turn_id.clone();
+        self.active_turn_id = Some(suspended.turn_id);
+        self.core.active_turn_message_ids = if !suspended.message_ids.is_empty() {
+            suspended.message_ids
+        } else {
+            fallback_message_ids.unwrap_or_default()
+        };
+        self.active_msg_id = suspended.active_msg_id;
+        self.streamed_blocks = suspended.streamed_blocks;
+        self.emitted_text_in_turn = suspended.emitted_text_in_turn;
+        self.last_call_prompt_tokens = suspended.last_call_prompt_tokens;
+        self.root_turn_model = suspended.root_turn_model;
+        self.reattach_guard = suspended.reattach_guard;
+        self.deferred_open_segments = suspended.deferred_open_segments;
+        tid
+    }
+
+    async fn activate_reattach_turn(
+        &mut self,
+        already: QueuedDriverPrompt,
+        historical_recovery: bool,
+    ) {
+        if historical_recovery {
+            if !self.core.active_turn_is_historical_recovery
+                && let Some(live_tid) = self.active_turn_id.take()
+            {
+                self.suspended_live_turn = Some(SuspendedClaudeLiveTurn {
+                    turn_id: live_tid,
+                    message_ids: std::mem::take(&mut self.core.active_turn_message_ids),
+                    active_msg_id: self.active_msg_id.clone(),
+                    streamed_blocks: std::mem::take(&mut self.streamed_blocks),
+                    emitted_text_in_turn: self.emitted_text_in_turn,
+                    last_call_prompt_tokens: self.last_call_prompt_tokens.take(),
+                    root_turn_model: self.root_turn_model.take(),
+                    reattach_guard: std::mem::take(&mut self.reattach_guard),
+                    deferred_open_segments: std::mem::take(&mut self.deferred_open_segments),
+                });
+            }
+            self.bg_wait_turn_id = None;
+            self.steer_interrupt_sent_for_turn = false;
+            self.core.active_turn_is_historical_recovery = true;
+            self.active_turn_id = Some(already.turn_id.clone());
+            self.core.active_turn_message_ids = already.message_ids;
+            self.hydrate_turn_open_segments(&already.turn_id);
+            emit_turn_activated(&self.evt_tx, &already.turn_id, already.message_id).await;
+            return;
+        }
+        self.bg_wait_turn_id = None;
+        self.steer_interrupt_sent_for_turn = false;
+        self.core.active_turn_is_historical_recovery = false;
+        if self
+            .suspended_live_turn
+            .as_ref()
+            .is_some_and(|s| s.turn_id == already.turn_id)
+            && let Some(suspended) = self.suspended_live_turn.take()
+        {
+            self.restore_suspended_turn_fields(suspended, Some(already.message_ids));
+        } else {
+            self.active_turn_id = Some(already.turn_id.clone());
+            self.core.active_turn_message_ids = already.message_ids;
+            self.hydrate_turn_open_segments(&already.turn_id);
+        }
+        emit_turn_running_dispatched(
+            &self.evt_tx,
+            &already.turn_id,
+            already.message_id,
+            &self.core.active_turn_message_ids,
+        )
+        .await;
+    }
+
+    async fn promote_uncertain_prompt(&mut self, u: UncertainPromptDispatch) {
+        self.core.seen_prompt_ids.record(u.message_id.as_deref());
+        self.reset_turn_accumulators();
+        self.active_turn_id = Some(u.turn_id.clone());
+        self.core.active_turn_message_ids = u.message_ids;
+        emit_turn_running_dispatched(
+            &self.evt_tx,
+            &u.turn_id,
+            u.message_id,
+            &self.core.active_turn_message_ids,
+        )
+        .await;
+    }
+
+    async fn dispatch_queued_prompt(
+        &mut self,
+        next_q: QueuedDriverPrompt,
+        fatal_on_any_err: bool,
+    ) -> bool {
+        let content_blocks =
+            build_claude_content_blocks_async(next_q.prompt, self.cfg.attachments_dir.clone())
+                .await;
+        let user_frame = build_claude_user_frame(&self.session_id, content_blocks, false);
+        if let Err(err) = crate::driver::write_prompt_to_shim(
+            &self.shim,
+            user_frame.to_string(),
+            next_q.message_id.clone(),
+            Some(next_q.turn_id.clone()),
+        )
+        .await
+        {
+            emit_prompt_delivery(
+                &self.evt_tx,
+                &next_q.turn_id,
+                &next_q.message_ids,
+                AgentMessageDeliveryStatus::Dropped,
+                None,
+            )
+            .await;
+            if fatal_on_any_err {
+                self.core.drop_queued_prompts(&self.evt_tx).await;
+                return false;
+            }
+            return !matches!(err, orbit_shim::ShimError::ChannelClosed);
+        }
+        self.reset_turn_accumulators();
+        self.active_turn_id = Some(next_q.turn_id.clone());
+        self.core.active_turn_message_ids = next_q.message_ids;
+        emit_turn_running_dispatched(
+            &self.evt_tx,
+            &next_q.turn_id,
+            next_q.message_id,
+            &self.core.active_turn_message_ids,
+        )
+        .await;
+        true
+    }
+
+    async fn ensure_autonomous_wakeup_if_idle(&mut self) {
+        if self.active_turn_id.is_none() && self.autonomous_wakeup_turn_id.is_none() {
+            let wake_tid = format!("wakeup_{}", Uuid::new_v4().simple());
+            self.reset_turn_accumulators();
+            self.autonomous_wakeup_turn_id = Some(wake_tid.clone());
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
+                    turn_id: wake_tid,
+                    source: "background_task".into(),
+                }))
+                .await;
+        }
+    }
+
+    async fn handle_runtime_settings(
+        &mut self,
+        new_mode: Option<SessionMode>,
+        model: Option<String>,
+        effort: Option<ReasoningEffort>,
+        fast_mode: Option<bool>,
+        ack: Option<ControlCommandReceipt>,
+    ) {
+        if !ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
+            return;
+        }
+        let mut planned: Vec<PlannedControlStep<ClaudeSettingEffect>> = Vec::new();
+        if let Some(md) = new_mode {
+            let tv = serde_json::to_string(&md).unwrap_or_else(|_| "\"default\"".to_string());
+            let req = json!({
+                "type": "control_request",
+                "request": {
+                    "subtype": "set_permission_mode",
+                    "mode": claude_mode_flag(&md)
+                }
+            });
+            planned.push(PlannedControlStep {
+                method: "set_permission_mode".into(),
+                target_field: "mode",
+                target_value: tv,
+                payload_template: req.to_string(),
+                effect: ClaudeSettingEffect::Mode(md),
+            });
+        }
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            let req = json!({
+                "type": "control_request",
+                "request": {
+                    "subtype": "set_model",
+                    "model": m
+                }
+            });
+            planned.push(PlannedControlStep {
+                method: "set_model".into(),
+                target_field: "model",
+                target_value: m.clone(),
+                payload_template: req.to_string(),
+                effect: ClaudeSettingEffect::Model(m),
+            });
+        }
+        if let Some(eff) = effort {
+            let tv = serde_json::to_string(&eff).unwrap_or_default();
+            let req = build_claude_effort_control_request("", eff);
+            let method = if matches!(eff, ReasoningEffort::Off) {
+                "set_max_thinking_tokens"
+            } else {
+                "apply_flag_settings"
+            };
+            planned.push(PlannedControlStep {
+                method: method.into(),
+                target_field: "effort",
+                target_value: tv,
+                payload_template: req.to_string(),
+                effect: ClaudeSettingEffect::Effort(eff),
+            });
+        }
+        let has_in_flight_fast_mode = self.pending_control_batches.values().any(|b| {
+            matches!(b.current.effect, ClaudeSettingEffect::FastMode(_))
+                || b.remaining
+                    .iter()
+                    .any(|r| matches!(r.effect, ClaudeSettingEffect::FastMode(_)))
+        });
+        if let Some(enabled) = fast_mode
+            && (enabled != self.active_fast_mode || has_in_flight_fast_mode)
+        {
+            let req = build_claude_fast_mode_control_request("", enabled);
+            planned.push(PlannedControlStep {
+                method: "apply_flag_settings".into(),
+                target_field: "fast_mode",
+                target_value: if enabled { "true" } else { "false" }.to_string(),
+                payload_template: req.to_string(),
+                effect: ClaudeSettingEffect::FastMode(enabled),
+            });
+        }
+
+        let current_mode = &mut self.current_mode;
+        let emitted_model_known = &mut self.emitted_model_known;
+        let active_fast_mode = &mut self.active_fast_mode;
+        let pending_fast_mode_reqs = &mut self.pending_fast_mode_reqs;
+        let _ = submit_planned_control_batch(
+            "Claude",
+            ControlOpWireKind::Claude,
+            &self.shim,
+            &self.evt_tx,
+            &mut self.next_ctrl_id,
+            &mut self.core.rpc_registry,
+            &mut self.pending_control_batches,
+            planned,
+            ack,
+            None,
+            false,
+            true,
+            |key, effect| match effect {
+                ClaudeSettingEffect::Mode(md) => *current_mode = md,
+                ClaudeSettingEffect::Model(_) => *emitted_model_known = true,
+                ClaudeSettingEffect::Effort(_) => {}
+                ClaudeSettingEffect::FastMode(enabled) => {
+                    *active_fast_mode = enabled;
+                    pending_fast_mode_reqs.insert(key.to_string(), enabled);
+                }
+            },
+        )
+        .await;
+    }
+
+    async fn handle_command(&mut self, cmd: DriverCommand) -> bool {
+        match cmd {
+            DriverCommand::SendPrompt {
+                turn_id,
+                mut prompt,
+                behavior,
+                origin,
+                message_ids,
+                message_id,
+                delivery_receipt,
+            } => {
+                if !self
+                    .core
+                    .check_send_prompt_entry(message_id.as_deref(), delivery_receipt.as_ref())
+                {
+                    return true;
+                }
+                let has_active_foreground = self.active_turn_id.is_some();
+                let has_active_wakeup = self.autonomous_wakeup_turn_id.is_some();
+                let has_pending_gates = !self.pending_perms.is_empty();
+                let will_dispatch_immediately = !has_active_foreground
+                    && !has_active_wakeup
+                    && (!has_pending_gates || matches!(behavior, ActiveTurnBehavior::Interrupt));
+                let will_agent_steer_immediately = (has_active_foreground || has_active_wakeup)
+                    && matches!(behavior, ActiveTurnBehavior::Steer)
+                    && origin != PromptOrigin::Human
+                    && !has_pending_gates;
+
+                if !has_active_foreground
+                    && !has_active_wakeup
+                    && self.core.uncertain_prompts.has_new_turn()
+                    && !self
+                        .core
+                        .uncertain_prompts
+                        .contains_message_id(message_id.as_deref())
+                {
+                    let blocking_tid = match self.core.resolve_pre_send_uncertain(&self.shim).await
+                    {
+                        UncertainPreSendResolution::Clear => None,
+                        UncertainPreSendResolution::PromoteDeliveredAndQueue(u) => {
+                            let tid = u.turn_id.clone();
+                            self.promote_uncertain_prompt(u).await;
+                            Some(tid)
+                        }
+                        UncertainPreSendResolution::StillInFlightQueueBehind {
+                            blocking_turn_id,
+                        } => Some(blocking_turn_id),
+                    };
+                    if let Some(blocking_tid) = blocking_tid {
+                        self.core
+                            .enqueue_prompt(
+                                &self.evt_tx,
+                                deferred_priority_for(behavior, origin),
+                                QueuedDriverPrompt {
+                                    turn_id,
+                                    prompt,
+                                    message_ids,
+                                    message_id,
+                                },
+                                Some(blocking_tid),
+                                delivery_receipt.as_ref(),
+                                true,
+                            )
+                            .await;
+                        return true;
+                    }
+                }
+                if !will_dispatch_immediately && !will_agent_steer_immediately {
+                    self.core.seen_prompt_ids.record(message_id.as_deref());
+                    if let Some(ref receipt) = delivery_receipt {
+                        receipt.acknowledge_deferred_in_queue(
+                            message_id.clone(),
+                            deferred_priority_for(behavior, origin),
+                        );
+                    }
+                }
+                self.user_interrupted = false;
+                if self.inject_handoff_on_next_prompt {
+                    self.inject_handoff_on_next_prompt = false;
+                    if let Some(ctx) = self.pending_handoff_context.take()
+                        && !ctx.trim().is_empty()
+                        && !prompt.contains("[Prior Conversation Context in this Workspace]")
+                    {
+                        prompt = format!("{ctx}\n\n{prompt}");
+                    }
+                }
+                if has_active_foreground || has_active_wakeup || has_pending_gates {
+                    let blocking_tid_opt = self
+                        .active_turn_id
+                        .clone()
+                        .or_else(|| self.autonomous_wakeup_turn_id.clone());
+                    match behavior {
+                        ActiveTurnBehavior::Queue => {
+                            self.core
+                                .enqueue_prompt(
+                                    &self.evt_tx,
+                                    DeferredPromptPriority::Queue,
+                                    QueuedDriverPrompt {
+                                        turn_id,
+                                        prompt,
+                                        message_ids,
+                                        message_id,
+                                    },
+                                    blocking_tid_opt,
+                                    None,
+                                    false,
+                                )
+                                .await;
+                            return true;
+                        }
+                        ActiveTurnBehavior::Interrupt => {
+                            self.deny_pending_perms(true).await;
+                            if has_active_foreground || has_active_wakeup {
+                                self.send_interrupt_control_request(false).await;
+                                self.core
+                                    .enqueue_prompt(
+                                        &self.evt_tx,
+                                        DeferredPromptPriority::InterruptReplacement,
+                                        QueuedDriverPrompt {
+                                            turn_id,
+                                            prompt,
+                                            message_ids,
+                                            message_id,
+                                        },
+                                        blocking_tid_opt,
+                                        None,
+                                        false,
+                                    )
+                                    .await;
+                                return true;
+                            }
+                        }
+                        ActiveTurnBehavior::Steer => {
+                            if origin == PromptOrigin::Human {
+                                self.core
+                                    .enqueue_prompt(
+                                        &self.evt_tx,
+                                        DeferredPromptPriority::HumanSteer,
+                                        QueuedDriverPrompt {
+                                            turn_id,
+                                            prompt,
+                                            message_ids,
+                                            message_id,
+                                        },
+                                        blocking_tid_opt,
+                                        None,
+                                        false,
+                                    )
+                                    .await;
+                                if !has_pending_gates
+                                    && (has_active_foreground || has_active_wakeup)
+                                    && !self.steer_interrupt_sent_for_turn
+                                {
+                                    self.steer_interrupt_sent_for_turn = true;
+                                    self.send_interrupt_control_request(false).await;
+                                }
+                                return true;
+                            }
+                            if has_pending_gates {
+                                self.core
+                                    .enqueue_prompt(
+                                        &self.evt_tx,
+                                        DeferredPromptPriority::Queue,
+                                        QueuedDriverPrompt {
+                                            turn_id,
+                                            prompt,
+                                            message_ids,
+                                            message_id,
+                                        },
+                                        blocking_tid_opt,
+                                        None,
+                                        false,
+                                    )
+                                    .await;
+                                return true;
+                            }
+                            let blocking_tid = self
+                                .active_turn_id
+                                .clone()
+                                .unwrap_or_else(|| turn_id.clone());
+                            let content_blocks = build_claude_content_blocks_async(
+                                prompt,
+                                self.cfg.attachments_dir.clone(),
+                            )
+                            .await;
+                            let user_frame =
+                                build_claude_user_frame(&self.session_id, content_blocks, true);
+                            if let Err(err) = crate::driver::write_prompt_to_shim(
+                                &self.shim,
+                                user_frame.to_string(),
+                                message_id.clone(),
+                                Some(blocking_tid.clone()),
+                            )
+                            .await
+                            {
+                                if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                                    self.core.uncertain_prompts.record(UncertainPromptDispatch {
+                                        turn_id: blocking_tid.clone(),
+                                        message_id: message_id.clone(),
+                                        prompt: String::new(),
+                                        message_ids: message_ids.clone(),
+                                        rpc_key: None,
+                                        rpc_u64: None,
+                                        is_mid_turn_inject: true,
+                                        codex_next_had_plan_collab: false,
+                                    });
+                                }
+                                if let Some(ref receipt) = delivery_receipt {
+                                    crate::driver::reject_prompt_receipt_for_shim_err(
+                                        receipt, &err,
+                                    );
+                                }
+                                if matches!(err, orbit_shim::ShimError::ChannelClosed) {
+                                    emit_prompt_delivery(
+                                        &self.evt_tx,
+                                        &blocking_tid,
+                                        &message_ids,
+                                        AgentMessageDeliveryStatus::Dropped,
+                                        None,
+                                    )
+                                    .await;
+                                    self.core
+                                        .drop_all_pending_and_active_prompts(
+                                            Some(blocking_tid.as_str()),
+                                            &self.evt_tx,
+                                        )
+                                        .await;
+                                    return false;
+                                }
+                                return true;
+                            }
+                            self.core.seen_prompt_ids.record(message_id.as_deref());
+                            if let Some(ref receipt) = delivery_receipt {
+                                receipt.acknowledge_without_activating(message_id);
+                            }
+                            self.core
+                                .active_turn_message_ids
+                                .extend(message_ids.iter().cloned());
+                            emit_prompt_delivery(
+                                &self.evt_tx,
+                                &blocking_tid,
+                                &message_ids,
+                                AgentMessageDeliveryStatus::Dispatched,
+                                None,
+                            )
+                            .await;
+                            return true;
+                        }
+                    }
+                }
+
+                if self.forked_natively && !self.emitted_session_init {
+                    self.pending_fork_first_prompt = Some(QueuedDriverPrompt {
+                        turn_id: turn_id.clone(),
+                        prompt: prompt.clone(),
+                        message_ids: message_ids.clone(),
+                        message_id: message_id.clone(),
+                    });
+                }
+
+                let content_blocks =
+                    build_claude_content_blocks_async(prompt, self.cfg.attachments_dir.clone())
+                        .await;
+                let user_frame = build_claude_user_frame(&self.session_id, content_blocks, false);
+                if let Err(err) = crate::driver::write_prompt_to_shim(
+                    &self.shim,
+                    user_frame.to_string(),
+                    message_id.clone(),
+                    Some(turn_id.clone()),
+                )
+                .await
+                {
+                    if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                        self.core.uncertain_prompts.record(UncertainPromptDispatch {
+                            turn_id: turn_id.clone(),
+                            message_id: message_id.clone(),
+                            prompt: String::new(),
+                            message_ids: message_ids.clone(),
+                            rpc_key: None,
+                            rpc_u64: None,
+                            is_mid_turn_inject: false,
+                            codex_next_had_plan_collab: false,
+                        });
+                    }
+                    if let Some(ref receipt) = delivery_receipt {
+                        crate::driver::reject_prompt_receipt_for_shim_err(receipt, &err);
+                    }
+                    if matches!(err, orbit_shim::ShimError::ChannelClosed) {
+                        emit_prompt_delivery(
+                            &self.evt_tx,
+                            &turn_id,
+                            &message_ids,
+                            AgentMessageDeliveryStatus::Dropped,
+                            None,
+                        )
+                        .await;
+                        self.core.drop_queued_prompts(&self.evt_tx).await;
+                        return false;
+                    }
+                    return true;
+                }
+                self.core.seen_prompt_ids.record(message_id.as_deref());
+                self.reset_turn_accumulators();
+                self.active_turn_id = Some(turn_id.clone());
+                self.core.active_turn_message_ids = message_ids;
+                if let Some(ref receipt) = delivery_receipt {
+                    receipt
+                        .acknowledge_on(message_id, &self.evt_tx, &turn_id)
+                        .await;
+                }
+                let _ = self
+                    .evt_tx
+                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
+                        turn_id: turn_id.clone(),
+                    }))
+                    .await;
+                emit_prompt_delivery(
+                    &self.evt_tx,
+                    &turn_id,
+                    &self.core.active_turn_message_ids,
+                    AgentMessageDeliveryStatus::Dispatched,
+                    None,
+                )
+                .await;
+            }
+            DriverCommand::Interrupt => {
+                self.user_interrupted = true;
+                self.core.uncertain_prompts.clear();
+                self.core.drop_queued_prompts(&self.evt_tx).await;
+                self.deny_pending_perms(true).await;
+                self.send_interrupt_control_request(true).await;
+                if self.active_turn_id.is_none()
+                    && self.autonomous_wakeup_turn_id.is_none()
+                    && self.bg_wait_turn_id.take().is_some()
+                {
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                        .await;
+                }
+            }
+            DriverCommand::InterruptAndDrainQueue => {
+                self.user_interrupted = false;
+                self.deny_pending_perms(true).await;
+                if self.active_turn_id.is_some() || self.autonomous_wakeup_turn_id.is_some() {
+                    self.send_interrupt_control_request(false).await;
+                } else if let Some(next_q) = self.core.pop_next_queued_prompt() {
+                    return self.dispatch_queued_prompt(next_q, true).await;
+                } else if self.bg_wait_turn_id.take().is_some() {
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                        .await;
+                }
+            }
+            DriverCommand::SetMode { mode, ack } => {
+                self.handle_runtime_settings(Some(mode), None, None, None, ack)
+                    .await;
+            }
+            DriverCommand::SetConfig {
+                model,
+                effort,
+                fast_mode,
+                ack,
+            } => {
+                self.handle_runtime_settings(None, model, effort, fast_mode, ack)
+                    .await;
+            }
+            DriverCommand::UpdateSettings {
+                mode,
+                model,
+                effort,
+                fast_mode,
+                ack,
+            } => {
+                self.handle_runtime_settings(mode, model, effort, fast_mode, ack)
+                    .await;
+            }
+            DriverCommand::ResolvePermission {
+                request_id,
+                decision,
+                delivery_receipt,
+            } => {
+                if let Some(p) = self.pending_perms.remove(&request_id) {
+                    let resp = if decision == "allow" || decision == "allow_always" {
+                        let (updated_perms, classification) = if decision == "allow_always" {
+                            (p.permission_suggestions.clone(), "user_permanent")
+                        } else {
+                            (json!([]), "user_temporary")
+                        };
+                        json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": &p.control_request_id,
+                                "response": {
+                                    "behavior": "allow",
+                                    "updatedInput": &p.original_input,
+                                    "updatedPermissions": updated_perms,
+                                    "toolUseID": &p.tool_use_id,
+                                    "decisionClassification": classification
+                                }
+                            }
+                        })
+                    } else {
+                        json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": &p.control_request_id,
+                                "response": {
+                                    "behavior": "deny",
+                                    "message": "User denied permission from Orbit",
+                                    "interrupt": false,
+                                    "toolUseID": &p.tool_use_id,
+                                    "decisionClassification": "user_reject"
+                                }
+                            }
+                        })
+                    };
+                    let require_ack = delivery_receipt.is_some();
+                    if let Err(err) = crate::driver::write_permission_response_to_shim(
+                        &self.shim,
+                        &request_id,
+                        decision.as_str(),
+                        resp.to_string(),
+                        require_ack,
+                    )
+                    .await
+                    {
+                        self.pending_perms.insert(request_id.clone(), p);
+                        if let Some(receipt) = delivery_receipt {
+                            receipt.confirm_err(format!(
+                                "failed to write Claude permission response to child stdin: {err}"
+                            ));
+                        }
+                    } else {
+                        let rpc_id_json = serde_json::to_string(&p.control_request_id)
+                            .unwrap_or_else(|_| "null".to_string());
+                        self.core
+                            .resolved_perms
+                            .record(rpc_id_json, p.source_shim_seq, request_id);
+                        if let Some(receipt) = delivery_receipt {
+                            receipt.confirm_ok();
+                        }
+                        self.emit_post_perm_status().await;
+                    }
+                } else if let Some(receipt) = delivery_receipt {
+                    receipt.confirm_err(format!(
+                        "permission request `{request_id}` not found in attached Claude driver"
+                    ));
+                }
+            }
+            DriverCommand::ResolvePlanApproval {
+                request_id,
+                action,
+                edited_plan_markdown,
+                feedback,
+                target_mode,
+                delivery_receipt,
+            } => {
+                if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
+                    let mode_rid = self.next_ctrl_request_id().await;
+                    let mode_req = json!({
+                        "request_id": mode_rid,
+                        "type": "control_request",
+                        "request": {
+                            "subtype": "set_permission_mode",
+                            "mode": claude_mode_flag(&target_mode)
+                        }
+                    });
+                    if self
+                        .shim
+                        .write_stdin_line(mode_req.to_string())
+                        .await
+                        .is_err()
+                    {
+                        if let Some(r) = delivery_receipt {
+                            r.confirm_err(
+                                "Claude shim stdin closed while sending plan-approval set_permission_mode",
+                            );
+                        }
+                        return true;
+                    }
+                    let deferred_perm = self.pending_perms.remove(&request_id).map(|p| {
+                        self.pending_perm_order.retain(|id| id != &request_id);
+                        let resp = crate::plan_approval::build_claude_plan_control_response(
+                            &p.control_request_id,
+                            &p.tool_use_id,
+                            &p.original_input,
+                            &p.original_plan_markdown,
+                            claude_mode_flag(&target_mode),
+                            action,
+                            edited_plan_markdown.as_deref(),
+                            feedback.as_deref(),
+                        );
+                        (p, resp)
+                    });
+                    self.pending_plan_mode_switches.insert(
+                        mode_rid,
+                        PendingClaudePlanModeSwitch {
+                            request_id,
+                            target_mode,
+                            previous_mode: self.current_mode.clone(),
+                            deferred_perm,
+                            delivery_receipt,
+                        },
+                    );
+                    return true;
+                }
+                if let Some(p) = self.pending_perms.get(&request_id) {
+                    let resp = crate::plan_approval::build_claude_plan_control_response(
+                        &p.control_request_id,
+                        &p.tool_use_id,
+                        &p.original_input,
+                        &p.original_plan_markdown,
+                        claude_mode_flag(&target_mode),
+                        action,
+                        edited_plan_markdown.as_deref(),
+                        feedback.as_deref(),
+                    );
+                    if self.shim.write_stdin_line(resp.to_string()).await.is_err() {
+                        if let Some(r) = delivery_receipt {
+                            r.confirm_err("Claude shim stdin closed while sending plan approval");
+                        }
+                        return true;
+                    }
+                    self.pending_perms.remove(&request_id);
+                    self.pending_perm_order.retain(|id| id != &request_id);
+                    if let Some(r) = delivery_receipt {
+                        r.confirm_ok();
+                    }
+                    self.emit_post_perm_status().await;
+                } else if let Some(r) = delivery_receipt {
+                    r.confirm_ok();
+                }
+            }
+            DriverCommand::AnswerQuestion {
+                request_id,
+                answers,
+            } => {
+                if let Some(p) = self.pending_perms.remove(&request_id)
+                    && p.is_question
+                {
+                    let mut answers_obj = serde_json::Map::new();
+                    for (idx, q_text) in p.question_texts.iter().enumerate() {
+                        let ans_str = answers.get(idx).map(|v| v.join(", ")).unwrap_or_default();
+                        answers_obj.insert(q_text.clone(), Value::String(ans_str));
+                    }
+                    let mut updated = p.original_input.clone();
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.insert("answers".into(), Value::Object(answers_obj));
+                    }
+                    let resp = json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": p.control_request_id,
+                            "response": {
+                                "behavior": "allow",
+                                "updatedInput": updated,
+                                "toolUseID": p.tool_use_id
+                            }
+                        }
+                    });
+                    let _ = self.shim.write_stdin_line(resp.to_string()).await;
+                    self.emit_post_perm_status().await;
+                }
+            }
+            DriverCommand::ConfirmUncertainPrompt {
+                turn_id,
+                message_id,
+                dispatched_after_seq,
+                receipt,
+            } => {
+                let fallback_tid = self
+                    .active_turn_id
+                    .clone()
+                    .or_else(|| self.autonomous_wakeup_turn_id.clone());
+                match self
+                    .core
+                    .begin_confirm_uncertain_prompt(
+                        &self.shim,
+                        &self.evt_tx,
+                        &turn_id,
+                        &message_id,
+                        dispatched_after_seq,
+                        fallback_tid.as_deref(),
+                        receipt,
+                    )
+                    .await
+                {
+                    ConfirmUncertainStep::Done => {}
+                    ConfirmUncertainStep::PromoteAndFinish { dispatch, receipt } => {
+                        self.promote_uncertain_prompt(dispatch).await;
+                        if !self
+                            .core
+                            .finish_confirm_uncertain_prompt(receipt, &self.evt_tx)
+                            .await
+                        {
+                            return false;
+                        }
+                    }
+                    ConfirmUncertainStep::FatalExit => return false,
+                }
+            }
+            DriverCommand::QueryWriteStatus { keys, receipt } => {
+                handle_query_write_status(&self.shim, &keys, receipt).await;
+            }
+            DriverCommand::Shutdown => {
+                let _ = self.shim.kill().await;
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn handle_shim_frame(&mut self, frame: ShimFrame) -> bool {
+        let frame_seq = frame.seq();
+        if !matches!(frame, ShimFrame::StdoutLine { .. }) {
+            self.core
+                .begin_frame_boundary(frame_seq, &self.evt_tx)
+                .await;
+        }
+        match frame {
+            ShimFrame::StdoutLine { line, .. } => self.handle_stdout_line(line, frame_seq).await,
+            ShimFrame::Exited { code } => {
+                crate::driver::fail_control_ops_on_exit(
+                    code,
+                    &mut self.core.rpc_registry,
+                    &mut self.pending_control_batches,
+                    &self.core.failed_control_settlements,
+                    self.core.pending_frame_boundary,
+                )
+                .await;
+                self.core
+                    .drop_all_pending_and_active_prompts(
+                        self.active_turn_id.as_deref(),
+                        &self.evt_tx,
+                    )
+                    .await;
+                let _ = self.evt_tx.send(DriverEvent::Exited { code }).await;
+                self.core.flush_frame_boundary_if_safe(&self.evt_tx).await;
+                false
+            }
+            _ => true,
+        }
+    }
+
+    async fn handle_stdout_line(&mut self, line: String, frame_seq: Option<u64>) -> bool {
+        let parsed_pre = serde_json::from_str::<Value>(&line).ok();
+        if self.active_turn_id.is_none()
+            && self.autonomous_wakeup_turn_id.is_none()
+            && self.core.uncertain_prompts.has_new_turn()
+            && let Some(ref val_pre) = parsed_pre
+        {
+            let ev_pre = val_pre.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let is_root = val_pre.get("parent_tool_use_id").is_none_or(Value::is_null);
+            let needs_frame_attr = matches!(ev_pre, "result")
+                || (is_root && matches!(ev_pre, "stream_event" | "assistant"));
+            if needs_frame_attr {
+                match self
+                    .core
+                    .resolve_frame_uncertain_prompt(&self.shim, &self.evt_tx, frame_seq, line)
+                    .await
+                {
+                    FrameUncertainStep::Proceed(_) => {}
+                    FrameUncertainStep::Promote { dispatch, .. } => {
+                        self.promote_uncertain_prompt(dispatch).await;
+                    }
+                    FrameUncertainStep::DeferredContinue => return true,
+                    FrameUncertainStep::FatalExit => return false,
+                }
+            }
+        }
+        self.core
+            .begin_frame_boundary(frame_seq, &self.evt_tx)
+            .await;
+        if let Some(switched) = self.core.reattach_router.take_turn_for_frame(
+            self.core.pending_frame_boundary,
+            self.active_turn_id.as_deref(),
+        ) {
+            self.activate_reattach_turn(switched.prompt, switched.historical_recovery)
+                .await;
+        }
+        let Some(val) = parsed_pre else {
+            return true;
+        };
+        let Some(frame_type) = val.get("type").and_then(|v| v.as_str()) else {
+            return true;
+        };
+        match frame_type {
+            "system" => self.handle_system_frame(&val).await,
+            "stream_event" => {
+                self.handle_stream_event(&val).await;
+                true
+            }
+            "assistant" => {
+                self.handle_assistant_frame(&val).await;
+                true
+            }
+            "user" => {
+                self.handle_user_frame(&val).await;
+                true
+            }
+            "control_request" => {
+                let effective_tid = self
+                    .active_turn_id
+                    .clone()
+                    .or_else(|| self.autonomous_wakeup_turn_id.clone());
+                handle_claude_control_request(
+                    &val,
+                    &self.current_mode,
+                    &self.cfg.cwd,
+                    self.last_plan_file_path.as_deref(),
+                    self.last_assistant_text.as_deref(),
+                    &effective_tid,
+                    self.core.pending_frame_boundary,
+                    &self.shim,
+                    &mut self.pending_perms,
+                    &mut self.pending_perm_order,
+                    &self.core.resolved_perms,
+                    &self.evt_tx,
+                )
+                .await;
+                true
+            }
+            "control_response" => self.handle_control_response(&val).await,
+            "result" => self.handle_result_frame(&val).await,
+            _ => true,
+        }
+    }
+
+    async fn handle_system_frame(&mut self, val: &Value) -> bool {
+        let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+        match subtype {
+            "init" => {
+                if let Some(sid) = val.get("session_id").and_then(|v| v.as_str())
+                    && !sid.is_empty()
+                {
+                    if self.forked_natively && self.cfg.fork_from_session_id.as_deref() == Some(sid)
+                    {
+                        tracing::warn!(
+                            agent_id = %self.cfg.agent_id,
+                            parent_session_id = %sid,
+                            "Claude --fork-session returned parent session_id; killing shim to protect parent session"
+                        );
+                        let _ = self.shim.kill().await;
+                        if self.cfg.native_fork_only {
+                            return false;
+                        }
+                        let fresh_id = Uuid::new_v4().to_string();
+                        match spawn_claude_shim_and_init(
+                            &self.cfg,
+                            ClaudeSessionStartMode::Fresh(&fresh_id),
+                        )
+                        .await
+                        {
+                            Ok((fresh_shim, fast_notice)) => {
+                                self.shim = fresh_shim;
+                                self.forked_natively = false;
+                                self.session_id = fresh_id;
+                                self.emitted_session_init = true;
+                                self.session_model = self
+                                    .cfg
+                                    .model
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned);
+                                self.inject_handoff_on_next_prompt = true;
+                                let _ = self
+                                    .evt_tx
+                                    .send(DriverEvent::SessionInitialized {
+                                        persistence_ref: self.session_id.clone(),
+                                        model: self.cfg.model.clone(),
+                                    })
+                                    .await;
+                                if let Some(notice) = fast_notice {
+                                    let _ = self
+                                        .evt_tx
+                                        .send(DriverEvent::Notice {
+                                            level: "info".into(),
+                                            message: notice,
+                                        })
+                                        .await;
+                                }
+                                let _ = self
+                                    .evt_tx
+                                    .send(DriverEvent::Notice {
+                                        level: "info".into(),
+                                        message: "Native Claude session fork returned parent session ID; started a fresh session with conversation context restored.".into(),
+                                    })
+                                    .await;
+                                if let Some(orig_q) = self.pending_fork_first_prompt.take() {
+                                    self.inject_handoff_on_next_prompt = false;
+                                    let wire_prompt = if let Some(ctx) =
+                                        self.pending_handoff_context.take()
+                                        && !ctx.trim().is_empty()
+                                        && !orig_q.prompt.contains(
+                                            "[Prior Conversation Context in this Workspace]",
+                                        ) {
+                                        format!("{ctx}\n\n{}", orig_q.prompt)
+                                    } else {
+                                        orig_q.prompt
+                                    };
+                                    let blocks = build_claude_content_blocks_async(
+                                        wire_prompt,
+                                        self.cfg.attachments_dir.clone(),
+                                    )
+                                    .await;
+                                    let frame =
+                                        build_claude_user_frame(&self.session_id, blocks, false);
+                                    if self.shim.write_stdin_line(frame.to_string()).await.is_err()
+                                    {
+                                        let dropped =
+                                            std::mem::take(&mut self.core.active_turn_message_ids);
+                                        emit_prompt_delivery(
+                                            &self.evt_tx,
+                                            &orig_q.turn_id,
+                                            &dropped,
+                                            AgentMessageDeliveryStatus::Dropped,
+                                            None,
+                                        )
+                                        .await;
+                                        self.core.drop_queued_prompts(&self.evt_tx).await;
+                                        return false;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = self
+                                    .evt_tx
+                                    .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                                        message: format!(
+                                            "Claude native fork returned parent session ID; fresh session fallback failed: {e}"
+                                        ),
+                                        recoverable: true,
+                                    }))
+                                    .await;
+                                return false;
+                            }
+                        }
+                    } else if !self.emitted_session_init
+                        || sid != self.session_id
+                        || !self.emitted_model_known
+                    {
+                        let model = val
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        if !self.emitted_session_init || sid != self.session_id || model.is_some() {
+                            self.session_id = sid.to_string();
+                            self.emitted_session_init = true;
+                            self.pending_fork_first_prompt = None;
+                            if let Some(ref m) = model {
+                                self.emitted_model_known = true;
+                                self.session_model = Some(m.clone());
+                            }
+                            let _ = self
+                                .evt_tx
+                                .send(DriverEvent::SessionInitialized {
+                                    persistence_ref: self.session_id.clone(),
+                                    model,
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            "task_started" => {
+                let task_type = val
+                    .get("task_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local_agent");
+                let skip_transcript = val
+                    .get("skip_transcript")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(bg_kind) = classify_claude_background_task_type(task_type) {
+                    let task_id = val
+                        .get("task_id")
+                        .or_else(|| val.get("tool_use_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !task_id.is_empty() {
+                        let call_id = val
+                            .get("tool_use_id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("claude_bg_{task_id}"));
+                        let desc = val
+                            .get("description")
+                            .or_else(|| val.get("summary"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let log_path = val
+                            .get("output_file")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let bg_info = BackgroundTaskInfo {
+                            task_id: Some(task_id.clone()),
+                            label: desc.clone(),
+                            log_path,
+                        };
+                        let detail =
+                            self.core
+                                .tool_cache
+                                .get(&call_id)
+                                .cloned()
+                                .unwrap_or_else(|| match bg_kind {
+                                    ClaudeBgTaskKind::Shell => ToolCallDetail::Shell {
+                                        command: desc
+                                            .clone()
+                                            .unwrap_or_else(|| "Background command".into()),
+                                        cwd: None,
+                                        exit_code: None,
+                                        output_preview: None,
+                                    },
+                                    ClaudeBgTaskKind::Timer => ToolCallDetail::Generic {
+                                        tool_name: "schedule".to_string(),
+                                        arguments_json: json!({
+                                            "task_type": task_type,
+                                            "description": desc,
+                                        })
+                                        .to_string(),
+                                    },
+                                });
+                        self.core.tool_cache.insert(call_id.clone(), detail.clone());
+                        self.bg_tool_use_to_task
+                            .insert(call_id.clone(), task_id.clone());
+                        self.bg_tool_uses.insert(call_id.clone(), bg_info.clone());
+                        self.bg_bash_tasks
+                            .insert(task_id, (call_id.clone(), detail.clone(), bg_info.clone()));
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::ToolCall {
+                                call_id,
+                                status: ToolCallStatus::Running,
+                                detail,
+                                background_task: Some(bg_info),
+                            })
+                            .await;
+                    }
+                } else if !skip_transcript {
+                    let task_id = val
+                        .get("task_id")
+                        .or_else(|| val.get("tool_use_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !task_id.is_empty() {
+                        if let Some(tuid) = val.get("tool_use_id").and_then(|v| v.as_str()) {
+                            self.tool_use_to_task
+                                .insert(tuid.to_string(), task_id.clone());
+                        }
+                        let title = val
+                            .get("description")
+                            .or_else(|| val.get("summary"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(if task_type == "local_workflow" {
+                                "Workflow"
+                            } else {
+                                "Subagent"
+                            })
+                            .to_string();
+                        let parent_sub = val
+                            .get("parent_tool_use_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|p| self.tool_use_to_task.get(p).cloned());
+                        let model = val
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let now = Utc::now();
+                        let desc = ProviderSubagentDescriptor {
+                            subagent_id: task_id.clone(),
+                            parent_agent_id: self.cfg.agent_id.clone(),
+                            parent_subagent_id: parent_sub,
+                            title,
+                            subtitle: None,
+                            model,
+                            status: ProviderSubagentStatus::Running,
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        self.declared_tasks.insert(task_id, desc.clone());
+                        prune_completed_declared_tasks(
+                            &mut self.declared_tasks,
+                            &mut self.tool_use_to_task,
+                            MAX_DECLARED_CLAUDE_TASKS,
+                        );
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::ProviderSubagentUpsert(desc))
+                            .await;
+                    }
+                }
+            }
+            "task_updated" | "task_progress" => {
+                let lookup_id = val
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        val.get("tool_use_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|id| self.tool_use_to_task.get(id).cloned())
+                    });
+                if let Some(tid) = lookup_id
+                    && let Some(desc) = self.declared_tasks.get_mut(&tid)
+                {
+                    if let Some(title) = val
+                        .pointer("/patch/description")
+                        .or_else(|| val.get("description"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        desc.title = title.to_string();
+                    }
+                    if let Some(model) = val
+                        .pointer("/patch/model")
+                        .or_else(|| val.get("model"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        desc.model = Some(model.to_string());
+                    }
+                    desc.updated_at = Utc::now();
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::ProviderSubagentUpsert(desc.clone()))
+                        .await;
+                }
+            }
+            "task_notification" => {
+                handle_claude_task_notification(
+                    &self.cfg.agent_id,
+                    self.is_reattached,
+                    val,
+                    &mut self.bg_bash_tasks,
+                    &mut self.bg_tool_use_to_task,
+                    &mut self.bg_tool_uses,
+                    &mut self.core.tool_cache,
+                    &mut self.declared_tasks,
+                    &mut self.tool_use_to_task,
+                    &self.evt_tx,
+                )
+                .await;
+                if self.active_turn_id.is_none()
+                    && self.autonomous_wakeup_turn_id.is_none()
+                    && self.bg_wait_turn_id.is_some()
+                {
+                    if self.bg_bash_tasks.is_empty() {
+                        self.bg_wait_turn_id = None;
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                            .await;
+                    } else if let Some(ref wait_tid) = self.bg_wait_turn_id {
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
+                                turn_id: wait_tid.clone(),
+                                source: claude_bg_waiting_source_label(&self.bg_bash_tasks),
+                            }))
+                            .await;
+                    }
+                }
+            }
+            "status" => {
+                if val.get("status").and_then(|v| v.as_str()) == Some("compacting") {
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::Notice {
+                            level: "compaction_live".into(),
+                            message: "Compacting context…".into(),
+                        })
+                        .await;
+                }
+            }
+            "compact_boundary" => {
+                let meta = val.get("compact_metadata");
+                let is_auto = meta
+                    .and_then(|m| m.get("trigger"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("auto"));
+                let pre_tokens = meta
+                    .and_then(|m| m.get("pre_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0);
+                let base = if is_auto {
+                    "Context compacted automatically"
+                } else {
+                    "Context compacted"
+                };
+                let message = match pre_tokens {
+                    Some(n) if n >= 1_000_000 => {
+                        format!("{base} (from {:.1}M tokens)", n as f64 / 1_000_000.0)
+                    }
+                    Some(n) if n >= 1_000 => format!("{base} (from {}k tokens)", (n + 500) / 1_000),
+                    Some(n) => format!("{base} (from {n} tokens)"),
+                    None => base.to_string(),
+                };
+                let _ = self
+                    .evt_tx
+                    .send(DriverEvent::Notice {
+                        level: "compaction".into(),
+                        message,
+                    })
+                    .await;
+                self.last_call_prompt_tokens = None;
+                let _ = self
+                    .evt_tx
+                    .send(DriverEvent::ContextTelemetry {
+                        prompt_tokens: 0,
+                        context_window_tokens: None,
+                    })
+                    .await;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    async fn handle_stream_event(&mut self, val: &Value) {
+        if val.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+            return;
+        }
+        self.ensure_autonomous_wakeup_if_idle().await;
+        let Some(ev) = val.get("event") else { return };
+        let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ev_type {
+            "message_start" => {
+                if let Some(mid) = ev.pointer("/message/id").and_then(|v| v.as_str())
+                    && self.active_msg_id != mid
+                {
+                    self.active_msg_id = mid.to_string();
+                    self.streamed_blocks.clear();
+                }
+            }
+            "content_block_start" => {
+                let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                let btype = ev
+                    .pointer("/content_block/type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let initial_text = if btype == "text" {
+                    let raw_item_id = format!("{}_{idx}", self.active_msg_id);
+                    let (effective_mid, _) =
+                        self.reattach_guard.resolve_replay_item_id(&raw_item_id);
+                    self.deferred_open_segments
+                        .take(&effective_mid)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.streamed_blocks.insert(idx, (btype, initial_text));
+            }
+            "content_block_delta" => {
+                let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                let dtype = ev
+                    .pointer("/delta/type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if dtype == "text_delta" {
+                    let chunk = ev
+                        .pointer("/delta/text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !chunk.is_empty() {
+                        let raw_item_id = format!("{}_{idx}", self.active_msg_id);
+                        let (effective_mid, _) =
+                            self.reattach_guard.resolve_replay_item_id(&raw_item_id);
+                        let entry = self
+                            .streamed_blocks
+                            .entry(idx)
+                            .or_insert_with(|| ("text".into(), String::new()));
+                        if let Some(preloaded) = self.deferred_open_segments.take(&effective_mid)
+                            && preloaded.len() > entry.1.len()
+                        {
+                            entry.1 = preloaded;
+                        }
+                        if !self.reattach_guard.apply_chunk(
+                            &raw_item_id,
+                            &mut entry.1,
+                            chunk,
+                            self.core.pending_frame_boundary,
+                        ) {
+                            return;
+                        }
+                        let cleaned = sanitize_claude_visible_text(&entry.1);
+                        if !cleaned.is_empty() {
+                            self.emitted_text_in_turn = true;
+                            let _ = self
+                                .evt_tx
+                                .send(DriverEvent::AssistantText {
+                                    item_id: effective_mid,
+                                    text: cleaned,
+                                    streaming: true,
+                                })
+                                .await;
+                        }
+                    }
+                } else if dtype == "thinking_delta" {
+                    let chunk = ev
+                        .pointer("/delta/thinking")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !chunk.is_empty() {
+                        let entry = self
+                            .streamed_blocks
+                            .entry(idx)
+                            .or_insert_with(|| ("thinking".into(), String::new()));
+                        entry.1.push_str(chunk);
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::ThinkingText {
+                                item_id: format!("{}_th_{idx}", self.active_msg_id),
+                                text: entry.1.clone(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            "content_block_stop" => {
+                let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                if let Some((btype, full_txt)) = self.streamed_blocks.get(&idx)
+                    && btype == "text"
+                {
+                    let raw_item_id = format!("{}_{idx}", self.active_msg_id);
+                    let (effective_mid, is_reconcile) =
+                        self.reattach_guard.resolve_replay_item_id(&raw_item_id);
+                    let cleaned = sanitize_claude_visible_text(full_txt);
+                    if !cleaned.is_empty() {
+                        self.last_assistant_text = Some(cleaned.clone());
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::AssistantText {
+                                item_id: effective_mid,
+                                text: cleaned,
+                                streaming: is_reconcile,
+                            })
+                            .await;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_assistant_frame(&mut self, val: &Value) {
+        if let Some(parent_tuid) = val.get("parent_tool_use_id").and_then(|v| v.as_str()) {
+            if let Some(sub_id) = self.tool_use_to_task.get(parent_tuid).cloned()
+                && let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array())
+            {
+                for (i, b) in blocks.iter().enumerate() {
+                    let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if btype == "text"
+                        && let Some(txt) = b.get("text").and_then(|v| v.as_str())
+                        && !txt.trim().is_empty()
+                    {
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::ProviderSubagentTimeline {
+                                subagent_id: sub_id.clone(),
+                                payload: TimelinePayload::AssistantMessage {
+                                    item_id: format!("sub_{i}_{}", Uuid::new_v4().simple()),
+                                    text: txt.to_string(),
+                                    streaming: false,
+                                },
+                                dedupe_key: None,
+                            })
+                            .await;
+                    } else if btype == "tool_use" {
+                        let cid = b
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("sub_t")
+                            .to_string();
+                        let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("Tool");
+                        let detail = map_claude_tool_detail(name, &b["input"], None);
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::ProviderSubagentTimeline {
+                                subagent_id: sub_id.clone(),
+                                payload: TimelinePayload::ToolCall {
+                                    call_id: cid,
+                                    status: ToolCallStatus::Completed,
+                                    detail,
+                                    background_task: None,
+                                },
+                                dedupe_key: None,
+                            })
+                            .await;
+                    }
+                }
+            }
+            return;
+        }
+        self.ensure_autonomous_wakeup_if_idle().await;
+        if val.get("parent_tool_use_id").is_none_or(Value::is_null)
+            && let Some(m) = val
+                .pointer("/message/model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            self.root_turn_model = Some(m.to_string());
+        }
+        if let Some(call_prompt) = extract_claude_message_prompt_tokens(val) {
+            self.last_call_prompt_tokens = Some(call_prompt);
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::ContextTelemetry {
+                    prompt_tokens: call_prompt,
+                    context_window_tokens: None,
+                })
+                .await;
+        }
+        let mid = val
+            .pointer("/message/id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("claude_msg");
+        if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+            for (i, b) in blocks.iter().enumerate() {
+                let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if btype == "tool_use" {
+                    let call_id = b
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("toolu")
+                        .to_string();
+                    let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("Tool");
+                    let input = &b["input"];
+                    if crate::managed_dispatch::is_launch(name) {
+                        self.managed_dispatches.insert(call_id.clone());
+                    }
+                    let detail = map_claude_tool_detail(name, input, None);
+                    if matches!(name, "Write" | "Edit" | "MultiEdit")
+                        && let Some(fp) = input.get("file_path").and_then(|v| v.as_str())
+                        && orbit_protocol::looks_like_plan_file_path(fp)
+                    {
+                        self.last_plan_file_path = Some(fp.to_string());
+                    }
+                    let bg_info = if name == "Bash"
+                        && input.get("run_in_background").and_then(|v| v.as_bool()) == Some(true)
+                    {
+                        let info = BackgroundTaskInfo {
+                            task_id: None,
+                            label: input
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned),
+                            log_path: None,
+                        };
+                        self.bg_tool_uses.insert(call_id.clone(), info.clone());
+                        Some(info)
+                    } else {
+                        None
+                    };
+                    self.core.tool_cache.insert(call_id.clone(), detail.clone());
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::ToolCall {
+                            call_id,
+                            status: ToolCallStatus::Running,
+                            detail,
+                            background_task: bg_info,
+                        })
+                        .await;
+                } else if btype == "text"
+                    && self.streamed_blocks.is_empty()
+                    && let Some(txt) = b.get("text").and_then(|v| v.as_str())
+                {
+                    let cleaned = sanitize_claude_visible_text(txt);
+                    if !cleaned.is_empty() {
+                        let raw_item_id = format!("{mid}_{i}");
+                        let (effective_mid, is_reconcile) =
+                            self.reattach_guard.resolve_replay_item_id(&raw_item_id);
+                        self.emitted_text_in_turn = true;
+                        self.last_assistant_text = Some(cleaned.clone());
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::AssistantText {
+                                item_id: effective_mid,
+                                text: cleaned,
+                                streaming: is_reconcile,
+                            })
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_user_frame(&mut self, val: &Value) {
+        if val.get("isReplay").and_then(|v| v.as_bool()) == Some(true) {
+            return;
+        }
+        if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+            for b in blocks {
+                if b.get("type").and_then(|v| v.as_str()) == Some("tool_result")
+                    && let Some(call_id) = b.get("tool_use_id").and_then(|v| v.as_str())
+                {
+                    let is_err = b.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let out_text = extract_claude_tool_result_text(&b["content"]);
+                    let keep_running_bg = !is_err
+                        && (self.bg_tool_use_to_task.contains_key(call_id)
+                            || (self.bg_tool_uses.contains_key(call_id)
+                                && looks_like_claude_bg_launch(&out_text)));
+                    let existing_bg = if keep_running_bg {
+                        self.bg_tool_uses.get(call_id).cloned()
+                    } else {
+                        self.bg_tool_uses.remove(call_id)
+                    };
+                    let cached_detail = self.core.tool_cache.get(call_id).cloned();
+                    let detail = match cached_detail {
+                        Some(ToolCallDetail::Shell {
+                            command,
+                            cwd,
+                            output_preview,
+                            ..
+                        }) => ToolCallDetail::Shell {
+                            command,
+                            cwd,
+                            exit_code: if keep_running_bg {
+                                None
+                            } else {
+                                Some(if is_err { 1 } else { 0 })
+                            },
+                            output_preview: if !out_text.trim().is_empty() {
+                                Some(out_text)
+                            } else {
+                                output_preview
+                            },
+                        },
+                        Some(detail) if self.managed_dispatches.remove(call_id) => {
+                            crate::managed_dispatch::detail(
+                                &Value::Null,
+                                &b["content"],
+                                Some(&detail),
+                            )
+                        }
+                        Some(other) => other,
+                        None => ToolCallDetail::Generic {
+                            tool_name: "tool".into(),
+                            arguments_json: if out_text.trim().is_empty() {
+                                "{}".into()
+                            } else {
+                                json!({ "output_preview": out_text }).to_string()
+                            },
+                        },
+                    };
+                    if keep_running_bg {
+                        self.core
+                            .tool_cache
+                            .insert(call_id.to_string(), detail.clone());
+                    } else {
+                        self.core.tool_cache.complete(call_id);
+                    }
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::ToolCall {
+                            call_id: call_id.to_string(),
+                            status: if is_err {
+                                ToolCallStatus::Failed
+                            } else if keep_running_bg {
+                                ToolCallStatus::Running
+                            } else {
+                                ToolCallStatus::Completed
+                            },
+                            detail,
+                            background_task: existing_bg,
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn handle_control_response(&mut self, val: &Value) -> bool {
+        let Some(resp_rid) = val.pointer("/response/request_id").and_then(|v| v.as_str()) else {
+            return true;
+        };
+        let was_err = val.pointer("/response/subtype").and_then(|v| v.as_str()) != Some("success");
+        if let Some(pending_switch) = self.pending_plan_mode_switches.remove(resp_rid) {
+            if was_err {
+                let raw_err = extract_claude_control_error(val)
+                    .unwrap_or_else(|| "Claude set_permission_mode rejected".to_string());
+                self.current_mode = pending_switch.previous_mode;
+                if let Some((p, _)) = pending_switch.deferred_perm {
+                    self.pending_perms
+                        .insert(pending_switch.request_id.clone(), p);
+                    self.pending_perm_order.push_back(pending_switch.request_id);
+                }
+                let full_err = format!(
+                    "Failed to switch Claude session mode before approving plan: {raw_err}"
+                );
+                let _ = self
+                    .evt_tx
+                    .send(DriverEvent::Notice {
+                        level: "error".into(),
+                        message: full_err.clone(),
+                    })
+                    .await;
+                if let Some(r) = pending_switch.delivery_receipt {
+                    r.confirm_err(full_err);
+                }
+            } else {
+                self.current_mode = pending_switch.target_mode;
+                if let Some((_p, resp)) = pending_switch.deferred_perm {
+                    if self.shim.write_stdin_line(resp.to_string()).await.is_err() {
+                        drop(pending_switch.delivery_receipt);
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::Notice {
+                                level: "error".into(),
+                                message: "Claude applied the target permission mode, but shim stdin closed before ExitPlanMode response could be written".into(),
+                            })
+                            .await;
+                        return false;
+                    }
+                    if let Some(r) = pending_switch.delivery_receipt {
+                        r.confirm_ok();
+                    }
+                    self.emit_post_perm_status().await;
+                } else if let Some(r) = pending_switch.delivery_receipt {
+                    r.confirm_ok();
+                }
+            }
+        } else if let Some(batch) = self.pending_control_batches.remove(resp_rid) {
+            let mut emit_rejection_notice = true;
+            let response_error = if was_err {
+                let raw_err = extract_claude_control_error(val)
+                    .unwrap_or_else(|| "Claude control_request rejected".to_string());
+                if let ClaudeSettingEffect::FastMode(enabled) = batch.current.effect {
+                    let state_label = if enabled { "on" } else { "off" };
+                    if is_claude_unsupported_control_error(&raw_err) {
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::Notice {
+                                level: "info".into(),
+                                message: format!(
+                                    "Fast mode ({state_label}) saved; takes effect on next Claude session restart."
+                                ),
+                            })
+                            .await;
+                        None
+                    } else {
+                        emit_rejection_notice = false;
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::Notice {
+                                level: "error".into(),
+                                message: format!(
+                                    "Fast mode ({state_label}) rejected by Claude: {raw_err}"
+                                ),
+                            })
+                            .await;
+                        Some(format!("{} rejected: {raw_err}", batch.current.method))
+                    }
+                } else {
+                    Some(format!("{} rejected: {raw_err}", batch.current.method))
+                }
+            } else {
+                None
+            };
+            let current_mode = &mut self.current_mode;
+            let emitted_model_known = &mut self.emitted_model_known;
+            let session_model = &mut self.session_model;
+            let active_fast_mode = &mut self.active_fast_mode;
+            let confirmed_fast_mode = &mut self.confirmed_fast_mode;
+            let _ = crate::driver::settle_online_control_batch(
+                "Claude",
+                &self.shim,
+                &self.evt_tx,
+                &mut self.core.rpc_registry,
+                &mut self.pending_control_batches,
+                &mut self.core.failed_control_settlements,
+                &mut self.core.pending_frame_boundary,
+                batch,
+                response_error,
+                emit_rejection_notice,
+                |effect, applied_to_agent, applied| {
+                    if !applied_to_agent {
+                        return None;
+                    }
+                    match effect {
+                        ClaudeSettingEffect::Mode(md) => {
+                            *current_mode = md.clone();
+                            applied.mode = Some(md.clone());
+                            Some(md)
+                        }
+                        ClaudeSettingEffect::Model(m) => {
+                            *emitted_model_known = true;
+                            *session_model = Some(m.clone());
+                            applied.model = Some(m);
+                            None
+                        }
+                        ClaudeSettingEffect::Effort(eff) => {
+                            applied.effort = Some(eff);
+                            None
+                        }
+                        ClaudeSettingEffect::FastMode(enabled) => {
+                            *active_fast_mode = enabled;
+                            *confirmed_fast_mode = enabled;
+                            applied.fast_mode = Some(enabled);
+                            None
+                        }
+                    }
+                },
+            )
+            .await;
+        } else if let Some(enabled) = self.pending_fast_mode_reqs.remove(resp_rid) {
+            let _ = self
+                .core
+                .rpc_registry
+                .consume_control_rpc(resp_rid, self.core.pending_frame_boundary)
+                .await;
+            if !was_err {
+                self.confirmed_fast_mode = enabled;
+            } else {
+                if self.pending_fast_mode_reqs.is_empty() {
+                    self.active_fast_mode = self.confirmed_fast_mode;
+                }
+                let state_label = if enabled { "on" } else { "off" };
+                let (level, message) = match extract_claude_control_error(val) {
+                    Some(err_msg) if !is_claude_unsupported_control_error(&err_msg) => (
+                        "error",
+                        format!("Fast mode ({state_label}) rejected by Claude: {err_msg}"),
+                    ),
+                    _ => (
+                        "info",
+                        format!(
+                            "Fast mode ({state_label}) saved; takes effect on next Claude session restart."
+                        ),
+                    ),
+                };
+                let _ = self
+                    .evt_tx
+                    .send(DriverEvent::Notice {
+                        level: level.into(),
+                        message,
+                    })
+                    .await;
+            }
+        } else if self.core.rpc_registry.has_control_rpc(resp_rid) {
+            let response_error = if was_err {
+                let raw_err = extract_claude_control_error(val)
+                    .unwrap_or_else(|| "Claude control_request rejected".to_string());
+                if self.core.rpc_registry.control_target_field(resp_rid) == Some("fast_mode")
+                    && is_claude_unsupported_control_error(&raw_err)
+                {
+                    None
+                } else {
+                    Some(raw_err)
+                }
+            } else {
+                None
+            };
+            let can_resume_now = self.core.can_resume_control_now();
+            let current_mode = &mut self.current_mode;
+            let emitted_model_known = &mut self.emitted_model_known;
+            let session_model = &mut self.session_model;
+            let active_fast_mode = &mut self.active_fast_mode;
+            let confirmed_fast_mode = &mut self.confirmed_fast_mode;
+            crate::driver::settle_detached_control_rpc(
+                &self.shim,
+                &self.evt_tx,
+                &mut self.core.rpc_registry,
+                &mut self.core.failed_control_settlements,
+                &mut self.core.pending_frame_boundary,
+                can_resume_now,
+                resp_rid,
+                response_error,
+                |tf, tv| {
+                    apply_settled_claude_control_field(
+                        tf,
+                        tv,
+                        current_mode,
+                        emitted_model_known,
+                        session_model,
+                        active_fast_mode,
+                        confirmed_fast_mode,
+                    )
+                },
+            )
+            .await;
+        }
+        true
+    }
+
+    async fn handle_result_frame(&mut self, val: &Value) -> bool {
+        let finished_tid = self.active_turn_id.take();
+        let _finished_wakeup_tid = self.autonomous_wakeup_turn_id.take();
+        let turn_interrupted_for_steer = std::mem::take(&mut self.steer_interrupt_sent_for_turn);
+        let was_user_interrupted = self.user_interrupted;
+        let is_err = val
+            .get("is_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let subtype = val
+            .get("subtype")
+            .and_then(|v| v.as_str())
+            .unwrap_or("success");
+        if !self.core.active_turn_is_historical_recovery {
+            self.pending_perms.clear();
+            self.pending_perm_order.clear();
+            if was_user_interrupted || turn_interrupted_for_steer || is_err {
+                let terminal = if was_user_interrupted || turn_interrupted_for_steer {
+                    ProviderSubagentStatus::Canceled
+                } else {
+                    ProviderSubagentStatus::Failed
+                };
+                let now = Utc::now();
+                for desc in self.declared_tasks.values_mut() {
+                    if desc.status == ProviderSubagentStatus::Running {
+                        desc.status = terminal;
+                        desc.updated_at = now;
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::ProviderSubagentUpsert(desc.clone()))
+                            .await;
+                    }
+                }
+                prune_completed_declared_tasks(
+                    &mut self.declared_tasks,
+                    &mut self.tool_use_to_task,
+                    MAX_DECLARED_CLAUDE_TASKS,
+                );
+            }
+        }
+        let single_call_prompt = self.last_call_prompt_tokens.take();
+        let turn_root_model = self.root_turn_model.take();
+        if !self.core.active_turn_is_historical_recovery {
+            let preferred_root_model = turn_root_model
+                .as_deref()
+                .or(self.session_model.as_deref())
+                .or(self.cfg.model.as_deref());
+            let (primary_usage, extra_model_usages) =
+                extract_claude_result_usages(val, preferred_root_model);
+            if let Some((
+                reported_model,
+                reported_window,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+            )) = primary_usage
+            {
+                let _ = self
+                    .evt_tx
+                    .send(DriverEvent::TurnUsage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        last_call_prompt_tokens: single_call_prompt,
+                        context_window_tokens: reported_window,
+                        model: reported_model,
+                    })
+                    .await;
+                for (aux_model, aux_in, aux_out, aux_cr, aux_cw) in extra_model_usages {
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::SubagentTurnUsage {
+                            subagent_id: format!("model:{aux_model}"),
+                            input_tokens: aux_in,
+                            output_tokens: aux_out,
+                            cache_read_tokens: aux_cr,
+                            cache_write_tokens: aux_cw,
+                            last_call_prompt_tokens: None,
+                            model: Some(aux_model),
+                        })
+                        .await;
+                }
+            }
+        }
+
+        self.core
+            .emit_settled_active_turn(finished_tid.as_deref(), &self.evt_tx)
+            .await;
+
+        if !is_err
+            && subtype == "success"
+            && !self.emitted_text_in_turn
+            && !was_user_interrupted
+            && !turn_interrupted_for_steer
+            && let Some(res_txt) = val.get("result").and_then(|v| v.as_str())
+        {
+            let cleaned = sanitize_claude_visible_text(res_txt);
+            if !cleaned.trim().is_empty() {
+                let _ = self
+                    .evt_tx
+                    .send(DriverEvent::AssistantText {
+                        item_id: format!("slash_{}", Uuid::new_v4().simple()),
+                        text: cleaned,
+                        streaming: false,
+                    })
+                    .await;
+            }
+        }
+
+        self.reattach_guard.clear();
+        self.deferred_open_segments.clear();
+        let was_historical_recovery =
+            std::mem::take(&mut self.core.active_turn_is_historical_recovery);
+        let replay_still_pending = self.core.is_replay_still_pending(was_historical_recovery);
+        if let Some(already) = self
+            .core
+            .reattach_router
+            .pop_ready_on_turn_end(self.core.pending_frame_boundary)
+        {
+            self.activate_reattach_turn(already, false).await;
+        } else if was_historical_recovery
+            && !self.core.reattach_router.has_pending_turns()
+            && let Some(suspended) = self.suspended_live_turn.take()
+        {
+            let tid = self.restore_suspended_turn_fields(suspended, None);
+            emit_turn_activated(&self.evt_tx, &tid, None).await;
+        } else if !replay_still_pending && let Some(next_q) = self.core.pop_next_queued_prompt() {
+            return self.dispatch_queued_prompt(next_q, true).await;
+        } else if was_historical_recovery {
+            // R19-01: Preserve live status after historical turn recovery.
+        } else if was_user_interrupted {
+            self.bg_wait_turn_id = None;
+            self.user_interrupted = false;
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                .await;
+        } else if is_err || subtype != "success" {
+            self.bg_wait_turn_id = None;
+            let raw_err = val
+                .get("result")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    val.get("errors")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|x| x.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| format!("Claude turn failed ({subtype})"));
+            let cleaned_err = sanitize_claude_visible_text(&raw_err);
+            let err_msg = if cleaned_err.is_empty() {
+                format!("Claude turn failed ({subtype})")
+            } else {
+                cleaned_err
+            };
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                    message: err_msg,
+                    recoverable: true,
+                }))
+                .await;
+        } else if !self.user_interrupted && !self.bg_bash_tasks.is_empty() {
+            let wait_tid = format!("bgwait_{}", Uuid::new_v4().simple());
+            self.bg_wait_turn_id = Some(wait_tid.clone());
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
+                    turn_id: wait_tid,
+                    source: claude_bg_waiting_source_label(&self.bg_bash_tasks),
+                }))
+                .await;
+        } else {
+            self.bg_wait_turn_id = None;
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                .await;
+        }
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_claude_actor(
     cfg: SessionLaunchConfig,
-    mut session_id: String,
-    mut shim: orbit_shim::ShimClient,
+    session_id: String,
+    shim: orbit_shim::ShimClient,
     is_reattached: bool,
-    mut forked_natively: bool,
-    mut inject_handoff_on_next_prompt: bool,
+    forked_natively: bool,
+    inject_handoff_on_next_prompt: bool,
     fork_fallback_notice: Option<String>,
     startup_fast_notice: Option<String>,
     mut cmd_rx: mpsc::Receiver<DriverCommand>,
     evt_tx: mpsc::Sender<DriverEvent>,
 ) {
     let mut emitted_session_init = false;
-    let mut emitted_model_known = cfg.model.as_deref().is_some_and(|s| !s.trim().is_empty());
-    let mut session_model: Option<String> = cfg
+    let emitted_model_known = cfg.model.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let session_model = cfg
         .model
         .as_deref()
         .map(str::trim)
@@ -1091,15 +3465,10 @@ async fn run_claude_actor(
             .await;
         emitted_session_init = true;
     }
-    if let Some(notice) = fork_fallback_notice {
-        let _ = evt_tx
-            .send(DriverEvent::Notice {
-                level: "info".into(),
-                message: notice,
-            })
-            .await;
-    }
-    if let Some(notice) = startup_fast_notice {
+    for notice in [fork_fallback_notice, startup_fast_notice]
+        .into_iter()
+        .flatten()
+    {
         let _ = evt_tx
             .send(DriverEvent::Notice {
                 level: "info".into(),
@@ -1112,30 +3481,39 @@ async fn run_claude_actor(
             .send(DriverEvent::StatusChanged(AgentStatus::Idle))
             .await;
     }
-    let mut pending_handoff_context = cfg.fallback_handoff_context.clone();
-    let mut pending_fork_first_prompt: Option<QueuedDriverPrompt> = None;
 
-    let mut rpc_registry =
-        crate::driver::SessionRpcRegistry::from_session_config(&cfg, &shim, is_reattached);
-    let mut next_ctrl_id: i64 = rpc_registry.initial_next_rpc_id(is_reattached, 1000, 2);
-    let mut pending_control_batches: HashMap<
-        String,
-        crate::driver::PendingControlBatch<ClaudeSettingEffect>,
-    > = HashMap::new();
-    let mut pending_plan_mode_switches: HashMap<String, PendingClaudePlanModeSwitch> =
-        HashMap::new();
-    let mut failed_control_settlements: Vec<crate::driver::FailedControlSettlement> = Vec::new();
-    let is_offline_replay = cfg.persisted_reattach_state.offline_replay_shim.is_some();
-    let mut reattach_control_reconcile =
-        crate::driver::ReattachControlReconcileState::new(is_reattached);
-    let mut active_turn_id: Option<String> = if is_reattached {
-        cfg.persisted_active_turn_id.clone()
-    } else {
-        None
+    let rpc_registry = SessionRpcRegistry::from_session_config(&cfg, &shim, is_reattached);
+    let next_ctrl_id: i64 = rpc_registry.initial_next_rpc_id(is_reattached, 1000, 2);
+    let active_turn_id = is_reattached
+        .then(|| cfg.persisted_active_turn_id.clone())
+        .flatten();
+    let Some(mut core) = ActorRuntimeCore::init_for_session(
+        "Claude",
+        &cfg,
+        &shim,
+        is_reattached,
+        rpc_registry,
+        active_turn_id.as_deref(),
+        &evt_tx,
+    )
+    .await
+    else {
+        return;
     };
+
     let mut active_msg_id: String = "claude_msg_0".into();
-    let mut streamed_blocks: HashMap<u64, (String, String)> = HashMap::new(); // index -> (kind, accum)
+    let mut streamed_blocks: HashMap<u64, (String, String)> = HashMap::new();
     let mut emitted_text_in_turn = false;
+    let mut reattach_guard = ReattachSegmentGuard::default();
+    let mut deferred_open_segments = DeferredOpenSegments::default();
+    let mut pending_perms: HashMap<String, PendingClaudePerm> = HashMap::new();
+    let mut pending_perm_order: VecDeque<String> = VecDeque::new();
+    let mut bg_wait_turn_id: Option<String> = None;
+    let mut bg_bash_tasks: HashMap<String, (String, ToolCallDetail, BackgroundTaskInfo)> =
+        HashMap::new();
+    let mut bg_tool_use_to_task: HashMap<String, String> = HashMap::new();
+    let mut bg_tool_uses: HashMap<String, BackgroundTaskInfo> = HashMap::new();
+
     if is_reattached {
         let reattach_boot_seq = crate::driver::resolve_reattach_replay_bounds(
             is_reattached,
@@ -1145,49 +3523,38 @@ async fn run_claude_actor(
         )
         .0;
         for (mid, text) in &cfg.persisted_open_assistant_segments {
-            if !mid.is_empty()
-                && !text.is_empty()
-                && let Some(prov) = cfg
+            if !mid.is_empty() {
+                let prov = cfg
                     .persisted_reattach_state
                     .open_segment_provenance
-                    .get(mid)
-                && !prov.ambiguous_ring_evicted_legacy
-                && prov.covered_through_shim_seq > 0
-                && prov.covered_through_shim_seq <= reattach_boot_seq
-                && let Some((base_id, idx_str)) = mid.rsplit_once('_')
-                && let Ok(idx) = idx_str.parse::<u64>()
-                && !base_id.is_empty()
-            {
-                active_msg_id = base_id.to_string();
-                streamed_blocks.insert(idx, ("text".into(), text.clone()));
-                emitted_text_in_turn = true;
+                    .get(mid);
+                let is_ambig = prov.is_some_and(|p| p.ambiguous_ring_evicted_legacy);
+                let first_seq = prov.map(|p| p.effective_first_seq()).unwrap_or(0);
+                if let Some((base_id, idx_str)) = mid.rsplit_once('_')
+                    && let Ok(idx) = idx_str.parse::<u64>()
+                    && !base_id.is_empty()
+                {
+                    if active_msg_id == "claude_msg_0" || !is_ambig {
+                        active_msg_id = base_id.to_string();
+                    }
+                    if !is_ambig && first_seq > reattach_boot_seq {
+                        deferred_open_segments.insert(mid.clone(), text.clone());
+                        continue;
+                    }
+                    if !is_ambig {
+                        streamed_blocks.insert(idx, ("text".into(), text.clone()));
+                        emitted_text_in_turn = true;
+                    }
+                } else if !is_ambig && first_seq > reattach_boot_seq {
+                    deferred_open_segments.insert(mid.clone(), text.clone());
+                }
             }
         }
-    }
-    let mut last_call_prompt_tokens: Option<u64> = None;
-    let mut root_turn_model: Option<String> = None;
-    let mut tool_cache: HashMap<String, ToolCallDetail> = HashMap::new();
-    let mut managed_dispatches = HashSet::new();
-    let mut pending_perms: HashMap<String, PendingClaudePerm> = HashMap::new();
-    let mut pending_perm_order: VecDeque<String> = VecDeque::new();
-    let mut pending_human_steers: VecDeque<QueuedDriverPrompt> = VecDeque::new();
-    let mut queued_prompts: VecDeque<QueuedDriverPrompt> = VecDeque::new();
-    let mut pending_interrupt_replacement: Option<QueuedDriverPrompt> = None;
-    let mut active_turn_message_ids: Vec<String> = Vec::new();
-    let mut autonomous_wakeup_turn_id: Option<String> = None;
-    let mut bg_wait_turn_id: Option<String> = None;
-    let mut user_interrupted = false;
-    let mut steer_interrupt_sent_for_turn = false;
-    let mut declared_tasks: HashMap<String, ProviderSubagentDescriptor> = HashMap::new();
-    let mut tool_use_to_task: HashMap<String, String> = HashMap::new();
-    let mut bg_bash_tasks: HashMap<String, (String, ToolCallDetail, BackgroundTaskInfo)> =
-        HashMap::new();
-    let mut bg_tool_use_to_task: HashMap<String, String> = HashMap::new();
-    let mut bg_tool_uses: HashMap<String, BackgroundTaskInfo> = HashMap::new();
-    if is_reattached {
+        reattach_guard =
+            ReattachSegmentGuard::new(&cfg.persisted_reattach_state.open_segment_provenance);
         hydrate_reattached_claude_bg_tasks(
             &cfg.persisted_running_bg_tasks,
-            &mut tool_cache,
+            &mut core.tool_cache,
             &mut bg_bash_tasks,
             &mut bg_tool_use_to_task,
             &mut bg_tool_uses,
@@ -1210,27 +3577,9 @@ async fn run_claude_actor(
                     .await;
             }
         }
-    }
-    let mut confirmed_fast_mode: bool = cfg.fast_mode;
-    let mut active_fast_mode: bool = cfg.fast_mode;
-    let mut pending_fast_mode_reqs: HashMap<String, bool> = HashMap::new();
-    let mut current_mode: SessionMode = cfg.mode.clone();
-    let mut last_plan_file_path: Option<String> = None;
-    let mut last_assistant_text: Option<String> = None;
-    let mut seen_prompt_ids = crate::driver::PromptMessageIdDeduper::default();
-    let mut uncertain_prompts = crate::driver::UncertainPromptTracker::default();
-    let mut pending_attribution_frames =
-        crate::driver::PendingAttributionBuffer::for_session_config(&cfg, &shim, is_reattached);
-    if is_reattached {
-        for u in &cfg.persisted_reattach_state.in_flight_prompts {
-            uncertain_prompts.push(u.clone());
-        }
-    }
-    let mut resolved_perms = crate::driver::ResolvedPermissionTracker::default();
-    if is_reattached {
         for p in &cfg.persisted_reattach_state.persisted_pending_permissions {
             if p.resolved {
-                resolved_perms.record(
+                core.resolved_perms.record(
                     p.provider_rpc_id_json.clone(),
                     p.source_shim_seq,
                     p.request_id.clone(),
@@ -1242,34 +3591,30 @@ async fn run_claude_actor(
             {
                 let route: Value =
                     serde_json::from_str(&p.provider_routing_json).unwrap_or(Value::Null);
-                let tool_use_id = route
-                    .get("tool_use_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let original_input = route
-                    .get("original_input")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let permission_suggestions = route
-                    .get("permission_suggestions")
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
-                let original_plan_markdown = route
-                    .get("original_plan_markdown")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
                 pending_perms.insert(
                     p.request_id.clone(),
                     PendingClaudePerm {
                         control_request_id,
-                        tool_use_id,
-                        original_input,
-                        permission_suggestions,
+                        tool_use_id: route
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        original_input: route
+                            .get("original_input")
+                            .cloned()
+                            .unwrap_or_else(|| json!({})),
+                        permission_suggestions: route
+                            .get("permission_suggestions")
+                            .cloned()
+                            .unwrap_or_else(|| json!([])),
                         is_question: false,
                         question_texts: Vec::new(),
-                        original_plan_markdown,
+                        original_plan_markdown: route
+                            .get("original_plan_markdown")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
                         source_shim_seq: p.source_shim_seq,
                     },
                 );
@@ -1279,3646 +3624,238 @@ async fn run_claude_actor(
             }
         }
     }
-    let ack_latest_seq = if is_reattached {
-        shim.attach_ack_seq().unwrap_or(0).max(
-            cfg.persisted_reattach_state
-                .persisted_attribution_dedup_through_seq,
-        )
-    } else {
-        0
-    };
-    let (boot_seq, _) = crate::driver::resolve_reattach_replay_bounds(
-        is_reattached,
-        cfg.shim_after_seq,
-        cfg.shim_seq_tracker.load(Ordering::Relaxed),
-        ack_latest_seq,
-    );
-    let mut ready_replay_frames = crate::driver::ReplaySpillQueue::default();
-    let mut reattach_merger = match crate::driver::ReattachJournalRingMerger::from_reattach_state(
-        is_reattached,
-        &cfg.persisted_reattach_state.persisted_attribution_journals,
-        boot_seq,
-        shim.earliest_buffered_seq(),
-        shim.attach_ack_seq().unwrap_or(0),
-    ) {
-        Ok(m) => m.with_required_frame_digests(
-            cfg.persisted_reattach_state.required_frame_digests.clone(),
-        ),
-        Err(err) => {
-            tracing::warn!(
-                agent_id = %cfg.agent_id,
-                error = %err,
-                "Claude persisted attribution journal failed validation at boot (fail-closed)"
-            );
-            crate::driver::emit_reattach_merge_failure(
-                &evt_tx,
-                &err,
-                &cfg.persisted_reattach_state.shim_generation_id,
-                shim.shim_instance_id(),
-                boot_seq.saturating_add(1),
-            )
-            .await;
-            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-            return;
-        }
-    };
-    let mut last_seen_frame_seq = boot_seq;
-    let mut active_turn_is_historical_recovery = false;
-    let mut suspended_live_turn: Option<SuspendedClaudeLiveTurn> = None;
-    let effective_earliest_seq = crate::driver::effective_reattach_earliest_seq(
-        shim.earliest_buffered_seq(),
-        cfg.persisted_reattach_state
-            .persisted_attribution_earliest_seq,
-    );
-    let mut reattach_router = if is_reattached {
-        hydrate_persisted_deferred_prompts_with_settlement(
-            &cfg.persisted_deferred_prompts,
-            shim.dispatched_prompts(),
-            &cfg.persisted_reattach_state.extra_dispatched_prompts,
-            &cfg.persisted_settled_turn_ids,
-            &cfg.persisted_reattach_state.settled_within_confirmed_cursor,
-            active_turn_id.as_deref(),
-            boot_seq,
-            effective_earliest_seq,
-            ack_latest_seq,
-            cfg.persisted_reattach_state
-                .persisted_status_settled_at_boot,
-            cfg.persisted_reattach_state.max_settled_shim_seq,
-            &cfg.persisted_reattach_state
-                .active_pending_dispatch_turn_ids,
-            &mut seen_prompt_ids,
-            &mut pending_interrupt_replacement,
-            &mut pending_human_steers,
-            &mut queued_prompts,
-        )
-    } else {
-        crate::driver::ReattachReplayRouter::default()
-    };
-    let mut boot_deferred_drain_pending =
-        is_reattached && reattach_router.is_replaying(last_seen_frame_seq);
-    emit_shim_frame_boundary(&evt_tx, boot_seq).await;
-    let mut pending_frame_boundary: Option<u64> = None;
 
-    // R15-01 / R16-01 / R17-01 / R20-01: Resume any already-dispatched follow-up turn ready at
-    // `boot_seq` WITHOUT writing to stdin, or once replay finishes dispatch the highest-priority
-    // persisted deferred prompt.
-    if is_reattached
-        && active_turn_id.is_none()
-        && autonomous_wakeup_turn_id.is_none()
-        && pending_perms.is_empty()
+    let mut state = ClaudeActorState {
+        pending_handoff_context: cfg.fallback_handoff_context.clone(),
+        confirmed_fast_mode: cfg.fast_mode,
+        active_fast_mode: cfg.fast_mode,
+        current_mode: cfg.mode.clone(),
+        cfg,
+        session_id,
+        shim,
+        is_reattached,
+        forked_natively,
+        inject_handoff_on_next_prompt,
+        evt_tx,
+        core,
+        emitted_session_init,
+        emitted_model_known,
+        session_model,
+        pending_fork_first_prompt: None,
+        next_ctrl_id,
+        pending_control_batches: HashMap::new(),
+        pending_plan_mode_switches: HashMap::new(),
+        active_turn_id,
+        active_msg_id,
+        streamed_blocks,
+        emitted_text_in_turn,
+        reattach_guard,
+        deferred_open_segments,
+        suspended_live_turn: None,
+        last_call_prompt_tokens: None,
+        root_turn_model: None,
+        managed_dispatches: HashSet::new(),
+        pending_perms,
+        pending_perm_order,
+        autonomous_wakeup_turn_id: None,
+        bg_wait_turn_id,
+        user_interrupted: false,
+        steer_interrupt_sent_for_turn: false,
+        declared_tasks: HashMap::new(),
+        tool_use_to_task: HashMap::new(),
+        bg_bash_tasks,
+        bg_tool_use_to_task,
+        bg_tool_uses,
+        pending_fast_mode_reqs: HashMap::new(),
+        last_plan_file_path: None,
+        last_assistant_text: None,
+    };
+
+    if state.is_reattached
+        && state.active_turn_id.is_none()
+        && state.autonomous_wakeup_turn_id.is_none()
+        && state.pending_perms.is_empty()
     {
-        if let Some(already) = reattach_router.pop_ready_at_boot(boot_seq) {
-            bg_wait_turn_id = None;
-            steer_interrupt_sent_for_turn = false;
-            active_turn_id = Some(already.turn_id.clone());
-            active_turn_message_ids = already.message_ids;
-            streamed_blocks.clear();
-            emitted_text_in_turn = false;
-            last_call_prompt_tokens = None;
-            root_turn_model = None;
-            emit_turn_activated(&evt_tx, &already.turn_id, already.message_id).await;
-            let _ = evt_tx
-                .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                    turn_id: already.turn_id.clone(),
-                }))
-                .await;
-            emit_prompt_delivery(
-                &evt_tx,
-                &already.turn_id,
-                &active_turn_message_ids,
-                AgentMessageDeliveryStatus::Dispatched,
-                None,
-            )
-            .await;
-        } else if !reattach_router.is_replaying(last_seen_frame_seq)
-            && !uncertain_prompts.has_new_turn()
-            && let Some(next_q) = pending_interrupt_replacement
-                .take()
-                .or_else(|| pending_human_steers.pop_front())
-                .or_else(|| queued_prompts.pop_front())
+        if let Some(already) = state
+            .core
+            .reattach_router
+            .pop_ready_at_boot(state.core.boot_seq)
         {
-            let content_blocks =
-                build_claude_content_blocks_async(next_q.prompt, cfg.attachments_dir.clone()).await;
-            let user_frame = build_claude_user_frame(&session_id, content_blocks, false);
-            if crate::driver::write_prompt_to_shim(
-                &shim,
-                user_frame.to_string(),
-                next_q.message_id.clone(),
-                Some(next_q.turn_id.clone()),
-            )
-            .await
-            .is_err()
-            {
-                emit_prompt_delivery(
-                    &evt_tx,
-                    &next_q.turn_id,
-                    &next_q.message_ids,
-                    AgentMessageDeliveryStatus::Dropped,
-                    None,
-                )
-                .await;
-                emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                emit_dropped_queued_prompts(
-                    &evt_tx,
-                    pending_interrupt_replacement.take(),
-                    &mut queued_prompts,
-                )
-                .await;
-                return;
-            }
-            bg_wait_turn_id = None;
-            steer_interrupt_sent_for_turn = false;
-            active_turn_id = Some(next_q.turn_id.clone());
-            active_turn_message_ids = next_q.message_ids;
-            streamed_blocks.clear();
-            emitted_text_in_turn = false;
-            last_call_prompt_tokens = None;
-            root_turn_model = None;
-            emit_turn_activated(&evt_tx, &next_q.turn_id, next_q.message_id).await;
-            let _ = evt_tx
-                .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                    turn_id: next_q.turn_id.clone(),
-                }))
-                .await;
-            emit_prompt_delivery(
-                &evt_tx,
-                &next_q.turn_id,
-                &active_turn_message_ids,
-                AgentMessageDeliveryStatus::Dispatched,
-                None,
-            )
-            .await;
+            state.activate_reattach_turn(already, false).await;
+        } else if !state.core.is_replaying()
+            && !state.core.uncertain_prompts.has_new_turn()
+            && let Some(next_q) = state.core.pop_next_queued_prompt()
+            && !state.dispatch_queued_prompt(next_q, true).await
+        {
+            return;
         }
     }
 
     loop {
-        if let Some(seq) = pending_frame_boundary.take()
-            && pending_attribution_frames
-                .oldest_seq()
-                .is_none_or(|min_seq| seq < min_seq)
-            && crate::driver::can_flush_frame_boundary(seq, &failed_control_settlements)
-        {
-            cfg.shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
-            emit_shim_frame_boundary(&evt_tx, seq).await;
-        }
-        if !reattach_router.is_replaying(last_seen_frame_seq) {
-            if reattach_control_reconcile.is_due() && ready_replay_frames.is_empty() {
-                if is_offline_replay {
-                    reattach_control_reconcile.completed = true;
-                } else {
-                    let outcome = crate::driver::reconcile_reattach_control_ops(
-                        &shim,
-                        &evt_tx,
-                        &mut rpc_registry,
-                        &mut failed_control_settlements,
-                        pending_frame_boundary,
-                        |tf, tv| match tf {
-                            "mode" => serde_json::from_str::<SessionMode>(tv).ok().inspect(|md| {
-                                current_mode = md.clone();
-                            }),
-                            "model" if !tv.is_empty() => {
-                                emitted_model_known = true;
-                                session_model = Some(tv.to_string());
-                                None
-                            }
-                            "fast_mode" => {
-                                let en = tv == "true" || tv == "1";
-                                active_fast_mode = en;
-                                confirmed_fast_mode = en;
-                                None
-                            }
-                            _ => None,
-                        },
+        state.core.flush_frame_boundary_if_safe(&state.evt_tx).await;
+        if !state.core.is_replaying() {
+            state
+                .core
+                .reconcile_reattach_control_if_due(&state.shim, &state.evt_tx, |tf, tv| {
+                    apply_settled_claude_control_field(
+                        tf,
+                        tv,
+                        &mut state.current_mode,
+                        &mut state.emitted_model_known,
+                        &mut state.session_model,
+                        &mut state.active_fast_mode,
+                        &mut state.confirmed_fast_mode,
                     )
-                    .await;
-                    reattach_control_reconcile.record_outcome(outcome);
-                }
-            }
-            if suspended_live_turn.is_some()
-                && (active_turn_id.is_none() || active_turn_is_historical_recovery)
-                && let Some(suspended) = suspended_live_turn.take()
+                })
+                .await;
+            if state.suspended_live_turn.is_some()
+                && (state.active_turn_id.is_none() || state.core.active_turn_is_historical_recovery)
+                && let Some(suspended) = state.suspended_live_turn.take()
             {
-                active_turn_is_historical_recovery = false;
-                active_turn_id = Some(suspended.turn_id.clone());
-                active_turn_message_ids = suspended.message_ids;
-                streamed_blocks = suspended.streamed_blocks;
-                emitted_text_in_turn = suspended.emitted_text_in_turn;
-                last_call_prompt_tokens = suspended.last_call_prompt_tokens;
-                root_turn_model = suspended.root_turn_model;
-                emit_turn_activated(&evt_tx, &suspended.turn_id, None).await;
+                state.core.active_turn_is_historical_recovery = false;
+                let tid = state.restore_suspended_turn_fields(suspended, None);
+                emit_turn_activated(&state.evt_tx, &tid, None).await;
             }
-            if boot_deferred_drain_pending {
-                boot_deferred_drain_pending = false;
-                if active_turn_id.is_none()
-                    && autonomous_wakeup_turn_id.is_none()
-                    && pending_perms.is_empty()
-                    && !reattach_router.has_pending_turns()
-                    && let Some(next_q) = pending_interrupt_replacement
-                        .take()
-                        .or_else(|| pending_human_steers.pop_front())
-                        .or_else(|| queued_prompts.pop_front())
+            if state.core.boot_deferred_drain_pending {
+                state.core.boot_deferred_drain_pending = false;
+                if state.active_turn_id.is_none()
+                    && state.autonomous_wakeup_turn_id.is_none()
+                    && state.pending_perms.is_empty()
+                    && !state.core.reattach_router.has_pending_turns()
+                    && let Some(next_q) = state.core.pop_next_queued_prompt()
+                    && !state.dispatch_queued_prompt(next_q, true).await
                 {
-                    let content_blocks = build_claude_content_blocks_async(
-                        next_q.prompt,
-                        cfg.attachments_dir.clone(),
-                    )
-                    .await;
-                    let user_frame = build_claude_user_frame(&session_id, content_blocks, false);
-                    if crate::driver::write_prompt_to_shim(
-                        &shim,
-                        user_frame.to_string(),
-                        next_q.message_id.clone(),
-                        Some(next_q.turn_id.clone()),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            &next_q.turn_id,
-                            &next_q.message_ids,
-                            AgentMessageDeliveryStatus::Dropped,
-                            None,
-                        )
-                        .await;
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut queued_prompts,
-                        )
-                        .await;
-                        break;
-                    }
-                    bg_wait_turn_id = None;
-                    steer_interrupt_sent_for_turn = false;
-                    active_turn_id = Some(next_q.turn_id.clone());
-                    active_turn_message_ids = next_q.message_ids;
-                    streamed_blocks.clear();
-                    emitted_text_in_turn = false;
-                    last_call_prompt_tokens = None;
-                    root_turn_model = None;
-                    emit_turn_activated(&evt_tx, &next_q.turn_id, next_q.message_id).await;
-                    let _ = evt_tx
-                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                            turn_id: next_q.turn_id.clone(),
-                        }))
-                        .await;
-                    emit_prompt_delivery(
-                        &evt_tx,
-                        &next_q.turn_id,
-                        &active_turn_message_ids,
-                        AgentMessageDeliveryStatus::Dispatched,
-                        None,
-                    )
-                    .await;
-                }
-            }
-        }
-        let reattach_ready_before_rx = if ready_replay_frames.is_empty() {
-            match reattach_merger.should_pop_before_rx() {
-                Ok(b) => b,
-                Err(err) => {
-                    tracing::warn!(
-                        agent_id = %cfg.agent_id,
-                        error = %err,
-                        "Claude ReattachJournalRingMerger failed (fail-closed)"
-                    );
-                    pending_attribution_frames.clear();
-                    ready_replay_frames.clear();
-                    reattach_merger.clear();
-                    crate::driver::emit_reattach_merge_failure(
-                        &evt_tx,
-                        &err,
-                        &cfg.persisted_reattach_state.shim_generation_id,
-                        shim.shim_instance_id(),
-                        last_seen_frame_seq.saturating_add(1),
-                    )
-                    .await;
-                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                     break;
                 }
             }
-        } else {
-            false
+        }
+        let Some(reattach_ready_before_rx) = state
+            .core
+            .check_reattach_ready_before_rx(&state.shim, &state.evt_tx)
+            .await
+        else {
+            break;
         };
+        let reattach_retry_at = state.core.reattach_control_reconcile.retry_deadline();
+        let uncertain_wake_at = state.core.sync_uncertain_wake_deadline(
+            state.active_turn_id.is_none() && state.autonomous_wakeup_turn_id.is_none(),
+        );
+        let settlement_retry_at = state.core.sync_settlement_retry_deadline();
         tokio::select! {
-            _ = async {
-                if let Some(dl) = reattach_control_reconcile.retry_deadline() {
-                    tokio::time::sleep_until(dl).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if reattach_control_reconcile.retry_deadline().is_some() => {}
-            _ = tokio::time::sleep(Duration::from_millis(250)), if active_turn_id.is_none()
-                && autonomous_wakeup_turn_id.is_none()
-                && ready_replay_frames.is_empty()
-                && uncertain_prompts.has_new_turn()
-                && (!pending_human_steers.is_empty()
-                    || !queued_prompts.is_empty()
-                    || pending_interrupt_replacement.is_some()
-                    || !pending_attribution_frames.is_empty()) =>
-            {
-                if !pending_attribution_frames.is_empty() {
-                    match crate::driver::check_pending_attribution_buffer(
-                        &mut uncertain_prompts,
-                        &cfg.shim_socket,
-                        &shim,
-                    )
-                    .await
-                    {
-                        crate::driver::PendingBufferCheck::StillUnknownDefer => continue,
-                        crate::driver::PendingBufferCheck::FlushAndReplay {
-                            promote_without_seq,
-                        } => {
-                            if let Some(u) = promote_without_seq {
-                                seen_prompt_ids.record(u.message_id.as_deref());
-                                bg_wait_turn_id = None;
-                                steer_interrupt_sent_for_turn = false;
-                                active_turn_id = Some(u.turn_id.clone());
-                                active_turn_message_ids = u.message_ids;
-                                streamed_blocks.clear();
-                                emitted_text_in_turn = false;
-                                last_call_prompt_tokens = None;
-                                emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: u.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &u.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
-                            }
-                            if let Err(err) = pending_attribution_frames
-                                .drain_into_replay(&mut ready_replay_frames, None)
-                            {
-                                tracing::warn!(
-                                    agent_id = %cfg.agent_id,
-                                    error = %err,
-                                    "Claude PendingAttributionBuffer spill handoff failed (fail-closed)"
-                                );
-                                pending_attribution_frames.clear();
-                                ready_replay_frames.clear();
-                                let _ = evt_tx
-                                    .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                        "Pending attribution spill handoff failed (fail-closed): {err}"
-                                    ) })
-                                    .await;
-                                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                match crate::driver::resolve_uncertain_prompt_for_new_send(
-                    &mut uncertain_prompts,
-                    &cfg.shim_socket,
-                    &shim,
-                    last_seen_frame_seq,
-                )
-                .await
-                {
-                    crate::driver::UncertainPreSendResolution::PromoteDeliveredAndQueue(u) => {
-                        seen_prompt_ids.record(u.message_id.as_deref());
-                        bg_wait_turn_id = None;
-                        steer_interrupt_sent_for_turn = false;
-                        active_turn_id = Some(u.turn_id.clone());
-                        active_turn_message_ids = u.message_ids;
-                        streamed_blocks.clear();
-                        emitted_text_in_turn = false;
-                        last_call_prompt_tokens = None;
-                        emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                        let _ = evt_tx
-                            .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                turn_id: u.turn_id.clone(),
-                            }))
-                            .await;
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            &u.turn_id,
-                            &active_turn_message_ids,
-                            AgentMessageDeliveryStatus::Dispatched,
-                            None,
-                        )
-                        .await;
-                    }
-                    crate::driver::UncertainPreSendResolution::Clear => {
-                        if let Some(next_q) = pending_interrupt_replacement
-                            .take()
-                            .or_else(|| pending_human_steers.pop_front())
-                            .or_else(|| queued_prompts.pop_front())
+            _ = wait_deadline(reattach_retry_at), if reattach_retry_at.is_some() => {}
+            _ = wait_deadline(uncertain_wake_at), if uncertain_wake_at.is_some() => {
+                match state.core.step_uncertain_wake(&state.shim, &state.evt_tx).await {
+                    UncertainWakeStep::Done => {}
+                    UncertainWakeStep::Promote { dispatch, drain_after } => {
+                        state.promote_uncertain_prompt(dispatch).await;
+                        if drain_after
+                            && !state
+                                .core
+                                .drain_pending_attribution("wake", None, None, &state.evt_tx)
+                                .await
                         {
-                            let content_blocks = build_claude_content_blocks_async(
-                                next_q.prompt,
-                                cfg.attachments_dir.clone(),
-                            )
-                            .await;
-                            let user_frame =
-                                build_claude_user_frame(&session_id, content_blocks, false);
-                            if let Err(err) = crate::driver::write_prompt_to_shim(
-                                &shim,
-                                user_frame.to_string(),
-                                next_q.message_id.clone(),
-                                Some(next_q.turn_id.clone()),
-                            )
-                            .await
-                            {
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &next_q.message_ids,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                                if matches!(err, orbit_shim::ShimError::ChannelClosed) {
-                                    break;
-                                }
-                            } else {
-                                bg_wait_turn_id = None;
-                                steer_interrupt_sent_for_turn = false;
-                                active_turn_id = Some(next_q.turn_id.clone());
-                                active_turn_message_ids = next_q.message_ids;
-                                streamed_blocks.clear();
-                                emitted_text_in_turn = false;
-                                last_call_prompt_tokens = None;
-                                emit_turn_activated(&evt_tx, &next_q.turn_id, next_q.message_id)
-                                    .await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: next_q.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
-                            }
+                            break;
                         }
                     }
-                    crate::driver::UncertainPreSendResolution::StillInFlightQueueBehind { .. } => {}
+                    UncertainWakeStep::DispatchQueued(next_q) => {
+                        if !state.dispatch_queued_prompt(next_q, false).await {
+                            break;
+                        }
+                    }
+                    UncertainWakeStep::FatalExit => break,
                 }
             }
-            maybe_cmd = cmd_rx.recv(), if !reattach_router.is_replaying(last_seen_frame_seq) && ready_replay_frames.is_empty() => {
+            maybe_cmd = cmd_rx.recv(), if state.core.can_accept_commands() => {
                 let Some(cmd) = maybe_cmd else {
-                    // Daemon disconnected without killing the shim (e.g. hot-restart):
-                    // leave the MCP config path intact while the detached shim stays alive.
                     break;
                 };
-                match cmd {
-                    DriverCommand::SendPrompt {
-                        turn_id,
-                        mut prompt,
-                        behavior,
-                        origin,
-                        message_ids,
-                        message_id,
-                        delivery_receipt,
-                    } => {
-                        if delivery_receipt
-                            .as_ref()
-                            .is_some_and(|r| !r.try_begin_dispatch())
-                        {
-                            continue;
-                        }
-                        let is_dup = seen_prompt_ids.contains(message_id.as_deref());
-                        let has_active_foreground = active_turn_id.is_some();
-                        let has_active_wakeup = autonomous_wakeup_turn_id.is_some();
-                        let has_pending_gates = !pending_perms.is_empty();
-                        // R12-01 / R22-01: Emit `TurnActivated` only when this prompt actually
-                        // launches immediately on the peer, and defer `delivery_receipt`
-                        // acknowledgement + `seen_prompt_ids.record` for immediate / mid-turn
-                        // agent-steer writes until AFTER `write_prompt_to_shim` confirms the
-                        // child stdin pipe accepted the bytes.
-                        let will_dispatch_immediately = !is_dup
-                            && !has_active_foreground
-                            && !has_active_wakeup
-                            && (!has_pending_gates
-                                || matches!(behavior, ActiveTurnBehavior::Interrupt));
-                        let will_agent_steer_immediately = !is_dup
-                            && (has_active_foreground || has_active_wakeup)
-                            && matches!(behavior, ActiveTurnBehavior::Steer)
-                            && origin != PromptOrigin::Human
-                            && !has_pending_gates;
-                        if is_dup {
-                            if let Some(ref receipt) = delivery_receipt {
-                                receipt.acknowledge_without_activating(message_id.clone());
-                            }
-                            continue;
-                        }
-                        if !has_active_foreground
-                            && !has_active_wakeup
-                            && uncertain_prompts.has_new_turn()
-                            && !uncertain_prompts.contains_message_id(message_id.as_deref())
-                        {
-                            let mut queue_blocking_tid: Option<String> = None;
-                            match crate::driver::resolve_uncertain_prompt_for_new_send(
-                                &mut uncertain_prompts,
-                                &cfg.shim_socket,
-                                &shim,
-                                last_seen_frame_seq,
-                            )
-                            .await
-                            {
-                                crate::driver::UncertainPreSendResolution::Clear => {}
-                                crate::driver::UncertainPreSendResolution::PromoteDeliveredAndQueue(
-                                    u,
-                                ) => {
-                                    seen_prompt_ids.record(u.message_id.as_deref());
-                                    bg_wait_turn_id = None;
-                                    steer_interrupt_sent_for_turn = false;
-                                    active_turn_id = Some(u.turn_id.clone());
-                                    active_turn_message_ids = u.message_ids;
-                                    streamed_blocks.clear();
-                                    emitted_text_in_turn = false;
-                                    last_call_prompt_tokens = None;
-                                    root_turn_model = None;
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &u.turn_id,
-                                        &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                    queue_blocking_tid = Some(u.turn_id);
-                                }
-                                crate::driver::UncertainPreSendResolution::StillInFlightQueueBehind {
-                                    blocking_turn_id,
-                                } => {
-                                    queue_blocking_tid = Some(blocking_turn_id);
-                                }
-                            }
-                            if let Some(blocking_tid) = queue_blocking_tid {
-                                seen_prompt_ids.record(message_id.as_deref());
-                                let priority = if matches!(behavior, ActiveTurnBehavior::Interrupt)
-                                {
-                                    DeferredPromptPriority::InterruptReplacement
-                                } else if origin == PromptOrigin::Human
-                                    && matches!(behavior, ActiveTurnBehavior::Steer)
-                                {
-                                    DeferredPromptPriority::HumanSteer
-                                } else {
-                                    DeferredPromptPriority::Queue
-                                };
-                                if let Some(ref receipt) = delivery_receipt {
-                                    receipt.acknowledge_deferred_in_queue(
-                                        message_id.clone(),
-                                        priority,
-                                    );
-                                }
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &turn_id,
-                                    &message_ids,
-                                    AgentMessageDeliveryStatus::Queued,
-                                    Some(blocking_tid),
-                                )
-                                .await;
-                                let queued = QueuedDriverPrompt {
-                                    turn_id,
-                                    prompt,
-                                    message_ids,
-                                    message_id,
-                                };
-                                match priority {
-                                    DeferredPromptPriority::InterruptReplacement => {
-                                        if let Some(prev_rep) =
-                                            pending_interrupt_replacement.replace(queued)
-                                        {
-                                            emit_prompt_delivery(
-                                                &evt_tx,
-                                                &prev_rep.turn_id,
-                                                &prev_rep.message_ids,
-                                                AgentMessageDeliveryStatus::Dropped,
-                                                None,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    DeferredPromptPriority::HumanSteer => {
-                                        pending_human_steers.push_back(queued);
-                                    }
-                                    DeferredPromptPriority::Queue => {
-                                        queued_prompts.push_back(queued);
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                        if !will_dispatch_immediately && !will_agent_steer_immediately {
-                            seen_prompt_ids.record(message_id.as_deref());
-                            if let Some(ref receipt) = delivery_receipt {
-                                let priority = if matches!(behavior, ActiveTurnBehavior::Interrupt)
-                                {
-                                    DeferredPromptPriority::InterruptReplacement
-                                } else if origin == PromptOrigin::Human
-                                    && matches!(behavior, ActiveTurnBehavior::Steer)
-                                {
-                                    DeferredPromptPriority::HumanSteer
-                                } else {
-                                    DeferredPromptPriority::Queue
-                                };
-                                receipt.acknowledge_deferred_in_queue(message_id.clone(), priority);
-                            }
-                        }
-                        user_interrupted = false;
-                        if inject_handoff_on_next_prompt {
-                            inject_handoff_on_next_prompt = false;
-                            if let Some(ctx) = pending_handoff_context.take()
-                                && !ctx.trim().is_empty()
-                                && !prompt.contains("[Prior Conversation Context in this Workspace]")
-                            {
-                                prompt = format!("{ctx}\n\n{prompt}");
-                            }
-                        }
-                        if has_active_foreground || has_active_wakeup || has_pending_gates {
-                            let blocking_tid_opt = active_turn_id
-                                .clone()
-                                .or_else(|| autonomous_wakeup_turn_id.clone());
-                            match behavior {
-                                ActiveTurnBehavior::Queue => {
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &turn_id,
-                                        &message_ids,
-                                        AgentMessageDeliveryStatus::Queued,
-                                        blocking_tid_opt,
-                                    )
-                                    .await;
-                                    queued_prompts.push_back(QueuedDriverPrompt {
-                                        turn_id,
-                                        prompt,
-                                        message_ids,
-                                        message_id,
-                                    });
-                                    continue;
-                                }
-                                ActiveTurnBehavior::Interrupt => {
-                                    deny_pending_claude_perms(
-                                        &shim,
-                                        &mut pending_perms,
-                                        &mut pending_perm_order,
-                                        true,
-                                    )
-                                    .await;
-                                    if has_active_foreground || has_active_wakeup {
-                                        let cid = rpc_registry
-                                            .reserve_rpc_id(&mut next_ctrl_id)
-                                            .await
-                                            .unwrap_or_else(|_| {
-                                                let id = next_ctrl_id;
-                                                next_ctrl_id = next_ctrl_id.saturating_add(1);
-                                                id
-                                            });
-                                        let rid = format!("ctrl_{cid}");
-                                        let req = json!({
-                                            "request_id": rid,
-                                            "type": "control_request",
-                                            "request": {
-                                                "subtype": "interrupt",
-                                                "cancel_queued": false
-                                            }
-                                        });
-                                        let _ = shim.write_stdin_line(req.to_string()).await;
-                                        if let Some(prev_rep) = pending_interrupt_replacement.take()
-                                        {
-                                            emit_prompt_delivery(
-                                                &evt_tx,
-                                                &prev_rep.turn_id,
-                                                &prev_rep.message_ids,
-                                                AgentMessageDeliveryStatus::Dropped,
-                                                None,
-                                            )
-                                            .await;
-                                        }
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &turn_id,
-                                            &message_ids,
-                                            AgentMessageDeliveryStatus::Queued,
-                                            blocking_tid_opt,
-                                        )
-                                        .await;
-                                        pending_interrupt_replacement = Some(QueuedDriverPrompt {
-                                            turn_id,
-                                            prompt,
-                                            message_ids,
-                                            message_id,
-                                        });
-                                        continue;
-                                    }
-                                    // Orphaned pending permission with no active turn: fall
-                                    // through to dispatch the replacement turn directly.
-                                }
-                                ActiveTurnBehavior::Steer => {
-                                    if origin == PromptOrigin::Human {
-                                        // Serialize human Claude steers: instead of injecting an
-                                        // untracked `"priority":"next"` frame mid-turn (which
-                                        // triggers off-by-one `"result"` correlation across rapid
-                                        // chained steers), interrupt once and run the steer sequentially
-                                        // under its own tracked `active_turn_id` (`BUG-002`).
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &turn_id,
-                                            &message_ids,
-                                            AgentMessageDeliveryStatus::Queued,
-                                            blocking_tid_opt,
-                                        )
-                                        .await;
-                                        pending_human_steers.push_back(QueuedDriverPrompt {
-                                            turn_id,
-                                            prompt,
-                                            message_ids,
-                                            message_id,
-                                        });
-                                        if !has_pending_gates
-                                            && (has_active_foreground || has_active_wakeup)
-                                            && !steer_interrupt_sent_for_turn
-                                        {
-                                            steer_interrupt_sent_for_turn = true;
-                                            let cid = rpc_registry
-                                                .reserve_rpc_id(&mut next_ctrl_id)
-                                                .await
-                                                .unwrap_or_else(|_| {
-                                                    let id = next_ctrl_id;
-                                                    next_ctrl_id = next_ctrl_id.saturating_add(1);
-                                                    id
-                                                });
-                                            let rid = format!("ctrl_{cid}");
-                                            let req = json!({
-                                                "request_id": rid,
-                                                "type": "control_request",
-                                                "request": {
-                                                    "subtype": "interrupt",
-                                                    "cancel_queued": false
-                                                }
-                                            });
-                                            let _ = shim.write_stdin_line(req.to_string()).await;
-                                        }
-                                        continue;
-                                    }
-                                    if has_pending_gates {
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &turn_id,
-                                            &message_ids,
-                                            AgentMessageDeliveryStatus::Queued,
-                                            blocking_tid_opt,
-                                        )
-                                        .await;
-                                        queued_prompts.push_back(QueuedDriverPrompt {
-                                            turn_id,
-                                            prompt,
-                                            message_ids,
-                                            message_id,
-                                        });
-                                        continue;
-                                    }
-                                    let blocking_tid = active_turn_id
-                                        .as_deref()
-                                        .unwrap_or(turn_id.as_str());
-                                    let content_blocks = build_claude_content_blocks_async(
-                                        prompt.clone(),
-                                        cfg.attachments_dir.clone(),
-                                    )
-                                    .await;
-                                    let user_frame = build_claude_user_frame(
-                                        &session_id,
-                                        content_blocks,
-                                        true,
-                                    );
-                                    if let Err(err) = crate::driver::write_prompt_to_shim(
-                                        &shim,
-                                        user_frame.to_string(),
-                                        message_id.clone(),
-                                        Some(blocking_tid.to_string()),
-                                    )
-                                    .await
-                                    {
-                                        if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_))
-                                        {
-                                            uncertain_prompts.record(
-                                                crate::driver::UncertainPromptDispatch {
-                                                    turn_id: blocking_tid.to_string(),
-                                                    message_id: message_id.clone(),
-                                                    prompt: String::new(),
-                                                    message_ids: message_ids.clone(),
-                                                    rpc_key: None,
-                                                    rpc_u64: None,
-                                                    is_mid_turn_inject: true,
-                                                    codex_next_had_plan_collab: false,
-                                                },
-                                            );
-                                        }
-                                        if let Some(ref receipt) = delivery_receipt {
-                                            crate::driver::reject_prompt_receipt_for_shim_err(
-                                                receipt, &err,
-                                            );
-                                        }
-                                        if matches!(err, orbit_shim::ShimError::ChannelClosed) {
-                                            emit_prompt_delivery(
-                                                &evt_tx,
-                                                blocking_tid,
-                                                &message_ids,
-                                                AgentMessageDeliveryStatus::Dropped,
-                                                None,
-                                            )
-                                            .await;
-                                            emit_dropped_queued_prompts(
-                                                &evt_tx,
-                                                None,
-                                                &mut pending_human_steers,
-                                            )
-                                            .await;
-                                            emit_dropped_queued_prompts(
-                                                &evt_tx,
-                                                pending_interrupt_replacement.take(),
-                                                &mut queued_prompts,
-                                            )
-                                            .await;
-                                            let active_ids =
-                                                std::mem::take(&mut active_turn_message_ids);
-                                            emit_prompt_delivery(
-                                                &evt_tx,
-                                                blocking_tid,
-                                                &active_ids,
-                                                AgentMessageDeliveryStatus::Dropped,
-                                                None,
-                                            )
-                                            .await;
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    seen_prompt_ids.record(message_id.as_deref());
-                                    if let Some(ref receipt) = delivery_receipt {
-                                        receipt.acknowledge_without_activating(message_id.clone());
-                                    }
-                                    active_turn_message_ids.extend(message_ids.iter().cloned());
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        blocking_tid,
-                                        &message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                            }
-                        }
-
-                        if forked_natively && !emitted_session_init {
-                            pending_fork_first_prompt = Some(QueuedDriverPrompt {
-                                turn_id: turn_id.clone(),
-                                prompt: prompt.clone(),
-                                message_ids: message_ids.clone(),
-                                message_id: message_id.clone(),
-                            });
-                        }
-
-                        let content_blocks = build_claude_content_blocks_async(
-                            prompt,
-                            cfg.attachments_dir.clone(),
-                        )
-                        .await;
-                        let user_frame =
-                            build_claude_user_frame(&session_id, content_blocks, false);
-                        if let Err(err) = crate::driver::write_prompt_to_shim(
-                            &shim,
-                            user_frame.to_string(),
-                            message_id.clone(),
-                            Some(turn_id.clone()),
-                        )
-                        .await
-                        {
-                            if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
-                                uncertain_prompts.record(crate::driver::UncertainPromptDispatch {
-                                    turn_id: turn_id.clone(),
-                                    message_id: message_id.clone(),
-                                    prompt: String::new(),
-                                    message_ids: message_ids.clone(),
-                                    rpc_key: None,
-                                    rpc_u64: None,
-                                    is_mid_turn_inject: false,
-                                    codex_next_had_plan_collab: false,
-                                });
-                            }
-                            if let Some(ref receipt) = delivery_receipt {
-                                crate::driver::reject_prompt_receipt_for_shim_err(receipt, &err);
-                            }
-                            if matches!(err, orbit_shim::ShimError::ChannelClosed) {
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &turn_id,
-                                    &message_ids,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    None,
-                                    &mut pending_human_steers,
-                                )
-                                .await;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    pending_interrupt_replacement.take(),
-                                    &mut queued_prompts,
-                                )
-                                .await;
-                                break;
-                            }
-                            continue;
-                        }
-                        seen_prompt_ids.record(message_id.as_deref());
-                        bg_wait_turn_id = None;
-                        steer_interrupt_sent_for_turn = false;
-                        active_turn_id = Some(turn_id.clone());
-                        active_turn_message_ids = message_ids;
-                        streamed_blocks.clear();
-                        emitted_text_in_turn = false;
-                        last_call_prompt_tokens = None;
-                        root_turn_model = None;
-                        if let Some(ref receipt) = delivery_receipt {
-                            receipt
-                                .acknowledge_on(message_id, &evt_tx, &turn_id)
-                                .await;
-                        }
-                        let _ = evt_tx
-                            .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                turn_id: turn_id.clone(),
-                            }))
-                            .await;
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            &turn_id,
-                            &active_turn_message_ids,
-                            AgentMessageDeliveryStatus::Dispatched,
-                            None,
-                        )
-                        .await;
-                    }
-                    DriverCommand::Interrupt => {
-                        user_interrupted = true;
-                        uncertain_prompts.clear();
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
-                            .await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut queued_prompts,
-                        )
-                        .await;
-                        deny_pending_claude_perms(
-                            &shim,
-                            &mut pending_perms,
-                            &mut pending_perm_order,
-                            true,
-                        )
-                        .await;
-                        let cid = rpc_registry
-                            .reserve_rpc_id(&mut next_ctrl_id)
-                            .await
-                            .unwrap_or_else(|_| {
-                                let id = next_ctrl_id;
-                                next_ctrl_id = next_ctrl_id.saturating_add(1);
-                                id
-                            });
-                        let rid = format!("ctrl_{cid}");
-                        let req = json!({
-                            "request_id": rid,
-                            "type": "control_request",
-                            "request": {
-                                "subtype": "interrupt",
-                                "cancel_queued": true
-                            }
-                        });
-                        let _ = shim.write_stdin_line(req.to_string()).await;
-                        if active_turn_id.is_none()
-                            && autonomous_wakeup_turn_id.is_none()
-                            && bg_wait_turn_id.take().is_some()
-                        {
-                            let _ = evt_tx
-                                .send(DriverEvent::StatusChanged(AgentStatus::Idle))
-                                .await;
-                        }
-                    }
-                    DriverCommand::InterruptAndDrainQueue => {
-                        user_interrupted = false;
-                        deny_pending_claude_perms(
-                            &shim,
-                            &mut pending_perms,
-                            &mut pending_perm_order,
-                            true,
-                        )
-                        .await;
-                        if active_turn_id.is_some() || autonomous_wakeup_turn_id.is_some() {
-                            let cid = rpc_registry
-                                .reserve_rpc_id(&mut next_ctrl_id)
-                                .await
-                                .unwrap_or_else(|_| {
-                                    let id = next_ctrl_id;
-                                    next_ctrl_id = next_ctrl_id.saturating_add(1);
-                                    id
-                                });
-                            let rid = format!("ctrl_{cid}");
-                            let req = json!({
-                                "request_id": rid,
-                                "type": "control_request",
-                                "request": {
-                                    "subtype": "interrupt",
-                                    "cancel_queued": false
-                                }
-                            });
-                            let _ = shim.write_stdin_line(req.to_string()).await;
-                        } else if let Some(next_q) = pending_interrupt_replacement
-                            .take()
-                            .or_else(|| pending_human_steers.pop_front())
-                            .or_else(|| queued_prompts.pop_front())
-                        {
-                            let content_blocks = build_claude_content_blocks_async(
-                                next_q.prompt,
-                                cfg.attachments_dir.clone(),
-                            )
-                            .await;
-                            let user_frame =
-                                build_claude_user_frame(&session_id, content_blocks, false);
-                            if crate::driver::write_prompt_to_shim(
-                                &shim,
-                                user_frame.to_string(),
-                                next_q.message_id.clone(),
-                                Some(next_q.turn_id.clone()),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &next_q.message_ids,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    None,
-                                    &mut pending_human_steers,
-                                )
-                                .await;
-                                emit_dropped_queued_prompts(
-                                    &evt_tx,
-                                    pending_interrupt_replacement.take(),
-                                    &mut queued_prompts,
-                                )
-                                .await;
-                                break;
-                            }
-                            bg_wait_turn_id = None;
-                            steer_interrupt_sent_for_turn = false;
-                            active_turn_id = Some(next_q.turn_id.clone());
-                            active_turn_message_ids = next_q.message_ids;
-                            streamed_blocks.clear();
-                            emitted_text_in_turn = false;
-                            last_call_prompt_tokens = None;
-                            root_turn_model = None;
-                            emit_turn_activated(&evt_tx, &next_q.turn_id, next_q.message_id).await;
-                            let _ = evt_tx
-                                .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                    turn_id: next_q.turn_id.clone(),
-                                }))
-                                .await;
-                            emit_prompt_delivery(
-                                &evt_tx,
-                                &next_q.turn_id,
-                                &active_turn_message_ids,
-                                AgentMessageDeliveryStatus::Dispatched,
-                                None,
-                            )
-                            .await;
-                        } else if bg_wait_turn_id.take().is_some() {
-                            let _ = evt_tx
-                                .send(DriverEvent::StatusChanged(AgentStatus::Idle))
-                                .await;
-                        }
-                    }
-                    DriverCommand::SetMode { mode, ack } => {
-                        if !ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-                            continue;
-                        }
-                        start_claude_runtime_settings(
-                            &shim,
-                            &evt_tx,
-                            &mut next_ctrl_id,
-                            &mut rpc_registry,
-                            &mut current_mode,
-                            &mut emitted_model_known,
-                            &mut active_fast_mode,
-                            &mut pending_fast_mode_reqs,
-                            &mut pending_control_batches,
-                            Some(mode),
-                            None,
-                            None,
-                            None,
-                            ack,
-                        )
-                        .await;
-                    }
-                    DriverCommand::SetConfig {
-                        model,
-                        effort,
-                        fast_mode,
-                        ack,
-                    } => {
-                        if !ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-                            continue;
-                        }
-                        start_claude_runtime_settings(
-                            &shim,
-                            &evt_tx,
-                            &mut next_ctrl_id,
-                            &mut rpc_registry,
-                            &mut current_mode,
-                            &mut emitted_model_known,
-                            &mut active_fast_mode,
-                            &mut pending_fast_mode_reqs,
-                            &mut pending_control_batches,
-                            None,
-                            model,
-                            effort,
-                            fast_mode,
-                            ack,
-                        )
-                        .await;
-                    }
-                    DriverCommand::UpdateSettings {
-                        mode,
-                        model,
-                        effort,
-                        fast_mode,
-                        ack,
-                    } => {
-                        if !ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-                            continue;
-                        }
-                        start_claude_runtime_settings(
-                            &shim,
-                            &evt_tx,
-                            &mut next_ctrl_id,
-                            &mut rpc_registry,
-                            &mut current_mode,
-                            &mut emitted_model_known,
-                            &mut active_fast_mode,
-                            &mut pending_fast_mode_reqs,
-                            &mut pending_control_batches,
-                            mode,
-                            model,
-                            effort,
-                            fast_mode,
-                            ack,
-                        )
-                        .await;
-                    }
-                    DriverCommand::ResolvePermission {
-                        request_id,
-                        decision,
-                        delivery_receipt,
-                    } => {
-                        if let Some(p) = pending_perms.remove(&request_id) {
-                            let resp = if decision == "allow" || decision == "allow_always" {
-                                let (updated_perms, classification) = if decision == "allow_always" {
-                                    (p.permission_suggestions.clone(), "user_permanent")
-                                } else {
-                                    (json!([]), "user_temporary")
-                                };
-                                json!({
-                                    "type": "control_response",
-                                    "response": {
-                                        "subtype": "success",
-                                        "request_id": &p.control_request_id,
-                                        "response": {
-                                            "behavior": "allow",
-                                            "updatedInput": &p.original_input,
-                                            "updatedPermissions": updated_perms,
-                                            "toolUseID": &p.tool_use_id,
-                                            "decisionClassification": classification
-                                        }
-                                    }
-                                })
-                            } else {
-                                json!({
-                                    "type": "control_response",
-                                    "response": {
-                                        "subtype": "success",
-                                        "request_id": &p.control_request_id,
-                                        "response": {
-                                            "behavior": "deny",
-                                            "message": "User denied permission from Orbit",
-                                            "interrupt": false,
-                                            "toolUseID": &p.tool_use_id,
-                                            "decisionClassification": "user_reject"
-                                        }
-                                    }
-                                })
-                            };
-                            let require_ack = delivery_receipt.is_some();
-                            if let Err(err) = crate::driver::write_permission_response_to_shim(
-                                &shim,
-                                &request_id,
-                                decision.as_str(),
-                                resp.to_string(),
-                                require_ack,
-                            )
-                            .await
-                            {
-                                pending_perms.insert(request_id.clone(), p);
-                                if let Some(receipt) = delivery_receipt {
-                                    receipt.confirm_err(format!(
-                                        "failed to write Claude permission response to child stdin: {err}"
-                                    ));
-                                }
-                            } else {
-                                let rpc_id_json = serde_json::to_string(&p.control_request_id)
-                                    .unwrap_or_else(|_| "null".to_string());
-                                resolved_perms.record(
-                                    rpc_id_json,
-                                    p.source_shim_seq,
-                                    request_id.clone(),
-                                );
-                                if let Some(receipt) = delivery_receipt {
-                                    receipt.confirm_ok();
-                                }
-                                emit_claude_post_perm_status(
-                                    &pending_perms,
-                                    &mut pending_perm_order,
-                                    &active_turn_id,
-                                    &autonomous_wakeup_turn_id,
-                                    &evt_tx,
-                                )
-                                .await;
-                            }
-                        } else if let Some(receipt) = delivery_receipt {
-                            receipt.confirm_err(format!(
-                                "permission request `{request_id}` not found in attached Claude driver"
-                            ));
-                        }
-                    }
-                    DriverCommand::ResolvePlanApproval {
-                        request_id,
-                        action,
-                        edited_plan_markdown,
-                        feedback,
-                        target_mode,
-                        delivery_receipt,
-                    } => {
-                        if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
-                            let cid = rpc_registry
-                                .reserve_rpc_id(&mut next_ctrl_id)
-                                .await
-                                .unwrap_or_else(|_| {
-                                    let id = next_ctrl_id;
-                                    next_ctrl_id = next_ctrl_id.saturating_add(1);
-                                    id
-                                });
-                            let mode_rid = format!("ctrl_{cid}");
-                            let mode_req = json!({
-                                "request_id": mode_rid,
-                                "type": "control_request",
-                                "request": {
-                                    "subtype": "set_permission_mode",
-                                    "mode": claude_mode_flag(&target_mode)
-                                }
-                            });
-                            if shim.write_stdin_line(mode_req.to_string()).await.is_err() {
-                                if let Some(r) = delivery_receipt {
-                                    r.confirm_err(
-                                        "Claude shim stdin closed while sending plan-approval set_permission_mode",
-                                    );
-                                }
-                                continue;
-                            }
-                            // Wait for Claude's native `control_response` acknowledging
-                            // `set_permission_mode` before releasing the ExitPlanMode gate or
-                            // committing `current_mode`.
-                            let deferred_perm = pending_perms.remove(&request_id).map(|p| {
-                                pending_perm_order.retain(|id| id != &request_id);
-                                let resp =
-                                    crate::plan_approval::build_claude_plan_control_response(
-                                        &p.control_request_id,
-                                        &p.tool_use_id,
-                                        &p.original_input,
-                                        &p.original_plan_markdown,
-                                        claude_mode_flag(&target_mode),
-                                        action,
-                                        edited_plan_markdown.as_deref(),
-                                        feedback.as_deref(),
-                                    );
-                                (p, resp)
-                            });
-                            pending_plan_mode_switches.insert(
-                                mode_rid,
-                                PendingClaudePlanModeSwitch {
-                                    request_id,
-                                    target_mode,
-                                    previous_mode: current_mode.clone(),
-                                    deferred_perm,
-                                    delivery_receipt,
-                                },
-                            );
-                            continue;
-                        }
-
-                        if let Some(p) = pending_perms.get(&request_id) {
-                            let resp = crate::plan_approval::build_claude_plan_control_response(
-                                &p.control_request_id,
-                                &p.tool_use_id,
-                                &p.original_input,
-                                &p.original_plan_markdown,
-                                claude_mode_flag(&target_mode),
-                                action,
-                                edited_plan_markdown.as_deref(),
-                                feedback.as_deref(),
-                            );
-                            if shim.write_stdin_line(resp.to_string()).await.is_err() {
-                                if let Some(r) = delivery_receipt {
-                                    r.confirm_err(
-                                        "Claude shim stdin closed while sending plan approval",
-                                    );
-                                }
-                                continue;
-                            }
-                            pending_perms.remove(&request_id);
-                            pending_perm_order.retain(|id| id != &request_id);
-                            if let Some(r) = delivery_receipt {
-                                r.confirm_ok();
-                            }
-                            emit_claude_post_perm_status(
-                                &pending_perms,
-                                &mut pending_perm_order,
-                                &active_turn_id,
-                                &autonomous_wakeup_turn_id,
-                                &evt_tx,
-                            )
-                            .await;
-                        } else if let Some(r) = delivery_receipt {
-                            r.confirm_ok();
-                        }
-                    }
-                    DriverCommand::AnswerQuestion { request_id, answers } => {
-                        if let Some(p) = pending_perms.remove(&request_id)
-                            && p.is_question
-                        {
-                            let mut answers_obj = serde_json::Map::new();
-                            for (idx, q_text) in p.question_texts.iter().enumerate() {
-                                let ans_str = answers
-                                    .get(idx)
-                                    .map(|v| v.join(", "))
-                                    .unwrap_or_default();
-                                answers_obj.insert(q_text.clone(), Value::String(ans_str));
-                            }
-                            let mut updated = p.original_input.clone();
-                            if let Some(obj) = updated.as_object_mut() {
-                                obj.insert("answers".into(), Value::Object(answers_obj));
-                            }
-                            let resp = json!({
-                                "type": "control_response",
-                                "response": {
-                                    "subtype": "success",
-                                    "request_id": p.control_request_id,
-                                    "response": {
-                                        "behavior": "allow",
-                                        "updatedInput": updated,
-                                        "toolUseID": p.tool_use_id
-                                    }
-                                }
-                            });
-                            let _ = shim.write_stdin_line(resp.to_string()).await;
-                            emit_claude_post_perm_status(
-                                &pending_perms,
-                                &mut pending_perm_order,
-                                &active_turn_id,
-                                &autonomous_wakeup_turn_id,
-                                &evt_tx,
-                            )
-                            .await;
-                        }
-                    }
-                    DriverCommand::ConfirmUncertainPrompt {
-                        turn_id,
-                        message_id,
-                        dispatched_after_seq,
-                        receipt,
-                    } => {
-                        let mut promoted = false;
-                        match crate::driver::resolve_confirm_uncertain_prompt(
-                            &mut uncertain_prompts,
-                            &cfg.shim_socket,
-                            &shim,
-                            &turn_id,
-                            &message_id,
-                            dispatched_after_seq,
-                            last_seen_frame_seq,
-                        )
-                        .await
-                        {
-                            crate::driver::ConfirmUncertainOutcome::PromoteNow(u) => {
-                                promoted = true;
-                                seen_prompt_ids.record(u.message_id.as_deref());
-                                if u.is_mid_turn_inject {
-                                    active_turn_message_ids.extend(u.message_ids.iter().cloned());
-                                    let target_tid = active_turn_id
-                                        .clone()
-                                        .or_else(|| autonomous_wakeup_turn_id.clone())
-                                        .unwrap_or(u.turn_id);
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &target_tid,
-                                        &u.message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                } else {
-                                    bg_wait_turn_id = None;
-                                    steer_interrupt_sent_for_turn = false;
-                                    active_turn_id = Some(u.turn_id.clone());
-                                    active_turn_message_ids = u.message_ids;
-                                    streamed_blocks.clear();
-                                    emitted_text_in_turn = false;
-                                    last_call_prompt_tokens = None;
-                                    root_turn_model = None;
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &u.turn_id,
-                                        &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                }
-                                if let Err(err) = pending_attribution_frames
-                                    .drain_into_replay(&mut ready_replay_frames, None)
-                                {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Claude PendingAttributionBuffer confirm spill handoff failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    if let Some(r) = receipt {
-                                        r.resolve(false);
-                                    }
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill handoff failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                                    break;
-                                }
-                            }
-                            crate::driver::ConfirmUncertainOutcome::DeferUntilAfterSeq(_) => {
-                                if let Err(err) = pending_attribution_frames
-                                    .drain_into_replay(&mut ready_replay_frames, None)
-                                {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Claude PendingAttributionBuffer deferred spill handoff failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    if let Some(r) = receipt {
-                                        r.resolve(false);
-                                    }
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill handoff failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                                    break;
-                                }
-                            }
-                            crate::driver::ConfirmUncertainOutcome::NotFound => {}
-                        }
-                        if let Some(r) = receipt {
-                            r.resolve(promoted);
-                        }
-                    }
-                    DriverCommand::QueryWriteStatus { keys, receipt } => {
-                        let res = shim
-                            .query_write_status_in_band(&keys, std::time::Duration::from_millis(500))
-                            .await
-                            .ok();
-                        receipt.resolve(res);
-                    }
-                    DriverCommand::Shutdown => {
-                        let _ = shim.kill().await;
-                        break;
-                    }
+                if !state.handle_command(cmd).await {
+                    break;
                 }
             }
-
             maybe_frame = async {
-                if !ready_replay_frames.is_empty() || reattach_ready_before_rx {
+                if !state.core.ready_replay_frames.is_empty() || reattach_ready_before_rx {
                     None
                 } else {
-                    shim.rx.recv().await
+                    state.shim.rx.recv().await
                 }
             } => {
-                let maybe_frame = if !ready_replay_frames.is_empty() {
-                    match ready_replay_frames.pop_next() {
-                        Ok(crate::driver::ReplayPopOutcome::Frame(replayed)) => Some(replayed),
-                        Ok(crate::driver::ReplayPopOutcome::Exhausted) => continue,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Claude ReplaySpillQueue read failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            let _ = evt_tx
-                                .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                    "Pending attribution replay read failed (fail-closed): {err}"
-                                ) })
-                                .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else if reattach_ready_before_rx {
-                    match reattach_merger.pop_ready_before_rx() {
-                        Ok(Some(crate::driver::RingFrameAction::Emit(replayed))) => Some(replayed),
-                        Ok(Some(crate::driver::RingFrameAction::SkipDuplicate)) | Ok(None) => {
-                            continue;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Claude ReattachJournalRingMerger local replay failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else if let Some(raw_frame) = maybe_frame {
-                    match reattach_merger.accept_ring_frame(raw_frame) {
-                        Ok(crate::driver::RingFrameAction::Emit(f)) => Some(f),
-                        Ok(crate::driver::RingFrameAction::SkipDuplicate) => continue,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Claude ReattachJournalRingMerger ring conflict detected (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                } else {
-                    match reattach_merger.on_rx_eof() {
-                        Ok(crate::driver::ReplayPopOutcome::Frame(replayed)) => Some(replayed),
-                        Ok(crate::driver::ReplayPopOutcome::Exhausted) => None,
-                        Err(err) => {
-                            tracing::warn!(
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "Claude ReattachJournalRingMerger EOF drain failed (fail-closed)"
-                            );
-                            pending_attribution_frames.clear();
-                            ready_replay_frames.clear();
-                            reattach_merger.clear();
-                            crate::driver::emit_reattach_merge_failure(
-                                &evt_tx,
-                                &err,
-                                &cfg.persisted_reattach_state.shim_generation_id,
-                                shim.shim_instance_id(),
-                                last_seen_frame_seq.saturating_add(1),
-                            )
-                            .await;
-                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                            break;
-                        }
-                    }
-                };
-                let Some(frame) = maybe_frame else {
-                    if !pending_attribution_frames.is_empty() {
-                        match crate::driver::check_pending_attribution_buffer(
-                            &mut uncertain_prompts,
-                            &cfg.shim_socket,
-                            &shim,
-                        )
-                        .await
-                        {
-                            crate::driver::PendingBufferCheck::FlushAndReplay {
-                                promote_without_seq,
-                            } => {
-                                if let Some(u) = promote_without_seq {
-                                    seen_prompt_ids.record(u.message_id.as_deref());
-                                    bg_wait_turn_id = None;
-                                    steer_interrupt_sent_for_turn = false;
-                                    active_turn_id = Some(u.turn_id.clone());
-                                    active_turn_message_ids = u.message_ids;
-                                    streamed_blocks.clear();
-                                    emitted_text_in_turn = false;
-                                    last_call_prompt_tokens = None;
-                                    root_turn_model = None;
-                                    emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: u.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &u.turn_id,
-                                        &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                }
-                                if pending_attribution_frames
-                                    .drain_into_replay(
-                                        &mut ready_replay_frames,
-                                        Some(ShimFrame::Exited { code: None }),
-                                    )
-                                    .is_ok()
-                                {
-                                    continue;
-                                }
-                                pending_attribution_frames.preserve_on_exit(&uncertain_prompts, None);
-                            }
-                            crate::driver::PendingBufferCheck::StillUnknownDefer => {
-                                pending_attribution_frames.preserve_on_exit(&uncertain_prompts, None);
-                            }
-                        }
-                    }
-                    ready_replay_frames.clear();
-                    emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                    emit_dropped_queued_prompts(
-                        &evt_tx,
-                        pending_interrupt_replacement.take(),
-                        &mut queued_prompts,
+                let frame = match state
+                    .core
+                    .resolve_next_shim_frame(
+                        &state.shim,
+                        reattach_ready_before_rx,
+                        maybe_frame,
+                        &state.evt_tx,
                     )
-                    .await;
-                    if let Some(ref tid) = active_turn_id {
-                        let active_ids = std::mem::take(&mut active_turn_message_ids);
-                        emit_prompt_delivery(
-                            &evt_tx,
-                            tid,
-                            &active_ids,
-                            AgentMessageDeliveryStatus::Dropped,
-                            None,
-                        )
-                        .await;
-                    }
-                    break;
-                };
-                if !pending_attribution_frames.is_empty() {
-                    let check_outcome = if matches!(frame, ShimFrame::Exited { .. }) {
-                        crate::driver::check_pending_attribution_buffer(
-                            &mut uncertain_prompts,
-                            &cfg.shim_socket,
-                            &shim,
-                        )
-                        .await
-                    } else {
-                        crate::driver::check_pending_attribution_buffer_throttled(
-                            &mut uncertain_prompts,
-                            &mut pending_attribution_frames,
-                            &cfg.shim_socket,
-                            &shim,
-                        )
-                        .await
-                    };
-                    match check_outcome
-                    {
-                        crate::driver::PendingBufferCheck::StillUnknownDefer => {
-                            if let ShimFrame::Exited { code } = frame {
-                                pending_attribution_frames.preserve_on_exit(&uncertain_prompts, code);
-                            } else {
-                                if let Err(err) = pending_attribution_frames.push_frame(frame) {
-                                    tracing::warn!(
-                                        agent_id = %cfg.agent_id,
-                                        error = %err,
-                                        "Claude PendingAttributionBuffer spill failed (fail-closed)"
-                                    );
-                                    pending_attribution_frames.clear();
-                                    ready_replay_frames.clear();
-                                    let _ = evt_tx
-                                        .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                            "Pending attribution spill failed (fail-closed): {err}"
-                                        ) })
-                                        .await;
-                                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                                    break;
+                    .await
+                {
+                    NextShimFrameAction::Frame(f) => f,
+                    NextShimFrameAction::Skip => continue,
+                    NextShimFrameAction::FatalFailClosed => break,
+                    NextShimFrameAction::Eof => {
+                        match state.core.step_eof_pending_attribution(&state.shim).await {
+                            EofAttributionStep::ContinueReplay { promote } => {
+                                if let Some(u) = promote {
+                                    state.promote_uncertain_prompt(u).await;
                                 }
                                 continue;
                             }
-                        }
-                        crate::driver::PendingBufferCheck::FlushAndReplay {
-                            promote_without_seq,
-                        } => {
-                            if let Some(u) = promote_without_seq {
-                                seen_prompt_ids.record(u.message_id.as_deref());
-                                bg_wait_turn_id = None;
-                                steer_interrupt_sent_for_turn = false;
-                                active_turn_id = Some(u.turn_id.clone());
-                                active_turn_message_ids = u.message_ids;
-                                streamed_blocks.clear();
-                                emitted_text_in_turn = false;
-                                last_call_prompt_tokens = None;
-                                emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: u.turn_id.clone(),
-                                    }))
+                            EofAttributionStep::ProceedExit { promote_before_drop } => {
+                                if let Some(u) = promote_before_drop {
+                                    state.promote_uncertain_prompt(u).await;
+                                }
+                                state
+                                    .core
+                                    .drop_all_pending_and_active_prompts(
+                                        state.active_turn_id.as_deref(),
+                                        &state.evt_tx,
+                                    )
                                     .await;
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &u.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
-                            }
-                            if let Err(err) = pending_attribution_frames
-                                .drain_into_replay(&mut ready_replay_frames, Some(frame))
-                            {
-                                tracing::warn!(
-                                    agent_id = %cfg.agent_id,
-                                    error = %err,
-                                    "Claude PendingAttributionBuffer spill handoff failed (fail-closed)"
-                                );
-                                pending_attribution_frames.clear();
-                                ready_replay_frames.clear();
-                                let _ = evt_tx
-                                    .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                        "Pending attribution spill handoff failed (fail-closed): {err}"
-                                    ) })
-                                    .await;
-                                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                 break;
                             }
-                            continue;
                         }
                     }
-                }
-                let frame_seq = frame.seq();
-                if !matches!(frame, ShimFrame::StdoutLine { .. }) {
-                    pending_frame_boundary = frame_seq;
-                    if let Some(seq) = pending_frame_boundary {
-                        last_seen_frame_seq = last_seen_frame_seq.max(seq);
-                        crate::driver::emit_shim_frame_begin(&evt_tx, seq).await;
-                    }
-                }
-                match frame {
-                    ShimFrame::StdoutLine { line, .. } => {
-                        let parsed_pre = serde_json::from_str::<Value>(&line).ok();
-                        if active_turn_id.is_none()
-                            && autonomous_wakeup_turn_id.is_none()
-                            && uncertain_prompts.has_new_turn()
-                            && let Some(ref val_pre) = parsed_pre
+                };
+                let frame = match state
+                    .core
+                    .step_frame_pending_attribution(&state.shim, frame, &state.evt_tx)
+                    .await
+                {
+                    FrameAttributionStep::Proceed(f) => f,
+                    FrameAttributionStep::HandledContinue => continue,
+                    FrameAttributionStep::PromoteAndDrain { dispatch, frame } => {
+                        state.promote_uncertain_prompt(dispatch).await;
+                        if !state
+                            .core
+                            .drain_pending_attribution("frame", Some(frame), None, &state.evt_tx)
+                            .await
                         {
-                            let ev_pre = val_pre
-                                .get("type")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let is_root = val_pre
-                                .get("parent_tool_use_id")
-                                .is_none_or(Value::is_null);
-                            let needs_frame_attr = matches!(ev_pre, "result")
-                                || (is_root && matches!(ev_pre, "stream_event" | "assistant"));
-                            if needs_frame_attr {
-                                match crate::driver::resolve_uncertain_prompt_for_frame(
-                                    &mut uncertain_prompts,
-                                    &cfg.shim_socket,
-                                    &shim,
-                                    frame_seq,
-                                )
-                                .await
-                                {
-                                    crate::driver::UncertainFrameResolution::DeferAttribution => {
-                                        if let Err(err) =
-                                            pending_attribution_frames.push_stdout(frame_seq, line)
-                                        {
-                                            tracing::warn!(
-                                                agent_id = %cfg.agent_id,
-                                                error = %err,
-                                                "Claude PendingAttributionBuffer spill failed (fail-closed)"
-                                            );
-                                            pending_attribution_frames.clear();
-                                            ready_replay_frames.clear();
-                                            let _ = evt_tx
-                                                .send(DriverEvent::Notice { level: "error".into(), message: format!(
-                                                    "Pending attribution spill failed (fail-closed): {err}"
-                                                ) })
-                                                .await;
-                                            let _ = evt_tx
-                                                .send(DriverEvent::Exited { code: None })
-                                                .await;
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    crate::driver::UncertainFrameResolution::Promote(u) => {
-                                        seen_prompt_ids.record(u.message_id.as_deref());
-                                        bg_wait_turn_id = None;
-                                        steer_interrupt_sent_for_turn = false;
-                                        active_turn_id = Some(u.turn_id.clone());
-                                        active_turn_message_ids = u.message_ids;
-                                        streamed_blocks.clear();
-                                        emitted_text_in_turn = false;
-                                        last_call_prompt_tokens = None;
-                                        emit_turn_activated(&evt_tx, &u.turn_id, u.message_id)
-                                            .await;
-                                        let _ = evt_tx
-                                            .send(DriverEvent::StatusChanged(
-                                                AgentStatus::Running {
-                                                    turn_id: u.turn_id.clone(),
-                                                },
-                                            ))
-                                            .await;
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &u.turn_id,
-                                            &active_turn_message_ids,
-                                            AgentMessageDeliveryStatus::Dispatched,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    crate::driver::UncertainFrameResolution::AttributeToPriorTurn => {}
-                                }
-                            }
+                            break;
                         }
-                        pending_frame_boundary = frame_seq;
-                        if let Some(seq) = pending_frame_boundary {
-                            last_seen_frame_seq = last_seen_frame_seq.max(seq);
-                            crate::driver::emit_shim_frame_begin(&evt_tx, seq).await;
-                        }
-                                if let Some(switched) = reattach_router
-                            .take_turn_for_frame(pending_frame_boundary, active_turn_id.as_deref())
-                        {
-                            let already = switched.prompt;
-                            if switched.historical_recovery {
-                                if !active_turn_is_historical_recovery
-                                    && let Some(live_tid) = active_turn_id.take()
-                                {
-                                    suspended_live_turn = Some(SuspendedClaudeLiveTurn {
-                                        turn_id: live_tid,
-                                        message_ids: std::mem::take(&mut active_turn_message_ids),
-                                        streamed_blocks: std::mem::take(&mut streamed_blocks),
-                                        emitted_text_in_turn,
-                                        last_call_prompt_tokens: last_call_prompt_tokens.take(),
-                                        root_turn_model: root_turn_model.take(),
-                                    });
-                                }
-                                bg_wait_turn_id = None;
-                                steer_interrupt_sent_for_turn = false;
-                                active_turn_is_historical_recovery = true;
-                                active_turn_id = Some(already.turn_id.clone());
-                                active_turn_message_ids = already.message_ids;
-                                streamed_blocks.clear();
-                                emitted_text_in_turn = false;
-                                last_call_prompt_tokens = None;
-                                root_turn_model = None;
-                                emit_turn_activated(&evt_tx, &already.turn_id, already.message_id)
-                                    .await;
-                            } else {
-                                bg_wait_turn_id = None;
-                                steer_interrupt_sent_for_turn = false;
-                                active_turn_is_historical_recovery = false;
-                                if suspended_live_turn
-                                    .as_ref()
-                                    .is_some_and(|s| s.turn_id == already.turn_id)
-                                    && let Some(suspended) = suspended_live_turn.take()
-                                {
-                                    active_turn_id = Some(suspended.turn_id);
-                                    active_turn_message_ids = if !suspended.message_ids.is_empty() {
-                                        suspended.message_ids
-                                    } else {
-                                        already.message_ids
-                                    };
-                                    streamed_blocks = suspended.streamed_blocks;
-                                    emitted_text_in_turn = suspended.emitted_text_in_turn;
-                                    last_call_prompt_tokens = suspended.last_call_prompt_tokens;
-                                    root_turn_model = suspended.root_turn_model;
-                                } else {
-                                    active_turn_id = Some(already.turn_id.clone());
-                                    active_turn_message_ids = already.message_ids;
-                                    streamed_blocks.clear();
-                                    emitted_text_in_turn = false;
-                                    last_call_prompt_tokens = None;
-                                    root_turn_model = None;
-                                }
-                                emit_turn_activated(&evt_tx, &already.turn_id, already.message_id)
-                                    .await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                        turn_id: already.turn_id.clone(),
-                                    }))
-                                    .await;
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &already.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
-                            }
-                        }
-                        let Ok(val) = serde_json::from_str::<Value>(&line) else { continue; };
-                        let Some(frame_type) = val.get("type").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        match frame_type {
-                            "system" => {
-                                let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
-                                match subtype {
-                                    "init" => {
-                                        if let Some(sid) = val.get("session_id").and_then(|v| v.as_str())
-                                            && !sid.is_empty()
-                                        {
-                                            if forked_natively
-                                                && cfg.fork_from_session_id.as_deref() == Some(sid)
-                                            {
-                                                tracing::warn!(
-                                                    agent_id = %cfg.agent_id,
-                                                    parent_session_id = %sid,
-                                                    "Claude --fork-session returned parent session_id; killing shim to protect parent session"
-                                                );
-                                                let _ = shim.kill().await;
-                                                if cfg.native_fork_only {
-                                                    break;
-                                                }
-                                                let fresh_id = Uuid::new_v4().to_string();
-                                                match spawn_claude_shim_and_init(
-                                                    &cfg,
-                                                    ClaudeSessionStartMode::Fresh(&fresh_id),
-                                                )
-                                                .await
-                                                {
-                                                    Ok((fresh_shim, fast_notice)) => {
-                                                        shim = fresh_shim;
-                                                        forked_natively = false;
-                                                        session_id = fresh_id;
-                                                        emitted_session_init = true;
-                                                        session_model = cfg
-                                                            .model
-                                                            .as_deref()
-                                                            .map(str::trim)
-                                                            .filter(|s| !s.is_empty())
-                                                            .map(ToOwned::to_owned);
-                                                        inject_handoff_on_next_prompt = true;
-                                                        let _ = evt_tx
-                                                            .send(DriverEvent::SessionInitialized {
-                                                                persistence_ref: session_id.clone(),
-                                                                model: cfg.model.clone(),
-                                                            })
-                                                            .await;
-                                                        if let Some(notice) = fast_notice {
-                                                            let _ = evt_tx
-                                                                .send(DriverEvent::Notice {
-                                                                    level: "info".into(),
-                                                                    message: notice,
-                                                                })
-                                                                .await;
-                                                        }
-                                                        let _ = evt_tx
-                                                            .send(DriverEvent::Notice {
-                                                                level: "info".into(),
-                                                                message: "Native Claude session fork returned parent session ID; started a fresh session with conversation context restored.".into(),
-                                                            })
-                                                            .await;
-                                                        if let Some(orig_q) =
-                                                            pending_fork_first_prompt.take()
-                                                        {
-                                                            inject_handoff_on_next_prompt = false;
-                                                            let wire_prompt = if let Some(ctx) =
-                                                                pending_handoff_context.take()
-                                                                && !ctx.trim().is_empty()
-                                                                && !orig_q.prompt.contains(
-                                                                    "[Prior Conversation Context in this Workspace]",
-                                                                )
-                                                            {
-                                                                format!("{ctx}\n\n{}", orig_q.prompt)
-                                                            } else {
-                                                                orig_q.prompt
-                                                            };
-                                                            let blocks = build_claude_content_blocks_async(
-                                                                wire_prompt,
-                                                                cfg.attachments_dir.clone(),
-                                                            )
-                                                            .await;
-                                                            let frame = build_claude_user_frame(
-                                                                &session_id,
-                                                                blocks,
-                                                                false,
-                                                            );
-                                                            if shim
-                                                                .write_stdin_line(frame.to_string())
-                                                                .await
-                                                                .is_err()
-                                                            {
-                                                                let dropped = std::mem::take(
-                                                                    &mut active_turn_message_ids,
-                                                                );
-                                                                emit_prompt_delivery(
-                                                                    &evt_tx,
-                                                                    &orig_q.turn_id,
-                                                                    &dropped,
-                                                                    AgentMessageDeliveryStatus::Dropped,
-                                                                    None,
-                                                                )
-                                                                .await;
-                                                                emit_dropped_queued_prompts(
-                                                                    &evt_tx,
-                                                                    pending_interrupt_replacement.take(),
-                                                                    &mut queued_prompts,
-                                                                )
-                                                                .await;
-                                                                break;
-                                                            }
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        let _ = evt_tx
-                                                            .send(DriverEvent::StatusChanged(
-                                                                AgentStatus::Error {
-                                                                    message: format!(
-                                                                        "Claude native fork returned parent session ID; fresh session fallback failed: {e}"
-                                                                    ),
-                                                                    recoverable: true,
-                                                                },
-                                                            ))
-                                                            .await;
-                                                        break;
-                                                    }
-                                                }
-                                            } else if !emitted_session_init
-                                                || sid != session_id
-                                                || !emitted_model_known
-                                            {
-                                                let model = val
-                                                    .get("model")
-                                                    .and_then(|v| v.as_str())
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                                    .map(ToOwned::to_owned);
-                                                if !emitted_session_init
-                                                    || sid != session_id
-                                                    || model.is_some()
-                                                {
-                                                    session_id = sid.to_string();
-                                                    emitted_session_init = true;
-                                                    pending_fork_first_prompt = None;
-                                                    if let Some(ref m) = model {
-                                                        emitted_model_known = true;
-                                                        session_model = Some(m.clone());
-                                                    }
-                                                    let _ = evt_tx
-                                                        .send(DriverEvent::SessionInitialized {
-                                                            persistence_ref: session_id.clone(),
-                                                            model,
-                                                        })
-                                                        .await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    "task_started" => {
-                                        let task_type = val.get("task_type").and_then(|v| v.as_str()).unwrap_or("local_agent");
-                                        let skip_transcript = val.get("skip_transcript").and_then(|v| v.as_bool()).unwrap_or(false);
-                                        if let Some(bg_kind) = classify_claude_background_task_type(task_type) {
-                                            let task_id = val
-                                                .get("task_id")
-                                                .or_else(|| val.get("tool_use_id"))
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("")
-                                                .to_string();
-                                            if !task_id.is_empty() {
-                                                let call_id = val
-                                                    .get("tool_use_id")
-                                                    .and_then(|v| v.as_str())
-                                                    .filter(|s| !s.trim().is_empty())
-                                                    .map(ToOwned::to_owned)
-                                                    .unwrap_or_else(|| format!("claude_bg_{task_id}"));
-                                                let desc = val
-                                                    .get("description")
-                                                    .or_else(|| val.get("summary"))
-                                                    .and_then(|v| v.as_str())
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                                    .map(ToOwned::to_owned);
-                                                let log_path = val
-                                                    .get("output_file")
-                                                    .and_then(|v| v.as_str())
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                                    .map(ToOwned::to_owned);
-                                                let bg_info = BackgroundTaskInfo {
-                                                    task_id: Some(task_id.clone()),
-                                                    label: desc.clone(),
-                                                    log_path,
-                                                };
-                                                let detail = tool_cache
-                                                    .get(&call_id)
-                                                    .cloned()
-                                                    .unwrap_or_else(|| match bg_kind {
-                                                        ClaudeBgTaskKind::Shell => ToolCallDetail::Shell {
-                                                            command: desc
-                                                                .clone()
-                                                                .unwrap_or_else(|| "Background command".into()),
-                                                            cwd: None,
-                                                            exit_code: None,
-                                                            output_preview: None,
-                                                        },
-                                                        ClaudeBgTaskKind::Timer => ToolCallDetail::Generic {
-                                                            tool_name: "schedule".to_string(),
-                                                            arguments_json: serde_json::json!({
-                                                                "task_type": task_type,
-                                                                "description": desc,
-                                                            })
-                                                            .to_string(),
-                                                        },
-                                                    });
-                                                tool_cache.insert(call_id.clone(), detail.clone());
-                                                bg_tool_use_to_task.insert(call_id.clone(), task_id.clone());
-                                                bg_tool_uses.insert(call_id.clone(), bg_info.clone());
-                                                bg_bash_tasks.insert(
-                                                    task_id,
-                                                    (call_id.clone(), detail.clone(), bg_info.clone()),
-                                                );
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::ToolCall {
-                                                        call_id,
-                                                        status: ToolCallStatus::Running,
-                                                        detail,
-                                                        background_task: Some(bg_info),
-                                                    })
-                                                    .await;
-                                            }
-                                        } else if !skip_transcript {
-                                            let task_id = val
-                                                .get("task_id")
-                                                .or_else(|| val.get("tool_use_id"))
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("")
-                                                .to_string();
-                                            if !task_id.is_empty() {
-                                                if let Some(tuid) = val.get("tool_use_id").and_then(|v| v.as_str()) {
-                                                    tool_use_to_task.insert(tuid.to_string(), task_id.clone());
-                                                }
-                                                let title = val
-                                                    .get("description")
-                                                    .or_else(|| val.get("summary"))
-                                                    .and_then(|v| v.as_str())
-                                                    .filter(|s| !s.trim().is_empty())
-                                                    .unwrap_or(if task_type == "local_workflow" { "Workflow" } else { "Subagent" })
-                                                    .to_string();
-                                                let parent_sub = val
-                                                    .get("parent_tool_use_id")
-                                                    .and_then(|v| v.as_str())
-                                                    .and_then(|p| tool_use_to_task.get(p).cloned());
-                                                let model = val
-                                                    .get("model")
-                                                    .and_then(|v| v.as_str())
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                                    .map(ToOwned::to_owned);
-                                                let now = Utc::now();
-                                                let desc = ProviderSubagentDescriptor {
-                                                    subagent_id: task_id.clone(),
-                                                    parent_agent_id: cfg.agent_id.clone(),
-                                                    parent_subagent_id: parent_sub,
-                                                    title,
-                                                    subtitle: None,
-                                                    model,
-                                                    status: ProviderSubagentStatus::Running,
-                                                    created_at: now,
-                                                    updated_at: now,
-                                                };
-                                                declared_tasks.insert(task_id, desc.clone());
-                                                let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
-                                            }
-                                        }
-                                    }
-                                    "task_updated" | "task_progress" => {
-                                        let lookup_id = val
-                                            .get("task_id")
-                                            .and_then(|v| v.as_str())
-                                            .map(ToOwned::to_owned)
-                                            .or_else(|| {
-                                                val.get("tool_use_id")
-                                                    .and_then(|v| v.as_str())
-                                                    .and_then(|id| tool_use_to_task.get(id).cloned())
-                                            });
-                                        if let Some(tid) = lookup_id
-                                            && let Some(desc) = declared_tasks.get_mut(&tid)
-                                        {
-                                            if let Some(title) = val
-                                                .pointer("/patch/description")
-                                                .or_else(|| val.get("description"))
-                                                .and_then(|v| v.as_str())
-                                                .filter(|s| !s.trim().is_empty())
-                                            {
-                                                desc.title = title.to_string();
-                                            }
-                                            if let Some(model) = val
-                                                .pointer("/patch/model")
-                                                .or_else(|| val.get("model"))
-                                                .and_then(|v| v.as_str())
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                            {
-                                                desc.model = Some(model.to_string());
-                                            }
-                                            desc.updated_at = Utc::now();
-                                            let _ = evt_tx
-                                                .send(DriverEvent::ProviderSubagentUpsert(desc.clone()))
-                                                .await;
-                                        }
-                                    }
-                                    "task_notification" => {
-                                        handle_claude_task_notification(
-                                            &cfg.agent_id,
-                                            is_reattached,
-                                            &val,
-                                            &mut bg_bash_tasks,
-                                            &mut bg_tool_use_to_task,
-                                            &mut bg_tool_uses,
-                                            &mut tool_cache,
-                                            &mut declared_tasks,
-                                            &tool_use_to_task,
-                                            &evt_tx,
-                                        )
-                                        .await;
-                                        if active_turn_id.is_none()
-                                            && autonomous_wakeup_turn_id.is_none()
-                                            && bg_wait_turn_id.is_some()
-                                        {
-                                            if bg_bash_tasks.is_empty() {
-                                                bg_wait_turn_id = None;
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::StatusChanged(
-                                                        AgentStatus::Idle,
-                                                    ))
-                                                    .await;
-                                            } else if let Some(ref wait_tid) = bg_wait_turn_id {
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::StatusChanged(
-                                                        AgentStatus::AutonomousWakeup {
-                                                            turn_id: wait_tid.clone(),
-                                                            source: claude_bg_waiting_source_label(
-                                                                &bg_bash_tasks,
-                                                            ),
-                                                        },
-                                                    ))
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                    "status" => {
-                                        if val.get("status").and_then(|v| v.as_str())
-                                            == Some("compacting")
-                                        {
-                                            let _ = evt_tx
-                                                .send(DriverEvent::Notice {
-                                                    level: "compaction_live".into(),
-                                                    message: "Compacting context…".into(),
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                    "compact_boundary" => {
-                                        let meta = val.get("compact_metadata");
-                                        let is_auto = meta
-                                            .and_then(|m| m.get("trigger"))
-                                            .and_then(|v| v.as_str())
-                                            .is_some_and(|s| s.eq_ignore_ascii_case("auto"));
-                                        let pre_tokens = meta
-                                            .and_then(|m| m.get("pre_tokens"))
-                                            .and_then(|v| v.as_u64())
-                                            .filter(|&n| n > 0);
-                                        let base = if is_auto {
-                                            "Context compacted automatically"
-                                        } else {
-                                            "Context compacted"
-                                        };
-                                        let message = match pre_tokens {
-                                            Some(n) if n >= 1_000_000 => {
-                                                format!("{base} (from {:.1}M tokens)", n as f64 / 1_000_000.0)
-                                            }
-                                            Some(n) if n >= 1_000 => {
-                                                format!("{base} (from {}k tokens)", (n + 500) / 1_000)
-                                            }
-                                            Some(n) => format!("{base} (from {n} tokens)"),
-                                            None => base.to_string(),
-                                        };
-                                        let _ = evt_tx
-                                            .send(DriverEvent::Notice {
-                                                level: "compaction".into(),
-                                                message,
-                                            })
-                                            .await;
-                                        last_call_prompt_tokens = None;
-                                        let _ = evt_tx
-                                            .send(DriverEvent::ContextTelemetry {
-                                                prompt_tokens: 0,
-                                                context_window_tokens: None,
-                                            })
-                                            .await;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            "stream_event" => {
-                                // Only stream foreground root events on main timeline
-                                if val.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
-                                    continue;
-                                }
-                                if active_turn_id.is_none() && autonomous_wakeup_turn_id.is_none() {
-                                    let wake_tid =
-                                        format!("wakeup_{}", Uuid::new_v4().simple());
-                                    bg_wait_turn_id = None;
-                                    autonomous_wakeup_turn_id = Some(wake_tid.clone());
-                                    streamed_blocks.clear();
-                                    emitted_text_in_turn = false;
-                                    last_call_prompt_tokens = None;
-                                    root_turn_model = None;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(
-                                            AgentStatus::AutonomousWakeup {
-                                                turn_id: wake_tid,
-                                                source: "background_task".into(),
-                                            },
-                                        ))
-                                        .await;
-                                }
-                                let Some(ev) = val.get("event") else { continue; };
-                                let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                match ev_type {
-                                    "message_start" => {
-                                        if let Some(mid) = ev.pointer("/message/id").and_then(|v| v.as_str()) {
-                                            active_msg_id = mid.to_string();
-                                            streamed_blocks.clear();
-                                        }
-                                    }
-                                    "content_block_start" => {
-                                        let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-                                        let btype = ev
-                                            .pointer("/content_block/type")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_string();
-                                        streamed_blocks.insert(idx, (btype, String::new()));
-                                    }
-                                    "content_block_delta" => {
-                                        let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-                                        let dtype = ev.pointer("/delta/type").and_then(|v| v.as_str()).unwrap_or("");
-                                        if dtype == "text_delta" {
-                                            let chunk = ev.pointer("/delta/text").and_then(|v| v.as_str()).unwrap_or("");
-                                            if !chunk.is_empty() {
-                                                let entry = streamed_blocks
-                                                    .entry(idx)
-                                                    .or_insert_with(|| ("text".into(), String::new()));
-                                                entry.1.push_str(chunk);
-                                                let cleaned = sanitize_claude_visible_text(&entry.1);
-                                                if !cleaned.is_empty() {
-                                                    emitted_text_in_turn = true;
-                                                    let _ = evt_tx
-                                                        .send(DriverEvent::AssistantText {
-                                                            item_id: format!("{active_msg_id}_{idx}"),
-                                                            text: cleaned,
-                                                            streaming: true,
-                                                        })
-                                                        .await;
-                                                }
-                                            }
-                                        } else if dtype == "thinking_delta" {
-                                            let chunk = ev
-                                                .pointer("/delta/thinking")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("");
-                                            if !chunk.is_empty() {
-                                                let entry = streamed_blocks
-                                                    .entry(idx)
-                                                    .or_insert_with(|| ("thinking".into(), String::new()));
-                                                entry.1.push_str(chunk);
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::ThinkingText {
-                                                        item_id: format!("{active_msg_id}_th_{idx}"),
-                                                        text: entry.1.clone(),
-                                                    })
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                    "content_block_stop" => {
-                                        let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-                                        if let Some((btype, full_txt)) = streamed_blocks.get(&idx)
-                                            && btype == "text"
-                                        {
-                                            let cleaned = sanitize_claude_visible_text(full_txt);
-                                            if !cleaned.is_empty() {
-                                                last_assistant_text = Some(cleaned.clone());
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::AssistantText {
-                                                        item_id: format!("{active_msg_id}_{idx}"),
-                                                        text: cleaned,
-                                                        streaming: false,
-                                                    })
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            "assistant" => {
-                                if let Some(parent_tuid) = val.get("parent_tool_use_id").and_then(|v| v.as_str()) {
-                                    if let Some(sub_id) = tool_use_to_task.get(parent_tuid).cloned()
-                                        && let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array())
-                                    {
-                                        for (i, b) in blocks.iter().enumerate() {
-                                            let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                            if btype == "text"
-                                                && let Some(txt) = b.get("text").and_then(|v| v.as_str())
-                                                && !txt.trim().is_empty()
-                                            {
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::ProviderSubagentTimeline {
-                                                        subagent_id: sub_id.clone(),
-                                                        payload: TimelinePayload::AssistantMessage {
-                                                            item_id: format!("sub_{i}_{}", Uuid::new_v4().simple()),
-                                                            text: txt.to_string(),
-                                                            streaming: false,
-                                                        },
-                                                        dedupe_key: None,
-                                                    })
-                                                    .await;
-                                            } else if btype == "tool_use" {
-                                                let cid = b.get("id").and_then(|v| v.as_str()).unwrap_or("sub_t").to_string();
-                                                let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("Tool");
-                                                let detail = map_claude_tool_detail(name, &b["input"], None);
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::ProviderSubagentTimeline {
-                                                        subagent_id: sub_id.clone(),
-                                                        payload: TimelinePayload::ToolCall {
-                                                            call_id: cid,
-                                                            status: ToolCallStatus::Completed,
-                                                            detail,
-                                                            background_task: None,
-                                                        },
-                                                        dedupe_key: None,
-                                                    })
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                    continue;
-                                }
-                                if active_turn_id.is_none() && autonomous_wakeup_turn_id.is_none() {
-                                    let wake_tid =
-                                        format!("wakeup_{}", Uuid::new_v4().simple());
-                                    bg_wait_turn_id = None;
-                                    autonomous_wakeup_turn_id = Some(wake_tid.clone());
-                                    streamed_blocks.clear();
-                                    emitted_text_in_turn = false;
-                                    last_call_prompt_tokens = None;
-                                    root_turn_model = None;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(
-                                            AgentStatus::AutonomousWakeup {
-                                                turn_id: wake_tid,
-                                                source: "background_task".into(),
-                                            },
-                                        ))
-                                        .await;
-                                }
-                                if val.get("parent_tool_use_id").is_none_or(Value::is_null)
-                                    && let Some(m) = val
-                                        .pointer("/message/model")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                {
-                                    root_turn_model = Some(m.to_string());
-                                }
-                                if let Some(call_prompt) = extract_claude_message_prompt_tokens(&val) {
-                                    last_call_prompt_tokens = Some(call_prompt);
-                                    let _ = evt_tx
-                                        .send(DriverEvent::ContextTelemetry {
-                                            prompt_tokens: call_prompt,
-                                            context_window_tokens: None,
-                                        })
-                                        .await;
-                                }
-                                let mid = val
-                                    .pointer("/message/id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("claude_msg");
-                                if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
-                                    for (i, b) in blocks.iter().enumerate() {
-                                        let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                        if btype == "tool_use" {
-                                            let call_id = b
-                                                .get("id")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("toolu")
-                                                .to_string();
-                                            let name = b
-                                                .get("name")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("Tool");
-                                            let input = &b["input"];
-                                            if crate::managed_dispatch::is_launch(name) {
-                                                managed_dispatches.insert(call_id.clone());
-                                            }
-                                            let detail = map_claude_tool_detail(name, input, None);
-                                            if matches!(name, "Write" | "Edit" | "MultiEdit")
-                                                && let Some(fp) = input
-                                                    .get("file_path")
-                                                    .and_then(|v| v.as_str())
-                                                && orbit_protocol::looks_like_plan_file_path(fp)
-                                            {
-                                                last_plan_file_path = Some(fp.to_string());
-                                            }
-                                            let bg_info = if name == "Bash"
-                                                && input
-                                                    .get("run_in_background")
-                                                    .and_then(|v| v.as_bool())
-                                                    == Some(true)
-                                            {
-                                                let info = BackgroundTaskInfo {
-                                                    task_id: None,
-                                                    label: input
-                                                        .get("description")
-                                                        .and_then(|v| v.as_str())
-                                                        .map(str::trim)
-                                                        .filter(|s| !s.is_empty())
-                                                        .map(ToOwned::to_owned),
-                                                    log_path: None,
-                                                };
-                                                bg_tool_uses.insert(call_id.clone(), info.clone());
-                                                Some(info)
-                                            } else {
-                                                None
-                                            };
-                                            tool_cache.insert(call_id.clone(), detail.clone());
-                                            let _ = evt_tx
-                                                .send(DriverEvent::ToolCall {
-                                                    call_id,
-                                                    status: ToolCallStatus::Running,
-                                                    detail,
-                                                    background_task: bg_info,
-                                                })
-                                                .await;
-                                        } else if btype == "text"
-                                            && streamed_blocks.is_empty()
-                                            && let Some(txt) = b.get("text").and_then(|v| v.as_str())
-                                        {
-                                            let cleaned = sanitize_claude_visible_text(txt);
-                                            if !cleaned.is_empty() {
-                                                emitted_text_in_turn = true;
-                                                last_assistant_text = Some(cleaned.clone());
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::AssistantText {
-                                                        item_id: format!("{mid}_{i}"),
-                                                        text: cleaned,
-                                                        streaming: false,
-                                                    })
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            "user" => {
-                                if val.get("isReplay").and_then(|v| v.as_bool()) == Some(true) {
-                                    continue;
-                                }
-                                if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
-                                    for b in blocks {
-                                        if b.get("type").and_then(|v| v.as_str()) == Some("tool_result")
-                                            && let Some(call_id) = b.get("tool_use_id").and_then(|v| v.as_str())
-                                        {
-                                            let is_err = b
-                                                .get("is_error")
-                                                .and_then(|v| v.as_bool())
-                                                .unwrap_or(false);
-                                            let out_text = extract_claude_tool_result_text(&b["content"]);
-                                            let keep_running_bg = !is_err
-                                                && (bg_tool_use_to_task.contains_key(call_id)
-                                                    || (bg_tool_uses.contains_key(call_id)
-                                                        && looks_like_claude_bg_launch(&out_text)));
-                                            let existing_bg = if keep_running_bg {
-                                                bg_tool_uses.get(call_id).cloned()
-                                            } else {
-                                                bg_tool_uses.remove(call_id)
-                                            };
-                                            let cached_detail = tool_cache.get(call_id).cloned();
-                                            let detail = match cached_detail {
-                                                Some(ToolCallDetail::Shell { command, cwd, output_preview, .. }) => {
-                                                    let merged_output = if !out_text.trim().is_empty() {
-                                                        Some(out_text)
-                                                    } else {
-                                                        output_preview
-                                                    };
-                                                    ToolCallDetail::Shell {
-                                                        command,
-                                                        cwd,
-                                                        exit_code: if keep_running_bg {
-                                                            None
-                                                        } else {
-                                                            Some(if is_err { 1 } else { 0 })
-                                                        },
-                                                        output_preview: merged_output,
-                                                    }
-                                                }
-                                                Some(detail) if managed_dispatches.remove(call_id) => {
-                                                    crate::managed_dispatch::detail(&Value::Null, &b["content"], Some(&detail))
-                                                }
-                                                Some(other) => other,
-                                                None => ToolCallDetail::Generic {
-                                                    tool_name: "tool".into(),
-                                                    arguments_json: if out_text.trim().is_empty() {
-                                                        "{}".into()
-                                                    } else {
-                                                        serde_json::json!({ "output_preview": out_text }).to_string()
-                                                    },
-                                                },
-                                            };
-                                            if tool_cache.len() > 512 && !keep_running_bg {
-                                                tool_cache.clear();
-                                            }
-                                            tool_cache.insert(call_id.to_string(), detail.clone());
-                                            let _ = evt_tx
-                                                .send(DriverEvent::ToolCall {
-                                                    call_id: call_id.to_string(),
-                                                    status: if is_err {
-                                                        ToolCallStatus::Failed
-                                                    } else if keep_running_bg {
-                                                        ToolCallStatus::Running
-                                                    } else {
-                                                        ToolCallStatus::Completed
-                                                    },
-                                                    detail,
-                                                    background_task: existing_bg,
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                }
-                            }
-                            "control_request" => {
-                                let effective_tid = active_turn_id
-                                    .clone()
-                                    .or_else(|| autonomous_wakeup_turn_id.clone());
-                                handle_claude_control_request(
-                                    &val,
-                                    &current_mode,
-                                    &cfg.cwd,
-                                    last_plan_file_path.as_deref(),
-                                    last_assistant_text.as_deref(),
-                                    &effective_tid,
-                                    pending_frame_boundary,
-                                    &shim,
-                                    &mut pending_perms,
-                                    &mut pending_perm_order,
-                                    &resolved_perms,
-                                    &evt_tx,
-                                )
-                                .await;
-                            }
-                            "control_response" => {
-                                if let Some(resp_rid) = val
-                                    .pointer("/response/request_id")
-                                    .and_then(|v| v.as_str())
-                                {
-                                    let was_err = val
-                                        .pointer("/response/subtype")
-                                        .and_then(|v| v.as_str())
-                                        != Some("success");
-                                    if let Some(pending_switch) =
-                                        pending_plan_mode_switches.remove(resp_rid)
-                                    {
-                                        if was_err {
-                                            let raw_err = extract_claude_control_error(&val)
-                                                .unwrap_or_else(|| {
-                                                    "Claude set_permission_mode rejected"
-                                                        .to_string()
-                                                });
-                                            current_mode = pending_switch.previous_mode;
-                                            if let Some((p, _)) = pending_switch.deferred_perm {
-                                                pending_perms
-                                                    .insert(pending_switch.request_id.clone(), p);
-                                                pending_perm_order
-                                                    .push_back(pending_switch.request_id);
-                                            }
-                                            let full_err = format!(
-                                                "Failed to switch Claude session mode before approving plan: {raw_err}"
-                                            );
-                                            let _ = evt_tx
-                                                .send(DriverEvent::Notice {
-                                                    level: "error".into(),
-                                                    message: full_err.clone(),
-                                                })
-                                                .await;
-                                            if let Some(r) = pending_switch.delivery_receipt {
-                                                r.confirm_err(full_err);
-                                            }
-                                        } else {
-                                            current_mode = pending_switch.target_mode;
-                                            if let Some((_p, resp)) = pending_switch.deferred_perm {
-                                                if shim
-                                                    .write_stdin_line(resp.to_string())
-                                                    .await
-                                                    .is_err()
-                                                {
-                                                    // Native mode ALREADY changed on Claude. Drop
-                                                    // `delivery_receipt` (indeterminate/disconnected)
-                                                    // instead of calling `confirm_err` so the daemon
-                                                    // NEVER rolls back to Plan or reopens the gate.
-                                                    drop(pending_switch.delivery_receipt);
-                                                    let _ = evt_tx
-                                                        .send(DriverEvent::Notice {
-                                                            level: "error".into(),
-                                                            message: "Claude applied the target permission mode, but shim stdin closed before ExitPlanMode response could be written".into(),
-                                                        })
-                                                        .await;
-                                                    break;
-                                                } else {
-                                                    if let Some(r) =
-                                                        pending_switch.delivery_receipt
-                                                    {
-                                                        r.confirm_ok();
-                                                    }
-                                                    emit_claude_post_perm_status(
-                                                        &pending_perms,
-                                                        &mut pending_perm_order,
-                                                        &active_turn_id,
-                                                        &autonomous_wakeup_turn_id,
-                                                        &evt_tx,
-                                                    )
-                                                    .await;
-                                                }
-                                            } else if let Some(r) =
-                                                pending_switch.delivery_receipt
-                                            {
-                                                r.confirm_ok();
-                                            }
-                                        }
-                                    } else if let Some(batch) =
-                                        pending_control_batches.remove(resp_rid)
-                                    {
-                                        let mut emit_rejection_notice = true;
-                                        let response_error = if was_err {
-                                            let raw_err = extract_claude_control_error(&val)
-                                                .unwrap_or_else(|| {
-                                                    "Claude control_request rejected".to_string()
-                                                });
-                                            if let ClaudeSettingEffect::FastMode(enabled) =
-                                                batch.current.effect
-                                            {
-                                                let state_label = if enabled { "on" } else { "off" };
-                                                if is_claude_unsupported_control_error(&raw_err) {
-                                                    let _ = evt_tx
-                                                        .send(DriverEvent::Notice {
-                                                            level: "info".into(),
-                                                            message: format!(
-                                                                "Fast mode ({state_label}) saved; takes effect on next Claude session restart."
-                                                            ),
-                                                        })
-                                                        .await;
-                                                    None
-                                                } else {
-                                                    emit_rejection_notice = false;
-                                                    let _ = evt_tx
-                                                        .send(DriverEvent::Notice {
-                                                            level: "error".into(),
-                                                            message: format!(
-                                                                "Fast mode ({state_label}) rejected by Claude: {raw_err}"
-                                                            ),
-                                                        })
-                                                        .await;
-                                                    Some(format!(
-                                                        "{} rejected: {raw_err}",
-                                                        batch.current.method
-                                                    ))
-                                                }
-                                            } else {
-                                                Some(format!(
-                                                    "{} rejected: {raw_err}",
-                                                    batch.current.method
-                                                ))
-                                            }
-                                        } else {
-                                            None
-                                        };
-                                        let _ = crate::driver::settle_online_control_batch(
-                                            "Claude",
-                                            &shim,
-                                            &evt_tx,
-                                            &mut rpc_registry,
-                                            &mut pending_control_batches,
-                                            &mut failed_control_settlements,
-                                            &mut pending_frame_boundary,
-                                            batch,
-                                            response_error,
-                                            emit_rejection_notice,
-                                            |effect, applied_to_agent, applied| {
-                                                if !applied_to_agent {
-                                                    return None;
-                                                }
-                                                match effect {
-                                                    ClaudeSettingEffect::Mode(md) => {
-                                                        current_mode = md.clone();
-                                                        applied.mode = Some(md.clone());
-                                                        Some(md)
-                                                    }
-                                                    ClaudeSettingEffect::Model(m) => {
-                                                        emitted_model_known = true;
-                                                        session_model = Some(m.clone());
-                                                        applied.model = Some(m);
-                                                        None
-                                                    }
-                                                    ClaudeSettingEffect::Effort(eff) => {
-                                                        applied.effort = Some(eff);
-                                                        None
-                                                    }
-                                                    ClaudeSettingEffect::FastMode(enabled) => {
-                                                        active_fast_mode = enabled;
-                                                        confirmed_fast_mode = enabled;
-                                                        applied.fast_mode = Some(enabled);
-                                                        None
-                                                    }
-                                                }
-                                            },
-                                        )
-                                        .await;
-                                    } else if let Some(enabled) =
-                                        pending_fast_mode_reqs.remove(resp_rid)
-                                    {
-                                        let _ = rpc_registry
-                                            .consume_control_rpc(resp_rid, pending_frame_boundary)
-                                            .await;
-                                        if !was_err {
-                                            confirmed_fast_mode = enabled;
-                                        } else {
-                                            if pending_fast_mode_reqs.is_empty() {
-                                                active_fast_mode = confirmed_fast_mode;
-                                            }
-                                            let state_label = if enabled { "on" } else { "off" };
-                                            let raw_err = extract_claude_control_error(&val);
-                                            let (level, message) = match raw_err {
-                                                Some(err_msg)
-                                                    if !is_claude_unsupported_control_error(
-                                                        &err_msg,
-                                                    ) =>
-                                                {
-                                                    (
-                                                        "error",
-                                                        format!(
-                                                            "Fast mode ({state_label}) rejected by Claude: {err_msg}"
-                                                        ),
-                                                    )
-                                                }
-                                                _ => (
-                                                    "info",
-                                                    format!(
-                                                        "Fast mode ({state_label}) saved; takes effect on next Claude session restart."
-                                                    ),
-                                                ),
-                                            };
-                                            let _ = evt_tx
-                                                .send(DriverEvent::Notice {
-                                                    level: level.into(),
-                                                    message,
-                                                })
-                                                .await;
-                                        }
-                                    } else if rpc_registry.has_control_rpc(resp_rid) {
-                                        let response_error = if was_err {
-                                            let raw_err = extract_claude_control_error(&val)
-                                                .unwrap_or_else(|| {
-                                                    "Claude control_request rejected".to_string()
-                                                });
-                                            if rpc_registry.control_target_field(resp_rid)
-                                                == Some("fast_mode")
-                                                && is_claude_unsupported_control_error(&raw_err)
-                                            {
-                                                None
-                                            } else {
-                                                Some(raw_err)
-                                            }
-                                        } else {
-                                            None
-                                        };
-                                        let can_resume_now = !is_offline_replay
-                                            && !reattach_router.is_replaying(last_seen_frame_seq)
-                                            && ready_replay_frames.is_empty();
-                                        crate::driver::settle_detached_control_rpc(
-                                            &shim,
-                                            &evt_tx,
-                                            &mut rpc_registry,
-                                            &mut failed_control_settlements,
-                                            &mut pending_frame_boundary,
-                                            can_resume_now,
-                                            resp_rid,
-                                            response_error,
-                                            |tf, tv| match tf {
-                                                "mode" => serde_json::from_str::<SessionMode>(tv)
-                                                    .ok()
-                                                    .inspect(|md| {
-                                                        current_mode = md.clone();
-                                                    }),
-                                                "model" if !tv.is_empty() => {
-                                                    emitted_model_known = true;
-                                                    session_model = Some(tv.to_string());
-                                                    None
-                                                }
-                                                "fast_mode" => {
-                                                    let en = tv == "true" || tv == "1";
-                                                    active_fast_mode = en;
-                                                    confirmed_fast_mode = en;
-                                                    None
-                                                }
-                                                _ => None,
-                                            },
-                                        )
-                                        .await;
-                                    }
-                                }
-                            }
-                            "result" => {
-                                let finished_tid = active_turn_id.take();
-                                let _finished_wakeup_tid = autonomous_wakeup_turn_id.take();
-                                let turn_interrupted_for_steer =
-                                    std::mem::take(&mut steer_interrupt_sent_for_turn);
-                                let was_user_interrupted = user_interrupted;
-                                let is_err = val
-                                    .get("is_error")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                                let subtype = val
-                                    .get("subtype")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("success");
-                                if !active_turn_is_historical_recovery {
-                                    pending_perms.clear();
-                                    pending_perm_order.clear();
-                                    if was_user_interrupted || turn_interrupted_for_steer || is_err
-                                    {
-                                        let terminal =
-                                            if was_user_interrupted || turn_interrupted_for_steer {
-                                                ProviderSubagentStatus::Canceled
-                                            } else {
-                                                ProviderSubagentStatus::Failed
-                                            };
-                                        let now = Utc::now();
-                                        for desc in declared_tasks.values_mut() {
-                                            if desc.status == ProviderSubagentStatus::Running {
-                                                desc.status = terminal;
-                                                desc.updated_at = now;
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::ProviderSubagentUpsert(
-                                                        desc.clone(),
-                                                    ))
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                }
-                                let settled_ids = std::mem::take(&mut active_turn_message_ids);
-                                let single_call_prompt = last_call_prompt_tokens.take();
-                                let turn_root_model = root_turn_model.take();
-                                if !active_turn_is_historical_recovery {
-                                    let preferred_root_model = turn_root_model
-                                        .as_deref()
-                                        .or(session_model.as_deref())
-                                        .or(cfg.model.as_deref());
-                                    let (primary_usage, extra_model_usages) =
-                                        extract_claude_result_usages(&val, preferred_root_model);
-                                    if let Some((
-                                        reported_model,
-                                        reported_window,
-                                        input_tokens,
-                                        output_tokens,
-                                        cache_read_tokens,
-                                        cache_write_tokens,
-                                    )) = primary_usage
-                                    {
-                                        let _ = evt_tx
-                                            .send(DriverEvent::TurnUsage {
-                                                input_tokens,
-                                                output_tokens,
-                                                cache_read_tokens,
-                                                cache_write_tokens,
-                                                last_call_prompt_tokens: single_call_prompt,
-                                                context_window_tokens: reported_window,
-                                                model: reported_model,
-                                            })
-                                            .await;
-                                        for (aux_model, aux_in, aux_out, aux_cr, aux_cw) in
-                                            extra_model_usages
-                                        {
-                                            let _ = evt_tx
-                                                .send(DriverEvent::SubagentTurnUsage {
-                                                    subagent_id: format!("model:{aux_model}"),
-                                                    input_tokens: aux_in,
-                                                    output_tokens: aux_out,
-                                                    cache_read_tokens: aux_cr,
-                                                    cache_write_tokens: aux_cw,
-                                                    last_call_prompt_tokens: None,
-                                                    model: Some(aux_model),
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                }
-
-                                if let Some(ref tid) = finished_tid {
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        tid,
-                                        &settled_ids,
-                                        AgentMessageDeliveryStatus::Settled,
-                                        None,
-                                    )
-                                    .await;
-                                }
-
-                                if !is_err
-                                    && subtype == "success"
-                                    && !emitted_text_in_turn
-                                    && !was_user_interrupted
-                                    && !turn_interrupted_for_steer
-                                    && let Some(res_txt) = val.get("result").and_then(|v| v.as_str())
-                                {
-                                    let cleaned = sanitize_claude_visible_text(res_txt);
-                                    if !cleaned.trim().is_empty() {
-                                        let _ = evt_tx
-                                            .send(DriverEvent::AssistantText {
-                                                item_id: format!("slash_{}", Uuid::new_v4().simple()),
-                                                text: cleaned,
-                                                streaming: false,
-                                            })
-                                            .await;
-                                    }
-                                }
-
-                                // Drain interrupted-replacement, priority human steer, or accepted
-                                // FIFO queued prompt immediately on turn settle.
-                                let was_historical_recovery =
-                                    std::mem::take(&mut active_turn_is_historical_recovery);
-                                let replay_still_pending = reattach_router.has_pending_turns()
-                                    || (was_historical_recovery
-                                        && pending_frame_boundary
-                                            .is_some_and(|s| s < reattach_router.reattach_latest_seq()));
-                                if let Some(already) =
-                                    reattach_router.pop_ready_on_turn_end(pending_frame_boundary)
-                                {
-                                    bg_wait_turn_id = None;
-                                    steer_interrupt_sent_for_turn = false;
-                                    active_turn_is_historical_recovery = false;
-                                    if suspended_live_turn
-                                        .as_ref()
-                                        .is_some_and(|s| s.turn_id == already.turn_id)
-                                        && let Some(suspended) = suspended_live_turn.take()
-                                    {
-                                        active_turn_id = Some(suspended.turn_id);
-                                        active_turn_message_ids =
-                                            if !suspended.message_ids.is_empty() {
-                                                suspended.message_ids
-                                            } else {
-                                                already.message_ids
-                                            };
-                                        streamed_blocks = suspended.streamed_blocks;
-                                        emitted_text_in_turn = suspended.emitted_text_in_turn;
-                                        last_call_prompt_tokens = suspended.last_call_prompt_tokens;
-                                        root_turn_model = suspended.root_turn_model;
-                                    } else {
-                                        active_turn_id = Some(already.turn_id.clone());
-                                        active_turn_message_ids = already.message_ids;
-                                        streamed_blocks.clear();
-                                        emitted_text_in_turn = false;
-                                        last_call_prompt_tokens = None;
-                                        root_turn_model = None;
-                                    }
-                                    emit_turn_activated(
-                                        &evt_tx,
-                                        &already.turn_id,
-                                        already.message_id,
-                                    )
-                                    .await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: already.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &already.turn_id,
-                                        &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                } else if was_historical_recovery
-                                    && !reattach_router.has_pending_turns()
-                                    && let Some(suspended) = suspended_live_turn.take()
-                                {
-                                    active_turn_id = Some(suspended.turn_id.clone());
-                                    active_turn_message_ids = suspended.message_ids;
-                                    streamed_blocks = suspended.streamed_blocks;
-                                    emitted_text_in_turn = suspended.emitted_text_in_turn;
-                                    last_call_prompt_tokens = suspended.last_call_prompt_tokens;
-                                    root_turn_model = suspended.root_turn_model;
-                                    emit_turn_activated(&evt_tx, &suspended.turn_id, None).await;
-                                } else if !replay_still_pending
-                                    && let Some(next_q) = pending_interrupt_replacement
-                                        .take()
-                                        .or_else(|| pending_human_steers.pop_front())
-                                        .or_else(|| queued_prompts.pop_front())
-                                {
-                                    let content_blocks = build_claude_content_blocks_async(
-                                        next_q.prompt,
-                                        cfg.attachments_dir.clone(),
-                                    )
-                                    .await;
-                                    let user_frame = build_claude_user_frame(
-                                        &session_id,
-                                        content_blocks,
-                                        false,
-                                    );
-                                    if crate::driver::write_prompt_to_shim(
-                                        &shim,
-                                        user_frame.to_string(),
-                                        next_q.message_id.clone(),
-                                        Some(next_q.turn_id.clone()),
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &next_q.turn_id,
-                                            &next_q.message_ids,
-                                            AgentMessageDeliveryStatus::Dropped,
-                                            None,
-                                        )
-                                        .await;
-                                        emit_dropped_queued_prompts(
-                                            &evt_tx,
-                                            None,
-                                            &mut pending_human_steers,
-                                        )
-                                        .await;
-                                        emit_dropped_queued_prompts(
-                                            &evt_tx,
-                                            pending_interrupt_replacement.take(),
-                                            &mut queued_prompts,
-                                        )
-                                        .await;
-                                        break;
-                                    }
-                                    bg_wait_turn_id = None;
-                                    steer_interrupt_sent_for_turn = false;
-                                    active_turn_id = Some(next_q.turn_id.clone());
-                                    active_turn_message_ids = next_q.message_ids;
-                                    streamed_blocks.clear();
-                                    emitted_text_in_turn = false;
-                                    last_call_prompt_tokens = None;
-                                    root_turn_model = None;
-                                    emit_turn_activated(
-                                        &evt_tx,
-                                        &next_q.turn_id,
-                                        next_q.message_id,
-                                    )
-                                    .await;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                                            turn_id: next_q.turn_id.clone(),
-                                        }))
-                                        .await;
-                                    emit_prompt_delivery(
-                                        &evt_tx,
-                                        &next_q.turn_id,
-                                        &active_turn_message_ids,
-                                        AgentMessageDeliveryStatus::Dispatched,
-                                        None,
-                                    )
-                                    .await;
-                                } else if was_historical_recovery {
-                                    // R19-01: Preserve live status after historical turn recovery.
-                                } else if was_user_interrupted {
-                                    bg_wait_turn_id = None;
-                                    user_interrupted = false;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Idle))
-                                        .await;
-                                } else if is_err || subtype != "success" {
-                                    bg_wait_turn_id = None;
-                                    let raw_err = val
-                                        .get("result")
-                                        .and_then(|v| v.as_str())
-                                        .map(ToOwned::to_owned)
-                                        .or_else(|| {
-                                            val.get("errors")
-                                                .and_then(|v| v.as_array())
-                                                .and_then(|a| a.first())
-                                                .and_then(|x| x.as_str())
-                                                .map(ToOwned::to_owned)
-                                        })
-                                        .unwrap_or_else(|| format!("Claude turn failed ({subtype})"));
-                                    let cleaned_err = sanitize_claude_visible_text(&raw_err);
-                                    let err_msg = if cleaned_err.is_empty() {
-                                        format!("Claude turn failed ({subtype})")
-                                    } else {
-                                        cleaned_err
-                                    };
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                                            message: err_msg,
-                                            recoverable: true,
-                                        }))
-                                        .await;
-                                } else if !user_interrupted && !bg_bash_tasks.is_empty() {
-                                    // Keep background-waiting status aligned with Antigravity's
-                                    // `waiting:*` contract so Stage keeps running Claude bg bash
-                                    // tasks visible while foreground stays ready for new prompts.
-                                    let wait_tid = format!("bgwait_{}", Uuid::new_v4().simple());
-                                    bg_wait_turn_id = Some(wait_tid.clone());
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(
-                                            AgentStatus::AutonomousWakeup {
-                                                turn_id: wait_tid,
-                                                source: claude_bg_waiting_source_label(
-                                                    &bg_bash_tasks,
-                                                ),
-                                            },
-                                        ))
-                                        .await;
-                                } else {
-                                    bg_wait_turn_id = None;
-                                    let _ = evt_tx
-                                        .send(DriverEvent::StatusChanged(AgentStatus::Idle))
-                                        .await;
-                                }
-                            }
-                            _ => {}
-                        }
+                        continue;
                     }
-                    ShimFrame::Exited { code } => {
-                        crate::driver::fail_control_ops_on_exit(
-                            code,
-                            &mut rpc_registry,
-                            &mut pending_control_batches,
-                            &failed_control_settlements,
-                            pending_frame_boundary,
+                    FrameAttributionStep::FatalExit => break,
+                };
+                if !state.handle_shim_frame(frame).await {
+                    break;
+                }
+            }
+            _ = wait_deadline(settlement_retry_at), if settlement_retry_at.is_some() => {
+                state
+                    .core
+                    .retry_failed_control_settlements(&state.shim, &state.evt_tx, |tf, tv| {
+                        apply_settled_claude_control_field(
+                            tf,
+                            tv,
+                            &mut state.current_mode,
+                            &mut state.emitted_model_known,
+                            &mut state.session_model,
+                            &mut state.active_fast_mode,
+                            &mut state.confirmed_fast_mode,
                         )
-                        .await;
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
-                            .await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut queued_prompts,
-                        )
-                        .await;
-                        if let Some(ref tid) = active_turn_id {
-                            let active_ids = std::mem::take(&mut active_turn_message_ids);
-                            emit_prompt_delivery(
-                                &evt_tx,
-                                tid,
-                                &active_ids,
-                                AgentMessageDeliveryStatus::Dropped,
-                                None,
-                            )
-                            .await;
-                        }
-                        let _ = evt_tx.send(DriverEvent::Exited { code }).await;
-                        if let Some(seq) = pending_frame_boundary.take()
-                            && pending_attribution_frames
-                                .oldest_seq()
-                                .is_none_or(|min_seq| seq < min_seq)
-                            && crate::driver::can_flush_frame_boundary(
-                                seq,
-                                &failed_control_settlements,
-                            )
-                        {
-                            cfg.shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
-                            emit_shim_frame_boundary(&evt_tx, seq).await;
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-
-            _ = tokio::time::sleep(std::time::Duration::from_millis(350)), if !failed_control_settlements.is_empty() => {
-                let can_resume_now = !is_offline_replay
-                    && !reattach_router.is_replaying(last_seen_frame_seq)
-                    && ready_replay_frames.is_empty();
-                crate::driver::retry_failed_control_settlements(
-                    &shim,
-                    &evt_tx,
-                    &mut rpc_registry,
-                    &mut failed_control_settlements,
-                    &cfg.shim_seq_tracker,
-                    last_seen_frame_seq,
-                    pending_attribution_frames.oldest_seq(),
-                    can_resume_now,
-                    |tf, tv| match tf {
-                        "mode" => serde_json::from_str::<SessionMode>(tv).ok().inspect(|md| {
-                            current_mode = md.clone();
-                        }),
-                        "model" if !tv.is_empty() => {
-                            emitted_model_known = true;
-                            session_model = Some(tv.to_string());
-                            None
-                        }
-                        "fast_mode" => {
-                            let en = tv == "true" || tv == "1";
-                            active_fast_mode = en;
-                            confirmed_fast_mode = en;
-                            None
-                        }
-                        _ => None,
-                    },
-                )
-                .await;
-            }
-        }
-    }
-}
-
-enum ClaudeSettingEffect {
-    Mode(SessionMode),
-    Model(String),
-    Effort(ReasoningEffort),
-    FastMode(bool),
-}
-
-/// Persists and dispatches Claude native `control_request` settings changes (`set_permission_mode`,
-/// `set_model`, `apply_flag_settings` / `set_max_thinking_tokens`) through the unified durable
-/// control-operation state machine (`R38-01` / `R38-02` / `R38-03` / `R38-04`).
-#[allow(clippy::too_many_arguments)]
-async fn start_claude_runtime_settings(
-    shim: &orbit_shim::ShimClient,
-    evt_tx: &mpsc::Sender<DriverEvent>,
-    next_ctrl_id: &mut i64,
-    rpc_registry: &mut crate::driver::SessionRpcRegistry,
-    current_mode: &mut SessionMode,
-    emitted_model_known: &mut bool,
-    active_fast_mode: &mut bool,
-    pending_fast_mode_reqs: &mut HashMap<String, bool>,
-    pending_control_batches: &mut HashMap<
-        String,
-        crate::driver::PendingControlBatch<ClaudeSettingEffect>,
-    >,
-    new_mode: Option<SessionMode>,
-    model: Option<String>,
-    effort: Option<ReasoningEffort>,
-    fast_mode: Option<bool>,
-    ack: Option<crate::driver::ControlCommandReceipt>,
-) {
-    let mut planned: Vec<(
-        &'static str,
-        &'static str,
-        String,
-        Value,
-        ClaudeSettingEffect,
-    )> = Vec::new();
-
-    if let Some(md) = new_mode {
-        let tv = serde_json::to_string(&md).unwrap_or_else(|_| "\"default\"".to_string());
-        let req = json!({
-            "type": "control_request",
-            "request": {
-                "subtype": "set_permission_mode",
-                "mode": claude_mode_flag(&md)
-            }
-        });
-        planned.push((
-            "set_permission_mode",
-            "mode",
-            tv,
-            req,
-            ClaudeSettingEffect::Mode(md),
-        ));
-    }
-
-    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-        let req = json!({
-            "type": "control_request",
-            "request": {
-                "subtype": "set_model",
-                "model": m
-            }
-        });
-        planned.push((
-            "set_model",
-            "model",
-            m.clone(),
-            req,
-            ClaudeSettingEffect::Model(m),
-        ));
-    }
-
-    if let Some(eff) = effort {
-        let tv = serde_json::to_string(&eff).unwrap_or_default();
-        let req = build_claude_effort_control_request("", eff);
-        let method = if matches!(eff, ReasoningEffort::Off) {
-            "set_max_thinking_tokens"
-        } else {
-            "apply_flag_settings"
-        };
-        planned.push((method, "effort", tv, req, ClaudeSettingEffect::Effort(eff)));
-    }
-
-    let has_in_flight_fast_mode = pending_control_batches.values().any(|b| {
-        matches!(b.current.effect, ClaudeSettingEffect::FastMode(_))
-            || b.remaining
-                .iter()
-                .any(|r| matches!(r.effect, ClaudeSettingEffect::FastMode(_)))
-    });
-    if let Some(enabled) = fast_mode
-        && (enabled != *active_fast_mode || has_in_flight_fast_mode)
-    {
-        let req = build_claude_fast_mode_control_request("", enabled);
-        planned.push((
-            "apply_flag_settings",
-            "fast_mode",
-            if enabled {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            },
-            req,
-            ClaudeSettingEffect::FastMode(enabled),
-        ));
-    }
-
-    if planned.is_empty() {
-        if let Some(tx) = ack {
-            tx.send(crate::driver::ControlCommandOutcome::applied_local_only());
-        }
-        return;
-    }
-
-    let templates: Vec<String> = planned
-        .iter()
-        .map(|(_, _, _, req, _)| req.to_string())
-        .collect();
-    let op_items: Vec<(&str, &str, &str, &str)> = planned
-        .iter()
-        .zip(templates.iter())
-        .map(|((m, tf, tv, _, _), tmpl)| (*m, *tf, tv.as_str(), tmpl.as_str()))
-        .collect();
-    let allocated = match rpc_registry
-        .allocate_and_persist_control_op_batch_with_payloads(
-            next_ctrl_id,
-            ack.as_ref().map(|a| a.op_id()),
-            crate::driver::ControlOpWireKind::Claude,
-            &op_items,
-        )
-        .await
-    {
-        Ok(ids) => ids,
-        Err(err) => {
-            let _ = evt_tx
-                .send(DriverEvent::Notice {
-                    level: "warning".into(),
-                    message: format!("Failed to persist Claude control RPC batch: {err}"),
-                })
-                .await;
-            if let Some(tx) = ack {
-                tx.send(crate::driver::ControlCommandOutcome::Rejected { error: err });
-            }
-            return;
-        }
-    };
-
-    if let Some(tx) = ack {
-        let mut steps: VecDeque<crate::driver::PendingControlStep<ClaudeSettingEffect>> =
-            VecDeque::with_capacity(allocated.len());
-        for (idx, ((id, key, req_line), (method, tf, _, _, effect))) in
-            allocated.into_iter().zip(planned).enumerate()
-        {
-            steps.push_back(crate::driver::PendingControlStep {
-                sub_index: idx as i64,
-                rpc_id: id,
-                rpc_key: key,
-                method: method.to_string(),
-                target_field: tf.to_string(),
-                req_line,
-                effect,
-            });
-        }
-        crate::driver::dispatch_control_batch_first_step(
-            "Claude",
-            shim,
-            evt_tx,
-            rpc_registry,
-            pending_control_batches,
-            steps,
-            tx,
-            None,
-            false,
-        )
-        .await;
-        return;
-    }
-
-    // Fire-and-forget path (internal unit tests with `ack: None`).
-    for (idx, ((_id, key, req_line), (method, _, _, _, effect))) in
-        allocated.iter().zip(planned).enumerate()
-    {
-        if let Err(err) = crate::driver::write_control_to_shim(shim, req_line.clone()).await {
-            if !matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
-                rpc_registry.rollback_control_rpc(key).await;
-            }
-            for (_, unsent_key, _) in &allocated[idx + 1..] {
-                rpc_registry.rollback_control_rpc(unsent_key).await;
-            }
-            let _ = evt_tx
-                .send(DriverEvent::Notice {
-                    level: "warning".into(),
-                    message: format!("Failed to send Claude {method}: {err}"),
-                })
-                .await;
-            return;
-        }
-        match effect {
-            ClaudeSettingEffect::Mode(md) => {
-                *current_mode = md;
-            }
-            ClaudeSettingEffect::Model(_) => {
-                *emitted_model_known = true;
-            }
-            ClaudeSettingEffect::Effort(_) => {}
-            ClaudeSettingEffect::FastMode(enabled) => {
-                *active_fast_mode = enabled;
-                pending_fast_mode_reqs.insert(key.clone(), enabled);
+                    })
+                    .await;
             }
         }
     }
@@ -7139,12 +6076,12 @@ mod tests {
 
     #[tokio::test]
     async fn claude_post_restart_hydrates_bg_bash_and_settles_undeclared_subagent() {
-        let mut tool_cache = HashMap::new();
+        let mut tool_cache = crate::driver::ToolCallCache::default();
         let mut bg_bash_tasks = HashMap::new();
         let mut bg_tool_use_to_task = HashMap::new();
         let mut bg_tool_uses = HashMap::new();
         let mut declared_tasks = HashMap::new();
-        let tool_use_to_task = HashMap::new();
+        let mut tool_use_to_task = HashMap::new();
         let (evt_tx, mut evt_rx) = mpsc::channel(16);
 
         // 1. Hydrate a persisted running background bash task after daemon hot-restart
@@ -7186,7 +6123,7 @@ mod tests {
             &mut bg_tool_uses,
             &mut tool_cache,
             &mut declared_tasks,
-            &tool_use_to_task,
+            &mut tool_use_to_task,
             &evt_tx,
         )
         .await;
@@ -7259,7 +6196,7 @@ mod tests {
                 &mut bg_tool_uses,
                 &mut tool_cache,
                 &mut declared_tasks,
-                &tool_use_to_task,
+                &mut tool_use_to_task,
                 &evt_tx,
             )
             .await;
@@ -7288,7 +6225,7 @@ mod tests {
             &mut bg_tool_uses,
             &mut tool_cache,
             &mut declared_tasks,
-            &tool_use_to_task,
+            &mut tool_use_to_task,
             &evt_tx,
         )
         .await;
@@ -9798,5 +8735,249 @@ mod tests {
         assert!(empty_probe.error.is_some());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_prune_completed_declared_tasks_bounds_map_and_preserves_running_tasks() {
+        let mut declared_tasks: HashMap<String, ProviderSubagentDescriptor> = HashMap::new();
+        let mut tool_use_to_task: HashMap<String, String> = HashMap::new();
+        let base = Utc::now();
+
+        for i in 0..300usize {
+            let tid = format!("done_{i:03}");
+            let ts = base + chrono::Duration::seconds(i as i64);
+            declared_tasks.insert(
+                tid.clone(),
+                ProviderSubagentDescriptor {
+                    subagent_id: tid.clone(),
+                    parent_agent_id: "ag_p".into(),
+                    parent_subagent_id: None,
+                    title: format!("Completed {i}"),
+                    subtitle: None,
+                    model: None,
+                    status: ProviderSubagentStatus::Completed,
+                    created_at: ts,
+                    updated_at: ts,
+                },
+            );
+            tool_use_to_task.insert(format!("tu_done_{i:03}"), tid);
+        }
+        for i in 0..5usize {
+            let tid = format!("run_{i}");
+            let ts = base - chrono::Duration::seconds(1000 + i as i64);
+            declared_tasks.insert(
+                tid.clone(),
+                ProviderSubagentDescriptor {
+                    subagent_id: tid.clone(),
+                    parent_agent_id: "ag_p".into(),
+                    parent_subagent_id: None,
+                    title: format!("Running {i}"),
+                    subtitle: None,
+                    model: None,
+                    status: ProviderSubagentStatus::Running,
+                    created_at: ts,
+                    updated_at: ts,
+                },
+            );
+            tool_use_to_task.insert(format!("tu_run_{i}"), tid);
+        }
+
+        prune_completed_declared_tasks(
+            &mut declared_tasks,
+            &mut tool_use_to_task,
+            MAX_DECLARED_CLAUDE_TASKS,
+        );
+        assert_eq!(declared_tasks.len(), MAX_DECLARED_CLAUDE_TASKS);
+        // All 5 still-Running tasks survive even though their timestamps are older.
+        for i in 0..5usize {
+            assert!(declared_tasks.contains_key(&format!("run_{i}")));
+            assert!(tool_use_to_task.contains_key(&format!("tu_run_{i}")));
+        }
+        // Oldest completed tasks were evicted from both maps; newest remain.
+        assert!(!declared_tasks.contains_key("done_000"));
+        assert!(!tool_use_to_task.contains_key("tu_done_000"));
+        assert!(declared_tasks.contains_key("done_299"));
+        assert!(tool_use_to_task.contains_key("tu_done_299"));
+    }
+
+    #[tokio::test]
+    async fn claude_reattach_segment_guard_dedups_covered_seq_isolates_ambiguous_legacy_and_hydrates_historical()
+     {
+        // 1. Unit check for historical open-segment hydration helper.
+        let mut active_msg_id = String::new();
+        let mut streamed_blocks = HashMap::new();
+        let mut emitted = false;
+        let mut guard = crate::driver::ReattachSegmentGuard::default();
+        let mut deferred = crate::driver::DeferredOpenSegments::default();
+        let mut historical = HashMap::from([(
+            "turn_h".to_string(),
+            vec![
+                crate::driver::PersistedOpenSegment {
+                    item_id: "msg_h_0".into(),
+                    text: "Persisted ".into(),
+                    covered_through_shim_seq: 7,
+                    first_source_shim_seq: 5,
+                },
+                crate::driver::PersistedOpenSegment {
+                    item_id: "msg_h_1".into(),
+                    text: "Deferred ".into(),
+                    covered_through_shim_seq: 12,
+                    first_source_shim_seq: 9,
+                },
+            ],
+        )]);
+        hydrate_claude_turn_open_segments(
+            &mut active_msg_id,
+            &mut streamed_blocks,
+            &mut emitted,
+            &mut guard,
+            &mut deferred,
+            "turn_h",
+            7,
+            &mut historical,
+        );
+        assert_eq!(active_msg_id, "msg_h");
+        assert!(emitted);
+        assert_eq!(
+            streamed_blocks.get(&0).map(|(_, t)| t.as_str()),
+            Some("Persisted ")
+        );
+        assert!(!streamed_blocks.contains_key(&1));
+        assert_eq!(deferred.take("msg_h_1").as_deref(), Some("Deferred "));
+
+        // 2. End-to-end offline reattach replay covering:
+        //    (a) covered_through_shim_seq dedup on msg_live_0
+        //    (b) ambiguous_ring_evicted_legacy isolation on msg_live_1 -> msg_live_1__reconcile_replay
+        let (shim, frame_tx) = orbit_shim::ShimClient::from_offline_replay_stream(
+            1,
+            25,
+            Vec::new(),
+            Vec::new(),
+            Some("shim_claude_guard".to_string()),
+        );
+        let mut cfg = test_claude_cfg(None, false);
+        cfg.agent_id = "ag_claude_guard".into();
+        cfg.reattach_existing_shim = true;
+        cfg.shim_after_seq = Some(10);
+        cfg.shim_seq_tracker = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(10));
+        cfg.persisted_active_turn_id = Some("turn_live".into());
+        cfg.persisted_open_assistant_segments = vec![
+            ("msg_live_0".into(), "Hello ".into()),
+            ("msg_live_1".into(), "OldLegacy ".into()),
+        ];
+        cfg.persisted_reattach_state.open_segment_provenance = HashMap::from([
+            (
+                "msg_live_0".into(),
+                crate::driver::OpenSegmentReattachProvenance {
+                    covered_through_shim_seq: 12,
+                    first_source_shim_seq: 8,
+                    has_legacy_unsequenced: false,
+                    ambiguous_ring_evicted_legacy: false,
+                },
+            ),
+            (
+                "msg_live_1".into(),
+                crate::driver::OpenSegmentReattachProvenance {
+                    covered_through_shim_seq: 0,
+                    first_source_shim_seq: 0,
+                    has_legacy_unsequenced: true,
+                    ambiguous_ring_evicted_legacy: true,
+                },
+            ),
+        ]);
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let actor = tokio::spawn(Box::pin(run_claude_actor(
+            cfg,
+            "sess_guard".into(),
+            shim,
+            true,
+            false,
+            false,
+            None,
+            None,
+            cmd_rx,
+            evt_tx,
+        )));
+
+        // Seq 11 <= 12 (covered): MUST NOT double-append "Hello ".
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::StdoutLine {
+                seq: Some(11),
+                line: json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Hello " } }
+                })
+                .to_string(),
+            })
+            .await;
+        // Seq 13 > 12: MUST append "World" onto preloaded "Hello ".
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::StdoutLine {
+                seq: Some(13),
+                line: json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "World" } }
+                })
+                .to_string(),
+            })
+            .await;
+        // Seq 14: ambiguous legacy block index 1 MUST isolate to msg_live_1__reconcile_replay.
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::StdoutLine {
+                seq: Some(14),
+                line: json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "AfterGap" } }
+                })
+                .to_string(),
+            })
+            .await;
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::StdoutLine {
+                seq: Some(15),
+                line: json!({
+                    "type": "stream_event",
+                    "event": { "type": "content_block_stop", "index": 1 }
+                })
+                .to_string(),
+            })
+            .await;
+        let _ = frame_tx
+            .send(orbit_shim::ShimFrame::Exited { code: Some(0) })
+            .await;
+
+        let mut texts: Vec<(String, String, bool)> = Vec::new();
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv()).await {
+            if let DriverEvent::AssistantText {
+                item_id,
+                text,
+                streaming,
+            } = ev
+            {
+                texts.push((item_id, text, streaming));
+            } else if matches!(ev, DriverEvent::Exited { .. }) {
+                break;
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+
+        assert_eq!(
+            texts,
+            vec![
+                ("msg_live_0".to_string(), "Hello World".to_string(), true),
+                (
+                    "msg_live_1__reconcile_replay".to_string(),
+                    "AfterGap".to_string(),
+                    true
+                ),
+                (
+                    "msg_live_1__reconcile_replay".to_string(),
+                    "AfterGap".to_string(),
+                    true
+                ),
+            ]
+        );
     }
 }

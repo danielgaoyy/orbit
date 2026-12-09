@@ -353,34 +353,30 @@ function isValidScopeKey(key: unknown): key is string {
 }
 
 
+function trimStr(v: unknown, maxBytes: number): string | undefined {
+  return typeof v === "string" && v.trim().length > 0 ? truncateUtf8(v.trim(), maxBytes) : undefined;
+}
+
+function rawStr(v: unknown, maxBytes: number): string | undefined {
+  return typeof v === "string" && v.length > 0 ? truncateUtf8(v, maxBytes) : undefined;
+}
+
+function finiteInt(v: unknown, min = 0): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) && v >= min ? Math.floor(v) : undefined;
+}
+
 function normalizePastedAttachment(
   raw: unknown,
   maxPasteBytes: number,
 ): PersistedPastedAttachment | null {
   if (!isPlainRecord(raw)) return null;
-  if (typeof raw.id !== "string" || raw.id.length === 0) return null;
-  if (typeof raw.content !== "string" || raw.content.length === 0) return null;
+  const id = rawStr(raw.id, 128);
+  if (!id || typeof raw.content !== "string" || raw.content.length === 0) return null;
   if (utf8ByteLength(raw.content) > maxPasteBytes) return null;
-
-  const derivedLines = raw.content.split("\n").length;
-  const lineCount =
-    typeof raw.lineCount === "number" && Number.isFinite(raw.lineCount) && raw.lineCount >= 1
-      ? Math.floor(raw.lineCount)
-      : derivedLines;
-  const label =
-    typeof raw.label === "string" && raw.label.length > 0
-      ? truncateUtf8(raw.label, 512)
-      : `Pasted text · ${lineCount} lines`;
-  const item: PersistedPastedAttachment = {
-    id: truncateUtf8(raw.id, 128),
-    label,
-    lineCount,
-    content: raw.content,
-  };
-  if (typeof raw.filename === "string" && raw.filename.length > 0) {
-    item.filename = truncateUtf8(raw.filename, 512);
-  }
-  return item;
+  const lineCount = finiteInt(raw.lineCount, 1) ?? raw.content.split("\n").length;
+  const label = rawStr(raw.label, 512) ?? `Pasted text · ${lineCount} lines`;
+  const filename = rawStr(raw.filename, 512);
+  return { id, label, lineCount, content: raw.content, ...(filename ? { filename } : {}) };
 }
 
 function normalizeDiffQuote(
@@ -388,22 +384,92 @@ function normalizeDiffQuote(
   maxQuoteCodeBytes: number,
 ): PersistedDiffQuote | null {
   if (!isPlainRecord(raw)) return null;
-  if (typeof raw.id !== "string" || raw.id.length === 0) return null;
-  if (typeof raw.path !== "string" || raw.path.length === 0) return null;
-  if (typeof raw.code !== "string") return null;
-
+  const id = rawStr(raw.id, 128);
+  const path = rawStr(raw.path, 1024);
+  if (!id || !path || typeof raw.code !== "string") return null;
   const lineNumber =
-    raw.lineNumber === null || raw.lineNumber === undefined
-      ? null
-      : typeof raw.lineNumber === "number" && Number.isFinite(raw.lineNumber)
-        ? Math.floor(raw.lineNumber)
-        : null;
+    typeof raw.lineNumber === "number" && Number.isFinite(raw.lineNumber)
+      ? Math.floor(raw.lineNumber)
+      : null;
+  return { id, path, lineNumber, code: truncateUtf8(raw.code, maxQuoteCodeBytes) };
+}
 
+function normalizePrPayload(raw: Record<string, unknown>) {
+  const number = finiteInt(raw.number, 1);
+  const title = trimStr(raw.title, 256);
+  if (!number || !title) return null;
+  const url =
+    typeof raw.url === "string" && isValidHttpsReferenceUrl(raw.url)
+      ? truncateUtf8(raw.url.trim(), 1024)
+      : undefined;
+  const state = trimStr(raw.state, 32);
+  const headRef = trimStr(raw.headRef, 256);
+  const baseRef = trimStr(raw.baseRef, 256);
+  const summary = trimStr(raw.summary, 4096);
   return {
-    id: truncateUtf8(raw.id, 128),
-    path: truncateUtf8(raw.path, 1024),
-    lineNumber,
-    code: truncateUtf8(raw.code, maxQuoteCodeBytes),
+    kind: "pr" as const,
+    number,
+    title,
+    ...(url ? { url } : {}),
+    ...(state ? { state } : {}),
+    ...(headRef ? { headRef } : {}),
+    ...(baseRef ? { baseRef } : {}),
+    ...(summary ? { summary } : {}),
+  };
+}
+
+function normalizeSymbolPayload(raw: Record<string, unknown>) {
+  const path = trimStr(raw.path, 1024);
+  const symbolName = trimStr(raw.symbolName, 256);
+  if (
+    !path ||
+    !symbolName ||
+    typeof raw.startLine !== "number" ||
+    !Number.isFinite(raw.startLine) ||
+    typeof raw.endLine !== "number" ||
+    !Number.isFinite(raw.endLine)
+  ) {
+    return null;
+  }
+  const signature = rawStr(raw.signature, 512);
+  const container = rawStr(raw.container, 256);
+  return {
+    kind: "code_symbol" as const,
+    path,
+    startLine: Math.max(1, Math.floor(raw.startLine)),
+    endLine: Math.max(1, Math.floor(raw.endLine)),
+    symbolName,
+    symbolKind: trimStr(raw.symbolKind, 64) ?? "symbol",
+    language: trimStr(raw.language, 64) ?? "text",
+    ...(signature ? { signature } : {}),
+    ...(container ? { container } : {}),
+  };
+}
+
+function normalizeTerminalPayload(raw: Record<string, unknown>, maxPasteBytes: number) {
+  if (typeof raw.content !== "string" || raw.content.length === 0) return null;
+  if (utf8ByteLength(raw.content) > maxPasteBytes) return null;
+  const lineCount = finiteInt(raw.lineCount, 1) ?? raw.content.split("\n").length;
+  return {
+    kind: "terminal_output" as const,
+    label: trimStr(raw.label, 256) ?? `Terminal · ${lineCount} lines`,
+    lineCount,
+    content: raw.content,
+  };
+}
+
+function normalizeWebPayload(raw: Record<string, unknown>) {
+  if (typeof raw.url !== "string" || !isValidHttpsReferenceUrl(raw.url)) return null;
+  const url = truncateUtf8(raw.url.trim(), 2048);
+  return { kind: "web" as const, url, label: trimStr(raw.label, 128) ?? shortWebUrlLabel(url) };
+}
+
+function normalizeGitDiffPayload(raw: Record<string, unknown>) {
+  if (typeof raw.staged !== "boolean") return null;
+  return {
+    kind: "git_diff" as const,
+    staged: raw.staged,
+    label: trimStr(raw.label, 256) ?? (raw.staged ? "Staged Diff" : "Working Tree Diff"),
   };
 }
 
@@ -413,272 +479,137 @@ function normalizeContextItem(
   maxQuoteCodeBytes: number,
 ): PersistedContextItem | null {
   if (!isPlainRecord(raw)) return null;
-  if (typeof raw.id !== "string" || raw.id.length === 0) return null;
-  const id = truncateUtf8(raw.id, 128);
+  const id = rawStr(raw.id, 128);
+  if (!id) return null;
 
-  if (raw.kind === "image") {
-    if (typeof raw.path !== "string" || raw.path.trim().length === 0) return null;
-    const path = truncateUtf8(raw.path.trim(), 2048);
-    const filename =
-      typeof raw.filename === "string" && raw.filename.trim().length > 0
-        ? truncateUtf8(raw.filename.trim(), 512)
-        : path.split(/[\\/]/).pop() || "image.png";
-    const sizeBytes =
-      typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) && raw.sizeBytes >= 0
-        ? Math.floor(raw.sizeBytes)
-        : 0;
-    const item: Extract<PersistedContextItem, { kind: "image" }> = {
-      id,
-      kind: "image",
-      filename,
-      path,
-      // Never persist ephemeral `blob:` URLs; ComposerImageThumb hydrates from staged host path.
-      previewUrl: "",
-      sizeBytes,
-    };
-    if (typeof raw.stagedHostId === "string" && raw.stagedHostId.trim().length > 0) {
-      item.stagedHostId = truncateUtf8(raw.stagedHostId.trim(), 256);
-    }
-    return item;
-  }
-
-  if (raw.kind === "file") {
-    if (typeof raw.path !== "string" || raw.path.trim().length === 0) return null;
-    const item: Extract<PersistedContextItem, { kind: "file" }> = {
-      id,
-      kind: "file",
-      path: truncateUtf8(raw.path.trim(), 2048),
-    };
-    if (typeof raw.filename === "string" && raw.filename.trim().length > 0) {
-      item.filename = truncateUtf8(raw.filename.trim(), 512);
-    }
-    if (typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) && raw.sizeBytes >= 0) {
-      item.sizeBytes = Math.floor(raw.sizeBytes);
-    }
-    if (typeof raw.stagedHostId === "string" && raw.stagedHostId.trim().length > 0) {
-      item.stagedHostId = truncateUtf8(raw.stagedHostId.trim(), 256);
-    }
-    if (
-      typeof raw.mediaKind === "string" &&
-      VALID_RICH_MEDIA_KINDS.has(raw.mediaKind as RichMediaKind)
-    ) {
-      item.mediaKind = raw.mediaKind as RichMediaKind;
-    }
-    if (typeof raw.mimeType === "string" && raw.mimeType.trim().length > 0) {
-      item.mimeType = truncateUtf8(raw.mimeType.trim(), 128);
-    }
-    if (
-      typeof raw.pdfPageCount === "number" &&
-      Number.isFinite(raw.pdfPageCount) &&
-      raw.pdfPageCount >= 0
-    ) {
-      item.pdfPageCount = Math.floor(raw.pdfPageCount);
-    }
-    return item;
-  }
-
-  if (raw.kind === "git_diff") {
-    if (typeof raw.staged !== "boolean") return null;
-    const label =
-      typeof raw.label === "string" && raw.label.trim().length > 0
-        ? truncateUtf8(raw.label.trim(), 256)
-        : raw.staged
-          ? "Staged Diff"
-          : "Working Tree Diff";
-    return {
-      id,
-      kind: "git_diff",
-      staged: raw.staged,
-      label,
-    };
-  }
-
-  if (raw.kind === "terminal_output") {
-    if (typeof raw.content !== "string" || raw.content.length === 0) return null;
-    if (utf8ByteLength(raw.content) > maxPasteBytes) return null;
-    const derivedLines = raw.content.split("\n").length;
-    const lineCount =
-      typeof raw.lineCount === "number" && Number.isFinite(raw.lineCount) && raw.lineCount >= 1
-        ? Math.floor(raw.lineCount)
-        : derivedLines;
-    const label =
-      typeof raw.label === "string" && raw.label.trim().length > 0
-        ? truncateUtf8(raw.label.trim(), 256)
-        : `Terminal · ${lineCount} lines`;
-    return {
-      id,
-      kind: "terminal_output",
-      label,
-      lineCount,
-      content: raw.content,
-    };
-  }
-
-  if (raw.kind === "code_symbol") {
-    if (typeof raw.path !== "string" || raw.path.trim().length === 0) return null;
-    if (typeof raw.symbolName !== "string" || raw.symbolName.trim().length === 0) return null;
-    if (typeof raw.startLine !== "number" || !Number.isFinite(raw.startLine)) return null;
-    if (typeof raw.endLine !== "number" || !Number.isFinite(raw.endLine)) return null;
-    const item: Extract<PersistedContextItem, { kind: "code_symbol" }> = {
-      id,
-      kind: "code_symbol",
-      path: truncateUtf8(raw.path.trim(), 1024),
-      startLine: Math.max(1, Math.floor(raw.startLine)),
-      endLine: Math.max(1, Math.floor(raw.endLine)),
-      symbolName: truncateUtf8(raw.symbolName.trim(), 256),
-      symbolKind:
-        typeof raw.symbolKind === "string" && raw.symbolKind.trim().length > 0
-          ? truncateUtf8(raw.symbolKind.trim(), 64)
-          : "symbol",
-      language:
-        typeof raw.language === "string" && raw.language.trim().length > 0
-          ? truncateUtf8(raw.language.trim(), 64)
-          : "text",
-    };
-    if (typeof raw.signature === "string" && raw.signature.length > 0) {
-      item.signature = truncateUtf8(raw.signature, 512);
-    }
-    if (typeof raw.container === "string" && raw.container.length > 0) {
-      item.container = truncateUtf8(raw.container, 256);
-    }
-    if (typeof raw.snippet === "string" && raw.snippet.length > 0) {
-      item.snippet = truncateUtf8(raw.snippet, maxQuoteCodeBytes);
-    }
-    return item;
-  }
-
-  if (raw.kind === "skill") {
-    if (typeof raw.slug !== "string" || raw.slug.trim().length === 0) return null;
-    const slug = truncateUtf8(raw.slug.trim(), 128);
-    const label =
-      typeof raw.label === "string" && raw.label.trim().length > 0
-        ? truncateUtf8(raw.label.trim(), 128)
-        : slug;
-    const item: Extract<PersistedContextItem, { kind: "skill" }> = {
-      id,
-      kind: "skill",
-      slug,
-      label,
-    };
-    if (typeof raw.description === "string" && raw.description.trim().length > 0) {
-      item.description = truncateUtf8(raw.description.trim(), 256);
-    }
-    return item;
-  }
-
-  if (raw.kind === "dom_element") {
-    if (typeof raw.selector !== "string" || raw.selector.trim().length === 0) return null;
-    const tag =
-      typeof raw.tag === "string" && raw.tag.trim().length > 0
-        ? truncateUtf8(raw.tag.trim(), 48)
-        : "element";
-    const attrs: Record<string, string> = {};
-    if (isPlainRecord(raw.attributes)) {
-      let count = 0;
-      for (const [k, v] of Object.entries(raw.attributes)) {
-        if (count >= 20) break;
-        if (typeof v === "string") {
-          attrs[truncateUtf8(k, 64)] = truncateUtf8(v, 200);
-          count += 1;
-        }
-      }
-    }
-    let computedBox: { x: number; y: number; width: number; height: number } | null = null;
-    if (
-      isPlainRecord(raw.computedBox) &&
-      typeof raw.computedBox.x === "number" &&
-      typeof raw.computedBox.y === "number" &&
-      typeof raw.computedBox.width === "number" &&
-      typeof raw.computedBox.height === "number" &&
-      Number.isFinite(raw.computedBox.x) &&
-      Number.isFinite(raw.computedBox.y) &&
-      Number.isFinite(raw.computedBox.width) &&
-      Number.isFinite(raw.computedBox.height)
-    ) {
-      computedBox = {
-        x: raw.computedBox.x,
-        y: raw.computedBox.y,
-        width: raw.computedBox.width,
-        height: raw.computedBox.height,
+  switch (raw.kind) {
+    case "image": {
+      const path = trimStr(raw.path, 2048);
+      if (!path) return null;
+      const stagedHostId = trimStr(raw.stagedHostId, 256);
+      return {
+        id,
+        kind: "image",
+        filename: trimStr(raw.filename, 512) ?? (path.split(/[\\/]/).pop() || "image.png"),
+        path,
+        previewUrl: "",
+        sizeBytes: finiteInt(raw.sizeBytes, 0) ?? 0,
+        ...(stagedHostId ? { stagedHostId } : {}),
       };
     }
-    return {
-      id,
-      kind: "dom_element",
-      selector: truncateUtf8(raw.selector.trim(), 240),
-      tag,
-      textPreview: typeof raw.textPreview === "string" ? truncateUtf8(raw.textPreview, 240) : "",
-      attributes: attrs,
-      computedBox,
-      outerHtmlExcerpt:
-        typeof raw.outerHtmlExcerpt === "string" ? truncateUtf8(raw.outerHtmlExcerpt, 600) : "",
-      pageUrl: typeof raw.pageUrl === "string" ? truncateUtf8(raw.pageUrl, 512) : "",
-    };
-  }
-
-  if (raw.kind === "folder") {
-    if (typeof raw.path !== "string" || raw.path.trim().length === 0) return null;
-    const fileCount =
-      typeof raw.fileCount === "number" && Number.isFinite(raw.fileCount) && raw.fileCount >= 0
-        ? Math.floor(raw.fileCount)
-        : 0;
-    const item: Extract<PersistedContextItem, { kind: "folder" }> = {
-      id,
-      kind: "folder",
-      path: truncateUtf8(raw.path.trim(), 1024),
-      fileCount,
-    };
-    if (typeof raw.treeSummary === "string" && raw.treeSummary.length > 0) {
-      item.treeSummary = truncateUtf8(raw.treeSummary, maxQuoteCodeBytes);
+    case "file": {
+      const path = trimStr(raw.path, 2048);
+      if (!path) return null;
+      const filename = trimStr(raw.filename, 512);
+      const sizeBytes = finiteInt(raw.sizeBytes, 0);
+      const stagedHostId = trimStr(raw.stagedHostId, 256);
+      const mediaKind =
+        typeof raw.mediaKind === "string" && VALID_RICH_MEDIA_KINDS.has(raw.mediaKind as RichMediaKind)
+          ? (raw.mediaKind as RichMediaKind)
+          : undefined;
+      const mimeType = trimStr(raw.mimeType, 128);
+      const pdfPageCount = finiteInt(raw.pdfPageCount, 0);
+      return {
+        id,
+        kind: "file",
+        path,
+        ...(filename ? { filename } : {}),
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        ...(stagedHostId ? { stagedHostId } : {}),
+        ...(mediaKind ? { mediaKind } : {}),
+        ...(mimeType ? { mimeType } : {}),
+        ...(pdfPageCount !== undefined ? { pdfPageCount } : {}),
+      };
     }
-    return item;
-  }
-
-  if (raw.kind === "pr") {
-    if (typeof raw.number !== "number" || !Number.isFinite(raw.number) || raw.number <= 0) {
+    case "git_diff": {
+      const base = normalizeGitDiffPayload(raw);
+      return base ? { id, ...base } : null;
+    }
+    case "terminal_output": {
+      const base = normalizeTerminalPayload(raw, maxPasteBytes);
+      return base ? { id, ...base } : null;
+    }
+    case "code_symbol": {
+      const base = normalizeSymbolPayload(raw);
+      if (!base) return null;
+      const snippet = rawStr(raw.snippet, maxQuoteCodeBytes);
+      return { id, ...base, ...(snippet ? { snippet } : {}) };
+    }
+    case "skill": {
+      const slug = trimStr(raw.slug, 128);
+      if (!slug) return null;
+      const description = trimStr(raw.description, 256);
+      return {
+        id,
+        kind: "skill",
+        slug,
+        label: trimStr(raw.label, 128) ?? slug,
+        ...(description ? { description } : {}),
+      };
+    }
+    case "dom_element": {
+      const selector = trimStr(raw.selector, 240);
+      if (!selector) return null;
+      const attributes: Record<string, string> = {};
+      if (isPlainRecord(raw.attributes)) {
+        let count = 0;
+        for (const [k, v] of Object.entries(raw.attributes)) {
+          if (count >= 20) break;
+          if (typeof v === "string") {
+            attributes[truncateUtf8(k, 64)] = truncateUtf8(v, 200);
+            count += 1;
+          }
+        }
+      }
+      const box = isPlainRecord(raw.computedBox) ? raw.computedBox : null;
+      const computedBox =
+        box &&
+        ["x", "y", "width", "height"].every(
+          (k) => typeof box[k] === "number" && Number.isFinite(box[k]),
+        )
+          ? {
+              x: box.x as number,
+              y: box.y as number,
+              width: box.width as number,
+              height: box.height as number,
+            }
+          : null;
+      return {
+        id,
+        kind: "dom_element",
+        selector,
+        tag: trimStr(raw.tag, 48) ?? "element",
+        textPreview: typeof raw.textPreview === "string" ? truncateUtf8(raw.textPreview, 240) : "",
+        attributes,
+        computedBox,
+        outerHtmlExcerpt:
+          typeof raw.outerHtmlExcerpt === "string" ? truncateUtf8(raw.outerHtmlExcerpt, 600) : "",
+        pageUrl: typeof raw.pageUrl === "string" ? truncateUtf8(raw.pageUrl, 512) : "",
+      };
+    }
+    case "folder": {
+      const path = trimStr(raw.path, 1024);
+      if (!path) return null;
+      const treeSummary = rawStr(raw.treeSummary, maxQuoteCodeBytes);
+      return {
+        id,
+        kind: "folder",
+        path,
+        fileCount: finiteInt(raw.fileCount, 0) ?? 0,
+        ...(treeSummary ? { treeSummary } : {}),
+      };
+    }
+    case "pr": {
+      const base = normalizePrPayload(raw);
+      return base ? { id, ...base } : null;
+    }
+    case "web": {
+      const base = normalizeWebPayload(raw);
+      return base ? { id, ...base } : null;
+    }
+    default:
       return null;
-    }
-    if (typeof raw.title !== "string" || raw.title.trim().length === 0) return null;
-    const item: Extract<PersistedContextItem, { kind: "pr" }> = {
-      id,
-      kind: "pr",
-      number: Math.floor(raw.number),
-      title: truncateUtf8(raw.title.trim(), 256),
-    };
-    if (typeof raw.url === "string" && isValidHttpsReferenceUrl(raw.url)) {
-      item.url = truncateUtf8(raw.url.trim(), 1024);
-    }
-    if (typeof raw.state === "string" && raw.state.trim().length > 0) {
-      item.state = truncateUtf8(raw.state.trim(), 32);
-    }
-    if (typeof raw.headRef === "string" && raw.headRef.trim().length > 0) {
-      item.headRef = truncateUtf8(raw.headRef.trim(), 256);
-    }
-    if (typeof raw.baseRef === "string" && raw.baseRef.trim().length > 0) {
-      item.baseRef = truncateUtf8(raw.baseRef.trim(), 256);
-    }
-    if (typeof raw.summary === "string" && raw.summary.trim().length > 0) {
-      item.summary = truncateUtf8(raw.summary.trim(), 4096);
-    }
-    return item;
   }
-
-  if (raw.kind === "web") {
-    if (typeof raw.url !== "string" || !isValidHttpsReferenceUrl(raw.url)) return null;
-    const url = truncateUtf8(raw.url.trim(), 2048);
-    const label =
-      typeof raw.label === "string" && raw.label.trim().length > 0
-        ? truncateUtf8(raw.label.trim(), 128)
-        : shortWebUrlLabel(url);
-    return {
-      id,
-      kind: "web",
-      url,
-      label,
-    };
-  }
-
-  return null;
 }
 
 function normalizeInlineMention(
@@ -686,119 +617,40 @@ function normalizeInlineMention(
   maxPasteBytes: number,
 ): PersistedInlineMention | null {
   if (!isPlainRecord(raw)) return null;
-  if (typeof raw.token !== "string" || raw.token.trim().length === 0) return null;
-  const token = truncateUtf8(raw.token.trim(), 2048);
-
-  if (raw.kind === "file") {
-    if (typeof raw.path !== "string" || raw.path.trim().length === 0) return null;
-    return { token, kind: "file", path: truncateUtf8(raw.path.trim(), 2048) };
-  }
-
-  if (raw.kind === "git_diff") {
-    if (typeof raw.staged !== "boolean") return null;
-    const label =
-      typeof raw.label === "string" && raw.label.trim().length > 0
-        ? truncateUtf8(raw.label.trim(), 256)
-        : raw.staged
-          ? "Staged Diff"
-          : "Working Tree Diff";
-    return { token, kind: "git_diff", staged: raw.staged, label };
-  }
-
-  if (raw.kind === "terminal_output") {
-    if (typeof raw.content !== "string" || raw.content.length === 0) return null;
-    if (utf8ByteLength(raw.content) > maxPasteBytes) return null;
-    const derivedLines = raw.content.split("\n").length;
-    const lineCount =
-      typeof raw.lineCount === "number" && Number.isFinite(raw.lineCount) && raw.lineCount >= 1
-        ? Math.floor(raw.lineCount)
-        : derivedLines;
-    const label =
-      typeof raw.label === "string" && raw.label.trim().length > 0
-        ? truncateUtf8(raw.label.trim(), 256)
-        : `Terminal · ${lineCount} lines`;
-    return { token, kind: "terminal_output", label, lineCount, content: raw.content };
-  }
-
-  if (raw.kind === "code_symbol") {
-    if (typeof raw.path !== "string" || raw.path.trim().length === 0) return null;
-    if (typeof raw.symbolName !== "string" || raw.symbolName.trim().length === 0) return null;
-    if (typeof raw.startLine !== "number" || !Number.isFinite(raw.startLine)) return null;
-    if (typeof raw.endLine !== "number" || !Number.isFinite(raw.endLine)) return null;
-    const item: Extract<PersistedInlineMention, { kind: "code_symbol" }> = {
-      token,
-      kind: "code_symbol",
-      path: truncateUtf8(raw.path.trim(), 1024),
-      startLine: Math.max(1, Math.floor(raw.startLine)),
-      endLine: Math.max(1, Math.floor(raw.endLine)),
-      symbolName: truncateUtf8(raw.symbolName.trim(), 256),
-      symbolKind:
-        typeof raw.symbolKind === "string" && raw.symbolKind.trim().length > 0
-          ? truncateUtf8(raw.symbolKind.trim(), 64)
-          : "symbol",
-      language:
-        typeof raw.language === "string" && raw.language.trim().length > 0
-          ? truncateUtf8(raw.language.trim(), 64)
-          : "text",
-    };
-    if (typeof raw.signature === "string" && raw.signature.length > 0) {
-      item.signature = truncateUtf8(raw.signature, 512);
+  const token = trimStr(raw.token, 2048);
+  if (!token) return null;
+  switch (raw.kind) {
+    case "file": {
+      const path = trimStr(raw.path, 2048);
+      return path ? { token, kind: "file", path } : null;
     }
-    if (typeof raw.container === "string" && raw.container.length > 0) {
-      item.container = truncateUtf8(raw.container, 256);
+    case "git_diff": {
+      const base = normalizeGitDiffPayload(raw);
+      return base ? { token, ...base } : null;
     }
-    return item;
-  }
-
-  if (raw.kind === "folder") {
-    if (typeof raw.path !== "string" || raw.path.trim().length === 0) return null;
-    const fileCount =
-      typeof raw.fileCount === "number" && Number.isFinite(raw.fileCount) && raw.fileCount >= 0
-        ? Math.floor(raw.fileCount)
-        : 0;
-    return { token, kind: "folder", path: truncateUtf8(raw.path.trim(), 1024), fileCount };
-  }
-
-  if (raw.kind === "pr") {
-    if (typeof raw.number !== "number" || !Number.isFinite(raw.number) || raw.number <= 0) {
+    case "terminal_output": {
+      const base = normalizeTerminalPayload(raw, maxPasteBytes);
+      return base ? { token, ...base } : null;
+    }
+    case "code_symbol": {
+      const base = normalizeSymbolPayload(raw);
+      return base ? { token, ...base } : null;
+    }
+    case "folder": {
+      const path = trimStr(raw.path, 1024);
+      return path ? { token, kind: "folder", path, fileCount: finiteInt(raw.fileCount, 0) ?? 0 } : null;
+    }
+    case "pr": {
+      const base = normalizePrPayload(raw);
+      return base ? { token, ...base } : null;
+    }
+    case "web": {
+      const base = normalizeWebPayload(raw);
+      return base ? { token, ...base } : null;
+    }
+    default:
       return null;
-    }
-    if (typeof raw.title !== "string" || raw.title.trim().length === 0) return null;
-    const item: Extract<PersistedInlineMention, { kind: "pr" }> = {
-      token,
-      kind: "pr",
-      number: Math.floor(raw.number),
-      title: truncateUtf8(raw.title.trim(), 256),
-    };
-    if (typeof raw.url === "string" && isValidHttpsReferenceUrl(raw.url)) {
-      item.url = truncateUtf8(raw.url.trim(), 1024);
-    }
-    if (typeof raw.state === "string" && raw.state.trim().length > 0) {
-      item.state = truncateUtf8(raw.state.trim(), 32);
-    }
-    if (typeof raw.headRef === "string" && raw.headRef.trim().length > 0) {
-      item.headRef = truncateUtf8(raw.headRef.trim(), 256);
-    }
-    if (typeof raw.baseRef === "string" && raw.baseRef.trim().length > 0) {
-      item.baseRef = truncateUtf8(raw.baseRef.trim(), 256);
-    }
-    if (typeof raw.summary === "string" && raw.summary.trim().length > 0) {
-      item.summary = truncateUtf8(raw.summary.trim(), 4096);
-    }
-    return item;
   }
-
-  if (raw.kind === "web") {
-    if (typeof raw.url !== "string" || !isValidHttpsReferenceUrl(raw.url)) return null;
-    const url = truncateUtf8(raw.url.trim(), 2048);
-    const label =
-      typeof raw.label === "string" && raw.label.trim().length > 0
-        ? truncateUtf8(raw.label.trim(), 128)
-        : shortWebUrlLabel(url);
-    return { token, kind: "web", url, label };
-  }
-
-  return null;
 }
 
 function isScopeDraftPopulated(entry: PersistedScopeDraft): boolean {
@@ -816,155 +668,121 @@ function estimateEntryRecordBytes(scopeKey: string, entry: PersistedScopeDraft):
   return utf8ByteLength(JSON.stringify(scopeKey)) + 1 + utf8ByteLength(JSON.stringify(entry)) + 1;
 }
 
+function collectNormalized<T>(
+  raw: unknown,
+  normalize: (item: unknown) => T | null,
+  maxItems?: number,
+  dedupKey?: (item: T) => string,
+): { items: T[]; hadInvalid: boolean } {
+  if (!Array.isArray(raw)) return { items: [], hadInvalid: true };
+  const items: T[] = [];
+  const seen = dedupKey ? new Set<string>() : null;
+  let hadInvalid = false;
+  for (const el of raw) {
+    const norm = normalize(el);
+    if (!norm) {
+      hadInvalid = true;
+      continue;
+    }
+    if (seen && dedupKey) {
+      const k = dedupKey(norm);
+      if (seen.has(k)) continue;
+      seen.add(k);
+    }
+    items.push(norm);
+  }
+  if (maxItems !== undefined && items.length > maxItems) {
+    items.splice(0, items.length - maxItems);
+  }
+  return { items, hadInvalid };
+}
+
 function capScopeDraftToBudget(
   scopeKey: string,
   entry: PersistedScopeDraft,
   budget: ResolvedBudget,
 ): PersistedScopeDraft | null {
   const next: PersistedScopeDraft = { updatedAt: entry.updatedAt };
-  if (entry.text && entry.text.trim().length > 0) {
-    const capped = truncateUtf8(entry.text, budget.maxTextBytes);
-    if (capped.trim().length > 0) {
-      next.text = capped;
-    }
-  }
-  if (entry.sideQuestionDraft && entry.sideQuestionDraft.trim().length > 0) {
-    const capped = truncateUtf8(entry.sideQuestionDraft, budget.maxTextBytes);
-    if (capped.trim().length > 0) {
-      next.sideQuestionDraft = capped;
-    }
-  }
+  const capText = (v?: string) => {
+    if (!v || !v.trim()) return undefined;
+    const capped = truncateUtf8(v, budget.maxTextBytes);
+    return capped.trim() ? capped : undefined;
+  };
+  const cappedText = capText(entry.text);
+  if (cappedText) next.text = cappedText;
+  const cappedSq = capText(entry.sideQuestionDraft);
+  if (cappedSq) next.sideQuestionDraft = cappedSq;
   if (entry.slashDirective && isComposerInlineDirective(entry.slashDirective)) {
     next.slashDirective = entry.slashDirective;
   }
-  if (entry.pastedAttachments && entry.pastedAttachments.length > 0) {
-    const validPastes: PersistedPastedAttachment[] = [];
-    for (const p of entry.pastedAttachments) {
-      const normalized = normalizePastedAttachment(p, budget.maxPasteBytes);
-      if (normalized) validPastes.push(normalized);
-    }
-    if (validPastes.length > budget.maxPastesPerScope) {
-      validPastes.splice(0, validPastes.length - budget.maxPastesPerScope);
-    }
-    if (validPastes.length > 0) {
-      next.pastedAttachments = validPastes;
-    }
+  if (entry.pastedAttachments?.length) {
+    const { items } = collectNormalized(
+      entry.pastedAttachments,
+      (p) => normalizePastedAttachment(p, budget.maxPasteBytes),
+      budget.maxPastesPerScope,
+    );
+    if (items.length) next.pastedAttachments = items;
   }
-  if (entry.diffQuotes && entry.diffQuotes.length > 0) {
-    const validQuotes: PersistedDiffQuote[] = [];
-    for (const q of entry.diffQuotes) {
-      const normalized = normalizeDiffQuote(q, budget.maxQuoteCodeBytes);
-      if (normalized) validQuotes.push(normalized);
-    }
-    if (validQuotes.length > budget.maxQuotesPerScope) {
-      validQuotes.splice(0, validQuotes.length - budget.maxQuotesPerScope);
-    }
-    if (validQuotes.length > 0) {
-      next.diffQuotes = validQuotes;
-    }
+  if (entry.diffQuotes?.length) {
+    const { items } = collectNormalized(
+      entry.diffQuotes,
+      (q) => normalizeDiffQuote(q, budget.maxQuoteCodeBytes),
+      budget.maxQuotesPerScope,
+    );
+    if (items.length) next.diffQuotes = items;
   }
-  if (entry.contextItems && entry.contextItems.length > 0) {
-    const validContexts: PersistedContextItem[] = [];
-    for (const ctx of entry.contextItems) {
-      const normalized = normalizeContextItem(ctx, budget.maxPasteBytes, budget.maxQuoteCodeBytes);
-      if (normalized) validContexts.push(normalized);
-    }
-    if (validContexts.length > MAX_CONTEXT_ITEMS_PER_SCOPE) {
-      validContexts.splice(0, validContexts.length - MAX_CONTEXT_ITEMS_PER_SCOPE);
-    }
-    if (validContexts.length > 0) {
-      next.contextItems = validContexts;
-    }
+  if (entry.contextItems?.length) {
+    const { items } = collectNormalized(
+      entry.contextItems,
+      (c) => normalizeContextItem(c, budget.maxPasteBytes, budget.maxQuoteCodeBytes),
+      MAX_CONTEXT_ITEMS_PER_SCOPE,
+    );
+    if (items.length) next.contextItems = items;
   }
-  if (entry.inlineMentions && entry.inlineMentions.length > 0) {
-    const validInline: PersistedInlineMention[] = [];
-    const seenTokens = new Set<string>();
-    for (const mention of entry.inlineMentions) {
-      const normalized = normalizeInlineMention(mention, budget.maxPasteBytes);
-      if (normalized && !seenTokens.has(normalized.token)) {
-        seenTokens.add(normalized.token);
-        validInline.push(normalized);
-      }
-    }
-    if (validInline.length > MAX_INLINE_MENTIONS_PER_SCOPE) {
-      validInline.splice(0, validInline.length - MAX_INLINE_MENTIONS_PER_SCOPE);
-    }
-    if (validInline.length > 0) {
-      next.inlineMentions = validInline;
-    }
+  if (entry.inlineMentions?.length) {
+    const { items } = collectNormalized(
+      entry.inlineMentions,
+      (m) => normalizeInlineMention(m, budget.maxPasteBytes),
+      MAX_INLINE_MENTIONS_PER_SCOPE,
+      (m) => m.token,
+    );
+    if (items.length) next.inlineMentions = items;
   }
 
-  if (!isScopeDraftPopulated(next)) {
-    return null;
-  }
+  if (!isScopeDraftPopulated(next)) return null;
+
+  const shedArray = <K extends "pastedAttachments" | "diffQuotes" | "contextItems" | "inlineMentions">(
+    field: K,
+    preferKind?: string,
+  ): boolean => {
+    const arr = next[field] as Array<{ kind?: string }> | undefined;
+    if (!arr?.length) return false;
+    const idx = preferKind ? arr.findIndex((x) => x.kind === preferKind) : -1;
+    if (idx >= 0) arr.splice(idx, 1);
+    else arr.shift();
+    if (arr.length === 0) delete next[field];
+    return true;
+  };
 
   while (true) {
     const currentBytes = estimateEntryRecordBytes(scopeKey, next);
-    if (currentBytes <= budget.maxEntryBytes) {
-      break;
-    }
-    if (next.pastedAttachments && next.pastedAttachments.length > 0) {
-      next.pastedAttachments.shift();
-      if (next.pastedAttachments.length === 0) {
-        delete next.pastedAttachments;
-      }
-      continue;
-    }
-    if (next.diffQuotes && next.diffQuotes.length > 0) {
-      next.diffQuotes.shift();
-      if (next.diffQuotes.length === 0) {
-        delete next.diffQuotes;
-      }
-      continue;
-    }
-    if (next.contextItems && next.contextItems.length > 0) {
-      // Shed heavy terminal_output contexts first before lightweight staged image/file refs
-      const heavyIdx = next.contextItems.findIndex((c) => c.kind === "terminal_output");
-      if (heavyIdx >= 0) {
-        next.contextItems.splice(heavyIdx, 1);
-      } else {
-        next.contextItems.shift();
-      }
-      if (next.contextItems.length === 0) {
-        delete next.contextItems;
-      }
-      continue;
-    }
-    if (next.inlineMentions && next.inlineMentions.length > 0) {
-      const heavyInlineIdx = next.inlineMentions.findIndex((m) => m.kind === "terminal_output");
-      if (heavyInlineIdx >= 0) {
-        next.inlineMentions.splice(heavyInlineIdx, 1);
-      } else {
-        next.inlineMentions.shift();
-      }
-      if (next.inlineMentions.length === 0) {
-        delete next.inlineMentions;
-      }
+    if (currentBytes <= budget.maxEntryBytes) break;
+    if (
+      shedArray("pastedAttachments") ||
+      shedArray("diffQuotes") ||
+      shedArray("contextItems", "terminal_output") ||
+      shedArray("inlineMentions", "terminal_output")
+    ) {
       continue;
     }
     const textBytes = next.text ? utf8ByteLength(next.text) : 0;
     const sqBytes = next.sideQuestionDraft ? utf8ByteLength(next.sideQuestionDraft) : 0;
-    if (textBytes === 0 && sqBytes === 0) {
-      return null;
-    }
+    if (textBytes === 0 && sqBytes === 0) return null;
     const excessBytes = currentBytes - budget.maxEntryBytes;
-    if (sqBytes >= textBytes && next.sideQuestionDraft) {
-      const target = Math.max(0, sqBytes - excessBytes);
-      const shortened = truncateUtf8(next.sideQuestionDraft, target);
-      if (shortened.trim().length === 0) {
-        delete next.sideQuestionDraft;
-      } else {
-        next.sideQuestionDraft = shortened;
-      }
-    } else if (next.text) {
-      const target = Math.max(0, textBytes - excessBytes);
-      const shortened = truncateUtf8(next.text, target);
-      if (shortened.trim().length === 0) {
-        delete next.text;
-      } else {
-        next.text = shortened;
-      }
-    }
+    const field = sqBytes >= textBytes && next.sideQuestionDraft ? "sideQuestionDraft" : "text";
+    const shortened = truncateUtf8(next[field]!, Math.max(0, (field === "text" ? textBytes : sqBytes) - excessBytes));
+    if (!shortened.trim()) delete next[field];
+    else next[field] = shortened;
   }
 
   return isScopeDraftPopulated(next) ? next : null;
@@ -1306,85 +1124,36 @@ export function parseAndValidatePersistedDrafts(
       }
     }
 
-    if (rawEntry.pastedAttachments !== undefined) {
-      if (Array.isArray(rawEntry.pastedAttachments)) {
-        const cleanPastes: PersistedPastedAttachment[] = [];
-        for (const item of rawEntry.pastedAttachments) {
-          const normalized = normalizePastedAttachment(item, budget.maxPasteBytes);
-          if (normalized) {
-            cleanPastes.push(normalized);
-          } else {
-            entryHadInvalidField = true;
-          }
-        }
-        if (cleanPastes.length > 0) {
-          candidate.pastedAttachments = cleanPastes;
-        }
-      } else {
-        entryHadInvalidField = true;
-      }
-    }
-
-    if (rawEntry.diffQuotes !== undefined) {
-      if (Array.isArray(rawEntry.diffQuotes)) {
-        const cleanQuotes: PersistedDiffQuote[] = [];
-        for (const item of rawEntry.diffQuotes) {
-          const normalized = normalizeDiffQuote(item, budget.maxQuoteCodeBytes);
-          if (normalized) {
-            cleanQuotes.push(normalized);
-          } else {
-            entryHadInvalidField = true;
-          }
-        }
-        if (cleanQuotes.length > 0) {
-          candidate.diffQuotes = cleanQuotes;
-        }
-      } else {
-        entryHadInvalidField = true;
-      }
-    }
-
-    if (rawEntry.contextItems !== undefined) {
-      if (Array.isArray(rawEntry.contextItems)) {
-        const cleanContexts: PersistedContextItem[] = [];
-        for (const item of rawEntry.contextItems) {
-          const normalized = normalizeContextItem(
-            item,
-            budget.maxPasteBytes,
-            budget.maxQuoteCodeBytes,
-          );
-          if (normalized) {
-            cleanContexts.push(normalized);
-          } else {
-            entryHadInvalidField = true;
-          }
-        }
-        if (cleanContexts.length > 0) {
-          candidate.contextItems = cleanContexts;
-        }
-      } else {
-        entryHadInvalidField = true;
-      }
-    }
-
-    if (rawEntry.inlineMentions !== undefined) {
-      if (Array.isArray(rawEntry.inlineMentions)) {
-        const cleanInline: PersistedInlineMention[] = [];
-        for (const item of rawEntry.inlineMentions) {
-          const normalized = normalizeInlineMention(item, budget.maxPasteBytes);
-          if (normalized) {
-            cleanInline.push(normalized);
-          } else {
-            entryHadInvalidField = true;
-          }
-        }
-        if (cleanInline.length > 0) {
-          candidate.inlineMentions = cleanInline;
-        }
-      } else {
-        entryHadInvalidField = true;
-      }
-    }
+    const parseSlice = <T>(
+      rawVal: unknown,
+      normalize: (item: unknown) => T | null,
+      assign: (items: T[]) => void,
+    ) => {
+      if (rawVal === undefined) return;
+      const { items, hadInvalid } = collectNormalized(rawVal, normalize);
+      if (hadInvalid) entryHadInvalidField = true;
+      if (items.length > 0) assign(items);
+    };
+    parseSlice(
+      rawEntry.pastedAttachments,
+      (item) => normalizePastedAttachment(item, budget.maxPasteBytes),
+      (items) => { candidate.pastedAttachments = items; },
+    );
+    parseSlice(
+      rawEntry.diffQuotes,
+      (item) => normalizeDiffQuote(item, budget.maxQuoteCodeBytes),
+      (items) => { candidate.diffQuotes = items; },
+    );
+    parseSlice(
+      rawEntry.contextItems,
+      (item) => normalizeContextItem(item, budget.maxPasteBytes, budget.maxQuoteCodeBytes),
+      (items) => { candidate.contextItems = items; },
+    );
+    parseSlice(
+      rawEntry.inlineMentions,
+      (item) => normalizeInlineMention(item, budget.maxPasteBytes),
+      (items) => { candidate.inlineMentions = items; },
+    );
 
     const capped = capScopeDraftToBudget(scopeKey, candidate, budget);
     if (!capped) {
@@ -1702,64 +1471,33 @@ export function mergeMissingDraftSlices(
 ): MergedDraftRecoveryResult | null {
   const recoveredScopes: string[] = [];
   const updatedAtByScope: Record<string, number> = {};
-  let composerDrafts: Record<string, string> | undefined;
-  let pastedAttachments: Record<string, PersistedPastedAttachment[]> | undefined;
-  let diffQuotes: Record<string, PersistedDiffQuote[]> | undefined;
-  let contextItems: Record<string, PersistedContextItem[]> | undefined;
-  let inlineMentions: Record<string, PersistedInlineMention[]> | undefined;
-  let slashDirectives: Record<string, ComposerInlineDirective | null> | undefined;
-  let sideQuestionDrafts: Record<string, string> | undefined;
+  const out: Partial<Record<keyof DraftStateSlices, Record<string, unknown>>> = {};
+  const sliceKeys: readonly (keyof DraftStateSlices)[] = [
+    "composerDrafts",
+    "pastedAttachments",
+    "diffQuotes",
+    "contextItems",
+    "inlineMentions",
+    "slashDirectives",
+    "sideQuestionDrafts",
+  ];
 
   for (const [scopeKey, ts] of Object.entries(fallback.updatedAtByScope)) {
-    if (!isValidScopeKey(scopeKey) || hasNonEmptyScopeDraft(current, scopeKey)) {
-      continue;
-    }
+    if (!isValidScopeKey(scopeKey) || hasNonEmptyScopeDraft(current, scopeKey)) continue;
     recoveredScopes.push(scopeKey);
     updatedAtByScope[scopeKey] = ts;
-
-    if (scopeKey in fallback.composerDrafts) {
-      composerDrafts ??= { ...current.composerDrafts };
-      composerDrafts[scopeKey] = fallback.composerDrafts[scopeKey];
-    }
-    if (scopeKey in fallback.pastedAttachments) {
-      pastedAttachments ??= { ...current.pastedAttachments };
-      pastedAttachments[scopeKey] = fallback.pastedAttachments[scopeKey];
-    }
-    if (scopeKey in fallback.diffQuotes) {
-      diffQuotes ??= { ...current.diffQuotes };
-      diffQuotes[scopeKey] = fallback.diffQuotes[scopeKey];
-    }
-    if (scopeKey in fallback.contextItems) {
-      contextItems ??= {
-        ...((current.contextItems ?? {}) as Record<string, PersistedContextItem[]>),
-      };
-      contextItems[scopeKey] = fallback.contextItems[scopeKey];
-    }
-    if (scopeKey in fallback.inlineMentions) {
-      inlineMentions ??= {
-        ...((current.inlineMentions ?? {}) as Record<string, PersistedInlineMention[]>),
-      };
-      inlineMentions[scopeKey] = fallback.inlineMentions[scopeKey];
-    }
-    if (scopeKey in fallback.slashDirectives) {
-      slashDirectives ??= { ...current.slashDirectives };
-      slashDirectives[scopeKey] = fallback.slashDirectives[scopeKey];
-    }
-    if (scopeKey in fallback.sideQuestionDrafts) {
-      sideQuestionDrafts ??= { ...current.sideQuestionDrafts };
-      sideQuestionDrafts[scopeKey] = fallback.sideQuestionDrafts[scopeKey];
+    for (const k of sliceKeys) {
+      const fbSlice = fallback[k] as Record<string, unknown>;
+      if (scopeKey in fbSlice) {
+        out[k] ??= { ...((current[k] ?? {}) as Record<string, unknown>) };
+        out[k]![scopeKey] = fbSlice[scopeKey];
+      }
     }
   }
 
   if (recoveredScopes.length === 0) return null;
   return {
-    ...(composerDrafts ? { composerDrafts } : {}),
-    ...(pastedAttachments ? { pastedAttachments } : {}),
-    ...(diffQuotes ? { diffQuotes } : {}),
-    ...(contextItems ? { contextItems } : {}),
-    ...(inlineMentions ? { inlineMentions } : {}),
-    ...(slashDirectives ? { slashDirectives } : {}),
-    ...(sideQuestionDrafts ? { sideQuestionDrafts } : {}),
+    ...(out as Partial<MergedDraftRecoveryResult>),
     updatedAtByScope,
     recoveredScopes,
   };

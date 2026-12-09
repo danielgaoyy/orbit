@@ -761,9 +761,7 @@ impl OrbitMobileCore {
         &self,
         host_id: String,
     ) -> Result<GuardianConfigSnapshotView, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.get_guardian_config_on_host(&host_id))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.get_guardian_config_on_host(&host_id))
     }
 
     pub fn update_guardian_config(
@@ -771,9 +769,7 @@ impl OrbitMobileCore {
         host_id: String,
         config: GuardianPolicyConfig,
     ) -> Result<GuardianConfigSnapshotView, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.update_guardian_config_on_host(&host_id, config))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.update_guardian_config_on_host(&host_id, config))
     }
 
     pub fn list_permission_rules(
@@ -781,12 +777,10 @@ impl OrbitMobileCore {
         host_id: String,
         project_cwd: Option<String>,
     ) -> Result<Vec<PermissionRuleRecord>, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .list_permission_rules_on_host(&host_id, project_cwd),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .list_permission_rules_on_host(&host_id, project_cwd),
+        )
     }
 
     pub fn upsert_permission_rule(
@@ -794,9 +788,7 @@ impl OrbitMobileCore {
         host_id: String,
         rule: UpsertPermissionRuleInput,
     ) -> Result<PermissionRuleRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.upsert_permission_rule_on_host(&host_id, rule))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.upsert_permission_rule_on_host(&host_id, rule))
     }
 
     pub fn delete_permission_rule(
@@ -804,9 +796,7 @@ impl OrbitMobileCore {
         host_id: String,
         rule_id: String,
     ) -> Result<bool, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.delete_permission_rule_on_host(&host_id, rule_id))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.delete_permission_rule_on_host(&host_id, rule_id))
     }
 
     pub fn resolve_permissions_batch(
@@ -815,13 +805,11 @@ impl OrbitMobileCore {
         items: Vec<FfiPermissionRequestId>,
         decision: String,
     ) -> Result<ResolvePermissionsBatchResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.resolve_permissions_batch_on_host(
-                &host_id,
-                items.into_iter().map(Into::into).collect(),
-                decision,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.resolve_permissions_batch_on_host(
+            &host_id,
+            crate::conversions::ffi_vec(items),
+            decision,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -835,18 +823,16 @@ impl OrbitMobileCore {
         feedback: Option<String>,
         target_mode: Option<SessionMode>,
     ) -> Result<(), FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.resolve_plan_approval_on_host(
-                &host_id,
-                &agent_id,
-                &permission_request_id,
-                action,
-                edited_plan_markdown,
-                feedback,
-                target_mode,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })?;
-        Ok(())
+        self.rpc_raw(self.inner.resolve_plan_approval_on_host(
+            &host_id,
+            &agent_id,
+            &permission_request_id,
+            action,
+            edited_plan_markdown,
+            feedback,
+            target_mode,
+        ))
+        .map(|_| ())
     }
 
     pub fn git_commit(
@@ -856,12 +842,10 @@ impl OrbitMobileCore {
         message: String,
         amend: bool,
     ) -> Result<GitCommitResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .git_commit_on_host(&host_id, &cwd, message, amend),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_commit_on_host(&host_id, &cwd, message, amend),
+        )
     }
 
     pub fn git_generate_commit_message(
@@ -869,12 +853,10 @@ impl OrbitMobileCore {
         host_id: String,
         cwd: String,
     ) -> Result<GitGeneratedCommitMessage, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .git_generate_commit_message_on_host(&host_id, &cwd),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_generate_commit_message_on_host(&host_id, &cwd),
+        )
     }
 
     pub fn git_stash_list(
@@ -882,9 +864,7 @@ impl OrbitMobileCore {
         host_id: String,
         cwd: String,
     ) -> Result<GitStashListResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_stash_list_on_host(&host_id, &cwd))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.git_stash_list_on_host(&host_id, &cwd))
     }
 
     pub fn git_stash_apply(
@@ -894,14 +874,10 @@ impl OrbitMobileCore {
         stash_ref: String,
         expected_oid: Option<String>,
     ) -> Result<GitStashMutationResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_stash_apply_on_host(
-                &host_id,
-                &cwd,
-                stash_ref,
-                expected_oid,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_stash_apply_on_host(&host_id, &cwd, stash_ref, expected_oid),
+        )
     }
 
     pub fn git_stash_drop(
@@ -911,14 +887,10 @@ impl OrbitMobileCore {
         stash_ref: String,
         expected_oid: Option<String>,
     ) -> Result<GitStashMutationResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_stash_drop_on_host(
-                &host_id,
-                &cwd,
-                stash_ref,
-                expected_oid,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_stash_drop_on_host(&host_id, &cwd, stash_ref, expected_oid),
+        )
     }
 
     pub fn git_stash_pop(
@@ -928,14 +900,10 @@ impl OrbitMobileCore {
         stash_ref: String,
         expected_oid: Option<String>,
     ) -> Result<GitStashMutationResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_stash_pop_on_host(
-                &host_id,
-                &cwd,
-                stash_ref,
-                expected_oid,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_stash_pop_on_host(&host_id, &cwd, stash_ref, expected_oid),
+        )
     }
 
     pub fn git_create_pr(
@@ -947,12 +915,10 @@ impl OrbitMobileCore {
         base: Option<String>,
         draft: bool,
     ) -> Result<GitCreatePrResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .git_create_pr_on_host(&host_id, &cwd, title, body, base, draft),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_create_pr_on_host(&host_id, &cwd, title, body, base, draft),
+        )
     }
 
     pub fn git_pr_status(
@@ -960,9 +926,7 @@ impl OrbitMobileCore {
         host_id: String,
         cwd: String,
     ) -> Result<GitPrStatus, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_pr_status_on_host(&host_id, &cwd))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.git_pr_status_on_host(&host_id, &cwd))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -976,17 +940,15 @@ impl OrbitMobileCore {
         auto_stage: bool,
         expected_sha256: Option<String>,
     ) -> Result<GitResolveConflictResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_resolve_conflict_on_host(
-                &host_id,
-                &cwd,
-                path,
-                block_index,
-                resolution,
-                auto_stage,
-                expected_sha256,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.git_resolve_conflict_on_host(
+            &host_id,
+            &cwd,
+            path,
+            block_index,
+            resolution,
+            auto_stage,
+            expected_sha256,
+        ))
     }
 
     pub fn git_rebase_status(
@@ -994,9 +956,7 @@ impl OrbitMobileCore {
         host_id: String,
         cwd: String,
     ) -> Result<GitRebaseStatus, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_rebase_status_on_host(&host_id, &cwd))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.git_rebase_status_on_host(&host_id, &cwd))
     }
 
     pub fn git_rebase_start(
@@ -1005,12 +965,10 @@ impl OrbitMobileCore {
         cwd: String,
         onto_ref: String,
     ) -> Result<GitRebaseActionResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .git_rebase_start_on_host(&host_id, &cwd, onto_ref),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_rebase_start_on_host(&host_id, &cwd, onto_ref),
+        )
     }
 
     pub fn git_rebase_continue(
@@ -1018,9 +976,7 @@ impl OrbitMobileCore {
         host_id: String,
         cwd: String,
     ) -> Result<GitRebaseActionResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_rebase_continue_on_host(&host_id, &cwd))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.git_rebase_continue_on_host(&host_id, &cwd))
     }
 
     pub fn git_rebase_abort(
@@ -1028,9 +984,7 @@ impl OrbitMobileCore {
         host_id: String,
         cwd: String,
     ) -> Result<GitRebaseActionResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_rebase_abort_on_host(&host_id, &cwd))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.git_rebase_abort_on_host(&host_id, &cwd))
     }
 
     pub fn git_rebase_skip(
@@ -1039,12 +993,10 @@ impl OrbitMobileCore {
         cwd: String,
         expected_step: Option<u32>,
     ) -> Result<GitRebaseActionResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .git_rebase_skip_on_host(&host_id, &cwd, expected_step),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_rebase_skip_on_host(&host_id, &cwd, expected_step),
+        )
     }
 
     pub fn update_push_preferences(
@@ -1052,10 +1004,7 @@ impl OrbitMobileCore {
         host_id: String,
         req: UpdatePushPreferencesRequest,
     ) -> Result<FfiPushDevicesSnapshot, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.update_push_preferences_on_host(&host_id, req))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.update_push_preferences_on_host(&host_id, req))
     }
 
     pub fn test_push_notification(
@@ -1063,12 +1012,10 @@ impl OrbitMobileCore {
         host_id: String,
         device_id: Option<String>,
     ) -> Result<PushTestResultView, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .test_push_notification_on_host(&host_id, device_id),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .test_push_notification_on_host(&host_id, device_id),
+        )
     }
 
     pub fn git_stage_paths(
@@ -1078,12 +1025,10 @@ impl OrbitMobileCore {
         paths: Vec<String>,
         all: bool,
     ) -> Result<GitMutationOutcome, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .git_stage_files_on_host(&host_id, &cwd, paths, all),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_stage_files_on_host(&host_id, &cwd, paths, all),
+        )
     }
 
     pub fn git_unstage_paths(
@@ -1093,12 +1038,10 @@ impl OrbitMobileCore {
         paths: Vec<String>,
         all: bool,
     ) -> Result<GitMutationOutcome, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .git_unstage_files_on_host(&host_id, &cwd, paths, all),
-            )
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_unstage_files_on_host(&host_id, &cwd, paths, all),
+        )
     }
 
     pub fn git_stash_save(
@@ -1108,14 +1051,10 @@ impl OrbitMobileCore {
         message: Option<String>,
         include_untracked: bool,
     ) -> Result<GitStashMutationResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_stash_push_on_host(
-                &host_id,
-                &cwd,
-                message,
-                include_untracked,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .git_stash_push_on_host(&host_id, &cwd, message, include_untracked),
+        )
     }
 
     pub fn git_conflicts(
@@ -1123,26 +1062,18 @@ impl OrbitMobileCore {
         host_id: String,
         cwd: String,
     ) -> Result<GitConflictListResult, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.git_list_conflicts_on_host(&host_id, &cwd))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.git_list_conflicts_on_host(&host_id, &cwd))
     }
 
     pub fn start_goal(&self, req: StartGoalRunRequest) -> Result<FfiGoalRunRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.start_goal_run_on_host(req))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.start_goal_run_on_host(req))
     }
 
     pub fn create_monitor(
         &self,
         req: StartMonitorWatchRequest,
     ) -> Result<FfiMonitorWatchRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.start_monitor_watch_on_host(req))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.start_monitor_watch_on_host(req))
     }
 
     pub fn create_timer(
@@ -1153,16 +1084,13 @@ impl OrbitMobileCore {
         prompt: String,
         condition: TimerCondition,
     ) -> Result<FfiConditionalTimerRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.create_conditional_timer_on_host(
-                &host_id,
-                &agent_id,
-                duration_seconds,
-                prompt,
-                condition,
-            ))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.create_conditional_timer_on_host(
+            &host_id,
+            &agent_id,
+            duration_seconds,
+            prompt,
+            condition,
+        ))
     }
 
     pub fn cancel_timer(
@@ -1170,32 +1098,24 @@ impl OrbitMobileCore {
         host_id: String,
         timer_id: String,
     ) -> Result<FfiConditionalTimerRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(
-                self.inner
-                    .cancel_conditional_timer_on_host(&host_id, &timer_id),
-            )
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .cancel_conditional_timer_on_host(&host_id, &timer_id),
+        )
     }
 
     pub fn start_workflow(
         &self,
         req: StartDagWorkflowRequest,
     ) -> Result<FfiWorkflowRunRecord, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.start_dag_workflow_on_host(req))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.start_dag_workflow_on_host(req))
     }
 
     pub fn get_router_config(
         &self,
         host_id: String,
     ) -> Result<RouterStatusSnapshot, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.get_personal_router_status_on_host(&host_id))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.get_personal_router_status_on_host(&host_id))
     }
 
     pub fn update_router_config(
@@ -1205,14 +1125,12 @@ impl OrbitMobileCore {
         external_webhook_secret: Option<String>,
         activate: bool,
     ) -> Result<RouterStatusSnapshot, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.configure_personal_router_on_host(
-                &host_id,
-                config,
-                external_webhook_secret,
-                activate,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.configure_personal_router_on_host(
+            &host_id,
+            config,
+            external_webhook_secret,
+            activate,
+        ))
     }
 
     pub fn update_mesh_peer(
@@ -1225,14 +1143,12 @@ impl OrbitMobileCore {
         let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
         let registration_id =
             harmony_parity::normalize_required_id(&registration_id, "registration_id")?;
-        self.inner
-            .run_mobile_rpc(self.inner.update_connected_host_confirmed(
-                &host_id,
-                &registration_id,
-                label,
-                enabled,
-            ))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.update_connected_host_confirmed(
+            &host_id,
+            &registration_id,
+            label,
+            enabled,
+        ))
     }
 
     pub fn search_messages_remote(
@@ -1245,9 +1161,7 @@ impl OrbitMobileCore {
     pub fn discover_fleet_router_hosts(
         &self,
     ) -> Result<Vec<RouterHostCapabilities>, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.discover_fleet_router_hosts())
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.discover_fleet_router_hosts())
     }
 
     pub fn get_fleet_mesh_snapshot(
@@ -1255,7 +1169,7 @@ impl OrbitMobileCore {
     ) -> Result<HashMap<String, Vec<ConnectedHostSummary>>, FfiOrbitError> {
         self.inner
             .get_fleet_mesh_snapshot()
-            .map_err(|detail| FfiOrbitError::Core { detail })
+            .map_err(crate::conversions::ffi_err)
     }
 
     pub fn get_session_usage(
@@ -1263,9 +1177,7 @@ impl OrbitMobileCore {
         host_id: String,
         agent_id: String,
     ) -> Result<SessionUsage, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.get_session_usage(&host_id, &agent_id))
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(self.inner.get_session_usage(&host_id, &agent_id))
     }
 
     pub fn register_live_activity_token(
@@ -1274,13 +1186,9 @@ impl OrbitMobileCore {
         device_id: String,
         live_activity_token: Option<String>,
     ) -> Result<FfiPushDevicesSnapshot, FfiOrbitError> {
-        self.inner
-            .run_mobile_rpc(self.inner.register_live_activity_token(
-                &host_id,
-                device_id,
-                live_activity_token,
-            ))
-            .map(Into::into)
-            .map_err(|detail| FfiOrbitError::Core { detail })
+        self.rpc(
+            self.inner
+                .register_live_activity_token(&host_id, device_id, live_activity_token),
+        )
     }
 }

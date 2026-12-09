@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "@xterm/xterm/css/xterm.css";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -1135,11 +1134,15 @@ html:not(.orbit-mac).dark .orbit-native-scroll {
   }
 }
 
-/* Atomic Light <-> Dark theme switch guard (prevents cross-component transition tearing) */
-html.orbit-theme-switching *,
-html.orbit-theme-switching *::before,
-html.orbit-theme-switching *::after {
-  transition: none !important;
+/* Atomic Light <-> Dark theme switch guard: zero-cost root custom-property override
+ * (avoids universal `*` selector invalidation and synchronous full-document layout flush). */
+html.orbit-theme-switching {
+  --dur-fast: 0ms;
+  --dur-ui: 0ms;
+  --dur-overlay: 0ms;
+  --dur-panel: 0ms;
+  --dur-exit: 0ms;
+  --default-transition-duration: 0ms;
 }
 
 /* Pause infinite ambient animations when the desktop window is hidden/minimized to save CPU/GPU. */
@@ -1178,25 +1181,26 @@ html.orbit-linux .animate-spin {
  * Base UI Menu/Popover triggers inject visually-hidden `<span data-base-ui-focus-guard>` siblings
  * around the trigger while open. That makes the trigger no longer `:last-child`, causing Tailwind v4's
  * `:where(.space-y-* > :not(:last-child))` and `divide-*` utilities to suddenly add margin/border
- * and jump layout height on click. Reset those zero-specificity rules when followed by a trailing guard.
+ * and jump layout height on click. Tagged on demand by `useFocusGuardSiblingFix` in `overlays.tsx`
+ * ONLY while a popup is mounted, avoiding global `:has()` DOM ancestor scans during scroll.
  */
 @layer utilities {
-  :where([class*="space-y-"] > :has(+ [data-base-ui-focus-guard]:last-child)) {
+  :where([data-orbit-focus-guard-prev~="space-y"]) {
     margin-block-start: 0;
     margin-block-end: 0;
   }
 
-  :where([class*="space-x-"] > :has(+ [data-base-ui-focus-guard]:last-child)) {
+  :where([data-orbit-focus-guard-prev~="space-x"]) {
     margin-inline-start: 0;
     margin-inline-end: 0;
   }
 
-  :where([class*="divide-y"] > :has(+ [data-base-ui-focus-guard]:last-child)) {
+  :where([data-orbit-focus-guard-prev~="divide-y"]) {
     border-top-width: 0;
     border-bottom-width: 0;
   }
 
-  :where([class*="divide-x"] > :has(+ [data-base-ui-focus-guard]:last-child)) {
+  :where([data-orbit-focus-guard-prev~="divide-x"]) {
     border-inline-start-width: 0;
     border-inline-end-width: 0;
   }

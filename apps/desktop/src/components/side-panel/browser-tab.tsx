@@ -21,17 +21,24 @@ import {
   Tablet,
   X,
 } from "lucide-react";
+import {
+  SidePanelEmptyState,
+  SidePanelHeader,
+  SidePanelIconBtn,
+  SidePanelSegmented,
+} from "@/components/side-panel/side-panel-primitives";
 import { ShortcutKbd } from "@/components/ui/kbd";
 import { Select } from "@/components/ui/select";
 import { useI18n } from "@/lib/i18n";
 import {
+  type BrowserActionRequest,
   type PickedElementBox,
   type RemotePreviewTunnelView,
   type WorkspaceScriptInfo,
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+import { cn, formatAuditTime } from "@/lib/utils";
 
 type ViewportPreset = "fluid" | "desktop" | "tablet" | "mobile";
 type BrowserPanelMode = "preview" | "cdp";
@@ -165,18 +172,6 @@ function isLocalUrl(url: string): boolean {
     );
   } catch {
     return false;
-  }
-}
-
-function formatAuditTime(ms: number): string {
-  try {
-    return new Date(ms).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  } catch {
-    return "";
   }
 }
 
@@ -422,6 +417,17 @@ export const BrowserTab = memo(function BrowserTab({
   const resolvedWorkspaceRoot =
     selectedWorkspaceCwd && selectedWorkspaceCwd !== "~" ? selectedWorkspaceCwd : null;
 
+  const runCdpActionAndCapture = async (action: BrowserActionRequest) => {
+    if (!selectedHostId || !activeCdpSession) return;
+    const res = await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, action);
+    if (res) {
+      await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
+        kind: "screenshot",
+        full_page: false,
+      });
+    }
+  };
+
   const runCdpNavigateAndCapture = async (url: string) => {
     if (!selectedHostId) return;
     if (!activeCdpSession) {
@@ -433,17 +439,7 @@ export const BrowserTab = memo(function BrowserTab({
       });
       return;
     }
-    const navRes = await orbitActions.executeBrowserAction(
-      selectedHostId,
-      activeCdpSession.session_id,
-      { kind: "navigate", url },
-    );
-    if (navRes) {
-      await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
-        kind: "screenshot",
-        full_page: false,
-      });
-    }
+    await runCdpActionAndCapture({ kind: "navigate", url });
   };
 
   const navigateTo = (rawUrl: string) => {
@@ -474,57 +470,30 @@ export const BrowserTab = memo(function BrowserTab({
   const canForward = !isCdpMode && navState.idx >= 0 && navState.idx < navState.entries.length - 1;
   const canReload = isCdpMode ? Boolean(activeCdpSession && !cdpBusy) : Boolean(activeUrl);
 
-  const goBack = () => {
-    if (isCdpMode) {
-      if (!selectedHostId || !activeCdpSession || cdpBusy) return;
-      void (async () => {
-        const res = await orbitActions.executeBrowserAction(
-          selectedHostId,
-          activeCdpSession.session_id,
-          { kind: "back" },
-        );
-        if (res) {
-          await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
-            kind: "screenshot",
-            full_page: false,
-          });
-        }
-      })();
-      return;
-    }
-    if (!canBack) return;
-    const nextIdx = navState.idx - 1;
+  const stepPreviewHistory = (delta: -1 | 1) => {
+    const nextIdx = navState.idx + delta;
+    if (nextIdx < 0 || nextIdx >= navState.entries.length) return;
     const nextUrl = navState.entries[nextIdx];
     setNavState((prev) => ({ ...prev, idx: nextIdx }));
     setPreviewAddressInput(nextUrl);
     orbitActions.updateBrowserTabUrl(tab.id, nextUrl);
   };
 
+  const goBack = () => {
+    if (isCdpMode) {
+      if (!cdpBusy) void runCdpActionAndCapture({ kind: "back" });
+      return;
+    }
+    if (canBack) stepPreviewHistory(-1);
+  };
+
   const goForward = () => {
-    if (!canForward) return;
-    const nextIdx = navState.idx + 1;
-    const nextUrl = navState.entries[nextIdx];
-    setNavState((prev) => ({ ...prev, idx: nextIdx }));
-    setPreviewAddressInput(nextUrl);
-    orbitActions.updateBrowserTabUrl(tab.id, nextUrl);
+    if (canForward) stepPreviewHistory(1);
   };
 
   const reload = () => {
     if (isCdpMode) {
-      if (!selectedHostId || !activeCdpSession || cdpBusy) return;
-      void (async () => {
-        const res = await orbitActions.executeBrowserAction(
-          selectedHostId,
-          activeCdpSession.session_id,
-          { kind: "reload" },
-        );
-        if (res) {
-          await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
-            kind: "screenshot",
-            full_page: false,
-          });
-        }
-      })();
+      if (!cdpBusy) void runCdpActionAndCapture({ kind: "reload" });
       return;
     }
     if (!activeUrl) return;
@@ -535,13 +504,8 @@ export const BrowserTab = memo(function BrowserTab({
   const captureCdpScreenshot = () => {
     if (!selectedHostId || !activeCdpSession || cdpBusy) return;
     void (async () => {
-      await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
-        kind: "snapshot",
-      });
-      await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
-        kind: "screenshot",
-        full_page: false,
-      });
+      await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, { kind: "snapshot" });
+      await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, { kind: "screenshot", full_page: false });
     })();
   };
 
@@ -615,37 +579,19 @@ export const BrowserTab = memo(function BrowserTab({
       return;
     }
 
-    void (async () => {
-      const clickRes = await orbitActions.executeBrowserAction(
-        selectedHostId,
-        activeCdpSession.session_id,
-        { kind: "click", x, y },
-      );
-      if (clickRes) {
-        await orbitActions.executeBrowserAction(selectedHostId, activeCdpSession.session_id, {
-          kind: "screenshot",
-          full_page: false,
-        });
-      }
-    })();
+    void runCdpActionAndCapture({ kind: "click", x, y });
   };
 
   const openPopout = () => {
-    const target = isCdpMode
-      ? sanitizeHttpUrl(activeCdpSession?.url ?? "")
-      : resolvedPreviewUrl;
-    if (!target) return;
-    void orbitIpc.openBrowserPopoutWindow(target, target).catch((err) => {
+    if (!effectiveExternalUrl) return;
+    void orbitIpc.openBrowserPopoutWindow(effectiveExternalUrl, effectiveExternalUrl).catch((err) => {
       orbitActions.showToast(String(err));
     });
   };
 
   const openExternal = () => {
-    const target = isCdpMode
-      ? sanitizeHttpUrl(activeCdpSession?.url ?? "")
-      : resolvedPreviewUrl;
-    if (!target) return;
-    void orbitIpc.openExternalBrowserUrl(target).catch((err) => {
+    if (!effectiveExternalUrl) return;
+    void orbitIpc.openExternalBrowserUrl(effectiveExternalUrl).catch((err) => {
       orbitActions.showToast(String(err));
     });
   };
@@ -701,42 +647,19 @@ export const BrowserTab = memo(function BrowserTab({
       }}
     >
       {/* Slim Browser Navigation Toolbar */}
-      <div className="border-border bg-sidebar flex h-[38px] shrink-0 items-center gap-1.5 border-b px-2.5">
+      <SidePanelHeader height={38} className="bg-sidebar gap-1.5 px-2.5">
         <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            title="Back"
-            disabled={!canBack}
-            onClick={goBack}
-            className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35"
-          >
-            <ArrowLeft className="h-[13.5px] w-[13.5px]" />
-          </button>
+          <SidePanelIconBtn title="Back" disabled={!canBack} onClick={goBack}>
+            <ArrowLeft className="size-[13.5px]" />
+          </SidePanelIconBtn>
           {!isCdpMode && (
-            <button
-              type="button"
-              title="Forward"
-              disabled={!canForward}
-              onClick={goForward}
-              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35"
-            >
-              <ArrowRight className="h-[13.5px] w-[13.5px]" />
-            </button>
+            <SidePanelIconBtn title="Forward" disabled={!canForward} onClick={goForward}>
+              <ArrowRight className="size-[13.5px]" />
+            </SidePanelIconBtn>
           )}
-          <button
-            type="button"
-            title="Reload"
-            disabled={!canReload}
-            onClick={reload}
-            className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35"
-          >
-            <RotateCw
-              className={cn(
-                "h-[13px] w-[13px]",
-                (isCdpMode ? cdpBusy : isLoading) && "animate-spin",
-              )}
-            />
-          </button>
+          <SidePanelIconBtn title="Reload" disabled={!canReload} onClick={reload}>
+            <RotateCw className={cn("size-[13px]", (isCdpMode ? cdpBusy : isLoading) && "animate-spin")} />
+          </SidePanelIconBtn>
         </div>
 
         <form
@@ -746,153 +669,94 @@ export const BrowserTab = memo(function BrowserTab({
           }}
           className="border-border bg-canvas focus-within:border-foreground/20 flex h-[26px] min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 transition-colors"
         >
-          <Globe className="text-muted-foreground h-[12.5px] w-[12.5px] shrink-0 opacity-75" />
+          <Globe className="text-muted-foreground size-[12.5px] shrink-0 opacity-75" />
           <input
             ref={addressInputRef}
             type="text"
             value={isCdpMode ? cdpAddressInput : previewAddressInput}
             onChange={(e) =>
-              isCdpMode
-                ? setCdpAddressInput(e.target.value)
-                : setPreviewAddressInput(e.target.value)
+              isCdpMode ? setCdpAddressInput(e.target.value) : setPreviewAddressInput(e.target.value)
             }
             placeholder={
-              isCdpMode
-                ? t("sidePanel.addressPlaceholderCdp")
-                : t("sidePanel.addressPlaceholderPreview")
+              isCdpMode ? t("sidePanel.addressPlaceholderCdp") : t("sidePanel.addressPlaceholderPreview")
             }
             className="text-foreground placeholder:text-muted-foreground min-w-0 flex-1 bg-transparent font-mono text-[11.5px] outline-none"
           />
         </form>
 
         {/* Preview vs Live CDP Mode Switch */}
-        <div className="bg-muted inline-flex h-[26px] shrink-0 items-center rounded-lg p-0.5 text-[11px]">
-          <button
-            type="button"
-            onClick={() => setMode("preview")}
-            className={cn(
-              "inline-flex h-[22px] cursor-pointer items-center rounded-md px-2 font-medium transition-colors",
-              !isCdpMode
-                ? "bg-background text-foreground shadow-2xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {t("sidePanel.preview")}
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode("cdp")}
-            className={cn(
-              "inline-flex h-[22px] cursor-pointer items-center gap-1.5 rounded-md px-2 font-medium transition-colors",
-              isCdpMode
-                ? "bg-background text-foreground shadow-2xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {hasCdpSessions && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
-            <span>{t("sidePanel.cdp")}</span>
-          </button>
-        </div>
+        <SidePanelSegmented
+          value={mode}
+          onChange={setMode}
+          className="text-[11px]"
+          options={[
+            { value: "preview", label: t("sidePanel.preview") },
+            {
+              value: "cdp",
+              icon: hasCdpSessions ? <span className="size-1.5 rounded-full bg-emerald-500" /> : undefined,
+              label: t("sidePanel.cdp"),
+            },
+          ]}
+        />
 
         {/* Preview Viewport Presets or CDP Capture/Close Actions */}
         {!isCdpMode ? (
-          <div className="bg-muted hidden h-[26px] shrink-0 items-center rounded-lg p-0.5 sm:inline-flex">
-            {(
-              [
-                { id: "fluid", icon: Maximize2, label: t("sidePanel.fluidWidth") },
-                { id: "desktop", icon: Monitor, label: t("sidePanel.desktopViewport") },
-                { id: "tablet", icon: Tablet, label: t("sidePanel.tabletViewport") },
-                { id: "mobile", icon: Smartphone, label: t("sidePanel.mobileViewport") },
-              ] as const
-            ).map((preset) => {
-              const Icon = preset.icon;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  title={preset.label}
-                  onClick={() => setViewportPreset(preset.id)}
-                  className={cn(
-                    "inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md transition-colors",
-                    viewportPreset === preset.id
-                      ? "bg-background text-foreground shadow-2xs"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  <Icon className="h-[12px] w-[12px]" />
-                </button>
-              );
-            })}
-          </div>
+          <SidePanelSegmented
+            value={viewportPreset}
+            onChange={setViewportPreset}
+            className="hidden sm:inline-flex"
+            options={[
+              { value: "fluid", title: t("sidePanel.fluidWidth"), icon: <Maximize2 className="size-[12px]" /> },
+              { value: "desktop", title: t("sidePanel.desktopViewport"), icon: <Monitor className="size-[12px]" /> },
+              { value: "tablet", title: t("sidePanel.tabletViewport"), icon: <Tablet className="size-[12px]" /> },
+              { value: "mobile", title: t("sidePanel.mobileViewport"), icon: <Smartphone className="size-[12px]" /> },
+            ]}
+          />
         ) : (
           <div className="flex shrink-0 items-center gap-0.5">
-            <button
-              type="button"
+            <SidePanelIconBtn
               title={t("sidePanel.pickElement")}
               aria-label={t("sidePanel.pickElement")}
               aria-pressed={pickElementMode}
               disabled={!activeCdpSession || cdpBusy || isReadOnlyOverlay}
               onClick={() => setPickElementMode((v) => !v)}
-              className={cn(
-                "inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35",
-                pickElementMode
-                  ? "bg-foreground text-background"
-                  : "text-muted-foreground hover:text-foreground hover:bg-accent",
-              )}
+              className={pickElementMode ? "bg-foreground text-background hover:bg-foreground hover:text-background" : undefined}
             >
-              <Crosshair className="h-[13px] w-[13px]" />
-            </button>
-            <button
-              type="button"
+              <Crosshair className="size-[13px]" />
+            </SidePanelIconBtn>
+            <SidePanelIconBtn
               title={t("sidePanel.refreshSnapshot")}
               disabled={!activeCdpSession || cdpBusy}
               onClick={captureCdpScreenshot}
-              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35"
             >
-              <Camera className="h-[13px] w-[13px]" />
-            </button>
-            <button
-              type="button"
+              <Camera className="size-[13px]" />
+            </SidePanelIconBtn>
+            <SidePanelIconBtn
+              danger
               title={t("sidePanel.closeCdpSession")}
               disabled={!activeCdpSession || cdpBusy || !selectedHostId}
               onClick={() => {
                 setPickElementMode(false);
                 if (selectedHostId && activeCdpSession) {
-                  void orbitActions.closeBrowserSession(
-                    selectedHostId,
-                    activeCdpSession.session_id,
-                  );
+                  void orbitActions.closeBrowserSession(selectedHostId, activeCdpSession.session_id);
                 }
               }}
-              className="text-muted-foreground hover:text-destructive hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35"
             >
-              <X className="h-[13.5px] w-[13.5px]" />
-            </button>
+              <X className="size-[13.5px]" />
+            </SidePanelIconBtn>
           </div>
         )}
 
         {/* Native Popout Window & External Browser */}
         <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            title={t("sidePanel.openNativeWindow")}
-            disabled={!effectiveExternalUrl}
-            onClick={openPopout}
-            className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35"
-          >
-            <AppWindow className="h-[13.5px] w-[13.5px]" />
-          </button>
-          <button
-            type="button"
-            title={t("sidePanel.openSystemBrowser")}
-            disabled={!effectiveExternalUrl}
-            onClick={openExternal}
-            className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors disabled:cursor-default disabled:opacity-35"
-          >
-            <ExternalLink className="h-[13px] w-[13px]" />
-          </button>
+          <SidePanelIconBtn title={t("sidePanel.openNativeWindow")} disabled={!effectiveExternalUrl} onClick={openPopout}>
+            <AppWindow className="size-[13.5px]" />
+          </SidePanelIconBtn>
+          <SidePanelIconBtn title={t("sidePanel.openSystemBrowser")} disabled={!effectiveExternalUrl} onClick={openExternal}>
+            <ExternalLink className="size-[13px]" />
+          </SidePanelIconBtn>
         </div>
-      </div>
+      </SidePanelHeader>
 
       {/* Live CDP Status & Audit Strip */}
       {isCdpMode && activeCdpSession && (
@@ -1030,66 +894,65 @@ export const BrowserTab = memo(function BrowserTab({
       <div ref={stageRef} className="bg-canvas relative flex min-h-0 flex-1 flex-col overflow-auto">
         {isCdpMode ? (
           !activeCdpSession ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 py-10 text-center">
-              <div className="bg-muted text-muted-foreground inline-flex h-10 w-10 items-center justify-center rounded-xl">
-                <Monitor className="h-5 w-5 stroke-[1.6]" />
-              </div>
-              <div className="space-y-1">
-                <div className="text-foreground text-[13.5px] font-medium">
-                  Live CDP Browser Session
+            <SidePanelEmptyState
+              className="gap-4"
+              icon={
+                <div className="bg-muted text-muted-foreground inline-flex size-10 items-center justify-center rounded-xl">
+                  <Monitor className="size-5 stroke-[1.6]" />
                 </div>
-                <div className="text-muted-foreground max-w-xs text-[12px] leading-relaxed">
-                  Launch an isolated Chromium session with URL, SSRF, and sensitive-input guards.
-                </div>
-              </div>
-
-              <div className="flex flex-col items-center gap-2">
-                <button
-                  type="button"
-                  disabled={!selectedHostId || cdpBusy}
-                  onClick={() => {
-                    if (!selectedHostId) return;
-                    const normalized = normalizeAddressInput(cdpAddressInput || activeUrl);
-                    void orbitActions.createBrowserSession({
-                      hostId: selectedHostId,
-                      agentId: selectedAgentId ?? null,
-                      initialUrl: normalized || null,
-                      workspaceRoot: resolvedWorkspaceRoot,
-                    });
-                  }}
-                  className="bg-foreground text-background hover:opacity-90 inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition-opacity disabled:cursor-default disabled:opacity-45"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  <span>{cdpBusy ? "Starting…" : "Start CDP Session"}</span>
-                </button>
-                <div className="text-muted-foreground font-mono text-[10.5px]">
-                  {hostBrowser?.chromeBinary
-                    ? `Binary: ${hostBrowser.chromeBinary.split(/[\\/]/).pop()}`
-                    : hostBrowser?.status === "ready"
-                      ? "No Chrome/Chromium binary detected on host"
-                      : ""}
-                </div>
-              </div>
-
-              {suggestedUrls.length > 0 && (
-                <div className="flex max-w-sm flex-wrap items-center justify-center gap-1.5">
-                  {suggestedUrls.map((url) => (
+              }
+              title="Live CDP Browser Session"
+              description="Launch an isolated Chromium session with URL, SSRF, and sensitive-input guards."
+              action={
+                <>
+                  <div className="flex flex-col items-center gap-2">
                     <button
-                      key={url}
                       type="button"
                       disabled={!selectedHostId || cdpBusy}
                       onClick={() => {
-                        setCdpAddressInput(url);
-                        void runCdpNavigateAndCapture(url);
+                        if (!selectedHostId) return;
+                        const normalized = normalizeAddressInput(cdpAddressInput || activeUrl);
+                        void orbitActions.createBrowserSession({
+                          hostId: selectedHostId,
+                          agentId: selectedAgentId ?? null,
+                          initialUrl: normalized || null,
+                          workspaceRoot: resolvedWorkspaceRoot,
+                        });
                       }}
-                      className="border-border hover:bg-accent text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11.5px] transition-colors disabled:opacity-45"
+                      className="bg-foreground text-background hover:opacity-90 inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition-opacity disabled:cursor-default disabled:opacity-45"
                     >
-                      <span>{url.replace(/^https?:\/\//, "")}</span>
+                      <Play className="size-3.5" />
+                      <span>{cdpBusy ? "Starting…" : "Start CDP Session"}</span>
                     </button>
-                  ))}
-                </div>
-              )}
-            </div>
+                    <div className="text-muted-foreground font-mono text-[10.5px]">
+                      {hostBrowser?.chromeBinary
+                        ? `Binary: ${hostBrowser.chromeBinary.split(/[\\/]/).pop()}`
+                        : hostBrowser?.status === "ready"
+                          ? "No Chrome/Chromium binary detected on host"
+                          : ""}
+                    </div>
+                  </div>
+                  {suggestedUrls.length > 0 && (
+                    <div className="flex max-w-sm flex-wrap items-center justify-center gap-1.5">
+                      {suggestedUrls.map((url) => (
+                        <button
+                          key={url}
+                          type="button"
+                          disabled={!selectedHostId || cdpBusy}
+                          onClick={() => {
+                            setCdpAddressInput(url);
+                            void runCdpNavigateAndCapture(url);
+                          }}
+                          className="border-border hover:bg-accent text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11.5px] transition-colors disabled:opacity-45"
+                        >
+                          <span>{url.replace(/^https?:\/\//, "")}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
+              }
+            />
           ) : (
             <div className="bg-muted/25 relative flex min-h-full flex-1 flex-col items-center justify-center p-3">
               {activeCdpSession.last_screenshot_base64 ? (
@@ -1134,43 +997,39 @@ export const BrowserTab = memo(function BrowserTab({
             </div>
           )
         ) : !activeUrl ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 py-10 text-center">
-            <div className="bg-muted text-muted-foreground inline-flex h-10 w-10 items-center justify-center rounded-xl">
-              <Globe className="h-5 w-5 stroke-[1.6]" />
-            </div>
-            <div className="space-y-1">
-              <div className="text-foreground text-[13.5px] font-medium">Preview Web & Dev Servers</div>
-              <div className="text-muted-foreground max-w-xs text-[12px] leading-relaxed">
-                Enter a localhost port or URL above to inspect running web apps alongside your conversation.
+          <SidePanelEmptyState
+            className="gap-4"
+            icon={
+              <div className="bg-muted text-muted-foreground inline-flex size-10 items-center justify-center rounded-xl">
+                <Globe className="size-5 stroke-[1.6]" />
               </div>
-            </div>
-
-            {suggestedUrls.length > 0 && (
-              <div className="flex max-w-sm flex-wrap items-center justify-center gap-1.5">
-                {suggestedUrls.map((url) => {
-                  const isDetected = detectedUrls.includes(url);
-                  return (
-                    <button
-                      key={url}
-                      type="button"
-                      onClick={() => navigateTo(url)}
-                      className={cn(
-                        "border-border hover:bg-accent orbit-press inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11.5px] transition-colors",
-                        isDetected
-                          ? "bg-elevated text-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {isDetected && (
-                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                      )}
-                      <span>{url.replace(/^https?:\/\//, "")}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+            }
+            title="Preview Web & Dev Servers"
+            description="Enter a localhost port or URL above to inspect running web apps alongside your conversation."
+            action={
+              suggestedUrls.length > 0 ? (
+                <div className="flex max-w-sm flex-wrap items-center justify-center gap-1.5">
+                  {suggestedUrls.map((url) => {
+                    const isDetected = detectedUrls.includes(url);
+                    return (
+                      <button
+                        key={url}
+                        type="button"
+                        onClick={() => navigateTo(url)}
+                        className={cn(
+                          "border-border hover:bg-accent orbit-press inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11.5px] transition-colors",
+                          isDetected ? "bg-elevated text-foreground" : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {isDetected && <span className="size-1.5 rounded-full bg-emerald-500" />}
+                        <span>{url.replace(/^https?:\/\//, "")}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : undefined
+            }
+          />
         ) : (
           <div
             className={cn(

@@ -245,7 +245,7 @@ impl OrbitStore {
         &self,
         goal_id: &str,
     ) -> Result<Option<(GoalRunRecord, Option<String>)>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!("SELECT {GOAL_SELECT_COLS} FROM goal_runs WHERE goal_id = ?1");
         conn.query_row(&sql, params![goal_id], map_goal_run_row)
             .optional()
@@ -257,7 +257,7 @@ impl OrbitStore {
         &self,
         agent_id: &str,
     ) -> Result<Option<(GoalRunRecord, Option<String>)>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {GOAL_SELECT_COLS}
              FROM goal_runs
@@ -272,7 +272,7 @@ impl OrbitStore {
 
     /// List Goal runs (most recently updated first), optionally scoped to one `agent_id`.
     pub fn list_goal_runs(&self, agent_id: Option<&str>) -> Result<Vec<GoalRunRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let ag = agent_id.map(str::trim).filter(|s| !s.is_empty());
         match ag {
             Some(aid) => {
@@ -312,7 +312,7 @@ impl OrbitStore {
     /// List ALL non-terminal (`running`, `verifying`, `paused`) Goal runs with no row-count cap,
     /// ensuring recovery and shutdown never miss active goals behind historical completed rows.
     pub fn list_active_goal_runs(&self) -> Result<Vec<GoalRunRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {GOAL_SELECT_COLS}
              FROM goal_runs
@@ -376,7 +376,7 @@ impl OrbitStore {
         &self,
         monitor_id: &str,
     ) -> Result<Option<MonitorWatchRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql =
             format!("SELECT {MONITOR_SELECT_COLS} FROM monitor_watches WHERE monitor_id = ?1");
         conn.query_row(&sql, params![monitor_id], map_monitor_watch_row)
@@ -389,7 +389,7 @@ impl OrbitStore {
         &self,
         agent_id: Option<&str>,
     ) -> Result<Vec<MonitorWatchRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let ag = agent_id.map(str::trim).filter(|s| !s.is_empty());
         match ag {
             Some(aid) => {
@@ -421,7 +421,7 @@ impl OrbitStore {
     /// List ALL running (`active`, `triggered`) Monitor watches with no row-count cap,
     /// ensuring startup recovery and expiry reaping never miss active watches behind old history.
     pub fn list_running_monitor_watches(&self) -> Result<Vec<MonitorWatchRecord>, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {MONITOR_SELECT_COLS}
              FROM monitor_watches

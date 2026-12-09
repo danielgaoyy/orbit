@@ -356,6 +356,9 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
   return (
     <div
       ref={setCombinedRef}
+      role="button"
+      tabIndex={isRenaming || isDragPlaceholder ? -1 : 0}
+      aria-current={selected ? "page" : undefined}
       onPointerDown={onStartThreadDrag || onStartPinnedDrag ? handlePointerDown : undefined}
       onDragStart={(e) => e.preventDefault()}
       title={hoverTooltip}
@@ -363,6 +366,17 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
       onClick={(e) => {
         if (shouldSuppressClick?.()) return;
         if (!isRenaming) {
+          if (e.metaKey || e.ctrlKey) {
+            orbitActions.openPeerSplitTab(host.host_id, agent.agent_id, effectiveTitle);
+          } else {
+            orbitActions.selectAgent(host.host_id, agent.agent_id);
+          }
+        }
+      }}
+      onKeyDown={(e) => {
+        if (isRenaming || e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
           if (e.metaKey || e.ctrlKey) {
             orbitActions.openPeerSplitTab(host.host_id, agent.agent_id, effectiveTitle);
           } else {
@@ -381,7 +395,7 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
         });
       }}
       className={cn(
-        "group/item relative flex h-[30px] cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2 [-webkit-user-drag:none]",
+        "group/item focus-visible:ring-border-strong relative flex h-[30px] cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2 outline-none focus-visible:ring-1 focus-visible:ring-inset [-webkit-user-drag:none]",
         isChild && !inGroupRail && "border-border-subtle ml-[24px] border-l pl-2.5",
         isDragLiftedInline
           ? cn("drag-lifted-surface text-ink-primary z-20", !isDragSettling && "cursor-grabbing")

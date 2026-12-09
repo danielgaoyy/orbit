@@ -1,33 +1,33 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { HostAcpSection } from "./host-acp-section";
 import { HostPersonalRouterSection } from "./host-personal-router-section";
-import {
-  buildTaskRoutingPresetPolicy,
-  buildTaskRoutingRoleOverridePolicy,
-} from "./task-routing-model";
+import { buildTaskRoutingPresetPolicy, buildTaskRoutingRoleOverridePolicy } from "./task-routing-model";
 import {
   SettingCard,
   SettingDrawer,
+  SettingDrawerFooter,
+  SettingErrorBanner,
   SettingGroup,
-  SettingResourceRow,
-  SettingRow,
   SettingPageHeader,
+  SettingResourceRow,
   SettingSelect,
-  ToggleSwitch,
+  SettingSelectField,
+  SettingSelectRow,
+  SettingTextField,
+  SettingTextareaField,
+  SettingToggleRow,
+  useHostScopedResource,
 } from "./settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { Field, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { ProviderIcon } from "@/components/ui/provider-icons";
 import { useI18n } from "@/lib/i18n";
 import {
   PROVIDER_LIST,
-  orbitIpc,
   formatProviderLabel,
+  orbitIpc,
   type AgentProfile,
   type OrchestrationConfig,
   type ProviderKind,
@@ -35,14 +35,15 @@ import {
   type TaskRoutingPolicySnapshotView,
   type TaskRoutingPreset,
 } from "@/lib/orbit-ipc";
+import { cn, splitCommaList } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
-import { cn } from "@/lib/utils";
+
+const EMPTY_PROVIDERS: readonly ProviderKind[] = [];
+const EMPTY_PROFILES: readonly AgentProfile[] = [];
+const PROVIDER_OPTIONS = PROVIDER_LIST.map((p) => ({ value: p.id, label: p.label }));
 
 function ProfileEditor({
-  hostId,
-  profile,
-  initialProvider,
-  close,
+  hostId, profile, initialProvider, close,
 }: {
   hostId: string;
   profile: AgentProfile | null;
@@ -52,42 +53,32 @@ function ProfileEditor({
   const { t } = useI18n();
   const draftMode = useOrbitSelector((s) => s.draftMode);
   const initialMode =
-    draftMode === "default" ||
-    draftMode === "auto" ||
-    draftMode === "accept_edits" ||
-    draftMode === "full_access"
+    draftMode === "default" || draftMode === "auto" || draftMode === "accept_edits" || draftMode === "full_access"
       ? draftMode
       : "accept_edits";
-  const [draft, setDraft] = useState<AgentProfile>(
-    () =>
-      profile ?? {
-        profile_id: "",
-        name: "",
-        provider: initialProvider,
-        model: null,
-        effort: null,
-        fast_mode: false,
-        mode: initialMode,
-        when_to_use: "",
-        system_prompt_append: null,
-        mcp_policy: { enabled: true, disabled_tools: [] },
-        created_at: "",
-        updated_at: "",
-      },
-  );
+  const [draft, setDraft] = useState<AgentProfile>(() => profile ?? {
+    profile_id: "",
+    name: "",
+    provider: initialProvider,
+    model: null,
+    effort: null,
+    fast_mode: false,
+    mode: initialMode,
+    when_to_use: "",
+    system_prompt_append: null,
+    mcp_policy: { enabled: true, disabled_tools: [] },
+    created_at: "",
+    updated_at: "",
+  });
   const [open, setOpen] = useState(true);
   const [tools, setTools] = useState(draft.mcp_policy.disabled_tools.join(", "));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  function patch(change: Partial<AgentProfile>) {
-    setDraft((previous) => ({ ...previous, ...change }));
-  }
-  const providerOptions = PROVIDER_LIST.map((provider) => ({
-    value: provider.id,
-    label: provider.label,
-  }));
-  if (!providerOptions.some((option) => option.value === draft.provider))
-    providerOptions.push({ value: draft.provider, label: draft.acp_agent_id || draft.provider });
+  const patch = (change: Partial<AgentProfile>) => setDraft((prev) => ({ ...prev, ...change }));
+
+  const providerOptions = PROVIDER_OPTIONS.some((o) => o.value === draft.provider)
+    ? PROVIDER_OPTIONS
+    : [...PROVIDER_OPTIONS, { value: draft.provider, label: draft.acp_agent_id || draft.provider }];
   const modeOptions = [
     { value: "default", label: t("composer.modeAlwaysAsk") },
     { value: "auto", label: t("composer.modeAuto") },
@@ -95,6 +86,7 @@ function ProfileEditor({
     { value: "plan", label: t("settings.agentPlan") },
     { value: "full_access", label: t("composer.modeFullAccess") },
   ] as const;
+
   async function save() {
     if (saving || !draft.name.trim()) return;
     setSaving(true);
@@ -107,13 +99,7 @@ function ProfileEditor({
         model: draft.model?.trim() || null,
         created_at: draft.created_at || now,
         updated_at: now,
-        mcp_policy: {
-          ...draft.mcp_policy,
-          disabled_tools: tools
-            .split(",")
-            .map((name) => name.trim())
-            .filter(Boolean),
-        },
+        mcp_policy: { ...draft.mcp_policy, disabled_tools: splitCommaList(tools) },
       });
       setOpen(false);
     } catch (reason) {
@@ -122,114 +108,41 @@ function ProfileEditor({
       setSaving(false);
     }
   }
+
   return (
     <SettingDrawer
       open={open}
-      onOpenChange={(next) => {
-        if (!saving) setOpen(next);
-      }}
-      onOpenChangeComplete={(visible) => {
-        if (!visible) close();
-      }}
+      onOpenChange={(next) => { if (!saving) setOpen(next); }}
+      onOpenChangeComplete={(visible) => { if (!visible) close(); }}
       title={t(profile ? "settings.agentEditProfile" : "settings.agentNewProfile")}
     >
-      <form
-        className="grid gap-4"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void save();
-        }}
-      >
-        <Field>
-          <FieldLabel htmlFor="profile-name">{t("settings.agentName")}</FieldLabel>
-          <Input
-            id="profile-name"
-            autoFocus
-            required
-            value={draft.name}
-            onChange={(event) => patch({ name: event.target.value })}
-          />
-        </Field>
-        <Field>
-          <FieldLabel>{t("im.defaultProvider")}</FieldLabel>
-          <SettingSelect
-            align="start"
-            ariaLabel={t("im.defaultProvider")}
-            value={draft.provider}
-            options={providerOptions}
-            onChange={(provider) =>
-              patch({ provider, acp_agent_id: provider === "acp" ? draft.acp_agent_id : null })
-            }
-          />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor="profile-model">{t("settings.agentModel")}</FieldLabel>
-          <Input
-            id="profile-model"
-            value={draft.model ?? ""}
-            onChange={(event) => patch({ model: event.target.value })}
-          />
-        </Field>
-        <Field>
-          <FieldLabel>{t("composer.accessPermissions")}</FieldLabel>
-          <SettingSelect
-            align="start"
-            ariaLabel={t("composer.accessPermissions")}
-            value={typeof draft.mode === "string" ? draft.mode : null}
-            placeholder={t("settings.agentCustomMode")}
-            options={modeOptions}
-            onChange={(mode) => patch({ mode })}
-          />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor="profile-role">{t("settings.agentWhen")}</FieldLabel>
-          <Input
-            id="profile-role"
-            value={draft.when_to_use}
-            onChange={(event) => patch({ when_to_use: event.target.value })}
-          />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor="profile-prompt">{t("settings.agentPrompt")}</FieldLabel>
-          <Textarea
-            id="profile-prompt"
-            value={draft.system_prompt_append ?? ""}
-            onChange={(event) => patch({ system_prompt_append: event.target.value || null })}
-          />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor="profile-tools">{t("settings.agentDisabledTools")}</FieldLabel>
-          <Input id="profile-tools" value={tools} onChange={(event) => setTools(event.target.value)} />
-        </Field>
+      <form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+        <SettingTextField id="profile-name" label={t("settings.agentName")} autoFocus required value={draft.name} onChange={(name) => patch({ name })} />
+        <SettingSelectField
+          label={t("im.defaultProvider")}
+          align="start"
+          value={draft.provider}
+          options={providerOptions}
+          onChange={(provider) => patch({ provider, acp_agent_id: provider === "acp" ? draft.acp_agent_id : null })}
+        />
+        <SettingTextField id="profile-model" label={t("settings.agentModel")} value={draft.model ?? ""} onChange={(model) => patch({ model })} />
+        <SettingSelectField
+          label={t("composer.accessPermissions")}
+          align="start"
+          value={typeof draft.mode === "string" ? draft.mode : null}
+          placeholder={t("settings.agentCustomMode")}
+          options={modeOptions}
+          onChange={(mode) => patch({ mode })}
+        />
+        <SettingTextField id="profile-role" label={t("settings.agentWhen")} value={draft.when_to_use} onChange={(when_to_use) => patch({ when_to_use })} />
+        <SettingTextareaField id="profile-prompt" label={t("settings.agentPrompt")} value={draft.system_prompt_append ?? ""} onChange={(v) => patch({ system_prompt_append: v || null })} />
+        <SettingTextField id="profile-tools" label={t("settings.agentDisabledTools")} value={tools} onChange={setTools} />
         <SettingCard>
-          <SettingRow title={t("settings.agentMcpInjector")}>
-            <ToggleSwitch
-              ariaLabel={t("settings.agentMcpInjector")}
-              checked={draft.mcp_policy.enabled}
-              onChange={(enabled) => patch({ mcp_policy: { ...draft.mcp_policy, enabled } })}
-            />
-          </SettingRow>
-          <SettingRow title={t("settings.agentFast")}>
-            <ToggleSwitch
-              ariaLabel={t("settings.agentFast")}
-              checked={!!draft.fast_mode}
-              onChange={(fast_mode) => patch({ fast_mode })}
-            />
-          </SettingRow>
+          <SettingToggleRow title={t("settings.agentMcpInjector")} checked={draft.mcp_policy.enabled} onChange={(enabled) => patch({ mcp_policy: { ...draft.mcp_policy, enabled } })} />
+          <SettingToggleRow title={t("settings.agentFast")} checked={Boolean(draft.fast_mode)} onChange={(fast_mode) => patch({ fast_mode })} />
         </SettingCard>
-        {error && (
-          <p role="alert" className="text-signal-danger">
-            {error}
-          </p>
-        )}
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" disabled={saving} onClick={() => setOpen(false)}>
-            {t("common.cancel")}
-          </Button>
-          <Button type="submit" disabled={saving || !draft.name.trim()}>
-            {t("common.save")}
-          </Button>
-        </div>
+        <SettingErrorBanner message={error} />
+        <SettingDrawerFooter saving={saving} canSubmit={Boolean(draft.name.trim())} submitLabel={t("common.save")} onCancel={() => setOpen(false)} />
       </form>
     </SettingDrawer>
   );
@@ -246,12 +159,7 @@ export function HostAgentsSection({ hostId }: { hostId: string | null }) {
       {hostId ? (
         <HostAgentControls key={hostId} hostId={hostId} />
       ) : (
-        <Button
-          className="self-start"
-          size="sm"
-          variant="outline"
-          onClick={() => orbitActions.openSettings("add_host")}
-        >
+        <Button className="self-start" size="sm" variant="outline" onClick={() => orbitActions.openSettings("add_host")}>
           {t("settings.connectHost")}
         </Button>
       )}
@@ -260,16 +168,12 @@ export function HostAgentsSection({ hostId }: { hostId: string | null }) {
   );
 }
 
-const EMPTY_PROVIDERS: readonly ProviderKind[] = [];
-const EMPTY_PROFILES: readonly AgentProfile[] = [];
-
 const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: string }) {
   const { t } = useI18n();
-  const available = useOrbitSelector(
-    (s) =>
-      s.hostDetails[hostId]?.host.available_providers ??
-      s.fleet.hosts.find((card) => card.host_id === hostId)?.available_providers ??
-      EMPTY_PROVIDERS,
+  const available = useOrbitSelector((s) =>
+    s.hostDetails[hostId]?.host.available_providers ??
+    s.fleet.hosts.find((card) => card.host_id === hostId)?.available_providers ??
+    EMPTY_PROVIDERS,
   );
   const config = useOrbitSelector((s) => s.hostDetails[hostId]?.orchestration_config);
   const awake = useOrbitSelector((s) => s.hostDetails[hostId]?.keep_awake_status);
@@ -281,78 +185,51 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
   const updateSeqRef = useRef(0);
   const [editor, setEditor] = useState<AgentProfile | "new" | null>(null);
   const [deleting, setDeleting] = useState<AgentProfile | null>(null);
-  const [routingSnap, setRoutingSnap] = useState<TaskRoutingPolicySnapshotView | null>(null);
   const [routingBusy, setRoutingBusy] = useState(false);
 
-  const loadRouting = useCallback(async (targetHostId: string) => {
-    try {
-      const snap = await orbitIpc.getTaskRoutingPolicy(targetHostId);
-      setRoutingSnap(snap);
-    } catch {
-      // Routing controls remain hidden on legacy daemons.
-    }
-  }, []);
+  const { data: routingSnap, setData: setRoutingSnap } = useHostScopedResource<TaskRoutingPolicySnapshotView | null>({
+    scopeKey: hostId,
+    initialData: null,
+    fetcher: () => orbitIpc.getTaskRoutingPolicy(hostId).catch(() => null),
+  });
 
-  useEffect(() => {
-    setRoutingSnap(null);
-    void loadRouting(hostId);
-  }, [hostId, loadRouting]);
+  const applyRoutingPolicy = useCallback(async (nextPolicy: TaskRoutingPolicy) => {
+    if (routingBusy) return;
+    setRoutingBusy(true);
+    try { setRoutingSnap(await orbitIpc.updateTaskRoutingPolicy(hostId, nextPolicy)); }
+    catch (err) { orbitActions.showToast(String(err)); }
+    finally { setRoutingBusy(false); }
+  }, [hostId, routingBusy, setRoutingSnap]);
 
-  const applyRoutingPolicy = useCallback(
-    async (nextPolicy: TaskRoutingPolicy) => {
-      if (routingBusy) return;
-      setRoutingBusy(true);
-      try {
-        const snap = await orbitIpc.updateTaskRoutingPolicy(hostId, nextPolicy);
-        setRoutingSnap(snap);
-      } catch (err) {
-        orbitActions.showToast(String(err));
-      } finally {
-        setRoutingBusy(false);
-      }
-    },
-    [hostId, routingBusy],
-  );
-  const installed = useMemo(
-    () => PROVIDER_LIST.filter((provider) => available.includes(provider.id)),
-    [available],
-  );
+  const installed = useMemo(() => PROVIDER_LIST.filter((p) => available.includes(p.id)), [available]);
   const effectiveConfig = pendingConfig ?? config;
 
   async function refresh() {
     setRefreshing(true);
-    try {
-      await orbitIpc.refreshProviderModels(hostId, true);
-    } catch (error) {
-      orbitActions.showToast(String(error));
-    } finally {
-      setRefreshing(false);
-    }
+    try { await orbitIpc.refreshProviderModels(hostId, true); }
+    catch (err) { orbitActions.showToast(String(err)); }
+    finally { setRefreshing(false); }
   }
+
   async function update(patch: Partial<OrchestrationConfig>) {
     if (!effectiveConfig) return;
     const nextConfig: OrchestrationConfig = { ...effectiveConfig, ...patch };
     const seq = ++updateSeqRef.current;
     setPendingConfig(nextConfig);
-    try {
-      await orbitIpc.updateOrchestrationConfig(hostId, nextConfig);
-    } catch (error) {
-      orbitActions.showToast(String(error));
-    } finally {
-      if (updateSeqRef.current === seq) {
-        setPendingConfig(null);
-      }
-    }
+    try { await orbitIpc.updateOrchestrationConfig(hostId, nextConfig); }
+    catch (err) { orbitActions.showToast(String(err)); }
+    finally { if (updateSeqRef.current === seq) setPendingConfig(null); }
   }
+
   const idleTimeoutSecs = effectiveConfig?.idle_timeout_secs ?? 1800;
   const idleTimeoutOptions = useMemo(
-    () =>
-      [...new Set([600, 1200, 1800, 3600, idleTimeoutSecs])]
-        .sort((a, b) => a - b)
-        .map((value) => ({ value, label: t("settings.agentMinutes", { count: value / 60 }) })),
+    () => [...new Set([600, 1200, 1800, 3600, idleTimeoutSecs])]
+      .sort((a, b) => a - b)
+      .map((value) => ({ value, label: t("settings.agentMinutes", { count: value / 60 }) })),
     [idleTimeoutSecs, t],
   );
   const runtimeDisabled = !effectiveConfig;
+
   return (
     <div className="flex flex-col gap-6">
       <SettingGroup
@@ -367,9 +244,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
       >
         <SettingCard>
           {(showAll || !installed.length ? PROVIDER_LIST : installed).map((provider) => {
-            const count =
-              providerCatalogs?.find((catalog) => catalog.provider === provider.id)?.models
-                .length ?? 0;
+            const count = providerCatalogs?.find((c) => c.provider === provider.id)?.models.length ?? 0;
             return (
               <SettingResourceRow
                 key={provider.id}
@@ -378,57 +253,46 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                 description={provider.bin}
                 status={
                   available.includes(provider.id)
-                    ? count
-                      ? t("settings.agentModelCount", { count })
-                      : t("settings.agentInstalled")
+                    ? count ? t("settings.agentModelCount", { count }) : t("settings.agentInstalled")
                     : t("settings.agentNotInstalled")
                 }
               />
             );
           })}
           {installed.length > 0 && installed.length < PROVIDER_LIST.length && (
-            <Button variant="ghost" className="w-full" onClick={() => setShowAll((value) => !value)}>
+            <Button variant="ghost" className="w-full" onClick={() => setShowAll((v) => !v)}>
               {t(showAll ? "common.hide" : "settings.agentShowAll")}
             </Button>
           )}
         </SettingCard>
       </SettingGroup>
+
       <SettingGroup title={t("settings.subTabProvidersRuntime")}>
         <SettingCard>
-          <SettingRow
+          <SettingToggleRow
             settingId="settings.agentMcpInjector"
             title={t("settings.agentMcpInjector")}
             description={t("settings.agentMcpDesc")}
-          >
-            <ToggleSwitch
-              ariaLabel={t("settings.agentMcpInjector")}
-              disabled={runtimeDisabled}
-              checked={effectiveConfig?.mcp_inject_enabled ?? true}
-              onChange={(mcp_inject_enabled) => void update({ mcp_inject_enabled })}
-            />
-          </SettingRow>
-          <SettingRow
+            disabled={runtimeDisabled}
+            checked={effectiveConfig?.mcp_inject_enabled ?? true}
+            onChange={(mcp_inject_enabled) => void update({ mcp_inject_enabled })}
+          />
+          <SettingToggleRow
             settingId="settings.agentKeepAwake"
             title={t("settings.agentKeepAwake")}
-            description={
-              awake?.active
-                ? t("settings.agentAwakeActive", { count: awake.active_agents })
-                : t("settings.agentAwakeDesc")
-            }
-          >
-            <ToggleSwitch
-              ariaLabel={t("settings.agentKeepAwake")}
-              disabled={runtimeDisabled}
-              checked={effectiveConfig?.keep_awake_while_running ?? true}
-              onChange={(keep_awake_while_running) => void update({ keep_awake_while_running })}
-            />
-          </SettingRow>
-          <SettingRow
+            description={awake?.active ? t("settings.agentAwakeActive", { count: awake.active_agents }) : t("settings.agentAwakeDesc")}
+            disabled={runtimeDisabled}
+            checked={effectiveConfig?.keep_awake_while_running ?? true}
+            onChange={(keep_awake_while_running) => void update({ keep_awake_while_running })}
+          />
+          <SettingToggleRow
             settingId="settings.agentIdleCleanup"
             title={t("settings.agentIdleCleanup")}
             description={t("settings.agentIdleDesc")}
-          >
-            <div className="flex items-center gap-2">
+            disabled={runtimeDisabled}
+            checked={effectiveConfig?.idle_cleanup_enabled ?? true}
+            onChange={(idle_cleanup_enabled) => void update({ idle_cleanup_enabled })}
+            extra={
               <SettingSelect
                 size="sm"
                 value={idleTimeoutSecs}
@@ -437,28 +301,19 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                 options={idleTimeoutOptions}
                 onChange={(idle_timeout_secs) => void update({ idle_timeout_secs })}
               />
-              <ToggleSwitch
-                disabled={runtimeDisabled}
-                checked={effectiveConfig?.idle_cleanup_enabled ?? true}
-                ariaLabel={t("settings.agentIdleCleanup")}
-                onChange={(idle_cleanup_enabled) => void update({ idle_cleanup_enabled })}
-              />
-            </div>
-          </SettingRow>
-          <SettingRow
+            }
+          />
+          <SettingToggleRow
             settingId="settings.agentAutoResume"
             title={t("settings.agentAutoResume")}
             description={t("settings.agentResumeDesc")}
-          >
-            <ToggleSwitch
-              ariaLabel={t("settings.agentAutoResume")}
-              disabled={runtimeDisabled}
-              checked={effectiveConfig?.resume_on_startup ?? false}
-              onChange={(resume_on_startup) => void update({ resume_on_startup })}
-            />
-          </SettingRow>
+            disabled={runtimeDisabled}
+            checked={effectiveConfig?.resume_on_startup ?? false}
+            onChange={(resume_on_startup) => void update({ resume_on_startup })}
+          />
         </SettingCard>
       </SettingGroup>
+
       {routingSnap && (
         <SettingGroup
           title={t("settings.taskRoutingTitle")}
@@ -476,14 +331,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                 size="xs"
                 variant="outline"
                 disabled={routingBusy}
-                onClick={() =>
-                  void applyRoutingPolicy({
-                    ...routingSnap.policy,
-                    enabled: true,
-                    preset: "auto_zero_config",
-                    role_rules: [],
-                  })
-                }
+                onClick={() => void applyRoutingPolicy({ ...routingSnap.policy, enabled: true, preset: "auto_zero_config", role_rules: [] })}
               >
                 <RotateCcw data-icon="inline-start" />
                 {t("settings.taskRoutingReset")}
@@ -492,75 +340,47 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
           }
         >
           <SettingCard>
-            <SettingRow
+            <SettingToggleRow
+              settingId="settings.taskRouting.enabled"
               title={t("settings.taskRoutingEnabled")}
               description={t("settings.taskRoutingEnabledDesc")}
-              settingId="settings.taskRouting.enabled"
-            >
-              <ToggleSwitch
-                checked={routingSnap.policy.enabled}
-                disabled={routingBusy}
-                onChange={(enabled) =>
-                  void applyRoutingPolicy({
-                    ...routingSnap.policy,
-                    enabled,
-                  })
-                }
-              />
-            </SettingRow>
-            <SettingRow
+              checked={routingSnap.policy.enabled}
+              disabled={routingBusy}
+              onChange={(enabled) => void applyRoutingPolicy({ ...routingSnap.policy, enabled })}
+            />
+            <SettingSelectRow<TaskRoutingPreset>
+              settingId="settings.taskRouting.preset"
               title={t("settings.taskRoutingPreset")}
               description={t("settings.taskRoutingPresetDesc")}
-              settingId="settings.taskRouting.preset"
-            >
-              <SettingSelect<TaskRoutingPreset>
-                value={routingSnap.policy.preset}
-                options={[
-                  { value: "auto_zero_config", label: t("settings.routingPresetAuto") },
-                  { value: "quality_first", label: t("settings.routingPresetQuality") },
-                  { value: "cost_saver", label: t("settings.routingPresetCost") },
-                  { value: "custom", label: t("settings.routingPresetCustom") },
-                ]}
-                onChange={(preset) =>
-                  void applyRoutingPolicy(buildTaskRoutingPresetPolicy(routingSnap.policy, preset))
-                }
-              />
-            </SettingRow>
+              value={routingSnap.policy.preset}
+              options={[
+                { value: "auto_zero_config", label: t("settings.routingPresetAuto") },
+                { value: "quality_first", label: t("settings.routingPresetQuality") },
+                { value: "cost_saver", label: t("settings.routingPresetCost") },
+                { value: "custom", label: t("settings.routingPresetCustom") },
+              ]}
+              onChange={(preset) => void applyRoutingPolicy(buildTaskRoutingPresetPolicy(routingSnap.policy, preset))}
+            />
             {routingSnap.effective_routes.map((route) => {
-              const matchingRule = routingSnap.policy.role_rules.find(
-                (r) => r.role === route.role,
-              );
+              const matchingRule = routingSnap.policy.role_rules.find((r) => r.role === route.role);
               const overrideValue =
-                routingSnap.policy.preset === "custom" &&
-                matchingRule &&
-                matchingRule.preferred_providers.length === 1
+                routingSnap.policy.preset === "custom" && matchingRule?.preferred_providers.length === 1
                   ? matchingRule.preferred_providers[0]
                   : "__auto__";
               return (
-                <div
-                  key={route.role}
-                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
-                >
+                <div key={route.role} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-ink-primary text-[13px] font-medium">
-                        {route.role_label}
-                      </span>
+                      <span className="text-ink-primary text-[13px] font-medium">{route.role_label}</span>
                       {route.fan_out_count > 1 && (
-                        <Badge variant="secondary" className="font-mono text-[10px] tabular-nums">
-                          {route.fan_out_count}×
-                        </Badge>
+                        <Badge variant="secondary" className="font-mono text-[10px] tabular-nums">{route.fan_out_count}×</Badge>
                       )}
                       {route.prefer_distinct_family && (
-                        <Badge variant="outline" className="text-[10px]">
-                          {t("settings.routingDistinctFamily")}
-                        </Badge>
+                        <Badge variant="outline" className="text-[10px]">{t("settings.routingDistinctFamily")}</Badge>
                       )}
                     </div>
                     <div className="text-ink-muted mt-0.5 truncate font-mono text-[11px]">
-                      {route.resolved_provider
-                        ? formatProviderLabel(route.resolved_provider)
-                        : t("settings.routingParentSelf")}
+                      {route.resolved_provider ? formatProviderLabel(route.resolved_provider) : t("settings.routingParentSelf")}
                       {route.resolved_model ? ` · ${route.resolved_model}` : ""}
                       {route.effort ? ` · ${route.effort}` : ""}
                     </div>
@@ -568,15 +388,8 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                   <SettingSelect<string>
                     align="end"
                     value={overrideValue}
-                    options={[
-                      { value: "__auto__", label: t("settings.routingAuto") },
-                      ...PROVIDER_LIST.map((p) => ({ value: p.id, label: p.label })),
-                    ]}
-                    onChange={(choice) => {
-                      void applyRoutingPolicy(
-                        buildTaskRoutingRoleOverridePolicy(routingSnap.policy, route, choice),
-                      );
-                    }}
+                    options={[{ value: "__auto__", label: t("settings.routingAuto") }, ...PROVIDER_OPTIONS]}
+                    onChange={(choice) => void applyRoutingPolicy(buildTaskRoutingRoleOverridePolicy(routingSnap.policy, route, choice))}
                   />
                 </div>
               );
@@ -584,7 +397,9 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
           </SettingCard>
         </SettingGroup>
       )}
+
       <HostAcpSection hostId={hostId} />
+
       <SettingGroup
         title={t("settings.agentProfiles")}
         settingId="settings.agentProfiles"
@@ -596,26 +411,17 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
         }
       >
         <SettingCard>
-          {!profiles.length && (
-            <p className="px-4 py-3 text-[13px] text-ink-secondary">{t("settings.agentNoProfiles")}</p>
-          )}
+          {!profiles.length && <p className="text-ink-secondary px-4 py-3 text-[13px]">{t("settings.agentNoProfiles")}</p>}
           {profiles.map((profile) => (
             <SettingResourceRow
               key={profile.profile_id}
               icon={<ProviderIcon provider={profile.provider} className="size-4" />}
               title={profile.name}
               description={profile.when_to_use}
-              status={[profile.model, profile.fast_mode && t("settings.agentFast")]
-                .filter(Boolean)
-                .join(" · ")}
+              status={[profile.model, profile.fast_mode && t("settings.agentFast")].filter(Boolean).join(" · ")}
               onClick={() => setEditor(profile)}
               action={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={t("settings.agentDeleteProfile", { name: profile.name })}
-                  onClick={() => setDeleting(profile)}
-                >
+                <Button variant="ghost" size="icon-sm" aria-label={t("settings.agentDeleteProfile", { name: profile.name })} onClick={() => setDeleting(profile)}>
                   <Trash2 />
                 </Button>
               }
@@ -623,6 +429,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
           ))}
         </SettingCard>
       </SettingGroup>
+
       {editor && (
         <ProfileEditor
           profile={editor === "new" ? null : editor}
@@ -632,17 +439,13 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
         />
       )}
       <ConfirmDialog
-        open={!!deleting}
-        onOpenChange={(open) => {
-          if (!open) setDeleting(null);
-        }}
+        open={Boolean(deleting)}
+        onOpenChange={(open) => { if (!open) setDeleting(null); }}
         title={t("settings.agentDeleteProfile", { name: deleting?.name ?? "" })}
         description={t("settings.agentDeleteProfileDesc")}
         confirmLabel={t("common.delete")}
         tone="danger"
-        onConfirm={async () => {
-          if (deleting) await orbitIpc.deleteProfile(hostId, deleting.profile_id);
-        }}
+        onConfirm={async () => { if (deleting) await orbitIpc.deleteProfile(hostId, deleting.profile_id); }}
       />
     </div>
   );

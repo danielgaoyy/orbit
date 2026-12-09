@@ -12,6 +12,7 @@ import type {
   TimelineItemView,
 } from "./orbit-ipc.ts";
 import { isAgentForegroundRunning, isAgentSessionInFlight } from "./agent-status.ts";
+import { escapeRegExp } from "./utils.ts";
 import {
   formatCatalogModelLabel,
   formatProviderDisplayName,
@@ -1254,10 +1255,6 @@ const GENERIC_SUBAGENT_TITLES = new Set([
   "helper",
   "peer",
 ]);
-
-function escapeRegExp(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 function isAsciiWordChar(ch: string | undefined): boolean {
   return Boolean(ch && /[A-Za-z0-9_]/.test(ch));

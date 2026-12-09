@@ -658,7 +658,11 @@ function touchedActionRank(action: SessionTouchedFileView["action"]): number {
   return action === "created" || action === "edited" ? 0 : 1;
 }
 
-function splitDisplayPath(displayPath: string): { basename: string; dirParts: string[] } {
+function splitDisplayPath(rawPath: string | null | undefined): {
+  basename: string;
+  dirParts: string[];
+} {
+  const displayPath = rawPath ?? "";
   const normalized = displayPath.replace(/\\/g, "/").replace(/^\/+/, "");
   const parts = normalized.split("/").filter(Boolean);
   if (parts.length === 0) return { basename: displayPath, dirParts: [] };
@@ -684,7 +688,10 @@ export function formatTouchedFilesForOverview(
     return b.last_seq - a.last_seq;
   });
 
-  const parsed = sorted.map((file) => ({ file, ...splitDisplayPath(file.display_path) }));
+  const parsed = sorted.map((file) => ({
+    file,
+    ...splitDisplayPath(file.display_path ?? file.path ?? ""),
+  }));
   const byBasename = new Map<string, typeof parsed>();
   for (const item of parsed) {
     const bucket = byBasename.get(item.basename);

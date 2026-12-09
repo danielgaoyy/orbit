@@ -2,6 +2,7 @@
 import { Component, type ErrorInfo, type ReactNode, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { installGlobalAnimationSync } from "@/lib/animation-sync";
+import { ensureLocaleLoaded, getLocale, isLocaleLoaded } from "@/lib/i18n";
 import "./index.css";
 import App from "./App.tsx";
 
@@ -43,10 +44,21 @@ class RootErrorBoundary extends Component<
   }
 }
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <RootErrorBoundary>
-      <App />
-    </RootErrorBoundary>
-  </StrictMode>,
-);
+function renderRoot() {
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <RootErrorBoundary>
+        <App />
+      </RootErrorBoundary>
+    </StrictMode>,
+  );
+}
+
+const activeLocale = getLocale();
+if (isLocaleLoaded(activeLocale)) {
+  renderRoot();
+} else {
+  void ensureLocaleLoaded(activeLocale)
+    .catch(() => undefined)
+    .finally(renderRoot);
+}

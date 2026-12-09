@@ -53,6 +53,113 @@ const EMPTY_ACP_AGENTS: readonly AcpAgentAvailability[] = [];
 
 const HOVER_INTENT_MS = 90;
 
+function computeFlyoutPosition(
+  anchorEl: HTMLElement,
+  rowEl: HTMLElement,
+  flyoutEl: HTMLElement,
+  originTopOffset = 0,
+  forceFlipLeft = false,
+): { top: number; flipLeft: boolean } {
+  const anchorRect = anchorEl.getBoundingClientRect();
+  const rowRect = rowEl.getBoundingClientRect();
+  const originY = anchorRect.top + originTopOffset;
+  const edgeMargin = 12;
+  const desiredTop = rowRect.top - originY - 5;
+  const clampedTop = Math.round(
+    Math.max(
+      edgeMargin - originY,
+      Math.min(desiredTop, window.innerHeight - edgeMargin - originY - flyoutEl.offsetHeight),
+    ),
+  );
+  const w = flyoutEl.offsetWidth;
+  const flipLeft =
+    forceFlipLeft ||
+    (anchorRect.right + w + 8 > window.innerWidth - edgeMargin &&
+      anchorRect.left - w - 8 >= edgeMargin);
+  return { top: clampedTop, flipLeft };
+}
+
+function handleFlyoutKeyboard(
+  e: React.KeyboardEvent,
+  container: HTMLElement | null,
+  itemSelector: string,
+  onCloseBack: () => void,
+): void {
+  if (e.key === "ArrowLeft" || e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    onCloseBack();
+    return;
+  }
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    const buttons = Array.from(container?.querySelectorAll<HTMLButtonElement>(itemSelector) ?? []);
+    if (buttons.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const cur = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const delta = e.key === "ArrowDown" ? 1 : -1;
+    buttons[cur < 0 ? 0 : (cur + delta + buttons.length) % buttons.length]?.focus();
+  }
+}
+
+function FlyoutTrailingIndicator({
+  hasFlyout,
+  isActive,
+  isOpen,
+  ariaLabel,
+  hoverGroupClass,
+  onMouseEnter,
+  onClick,
+}: {
+  hasFlyout: boolean;
+  isActive: boolean;
+  isOpen: boolean;
+  ariaLabel: string;
+  hoverGroupClass: { hideCheck: string; showChevron: string; textHover: string };
+  onMouseEnter: () => void;
+  onClick: (e: React.MouseEvent) => void;
+}) {
+  if (hasFlyout) {
+    return (
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        aria-expanded={isOpen}
+        onMouseEnter={onMouseEnter}
+        onClick={onClick}
+        className={cn(
+          "text-ink-muted mr-0.5 inline-flex size-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] transition-colors",
+          hoverGroupClass.textHover,
+        )}
+      >
+        {isActive ? (
+          <span className="relative inline-flex size-3.5 items-center justify-center">
+            <Check
+              className={cn(
+                "text-ink-primary size-3.5 stroke-[1.9] transition-opacity duration-120",
+                isOpen ? "opacity-0" : cn("opacity-100", hoverGroupClass.hideCheck),
+              )}
+            />
+            <ChevronRight
+              className={cn(
+                "absolute inset-0 size-3.5 stroke-[1.75] transition-opacity duration-120",
+                isOpen ? "opacity-100" : cn("opacity-0", hoverGroupClass.showChevron),
+              )}
+            />
+          </span>
+        ) : (
+          <ChevronRight className="size-3.5 shrink-0 stroke-[1.75]" />
+        )}
+      </button>
+    );
+  }
+  return isActive ? (
+    <span className="mr-0.5 inline-flex size-[22px] shrink-0 items-center justify-center">
+      <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
+    </span>
+  ) : null;
+}
+
 /**
  * Isolated Agent + Model + Thinking Mode Selector (`[ProviderIcon Model Effort ⚡ ▾]`).
  * - Never subscribes to `composerDrafts`, and packs active-agent config into 1 primitive selector
@@ -456,30 +563,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     const rowEl = hoveredRowElRef.current ?? rowRefs.current.get(hoveredRow.key) ?? null;
     const subEl = thinkingSubmenuRef.current;
     if (!popEl || !rowEl || !subEl) return;
-
-    const popRect = popEl.getBoundingClientRect();
-    const rowRect = rowEl.getBoundingClientRect();
-    const originY = popRect.top + popEl.clientTop;
-    const subHeight = subEl.offsetHeight;
-    const subWidth = subEl.offsetWidth;
-    const edgeMargin = 12;
-
-    const desiredTop = rowRect.top - originY - 5;
-    const maxTopRelative = window.innerHeight - edgeMargin - originY - subHeight;
-    const minTopRelative = edgeMargin - originY;
-    const clampedTop = Math.round(
-      Math.max(minTopRelative, Math.min(desiredTop, maxTopRelative)),
-    );
-
-    const flipLeft =
-      popRect.right + subWidth + 8 > window.innerWidth - edgeMargin &&
-      popRect.left - subWidth - 8 >= edgeMargin;
-
-    setSubmenuPos((prev) =>
-      prev.top === clampedTop && prev.flipLeft === flipLeft
-        ? prev
-        : { top: clampedTop, flipLeft },
-    );
+    const next = computeFlyoutPosition(popEl, rowEl, subEl, popEl.clientTop, false);
+    setSubmenuPos((prev) => (prev.top === next.top && prev.flipLeft === next.flipLeft ? prev : next));
   }, [modelPopoverOpen, hoveredRow]);
 
   useLayoutEffect(() => {
@@ -494,31 +579,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     const subRowEl = hoveredSubElRef.current ?? subRowRefs.current.get(hoveredSubModel.key) ?? null;
     const l3El = level3SubmenuRef.current;
     if (!subContainer || !subRowEl || !l3El) return;
-
-    const subRect = subContainer.getBoundingClientRect();
-    const rowRect = subRowEl.getBoundingClientRect();
-    const originY = subRect.top;
-    const l3Height = l3El.offsetHeight;
-    const l3Width = l3El.offsetWidth;
-    const edgeMargin = 12;
-
-    const desiredTop = rowRect.top - originY - 5;
-    const maxTopRelative = window.innerHeight - edgeMargin - originY - l3Height;
-    const minTopRelative = edgeMargin - originY;
-    const clampedTop = Math.round(
-      Math.max(minTopRelative, Math.min(desiredTop, maxTopRelative)),
-    );
-
-    const flipLeft =
-      submenuPos.flipLeft ||
-      (subRect.right + l3Width + 8 > window.innerWidth - edgeMargin &&
-        subRect.left - l3Width - 8 >= edgeMargin);
-
-    setLevel3Pos((prev) =>
-      prev.top === clampedTop && prev.flipLeft === flipLeft
-        ? prev
-        : { top: clampedTop, flipLeft },
-    );
+    const next = computeFlyoutPosition(subContainer, subRowEl, l3El, 0, submenuPos.flipLeft);
+    setLevel3Pos((prev) => (prev.top === next.top && prev.flipLeft === next.flipLeft ? prev : next));
   }, [modelPopoverOpen, hoveredSubModel, submenuPos.flipLeft]);
 
   const activeDraftProfile = useMemo(
@@ -558,19 +620,56 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       ? `${activeTriggerLabel} ${activeEffortLabel}`
       : activeTriggerLabel;
 
-  const focusFlyoutFirstItem = useCallback(() => {
+  const focusFirstButton = useCallback((ref: React.RefObject<HTMLDivElement | null>) => {
     window.requestAnimationFrame(() => {
-      const firstBtn = thinkingSubmenuRef.current?.querySelector<HTMLButtonElement>("button");
-      firstBtn?.focus();
+      ref.current?.querySelector<HTMLButtonElement>("button")?.focus();
     });
   }, []);
+  const isModelLeafActive = (modelId: string) =>
+    effectiveBrowsedProvider === activeProvider &&
+    resolvedSelectedModelIdOnActive?.toLowerCase() === modelId.toLowerCase();
+  const resolveLeafEffort = (leaf: BrowsedModelLeaf | null, isActive: boolean): ReasoningEffort | null =>
+    leaf && leaf.thinkingOptions.length > 0
+      ? isActive
+        ? effectiveActiveEffort
+        : (leaf.defaultEffort ?? leaf.thinkingOptions[0]?.effort ?? null)
+      : null;
 
-  const focusLevel3FirstItem = useCallback(() => {
-    window.requestAnimationFrame(() => {
-      const firstBtn = level3SubmenuRef.current?.querySelector<HTMLButtonElement>("button");
-      firstBtn?.focus();
+  const renderThinkingOptionButtons = (target: BrowsedModelLeaf, markL2Item = false) =>
+    target.thinkingOptions.map((opt) => {
+      const isSelected = isModelLeafActive(target.id) && opt.effort === effectiveActiveEffort;
+      return (
+        <button
+          key={opt.effort}
+          data-l2-item={markL2Item ? "true" : undefined}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            handleSelectModelAndEffort(
+              effectiveBrowsedProvider,
+              target.id,
+              opt.effort,
+              target.supportsFastMode ? undefined : false,
+            );
+            setModelPopoverOpen(false);
+          }}
+          className={cn(
+            "focus-visible:ring-ring/40 flex h-[28px] w-full cursor-pointer items-center justify-between gap-3 rounded-[7px] px-2 text-left outline-none transition-colors focus-visible:ring-1",
+            isSelected ? "bg-accent text-ink-primary" : "hover:bg-accent/65",
+          )}
+        >
+          <span
+            className={cn(
+              "truncate text-[13px] leading-normal",
+              isSelected ? "text-ink-primary font-medium" : "text-ink-secondary font-normal",
+            )}
+          >
+            {formatEffortLabel(opt.effort, t)}
+          </span>
+          {isSelected && <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />}
+        </button>
+      );
     });
-  }, []);
 
   const triggerContent = (
     <>
@@ -816,109 +915,83 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
               {effectiveBrowsedProvider === "acp" ? (
                 <div className="flex flex-col gap-0.5">
                   {canSwitchAgentEngine ? (
-                    <>
-                      {installedAcpAgents.map((item) => {
-                        const isSelectedAcp =
-                          activeProvider === "acp" && effectiveAcpAgentId === item.spec.id;
-                        return (
-                          <button
-                            key={item.spec.id}
-                            type="button"
-                            title={item.spec.name}
-                            onMouseEnter={() => scheduleFlyoutRow(null, null, true)}
-                            onClick={() => {
-                              orbitActions.setDraftConfig({
-                                provider: "acp",
-                                acpAgentId: item.spec.id,
-                                model: null,
-                                fastMode: false,
-                              });
-                              setModelPopoverOpen(false);
-                            }}
-                            className={cn(
-                              "flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 overflow-hidden rounded-[7px] px-2 text-left transition-colors",
-                              isSelectedAcp
-                                ? "bg-accent text-ink-primary"
-                                : "hover:bg-accent/65",
-                            )}
-                          >
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span
-                                className={cn(
-                                  "truncate text-[13px]",
-                                  isSelectedAcp
-                                    ? "text-ink-primary font-medium"
-                                    : "text-ink-secondary font-normal",
-                                )}
-                              >
-                                {item.spec.name}
-                              </span>
-                              {item.spec.source === "custom" && (
-                                <span className="text-ink-muted shrink-0 text-[11px]">
-                                  {t("common.custom")}
-                                </span>
+                    installedAcpAgents.map((item) => {
+                      const isSelectedAcp =
+                        activeProvider === "acp" && effectiveAcpAgentId === item.spec.id;
+                      return (
+                        <button
+                          key={item.spec.id}
+                          type="button"
+                          title={item.spec.name}
+                          onMouseEnter={() => scheduleFlyoutRow(null, null, true)}
+                          onClick={() => {
+                            orbitActions.setDraftConfig({
+                              provider: "acp",
+                              acpAgentId: item.spec.id,
+                              model: null,
+                              fastMode: false,
+                            });
+                            setModelPopoverOpen(false);
+                          }}
+                          className={cn(
+                            "flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 overflow-hidden rounded-[7px] px-2 text-left transition-colors",
+                            isSelectedAcp ? "bg-accent text-ink-primary" : "hover:bg-accent/65",
+                          )}
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "truncate text-[13px]",
+                                isSelectedAcp ? "text-ink-primary font-medium" : "text-ink-secondary font-normal",
                               )}
-                            </div>
-                            {isSelectedAcp && (
-                              <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
+                            >
+                              {item.spec.name}
+                            </span>
+                            {item.spec.source === "custom" && (
+                              <span className="text-ink-muted shrink-0 text-[11px]">
+                                {t("common.custom")}
+                              </span>
                             )}
-                          </button>
-                        );
-                      })}
-                      {selectedHostId && (
-                        <div className="border-border-subtle mt-1 border-t pt-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setModelPopoverOpen(false);
-                              orbitActions.openSettings(`host:${selectedHostId}:acp`);
-                            }}
-                            className="text-ink-muted hover:text-ink-primary hover:bg-accent/65 flex h-[26px] w-full cursor-pointer items-center rounded-[7px] px-2 text-left text-[13px] transition-colors"
-                          >
-                            {t("composer.manageAcpAgents")}
-                          </button>
-                        </div>
-                      )}
-                    </>
+                          </div>
+                          {isSelectedAcp && (
+                            <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
+                          )}
+                        </button>
+                      );
+                    })
                   ) : (
-                    <>
-                      <div
-                        title={[
-                          activeAcpSpec?.name ??
-                            effectiveAcpAgentId ??
-                            t("composer.acpAgentFallback"),
-                          rawActiveModel,
-                        ]
-                          .filter(Boolean)
-                          .join(" — ")}
-                        className="text-ink-primary flex items-center justify-between gap-2 overflow-hidden px-2 py-1 text-[13px] font-medium"
-                      >
-                        <span className="min-w-0 truncate">
-                          {activeAcpSpec?.name ??
-                            effectiveAcpAgentId ??
-                            t("composer.acpAgentFallback")}
+                    <div
+                      title={[
+                        activeAcpSpec?.name ?? effectiveAcpAgentId ?? t("composer.acpAgentFallback"),
+                        rawActiveModel,
+                      ]
+                        .filter(Boolean)
+                        .join(" — ")}
+                      className="text-ink-primary flex items-center justify-between gap-2 overflow-hidden px-2 py-1 text-[13px] font-medium"
+                    >
+                      <span className="min-w-0 truncate">
+                        {activeAcpSpec?.name ?? effectiveAcpAgentId ?? t("composer.acpAgentFallback")}
+                      </span>
+                      {rawActiveModel && (
+                        <span className="text-ink-muted min-w-0 max-w-[55%] shrink-0 truncate font-mono text-[11px] font-normal">
+                          {rawActiveModel}
                         </span>
-                        {rawActiveModel && (
-                          <span className="text-ink-muted min-w-0 max-w-[55%] shrink-0 truncate font-mono text-[11px] font-normal">
-                            {rawActiveModel}
-                          </span>
-                        )}
-                      </div>
-                      {selectedHostId && (
-                        <div className="border-border-subtle mt-1 border-t pt-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setModelPopoverOpen(false);
-                              orbitActions.openSettings(`host:${selectedHostId}:acp`);
-                            }}
-                            className="text-ink-muted hover:text-ink-primary hover:bg-accent/65 flex h-[26px] w-full cursor-pointer items-center rounded-[7px] px-2 text-left text-[13px] transition-colors"
-                          >
-                            {t("composer.manageAcpAgents")}
-                          </button>
-                        </div>
                       )}
-                    </>
+                    </div>
+                  )}
+                  {selectedHostId && (
+                    <div className="border-border-subtle mt-1 border-t pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModelPopoverOpen(false);
+                          orbitActions.openSettings(`host:${selectedHostId}:acp`);
+                        }}
+                        className="text-ink-muted hover:text-ink-primary hover:bg-accent/65 flex h-[26px] w-full cursor-pointer items-center rounded-[7px] px-2 text-left text-[13px] transition-colors"
+                      >
+                        {t("composer.manageAcpAgents")}
+                      </button>
+                    </div>
                   )}
                 </div>
               ) : (
@@ -942,14 +1015,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
 
                     const primaryTargetLeaf: BrowsedModelLeaf | null =
                       row.kind === "group" ? (activeGroupChild ?? row.children[0] ?? null) : row;
-                    const rowEffort: ReasoningEffort | null =
-                      primaryTargetLeaf && primaryTargetLeaf.thinkingOptions.length > 0
-                        ? isModelActive
-                          ? effectiveActiveEffort
-                          : (primaryTargetLeaf.defaultEffort ??
-                            primaryTargetLeaf.thinkingOptions[0]?.effort ??
-                            null)
-                        : null;
+                    const rowEffort = resolveLeafEffort(primaryTargetLeaf, isModelActive);
                     const rowSecondary =
                       row.kind === "group"
                         ? [
@@ -995,19 +1061,15 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                             }
                           }}
                           onKeyDown={(e) => {
-                            if (e.key === "ArrowDown") {
+                            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                               e.preventDefault();
-                              const nextRow = browsedRows[(rowIdx + 1) % browsedRows.length];
+                              const delta = e.key === "ArrowDown" ? 1 : -1;
+                              const nextRow = browsedRows[(rowIdx + delta + browsedRows.length) % browsedRows.length];
                               if (nextRow) rowRefs.current.get(nextRow.key)?.focus();
-                            } else if (e.key === "ArrowUp") {
-                              e.preventDefault();
-                              const prevRow =
-                                browsedRows[(rowIdx - 1 + browsedRows.length) % browsedRows.length];
-                              if (prevRow) rowRefs.current.get(prevRow.key)?.focus();
                             } else if (e.key === "ArrowRight" && hasFlyout) {
                               e.preventDefault();
                               scheduleFlyoutRow(row.key, e.currentTarget, true);
-                              focusFlyoutFirstItem();
+                              focusFirstButton(thinkingSubmenuRef);
                             }
                           }}
                           onClick={() => {
@@ -1049,55 +1111,29 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                           </div>
                         </button>
 
-                        {hasFlyout ? (
-                          <button
-                            type="button"
-                            aria-label={t("composer.thinkingOptionsAria", { model: row.label })}
-                            aria-expanded={isSubOpen}
-                            onMouseEnter={() => {
-                              const rowEl = rowRefs.current.get(row.key) ?? null;
-                              scheduleFlyoutRow(row.key, rowEl, true);
-                            }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const rowEl = rowRefs.current.get(row.key) ?? null;
-                              if (isSubOpen) {
-                                scheduleFlyoutRow(null, null, true);
-                              } else {
-                                scheduleFlyoutRow(row.key, rowEl, true);
-                                focusFlyoutFirstItem();
-                              }
-                            }}
-                            className="text-ink-muted group-hover/model:text-ink-primary mr-0.5 inline-flex size-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] transition-colors"
-                          >
-                            {isModelActive ? (
-                              <span className="relative inline-flex size-3.5 items-center justify-center">
-                                <Check
-                                  className={cn(
-                                    "text-ink-primary size-3.5 stroke-[1.9] transition-opacity duration-120",
-                                    isSubOpen
-                                      ? "opacity-0"
-                                      : "opacity-100 group-hover/model:opacity-0",
-                                  )}
-                                />
-                                <ChevronRight
-                                  className={cn(
-                                    "absolute inset-0 size-3.5 stroke-[1.75] transition-opacity duration-120",
-                                    isSubOpen
-                                      ? "opacity-100"
-                                      : "opacity-0 group-hover/model:opacity-100",
-                                  )}
-                                />
-                              </span>
-                            ) : (
-                              <ChevronRight className="size-3.5 shrink-0 stroke-[1.75]" />
-                            )}
-                          </button>
-                        ) : isModelActive ? (
-                          <span className="mr-0.5 inline-flex size-[22px] shrink-0 items-center justify-center">
-                            <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
-                          </span>
-                        ) : null}
+                        <FlyoutTrailingIndicator
+                          hasFlyout={hasFlyout}
+                          isActive={isModelActive}
+                          isOpen={isSubOpen}
+                          ariaLabel={t("composer.thinkingOptionsAria", { model: row.label })}
+                          hoverGroupClass={{
+                            hideCheck: "group-hover/model:opacity-0",
+                            showChevron: "group-hover/model:opacity-100",
+                            textHover: "group-hover/model:text-ink-primary",
+                          }}
+                          onMouseEnter={() =>
+                            scheduleFlyoutRow(row.key, rowRefs.current.get(row.key) ?? null, true)
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isSubOpen) {
+                              scheduleFlyoutRow(null, null, true);
+                            } else {
+                              scheduleFlyoutRow(row.key, rowRefs.current.get(row.key) ?? null, true);
+                              focusFirstButton(thinkingSubmenuRef);
+                            }
+                          }}
+                        />
                       </div>
                     );
                   })}
@@ -1120,35 +1156,18 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                         hoverIntentTimerRef.current = null;
                       }
                     }}
-                    onKeyDown={(e) => {
-                      if (e.key === "ArrowLeft" || e.key === "Escape") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const keyToFocus = hoveredRow.key;
-                        scheduleFlyoutRow(null, null, true);
-                        rowRefs.current.get(keyToFocus)?.focus();
-                        return;
-                      }
-                      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                        const buttons = Array.from(
-                          thinkingSubmenuRef.current?.querySelectorAll<HTMLButtonElement>(
-                            "[data-l2-item='true']:not(:disabled)",
-                          ) ?? [],
-                        );
-                        if (buttons.length === 0) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const currentIdx = buttons.indexOf(
-                          document.activeElement as HTMLButtonElement,
-                        );
-                        const delta = e.key === "ArrowDown" ? 1 : -1;
-                        const nextIdx =
-                          currentIdx < 0
-                            ? 0
-                            : (currentIdx + delta + buttons.length) % buttons.length;
-                        buttons[nextIdx]?.focus();
-                      }
-                    }}
+                    onKeyDown={(e) =>
+                      handleFlyoutKeyboard(
+                        e,
+                        thinkingSubmenuRef.current,
+                        "[data-l2-item='true']:not(:disabled)",
+                        () => {
+                          const keyToFocus = hoveredRow.key;
+                          scheduleFlyoutRow(null, null, true);
+                          rowRefs.current.get(keyToFocus)?.focus();
+                        },
+                      )
+                    }
                     className={cn(
                       "pointer-events-auto absolute z-50",
                       submenuPos.flipLeft
@@ -1166,19 +1185,11 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                         className="text-popover-foreground floating-surface orbit-inline-flyout-side border-border-default relative flex w-[188px] flex-col gap-0.5 rounded-[11px] border p-1"
                       >
                         {hoveredRow.children.map((child) => {
-                          const isChildActive =
-                            effectiveBrowsedProvider === activeProvider &&
-                            resolvedSelectedModelIdOnActive?.toLowerCase() ===
-                              child.id.toLowerCase();
+                          const isChildActive = isModelLeafActive(child.id);
                           const isL3Open = hoveredSubKey === child.key;
                           const childHasFlyout =
                             child.thinkingOptions.length > 0 || child.supportsFastMode;
-                          const childEffort: ReasoningEffort | null =
-                            child.thinkingOptions.length > 0
-                              ? isChildActive
-                                ? effectiveActiveEffort
-                                : (child.defaultEffort ?? child.thinkingOptions[0]?.effort ?? null)
-                              : null;
+                          const childEffort = resolveLeafEffort(child, isChildActive);
                           const childEffortLabel = childEffort
                             ? formatEffortLabel(childEffort, t)
                             : null;
@@ -1218,7 +1229,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                       e.preventDefault();
                                       e.stopPropagation();
                                       scheduleLevel3Row(child.key, e.currentTarget, true);
-                                      focusLevel3FirstItem();
+                                      focusFirstButton(level3SubmenuRef);
                                     }
                                   }}
                                   onClick={(e) => {
@@ -1252,57 +1263,29 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                   </div>
                                 </button>
 
-                              {childHasFlyout ? (
-                                <button
-                                  type="button"
-                                  aria-label={t("composer.thinkingOptionsAria", {
-                                    model: child.label,
-                                  })}
-                                  aria-expanded={isL3Open}
-                                  onMouseEnter={() => {
-                                    const el = subRowRefs.current.get(child.key) ?? null;
-                                    scheduleLevel3Row(child.key, el, true);
-                                  }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const el = subRowRefs.current.get(child.key) ?? null;
-                                    if (isL3Open) {
-                                      scheduleLevel3Row(null, null, true);
-                                    } else {
-                                      scheduleLevel3Row(child.key, el, true);
-                                      focusLevel3FirstItem();
-                                    }
-                                  }}
-                                  className="text-ink-muted group-hover/submodel:text-ink-primary mr-0.5 inline-flex size-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] transition-colors"
-                                >
-                                  {isChildActive ? (
-                                    <span className="relative inline-flex size-3.5 items-center justify-center">
-                                      <Check
-                                        className={cn(
-                                          "text-ink-primary size-3.5 stroke-[1.9] transition-opacity duration-120",
-                                          isL3Open
-                                            ? "opacity-0"
-                                            : "opacity-100 group-hover/submodel:opacity-0",
-                                        )}
-                                      />
-                                      <ChevronRight
-                                        className={cn(
-                                          "absolute inset-0 size-3.5 stroke-[1.75] transition-opacity duration-120",
-                                          isL3Open
-                                            ? "opacity-100"
-                                            : "opacity-0 group-hover/submodel:opacity-100",
-                                        )}
-                                      />
-                                    </span>
-                                  ) : (
-                                    <ChevronRight className="size-3.5 shrink-0 stroke-[1.75]" />
-                                  )}
-                                </button>
-                              ) : isChildActive ? (
-                                <span className="mr-0.5 inline-flex size-[22px] shrink-0 items-center justify-center">
-                                  <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
-                                </span>
-                              ) : null}
+                              <FlyoutTrailingIndicator
+                                hasFlyout={childHasFlyout}
+                                isActive={isChildActive}
+                                isOpen={isL3Open}
+                                ariaLabel={t("composer.thinkingOptionsAria", { model: child.label })}
+                                hoverGroupClass={{
+                                  hideCheck: "group-hover/submodel:opacity-0",
+                                  showChevron: "group-hover/submodel:opacity-100",
+                                  textHover: "group-hover/submodel:text-ink-primary",
+                                }}
+                                onMouseEnter={() =>
+                                  scheduleLevel3Row(child.key, subRowRefs.current.get(child.key) ?? null, true)
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (isL3Open) {
+                                    scheduleLevel3Row(null, null, true);
+                                  } else {
+                                    scheduleLevel3Row(child.key, subRowRefs.current.get(child.key) ?? null, true);
+                                    focusFirstButton(level3SubmenuRef);
+                                  }
+                                }}
+                              />
                             </div>
                           );
                         })}
@@ -1320,35 +1303,18 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                   subHoverIntentTimerRef.current = null;
                                 }
                               }}
-                              onKeyDown={(e) => {
-                                if (e.key === "ArrowLeft" || e.key === "Escape") {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  const keyToFocus = hoveredSubModel.key;
-                                  scheduleLevel3Row(null, null, true);
-                                  subRowRefs.current.get(keyToFocus)?.focus();
-                                  return;
-                                }
-                                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                                  const buttons = Array.from(
-                                    level3SubmenuRef.current?.querySelectorAll<HTMLButtonElement>(
-                                      "button:not(:disabled)",
-                                    ) ?? [],
-                                  );
-                                  if (buttons.length === 0) return;
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  const currentIdx = buttons.indexOf(
-                                    document.activeElement as HTMLButtonElement,
-                                  );
-                                  const delta = e.key === "ArrowDown" ? 1 : -1;
-                                  const nextIdx =
-                                    currentIdx < 0
-                                      ? 0
-                                      : (currentIdx + delta + buttons.length) % buttons.length;
-                                  buttons[nextIdx]?.focus();
-                                }
-                              }}
+                              onKeyDown={(e) =>
+                                handleFlyoutKeyboard(
+                                  e,
+                                  level3SubmenuRef.current,
+                                  "button:not(:disabled)",
+                                  () => {
+                                    const keyToFocus = hoveredSubModel.key;
+                                    scheduleLevel3Row(null, null, true);
+                                    subRowRefs.current.get(keyToFocus)?.focus();
+                                  },
+                                )
+                              }
                               className={cn(
                                 "pointer-events-auto absolute z-50",
                                 level3Pos.flipLeft ? "right-full pr-1.5" : "left-full pl-1.5",
@@ -1358,52 +1324,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                 data-side={level3Pos.flipLeft ? "left" : "right"}
                                 className="text-popover-foreground floating-surface orbit-inline-flyout-side border-border-default flex w-max min-w-[132px] max-w-[184px] flex-col gap-0.5 rounded-[11px] border p-1"
                               >
-                                {hoveredSubModel.thinkingOptions.map((opt) => {
-                                  const isHoveredSubActive =
-                                    effectiveBrowsedProvider === activeProvider &&
-                                    resolvedSelectedModelIdOnActive?.toLowerCase() ===
-                                      hoveredSubModel.id.toLowerCase();
-                                  const isEffortSelected = isHoveredSubActive
-                                    ? opt.effort === effectiveActiveEffort
-                                    : opt.effort === hoveredSubModel.defaultEffort;
-                                  const isSelected = isEffortSelected && isHoveredSubActive;
-                                  return (
-                                    <button
-                                      key={opt.effort}
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        handleSelectModelAndEffort(
-                                          effectiveBrowsedProvider,
-                                          hoveredSubModel.id,
-                                          opt.effort,
-                                          hoveredSubModel.supportsFastMode ? undefined : false,
-                                        );
-                                        setModelPopoverOpen(false);
-                                      }}
-                                      className={cn(
-                                        "focus-visible:ring-ring/40 flex h-[28px] w-full cursor-pointer items-center justify-between gap-3 rounded-[7px] px-2 text-left outline-none transition-colors focus-visible:ring-1",
-                                        isSelected
-                                          ? "bg-accent text-ink-primary"
-                                          : "hover:bg-accent/65",
-                                      )}
-                                    >
-                                      <span
-                                        className={cn(
-                                          "truncate text-[13px] leading-normal",
-                                          isSelected
-                                            ? "text-ink-primary font-medium"
-                                            : "text-ink-secondary font-normal",
-                                        )}
-                                      >
-                                        {formatEffortLabel(opt.effort, t)}
-                                      </span>
-                                      {isSelected && (
-                                        <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
-                                      )}
-                                    </button>
-                                  );
-                                })}
+                                {renderThinkingOptionButtons(hoveredSubModel, false)}
                               </div>
                             </div>
                           )}
@@ -1413,69 +1334,12 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                         data-side={submenuPos.flipLeft ? "left" : "right"}
                         className="text-popover-foreground floating-surface orbit-inline-flyout-side border-border-default flex w-max min-w-[132px] max-w-[184px] flex-col gap-0.5 rounded-[11px] border p-1"
                       >
-                        {hoveredRow.thinkingOptions.map((opt) => {
-                          const isHoveredModelActive =
-                            effectiveBrowsedProvider === activeProvider &&
-                            resolvedSelectedModelIdOnActive?.toLowerCase() ===
-                              hoveredRow.id.toLowerCase();
-                          const isEffortSelected = isHoveredModelActive
-                            ? opt.effort === effectiveActiveEffort
-                            : opt.effort === hoveredRow.defaultEffort;
-                          const isSelected = isEffortSelected && isHoveredModelActive;
-                          const effortLabel = formatEffortLabel(opt.effort, t);
-                          return (
-                            <button
-                              key={opt.effort}
-                              data-l2-item="true"
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleSelectModelAndEffort(
-                                  effectiveBrowsedProvider,
-                                  hoveredRow.id,
-                                  opt.effort,
-                                  hoveredRow.supportsFastMode ? undefined : false,
-                                );
-                                setModelPopoverOpen(false);
-                              }}
-                              className={cn(
-                                "focus-visible:ring-ring/40 flex h-[28px] w-full cursor-pointer items-center justify-between gap-3 rounded-[7px] px-2 text-left outline-none transition-colors focus-visible:ring-1",
-                                isSelected
-                                  ? "bg-accent text-ink-primary"
-                                  : "hover:bg-accent/65",
-                              )}
-                            >
-                              <span
-                                className={cn(
-                                  "truncate text-[13px] leading-normal",
-                                  isSelected
-                                    ? "text-ink-primary font-medium"
-                                    : "text-ink-secondary font-normal",
-                                )}
-                              >
-                                {effortLabel}
-                              </span>
-                              {isSelected && (
-                                <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
-                              )}
-                            </button>
-                          );
-                        })}
+                        {renderThinkingOptionButtons(hoveredRow, true)}
 
                         {hoveredRow.supportsFastMode && (() => {
-                          const isHoveredModelActive =
-                            effectiveBrowsedProvider === activeProvider &&
-                            resolvedSelectedModelIdOnActive?.toLowerCase() ===
-                              hoveredRow.id.toLowerCase();
+                          const isHoveredModelActive = isModelLeafActive(hoveredRow.id);
                           const fastChecked = isHoveredModelActive && isFastActive;
-                          const targetEffort: ReasoningEffort | null =
-                            hoveredRow.thinkingOptions.length > 0
-                              ? isHoveredModelActive
-                                ? effectiveActiveEffort
-                                : (hoveredRow.defaultEffort ??
-                                  hoveredRow.thinkingOptions[0]?.effort ??
-                                  null)
-                              : null;
+                          const targetEffort = resolveLeafEffort(hoveredRow, isHoveredModelActive);
                           return (
                             <>
                               {hoveredRow.thinkingOptions.length > 0 && (

@@ -1,0 +1,826 @@
+//! Agent session lifecycle, provider metadata, model catalogs, host identity,
+//! composer draft sync, quota snapshots, and control-operation status types.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::{AttentionState, MeshScope, PromptBadge, WorkspaceClusterSuggestion, wire_is_false};
+
+/// First-class supported coding agent CLIs in Orbit (native drivers + Universal ACP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    #[serde(alias = "agy")]
+    Antigravity,
+    #[serde(alias = "openai")]
+    Codex,
+    #[serde(alias = "claude", alias = "claude-code")]
+    ClaudeCode,
+    #[serde(rename = "opencode", alias = "open_code", alias = "open-code")]
+    OpenCode,
+    #[serde(alias = "gemini", alias = "gemini-cli")]
+    GeminiCli,
+    #[serde(alias = "cursor", alias = "cursor-agent")]
+    CursorAgent,
+    #[serde(alias = "github_copilot", alias = "github-copilot")]
+    Copilot,
+    Goose,
+    #[serde(alias = "pi-coding-agent", alias = "pi_coding_agent")]
+    Pi,
+    #[serde(alias = "kimi_cli", alias = "kimi-cli")]
+    Kimi,
+    Cline,
+    #[serde(
+        alias = "vibe",
+        alias = "vibe_acp",
+        alias = "vibe-acp",
+        alias = "mistral-vibe"
+    )]
+    MistralVibe,
+    #[serde(alias = "auggie", alias = "augment_code", alias = "augment-code")]
+    Augment,
+    Acp,
+}
+
+impl ProviderKind {
+    const NATIVE_PROVIDERS: [Self; 13] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Antigravity,
+        Self::OpenCode,
+        Self::GeminiCli,
+        Self::CursorAgent,
+        Self::Copilot,
+        Self::Goose,
+        Self::Pi,
+        Self::Kimi,
+        Self::Cline,
+        Self::MistralVibe,
+        Self::Augment,
+    ];
+
+    const ALL_PROVIDERS: [Self; 14] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Antigravity,
+        Self::OpenCode,
+        Self::GeminiCli,
+        Self::CursorAgent,
+        Self::Copilot,
+        Self::Goose,
+        Self::Pi,
+        Self::Kimi,
+        Self::Cline,
+        Self::MistralVibe,
+        Self::Augment,
+        Self::Acp,
+    ];
+
+    /// All 13 first-class native coding agent providers in canonical display order.
+    pub const fn native_all() -> &'static [Self] {
+        &Self::NATIVE_PROVIDERS
+    }
+
+    /// All 14 coding agent providers (13 native + Universal ACP) in canonical display order.
+    pub const fn all() -> &'static [Self] {
+        &Self::ALL_PROVIDERS
+    }
+
+    /// Canonical wire/config slug matching serde serialization.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude_code",
+            Self::OpenCode => "opencode",
+            Self::GeminiCli => "gemini_cli",
+            Self::CursorAgent => "cursor_agent",
+            Self::Copilot => "copilot",
+            Self::Goose => "goose",
+            Self::Pi => "pi",
+            Self::Kimi => "kimi",
+            Self::Cline => "cline",
+            Self::MistralVibe => "mistral_vibe",
+            Self::Augment => "augment",
+            Self::Acp => "acp",
+        }
+    }
+
+    /// Parse a provider slug or common CLI alias (case-insensitive).
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "codex" | "openai" => Some(Self::Codex),
+            "claude_code" | "claude-code" | "claude" => Some(Self::ClaudeCode),
+            "opencode" | "open_code" | "open-code" => Some(Self::OpenCode),
+            "gemini_cli" | "gemini-cli" | "gemini" => Some(Self::GeminiCli),
+            "cursor_agent" | "cursor-agent" | "cursor" => Some(Self::CursorAgent),
+            "copilot" | "github_copilot" | "github-copilot" | "gh-copilot" => Some(Self::Copilot),
+            "goose" => Some(Self::Goose),
+            "pi" | "pi-coding-agent" | "pi_coding_agent" => Some(Self::Pi),
+            "kimi" | "kimi_cli" | "kimi-cli" => Some(Self::Kimi),
+            "cline" => Some(Self::Cline),
+            "mistral_vibe" | "mistral-vibe" | "vibe" | "vibe-acp" | "vibe_acp" => {
+                Some(Self::MistralVibe)
+            }
+            "augment" | "auggie" | "augment_code" | "augment-code" => Some(Self::Augment),
+            "acp" => Some(Self::Acp),
+            _ => None,
+        }
+    }
+
+    pub const fn default_binary(self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude",
+            Self::OpenCode => "opencode",
+            Self::GeminiCli => "gemini",
+            Self::CursorAgent => "cursor-agent",
+            Self::Copilot => "copilot",
+            Self::Goose => "goose",
+            Self::Pi => "pi",
+            Self::Kimi => "kimi",
+            Self::Cline => "cline",
+            Self::MistralVibe => "vibe-acp",
+            Self::Augment => "auggie",
+            Self::Acp => "acp",
+        }
+    }
+
+    /// Alternate binary names checked during PATH discovery when `default_binary()` is absent.
+    pub const fn fallback_binaries(self) -> &'static [&'static str] {
+        match self {
+            Self::MistralVibe => &["vibe"],
+            _ => &[],
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Codex => "Codex",
+            Self::ClaudeCode => "Claude Code",
+            Self::OpenCode => "OpenCode",
+            Self::GeminiCli => "Gemini CLI",
+            Self::CursorAgent => "Cursor Agent",
+            Self::Copilot => "GitHub Copilot",
+            Self::Goose => "Goose",
+            Self::Pi => "Pi",
+            Self::Kimi => "Kimi CLI",
+            Self::Cline => "Cline",
+            Self::MistralVibe => "Mistral Vibe",
+            Self::Augment => "Augment",
+            Self::Acp => "ACP Agent",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Antigravity => "AGY",
+            Self::Codex => "Codex",
+            Self::ClaudeCode => "Claude",
+            Self::OpenCode => "OpenCode",
+            Self::GeminiCli => "Gemini",
+            Self::CursorAgent => "Cursor",
+            Self::Copilot => "Copilot",
+            Self::Goose => "Goose",
+            Self::Pi => "Pi",
+            Self::Kimi => "Kimi",
+            Self::Cline => "Cline",
+            Self::MistralVibe => "Vibe",
+            Self::Augment => "Augment",
+            Self::Acp => "ACP",
+        }
+    }
+
+    pub const fn env_override_key(self) -> &'static str {
+        match self {
+            Self::Antigravity => "ORBIT_AGY_BIN",
+            Self::Codex => "ORBIT_CODEX_BIN",
+            Self::ClaudeCode => "ORBIT_CLAUDE_BIN",
+            Self::OpenCode => "ORBIT_OPENCODE_BIN",
+            Self::GeminiCli => "ORBIT_GEMINI_BIN",
+            Self::CursorAgent => "ORBIT_CURSOR_AGENT_BIN",
+            Self::Copilot => "ORBIT_COPILOT_BIN",
+            Self::Goose => "ORBIT_GOOSE_BIN",
+            Self::Pi => "ORBIT_PI_BIN",
+            Self::Kimi => "ORBIT_KIMI_BIN",
+            Self::Cline => "ORBIT_CLINE_BIN",
+            Self::MistralVibe => "ORBIT_VIBE_BIN",
+            Self::Augment => "ORBIT_AUGGIE_BIN",
+            Self::Acp => "ORBIT_ACP_BIN",
+        }
+    }
+
+    pub const fn protocol_transport(self) -> &'static str {
+        match self {
+            Self::Antigravity => "acp-stdio + transcript",
+            Self::Codex => "app-server json-rpc",
+            Self::ClaudeCode => "stream-json control",
+            Self::Pi => "pi-rpc jsonl",
+            Self::OpenCode
+            | Self::GeminiCli
+            | Self::CursorAgent
+            | Self::Copilot
+            | Self::Goose
+            | Self::Kimi
+            | Self::Cline
+            | Self::MistralVibe
+            | Self::Augment => "acp-stdio",
+            Self::Acp => "acp-generic-stdio",
+        }
+    }
+
+    /// Returns `true` for the 9 first-class ACP stdio providers powered by `acp_providers`.
+    pub const fn is_acp_stdio_provider(self) -> bool {
+        matches!(
+            self,
+            Self::OpenCode
+                | Self::GeminiCli
+                | Self::CursorAgent
+                | Self::Copilot
+                | Self::Goose
+                | Self::Kimi
+                | Self::Cline
+                | Self::MistralVibe
+                | Self::Augment
+        )
+    }
+}
+
+/// Normalized permission/execution mode across all providers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    Default,
+    #[serde(rename = "auto")]
+    Auto,
+    Plan,
+    AcceptEdits,
+    FullAccess,
+    Custom(String),
+}
+
+/// Normalized reasoning effort / thinking budget across Codex, Claude Code, and Antigravity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Off,
+    Low,
+    Medium,
+    High,
+    #[serde(alias = "extra_high")]
+    Xhigh,
+    Max,
+    Ultra,
+}
+
+impl ReasoningEffort {
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "low" | "minimal" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "extra_high" | "extra-high" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            "ultra" | "ultracode" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Xhigh => "Extra High",
+            Self::Max => "Max",
+            Self::Ultra => "Ultra",
+        }
+    }
+}
+
+/// Supported reasoning/thinking option for a specific provider model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingOptionSpec {
+    pub effort: ReasoningEffort,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Discovered or manifest model entry for a provider (Paseo-style catalog model).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub default_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub thinking_options: Vec<ThinkingOptionSpec>,
+    #[serde(default)]
+    pub supports_fast_mode: bool,
+}
+
+/// Dynamic model & thinking catalog for a single provider on a specific Orbit host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelCatalog {
+    pub provider: ProviderKind,
+    pub models: Vec<ProviderModelSpec>,
+    #[serde(default)]
+    pub configured_default_model: Option<String>,
+    #[serde(default)]
+    pub configured_default_effort: Option<ReasoningEffort>,
+}
+
+fn wire_is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Authoritative structured breakdown of asynchronous dependencies keeping a session waiting
+/// (strictly separated from foreground model execution and notification debounce windows).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWaitingSummary {
+    /// Armed conditional timers or provider-internal schedule timers.
+    #[serde(default, skip_serializing_if = "wire_is_zero_u32")]
+    pub timers: u32,
+    /// Active owned subagents (managed descendants, running provider subagents, or owned
+    /// non-cyclic finish subscriptions, deduplicated by target).
+    #[serde(default, skip_serializing_if = "wire_is_zero_u32")]
+    pub subagents: u32,
+    /// Active non-timer blocking background commands / tasks (e.g. background shell builds).
+    #[serde(default, skip_serializing_if = "wire_is_zero_u32")]
+    pub background_tasks: u32,
+    /// Active autonomous Goal runs (`Running` or `Verifying`).
+    #[serde(default, skip_serializing_if = "wire_is_zero_u32")]
+    pub goals: u32,
+}
+
+impl AgentWaitingSummary {
+    pub const fn is_empty(&self) -> bool {
+        self.timers == 0 && self.subagents == 0 && self.background_tasks == 0 && self.goals == 0
+    }
+
+    pub const fn is_timer_only(&self) -> bool {
+        self.timers > 0 && self.subagents == 0 && self.background_tasks == 0 && self.goals == 0
+    }
+
+    pub const fn has_non_timer_work(&self) -> bool {
+        self.subagents > 0 || self.background_tasks > 0 || self.goals > 0
+    }
+
+    /// Concise English waiting summary (e.g. `"Waiting for 1 timer"`, `"Waiting for 2 subagents"`,
+    /// `"Waiting for 1 timer, 2 subagents"`). Returns `None` when empty.
+    pub fn waiting_label(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if self.subagents > 0 {
+            parts.push(if self.subagents == 1 {
+                "1 subagent".to_string()
+            } else {
+                format!("{} subagents", self.subagents)
+            });
+        }
+        if self.background_tasks > 0 {
+            parts.push(if self.background_tasks == 1 {
+                "1 background task".to_string()
+            } else {
+                format!("{} background tasks", self.background_tasks)
+            });
+        }
+        if self.timers > 0 {
+            parts.push(if self.timers == 1 {
+                "1 timer".to_string()
+            } else {
+                format!("{} timers", self.timers)
+            });
+        }
+        if self.goals > 0 {
+            parts.push(if self.goals == 1 {
+                "1 goal".to_string()
+            } else {
+                format!("{} goals", self.goals)
+            });
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("Waiting for {}", parts.join(", ")))
+        }
+    }
+}
+
+/// Strict algebraic lifecycle state machine for a managed agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AgentStatus {
+    Initializing,
+    Idle,
+    Running {
+        turn_id: String,
+    },
+    /// Post-turn autonomous wakeup (e.g. background subagent, timer, or async task completion).
+    AutonomousWakeup {
+        turn_id: String,
+        source: String,
+    },
+    /// Blocked on interactive tool approval or clarifying question from the user.
+    AwaitingPermission {
+        turn_id: String,
+        request_id: String,
+    },
+    Error {
+        message: String,
+        recoverable: bool,
+    },
+    Closed,
+}
+
+impl AgentStatus {
+    /// Returns `true` when the foreground turn has completed and the session is only
+    /// keeping track of asynchronous background tasks or timers (ready for new user prompts immediately).
+    pub fn is_background_waiting(&self) -> bool {
+        matches!(
+            self,
+            AgentStatus::AutonomousWakeup { source, .. }
+                if source.trim().starts_with("waiting:")
+        )
+    }
+
+    /// Returns `true` when `is_background_waiting()` represents exclusively timer/schedule waits
+    /// (e.g. `"waiting:1 timer"`, `"waiting:2 timers"`) rather than active non-daemon shell/task
+    /// execution.
+    pub fn is_timer_only_waiting(&self) -> bool {
+        let AgentStatus::AutonomousWakeup { source, .. } = self else {
+            return false;
+        };
+        let Some(rest) = source.trim().strip_prefix("waiting:") else {
+            return false;
+        };
+        let lower = rest.trim().to_ascii_lowercase();
+        lower == "timer"
+            || lower == "timers"
+            || lower.ends_with(" timer")
+            || lower.ends_with(" timers")
+    }
+
+    /// Returns `true` when `is_background_waiting()` represents active non-daemon background work
+    /// (e.g. a running build/test command) rather than a quiet timer wait.
+    pub fn is_non_timer_background_waiting(&self) -> bool {
+        self.is_background_waiting() && !self.is_timer_only_waiting()
+    }
+
+    /// Returns `true` when a foreground turn or active autonomous wakeup is actively executing.
+    pub fn is_foreground_busy(&self) -> bool {
+        match self {
+            AgentStatus::Initializing | AgentStatus::Running { .. } => true,
+            AgentStatus::AutonomousWakeup { source, .. } => !source.trim().starts_with("waiting:"),
+            AgentStatus::Idle
+            | AgentStatus::AwaitingPermission { .. }
+            | AgentStatus::Error { .. }
+            | AgentStatus::Closed => false,
+        }
+    }
+
+    /// Extracts provider-reported waiting counts from legacy `"waiting:..."` status strings
+    /// (`AutonomousWakeup { source: "waiting:..." }`) so callers have a single parser.
+    pub fn provider_waiting_counts(&self) -> (u32, u32) {
+        let AgentStatus::AutonomousWakeup { source, .. } = self else {
+            return (0, 0);
+        };
+        let Some(rest) = source.trim().strip_prefix("waiting:") else {
+            return (0, 0);
+        };
+        let mut timers: u32 = 0;
+        let mut bg_tasks: u32 = 0;
+        for part in rest.split([',', '+']) {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let count = trimmed
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.parse::<u32>().ok())
+                .unwrap_or(1)
+                .max(1);
+            if trimmed == "timer"
+                || trimmed == "timers"
+                || trimmed.ends_with(" timer")
+                || trimmed.ends_with(" timers")
+            {
+                timers = timers.saturating_add(count);
+            } else {
+                bg_tasks = bg_tasks.saturating_add(count);
+            }
+        }
+        if timers == 0 && bg_tasks == 0 {
+            if self.is_timer_only_waiting() {
+                timers = 1;
+            } else {
+                bg_tasks = 1;
+            }
+        }
+        (timers, bg_tasks)
+    }
+}
+
+/// Host identity and metadata for Multi-Host fleet management.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub host_id: String,
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub public_key_b64: String,
+    pub protocol_version: u32,
+    pub daemon_version: String,
+    pub available_providers: Vec<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_endpoints: Vec<String>,
+    /// Whether this daemon enforces `FlushQueuedPromptNow.steer_only_if_no_pending_gates`
+    /// atomically without cancelling pending human permission or question gates.
+    /// Older v4 daemons omit this field (decoding as `false`).
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub supports_safe_queue_flush: bool,
+    /// True when the daemon enforces authoritative server-side CAS (`expected_revision`)
+    /// on `WireMessage::UpdateWorkspaceBoard` and returns `WorkspaceBoardSnapshot { conflict, .. }`.
+    /// Older daemons omit this field, which deserializes as `false`.
+    #[serde(default)]
+    pub board_cas_supported: bool,
+    /// True when the daemon supports fire-and-forget live composer draft & pre-creation config
+    /// synchronization (`WireMessage::SyncComposerDraft` / `ComposerDraftUpdated` /
+    /// `ComposerDraftsSnapshot`) and broadcasts `OrchestrationConfigSnapshot` on default mode change.
+    /// Older daemons omit this field, which deserializes as `false`.
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub composer_draft_sync_supported: bool,
+    /// True when the daemon supports warm read-only `/btw` side sessions (`WarmSideSession`,
+    /// `CancelSideQuestion`, `GetSideQuestionThread`, `ResetSideQuestionThread`,
+    /// `PromoteSideQuestionToSession`, and structured `SideQuestionEvent` streaming).
+    /// Older daemons omit this field, which deserializes as `false`.
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub supports_rich_side_sessions: bool,
+    /// True when the daemon honors `orbit.mode_exact = "1"` on `WireMessage::CreateAgent` so an
+    /// explicit `SessionMode::Default` ("Ask") override is never widened to a profile's broader
+    /// default mode. Older daemons omit this field (decoding as `false`).
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub supports_exact_create_mode: bool,
+}
+
+/// Hard UTF-8 byte cap for a single live-synced composer draft (64 KiB) to bound RAM and relay traffic.
+pub const MAX_SYNCED_COMPOSER_DRAFT_BYTES: usize = 65_536;
+
+/// Canonical daemon scope key for unsent new-session composer drafts (text + pre-creation config).
+pub const COMPOSER_DRAFT_NEW_SESSION_SCOPE: &str = "__draft__";
+
+/// Truncate a UTF-8 string cleanly at a valid char boundary so its byte length is `<= max_bytes`.
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_string()
+}
+
+/// Optional composer session configuration carried alongside a live draft (primarily used for
+/// pre-creation new-session drafts where no daemon `AgentSummary` exists yet).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposerDraftConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    /// Explicitly serialize `null` when cleared so peer clients can distinguish resetting back to
+    /// default/non-ACP from omitted legacy fields while remaining 100% compatible with older readers.
+    #[serde(default)]
+    pub acp_agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SessionMode>,
+}
+
+/// Authoritative in-memory live composer draft state broadcast by `orbit-daemon` across all
+/// connected clients for a given scope (`agent_id` or `COMPOSER_DRAFT_NEW_SESSION_SCOPE`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposerDraftState {
+    pub scope_key: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ComposerDraftConfig>,
+    /// Daemon-assigned strictly monotonic revision (immune to client clock skew).
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_client_id: Option<String>,
+}
+
+/// Selectable LLM model option reported by an installed Provider CLI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub is_default: bool,
+}
+
+/// Synchronized follow-up prompt queued on the host daemon for multi-device visibility & offline drain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPromptView {
+    pub queue_id: String,
+    pub display_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub badges: Vec<PromptBadge>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Summary projection of an agent session for fast directory listing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSummary {
+    pub agent_id: String,
+    pub workspace_id: String,
+    pub cwd: String,
+    pub title: String,
+    pub provider: ProviderKind,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub fast_mode: bool,
+    pub mode: SessionMode,
+    pub status: AgentStatus,
+    pub parent_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_host_id: Option<String>,
+    pub latest_seq: u64,
+    /// Monotonic counter incremented on every server-side timeline rewind so offline/unsubscribed
+    /// clients detect history resets even after new post-rewind events surpass prior `latest_seq`.
+    #[serde(default)]
+    pub timeline_epoch: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default)]
+    pub auto_archive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub labels: HashMap<String, String>,
+    #[serde(default)]
+    pub attention: AttentionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    /// Authoritative timestamp of the most recent human prompt sent or successfully enqueued.
+    /// Never bumped by assistant streaming, worker notifications, status/permission changes,
+    /// auto-naming, workspace moves, or board edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_human_prompt_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_prompts: Vec<QueuedPromptView>,
+    /// Daemon-authoritative highest timeline `seq` read on ANY connected device (strictly monotonic).
+    #[serde(default)]
+    pub read_seq: u64,
+    /// Daemon-synced pinned flag for cross-device sidebar parity.
+    #[serde(default)]
+    pub is_pinned: bool,
+    /// Monotonic ordering weight for pinned conversations.
+    #[serde(default)]
+    pub pinned_order: i64,
+    /// Short collaborative handle unique within the agent's Mission Workspace (e.g. `lead`, `reviewer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Optional auto-clustering recommendation or reversible auto-group banner metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_suggestion: Option<WorkspaceClusterSuggestion>,
+    /// Concise 1-line AI-generated (or user-edited) summary of what this conversation is currently doing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<String>,
+    /// Optional source agent ID when this conversation was branched/forked from another thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_agent_id: Option<String>,
+    /// Optional source timeline sequence number at which this conversation forked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_at_seq: Option<u64>,
+    /// Optional ACP registry agent ID when `provider == ProviderKind::Acp` (e.g. `"opencode"`, `"gemini-cli"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    /// Daemon-authoritative live flag indicating this session still has in-flight asynchronous
+    /// dependencies (active managed/provider subagents, pending finish subscriptions, blocking
+    /// non-daemon background tasks, armed conditional timers, active running/verifying GoalRun,
+    /// or an active handoff grace window) and should not yet be treated as finally settled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_pending_async_work: bool,
+    /// Daemon-authoritative structured breakdown of why the session is currently waiting
+    /// (timers, subagents, blocking background tasks, active goals), strictly excluding
+    /// notification debounce grace windows. `None` when no real async dependency is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<AgentWaitingSummary>,
+    /// Daemon-authoritative Unix timestamp (ms) when the current foreground execution began
+    /// (populated only while foreground is actively busy; `None` when idle/waiting/closed/error).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_started_at_ms: Option<i64>,
+}
+
+impl AgentSummary {
+    /// Extract the isolated [`MeshScope`] assigned to this agent via reserved labels.
+    pub fn mesh_scope(&self) -> Option<MeshScope> {
+        MeshScope::from_labels(&self.labels)
+    }
+}
+
+/// Destination workspace strategy when forking/branching an existing conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ForkTarget {
+    #[default]
+    SameDirectory,
+    NewWorktree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+    },
+}
+
+/// Quota window snapshot (e.g. 5-hour rolling window, weekly quota, or credits).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub label: String,
+    pub used_percent: f32,
+    pub resets_at: Option<DateTime<Utc>>,
+    /// True when the upstream payload omitted quota usage/remaining fraction.
+    /// Must NEVER be interpreted as 100% remaining (`used_percent == 0.0`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderQuotaSnapshot {
+    pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_slot_id: Option<String>,
+    pub account_label: Option<String>,
+    pub windows: Vec<QuotaWindow>,
+    pub credits_remaining: Option<f64>,
+    pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Single persisted sub-operation inside a runtime control batch (`R38-03` / `R38-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlOperationItemView {
+    pub item_index: u32,
+    pub method: String,
+    pub field: String,
+    pub target_value: String,
+    pub rpc_id: String,
+    #[serde(default)]
+    pub rpc_id_num: i64,
+    /// `"reserved"` | `"dispatched"` | `"applied"` | `"rejected"` | `"write_failed"` | `"cancelled"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub resolved_at_shim_seq: u64,
+}
+
+/// Aggregated read-only status for a runtime control operation `op_id` (`ctrl_...`), returned
+/// over authenticated client RPC (`WireMessage::ControlOperationStatus`) and HarmonyOS N-API
+/// (`R38-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlOperationStatusView {
+    pub found: bool,
+    pub op_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// `"reserved"` | `"dispatched"` | `"applied"` | `"partially_applied"` | `"rejected"` |
+    /// `"write_failed"` | `"cancelled"` | `"not_found"`.
+    pub aggregate_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub items: Vec<ControlOperationItemView>,
+}

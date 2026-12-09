@@ -698,6 +698,58 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
     }
   }, [isManaged, hostId, tab.childAgentId, parentHostId, parentAgentId]);
 
+  const runtimeSummaryContent = (
+    <>
+      {effectiveProvider && (
+        <ProviderIcon provider={effectiveProvider} className="size-[13px] shrink-0 opacity-85" />
+      )}
+      {runtimeDisplay.agentLabel && (
+        <span className="text-ink-primary shrink-0 font-medium">{runtimeDisplay.agentLabel}</span>
+      )}
+      {(runtimeDisplay.modelLabel || effortLabelText) && (
+        <>
+          {runtimeDisplay.agentLabel && (
+            <span aria-hidden="true" className="text-ink-faint shrink-0">
+              ·
+            </span>
+          )}
+          <span className="flex min-w-0 items-center gap-1 overflow-hidden">
+            {runtimeDisplay.modelLabel && (
+              <span
+                title={runtimeDisplay.rawModel ?? runtimeDisplay.modelLabel}
+                className="text-ink-secondary min-w-0 truncate"
+              >
+                {runtimeDisplay.modelLabel}
+              </span>
+            )}
+            {effortLabelText && <span className="text-ink-muted shrink-0">{effortLabelText}</span>}
+          </span>
+        </>
+      )}
+    </>
+  );
+
+  const activeDecisionDock =
+    hasManagedDecisions && hostId && tab.childAgentId
+      ? {
+          hostId,
+          agentId: tab.childAgentId,
+          plan: pendingPlanApproval,
+          permissions: pendingPermissions,
+          questions: pendingQuestions,
+          subagentPermissions: nestedSubagentPermissions,
+        }
+      : showParentFallbackDock && parentHostId && parentAgentId
+        ? {
+            hostId: parentHostId,
+            agentId: parentAgentId,
+            plan: parentDecisions.pendingPlanApproval,
+            permissions: parentDecisions.parentPermissions,
+            questions: parentDecisions.parentQuestions,
+            subagentPermissions: undefined,
+          }
+        : null;
+
   return (
     <div className="orbit-stage-enter bg-surface-base flex min-h-0 flex-1 flex-col overflow-hidden">
       <div
@@ -731,41 +783,7 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
                         detailsOpen && "bg-accent",
                       )}
                     >
-                      {effectiveProvider && (
-                        <ProviderIcon
-                          provider={effectiveProvider}
-                          className="size-[13px] shrink-0 opacity-85"
-                        />
-                      )}
-                      {runtimeDisplay.agentLabel && (
-                        <span className="text-ink-primary shrink-0 font-medium">
-                          {runtimeDisplay.agentLabel}
-                        </span>
-                      )}
-                      {(runtimeDisplay.modelLabel || effortLabelText) && (
-                        <>
-                          {runtimeDisplay.agentLabel && (
-                            <span aria-hidden="true" className="text-ink-faint shrink-0">
-                              ·
-                            </span>
-                          )}
-                          <span className="flex min-w-0 items-center gap-1 overflow-hidden">
-                            {runtimeDisplay.modelLabel && (
-                              <span
-                                title={runtimeDisplay.rawModel ?? runtimeDisplay.modelLabel}
-                                className="text-ink-secondary min-w-0 truncate"
-                              >
-                                {runtimeDisplay.modelLabel}
-                              </span>
-                            )}
-                            {effortLabelText && (
-                              <span className="text-ink-muted shrink-0">
-                                {effortLabelText}
-                              </span>
-                            )}
-                          </span>
-                        </>
-                      )}
+                      {runtimeSummaryContent}
                       <ChevronDown
                         className={cn(
                           "text-ink-faint size-[11px] shrink-0 transition-transform duration-150",
@@ -885,41 +903,7 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
               </Popover>
             ) : (
               <div className="flex min-w-0 items-center gap-1.5 overflow-hidden px-1">
-                {effectiveProvider && (
-                  <ProviderIcon
-                    provider={effectiveProvider}
-                    className="size-[13px] shrink-0 opacity-85"
-                  />
-                )}
-                {runtimeDisplay.agentLabel && (
-                  <span className="text-ink-primary shrink-0 font-medium">
-                    {runtimeDisplay.agentLabel}
-                  </span>
-                )}
-                {(runtimeDisplay.modelLabel || effortLabelText) && (
-                  <>
-                    {runtimeDisplay.agentLabel && (
-                      <span aria-hidden="true" className="text-ink-faint shrink-0">
-                        ·
-                      </span>
-                    )}
-                    <span className="flex min-w-0 items-center gap-1 overflow-hidden">
-                      {runtimeDisplay.modelLabel && (
-                        <span
-                          title={runtimeDisplay.rawModel ?? runtimeDisplay.modelLabel}
-                          className="text-ink-secondary min-w-0 truncate"
-                        >
-                          {runtimeDisplay.modelLabel}
-                        </span>
-                      )}
-                      {effortLabelText && (
-                        <span className="text-ink-muted shrink-0">
-                          {effortLabelText}
-                        </span>
-                      )}
-                    </span>
-                  </>
-                )}
+                {runtimeSummaryContent}
               </div>
             )
           )}
@@ -1137,50 +1121,29 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
         </div>
       </ConversationViewport>
 
-      {hasManagedDecisions && hostId && tab.childAgentId ? (
+      {activeDecisionDock && (
         <div className="bg-surface-base relative z-20 shrink-0 pt-2">
-          {pendingPlanApproval && (
+          {activeDecisionDock.plan && (
             <PlanReviewCard
-              hostId={hostId}
-              agentId={tab.childAgentId}
+              hostId={activeDecisionDock.hostId}
+              agentId={activeDecisionDock.agentId}
               cwd={effectiveCwd}
-              plan={pendingPlanApproval}
+              plan={activeDecisionDock.plan}
               compact
             />
           )}
           <DecisionDock
-            hostId={hostId}
-            agentId={tab.childAgentId}
+            hostId={activeDecisionDock.hostId}
+            agentId={activeDecisionDock.agentId}
             cwd={effectiveCwd}
-            permissions={pendingPermissions}
-            questions={pendingQuestions}
-            subagentPermissions={nestedSubagentPermissions}
+            permissions={activeDecisionDock.permissions}
+            questions={activeDecisionDock.questions}
+            subagentPermissions={activeDecisionDock.subagentPermissions}
             registerGlobalShortcuts={false}
             compact
           />
         </div>
-      ) : showParentFallbackDock && parentHostId && parentAgentId ? (
-        <div className="bg-surface-base relative z-20 shrink-0 pt-2">
-          {parentDecisions.pendingPlanApproval && (
-            <PlanReviewCard
-              hostId={parentHostId}
-              agentId={parentAgentId}
-              cwd={effectiveCwd}
-              plan={parentDecisions.pendingPlanApproval}
-              compact
-            />
-          )}
-          <DecisionDock
-            hostId={parentHostId}
-            agentId={parentAgentId}
-            cwd={effectiveCwd}
-            permissions={parentDecisions.parentPermissions}
-            questions={parentDecisions.parentQuestions}
-            registerGlobalShortcuts={false}
-            compact
-          />
-        </div>
-      ) : null}
+      )}
 
       <PromptImageLightbox
         target={imagePreviewTarget}

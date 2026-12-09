@@ -7,11 +7,13 @@ import {
   summarizeActiveSubagents,
   summarizeStageLiveActivity,
 } from "../components/stage/stage-activity-wave-model.ts";
+import { ensureAllLocalesLoaded } from "./i18n/index.ts";
 import type { StageTurnView } from "./orbit-ipc.ts";
 
 let server: ViteDevServer;
 
 before(async () => {
+  await ensureAllLocalesLoaded();
   server = await createServer({
     server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     optimizeDeps: { noDiscovery: true, include: [] },

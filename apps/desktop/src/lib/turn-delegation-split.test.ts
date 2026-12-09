@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { before, describe, it } from "node:test";
+import { ensureAllLocalesLoaded } from "./i18n/index.ts";
 import type { TimelineItemView, TurnLiveSegmentView } from "./orbit-ipc.ts";
+
+before(async () => {
+  await ensureAllLocalesLoaded();
+});
 import { describeToolStep } from "./timeline-coalesce.ts";
 import {
   coalescePeerFinishes,

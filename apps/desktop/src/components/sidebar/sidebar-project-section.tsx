@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlarmClock,
   AlertTriangle,
@@ -29,7 +29,11 @@ import {
   resolveEffectiveSessionTitle,
   resolveWorkspaceDirectoryModel,
 } from "@/lib/workspace-navigation";
-import { WorkspaceSessionDirectoryContent } from "@/components/layout/workspace-session-directory";
+const LazyWorkspaceSessionDirectoryContent = lazy(() =>
+  import("@/components/layout/workspace-session-directory").then((m) => ({
+    default: m.WorkspaceSessionDirectoryContent,
+  })),
+);
 import { SidebarConversationRow } from "@/components/sidebar/sidebar-conversation-row";
 import {
   MAX_VISIBLE_CONVERSATIONS_PER_PROJECT,
@@ -61,6 +65,159 @@ export interface InlineCreateGroupTarget {
   hostId: string;
   projectRoot: string;
   moveAgentId?: string | null;
+}
+
+/** Shared inline rename/create input controller (focus/select, IME guard, Enter commit, Escape cancel). */
+function useInlineTextField({
+  active,
+  initialValue,
+  selectAll = false,
+  onCancel,
+  onCommit,
+}: {
+  active: boolean;
+  initialValue: string;
+  selectAll?: boolean;
+  onCancel: () => void;
+  onCommit: (trimmed: string) => void;
+}) {
+  const ime = useImeCompositionGuard();
+  const [draft, setDraft] = useState(initialValue);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const cancelledRef = useRef(false);
+  const committedRef = useRef(false);
+
+  useEffect(() => {
+    if (!active) return;
+    cancelledRef.current = false;
+    committedRef.current = false;
+    setDraft(initialValue);
+    const raf = window.requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      if (selectAll) inputRef.current?.select();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [active, initialValue, selectAll]);
+
+  const commit = () => {
+    if (committedRef.current) return;
+    committedRef.current = true;
+    if (cancelledRef.current) {
+      cancelledRef.current = false;
+      onCancel();
+      return;
+    }
+    onCommit(draft.trim());
+  };
+
+  return {
+    inputProps: {
+      ref: inputRef,
+      value: draft,
+      onChange: (e: React.ChangeEvent<HTMLInputElement>) => setDraft(e.target.value),
+      onBlur: commit,
+      ...ime.compositionProps,
+      onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+        e.stopPropagation();
+        if (ime.shouldIgnoreKeyDown(e)) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          cancelledRef.current = true;
+          onCancel();
+        }
+      },
+    },
+  };
+}
+
+function buildConversationRowProps(args: {
+  conv: SidebarConversationView;
+  navId: string;
+  proj: SidebarProjectGroupView;
+  host: HostCardView;
+  scopeKey: string;
+  workspaceId: string | null;
+  inGroupRail?: boolean;
+  workspacePanel: WorkspacePanelMode;
+  isDraftNewSession: boolean;
+  selectedHostId: string | null;
+  selectedAgentId: string | null;
+  threadCustomTitles: Record<string, string>;
+  titleIndicesByThreadKey: Map<string, number[]>;
+  runningParentThreadKeys: ReadonlySet<string>;
+  renamingThreadKey: string | null;
+  openConvMenuThreadKey: string | null;
+  draggingThread: ThreadDragSource | null;
+  threadInlineSort: ThreadInlineSortState | null;
+  threadDropIndicator: ThreadDropIndicator | null;
+  keyboardFocusedNavId: string | null;
+  onRegisterNavRow: (navId: string, el: HTMLElement | null) => void;
+  onRegisterThreadRow: SidebarWorkspaceGroupProps["onRegisterThreadRow"];
+  onStartThreadDrag: SidebarWorkspaceGroupProps["onStartThreadDrag"];
+  shouldSuppressThreadClick: () => boolean;
+  onOpenConvMenu: SidebarWorkspaceGroupProps["onOpenConvMenu"];
+  onStartRenameThread: (threadKey: string) => void;
+  onFinishRenameThread: () => void;
+}) {
+  const ag = args.conv.agent;
+  const tKey = threadScopeKey(args.proj.host_id, ag.agent_id);
+  const hasRunningSubagents =
+    Boolean(ag.has_running_subagents) || args.runningParentThreadKeys.has(tKey);
+  const isDraggingThisRow =
+    args.draggingThread?.hostId === args.proj.host_id && args.draggingThread?.agentId === ag.agent_id;
+  const scopeSort = args.threadInlineSort?.scopeKey === args.scopeKey ? args.threadInlineSort : null;
+  return {
+    threadKey: tKey,
+    navId: args.navId,
+    host: args.host,
+    agent: ag,
+    projectName: args.proj.name,
+    effectiveTitle: args.threadCustomTitles[tKey] || ag.title,
+    isWorktree: args.conv.is_worktree,
+    isPinned: false,
+    isUnread: isSidebarConversationUnread(args.conv, {
+      workspacePanel: args.workspacePanel,
+      isDraftNewSession: args.isDraftNewSession,
+      selectedHostId: args.selectedHostId,
+      selectedAgentId: args.selectedAgentId,
+      hasRunningSubagents,
+    }),
+    hasRunningSubagents,
+    selected:
+      args.workspacePanel === "conversation" &&
+      !args.isDraftNewSession &&
+      args.selectedHostId === args.proj.host_id &&
+      args.selectedAgentId === ag.agent_id,
+    keyboardFocused: args.keyboardFocusedNavId === args.navId,
+    highlightIndices: args.titleIndicesByThreadKey.get(tKey),
+    isChild: args.inGroupRail ? false : Boolean(ag.parent_agent_id),
+    inGroupRail: args.inGroupRail,
+    peerHandle: args.inGroupRail ? ag.handle : undefined,
+    menuOpen: args.openConvMenuThreadKey === tKey,
+    isRenaming: args.renamingThreadKey === tKey,
+    dragProjectId: args.proj.id,
+    dragScopeKey: args.scopeKey,
+    dragWorkspaceId: args.workspaceId,
+    isDragging: isDraggingThisRow,
+    isDragPlaceholder: isDraggingThisRow,
+    isDragSorting: Boolean(scopeSort),
+    dragOffsetY: getInlineSortNeighborOffset(scopeSort, ag.agent_id),
+    dropIndicator:
+      args.threadDropIndicator?.scopeKey === args.scopeKey &&
+      args.threadDropIndicator.targetAgentId === ag.agent_id
+        ? args.threadDropIndicator.position
+        : null,
+    onRegisterNavRow: args.onRegisterNavRow,
+    onRegisterThreadRow: args.onRegisterThreadRow,
+    onStartThreadDrag: args.onStartThreadDrag,
+    shouldSuppressClick: args.shouldSuppressThreadClick,
+    onOpenMenu: args.onOpenConvMenu,
+    onStartRename: args.onStartRenameThread,
+    onFinishRename: args.onFinishRenameThread,
+  };
 }
 
 interface SidebarWorkspaceGroupProps {
@@ -148,40 +305,19 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
   keyboardFocusedNavId,
 }: SidebarWorkspaceGroupProps) {
   const { t } = useI18n();
-  const ime = useImeCompositionGuard();
-
   const isRenamingThisWs = renamingWorkspaceId === ws.workspace_id;
-  const [renameDraft, setRenameDraft] = useState(ws.title);
-  const renameInputRef = useRef<HTMLInputElement | null>(null);
-  const renameCancelledRef = useRef(false);
-  const renameCommittedRef = useRef(false);
-
-  useEffect(() => {
-    if (!isRenamingThisWs) return;
-    renameCancelledRef.current = false;
-    renameCommittedRef.current = false;
-    setRenameDraft(ws.title);
-    const raf = window.requestAnimationFrame(() => {
-      renameInputRef.current?.focus();
-      renameInputRef.current?.select();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [isRenamingThisWs, ws.title]);
-
-  const commitWsRename = () => {
-    if (renameCommittedRef.current) return;
-    renameCommittedRef.current = true;
-    if (renameCancelledRef.current) {
-      renameCancelledRef.current = false;
+  const wsRenameField = useInlineTextField({
+    active: isRenamingThisWs,
+    initialValue: ws.title,
+    selectAll: true,
+    onCancel: onFinishRenameWorkspace,
+    onCommit: (clean) => {
       onFinishRenameWorkspace();
-      return;
-    }
-    const clean = renameDraft.trim();
-    onFinishRenameWorkspace();
-    if (clean && clean !== ws.title) {
-      void orbitActions.renameWorkspace(proj.host_id, ws.workspace_id, clean);
-    }
-  };
+      if (clean && clean !== ws.title) {
+        void orbitActions.renameWorkspace(proj.host_id, ws.workspace_id, clean);
+      }
+    },
+  });
 
   const wsCollapsed = ws.wsCollapsed;
   const hostDetail = useOrbitSelector((s) => s.hostDetails[proj.host_id] ?? null);
@@ -322,23 +458,7 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <Layers className="text-ink-muted size-[13.5px] shrink-0 stroke-[1.7]" />
             <input
-              ref={renameInputRef}
-              value={renameDraft}
-              onChange={(e) => setRenameDraft(e.target.value)}
-              onBlur={commitWsRename}
-              {...ime.compositionProps}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (ime.shouldIgnoreKeyDown(e)) return;
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  commitWsRename();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  renameCancelledRef.current = true;
-                  onFinishRenameWorkspace();
-                }
-              }}
+              {...wsRenameField.inputProps}
               className="bg-surface-base text-ink-primary ring-border-strong h-[22px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[12.5px] ring-1 outline-none"
             />
           </div>
@@ -513,15 +633,19 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
                   onPointerLeave={scheduleHoverClose}
                   className="floating-surface border-border-default w-[336px] overflow-hidden rounded-xl border p-0"
                 >
-                  <WorkspaceSessionDirectoryContent
-                    model={directoryModel}
-                    compact
-                    open={peekOpen}
-                    onClose={() => {
-                      clearHoverTimers();
-                      setPeekOpen(false);
-                    }}
-                  />
+                  {peekOpen && (
+                    <Suspense fallback={null}>
+                      <LazyWorkspaceSessionDirectoryContent
+                        model={directoryModel}
+                        compact
+                        open={peekOpen}
+                        onClose={() => {
+                          clearHoverTimers();
+                          setPeekOpen(false);
+                        }}
+                      />
+                    </Suspense>
+                  )}
                 </PopoverContent>
               </Popover>
             )}
@@ -540,79 +664,40 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
               {ws.visiblePeers.length === 0 ? (
                 <div className="text-ink-faint px-2 py-1 text-[11.5px]">{t("sidebar.emptyGroup")}</div>
               ) : (
-                ws.visiblePeers.map((conv) => {
-                  const ag = conv.agent;
-                  const tKey = threadScopeKey(proj.host_id, ag.agent_id);
-                  const navId = `ws:${ws.workspace_id}:${proj.host_id}:${ag.agent_id}`;
-                  const selected =
-                    workspacePanel === "conversation" &&
-                    !isDraftNewSession &&
-                    selectedHostId === proj.host_id &&
-                    selectedAgentId === ag.agent_id;
-                  const hasRunningSubagents =
-                    Boolean(ag.has_running_subagents) || runningParentThreadKeys.has(tKey);
-                  const unread = isSidebarConversationUnread(conv, {
-                    workspacePanel,
-                    isDraftNewSession,
-                    selectedHostId,
-                    selectedAgentId,
-                    hasRunningSubagents,
-                  });
-                  const effectiveTitle = threadCustomTitles[tKey] || ag.title;
-
-                  const isDraggingThisRow =
-                    draggingThread?.hostId === proj.host_id &&
-                    draggingThread?.agentId === ag.agent_id;
-                  const wsInlineSort =
-                    threadInlineSort?.scopeKey === ws.threadScopeKey ? threadInlineSort : null;
-                  const rowDragOffsetY = getInlineSortNeighborOffset(wsInlineSort, ag.agent_id);
-
-                  return (
-                    <SidebarConversationRow
-                      key={ag.agent_id}
-                      threadKey={tKey}
-                      navId={navId}
-                      host={host}
-                      agent={ag}
-                      projectName={proj.name}
-                      effectiveTitle={effectiveTitle}
-                      isWorktree={conv.is_worktree}
-                      isPinned={false}
-                      isUnread={unread}
-                      hasRunningSubagents={
-                        Boolean(ag.has_running_subagents) || runningParentThreadKeys.has(tKey)
-                      }
-                      selected={selected}
-                      keyboardFocused={keyboardFocusedNavId === navId}
-                      highlightIndices={titleIndicesByThreadKey.get(tKey)}
-                      isChild={false}
-                      inGroupRail
-                      peerHandle={ag.handle}
-                      menuOpen={openConvMenuThreadKey === tKey}
-                      isRenaming={renamingThreadKey === tKey}
-                      dragProjectId={proj.id}
-                      dragScopeKey={ws.threadScopeKey}
-                      dragWorkspaceId={ws.workspace_id}
-                      isDragging={isDraggingThisRow}
-                      isDragPlaceholder={isDraggingThisRow}
-                      isDragSorting={Boolean(wsInlineSort)}
-                      dragOffsetY={rowDragOffsetY}
-                      dropIndicator={
-                        threadDropIndicator?.scopeKey === ws.threadScopeKey &&
-                        threadDropIndicator.targetAgentId === ag.agent_id
-                          ? threadDropIndicator.position
-                          : null
-                      }
-                      onRegisterNavRow={onRegisterNavRow}
-                      onRegisterThreadRow={onRegisterThreadRow}
-                      onStartThreadDrag={onStartThreadDrag}
-                      shouldSuppressClick={shouldSuppressThreadClick}
-                      onOpenMenu={onOpenConvMenu}
-                      onStartRename={onStartRenameThread}
-                      onFinishRename={onFinishRenameThread}
-                    />
-                  );
-                })
+                ws.visiblePeers.map((conv) => (
+                  <SidebarConversationRow
+                    key={conv.agent.agent_id}
+                    {...buildConversationRowProps({
+                      conv,
+                      navId: `ws:${ws.workspace_id}:${proj.host_id}:${conv.agent.agent_id}`,
+                      proj,
+                      host,
+                      scopeKey: ws.threadScopeKey,
+                      workspaceId: ws.workspace_id,
+                      inGroupRail: true,
+                      workspacePanel,
+                      isDraftNewSession,
+                      selectedHostId,
+                      selectedAgentId,
+                      threadCustomTitles,
+                      titleIndicesByThreadKey,
+                      runningParentThreadKeys,
+                      renamingThreadKey,
+                      openConvMenuThreadKey,
+                      draggingThread,
+                      threadInlineSort,
+                      threadDropIndicator,
+                      keyboardFocusedNavId,
+                      onRegisterNavRow,
+                      onRegisterThreadRow,
+                      onStartThreadDrag,
+                      shouldSuppressThreadClick,
+                      onOpenConvMenu,
+                      onStartRenameThread,
+                      onFinishRenameThread,
+                    })}
+                  />
+                ))
               )}
             </div>
           </div>
@@ -762,86 +847,46 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
   } = model;
 
   const { t } = useI18n();
-  const ime = useImeCompositionGuard();
 
-  // Isolated inline project rename state (typing never re-renders sibling projects)
-  const [projRenameDraft, setProjRenameDraft] = useState(proj.name);
-  const projRenameInputRef = useRef<HTMLInputElement | null>(null);
-  const projRenameCancelledRef = useRef(false);
-  const projRenameCommittedRef = useRef(false);
-
-  useEffect(() => {
-    if (!isRenamingProject) return;
-    projRenameCancelledRef.current = false;
-    projRenameCommittedRef.current = false;
-    setProjRenameDraft(proj.name);
-    const raf = window.requestAnimationFrame(() => {
-      projRenameInputRef.current?.focus();
-      projRenameInputRef.current?.select();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [isRenamingProject, proj.name]);
-
-  const commitProjRename = () => {
-    if (projRenameCommittedRef.current) return;
-    projRenameCommittedRef.current = true;
-    if (projRenameCancelledRef.current) {
-      projRenameCancelledRef.current = false;
+  const projRenameField = useInlineTextField({
+    active: isRenamingProject,
+    initialValue: proj.name,
+    selectAll: true,
+    onCancel: onFinishRenameProject,
+    onCommit: (clean) => {
       onFinishRenameProject();
-      return;
-    }
-    const clean = projRenameDraft.trim();
-    onFinishRenameProject();
-    if (clean && clean !== proj.name) {
-      void orbitActions.renameProject(proj, clean);
-    }
-  };
+      if (clean && clean !== proj.name) {
+        void orbitActions.renameProject(proj, clean);
+      }
+    },
+  });
 
-  // Isolated inline group creation state (single unified submit path)
   const isCreatingGroupHere = creatingGroupTarget?.projectId === proj.id;
-  const [newGroupDraft, setNewGroupDraft] = useState("");
-  const newGroupInputRef = useRef<HTMLInputElement | null>(null);
-  const newGroupCancelledRef = useRef(false);
   const newGroupSubmittingRef = useRef(false);
-
-  useEffect(() => {
-    if (!isCreatingGroupHere) return;
-    newGroupCancelledRef.current = false;
-    newGroupSubmittingRef.current = false;
-    setNewGroupDraft("");
-    const raf = window.requestAnimationFrame(() => {
-      newGroupInputRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [isCreatingGroupHere]);
-
-  const commitNewGroup = () => {
-    if (newGroupSubmittingRef.current) return;
-    if (newGroupCancelledRef.current) {
-      newGroupCancelledRef.current = false;
-      setNewGroupDraft("");
+  const newGroupField = useInlineTextField({
+    active: isCreatingGroupHere,
+    initialValue: "",
+    onCancel: onFinishCreateGroup,
+    onCommit: (clean) => {
+      if (newGroupSubmittingRef.current) return;
+      const activeTarget = creatingGroupTarget;
       onFinishCreateGroup();
-      return;
-    }
-    const clean = newGroupDraft.trim();
-    const activeTarget = creatingGroupTarget;
-    setNewGroupDraft("");
-    onFinishCreateGroup();
-    if (!clean || !activeTarget) return;
-    newGroupSubmittingRef.current = true;
-    const req = activeTarget.moveAgentId
-      ? orbitActions.moveAgentToWorkspace(activeTarget.hostId, activeTarget.moveAgentId, null, {
-          newWorkspaceTitle: clean,
-        })
-      : orbitActions.createMissionWorkspace({
-          hostId: activeTarget.hostId,
-          sourceCwd: activeTarget.projectRoot,
-          title: clean,
-        });
-    void req.finally(() => {
-      newGroupSubmittingRef.current = false;
-    });
-  };
+      if (!clean || !activeTarget) return;
+      newGroupSubmittingRef.current = true;
+      const req = activeTarget.moveAgentId
+        ? orbitActions.moveAgentToWorkspace(activeTarget.hostId, activeTarget.moveAgentId, null, {
+            newWorkspaceTitle: clean,
+          })
+        : orbitActions.createMissionWorkspace({
+            hostId: activeTarget.hostId,
+            sourceCwd: activeTarget.projectRoot,
+            title: clean,
+          });
+      void req.finally(() => {
+        newGroupSubmittingRef.current = false;
+      });
+    },
+  });
 
   const isDraggingThis = isDraggingProject;
 
@@ -902,76 +947,39 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
     .filter(Boolean)
     .join(" · ");
 
-  const renderUnclassifiedRow = (conv: SidebarConversationView) => {
-    const ag = conv.agent;
-    const tKey = threadScopeKey(proj.host_id, ag.agent_id);
-    const navId = `proj:${proj.id}:${proj.host_id}:${ag.agent_id}`;
-    const selected =
-      workspacePanel === "conversation" &&
-      !isDraftNewSession &&
-      selectedHostId === proj.host_id &&
-      selectedAgentId === ag.agent_id;
-    const hasRunningSubagents =
-      Boolean(ag.has_running_subagents) || runningParentThreadKeys.has(tKey);
-    const unread = isSidebarConversationUnread(conv, {
-      workspacePanel,
-      isDraftNewSession,
-      selectedHostId,
-      selectedAgentId,
-      hasRunningSubagents,
-    });
-    const effectiveTitle = threadCustomTitles[tKey] || ag.title;
-
-    const isDraggingThisRow =
-      draggingThread?.hostId === proj.host_id && draggingThread?.agentId === ag.agent_id;
-    const projInlineSort =
-      threadInlineSort?.scopeKey === projThreadScopeKey ? threadInlineSort : null;
-    const rowDragOffsetY = getInlineSortNeighborOffset(projInlineSort, ag.agent_id);
-
-    return (
-      <SidebarConversationRow
-        key={ag.agent_id}
-        threadKey={tKey}
-        navId={navId}
-        host={host}
-        agent={ag}
-        projectName={proj.name}
-        effectiveTitle={effectiveTitle}
-        isWorktree={conv.is_worktree}
-        isPinned={false}
-        isUnread={unread}
-        hasRunningSubagents={
-          Boolean(ag.has_running_subagents) || runningParentThreadKeys.has(tKey)
-        }
-        selected={selected}
-        keyboardFocused={keyboardFocusedNavId === navId}
-        highlightIndices={titleIndicesByThreadKey.get(tKey)}
-        isChild={Boolean(ag.parent_agent_id)}
-        menuOpen={openConvMenuThreadKey === tKey}
-        isRenaming={renamingThreadKey === tKey}
-        dragProjectId={proj.id}
-        dragScopeKey={projThreadScopeKey}
-        dragWorkspaceId={null}
-        isDragging={isDraggingThisRow}
-        isDragPlaceholder={isDraggingThisRow}
-        isDragSorting={Boolean(projInlineSort)}
-        dragOffsetY={rowDragOffsetY}
-        dropIndicator={
-          threadDropIndicator?.scopeKey === projThreadScopeKey &&
-          threadDropIndicator.targetAgentId === ag.agent_id
-            ? threadDropIndicator.position
-            : null
-        }
-        onRegisterNavRow={onRegisterNavRow}
-        onRegisterThreadRow={onRegisterThreadRow}
-        onStartThreadDrag={onStartThreadDrag}
-        shouldSuppressClick={shouldSuppressThreadClick}
-        onOpenMenu={onOpenConvMenu}
-        onStartRename={onStartRenameThread}
-        onFinishRename={onFinishRenameThread}
-      />
-    );
-  };
+  const renderUnclassifiedRow = (conv: SidebarConversationView) => (
+    <SidebarConversationRow
+      key={conv.agent.agent_id}
+      {...buildConversationRowProps({
+        conv,
+        navId: `proj:${proj.id}:${proj.host_id}:${conv.agent.agent_id}`,
+        proj,
+        host,
+        scopeKey: projThreadScopeKey,
+        workspaceId: null,
+        workspacePanel,
+        isDraftNewSession,
+        selectedHostId,
+        selectedAgentId,
+        threadCustomTitles,
+        titleIndicesByThreadKey,
+        runningParentThreadKeys,
+        renamingThreadKey,
+        openConvMenuThreadKey,
+        draggingThread,
+        threadInlineSort,
+        threadDropIndicator,
+        keyboardFocusedNavId,
+        onRegisterNavRow,
+        onRegisterThreadRow,
+        onStartThreadDrag,
+        shouldSuppressThreadClick,
+        onOpenConvMenu,
+        onStartRenameThread,
+        onFinishRenameThread,
+      })}
+    />
+  );
 
   const setProjectRowRef = useCallback(
     (el: HTMLDivElement | null) => {
@@ -1041,24 +1049,8 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
               )}
             </span>
             <input
-              ref={projRenameInputRef}
+              {...projRenameField.inputProps}
               data-proj-action="true"
-              value={projRenameDraft}
-              onChange={(e) => setProjRenameDraft(e.target.value)}
-              onBlur={commitProjRename}
-              {...ime.compositionProps}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (ime.shouldIgnoreKeyDown(e)) return;
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  commitProjRename();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  projRenameCancelledRef.current = true;
-                  onFinishRenameProject();
-                }
-              }}
               className="bg-surface-base text-ink-primary ring-border-strong -mx-1 h-[22px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[13px] font-medium ring-1 outline-none"
             />
           </div>
@@ -1245,24 +1237,7 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
                 <div className="flex h-[28px] items-center gap-2 rounded-[8px] pr-2 pl-[20px]">
                   <Layers className="text-ink-muted size-[13.5px] shrink-0 stroke-[1.7]" />
                   <input
-                    ref={newGroupInputRef}
-                    value={newGroupDraft}
-                    onChange={(e) => setNewGroupDraft(e.target.value)}
-                    onBlur={commitNewGroup}
-                    {...ime.compositionProps}
-                    onKeyDown={(e) => {
-                      e.stopPropagation();
-                      if (ime.shouldIgnoreKeyDown(e)) return;
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        commitNewGroup();
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        newGroupCancelledRef.current = true;
-                        setNewGroupDraft("");
-                        onFinishCreateGroup();
-                      }
-                    }}
+                    {...newGroupField.inputProps}
                     placeholder={t("sidebar.newGroupPlaceholder")}
                     className="bg-surface-base text-ink-primary placeholder:text-ink-faint ring-border-strong h-[22px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[12.5px] ring-1 outline-none"
                   />

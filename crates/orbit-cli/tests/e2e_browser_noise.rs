@@ -1,9 +1,12 @@
 //! The relay forwards opaque binary records. The client asserts the negotiated format after opening each one.
+
+mod common;
+
+use common::{free_addr, start_allowlisted_relay_with_addr};
 use futures_util::{SinkExt, StreamExt};
 use orbit_crypto::ClientHandshake;
 use orbit_protocol::{E2EE_FRAME_WIRE_JSON, PROTOCOL_VERSION, WireMessage};
-use orbit_relay::{RelayConfig, run_relay};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest},
@@ -17,16 +20,10 @@ async fn browser_json_rpc_over_direct_and_relay() -> anyhow::Result<()> {
         .await?
         .keypair
         .clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    drop(listener);
-    let relay = tokio::spawn(run_relay(RelayConfig {
-        listen_addr: addr,
-        allowed_pubkeys: Arc::new([key.public_key_b64.clone()].into()),
-        fleet_token: None,
-    }));
+    let (relay_url, addr, relay) =
+        start_allowlisted_relay_with_addr(std::slice::from_ref(&key.public_key_b64)).await;
     let (direct, runtime) =
-        orbit_daemon::spawn_embedded_daemon(home.clone(), Some(format!("ws://{addr}"))).await?;
+        orbit_daemon::spawn_embedded_daemon(home.clone(), Some(relay_url)).await?;
     for url in [
         format!("ws://{direct}/ws/e2ee"),
         format!("ws://{addr}/v1/client/{}", key.public_key_b64),
@@ -110,9 +107,7 @@ async fn foreground_pwa_preserves_api_routes_and_confines_asset_reads() -> anyho
     std::os::unix::fs::symlink(tmp.join("outside.js"), assets.join("linked.js"))?;
     let client = reqwest::Client::new();
     for role in ["daemon", "relay"] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        drop(listener);
+        let addr = free_addr().await;
         let mut child = Command::new(env!("CARGO_BIN_EXE_orbit"))
             .env("ORBIT_HOME", tmp.join(role))
             .arg(role)

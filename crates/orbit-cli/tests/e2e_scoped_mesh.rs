@@ -19,175 +19,46 @@
 //!    non-escalation, fail-closed pure multi-user isolation without `"default"`, and human prompt
 //!    thread scope adoption.
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Once, OnceLock};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use orbit_client_core::app_core::OrbitAppCore;
+use common::{
+    assert_wait, assert_wait_sync, connect_direct_scoped, connect_relay_scoped,
+    create_agent_rpc_result, create_workspace_rpc_result, default_create_agent_request,
+    default_create_workspace_request, direct_pairing_uri, drop_core, ensure_mock_claude_installed,
+    exec_tool_ok, init_git_repo_with_files, issue_mesh_token_rpc, list_agents_rpc,
+    member_spec_direct, member_spec_relay, new_temp_dir, open_core, revoke_mesh_token_rpc,
+    send_prompt_rpc, start_allowlisted_relay, wait_session_disconnected, wait_until,
+};
 use orbit_client_core::cloud_sync::{
     CloudSyncLocalMeta, CloudVaultPayload, LocalHostSyncRecord, SyncedFleetNetwork,
     SyncedHostEntry, merge_cloud_vault_with_network,
 };
-use orbit_client_core::{
-    ClientInboundEvent, HostConnectionState, HostRouteMode, HostSessionHandle, SavedHostProfile,
-    connect_smart_with_mesh_and_progress,
-};
+use orbit_client_core::{ClientInboundEvent, HostConnectionState, HostSessionHandle};
 use orbit_daemon::connected_hosts::RemoteHostEvent;
 use orbit_daemon::{DaemonRuntime, spawn_embedded_daemon};
 use orbit_protocol::{
     AgentStatus, AgentSummary, ConnectedHostStatus, HostProjectEntry, LABEL_MESH_HOSTS,
-    LABEL_MESH_ID, MeshMemberSpec, MeshScope, OrchestrationConfig, ProviderKind,
-    ScheduleNewAgentConfig, ScheduleTarget, SessionMode, WireMessage, WorkspaceIsolation,
-    WorktreeCreateMode,
+    LABEL_MESH_ID, MeshScope, OrchestrationConfig, ProviderKind, ScheduleNewAgentConfig,
+    ScheduleTarget, SessionMode, WireMessage,
 };
-use orbit_relay::{RelayConfig, run_relay};
 use orbit_store::{StoredHostMeta, StoredHostProfile};
 use serde_json::json;
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-static ORBIT_EXE_INIT: Once = Once::new();
-static MOCK_CLAUDE_PATH: OnceLock<PathBuf> = OnceLock::new();
-
-const MOCK_CLAUDE_SCRIPT: &str = r#"#!/usr/bin/env python3
-import json
-import sys
-
-if "--version" in sys.argv[1:]:
-    sys.stdout.write("2.1.0 (mock-claude-scoped-mesh)\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
-args = sys.argv[1:]
-session_id = "mock-scoped-session"
-for idx, arg in enumerate(args):
-    if arg == "--session-id" and idx + 1 < len(args):
-        session_id = args[idx + 1]
-    elif arg.startswith("--session-id="):
-        session_id = arg.split("=", 1)[1]
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-while True:
-    line = sys.stdin.readline()
-    if not line:
-        break
-    try:
-        frame = json.loads(line)
-    except Exception:
-        continue
-    ftype = frame.get("type")
-    if ftype == "control_request":
-        req_id = frame.get("request_id", "ctrl_1")
-        sub = frame.get("request", {}).get("subtype", "")
-        emit({
-            "type": "control_response",
-            "response": {"subtype": "success", "request_id": req_id, "response": {"ok": True}}
-        })
-        if sub == "initialize":
-            emit({"type": "system", "subtype": "init", "session_id": session_id, "model": "mock-claude"})
-        continue
-    if ftype != "user":
-        continue
-    emit({
-        "type": "assistant",
-        "message": {"id": "msg_1", "content": [{"type": "text", "text": "MOCK_SCOPED_OK"}]}
-    })
-    emit({
-        "type": "result",
-        "subtype": "success",
-        "is_error": False,
-        "result": "MOCK_SCOPED_OK"
-    })
-"#;
-
-fn init_test_env() {
-    ORBIT_EXE_INIT.call_once(|| {
-        orbit_daemon::manager::set_orbit_exe_override(PathBuf::from(env!("CARGO_BIN_EXE_orbit")));
-        orbit_shim::set_test_parent_pid_watchdog(Some(std::process::id()));
-    });
-    MOCK_CLAUDE_PATH.get_or_init(|| {
-        let base = if Path::new("/tmp").is_dir() {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let dir = base.join(format!("orb_sm_mock_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create mock cli dir");
-        let script = dir.join("mock_claude.py");
-        std::fs::write(&script, MOCK_CLAUDE_SCRIPT).expect("write mock claude");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod mock claude");
-        orbit_providers::set_provider_executable_override(ProviderKind::ClaudeCode, script.clone());
-        script
-    });
-}
-
-struct TempTestDir(PathBuf);
-
-impl std::ops::Deref for TempTestDir {
-    type Target = Path;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<Path> for TempTestDir {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        orbit_shim::kill_all_shims_in_dir_sync(&self.0.join("shims"));
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn new_temp_dir(prefix: &str) -> TempTestDir {
-    let base = if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let short_uid = &Uuid::new_v4().simple().to_string()[..8];
-    let dir = base.join(format!("sm_{prefix}_{short_uid}"));
-    std::fs::create_dir_all(&dir).expect("mkdir temp");
-    TempTestDir(dir)
-}
-
-fn init_git_repo(dir: &Path, secret_marker: &str) {
-    std::fs::create_dir_all(dir).expect("mkdir git repo");
-    let run = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run(&["init", "-b", "main"]);
-    run(&["config", "user.email", "test@orbit.local"]);
-    run(&["config", "user.name", "Orbit Scoped Test"]);
-    std::fs::write(dir.join("README.md"), format!("# {secret_marker}\n")).expect("write README");
-    std::fs::write(
-        dir.join("AGENTS.md"),
-        format!("# Marker {secret_marker}\nRules for {secret_marker}.\n"),
-    )
-    .expect("write AGENTS");
-    run(&["add", "."]);
-    run(&["commit", "-m", "initial commit"]);
+fn init_scoped_git_repo(dir: &Path, secret_marker: &str) {
+    let readme = format!("# {secret_marker}\n");
+    let agents = format!("# Marker {secret_marker}\nRules for {secret_marker}.\n");
+    init_git_repo_with_files(
+        dir,
+        "main",
+        &[("README.md", &readme), ("AGENTS.md", &agents)],
+        "initial commit",
+    );
 }
 
 async fn register_host_project(
@@ -208,191 +79,12 @@ async fn register_host_project(
         .expect("upsert host project");
     let secret = rt.active_pairing_secret().expect("sec");
     let client = connect_direct_scoped(rt, addr, &secret, None).await;
-    let req_id = Uuid::new_v4();
-    let reply = client
-        .request(
-            WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
-                request_id: req_id,
-                source_cwd: repo.to_string_lossy().to_string(),
-                title: Some(name.to_string()),
-                worktree_branch: None,
-                base_ref: None,
-                isolation: WorkspaceIsolation::Local,
-                worktree_mode: WorktreeCreateMode::BranchOff,
-                pr_number: None,
-                parent_workspace_id: None,
-                background: false,
-                idempotency_key: None,
-                is_curated: Some(false),
-                mission_goal: None,
-                project_root: None,
-            })),
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::WorkspaceCreated { request_id, .. } if *request_id == req_id),
-        )
+    let mut ws_req = default_create_workspace_request(repo.to_string_lossy(), Some(name.into()));
+    ws_req.is_curated = Some(false);
+    create_workspace_rpc_result(&client, ws_req, Duration::from_secs(5))
         .await
         .expect("seed host project workspace");
-    assert!(matches!(reply, WireMessage::WorkspaceCreated { .. }));
     drop(client);
-}
-
-async fn wait_until<F, Fut>(timeout: Duration, mut pred: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if pred().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
-    false
-}
-
-fn make_profile(
-    host_id: &str,
-    hostname: &str,
-    pubkey_b64: &str,
-    direct_endpoints: Vec<String>,
-    relay_url: Option<String>,
-    secret: &str,
-    route_mode: HostRouteMode,
-) -> SavedHostProfile {
-    SavedHostProfile {
-        host_id: host_id.to_string(),
-        hostname: hostname.to_string(),
-        custom_name: None,
-        ssh_alias: None,
-        route_mode,
-        remote_daemon_port: 6868,
-        custom_direct_endpoint: None,
-        daemon_pubkey_b64: pubkey_b64.to_string(),
-        direct_endpoints,
-        relay_url,
-        pairing_secret: secret.to_string(),
-        pairing_secret_updated_at_ms: 0,
-        mesh_participate: true,
-        state: HostConnectionState::Disconnected,
-    }
-}
-
-async fn connect_direct_scoped(
-    rt: &Arc<DaemonRuntime>,
-    addr: std::net::SocketAddr,
-    secret: &str,
-    mesh_id: Option<&str>,
-) -> HostSessionHandle {
-    let profile = make_profile(
-        &rt.host_info.host_id,
-        &rt.host_info.hostname,
-        &rt.keypair.public_key_b64,
-        vec![format!("ws://{addr}/ws")],
-        None,
-        secret,
-        HostRouteMode::DirectOnly,
-    );
-    connect_smart_with_mesh_and_progress(&profile, &[], None, mesh_id, |_| {})
-        .await
-        .expect("connect direct scoped")
-}
-
-async fn connect_relay_scoped(
-    rt: &Arc<DaemonRuntime>,
-    relay_url: &str,
-    secret: &str,
-    mesh_id: Option<&str>,
-) -> HostSessionHandle {
-    let profile = make_profile(
-        &rt.host_info.host_id,
-        &rt.host_info.hostname,
-        &rt.keypair.public_key_b64,
-        Vec::new(),
-        Some(relay_url.to_string()),
-        secret,
-        HostRouteMode::RelayOnly,
-    );
-    let mut last_err = None;
-    for _ in 0..40 {
-        match connect_smart_with_mesh_and_progress(&profile, &[], None, mesh_id, |_| {}).await {
-            Ok(sess) => return sess,
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(Duration::from_millis(75)).await;
-            }
-        }
-    }
-    panic!("connect_relay_scoped timed out: {last_err:?}");
-}
-
-async fn start_allowlisted_relay(pubkeys: &[String]) -> (String, JoinHandle<()>) {
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind relay probe");
-    let relay_addr = probe.local_addr().expect("relay local_addr");
-    drop(probe);
-
-    let mut allow = HashSet::new();
-    for pk in pubkeys {
-        allow.insert(pk.clone());
-    }
-    let cfg = RelayConfig {
-        listen_addr: relay_addr,
-        allowed_pubkeys: Arc::new(allow),
-        fleet_token: None,
-    };
-    let handle = tokio::spawn(async move {
-        let _ = run_relay(cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    (format!("ws://{relay_addr}"), handle)
-}
-
-fn member_spec_direct(
-    rt: &Arc<DaemonRuntime>,
-    addr: std::net::SocketAddr,
-    label: &str,
-    updated_at_ms: i64,
-) -> MeshMemberSpec {
-    let secret = rt.active_pairing_secret().expect("active pairing secret");
-    MeshMemberSpec {
-        host_id: rt.host_info.host_id.clone(),
-        label: label.to_string(),
-        daemon_pubkey_b64: rt.keypair.public_key_b64.clone(),
-        direct_endpoints: vec![format!("ws://{addr}/ws")],
-        relay_url: None,
-        auth_secret: secret,
-        token_id: None,
-        ssh_alias: None,
-        remote_daemon_port: None,
-        hostname: Some(rt.host_info.hostname.clone()),
-        available_providers: vec![ProviderKind::ClaudeCode],
-        updated_at_ms,
-    }
-}
-
-fn member_spec_relay(
-    rt: &Arc<DaemonRuntime>,
-    relay_url: &str,
-    label: &str,
-    updated_at_ms: i64,
-) -> MeshMemberSpec {
-    let secret = rt.active_pairing_secret().expect("active pairing secret");
-    MeshMemberSpec {
-        host_id: rt.host_info.host_id.clone(),
-        label: label.to_string(),
-        daemon_pubkey_b64: rt.keypair.public_key_b64.clone(),
-        direct_endpoints: Vec::new(),
-        relay_url: Some(relay_url.to_string()),
-        auth_secret: secret,
-        token_id: None,
-        ssh_alias: None,
-        remote_daemon_port: None,
-        hostname: Some(rt.host_info.hostname.clone()),
-        available_providers: vec![ProviderKind::ClaudeCode],
-        updated_at_ms,
-    }
 }
 
 async fn create_scoped_agent_via_wire(
@@ -402,59 +94,15 @@ async fn create_scoped_agent_via_wire(
     parent_agent_id: Option<String>,
     mesh_scope: Option<MeshScope>,
 ) -> Result<AgentSummary, (String, String)> {
-    let req_id = Uuid::new_v4();
-    let reply = client
-        .request(
-            WireMessage::CreateAgent(Box::new(orbit_protocol::CreateAgentRequest {
-                request_id: req_id,
-                cwd: cwd.to_string_lossy().to_string(),
-                extra_dirs: Vec::new(),
-                title: Some(title.to_string()),
-                provider: ProviderKind::ClaudeCode,
-                model: None,
-                effort: None,
-                mode: SessionMode::AcceptEdits,
-                initial_prompt: "[MOCK:QUICK]".to_string(),
-                initial_display_prompt: None,
-                initial_badges: Vec::new(),
-                worktree: false,
-                workspace_id: None,
-                parent_agent_id,
-                parent_host_id: None,
-                parent_title: None,
-                profile_id: None,
-                background: false,
-                auto_archive: false,
-                notify_on_finish: None,
-                idempotency_key: None,
-                base_ref: None,
-                worktree_mode: WorktreeCreateMode::BranchOff,
-                branch: None,
-                handle: None,
-                auto_cluster: Some(false),
-                fast_mode: None,
-                acp_agent_id: None,
-                labels: HashMap::new(),
-                mesh_scope,
-            })),
-            Duration::from_secs(10),
-            |w| {
-                matches!(
-                    w,
-                    WireMessage::AgentCreated { request_id, .. }
-                        | WireMessage::RpcError { request_id: Some(request_id), .. }
-                        if *request_id == req_id
-                )
-            },
-        )
-        .await
-        .expect("CreateAgent wire request");
-
-    match reply {
-        WireMessage::AgentCreated { agent, .. } => Ok(*agent),
-        WireMessage::RpcError { code, message, .. } => Err((code, message)),
-        other => panic!("unexpected reply to CreateAgent: {other:?}"),
-    }
+    let mut req = default_create_agent_request(
+        cwd.to_string_lossy(),
+        ProviderKind::ClaudeCode,
+        "[MOCK:QUICK]",
+    );
+    req.title = Some(title.to_string());
+    req.parent_agent_id = parent_agent_id;
+    req.mesh_scope = mesh_scope;
+    create_agent_rpc_result(client, req, Duration::from_secs(10)).await
 }
 
 async fn expect_rpc_err(
@@ -584,7 +232,7 @@ fn inject_request_id(msg: WireMessage, req_id: Uuid) -> WireMessage {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
-    init_test_env();
+    ensure_mock_claude_installed();
 
     let d_dev = new_temp_dir("s1_dev");
     let d_mac_a = new_temp_dir("s1_ma");
@@ -600,12 +248,12 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
     let repo_mac_b = repo_root.join("bob-mac-proj");
     let repo_gpu_b = repo_root.join("bob-gpu-proj");
     let repo_mac_c = repo_root.join("carol-mac-proj");
-    init_git_repo(&repo_dev, "DEVBOX_SHARED");
-    init_git_repo(&repo_mac_a, "ALICE_MAC_ONLY_SECRET");
-    init_git_repo(&repo_spark_a, "ALICE_SPARK_ONLY_SECRET");
-    init_git_repo(&repo_mac_b, "BOB_MAC_ONLY_SECRET");
-    init_git_repo(&repo_gpu_b, "BOB_GPU_ONLY_SECRET");
-    init_git_repo(&repo_mac_c, "CAROL_MAC_ONLY_SECRET");
+    init_scoped_git_repo(&repo_dev, "DEVBOX_SHARED");
+    init_scoped_git_repo(&repo_mac_a, "ALICE_MAC_ONLY_SECRET");
+    init_scoped_git_repo(&repo_spark_a, "ALICE_SPARK_ONLY_SECRET");
+    init_scoped_git_repo(&repo_mac_b, "BOB_MAC_ONLY_SECRET");
+    init_scoped_git_repo(&repo_gpu_b, "BOB_GPU_ONLY_SECRET");
+    init_scoped_git_repo(&repo_mac_c, "CAROL_MAC_ONLY_SECRET");
 
     let pre_dev = DaemonRuntime::bootstrap(&d_dev).await.expect("boot dev");
     let pre_ma = DaemonRuntime::bootstrap(&d_mac_a).await.expect("boot ma");
@@ -644,7 +292,6 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
     register_host_project(&gb_rt, gb_addr, "bob-gpu-proj", &repo_gpu_b).await;
     register_host_project(&mc_rt, mc_addr, "carol-mac-proj", &repo_mac_c).await;
 
-    // Wait briefly so relay outbound tunnels settle
     tokio::time::sleep(Duration::from_millis(180)).await;
 
     // Register all 3 users onto the SAME shared Devbox with colliding "MacBook Pro" labels!
@@ -682,33 +329,32 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
         .await
         .expect("sync mesh_carol");
 
-    let all_online = wait_until(Duration::from_secs(12), || async {
-        let a = dev_rt
-            .connected_hosts
-            .list_summaries_for_mesh("mesh_alice")
-            .await;
-        let b = dev_rt
-            .connected_hosts
-            .list_summaries_for_mesh("mesh_bob")
-            .await;
-        let c = dev_rt
-            .connected_hosts
-            .list_summaries_for_mesh("mesh_carol")
-            .await;
-        a.len() == 2
-            && b.len() == 2
-            && c.len() == 1
-            && a.iter().all(|h| h.status == ConnectedHostStatus::Online)
-            && b.iter().all(|h| h.status == ConnectedHostStatus::Online)
-            && c.iter().all(|h| h.status == ConnectedHostStatus::Online)
-    })
+    assert_wait(
+        Duration::from_secs(12),
+        || async {
+            let a = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh("mesh_alice")
+                .await;
+            let b = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh("mesh_bob")
+                .await;
+            let c = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh("mesh_carol")
+                .await;
+            a.len() == 2
+                && b.len() == 2
+                && c.len() == 1
+                && a.iter().all(|h| h.status == ConnectedHostStatus::Online)
+                && b.iter().all(|h| h.status == ConnectedHostStatus::Online)
+                && c.iter().all(|h| h.status == ConnectedHostStatus::Online)
+        },
+        "all 3 isolated meshes must come online on shared Devbox",
+    )
     .await;
-    assert!(
-        all_online,
-        "all 3 isolated meshes must come online on shared Devbox"
-    );
 
-    // Create 1 scoped agent per user on shared Devbox
     let dev_secret = dev_rt.active_pairing_secret().expect("dev secret");
     let master = connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, None).await;
     let alice_ag = create_scoped_agent_via_wire(
@@ -739,7 +385,6 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
     .await
     .expect("create carol agent");
 
-    // Verify orbit_control list_hosts & list_projects per user on shared Devbox
     for (agent, expected_hosts, forbidden_hosts, expected_proj, forbidden_projs) in [
         (
             &alice_ag,
@@ -782,14 +427,13 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
             vec!["alice-mac-proj", "bob-mac-proj", "bob-gpu-proj"],
         ),
     ] {
-        let hosts_res = orbit_daemon::tools::execute_tool(
+        let hosts_res = exec_tool_ok(
             &dev_rt,
             Some(&agent.agent_id),
             "orbit_control",
             json!({"action": "list_hosts"}),
         )
         .await;
-        assert!(!hosts_res.is_error, "list_hosts failed: {}", hosts_res.text);
         for exp in &expected_hosts {
             assert!(
                 hosts_res.text.contains(exp),
@@ -807,18 +451,13 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
             );
         }
 
-        let proj_res = orbit_daemon::tools::execute_tool(
+        let proj_res = exec_tool_ok(
             &dev_rt,
             Some(&agent.agent_id),
             "orbit_control",
             json!({"action": "list_projects", "host_id": "all"}),
         )
         .await;
-        assert!(
-            !proj_res.is_error,
-            "list_projects failed: {}",
-            proj_res.text
-        );
         assert!(
             proj_res.text.contains(expected_proj),
             "{} missing {expected_proj}: {}",
@@ -856,7 +495,7 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
             "BOB_MAC_ONLY_SECRET",
         ),
     ] {
-        let ctx_res = orbit_daemon::tools::execute_tool(
+        let ctx_res = exec_tool_ok(
             &dev_rt,
             Some(&agent.agent_id),
             "orbit_control",
@@ -867,23 +506,8 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
             }),
         )
         .await;
-        assert!(
-            !ctx_res.is_error,
-            "{} inspect MacBook Pro failed: {}",
-            agent.title, ctx_res.text
-        );
-        assert!(
-            ctx_res.text.contains(expected_secret),
-            "{} did not reach own Mac: {}",
-            agent.title,
-            ctx_res.text
-        );
-        assert!(
-            !ctx_res.text.contains(forbidden_secret),
-            "{} leaked wrong Mac secret: {}",
-            agent.title,
-            ctx_res.text
-        );
+        assert!(ctx_res.text.contains(expected_secret));
+        assert!(!ctx_res.text.contains(forbidden_secret));
     }
 
     // Cross-user explicit host_id MUST be rejected by orbit_control & PersonalRouterManager!
@@ -971,18 +595,16 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
             agent: Box::new(wrong_mesh_summary.clone()),
         });
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let sub_still_open = dev_rt
-        .store
-        .list_finish_subscriptions()
-        .expect("list finish subs")
-        .iter()
-        .any(|s| s.child_agent_id == fake_remote_child_id);
     assert!(
-        sub_still_open,
+        dev_rt
+            .store
+            .list_finish_subscriptions()
+            .expect("list finish subs")
+            .iter()
+            .any(|s| s.child_agent_id == fake_remote_child_id),
         "FinishSubscriptionManager MUST ignore RemoteHostEvent emitted under `mesh_bob`"
     );
 
-    // Matching mesh_id DOES settle the watch!
     let _ = dev_rt
         .connected_hosts
         .remote_events_tx
@@ -991,22 +613,19 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
             host_id: ma_rt.host_info.host_id.clone(),
             agent: Box::new(wrong_mesh_summary),
         });
-    let sub_settled = wait_until(Duration::from_secs(5), || {
-        let rt = Arc::clone(&dev_rt);
-        let cid = fake_remote_child_id.clone();
-        async move {
-            !rt.store
+    assert_wait_sync(
+        Duration::from_secs(5),
+        || {
+            !dev_rt
+                .store
                 .list_finish_subscriptions()
                 .expect("list finish subs")
                 .iter()
-                .any(|s| s.child_agent_id == cid)
-        }
-    })
+                .any(|s| s.child_agent_id == fake_remote_child_id)
+        },
+        "FinishSubscriptionManager must settle on matching mesh_id",
+    )
     .await;
-    assert!(
-        sub_settled,
-        "FinishSubscriptionManager must settle on matching mesh_id"
-    );
 
     drop(master);
     relay_handle.abort();
@@ -1014,14 +633,14 @@ async fn scoped_mesh_three_user_shared_devbox_full_isolation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_mesh_multihop_inheritance_narrowing_and_immutable_labels() {
-    init_test_env();
+    ensure_mock_claude_installed();
 
     let d_dev = new_temp_dir("s2_dev");
     let d_ma = new_temp_dir("s2_ma");
     let d_sa = new_temp_dir("s2_sa");
     let d_mb = new_temp_dir("s2_mb");
     let repo_dir = new_temp_dir("s2_repo");
-    init_git_repo(&repo_dir, "S2_REPO");
+    init_scoped_git_repo(&repo_dir, "S2_REPO");
 
     let (dev_addr, dev_rt) = spawn_embedded_daemon(d_dev.to_path_buf(), None)
         .await
@@ -1107,8 +726,7 @@ async fn scoped_mesh_multihop_inheritance_narrowing_and_immutable_labels() {
         MeshScope::new("mesh_alice", vec![sa_id.clone()])
     );
 
-    // 4. Attempting to widen back to [Mac-A, Spark-A] keeps only [Spark-A] (attenuated intersection),
-    //    requesting disjoint [Mac-A] fails `mesh_scope_forbidden`, and jumping to `mesh_bob` fails!
+    // 4. Attenuation, disjoint rejection, and cross-mesh escape rejection
     let widened_attempt = create_scoped_agent_via_wire(
         &client,
         &repo_dir,
@@ -1134,10 +752,7 @@ async fn scoped_mesh_multihop_inheritance_narrowing_and_immutable_labels() {
     .await
     .expect_err("disjoint host must fail");
     assert_eq!(disjoint_code, "create_agent_failed");
-    assert!(
-        disjoint_msg.contains("mesh_scope violation"),
-        "expected mesh_scope violation details, got: {disjoint_msg}"
-    );
+    assert!(disjoint_msg.contains("mesh_scope violation"));
 
     let (jump_code, _) = create_scoped_agent_via_wire(
         &client,
@@ -1150,24 +765,16 @@ async fn scoped_mesh_multihop_inheritance_narrowing_and_immutable_labels() {
     .expect_err("cross-mesh escape must fail");
     assert_eq!(jump_code, "mesh_scope_forbidden");
 
-    // Grandchild MCP tools see ONLY Spark-A (not Mac-A, not Mac-B)
-    let gc_hosts = orbit_daemon::tools::execute_tool(
+    let gc_hosts = exec_tool_ok(
         &dev_rt,
         Some(&grandchild.agent_id),
         "orbit_control",
         json!({"action": "list_hosts"}),
     )
     .await;
-    assert!(!gc_hosts.is_error, "gc list_hosts: {}", gc_hosts.text);
     assert!(gc_hosts.text.contains(&sa_id));
-    assert!(
-        !gc_hosts.text.contains(&ma_id),
-        "grandchild must NOT see Mac-A"
-    );
-    assert!(
-        !gc_hosts.text.contains(&mb_id),
-        "grandchild must NOT see Mac-B"
-    );
+    assert!(!gc_hosts.text.contains(&ma_id));
+    assert!(!gc_hosts.text.contains(&mb_id));
 
     let mac_a_dispatch = orbit_daemon::tools::execute_tool(
         &dev_rt,
@@ -1211,8 +818,7 @@ async fn scoped_mesh_multihop_inheritance_narrowing_and_immutable_labels() {
                 matches!(
                     w,
                     WireMessage::AgentUpdated { agent }
-                        if agent.agent_id == grandchild.agent_id
-                            && agent.title == "Updated Safely"
+                        if agent.agent_id == grandchild.agent_id && agent.title == "Updated Safely"
                 )
             },
         )
@@ -1239,7 +845,7 @@ async fn scoped_mesh_multihop_inheritance_narrowing_and_immutable_labels() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
-    init_test_env();
+    ensure_mock_claude_installed();
 
     let d_dev = new_temp_dir("s3_dev");
     let d_ma = new_temp_dir("s3_ma");
@@ -1259,7 +865,6 @@ async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
         .await
         .expect("spawn mb");
 
-    // 1. Daemon LWW Tombstones: stale SyncMeshMembers cannot resurrect removed Spark-A
     let ma_id = ma_rt.host_info.host_id.clone();
     let sa_id = sa_rt.host_info.host_id.clone();
     let mb_id = mb_rt.host_info.host_id.clone();
@@ -1286,14 +891,12 @@ async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
     );
 
     // Delete Spark-A with tombstone at t=2000
-    let mut tomb = HashMap::new();
-    tomb.insert(sa_id.clone(), 2_000);
     dev_rt
         .connected_hosts
         .sync_mesh_members(
             "mesh_lww",
             vec![member_spec_direct(&ma_rt, ma_addr, "Mac-A", 2_000)],
-            tomb,
+            HashMap::from([(sa_id.clone(), 2_000)]),
         )
         .await
         .expect("tombstone sync");
@@ -1350,49 +953,28 @@ async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
     );
 
     // 2. OrbitAppCore mesh_participate opt-out & re-enable isolates User A without touching User B!
-    let client_db = d_dev.join("core_alice.db");
-    let core_path = client_db.clone();
-    let core = tokio::task::spawn_blocking(move || {
-        OrbitAppCore::open(&core_path, false).expect("open core")
-    })
-    .await
-    .expect("spawn_blocking open core");
-
-    let uri_dev = dev_rt
-        .build_pairing_offer(vec![format!("ws://{dev_addr}/ws")], None)
-        .expect("offer dev")
-        .to_qr_uri()
-        .expect("uri dev");
-    let uri_ma = ma_rt
-        .build_pairing_offer(vec![format!("ws://{ma_addr}/ws")], None)
-        .expect("offer ma")
-        .to_qr_uri()
-        .expect("uri ma");
-    let uri_sa = sa_rt
-        .build_pairing_offer(vec![format!("ws://{sa_addr}/ws")], None)
-        .expect("offer sa")
-        .to_qr_uri()
-        .expect("uri sa");
-
-    let dev_card = core.pair_host(&uri_dev).expect("pair dev");
-    core.pair_host(&uri_ma).expect("pair ma");
-    core.pair_host(&uri_sa).expect("pair sa");
+    let core = open_core(d_dev.join("core_alice.db")).await;
+    let dev_card = core
+        .pair_host(&direct_pairing_uri(&dev_rt, dev_addr, None))
+        .expect("pair dev");
+    core.pair_host(&direct_pairing_uri(&ma_rt, ma_addr, None))
+        .expect("pair ma");
+    core.pair_host(&direct_pairing_uri(&sa_rt, sa_addr, None))
+        .expect("pair sa");
     core.connect_host_async(dev_card.host_id.clone());
     core.connect_host_async(ma_id.clone());
     core.connect_host_async(sa_id.clone());
 
-    let core_connected = wait_until(Duration::from_secs(10), || {
-        let c = Arc::clone(&core);
-        let did = dev_card.host_id.clone();
-        async move {
-            c.host_detail(&did)
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            core.host_detail(&dev_card.host_id)
                 .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
-        }
-    })
+        },
+        "OrbitAppCore must connect to shared Devbox",
+    )
     .await;
-    assert!(core_connected, "OrbitAppCore must connect to shared Devbox");
 
-    // Seed an independent User B mesh on the same Devbox!
     dev_rt
         .connected_hosts
         .sync_mesh_members(
@@ -1405,53 +987,45 @@ async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
 
     let alice_mesh_id = core.active_mesh_id();
     core.sync_fleet_connected_hosts(&dev_card.host_id);
-    let initial_synced = wait_until(Duration::from_secs(8), || {
-        let rt = Arc::clone(&dev_rt);
-        let mid = alice_mesh_id.clone();
-        let mid_expected_a = ma_id.clone();
-        let mid_expected_s = sa_id.clone();
-        async move {
-            let list = rt.connected_hosts.list_summaries_for_mesh(&mid).await;
+    assert_wait(
+        Duration::from_secs(8),
+        || async {
+            let list = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh(&alice_mesh_id)
+                .await;
             list.iter()
-                .any(|h| h.host_id.as_deref() == Some(mid_expected_a.as_str()))
+                .any(|h| h.host_id.as_deref() == Some(ma_id.as_str()))
                 && list
                     .iter()
-                    .any(|h| h.host_id.as_deref() == Some(mid_expected_s.as_str()))
-        }
-    })
+                    .any(|h| h.host_id.as_deref() == Some(sa_id.as_str()))
+        },
+        "Devbox must receive Alice's auto-synced mesh members",
+    )
     .await;
-    assert!(
-        initial_synced,
-        "Devbox must receive Alice's auto-synced mesh members"
-    );
 
-    // Opt Mac-A OUT of Alice's mesh -> removed from Alice's mesh on Devbox, Bob's untouched!
     let updated_off = core
         .set_host_mesh_participate(&ma_id, false)
         .expect("opt out Mac-A");
     assert!(!updated_off.mesh_participate);
     core.sync_fleet_connected_hosts(&dev_card.host_id);
-
-    let opted_out = wait_until(Duration::from_secs(8), || {
-        let rt = Arc::clone(&dev_rt);
-        let mid = alice_mesh_id.clone();
-        let ma = ma_id.clone();
-        let sa = sa_id.clone();
-        async move {
-            let list = rt.connected_hosts.list_summaries_for_mesh(&mid).await;
+    assert_wait(
+        Duration::from_secs(8),
+        || async {
+            let list = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh(&alice_mesh_id)
+                .await;
             !list
                 .iter()
-                .any(|h| h.host_id.as_deref() == Some(ma.as_str()))
+                .any(|h| h.host_id.as_deref() == Some(ma_id.as_str()))
                 && list
                     .iter()
-                    .any(|h| h.host_id.as_deref() == Some(sa.as_str()))
-        }
-    })
+                    .any(|h| h.host_id.as_deref() == Some(sa_id.as_str()))
+        },
+        "Mac-A must be removed from Alice's mesh when opted out",
+    )
     .await;
-    assert!(
-        opted_out,
-        "Mac-A must be removed from Alice's mesh when opted out"
-    );
 
     let bob_still_intact = dev_rt
         .connected_hosts
@@ -1460,29 +1034,26 @@ async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
     assert_eq!(bob_still_intact.len(), 1);
     assert_eq!(bob_still_intact[0].host_id.as_deref(), Some(mb_id.as_str()));
 
-    // Opt Mac-A BACK IN -> restored into Alice's mesh cleanly!
     let updated_on = core
         .set_host_mesh_participate(&ma_id, true)
         .expect("re-enable Mac-A");
     assert!(updated_on.mesh_participate);
     core.sync_fleet_connected_hosts(&dev_card.host_id);
-
-    let opted_in = wait_until(Duration::from_secs(8), || {
-        let rt = Arc::clone(&dev_rt);
-        let mid = alice_mesh_id.clone();
-        let ma = ma_id.clone();
-        async move {
-            rt.connected_hosts
-                .list_summaries_for_mesh(&mid)
+    assert_wait(
+        Duration::from_secs(8),
+        || async {
+            dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh(&alice_mesh_id)
                 .await
                 .iter()
-                .any(|h| h.host_id.as_deref() == Some(ma.as_str()))
-        }
-    })
+                .any(|h| h.host_id.as_deref() == Some(ma_id.as_str()))
+        },
+        "Mac-A must rejoin Alice's mesh when re-enabled",
+    )
     .await;
-    assert!(opted_in, "Mac-A must rejoin Alice's mesh when re-enabled");
 
-    // 3. Cloud Sync canonical `fleet_id` protection: remote canonical fleet_id overrides newer local bootstrap
+    // 3. Cloud Sync canonical `fleet_id` protection
     let remote_vault = CloudVaultPayload {
         schema_version: 2,
         revision: 4,
@@ -1571,16 +1142,16 @@ async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
         "remote newer mesh_participate=false must win in VaultMergeOutcome"
     );
 
-    let _ = tokio::task::spawn_blocking(move || drop(core)).await;
+    drop_core(core).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() {
-    init_test_env();
+    ensure_mock_claude_installed();
 
     let d_dev = new_temp_dir("s4_dev");
     let repo_dir = new_temp_dir("s4_repo");
-    init_git_repo(&repo_dir, "S4_TOKEN_WALL");
+    init_scoped_git_repo(&repo_dir, "S4_TOKEN_WALL");
 
     let pre_dev = DaemonRuntime::bootstrap(&d_dev).await.expect("boot dev");
     let (relay_url, relay_handle) =
@@ -1598,7 +1169,6 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
     let master_bob =
         connect_direct_scoped(&dev_rt, dev_addr, &master_secret, Some("mesh_bob")).await;
 
-    // Seed one agent in each mesh via master sessions
     let alice_ag = create_scoped_agent_via_wire(
         &master_alice,
         &repo_dir,
@@ -1618,50 +1188,23 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
     .await
     .expect("create bob seed");
 
-    // Issue Scoped Mesh Tokens for mesh_alice and mesh_bob
-    let req_a = Uuid::new_v4();
-    let (tok_a_summary, tok_a_secret) = match master_alice
-        .request(
-            WireMessage::IssueMeshToken {
-                request_id: req_a,
-                mesh_id: "mesh_alice".into(),
-                peer_host_id: "host_alice_peer".into(),
-                label: Some("Alice Token".into()),
-                allowed_host_ids: Vec::new(),
-                ttl_secs: Some(3600),
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_a),
-        )
-        .await
-        .expect("issue tok_a")
-    {
-        WireMessage::MeshTokenIssued { token, secret, .. } => (token, secret),
-        other => panic!("expected MeshTokenIssued, got {other:?}"),
-    };
+    let (tok_a_summary, tok_a_secret) = issue_mesh_token_rpc(
+        &master_alice,
+        "mesh_alice",
+        "host_alice_peer",
+        Some("Alice Token".into()),
+        Some(3600),
+    )
+    .await;
+    let (tok_b_summary, tok_b_secret) = issue_mesh_token_rpc(
+        &master_bob,
+        "mesh_bob",
+        "host_bob_peer",
+        Some("Bob Token".into()),
+        Some(3600),
+    )
+    .await;
 
-    let req_b = Uuid::new_v4();
-    let (tok_b_summary, tok_b_secret) = match master_bob
-        .request(
-            WireMessage::IssueMeshToken {
-                request_id: req_b,
-                mesh_id: "mesh_bob".into(),
-                peer_host_id: "host_bob_peer".into(),
-                label: Some("Bob Token".into()),
-                allowed_host_ids: Vec::new(),
-                ttl_secs: Some(3600),
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_b),
-        )
-        .await
-        .expect("issue tok_b")
-    {
-        WireMessage::MeshTokenIssued { token, secret, .. } => (token, secret),
-        other => panic!("expected MeshTokenIssued, got {other:?}"),
-    };
-
-    // Connect with tok_a via BOTH Direct `/ws` AND Noise NK E2EE Relay!
     let tok_a_direct =
         connect_direct_scoped(&dev_rt, dev_addr, &tok_a_secret, Some("mesh_alice")).await;
     let tok_a_relay =
@@ -1674,14 +1217,9 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
     let mut sub_b_direct = tok_b_direct.subscribe();
 
     // 1. Least-Privilege: MeshToken sessions MUST be blocked from host-wide & admin RPCs
-    let offer_self = dev_rt
-        .build_pairing_offer(vec![format!("ws://{dev_addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
+    let offer_self = direct_pairing_uri(&dev_rt, dev_addr, None);
     for sess in [&tok_a_direct, &tok_a_relay] {
-        expect_rpc_err(
-            sess,
+        for forbidden_msg in [
             WireMessage::IssueMeshToken {
                 request_id: Uuid::new_v4(),
                 mesh_id: "mesh_alice".into(),
@@ -1690,11 +1228,6 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
                 allowed_host_ids: Vec::new(),
                 ttl_secs: None,
             },
-            "mesh_token_forbidden",
-        )
-        .await;
-        expect_rpc_err(
-            sess,
             WireMessage::AddConnectedHost {
                 request_id: Uuid::new_v4(),
                 label: Some("x".into()),
@@ -1704,31 +1237,16 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
                 mesh_id: Some("mesh_alice".into()),
                 token_id: None,
             },
-            "mesh_token_forbidden",
-        )
-        .await;
-        expect_rpc_err(
-            sess,
             WireMessage::SyncMeshMembers {
                 request_id: Uuid::new_v4(),
                 mesh_id: "mesh_alice".into(),
                 members: Vec::new(),
                 removed_hosts: HashMap::new(),
             },
-            "mesh_token_forbidden",
-        )
-        .await;
-        expect_rpc_err(
-            sess,
             WireMessage::UpdateOrchestrationConfig {
                 request_id: Uuid::new_v4(),
                 config: OrchestrationConfig::default(),
             },
-            "mesh_token_forbidden",
-        )
-        .await;
-        expect_rpc_err(
-            sess,
             WireMessage::CreateTerminal {
                 request_id: Uuid::new_v4(),
                 cwd: repo_dir.to_string_lossy().to_string(),
@@ -1737,55 +1255,26 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
                 rows: 24,
                 slot: None,
             },
-            "mesh_token_forbidden",
-        )
-        .await;
-        expect_rpc_err(
-            sess,
             WireMessage::ListMeshTokens {
                 request_id: Uuid::new_v4(),
                 mesh_id: Some("mesh_alice".into()),
             },
-            "mesh_token_forbidden",
-        )
-        .await;
-        expect_rpc_err(
-            sess,
             WireMessage::ConfigureHostRelay {
                 request_id: Uuid::new_v4(),
                 relay_url: None,
             },
-            "mesh_token_forbidden",
-        )
-        .await;
+        ] {
+            expect_rpc_err(sess, forbidden_msg, "mesh_token_forbidden").await;
+        }
     }
 
     // 2. Cross-Mesh Wall: tok_a ListAgents sees ONLY Alice; cannot create in mesh_bob
-    let list_req = Uuid::new_v4();
-    let list_reply = tok_a_relay
-        .request(
-            WireMessage::ListAgents {
-                request_id: list_req,
-                workspace_id: None,
-                include_archived: true,
-                include_background: true,
-                parent_agent_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::AgentsSnapshot { request_id, .. } if *request_id == list_req),
-        )
-        .await
-        .expect("ListAgents via tok_a relay");
-    match list_reply {
-        WireMessage::AgentsSnapshot { agents, .. } => {
-            assert!(agents.iter().any(|a| a.agent_id == alice_ag.agent_id));
-            assert!(
-                !agents.iter().any(|a| a.agent_id == bob_ag.agent_id),
-                "tok_a MUST NOT see bob_ag"
-            );
-        }
-        other => panic!("expected AgentsSnapshot, got {other:?}"),
-    }
+    let agents = list_agents_rpc(&tok_a_relay, true, true).await;
+    assert!(agents.iter().any(|a| a.agent_id == alice_ag.agent_id));
+    assert!(
+        !agents.iter().any(|a| a.agent_id == bob_ag.agent_id),
+        "tok_a MUST NOT see bob_ag"
+    );
 
     let (cross_create_code, _) = create_scoped_agent_via_wire(
         &tok_a_direct,
@@ -1799,21 +1288,7 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
     assert_eq!(cross_create_code, "mesh_scope_forbidden");
 
     // Cross-mesh RevokeMeshToken by token_id from master_alice (omitting mesh_id) MUST NOT revoke tok_b!
-    let cross_rev_req = Uuid::new_v4();
-    let cross_rev_ack = master_alice
-        .request(
-            WireMessage::RevokeMeshToken {
-                request_id: cross_rev_req,
-                token_id: Some(tok_b_summary.token_id.clone()),
-                mesh_id: None,
-                peer_host_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == cross_rev_req),
-        )
-        .await
-        .expect("cross-mesh RevokeMeshToken ack");
-    assert!(matches!(cross_rev_ack, WireMessage::Ack { .. }));
+    revoke_mesh_token_rpc(&master_alice, Some(tok_b_summary.token_id.clone()), None).await;
     assert!(
         dev_rt
             .store
@@ -1824,7 +1299,7 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
         "master_alice omitting mesh_id MUST NOT revoke Bob's token!"
     );
 
-    // 3. Zero cross-mesh broadcasts: drain both tok_a Direct & Relay subscribers while creating Bob agent
+    // 3. Zero cross-mesh broadcasts
     while sub_a_direct.try_recv().is_ok() {}
     while sub_a_relay.try_recv().is_ok() {}
 
@@ -1861,42 +1336,20 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
         }
     }
 
-    // 4. Instant Disconnect on RevokeMeshToken (Direct + Relay tok_a close; tok_b stays alive!)
-    let rev_req = Uuid::new_v4();
-    let _ = master_alice
-        .request(
-            WireMessage::RevokeMeshToken {
-                request_id: rev_req,
-                token_id: Some(tok_a_summary.token_id.clone()),
-                mesh_id: Some("mesh_alice".into()),
-                peer_host_id: None,
-            },
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == rev_req),
-        )
-        .await
-        .expect("revoke tok_a");
-
-    let wait_disconnected = |mut rx: tokio::sync::broadcast::Receiver<ClientInboundEvent>| async move {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
-                Ok(Ok(ClientInboundEvent::Disconnected))
-                | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return true,
-                Ok(Ok(_)) => continue,
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-                Err(_) => continue,
-            }
-        }
-        false
-    };
+    // 4. Instant Disconnect on RevokeMeshToken
+    revoke_mesh_token_rpc(
+        &master_alice,
+        Some(tok_a_summary.token_id.clone()),
+        Some("mesh_alice".into()),
+    )
+    .await;
 
     assert!(
-        wait_disconnected(sub_a_direct).await,
+        wait_session_disconnected(sub_a_direct, Duration::from_secs(6)).await,
         "revoking tok_a MUST immediately disconnect live Direct WS session"
     );
     assert!(
-        wait_disconnected(sub_a_relay).await,
+        wait_session_disconnected(sub_a_relay, Duration::from_secs(6)).await,
         "revoking tok_a MUST immediately disconnect live Noise NK E2EE Relay session"
     );
 
@@ -1912,24 +1365,12 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
     assert!(matches!(ping_b, WireMessage::Pong { ts_ms: 99_111 }));
 
     // 5. Rotating pairing_secret disconnects master sessions immediately
-    let mut sub_master_bob = master_bob.subscribe();
+    let sub_master_bob = master_bob.subscribe();
     let _new_secret = dev_rt
         .rotate_pairing_secret()
         .expect("rotate master secret");
-    let mut master_closed = false;
-    let m_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    while tokio::time::Instant::now() < m_deadline {
-        match tokio::time::timeout(Duration::from_millis(250), sub_master_bob.recv()).await {
-            Ok(Ok(ClientInboundEvent::Disconnected))
-            | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
-                master_closed = true;
-                break;
-            }
-            _ => {}
-        }
-    }
     assert!(
-        master_closed,
+        wait_session_disconnected(sub_master_bob, Duration::from_secs(6)).await,
         "rotate_pairing_secret MUST disconnect active master sessions immediately"
     );
 
@@ -1946,13 +1387,13 @@ async fn scoped_mesh_phase2_token_e2ee_least_privilege_and_instant_revocation() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
-    init_test_env();
+    ensure_mock_claude_installed();
 
     let d_dev = new_temp_dir("s5_dev");
     let d_ma = new_temp_dir("s5_ma");
     let d_mb = new_temp_dir("s5_mb");
     let repo_dir = new_temp_dir("s5_repo");
-    init_git_repo(&repo_dir, "S5_FAIL_CLOSED");
+    init_scoped_git_repo(&repo_dir, "S5_FAIL_CLOSED");
 
     let (dev_addr, dev_rt) = spawn_embedded_daemon(d_dev.to_path_buf(), None)
         .await
@@ -1964,7 +1405,6 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
         .await
         .expect("spawn mb");
 
-    // Register 2 distinct meshes on Devbox -> unscoped RPCs must FAIL CLOSED with `mesh_id_required`
     dev_rt
         .connected_hosts
         .sync_mesh_members(
@@ -1995,17 +1435,12 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
         "mesh_id_required",
     )
     .await;
-    let uri_ma = ma_rt
-        .build_pairing_offer(vec![format!("ws://{ma_addr}/ws")], None)
-        .expect("offer")
-        .to_qr_uri()
-        .expect("uri");
     expect_rpc_err(
         &unscoped,
         WireMessage::AddConnectedHost {
             request_id: Uuid::new_v4(),
             label: Some("FailClosed".into()),
-            pairing_uri: uri_ma,
+            pairing_uri: direct_pairing_uri(&ma_rt, ma_addr, None),
             ssh_alias: None,
             remote_daemon_port: None,
             mesh_id: None,
@@ -2015,10 +1450,8 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
     )
     .await;
 
-    // Schedule mesh_scope propagation + cross-mesh ExistingAgent block
     let alice_master = connect_direct_scoped(&dev_rt, dev_addr, &secret, Some("mesh_alice")).await;
     let bob_master = connect_direct_scoped(&dev_rt, dev_addr, &secret, Some("mesh_bob")).await;
-
     let bob_agent = create_scoped_agent_via_wire(
         &bob_master,
         &repo_dir,
@@ -2029,7 +1462,6 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
     .await
     .expect("bob agent");
 
-    // Alice trying to attach a schedule to Bob's ExistingAgent MUST be blocked!
     let cross_sched_msg = expect_rpc_err(
         &alice_master,
         WireMessage::CreateSchedule(Box::new(orbit_protocol::CreateScheduleRequest {
@@ -2049,12 +1481,8 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
         "create_schedule_failed",
     )
     .await;
-    assert!(
-        cross_sched_msg.contains("mesh_scope violation"),
-        "expected mesh_scope violation, got: {cross_sched_msg}"
-    );
+    assert!(cross_sched_msg.contains("mesh_scope violation"));
 
-    // Alice creating a NewAgent schedule persists mesh_scope and propagates it on RunScheduleOnce!
     let sched_req = Uuid::new_v4();
     let sched = match alice_master
         .request(
@@ -2121,7 +1549,7 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stress_three_user_shared_devbox_mesh_chaos() {
-    init_test_env();
+    ensure_mock_claude_installed();
 
     let d_dev = new_temp_dir("s6_dev");
     let d_a1 = new_temp_dir("s6_a1");
@@ -2130,7 +1558,7 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
     let d_b2 = new_temp_dir("s6_b2");
     let d_c1 = new_temp_dir("s6_c1");
     let repo_dir = new_temp_dir("s6_repo");
-    init_git_repo(&repo_dir, "CHAOS_REPO");
+    init_scoped_git_repo(&repo_dir, "CHAOS_REPO");
 
     let pre_dev = DaemonRuntime::bootstrap(&d_dev).await.expect("boot dev");
     let (relay_url, relay_handle) =
@@ -2201,9 +1629,7 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
     .collect();
     let c_ids: HashSet<String> = [c1_rt.host_info.host_id.clone()].into_iter().collect();
 
-    // Concurrent sync + token churn + router/MCP query storms across all 3 meshes
     let mut handles = Vec::new();
-
     for (mesh_id, peer1, addr1, peer2_opt) in [
         (
             "mesh_alice",
@@ -2242,7 +1668,6 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
         }));
     }
 
-    // Read/discovery storm checking strict non-leakage on EVERY iteration!
     for (agent_id, forbidden) in [
         (
             alice_ag.agent_id.clone(),
@@ -2265,14 +1690,13 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
                 .expect("get agent")
                 .and_then(|a| a.mesh_scope());
             for _ in 0..35 {
-                let res = orbit_daemon::tools::execute_tool(
+                let res = exec_tool_ok(
                     &rt,
                     Some(&agent_id),
                     "orbit_control",
                     json!({"action": "list_hosts"}),
                 )
                 .await;
-                assert!(!res.is_error, "chaos list_hosts error: {}", res.text);
                 for f in &forbidden {
                     assert!(
                         !res.text.contains(f),
@@ -2296,7 +1720,6 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
         }));
     }
 
-    // Token mint / Direct + Relay auth / revoke churn
     {
         let rt = Arc::clone(&dev_rt);
         let relay = relay_url.clone();
@@ -2305,34 +1728,21 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
         handles.push(tokio::spawn(async move {
             let master_c = connect_direct_scoped(&rt, dev_addr, &sec, Some("mesh_alice")).await;
             for i in 0..5 {
-                let req_tok = Uuid::new_v4();
-                let (tok_info, tok_sec) = match master_c
-                    .request(
-                        WireMessage::IssueMeshToken {
-                            request_id: req_tok,
-                            mesh_id: "mesh_alice".into(),
-                            peer_host_id: format!("chaos_peer_{i}"),
-                            label: Some(format!("ChaosTok-{i}")),
-                            allowed_host_ids: Vec::new(),
-                            ttl_secs: Some(600),
-                        },
-                        Duration::from_secs(5),
-                        |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_tok),
-                    )
-                    .await
-                    .expect("issue chaos token")
-                {
-                    WireMessage::MeshTokenIssued { token, secret, .. } => (token, secret),
-                    other => panic!("expected MeshTokenIssued, got {other:?}"),
-                };
-
-                let s_dir = connect_direct_scoped(&rt, dev_addr, &tok_sec, Some("mesh_alice")).await;
+                let (tok_info, tok_sec) = issue_mesh_token_rpc(
+                    &master_c,
+                    "mesh_alice",
+                    &format!("chaos_peer_{i}"),
+                    Some(format!("ChaosTok-{i}")),
+                    Some(600),
+                )
+                .await;
+                let s_dir =
+                    connect_direct_scoped(&rt, dev_addr, &tok_sec, Some("mesh_alice")).await;
                 let s_rel = if i % 2 == 0 {
                     Some(connect_relay_scoped(&rt, &relay, &tok_sec, Some("mesh_alice")).await)
                 } else {
                     None
                 };
-                // Cross-mesh must ALWAYS fail under chaos
                 let err = create_scoped_agent_via_wire(
                     &s_dir,
                     &repo_c,
@@ -2343,21 +1753,12 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
                 .await
                 .expect_err("chaos token cannot enter mesh_bob");
                 assert_eq!(err.0, "mesh_scope_forbidden");
-
-                let req_rev = Uuid::new_v4();
-                let _ = master_c
-                    .request(
-                        WireMessage::RevokeMeshToken {
-                            request_id: req_rev,
-                            token_id: Some(tok_info.token_id),
-                            mesh_id: Some("mesh_alice".into()),
-                            peer_host_id: None,
-                        },
-                        Duration::from_secs(5),
-                        |w| matches!(w, WireMessage::Ack { request_id } if *request_id == req_rev),
-                    )
-                    .await
-                    .expect("revoke chaos token");
+                revoke_mesh_token_rpc(
+                    &master_c,
+                    Some(tok_info.token_id),
+                    Some("mesh_alice".into()),
+                )
+                .await;
                 drop((s_dir, s_rel));
             }
             drop(master_c);
@@ -2368,7 +1769,6 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
         h.await.expect("chaos worker must not panic");
     }
 
-    // Final authoritative LWW sync -> deterministic convergence across all 3 meshes
     dev_rt
         .connected_hosts
         .sync_mesh_members(
@@ -2400,34 +1800,23 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
         .await
         .expect("final carol sync");
 
-    let converged_a: HashSet<String> = dev_rt
-        .connected_hosts
-        .list_summaries_for_mesh("mesh_alice")
-        .await
-        .into_iter()
-        .filter_map(|s| s.host_id)
-        .collect();
-    let converged_b: HashSet<String> = dev_rt
-        .connected_hosts
-        .list_summaries_for_mesh("mesh_bob")
-        .await
-        .into_iter()
-        .filter_map(|s| s.host_id)
-        .collect();
-    let converged_c: HashSet<String> = dev_rt
-        .connected_hosts
-        .list_summaries_for_mesh("mesh_carol")
-        .await
-        .into_iter()
-        .filter_map(|s| s.host_id)
-        .collect();
-
-    assert_eq!(converged_a, a_ids);
+    let collect_mesh = |mesh: &'static str| {
+        let rt = Arc::clone(&dev_rt);
+        async move {
+            rt.connected_hosts
+                .list_summaries_for_mesh(mesh)
+                .await
+                .into_iter()
+                .filter_map(|s| s.host_id)
+                .collect::<HashSet<_>>()
+        }
+    };
+    assert_eq!(collect_mesh("mesh_alice").await, a_ids);
     assert_eq!(
-        converged_b,
+        collect_mesh("mesh_bob").await,
         HashSet::from([b1_rt.host_info.host_id.clone()])
     );
-    assert_eq!(converged_c, c_ids);
+    assert_eq!(collect_mesh("mesh_carol").await, c_ids);
 
     drop(master);
     relay_handle.abort();
@@ -2435,7 +1824,7 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
-    init_test_env();
+    ensure_mock_claude_installed();
 
     let d_dev = new_temp_dir("s7_dev");
     let d_leg = new_temp_dir("s7_leg");
@@ -2446,10 +1835,10 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
     let repo_leg = repo_root.join("legacy-default-proj");
     let repo_alice = repo_root.join("alice-fleet-proj");
     let repo_bob = repo_root.join("bob-fleet-proj");
-    init_git_repo(&repo_dev, "S7_DEV");
-    init_git_repo(&repo_leg, "S7_LEGACY_DEFAULT");
-    init_git_repo(&repo_alice, "S7_ALICE");
-    init_git_repo(&repo_bob, "S7_BOB");
+    init_scoped_git_repo(&repo_dev, "S7_DEV");
+    init_scoped_git_repo(&repo_leg, "S7_LEGACY_DEFAULT");
+    init_scoped_git_repo(&repo_alice, "S7_ALICE");
+    init_scoped_git_repo(&repo_bob, "S7_BOB");
 
     let (dev_addr, dev_rt) = spawn_embedded_daemon(d_dev.to_path_buf(), None)
         .await
@@ -2472,7 +1861,6 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
     register_host_project(&alice_rt, alice_addr, "alice-fleet-proj", &repo_alice).await;
     register_host_project(&bob_rt, bob_addr, "bob-fleet-proj", &repo_bob).await;
 
-    // Seed one agent on leg_rt so remote orbit_agent(list) returns real remote state too
     let leg_secret = leg_rt.active_pairing_secret().expect("leg secret");
     let leg_client = connect_direct_scoped(&leg_rt, leg_addr, &leg_secret, None).await;
     let leg_remote_ag =
@@ -2481,7 +1869,6 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
             .expect("create leg remote agent");
     drop(leg_client);
 
-    // Seed 3 meshes on dev_rt: legacy `"default"` + isolated `"fleet_alice"` + `"fleet_bob"`
     dev_rt
         .connected_hosts
         .sync_mesh_members(
@@ -2515,29 +1902,28 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
         .await
         .expect("sync fleet_bob");
 
-    let all_online = wait_until(Duration::from_secs(12), || async {
-        let d = dev_rt
-            .connected_hosts
-            .list_summaries_for_mesh("default")
-            .await;
-        let a = dev_rt
-            .connected_hosts
-            .list_summaries_for_mesh("fleet_alice")
-            .await;
-        let b = dev_rt
-            .connected_hosts
-            .list_summaries_for_mesh("fleet_bob")
-            .await;
-        d.len() == 1
-            && a.len() == 1
-            && b.len() == 1
-            && d.iter().all(|h| h.status == ConnectedHostStatus::Online)
-            && a.iter().all(|h| h.status == ConnectedHostStatus::Online)
-            && b.iter().all(|h| h.status == ConnectedHostStatus::Online)
-    })
-    .await;
     assert!(
-        all_online,
+        wait_until(Duration::from_secs(12), || async {
+            let d = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh("default")
+                .await;
+            let a = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh("fleet_alice")
+                .await;
+            let b = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh("fleet_bob")
+                .await;
+            d.len() == 1
+                && a.len() == 1
+                && b.len() == 1
+                && d.iter().all(|h| h.status == ConnectedHostStatus::Online)
+                && a.iter().all(|h| h.status == ConnectedHostStatus::Online)
+                && b.iter().all(|h| h.status == ConnectedHostStatus::Online)
+        })
+        .await,
         "default + fleet_alice + fleet_bob must come online"
     );
 
@@ -2551,18 +1937,13 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
             .expect("create legacy agent");
     assert!(legacy_ag.mesh_scope().is_none());
 
-    let leg_hosts = orbit_daemon::tools::execute_tool(
+    let leg_hosts = exec_tool_ok(
         &dev_rt,
         Some(&legacy_ag.agent_id),
         "orbit_control",
         json!({"action": "list_hosts"}),
     )
     .await;
-    assert!(
-        !leg_hosts.is_error,
-        "legacy list_hosts must succeed alongside fleet_* meshes: {}",
-        leg_hosts.text
-    );
     let leg_hosts_json: serde_json::Value =
         serde_json::from_str(&leg_hosts.text).expect("parse list_hosts json");
     assert_eq!(leg_hosts_json["mesh_id"], "default");
@@ -2570,77 +1951,52 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
     assert!(!leg_hosts.text.contains(&alice_id));
     assert!(!leg_hosts.text.contains(&bob_id));
 
-    let leg_proj_all = orbit_daemon::tools::execute_tool(
+    let leg_proj_all = exec_tool_ok(
         &dev_rt,
         Some(&legacy_ag.agent_id),
         "orbit_control",
         json!({"action": "list_projects", "host_id": "all"}),
     )
     .await;
-    assert!(
-        !leg_proj_all.is_error,
-        "legacy list_projects(all) must succeed: {}",
-        leg_proj_all.text
-    );
     assert!(leg_proj_all.text.contains("legacy-default-proj"));
     assert!(!leg_proj_all.text.contains("alice-fleet-proj"));
     assert!(!leg_proj_all.text.contains("bob-fleet-proj"));
 
-    let leg_proj_explicit = orbit_daemon::tools::execute_tool(
+    let leg_proj_explicit = exec_tool_ok(
         &dev_rt,
         Some(&legacy_ag.agent_id),
         "orbit_control",
         json!({"action": "list_projects", "host_id": leg_id}),
     )
     .await;
-    assert!(
-        !leg_proj_explicit.is_error,
-        "legacy list_projects(leg_id) must succeed: {}",
-        leg_proj_explicit.text
-    );
     assert!(leg_proj_explicit.text.contains("legacy-default-proj"));
 
-    let leg_agents = orbit_daemon::tools::execute_tool(
+    let leg_agents = exec_tool_ok(
         &dev_rt,
         Some(&legacy_ag.agent_id),
         "orbit_agent",
         json!({"action": "list", "host_id": leg_id}),
     )
     .await;
-    assert!(
-        !leg_agents.is_error,
-        "legacy orbit_agent(list) must succeed: {}",
-        leg_agents.text
-    );
     assert!(leg_agents.text.contains(&leg_remote_ag.agent_id));
 
-    let leg_workspaces = orbit_daemon::tools::execute_tool(
+    let leg_workspaces = exec_tool_ok(
         &dev_rt,
         Some(&legacy_ag.agent_id),
         "orbit_workspace",
         json!({"action": "list", "host_id": leg_id}),
     )
     .await;
-    assert!(
-        !leg_workspaces.is_error,
-        "legacy orbit_workspace(list) must succeed: {}",
-        leg_workspaces.text
-    );
     assert!(leg_workspaces.text.contains("legacy-default-proj"));
 
     // 2. Unscoped caller with explicit MCP `mesh_id: "fleet_alice"` routes & propagates scope
-    let explicit_hosts = orbit_daemon::tools::execute_tool(
+    let explicit_hosts = exec_tool_ok(
         &dev_rt,
         Some(&legacy_ag.agent_id),
         "orbit_control",
         json!({"action": "list_hosts", "mesh_id": "fleet_alice"}),
     )
     .await;
-    assert!(
-        !explicit_hosts.is_error,
-        "explicit mesh_id list_hosts must succeed: {}",
-        explicit_hosts.text
-    );
     let explicit_hosts_json: serde_json::Value =
         serde_json::from_str(&explicit_hosts.text).expect("parse explicit list_hosts");
     assert_eq!(explicit_hosts_json["mesh_id"], "fleet_alice");
@@ -2648,7 +2004,7 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
     assert!(!explicit_hosts.text.contains(&leg_id));
     assert!(!explicit_hosts.text.contains(&bob_id));
 
-    let spawned_child_res = orbit_daemon::tools::execute_tool(
+    let spawned_child_res = exec_tool_ok(
         &dev_rt,
         Some(&legacy_ag.agent_id),
         "create_agent",
@@ -2661,11 +2017,6 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
         }),
     )
     .await;
-    assert!(
-        !spawned_child_res.is_error,
-        "create_agent with explicit mesh_id failed: {}",
-        spawned_child_res.text
-    );
     let spawned_child_json: serde_json::Value =
         serde_json::from_str(&spawned_child_res.text).expect("parse create_agent json");
     let spawned_child_id = spawned_child_json["agent_id"]
@@ -2700,24 +2051,15 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
             json!({"action": "list_hosts", "mesh_id": forbidden_mesh}),
         )
         .await;
-        assert!(
-            esc_res.is_error,
-            "alice_ag must NOT access `{forbidden_mesh}`: {}",
-            esc_res.text
-        );
-        assert!(
-            esc_res.text.contains("mesh_scope_forbidden"),
-            "expected mesh_scope_forbidden for `{forbidden_mesh}`, got: {}",
-            esc_res.text
-        );
+        assert!(esc_res.is_error && esc_res.text.contains("mesh_scope_forbidden"));
     }
 
     // 4. Removing `"default"` restores fail-closed multi-mesh rejection when `mesh_id` omitted
-    let default_rows = dev_rt
+    for row in dev_rt
         .connected_hosts
         .list_summaries_for_mesh("default")
-        .await;
-    for row in default_rows {
+        .await
+    {
         let _ = dev_rt
             .connected_hosts
             .remove_registration_scoped(Some("default"), &row.registration_id)
@@ -2732,28 +2074,15 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
         json!({"action": "list_hosts"}),
     )
     .await;
-    assert!(
-        ambig_res.is_error,
-        "pure multi-user without default must fail closed when mesh_id is omitted"
-    );
-    assert!(
-        ambig_res.text.contains("multiple isolated meshes"),
-        "expected multiple isolated meshes error, got: {}",
-        ambig_res.text
-    );
+    assert!(ambig_res.is_error && ambig_res.text.contains("multiple isolated meshes"));
 
-    let recover_res = orbit_daemon::tools::execute_tool(
+    let recover_res = exec_tool_ok(
         &dev_rt,
         Some(&legacy_ag.agent_id),
         "orbit_control",
         json!({"action": "list_hosts", "mesh_id": "fleet_alice"}),
     )
     .await;
-    assert!(
-        !recover_res.is_error,
-        "explicit mesh_id recovers multi-mesh routing: {}",
-        recover_res.text
-    );
     assert!(recover_res.text.contains(&alice_id));
 
     // 5. Legacy unscoped thread adopts session scope on human SendPrompt ONLY if mesh has >=1 enabled peer
@@ -2770,28 +2099,7 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
 
     let empty_mesh_client =
         connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some("fleet_empty")).await;
-    let req_empty = Uuid::new_v4();
-    let ack_empty = empty_mesh_client
-        .request(
-            WireMessage::SendPrompt(Box::new(orbit_protocol::SendPromptRequest {
-                request_id: req_empty,
-                agent_id: adopt_ag.agent_id.clone(),
-                prompt: "[MOCK:QUICK]".into(),
-                display_prompt: None,
-                badges: Vec::new(),
-                active_turn_behavior: orbit_protocol::ActiveTurnBehavior::Queue,
-                message_id: None,
-                caller_agent_id: None,
-                caller_host_id: None,
-                caller_title: None,
-                notify_on_finish: None,
-            })),
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == req_empty),
-        )
-        .await
-        .expect("send prompt from fleet_empty");
-    assert!(matches!(ack_empty, WireMessage::Ack { .. }));
+    send_prompt_rpc(&empty_mesh_client, &adopt_ag.agent_id, "[MOCK:QUICK]").await;
     let after_empty = dev_rt
         .store
         .get_agent(&adopt_ag.agent_id)
@@ -2804,28 +2112,7 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
 
     let alice_client =
         connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some("fleet_alice")).await;
-    let req_alice = Uuid::new_v4();
-    let ack_alice = alice_client
-        .request(
-            WireMessage::SendPrompt(Box::new(orbit_protocol::SendPromptRequest {
-                request_id: req_alice,
-                agent_id: adopt_ag.agent_id.clone(),
-                prompt: "[MOCK:QUICK]".into(),
-                display_prompt: None,
-                badges: Vec::new(),
-                active_turn_behavior: orbit_protocol::ActiveTurnBehavior::Queue,
-                message_id: None,
-                caller_agent_id: None,
-                caller_host_id: None,
-                caller_title: None,
-                notify_on_finish: None,
-            })),
-            Duration::from_secs(5),
-            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == req_alice),
-        )
-        .await
-        .expect("send prompt from fleet_alice");
-    assert!(matches!(ack_alice, WireMessage::Ack { .. }));
+    send_prompt_rpc(&alice_client, &adopt_ag.agent_id, "[MOCK:QUICK]").await;
     let after_alice = dev_rt
         .store
         .get_agent(&adopt_ag.agent_id)

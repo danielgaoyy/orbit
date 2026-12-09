@@ -9,13 +9,19 @@
 //! - Uses isolated temporary `ORBIT_HOME` and temporary git repositories (never touches `~/.orbit`).
 //! - Uses `orbit_shim::set_test_parent_pid_watchdog` and `Drop` shim cleanup so zero child processes leak.
 
+mod common;
+
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use orbit_client_core::app_core::{CreateAgentRequest, OrbitAppCore};
+use common::{
+    app_create_agent_req, drop_core, init_git_repo_with_files, new_temp_dir as temp_dir,
+    open_and_connect_core as open_and_connect, wait_until_poll,
+};
+use orbit_client_core::app_core::OrbitAppCore;
 use orbit_client_core::contract::SpawnWorkspacePeerRequest;
 use orbit_daemon::DaemonRuntime;
 use orbit_daemon::spawn_embedded_daemon;
@@ -25,30 +31,6 @@ use orbit_protocol::{
     AgentStatus, AgentSummary, McpToolPolicy, ProviderKind, ReasoningEffort, SessionMode,
     WorkspaceEventKind, WorkspaceIsolation,
 };
-use uuid::Uuid;
-
-struct TempDirGuard(PathBuf);
-
-impl std::ops::Deref for TempDirGuard {
-    type Target = Path;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        orbit_shim::kill_all_shims_in_dir_sync(&self.0.join("shims"));
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_dir(prefix: &str) -> TempDirGuard {
-    let uid = &Uuid::new_v4().simple().to_string()[..8];
-    let dir = std::env::temp_dir().join(format!("ob_{prefix}_{uid}"));
-    std::fs::create_dir_all(&dir).expect("mkdir temp");
-    TempDirGuard(dir)
-}
 
 fn ensure_all_three_clis_installed() {
     let installed = orbit_providers::discover_installed_providers();
@@ -67,74 +49,16 @@ fn ensure_all_three_clis_installed() {
     );
 }
 
-fn git_ok(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("run git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed in {}: {}",
-        args,
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 fn init_git_repo(repo: &Path, files: &[(&str, &str)], initial_commit: &str) {
-    std::fs::create_dir_all(repo).expect("mkdir repo");
-    for (rel, content) in files {
-        let target = repo.join(rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).expect("mkdir parent");
-        }
-        std::fs::write(&target, content).expect("write initial repo file");
-    }
-    git_ok(repo, &["init", "-b", "main"]);
-    git_ok(repo, &["config", "core.autocrlf", "false"]);
-    git_ok(repo, &["config", "user.email", "benchmark@orbit.local"]);
-    git_ok(repo, &["config", "user.name", "Orbit Benchmark"]);
-    git_ok(repo, &["add", "-A"]);
-    git_ok(repo, &["commit", "-m", initial_commit]);
+    init_git_repo_with_files(repo, "main", files, initial_commit);
 }
 
-async fn wait_until<F, Fut>(timeout: Duration, mut pred: F) -> bool
+async fn wait_until<F, Fut>(timeout: Duration, pred: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if pred().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    false
-}
-
-async fn open_and_connect(db: PathBuf, uri: String) -> (Arc<OrbitAppCore>, String) {
-    let core = tokio::task::spawn_blocking(move || OrbitAppCore::open(&db, false).expect("core"))
-        .await
-        .expect("open core");
-    let card = core.pair_host(&uri).expect("pair");
-    let hid = card.host_id.clone();
-    core.connect_host_async(hid.clone());
-    let ok = wait_until(Duration::from_secs(15), || {
-        let c = Arc::clone(&core);
-        let h = hid.clone();
-        async move {
-            c.host_detail(&h)
-                .map(|d| {
-                    d.host.connection_state == orbit_client_core::HostConnectionState::OnlineDirect
-                })
-                .unwrap_or(false)
-        }
-    })
-    .await;
-    assert!(ok, "core must connect to embedded daemon");
-    (core, hid)
+    wait_until_poll(timeout, Duration::from_millis(500), pred).await
 }
 
 async fn create_curated_workspace_and_wait(
@@ -523,25 +447,15 @@ async fn live_00_normal_chat_unblocked_and_cached() {
         .expect("pair uri");
     let (core, host_id) = open_and_connect(home.join("client.db"), uri).await;
 
+    let chat_dir_s = chat_dir.to_string_lossy().to_string();
     core.create_agent_with_profile(
-        CreateAgentRequest {
-            host_id: &host_id,
-            cwd: &chat_dir.to_string_lossy(),
-            extra_dirs: Vec::new(),
-            provider: ProviderKind::ClaudeCode,
-            acp_agent_id: None,
-            model: None,
-            effort: None,
-            fast_mode: None,
-            mode: SessionMode::FullAccess,
-            initial_prompt: "Explain in 2 short sentences why Rust prevents data races at compile time. Plain Q&A only; do not read/edit files or call any tools.",
-            initial_display_prompt: None,
-            initial_badges: Vec::new(),
-            worktree_branch: None,
-            workspace_id: None,
-            handle: None,
-            auto_cluster: Some(false),
-        },
+        app_create_agent_req(
+            &host_id,
+            &chat_dir_s,
+            ProviderKind::ClaudeCode,
+            SessionMode::FullAccess,
+            "Explain in 2 short sentences why Rust prevents data races at compile time. Plain Q&A only; do not read/edit files or call any tools.",
+        ),
         None,
     );
 
@@ -640,7 +554,7 @@ async fn live_00_normal_chat_unblocked_and_cached() {
     )
     .await;
 
-    let _ = tokio::task::spawn_blocking(move || drop(core)).await;
+    drop_core(core).await;
     drop(rt);
 }
 
@@ -835,7 +749,7 @@ async fn live_01_three_agent_contract_pipeline() {
     )
     .await;
 
-    let _ = tokio::task::spawn_blocking(move || drop(core)).await;
+    drop_core(core).await;
     drop(rt);
 }
 
@@ -1088,7 +1002,7 @@ if __name__ == "__main__":
     )
     .await;
 
-    let _ = tokio::task::spawn_blocking(move || drop(core)).await;
+    drop_core(core).await;
     drop(rt);
 }
 
@@ -1345,7 +1259,7 @@ if __name__ == "__main__":
     )
     .await;
 
-    let _ = tokio::task::spawn_blocking(move || drop(core)).await;
+    drop_core(core).await;
     drop(rt);
 }
 
@@ -1684,6 +1598,6 @@ def discover_hosts() -> list[str]:
     )
     .await;
 
-    let _ = tokio::task::spawn_blocking(move || drop(core)).await;
+    drop_core(core).await;
     drop(rt);
 }

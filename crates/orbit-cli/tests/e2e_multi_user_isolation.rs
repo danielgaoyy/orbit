@@ -1,28 +1,26 @@
-use std::net::SocketAddr;
+mod common;
+
 use std::time::Duration;
 
+use common::{
+    assert_wait, create_workspace_rpc_result, default_create_workspace_request, free_addr,
+    make_host_profile, new_temp_dir, wait_until_sync,
+};
 use orbit_client_core::{
-    ClientCoreError, HostConnectionState, HostRouteMode, SavedHostProfile, app_core::OrbitAppCore,
+    ClientCoreError, HostConnectionState, HostRouteMode, app_core::OrbitAppCore, connect_direct,
     connect_smart,
 };
 use orbit_daemon::{DaemonConfig, DaemonPersistedConfig, DaemonRuntime, run_daemon};
-use orbit_protocol::WireMessage;
-use uuid::Uuid;
 
 #[tokio::test]
 async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk() {
-    let base_tmp = std::env::temp_dir().join(format!("orbit_multi_user_iso_{}", Uuid::new_v4()));
+    let base_tmp = new_temp_dir("multi_user_iso");
     let home_a = base_tmp.join("home_ec2_user");
     let home_b = base_tmp.join("home_gj");
     std::fs::create_dir_all(&home_a).expect("mkdir a");
     std::fs::create_dir_all(&home_b).expect("mkdir b");
 
-    // Pick an available port P for user A (`ec2-user`)
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("probe bind");
-    let shared_addr: SocketAddr = probe.local_addr().expect("local addr");
-    drop(probe);
+    let shared_addr = free_addr().await;
 
     let rt_a = DaemonRuntime::bootstrap(&home_a).await.expect("rt a");
     let host_id_a = rt_a.host_info.host_id.clone();
@@ -49,24 +47,17 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
         .await;
     });
     let http = reqwest::Client::new();
-    let deadline_a = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut daemon_a_ready = false;
-    while tokio::time::Instant::now() < deadline_a {
-        if let Ok(resp) = http
-            .get(format!("http://{shared_addr}/healthz"))
-            .send()
-            .await
-            && resp.status().is_success()
-        {
-            daemon_a_ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        daemon_a_ready,
-        "user A daemon must become ready on {shared_addr}"
-    );
+    assert_wait(
+        Duration::from_secs(10),
+        || async {
+            http.get(format!("http://{shared_addr}/healthz"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        },
+        &format!("user A daemon must become ready on {shared_addr}"),
+    )
+    .await;
 
     // 2. Start user B's daemon ALSO requesting the EXACT SAME `shared_addr`!
     //    `run_daemon` must automatically isolate user B onto a conflict-free port in `6868..=6999`
@@ -80,20 +71,21 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
         })
         .await;
     });
-    let deadline_b = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut isolated_addr_b = None;
-    while tokio::time::Instant::now() < deadline_b {
-        if let Some(addr) = DaemonPersistedConfig::load(&home_b).listen_addr
-            && let Ok(resp) = http.get(format!("http://{addr}/healthz")).send().await
-            && resp.status().is_success()
-        {
-            isolated_addr_b = Some(addr);
-            break;
+    let ready_b = common::wait_until(Duration::from_secs(10), || async {
+        if let Some(addr) = DaemonPersistedConfig::load(&home_b).listen_addr {
+            http.get(format!("http://{addr}/healthz"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        } else {
+            false
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let isolated_addr_b =
-        isolated_addr_b.expect("user B must persist its auto-isolated listen_addr");
+    })
+    .await;
+    assert!(ready_b, "user B daemon must become ready on isolated port");
+    let isolated_addr_b = DaemonPersistedConfig::load(&home_b)
+        .listen_addr
+        .expect("user B must persist its auto-isolated listen_addr");
     assert_ne!(
         isolated_addr_b.port(),
         shared_addr.port(),
@@ -122,22 +114,17 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
 
     // 3. Strict Auth + Identity Enforcement:
     //    (a) With user B's own pairing_secret pointing at user A's port, user A's `/ws` rejects at HTTP 401!
-    let misconfigured_b_own_secret = SavedHostProfile {
-        host_id: host_id_b.clone(),
-        hostname: "same-ec2-host".into(),
-        custom_name: Some("gj".into()),
-        ssh_alias: None,
-        route_mode: HostRouteMode::DirectOnly,
-        remote_daemon_port: shared_addr.port(),
-        custom_direct_endpoint: None,
-        daemon_pubkey_b64: pubkey_b.clone(),
-        direct_endpoints: vec![format!("ws://{shared_addr}/ws")],
-        relay_url: None,
-        pairing_secret: secret_b.clone(),
-        pairing_secret_updated_at_ms: 0,
-        mesh_participate: true,
-        state: HostConnectionState::Disconnected,
-    };
+    let mut misconfigured_b_own_secret = make_host_profile(
+        &host_id_b,
+        "same-ec2-host",
+        &pubkey_b,
+        vec![format!("ws://{shared_addr}/ws")],
+        None,
+        &secret_b,
+        HostRouteMode::DirectOnly,
+    );
+    misconfigured_b_own_secret.custom_name = Some("gj".into());
+    misconfigured_b_own_secret.remote_daemon_port = shared_addr.port();
     let auth_err = connect_smart(&misconfigured_b_own_secret, None)
         .await
         .err()
@@ -149,22 +136,8 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
 
     //    (b) Defense-in-depth: even if given user A's secret, `connect_smart` MUST reject
     //        immediately on `Welcome` with `HostIdentityMismatch`!
-    let misconfigured_b = SavedHostProfile {
-        host_id: host_id_b.clone(),
-        hostname: "same-ec2-host".into(),
-        custom_name: Some("gj".into()),
-        ssh_alias: None,
-        route_mode: HostRouteMode::DirectOnly,
-        remote_daemon_port: shared_addr.port(),
-        custom_direct_endpoint: None,
-        daemon_pubkey_b64: pubkey_b.clone(),
-        direct_endpoints: vec![format!("ws://{shared_addr}/ws")],
-        relay_url: None,
-        pairing_secret: secret_a.clone(),
-        pairing_secret_updated_at_ms: 0,
-        mesh_participate: true,
-        state: HostConnectionState::Disconnected,
-    };
+    let mut misconfigured_b = misconfigured_b_own_secret;
+    misconfigured_b.pairing_secret = secret_a.clone();
     let err = connect_smart(&misconfigured_b, None)
         .await
         .err()
@@ -176,34 +149,19 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
 
     // 4. Simultaneous Multi-User Operation in a single OrbitAppCore:
     //    Create a workspace on user A and verify user B has 0 leaked workspaces!
-    let client_a =
-        orbit_client_core::connect_direct(&format!("ws://{shared_addr}/ws"), &secret_a, None)
-            .await
-            .expect("connect a");
-    let ws_req = Uuid::new_v4();
-    let _ = client_a
-        .request(
-            WireMessage::CreateWorkspace(Box::new(orbit_protocol::CreateWorkspaceRequest {
-                request_id: ws_req,
-                source_cwd: home_a.to_string_lossy().to_string(),
-                title: Some("ec2_user_only_repo".into()),
-                worktree_branch: None,
-                base_ref: None,
-                isolation: orbit_protocol::WorkspaceIsolation::Local,
-                worktree_mode: orbit_protocol::WorktreeCreateMode::BranchOff,
-                pr_number: None,
-                parent_workspace_id: None,
-                background: false,
-                idempotency_key: None,
-                is_curated: None,
-                mission_goal: None,
-                project_root: None,
-            })),
-            Duration::from_secs(20),
-            |w| matches!(w, WireMessage::WorkspaceCreated { request_id, .. } if *request_id == ws_req),
-        )
+    let client_a = connect_direct(&format!("ws://{shared_addr}/ws"), &secret_a, None)
         .await
-        .expect("create workspace on user A");
+        .expect("connect a");
+    create_workspace_rpc_result(
+        &client_a,
+        default_create_workspace_request(
+            home_a.to_string_lossy(),
+            Some("ec2_user_only_repo".into()),
+        ),
+        Duration::from_secs(20),
+    )
+    .await
+    .expect("create workspace on user A");
 
     let offer_a = orbit_crypto::PairingOffer {
         host_id: host_id_a.clone(),
@@ -230,17 +188,14 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
     core.pair_host(&offer_b.to_qr_uri().expect("qr b"))
         .expect("pair b");
 
-    for _ in 0..25 {
+    let _ = wait_until_sync(Duration::from_secs(3), || {
         let da = core.host_detail(&host_id_a).expect("detail a");
         let db = core.host_detail(&host_id_b).expect("detail b");
-        if da.host.connection_state == HostConnectionState::OnlineDirect
+        da.host.connection_state == HostConnectionState::OnlineDirect
             && db.host.connection_state == HostConnectionState::OnlineDirect
             && !da.workspaces.is_empty()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(80)).await;
-    }
+    })
+    .await;
 
     let detail_a = core.host_detail(&host_id_a).expect("detail a");
     let detail_b = core.host_detail(&host_id_b).expect("detail b");
@@ -264,6 +219,4 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
         detail_b.workspaces.is_empty() && detail_b.agents.is_empty(),
         "user B must NEVER see user A's workspaces or sessions!"
     );
-
-    let _ = std::fs::remove_dir_all(&base_tmp);
 }

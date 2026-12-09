@@ -23,21 +23,22 @@
 ```text
 orbit/
 ├── crates/
-│   ├── orbit-protocol/       # 线协议、状态机枚举与 Zstd 帧压缩
-│   ├── orbit-crypto/         # Noise_NKpsk0_25519_ChaChaPoly_SHA256 E2EE 与配对凭证
-│   ├── orbit-store/          # 嵌入式 SQLite WAL 持久化（Daemon & 客户端本地副本）
-│   ├── orbit-shim/           # 热升级不死进程壳 (Unix Domain Socket + portable-pty)
-│   ├── orbit-providers/      # Antigravity (agy) / Codex / Claude Code / Pi 与 34+ ACP 驱动
-│   ├── orbit-daemon/         # 宿主机后台守护进程
-│   ├── orbit-relay/          # < 5MB 零知识端到端加密中继
-│   ├── orbit-relay-transport/# 共享 Relay 与 ssh+relay 隧道客户端传输层
-│   ├── orbit-client-core/    # 全端共享 MVU 状态机 + 连接池 + Markdown/Highlight/Diff/VT100 引擎
-│   ├── orbit-ffi-uniffi/     # UniFFI v0.32 绑定导出（服务 iOS SwiftUI & Android Compose）
+│   ├── orbit-protocol/       # 线协议（160B 紧凑 WireMessage + 穷举 response_request_id()）、宏驱动 ui_prefs 与 Zstd 帧压缩
+│   ├── orbit-crypto/         # Noise_NKpsk0_25519_ChaChaPoly_SHA256 E2EE（零稳态分配 SecureChannel、脱敏 Debug 与 Zeroize）
+│   ├── orbit-store/          # 嵌入式 SQLite WAL 持久化（WriteConn + 4 连接 ReadPool、全 Immediate 写事务、多主机 replica PK 隔离）
+│   ├── orbit-shim/           # 热升级不死进程壳（单序列化输出定序、统一 ShimLedgerState、O(N) LineBuffer 与统一 process 组治理）
+│   ├── orbit-providers/      # 统一 ActorRuntimeCore + 统一 ACP 引擎 (acp/) + Claude / Codex / Pi / 模块化 Antigravity (antigravity/)
+│   ├── orbit-daemon/         # 模块化后台守护进程（server/ 穷举 MeshToken 策略 + 事件驱动后台 + manager/ AgentSlots + tools/）
+│   ├── orbit-relay/          # < 5MB 零知识端到端加密中继（直连双工桥接、fail-closed 原子 0600 配置、SIGHUP 热重载）
+│   ├── orbit-relay-transport/# 共享 Relay（TCP_NODELAY）与无锁并行 ssh+relay 隧道传输层
+│   ├── orbit-client-core/    # 模块化全端共享大脑（app_core/ PendingRpcTable + 异步批写 ReplicaWriter + 增量 stage/ + LRU render/）
+│   ├── orbit-ffi-uniffi/     # 模块化 UniFFI v0.32 绑定导出（服务 iOS SwiftUI & Android Compose）
 │   ├── orbit-uniffi-bindgen/ # 轻量独立 UniFFI CLI 绑定生成器（避免移动构建重编宿主 Core）
-│   ├── orbit-ffi-ohos/       # ohos-rs (napi-ohos) 绑定导出（服务 HarmonyOS 7+ ArkUI V2）
-│   └── orbit-cli/            # 多合一单静态二进制 CLI (daemon / shim / relay / client)
+│   ├── orbit-ffi-ohos/       # ohos-rs (napi-ohos) 绑定导出（服务 HarmonyOS 7+ ArkUI V2，统一 run_mobile_job/run_mobile_rpc）
+│   ├── orbit-client-wasm/    # 浏览器 PWA WASM 加密与增量视图桥接
+│   └── orbit-cli/            # 模块化单静态二进制 CLI (cli/* + 并发有界 MCP 桥 + 统一 OrbitClient::rpc)
 └── apps/
-    ├── desktop/              # 桌面端 (macOS / Linux / Windows): Tauri v2 + React 19 + Base UI + xterm.js
+    ├── desktop/              # 桌面端 (macOS / Linux / Windows): 模块化 Tauri v2 (src-tauri/src/commands/) + 代码分割 React 19 + Base UI + xterm.js
     ├── ios/                  # iOS 16.4+ 原生移动端: Swift + SwiftUI + OrbitCoreFFI.xcframework
     ├── android/              # Android 10+ (API 29..36) 原生移动端: Kotlin 2.1 + Jetpack Compose Material 3
     └── harmony/              # HarmonyOS 7+ (API 26) 原生移动端: Stage 模型 + ArkTS + ArkUI V2

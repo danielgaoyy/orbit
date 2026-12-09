@@ -13,6 +13,8 @@
 //!    `BOARD.history.md` persistence and `board_reset_seq` conflict watermark isolation.
 //! 4. Daemon `SIGTERM` hot-restart survival with live detached `orbit shim` reattachment.
 
+mod common;
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -20,6 +22,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{
+    MOCK_CLAUDE_SCRIPT, init_git_repo_with_files, mcp_http_call as mcp_call,
+    pick_free_non_ephemeral_addr as pick_free_addr, wait_until, write_executable_script,
+};
 use orbit_client_core::app_core::OrbitAppCore;
 use orbit_client_core::sidebar::{SidebarProjectSort, SidebarThreadFilter};
 use orbit_client_core::{HostConnectionState, HostRouteMode};
@@ -29,171 +35,6 @@ use orbit_protocol::{
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-const STRESS_MOCK_CLAUDE_PY: &str = r#"#!/usr/bin/env python3
-import json
-import os
-import sys
-import time
-import urllib.request
-
-if "--version" in sys.argv[1:]:
-    sys.stdout.write("2.1.0 (stress-mock-claude)\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
-def parse_args():
-    args = sys.argv[1:]
-    mcp_cfg = None
-    session_id = None
-    resume_id = None
-    sys_prompt_append = ""
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == "--mcp-config" and i + 1 < len(args):
-            with open(args[i + 1], "r", encoding="utf-8") as fh:
-                mcp_cfg = json.load(fh)
-            i += 2
-        elif a == "--append-system-prompt" and i + 1 < len(args):
-            sys_prompt_append = args[i + 1]
-            i += 2
-        elif a.startswith("--append-system-prompt="):
-            sys_prompt_append = a.split("=", 1)[1]
-            i += 1
-        elif a == "--session-id" and i + 1 < len(args):
-            session_id = args[i + 1]
-            i += 2
-        elif a.startswith("--session-id="):
-            session_id = a.split("=", 1)[1]
-            i += 1
-        elif a == "--resume" and i + 1 < len(args):
-            resume_id = args[i + 1]
-            i += 2
-        elif a.startswith("--resume="):
-            resume_id = a.split("=", 1)[1]
-            i += 1
-        else:
-            i += 1
-    return mcp_cfg, resume_id or session_id or "stress-sess", resume_id is not None, sys_prompt_append
-
-MCP_CFG, SESSION_ID, WAS_RESUMED, SYS_PROMPT_APPEND = parse_args()
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-def extract_text(frame):
-    content = frame.get("message", {}).get("content", "")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-    return ""
-
-turn_idx = 0
-while True:
-    line = sys.stdin.readline()
-    if not line:
-        break
-    try:
-        frame = json.loads(line)
-    except Exception:
-        continue
-    ftype = frame.get("type")
-    if ftype == "control_request":
-        req_id = frame.get("request_id", "ctrl_1")
-        sub = frame.get("request", {}).get("subtype", "")
-        emit({
-            "type": "control_response",
-            "response": {"subtype": "success", "request_id": req_id, "response": {"ok": True}}
-        })
-        if sub == "initialize":
-            emit({"type": "system", "subtype": "init", "session_id": SESSION_ID, "model": "stress-claude"})
-        continue
-    if ftype != "user":
-        continue
-
-    turn_idx += 1
-    text = extract_text(frame)
-
-    if "[STRESS:SLEEP=" in text:
-        seg = text.split("[STRESS:SLEEP=", 1)[1].split("]", 1)[0]
-        time.sleep(float(seg))
-
-    if "[STRESS:PERM_GATE]" in text:
-        perm_id = f"perm_{os.getpid()}_{turn_idx}"
-        emit({
-            "type": "control_request",
-            "request_id": perm_id,
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "Bash",
-                "input": {"command": "echo gated-stress-op"}
-            }
-        })
-        while True:
-            pline = sys.stdin.readline()
-            if not pline:
-                sys.exit(0)
-            pframe = json.loads(pline)
-            if pframe.get("type") == "control_response" and pframe.get("response", {}).get("request_id") == perm_id:
-                break
-
-    if "[STRESS:EDIT=" in text:
-        edit_path = text.split("[STRESS:EDIT=", 1)[1].split("]", 1)[0]
-        tu_id = f"tu_edit_{os.getpid()}_{turn_idx}"
-        emit({
-            "type": "assistant",
-            "message": {
-                "id": f"msg_tu_{turn_idx}",
-                "role": "assistant",
-                "content": [{
-                    "type": "tool_use",
-                    "id": tu_id,
-                    "name": "Edit",
-                    "input": {"file_path": edit_path, "old_string": "42", "new_string": "43"}
-                }]
-            }
-        })
-        emit({
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": tu_id,
-                    "content": "File updated"
-                }]
-            }
-        })
-
-    has_constitution = (
-        "dispatch_conversation" in SYS_PROMPT_APPEND
-        and "reclaim_conversation" in SYS_PROMPT_APPEND
-    )
-    reply = (
-        f"TURN={turn_idx} RESUMED={WAS_RESUMED} "
-        f"HAS_ROUTER_SYS_PROMPT={has_constitution} "
-        f"ACK={text[:120]}"
-    )
-    emit({
-        "type": "assistant",
-        "message": {
-            "id": f"msg_{turn_idx}",
-            "role": "assistant",
-            "content": [{"type": "text", "text": reply}]
-        }
-    })
-    emit({
-        "type": "result",
-        "subtype": "success",
-        "session_id": SESSION_ID,
-        "result": reply,
-        "is_error": False,
-        "num_turns": turn_idx
-    })
-"#;
 
 const STRESS_MOCK_HERMES_PY: &str = r#"#!/usr/bin/env python3
 import json
@@ -275,20 +116,6 @@ for raw in sys.stdin:
         })
 "#;
 
-fn pick_free_addr() -> SocketAddr {
-    // Allocate outside the OS ephemeral outbound port range (49152..65535) so concurrent
-    // outbound HTTP/WS connections never steal the port during process spawn or hot-restart.
-    let seed = (Uuid::new_v4().as_u128() % 18_000) as u16 + 24_000;
-    for offset in 0..2_000u16 {
-        let port = 24_000 + ((seed - 24_000 + offset) % 20_000);
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            return listener.local_addr().expect("local_addr");
-        }
-    }
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local_addr")
-}
-
 fn resolve_orbit_binary() -> PathBuf {
     if let Ok(explicit) = std::env::var("ORBIT_STRESS_BIN") {
         let p = PathBuf::from(explicit);
@@ -310,36 +137,18 @@ fn resolve_orbit_binary() -> PathBuf {
 }
 
 fn init_git_repo(dir: &Path, project_title: &str) {
-    std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
-    std::fs::write(
-        dir.join("AGENTS.md"),
-        format!("# {project_title} Rules\nZero unsafe. PR-first.\n"),
-    )
-    .expect("write AGENTS.md");
-    std::fs::write(
-        dir.join("README.md"),
-        format!("# {project_title}\nIsolated stress-test repository.\n"),
-    )
-    .expect("write README.md");
-    std::fs::write(dir.join("src/lib.rs"), "pub fn compute() -> u64 { 42 }\n")
-        .expect("write src/lib.rs");
-
-    for args in [
-        vec!["init", "-b", "main"],
-        vec!["config", "user.email", "stress@orbit.test"],
-        vec!["config", "user.name", "Orbit Stress"],
-        vec!["add", "."],
-        vec!["commit", "-m", "initial commit"],
-    ] {
-        let status = Command::new("git")
-            .args(&args)
-            .current_dir(dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("run git");
-        assert!(status.success(), "git {args:?} failed");
-    }
+    let agents = format!("# {project_title} Rules\nZero unsafe. PR-first.\n");
+    let readme = format!("# {project_title}\nIsolated stress-test repository.\n");
+    init_git_repo_with_files(
+        dir,
+        "main",
+        &[
+            ("AGENTS.md", &agents),
+            ("README.md", &readme),
+            ("src/lib.rs", "pub fn compute() -> u64 { 42 }\n"),
+        ],
+        "initial commit",
+    );
 }
 
 struct IsolatedCluster {
@@ -348,47 +157,6 @@ struct IsolatedCluster {
     daemon_a: Option<Child>,
     daemon_b: Option<Child>,
     daemon_c: Option<Child>,
-}
-
-impl IsolatedCluster {
-    fn kill_shims_under(orbit_home: &Path) {
-        let shims_dir = orbit_home.join("shims");
-        if let Ok(entries) = std::fs::read_dir(shims_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("pid")
-                    && let Ok(raw) = std::fs::read_to_string(&path)
-                {
-                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        for key in ["child_pgid", "child_pid", "shim_pid"] {
-                            if let Some(pid) = val.get(key).and_then(Value::as_u64)
-                                && pid > 1
-                            {
-                                let target = if key == "child_pgid" {
-                                    format!("-{pid}")
-                                } else {
-                                    pid.to_string()
-                                };
-                                let _ = Command::new("kill")
-                                    .args(["-9", &target])
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
-                            }
-                        }
-                    } else if let Ok(pid) = raw.trim().parse::<i32>()
-                        && pid > 1
-                    {
-                        let _ = Command::new("kill")
-                            .args(["-9", &format!("-{pid}"), &pid.to_string()])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                }
-            }
-        }
-    }
 }
 
 impl Drop for IsolatedCluster {
@@ -406,77 +174,10 @@ impl Drop for IsolatedCluster {
             let _ = ch.wait();
         }
         for sub in ["orbit_a", "orbit_b", "orbit_c"] {
-            Self::kill_shims_under(&self.root.join(sub));
+            orbit_shim::kill_all_shims_in_dir_sync(&self.root.join(sub).join("shims"));
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-async fn wait_until<F, Fut>(timeout: Duration, mut check: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if check().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(80)).await;
-    }
-    false
-}
-
-async fn mcp_call(
-    http: &reqwest::Client,
-    addr: SocketAddr,
-    mcp_token: &str,
-    caller_agent_id: Option<&str>,
-    tool_name: &str,
-    arguments: Value,
-) -> Value {
-    let url = match caller_agent_id {
-        Some(cid) => format!("http://{addr}/mcp/agents?caller_agent_id={cid}"),
-        None => format!("http://{addr}/mcp/agents"),
-    };
-    let resp = http
-        .post(&url)
-        .header("Authorization", format!("Bearer {mcp_token}"))
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": Uuid::new_v4().to_string(),
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments,
-            }
-        }))
-        .send()
-        .await
-        .expect("POST /mcp/agents");
-    assert!(
-        resp.status().is_success(),
-        "MCP HTTP status {} for {tool_name}",
-        resp.status()
-    );
-    let body: Value = resp.json().await.expect("parse MCP JSON");
-    assert!(
-        body.get("error").is_none(),
-        "JSON-RPC protocol error for {tool_name}: {body}"
-    );
-    let result = body.get("result").cloned().expect("MCP result");
-    let is_error = result
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    assert!(!is_error, "MCP tool `{tool_name}` returned error: {result}");
-    result.get("structuredContent").cloned().unwrap_or_else(|| {
-        result
-            .pointer("/content/0/text")
-            .and_then(Value::as_str)
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .unwrap_or(result)
-    })
 }
 
 fn spawn_daemon_proc(
@@ -501,6 +202,7 @@ fn spawn_daemon_proc(
     cmd.env("HOME", sys_home)
         .env("ORBIT_HOME", orbit_home)
         .env("PATH", path_env)
+        .env("ORBIT_MOCK_STRESS_MODE", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -528,27 +230,13 @@ fn run_orbit_cli_json(
     extra_env: &[(&str, &str)],
     args: &[&str],
 ) -> Value {
-    let mut cmd = Command::new(orbit_bin);
-    cmd.env_remove("ORBIT_AGENT_ID")
-        .env_remove("ORBIT_HOST_ID")
-        .env_remove("ORBIT_MCP_TOKEN");
-    cmd.arg("--home").arg(orbit_home).arg("--json").args(args);
-    cmd.env("HOME", sys_home)
-        .env("ORBIT_HOME", orbit_home)
-        .env("PATH", path_env);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().expect("run orbit CLI");
-    assert!(
-        out.status.success(),
-        "orbit {:?} failed:\nstdout: {}\nstderr: {}",
+    common::run_orbit_cli_json(
+        orbit_bin,
+        Some(sys_home),
+        orbit_home,
+        Some(path_env),
+        extra_env,
         args,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap_or_else(
-        |_| json!({ "raw": String::from_utf8_lossy(&out.stdout).trim().to_string() }),
     )
 }
 
@@ -564,24 +252,12 @@ async fn stress_release_multi_env_sovereignty_router_workspace_and_hot_restart()
     let short_id = &Uuid::new_v4().simple().to_string()[..8];
     let root = PathBuf::from("/tmp").join(format!("orbit_stress_{short_id}"));
     let mock_bin_dir = root.join("mock_bin");
-    std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock_bin");
-    let claude_script = mock_bin_dir.join("claude");
-    std::fs::write(&claude_script, STRESS_MOCK_CLAUDE_PY).expect("write mock claude");
-    let hermes_script = mock_bin_dir.join("hermes");
-    std::fs::write(&hermes_script, STRESS_MOCK_HERMES_PY).expect("write mock hermes");
-    let agy_script = mock_bin_dir.join("agy");
-    std::fs::write(
-        &agy_script,
+    write_executable_script(&mock_bin_dir.join("claude"), MOCK_CLAUDE_SCRIPT);
+    write_executable_script(&mock_bin_dir.join("hermes"), STRESS_MOCK_HERMES_PY);
+    write_executable_script(
+        &mock_bin_dir.join("agy"),
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"agy 2.0.0-stress\"; exit 0; fi\necho '{\"handle\":\"stress-conv\",\"title\":\"Stress Conversation\",\"task_summary\":\"Verified isolated summary\"}'\n",
-    )
-    .expect("write mock agy");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for s in [&claude_script, &hermes_script, &agy_script] {
-            std::fs::set_permissions(s, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod +x mock script");
-        }
-    }
+    );
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let path_env = format!("{}:{orig_path}", mock_bin_dir.display());
 

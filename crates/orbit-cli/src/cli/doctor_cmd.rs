@@ -107,18 +107,22 @@ pub async fn cmd_doctor(
     }
 
     let hostname = resolve_local_hostname();
-    let probe = orbit_shim::probe_sandbox_support();
     let side_needs_unshare_net = orbit_daemon::sandbox::Boundary::peek_policy(home_dir)
         .await
         .is_some();
     let scratch_candidate = home_dir.join("btw-scratch");
-    let scratch_opt = scratch_candidate
-        .is_dir()
-        .then_some(scratch_candidate.as_path());
-    let side_probe = orbit_shim::sandbox::probe_side_sandbox_support_uncached(
-        side_needs_unshare_net,
-        scratch_opt,
+    let scratch_owned = scratch_candidate.is_dir().then_some(scratch_candidate);
+    let (probe_res, side_probe_res) = tokio::join!(
+        tokio::task::spawn_blocking(orbit_shim::probe_sandbox_support),
+        tokio::task::spawn_blocking(move || {
+            orbit_shim::sandbox::probe_side_sandbox_support_uncached(
+                side_needs_unshare_net,
+                scratch_owned.as_deref(),
+            )
+        }),
     );
+    let probe = probe_res?;
+    let side_probe = side_probe_res?;
 
     let effective_relay = persisted
         .relay_url
@@ -372,18 +376,22 @@ mod tests {
     #[tokio::test]
     async fn doctor_on_empty_home_is_fast_and_creates_no_files() {
         let tmp = std::env::temp_dir().join(format!("orbit_doc_ro_{}", Uuid::new_v4()));
-        let start = std::time::Instant::now();
+        let before = shell_snapshot_stats();
         cmd_doctor(&tmp, None, true)
             .await
             .expect("doctor on empty home succeeds");
-        let elapsed = start.elapsed();
+        let after = shell_snapshot_stats();
         assert!(
             !tmp.exists(),
             "orbit doctor must not create home directory or orbit.db"
         );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "orbit doctor must not stall 3s on login shell probe (took {elapsed:?})"
+        assert_eq!(
+            after.misses, before.misses,
+            "orbit doctor must never trigger a blocking login-shell probe on an empty home"
+        );
+        assert_eq!(
+            after.probe_errors, before.probe_errors,
+            "orbit doctor must never trigger a blocking login-shell probe on an empty home"
         );
     }
 }

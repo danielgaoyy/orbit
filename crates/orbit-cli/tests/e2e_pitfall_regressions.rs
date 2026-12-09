@@ -37,14 +37,14 @@ use common::{
     ensure_mock_antigravity_with_data_dir, ensure_mock_claude_installed,
     ensure_mock_codex_installed, exec_tool_ok, find_agent_card, init_git_repo,
     init_orbit_exe_override, issue_mesh_token_rpc, member_spec_direct, revoke_mesh_token_rpc,
-    stage_has_text, stage_settled_with_text, start_daemon_and_core, turn_reply_texts,
-    turn_user_prompt_text, wait_agent_card, wait_first_real_agent_idle, wait_session_disconnected,
-    wait_stage_settled, wait_stage_text, wait_until, wait_until_sync,
+    stage_has_text, stage_settled_with_text, start_daemon_and_core, wait_agent_card,
+    wait_first_real_agent_idle, wait_session_disconnected, wait_stage_settled, wait_until,
+    wait_until_sync,
 };
 use common::{
     assert_wait, assert_wait_sync, direct_pairing_uri, drop_core, make_seed_agent,
     make_seed_workspace, new_temp_dir, open_and_connect_core, open_core, spawn_daemon_with_uri,
-    start_allowlisted_relay,
+    start_allowlisted_relay, turn_reply_texts, turn_user_prompt_text, wait_stage_text,
 };
 #[cfg(unix)]
 use orbit_client_core::app_core::{OrbitAppCore, TimelineItemView};
@@ -54,15 +54,14 @@ use orbit_client_core::sidebar::{SidebarProjectSort, SidebarThreadFilter};
 #[cfg(unix)]
 use orbit_client_core::stage::TurnLiveSegmentView;
 use orbit_client_core::{HostConnectionState, connect_via_relay};
-#[cfg(unix)]
 use orbit_daemon::manager::DaemonBroadcast;
 use orbit_daemon::{DaemonRuntime, spawn_embedded_daemon};
-use orbit_protocol::TimelinePayload;
 #[cfg(unix)]
 use orbit_protocol::{
     AgentMessageDeliveryStatus, AgentStatus, AttentionState, ProviderKind, ProviderSubagentStatus,
-    SessionMode, ToolCallDetail, ToolCallStatus, WorkspaceIsolation,
+    SessionMode, WorkspaceIsolation,
 };
+use orbit_protocol::{TimelinePayload, ToolCallDetail, ToolCallStatus};
 #[cfg(unix)]
 use orbit_store::OrbitStore;
 #[cfg(unix)]

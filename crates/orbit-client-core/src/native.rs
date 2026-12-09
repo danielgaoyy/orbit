@@ -353,6 +353,16 @@ impl HostSessionHandle {
             .map_err(|_| ClientCoreError::ChannelClosed)
     }
 
+    /// Attempts a non-blocking send on the outbound channel; returns `Some(msg)` only if the
+    /// channel is currently full so the caller can fall back to an async task.
+    pub(crate) fn try_send_wire_or_return_if_full(&self, msg: WireMessage) -> Option<WireMessage> {
+        match self.out_tx.try_send(OutboundPayload::Wire(msg)) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
+            Err(mpsc::error::TrySendError::Full(OutboundPayload::Wire(msg))) => Some(msg),
+            Err(mpsc::error::TrySendError::Full(_)) => None,
+        }
+    }
+
     pub(crate) async fn reserve_wire_permit(
         &self,
     ) -> Result<mpsc::OwnedPermit<OutboundPayload>, ClientCoreError> {

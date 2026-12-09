@@ -1491,6 +1491,14 @@ impl OrbitAppCore {
         }
     }
 
+    fn enqueue_handle_wire(&self, handle: HostSessionHandle, msg: WireMessage) {
+        if let Some(msg) = handle.try_send_wire_or_return_if_full(msg) {
+            self.runtime.spawn(async move {
+                let _ = handle.send_wire(msg).await;
+            });
+        }
+    }
+
     pub(super) fn dispatch_wire(&self, host_id: &str, msg: WireMessage) {
         let session = self
             .hosts
@@ -1498,9 +1506,7 @@ impl OrbitAppCore {
             .ok()
             .and_then(|g| g.get(host_id).and_then(|h| h.session.clone()));
         if let Some(handle) = session {
-            self.runtime.spawn(async move {
-                let _ = handle.send_wire(msg).await;
-            });
+            self.enqueue_handle_wire(handle, msg);
         }
     }
 
@@ -1654,9 +1660,8 @@ impl OrbitAppCore {
                     | WireMessage::ListAccountSlots { .. }
             ) {
                 if let Some(handle) = h.session.clone() {
-                    self.runtime.spawn(async move {
-                        let _ = handle.send_wire(msg).await;
-                    });
+                    drop(hosts);
+                    self.enqueue_handle_wire(handle, msg);
                 } else {
                     h.transient_requests.push(msg);
                 }

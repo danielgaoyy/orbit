@@ -58,7 +58,7 @@
    - `apps/desktop/src-tauri/Cargo.lock`（通过 `cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml` 刷新）
    - `apps/desktop/src-tauri/tauri.conf.json`（`version`）
    - `apps/desktop/src/components/settings/general-section.tsx`（回退显示版本号）
-   - `apps/desktop/src/lib/orbit-ipc.ts`（非 Tauri 环境 `getAppVersion` 回退值）
+   - `apps/desktop/src/lib/ipc/client.ts`（非 Tauri 环境 `getAppVersion` 回退值）
    - `apps/desktop/scripts/smoke-render.mjs`（mock 版本号字符串）
    - `apps/android/app/build.gradle.kts`（`versionCode` & `versionName`）
    - `apps/harmony/AppScope/app.json5`（`versionCode` & `versionName`）

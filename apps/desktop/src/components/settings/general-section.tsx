@@ -97,7 +97,7 @@ export const GeneralSection = memo(function GeneralSection({
       ? draftMode
       : "accept_edits";
 
-  const appVersion = normalizeSemver(storeAppVersion) ?? "0.14.7";
+  const appVersion = normalizeSemver(storeAppVersion) ?? "0.14.8";
   const autoCheckedRef = useRef(false);
 
   // Gently check for the latest release once when opening General settings

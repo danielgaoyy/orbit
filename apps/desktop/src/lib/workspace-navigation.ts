@@ -26,7 +26,7 @@ import type {
 
 /**
  * Canonical session signal priority shared across FleetSidebar rows,
- * Workspace group headers, TopBar Orbit Dots, and the Workspace Session Directory.
+ * Workspace group headers, TopBar session tabs, and the Workspace Session Directory.
  * Priority: awaiting_permission > error > manual_unread > running > timer > unread > worktree > idle
  */
 export type SessionSignalKind =
@@ -312,7 +312,7 @@ export function workspaceScopeKey(hostId: string, workspaceId: string): string {
 
 /**
  * Computes the complete, undeduplicated, canonically ordered member list for a workspace.
- * Both TopBar prev/next stepping, Orbit Dots, and the Workspace Session Directory read from
+ * TopBar session tabs, keyboard prev/next stepping, and the Workspace Session Directory read from
  * this single source of truth so counts and order never drift against Needs Attention / Pinned.
  */
 export function resolveWorkspaceDirectoryModel(params: {

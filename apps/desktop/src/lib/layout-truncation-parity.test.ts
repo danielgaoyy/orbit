@@ -182,7 +182,10 @@ describe("desktop flexbox truncation & overflow guards", () => {
     assert.match(topBarSrc, /const needsTopBarActivity = hasActiveSession && !overviewVisible;/);
     assert.match(topBarSrc, /isDefaultPersonalAgentTitle\(/);
     assert.match(topBarSrc, /data-slot="topbar-session-switcher"/);
-    assert.match(topBarSrc, /data-slot="topbar-orbit-dots"/);
+    assert.match(topBarSrc, /data-slot="topbar-session-tabs"/);
+    assert.match(topBarSrc, /data-slot="topbar-session-tab"/);
+    assert.match(topBarSrc, /data-slot="topbar-new-session"/);
+    assert.doesNotMatch(topBarSrc, /topbar-orbit-dots/);
     assert.match(topBarSrc, /data-overview-trigger/);
 
     const stageOverviewSrc = readFileSync(

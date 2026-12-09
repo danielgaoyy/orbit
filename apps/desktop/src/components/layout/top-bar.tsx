@@ -3,7 +3,6 @@ import {
   Archive,
   ArrowLeftRight,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   Copy,
   Download,
@@ -15,6 +14,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plus,
   RotateCcw,
   Search,
 } from "lucide-react";
@@ -25,6 +25,7 @@ import {
   type SessionSubagentEntryView,
   formatProviderShortLabel,
   isAgentBackgroundWaiting,
+  isGenericHarnessHandle,
   isMacDesktop,
   isSubagentCard,
 } from "@/lib/orbit-ipc";
@@ -35,15 +36,15 @@ import { useActionShortcutDisplay } from "@/lib/keybindings";
 import {
   type WorkspaceDirectoryMember,
   buildSessionTooltip,
-  createHorizontalSwipeTrackerState,
-  evaluateTitlebarHorizontalSwipe,
   hasDistinctCustomTitle,
-  resolveAdjacentWorkspaceMember,
   resolveWorkspaceDirectoryModel,
 } from "@/lib/workspace-navigation";
 import { buildRunningParentThreadKeys } from "@/components/sidebar/sidebar-model";
 import { useWorkspaceMotion } from "@/components/layout/workspace-motion";
-import { WorkspaceSessionDirectoryContent } from "@/components/layout/workspace-session-directory";
+import {
+  DirectorySignalGlyph,
+  WorkspaceSessionDirectoryContent,
+} from "@/components/layout/workspace-session-directory";
 import { usePersonalAgentBriefing } from "@/components/personal-agent/use-personal-agent-briefing";
 import {
   isDefaultPersonalAgentTitle,
@@ -80,85 +81,261 @@ const EMPTY_INSIGHT_BG_TASKS: readonly SessionBackgroundTaskView[] = Object.free
 const EMPTY_HOST_DETAILS: Record<string, HostDetailView> = Object.freeze({});
 const EMPTY_FLEET_HOSTS: readonly HostCardView[] = Object.freeze([]);
 
-const ORBIT_DOTS_MAX_MEMBERS = 7;
-
-const TopBarOrbitDots = memo(function TopBarOrbitDots({
+const TopBarSessionTabs = memo(function TopBarSessionTabs({
   members,
   activeIndex,
+  editingTitle,
+  titleDraft,
+  hasCustomTitle,
+  isMac,
+  renameInputRef,
+  ime,
+  onTitleDraftChange,
+  onCommitRename,
+  onCancelRename,
+  onResetAutoTitle,
+  onStartRename,
   onSelectMember,
-  onOpenDirectory,
+  onSplitMember,
 }: {
   members: readonly WorkspaceDirectoryMember[];
   activeIndex: number;
+  editingTitle: boolean;
+  titleDraft: string;
+  hasCustomTitle: boolean;
+  isMac: boolean;
+  renameInputRef: React.RefObject<HTMLInputElement | null>;
+  ime: ReturnType<typeof useImeCompositionGuard>;
+  onTitleDraftChange: (value: string) => void;
+  onCommitRename: () => void;
+  onCancelRename: () => void;
+  onResetAutoTitle: () => void;
+  onStartRename: () => void;
   onSelectMember: (member: WorkspaceDirectoryMember, index: number) => void;
-  onOpenDirectory: () => void;
+  onSplitMember: (member: WorkspaceDirectoryMember) => void;
 }) {
   const { t } = useI18n();
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const tabRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [scrollEdges, setScrollEdges] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
+
+  const activeAgentId = activeIndex >= 0 ? (members[activeIndex]?.agent.agent_id ?? null) : null;
+
+  const updateScrollEdges = useCallback(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setScrollEdges((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useEffect(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    updateScrollEdges();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateScrollEdges);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [updateScrollEdges, members.length]);
+
+  useEffect(() => {
+    if (!activeAgentId) return;
+    const activeEl = tabRefs.current.get(activeAgentId);
+    if (!activeEl) return;
+    const raf = window.requestAnimationFrame(() => {
+      activeEl.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+      updateScrollEdges();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeAgentId, members.length, updateScrollEdges]);
+
   if (members.length < 2) return null;
 
-  if (members.length > ORBIT_DOTS_MAX_MEMBERS) {
-    return (
-      <SimpleTooltip label={t("nav.openDirectoryHint", { count: members.length })} side="bottom">
-        <button
-          type="button"
-          data-slot="topbar-session-counter"
-          onClick={onOpenDirectory}
-          className="text-ink-muted hover:text-ink-primary hover:bg-accent inline-flex h-[22px] shrink-0 cursor-pointer items-center rounded-[6px] px-1.5 font-mono text-[11px] leading-none tabular-nums transition-colors"
-        >
-          {activeIndex >= 0 ? activeIndex + 1 : 1}/{members.length}
-        </button>
-      </SimpleTooltip>
-    );
-  }
+  const maskClass =
+    scrollEdges.left && scrollEdges.right
+      ? "[mask-image:linear-gradient(to_right,transparent,black_12px,black_calc(100%-12px),transparent)]"
+      : scrollEdges.left
+        ? "[mask-image:linear-gradient(to_right,transparent,black_12px,black)]"
+        : scrollEdges.right
+          ? "[mask-image:linear-gradient(to_right,black_calc(100%-12px),transparent)]"
+          : "";
 
   return (
     <div
-      data-slot="topbar-orbit-dots"
+      ref={stripRef}
+      data-slot="topbar-session-tabs"
       role="tablist"
       aria-label={t("nav.workspaceDirectory")}
-      className="hidden shrink-0 items-center @[420px]:flex"
+      onScroll={updateScrollEdges}
+      onWheel={(e) => {
+        const el = stripRef.current;
+        if (!el || el.scrollWidth <= el.clientWidth) return;
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          el.scrollLeft += e.deltaY;
+        }
+      }}
+      className={cn(
+        "flex h-full min-w-0 flex-initial items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+        maskClass,
+      )}
     >
       {members.map((member, idx) => {
+        const ag = member.agent;
         const isActive = idx === activeIndex;
+        const isAwaiting = member.signal === "awaiting_permission";
+        const showDivider =
+          idx > 0 &&
+          !isActive &&
+          idx - 1 !== activeIndex &&
+          hoveredIdx !== idx &&
+          hoveredIdx !== idx - 1;
+
+        const semanticHandle =
+          ag.handle && !isGenericHarnessHandle(ag.handle)
+            ? ag.handle.replace(/^@+/, "")
+            : null;
         const tooltip = buildSessionTooltip({
           title: member.effectiveTitle,
-          providerLabel: formatProviderShortLabel(member.agent.provider),
+          providerLabel: formatProviderShortLabel(ag.provider),
+          modelLabel: ag.model ?? null,
+          handle: semanticHandle,
           summary:
-            member.signal === "awaiting_permission" && member.pendingPermissionTitle
+            isAwaiting && member.pendingPermissionTitle
               ? `${t("sidebar.waitingForApproval")}: ${member.pendingPermissionTitle}`
-              : member.agent.task_summary ?? null,
+              : (ag.task_summary ?? null),
+          secondaryHint: isActive
+            ? t("nav.doubleClickToRenameSession")
+            : t("peerStrip.clickToSwitchOrSplit", { mod: isMac ? "⌘" : "Ctrl" }),
         });
+
         return (
-          <SimpleTooltip key={member.agent.agent_id} label={tooltip} side="bottom">
-            <button
-              type="button"
-              role="tab"
-              data-slot="topbar-orbit-dot"
-              aria-selected={isActive}
-              aria-label={member.effectiveTitle}
-              onClick={() => {
-                if (!isActive) onSelectMember(member, idx);
-              }}
-              className="group/dot inline-flex h-[24px] min-w-[14px] cursor-pointer items-center justify-center rounded-sm px-[2px] focus-visible:outline-1 focus-visible:outline-ink-secondary"
-            >
+          <div
+            key={ag.agent_id}
+            ref={(el) => {
+              if (el) tabRefs.current.set(ag.agent_id, el);
+              else tabRefs.current.delete(ag.agent_id);
+            }}
+            className={cn(
+              "flex h-full items-center",
+              isActive && editingTitle
+                ? "w-[220px] min-w-[168px] max-w-[260px] flex-[0_1_220px]"
+                : "w-[196px] min-w-[112px] max-w-[196px] flex-[0_1_196px]",
+            )}
+          >
+            {idx > 0 && (
               <span
+                aria-hidden="true"
                 className={cn(
-                  "block rounded-full transition-[width,background-color,opacity,transform] duration-150 ease-[var(--ease-out-expo)] motion-reduce:transition-none",
-                  isActive
-                    ? "bg-ink-primary h-[5.5px] w-[14px]"
-                    : member.signal === "awaiting_permission"
-                      ? "bg-signal-warning size-[6px] group-hover/dot:scale-125"
-                      : member.signal === "error"
-                        ? "bg-signal-danger size-[6px] group-hover/dot:scale-125"
-                        : member.signal === "running"
-                          ? "bg-ink-secondary size-[6px] motion-safe:animate-pulse group-hover/dot:scale-125 [.orbit-window-hidden_&]:[animation-play-state:paused]"
-                          : member.signal === "manual_unread" || member.signal === "unread"
-                            ? "bg-signal-info size-[6px] group-hover/dot:scale-125"
-                            : "bg-ink-faint/60 group-hover/dot:bg-ink-secondary size-[5.5px] group-hover/dot:scale-125",
+                  "mx-[1px] h-[12px] w-px shrink-0 transition-opacity duration-150",
+                  showDivider ? "bg-border-subtle opacity-100" : "opacity-0",
                 )}
               />
-            </button>
-          </SimpleTooltip>
+            )}
+
+            {isActive && editingTitle ? (
+              <div
+                data-slot="topbar-session-tab"
+                className="bg-accent flex h-[28px] min-w-0 flex-1 items-center gap-1 rounded-[7px] px-1.5"
+              >
+                <span className="inline-flex size-[14px] shrink-0 items-center justify-center">
+                  <DirectorySignalGlyph
+                    signal={member.signal}
+                    provider={ag.provider}
+                    isSelected={true}
+                  />
+                </span>
+                <input
+                  ref={renameInputRef}
+                  value={titleDraft}
+                  onChange={(e) => onTitleDraftChange(e.target.value)}
+                  onBlur={onCommitRename}
+                  {...ime.compositionProps}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (ime.shouldIgnoreKeyDown(e)) return;
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      onCommitRename();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      onCancelRename();
+                    }
+                  }}
+                  className="bg-surface-base text-ink-primary ring-border-strong h-[21px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[12.5px] font-medium ring-1 outline-none"
+                />
+                {hasCustomTitle && (
+                  <SimpleTooltip label={t("nav.resetAutoTitle")} side="bottom">
+                    <button
+                      type="button"
+                      aria-label={t("nav.resetAutoTitle")}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={onResetAutoTitle}
+                      className="text-ink-muted hover:text-ink-primary hover:bg-accent inline-flex size-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px]"
+                    >
+                      <RotateCcw className="size-[11.5px]" />
+                    </button>
+                  </SimpleTooltip>
+                )}
+              </div>
+            ) : (
+              <SimpleTooltip label={tooltip} side="bottom">
+                <button
+                  type="button"
+                  role="tab"
+                  data-slot="topbar-session-tab"
+                  data-active={isActive ? "true" : "false"}
+                  aria-selected={isActive}
+                  onMouseEnter={() => setHoveredIdx(idx)}
+                  onMouseLeave={() => setHoveredIdx((prev) => (prev === idx ? null : prev))}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey) {
+                      onSplitMember(member);
+                      return;
+                    }
+                    if (!isActive) {
+                      onSelectMember(member, idx);
+                    }
+                  }}
+                  onDoubleClick={(e) => {
+                    if (!isActive) return;
+                    e.stopPropagation();
+                    onStartRename();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowLeft") {
+                      e.preventDefault();
+                      orbitActions.stepWorkspaceSession(-1);
+                    } else if (e.key === "ArrowRight") {
+                      e.preventDefault();
+                      orbitActions.stepWorkspaceSession(1);
+                    }
+                  }}
+                  className={cn(
+                    "group/tab inline-flex h-[28px] min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] leading-none transition-colors focus-visible:outline-1 focus-visible:outline-ink-secondary",
+                    isActive
+                      ? "bg-accent text-ink-primary font-medium"
+                      : isAwaiting
+                        ? "bg-signal-warning-bg/60 text-ink-primary hover:bg-signal-warning-bg font-medium"
+                        : "text-ink-tertiary hover:bg-accent/55 hover:text-ink-primary font-normal",
+                  )}
+                >
+                  <span className="inline-flex size-[14px] shrink-0 items-center justify-center">
+                    <DirectorySignalGlyph
+                      signal={member.signal}
+                      provider={ag.provider}
+                      isSelected={isActive}
+                    />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{member.effectiveTitle}</span>
+                </button>
+              </SimpleTooltip>
+            )}
+          </div>
         );
       })}
     </div>
@@ -167,9 +344,9 @@ const TopBarOrbitDots = memo(function TopBarOrbitDots({
 
 /**
  * Precision Unified 40px Stage Header (Absorbs WorkspacePeerStrip + Removes SubagentCrewMiniDock):
- * - Left/Center: Single-line workspace context + flippable session title directory trigger
- *   (`‹  Title ▾  ›` + Orbit Dots `≤7` or `2/12` counter `>7` + title-zone horizontal swipe)
- *   + quiet worktree branch chip when space allows.
+ * - Left/Center: Compact Workspace directory trigger (`[≡ N ▾]`, `⌘E`) + restrained single-row
+ *   Chrome-style session tabs (`TopBarSessionTabs`) + quick new-session (`+`), staying strictly
+ *   one 40px row with smooth horizontal overflow scrolling and zero double-header clutter.
  * - Right (strict icon budget, zero visual duplication):
  *   1. Conversation actions (`MoreHorizontal`)
  *   2. 1px hairline divider
@@ -206,11 +383,8 @@ export const TopBar = memo(function TopBar() {
   const [directoryOpen, setDirectoryOpen] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
-  const [swipePreviewDir, setSwipePreviewDir] = useState<-1 | 0 | 1>(0);
 
   const renameInputRef = useRef<HTMLInputElement | null>(null);
-  const swipeStateRef = useRef(createHorizontalSwipeTrackerState());
-  const swipePreviewTimerRef = useRef<number | null>(null);
   const lastDirNonceRef = useRef(workspaceDirectoryOpenNonce);
 
   const activeHostDetail = selectedHostId ? (hostDetails[selectedHostId] ?? null) : null;
@@ -315,22 +489,6 @@ export const TopBar = memo(function TopBar() {
   );
   const hasMultiplePeers = Boolean(directoryModel && directoryModel.totalCount > 1);
 
-  const prevMember = useMemo(
-    () =>
-      directoryModel && hasMultiplePeers
-        ? resolveAdjacentWorkspaceMember(directoryModel.members, selectedAgentId, -1)
-        : null,
-    [directoryModel, hasMultiplePeers, selectedAgentId],
-  );
-
-  const nextMember = useMemo(
-    () =>
-      directoryModel && hasMultiplePeers
-        ? resolveAdjacentWorkspaceMember(directoryModel.members, selectedAgentId, 1)
-        : null,
-    [directoryModel, hasMultiplePeers, selectedAgentId],
-  );
-
   // Open directory popover on global `⌘E` (`orbitActions.openWorkspaceDirectory()`)
   useEffect(() => {
     if (workspaceDirectoryOpenNonce === lastDirNonceRef.current) return;
@@ -342,7 +500,6 @@ export const TopBar = memo(function TopBar() {
 
   useEffect(() => {
     setEditingTitle(false);
-    setSwipePreviewDir(0);
   }, [selectedHostId, selectedAgentId]);
 
   useEffect(() => {
@@ -353,14 +510,6 @@ export const TopBar = memo(function TopBar() {
     });
     return () => window.cancelAnimationFrame(raf);
   }, [editingTitle]);
-
-  useEffect(() => {
-    return () => {
-      if (swipePreviewTimerRef.current !== null) {
-        window.clearTimeout(swipePreviewTimerRef.current);
-      }
-    };
-  }, []);
 
   // Overview indicator activity (computed ONLY while Overview is hidden)
   const needsTopBarActivity = hasActiveSession && !overviewVisible;
@@ -519,8 +668,6 @@ export const TopBar = memo(function TopBar() {
 
   const overviewShortcut = useActionShortcutDisplay("toggle_overview_hud");
   const directoryShortcut = useActionShortcutDisplay("open_workspace_directory");
-  const prevShortcut = useActionShortcutDisplay("prev_workspace_session");
-  const nextShortcut = useActionShortcutDisplay("next_workspace_session");
   const isMac = isMacDesktop();
 
   const showBottomBorder =
@@ -589,53 +736,39 @@ export const TopBar = memo(function TopBar() {
     [directoryModel?.activeIndex],
   );
 
-  // Title-zone-only horizontal trackpad swipe & Shift+Wheel (zero collision with stage scroll)
-  const handleTitleZoneWheel = useCallback(
-    (e: React.WheelEvent<HTMLDivElement>) => {
-      if (!hasMultiplePeers || editingTitle || directoryOpen) return;
-      const decision = evaluateTitlebarHorizontalSwipe(swipeStateRef.current, {
-        deltaX: e.deltaX,
-        deltaY: e.deltaY,
-        shiftKey: e.shiftKey,
-        nowMs: performance.now(),
-      });
-      swipeStateRef.current = decision.nextState;
-      if (!decision.consumed) return;
-      e.preventDefault();
-      if (decision.step !== 0) {
-        setSwipePreviewDir(0);
-        if (swipePreviewTimerRef.current !== null) {
-          window.clearTimeout(swipePreviewTimerRef.current);
-          swipePreviewTimerRef.current = null;
-        }
-        orbitActions.stepWorkspaceSession(decision.step);
-      } else if (decision.previewDirection !== 0) {
-        const canMove =
-          decision.previewDirection < 0 ? prevMember !== null : nextMember !== null;
-        if (canMove) {
-          setSwipePreviewDir(decision.previewDirection);
-          if (swipePreviewTimerRef.current !== null) {
-            window.clearTimeout(swipePreviewTimerRef.current);
-          }
-          swipePreviewTimerRef.current = window.setTimeout(() => {
-            setSwipePreviewDir(0);
-            swipePreviewTimerRef.current = null;
-          }, 280);
-        }
-      }
-    },
-    [hasMultiplePeers, editingTitle, directoryOpen, prevMember, nextMember],
-  );
+  const handleSplitDirectoryMember = useCallback((member: WorkspaceDirectoryMember) => {
+    orbitActions.openPeerSplitTab(member.hostId, member.agent.agent_id, member.effectiveTitle);
+  }, []);
+
+  const handleResetAutoTitle = useCallback(() => {
+    if (!selectedHostId || !selectedAgentId) return;
+    orbitActions.renameThread(selectedHostId, selectedAgentId, "", {
+      resetToAuto: true,
+    });
+    setEditingTitle(false);
+  }, [selectedHostId, selectedAgentId]);
+
+  const handleNewWorkspaceSession = useCallback(() => {
+    if (!directoryModel) return;
+    orbitActions.startNewThreadDraft(
+      directoryModel.hostId,
+      directoryModel.workspace?.cwd || activeAgent?.cwd || undefined,
+      undefined,
+      undefined,
+      directoryModel.workspaceId,
+    );
+  }, [directoryModel, activeAgent?.cwd]);
 
   const showWorkspaceBreadcrumb = Boolean(
     showWorkspaceControls &&
       directoryModel?.workspace?.title &&
       directoryModel.workspace.title !== headerTitle &&
-      (!sidebarOpen || !hasMultiplePeers),
+      !hasMultiplePeers,
   );
 
-  const previewTarget =
-    swipePreviewDir < 0 ? prevMember : swipePreviewDir > 0 ? nextMember : null;
+  const hasDirectoryAlert = Boolean(
+    directoryModel && (directoryModel.hasConflict || directoryModel.awaitingCount > 0),
+  );
 
   return (
     <header
@@ -652,9 +785,9 @@ export const TopBar = memo(function TopBar() {
         topbarReserveRightToggle ? "pr-[42px]" : "pr-[12px]",
       )}
     >
-      {/* Left/Center: Unified Single-Row Session Switcher + Orbit Dots + Worktree Branch */}
+      {/* Left/Center: Unified Single-Row Chrome-Style Workspace Session Tabs + Directory Trigger */}
       <div
-        className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
+        className="flex h-full min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
         data-tauri-drag-region
         style={{
           transform:
@@ -663,7 +796,7 @@ export const TopBar = memo(function TopBar() {
           willChange: isAnimating ? "transform" : undefined,
         }}
       >
-        {editingTitle ? (
+        {editingTitle && !hasMultiplePeers ? (
           <div className="flex min-w-0 max-w-[360px] flex-1 items-center gap-1">
             <input
               ref={renameInputRef}
@@ -684,18 +817,13 @@ export const TopBar = memo(function TopBar() {
               }}
               className="bg-surface-recessed text-ink-primary ring-border-strong h-[24px] min-w-0 flex-1 rounded-[6px] px-2 text-[13px] font-medium ring-1 outline-none"
             />
-            {hasCustomTitle && selectedHostId && selectedAgentId && (
+            {hasCustomTitle && (
               <SimpleTooltip label={t("nav.resetAutoTitle")} side="bottom">
                 <button
                   type="button"
                   aria-label={t("nav.resetAutoTitle")}
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    orbitActions.renameThread(selectedHostId, selectedAgentId, "", {
-                      resetToAuto: true,
-                    });
-                    setEditingTitle(false);
-                  }}
+                  onClick={handleResetAutoTitle}
                   className="text-ink-muted hover:text-ink-primary hover:bg-accent inline-flex size-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[5px]"
                 >
                   <RotateCcw className="size-[12px]" />
@@ -706,8 +834,7 @@ export const TopBar = memo(function TopBar() {
         ) : showWorkspaceControls && directoryModel ? (
           <div
             data-slot="topbar-session-switcher"
-            onWheel={handleTitleZoneWheel}
-            className="flex min-w-0 max-w-full items-center gap-1 overflow-hidden"
+            className="flex h-full min-w-0 max-w-full flex-1 items-center gap-1 overflow-hidden"
           >
             {showWorkspaceBreadcrumb && directoryModel.workspace && (
               <button
@@ -722,85 +849,78 @@ export const TopBar = memo(function TopBar() {
               </button>
             )}
 
-            {hasMultiplePeers && (
-              <SimpleTooltip
-                label={
-                  prevMember
-                    ? t("nav.previousSession", { title: prevMember.effectiveTitle })
-                    : t("nav.firstSession")
-                }
-                shortcut={prevMember ? prevShortcut : undefined}
-                side="bottom"
-              >
-                <button
-                  type="button"
-                  data-slot="topbar-prev-session"
-                  disabled={!prevMember}
-                  aria-label={
-                    prevMember
-                      ? t("nav.previousSession", { title: prevMember.effectiveTitle })
-                      : t("nav.firstSession")
-                  }
-                  onClick={() => orbitActions.stepWorkspaceSession(-1)}
-                  className={cn(
-                    "inline-flex size-[22px] shrink-0 items-center justify-center rounded-[6px] transition-colors",
-                    prevMember
-                      ? "text-ink-muted hover:text-ink-primary hover:bg-accent cursor-pointer"
-                      : "text-ink-faint/45 cursor-default",
-                  )}
-                >
-                  <ChevronLeft className="size-[13.5px] stroke-[1.9]" />
-                </button>
-              </SimpleTooltip>
-            )}
-
             <Popover open={directoryOpen} onOpenChange={setDirectoryOpen}>
               <SimpleTooltip
                 label={
                   hasMultiplePeers
-                    ? `${t("nav.openDirectoryHint", { count: directoryModel.totalCount })} · ${t("nav.swipeTitleHint")}`
+                    ? t("nav.openDirectoryHint", { count: directoryModel.totalCount })
                     : t("nav.workspaceDirectory")
                 }
                 shortcut={directoryShortcut}
                 side="bottom"
               >
                 <PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    data-slot="topbar-directory-trigger"
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      startInlineRename();
-                    }}
-                    onKeyDown={(e) => {
-                      if (!hasMultiplePeers) return;
-                      if (e.key === "ArrowLeft") {
-                        e.preventDefault();
-                        orbitActions.stepWorkspaceSession(-1);
-                      } else if (e.key === "ArrowRight") {
-                        e.preventDefault();
-                        orbitActions.stepWorkspaceSession(1);
-                      }
-                    }}
-                    className={cn(
-                      "text-ink-primary hover:bg-accent inline-flex h-[26px] min-w-0 max-w-[340px] cursor-pointer items-center gap-1 rounded-[7px] px-1.5 text-[13px] leading-[20px] font-medium transition-colors",
-                      directoryOpen && "bg-accent",
-                    )}
-                  >
-                    {directoryModel.hasConflict && (
-                      <span
-                        aria-hidden="true"
-                        className="bg-signal-warning size-[6px] shrink-0 rounded-full"
-                      />
-                    )}
-                    <span className="min-w-0 truncate">{headerTitle}</span>
-                    <ChevronDown
+                  {hasMultiplePeers ? (
+                    <button
+                      type="button"
+                      data-slot="topbar-directory-trigger"
+                      aria-label={t("nav.openDirectoryHint", { count: directoryModel.totalCount })}
                       className={cn(
-                        "text-ink-faint size-[12px] shrink-0 transition-transform duration-150",
-                        directoryOpen && "rotate-180",
+                        "text-ink-secondary hover:text-ink-primary hover:bg-accent inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 text-[12px] font-medium transition-colors",
+                        directoryOpen && "bg-accent text-ink-primary",
                       )}
-                    />
-                  </button>
+                    >
+                      {hasDirectoryAlert ? (
+                        <span
+                          aria-hidden="true"
+                          className="bg-signal-warning size-[6px] shrink-0 rounded-full"
+                        />
+                      ) : (
+                        <Layers className="text-ink-muted size-[12.5px] shrink-0 stroke-[1.8]" />
+                      )}
+                      {!sidebarOpen && directoryModel.workspace?.title && (
+                        <span className="hidden max-w-[112px] truncate @[520px]:inline">
+                          {directoryModel.workspace.title}
+                        </span>
+                      )}
+                      <span className="text-ink-muted font-mono text-[11px] leading-none tabular-nums">
+                        {directoryModel.totalCount}
+                      </span>
+                      <ChevronDown
+                        className={cn(
+                          "text-ink-faint size-[11px] shrink-0 transition-transform duration-150",
+                          directoryOpen && "rotate-180",
+                        )}
+                      />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-slot="topbar-directory-trigger"
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        startInlineRename();
+                      }}
+                      className={cn(
+                        "text-ink-primary hover:bg-accent inline-flex h-[26px] min-w-0 max-w-[340px] cursor-pointer items-center gap-1 rounded-[7px] px-1.5 text-[13px] leading-[20px] font-medium transition-colors",
+                        directoryOpen && "bg-accent",
+                      )}
+                    >
+                      {directoryModel.hasConflict && (
+                        <span
+                          aria-hidden="true"
+                          className="bg-signal-warning size-[6px] shrink-0 rounded-full"
+                        />
+                      )}
+                      <span className="min-w-0 truncate">{headerTitle}</span>
+                      <ChevronDown
+                        className={cn(
+                          "text-ink-faint size-[12px] shrink-0 transition-transform duration-150",
+                          directoryOpen && "rotate-180",
+                        )}
+                      />
+                    </button>
+                  )}
                 </PopoverTrigger>
               </SimpleTooltip>
               <PopoverContent
@@ -819,52 +939,42 @@ export const TopBar = memo(function TopBar() {
             </Popover>
 
             {hasMultiplePeers && (
-              <SimpleTooltip
-                label={
-                  nextMember
-                    ? t("nav.nextSession", { title: nextMember.effectiveTitle })
-                    : t("nav.lastSession")
-                }
-                shortcut={nextMember ? nextShortcut : undefined}
-                side="bottom"
+              <>
+                <Separator orientation="vertical" className="h-[14px] shrink-0" />
+                <TopBarSessionTabs
+                  members={directoryModel.members}
+                  activeIndex={directoryModel.activeIndex}
+                  editingTitle={editingTitle}
+                  titleDraft={titleDraft}
+                  hasCustomTitle={hasCustomTitle}
+                  isMac={isMac}
+                  renameInputRef={renameInputRef}
+                  ime={ime}
+                  onTitleDraftChange={setTitleDraft}
+                  onCommitRename={commitInlineRename}
+                  onCancelRename={() => setEditingTitle(false)}
+                  onResetAutoTitle={handleResetAutoTitle}
+                  onStartRename={startInlineRename}
+                  onSelectMember={handleSelectDirectoryMember}
+                  onSplitMember={handleSplitDirectoryMember}
+                />
+              </>
+            )}
+
+            <SimpleTooltip label={t("sidebar.groupNewConversation")} side="bottom">
+              <button
+                type="button"
+                data-slot="topbar-new-session"
+                aria-label={t("sidebar.groupNewConversation")}
+                onClick={handleNewWorkspaceSession}
+                className="text-ink-muted hover:text-ink-primary hover:bg-accent inline-flex size-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] transition-colors"
               >
-                <button
-                  type="button"
-                  data-slot="topbar-next-session"
-                  disabled={!nextMember}
-                  aria-label={
-                    nextMember
-                      ? t("nav.nextSession", { title: nextMember.effectiveTitle })
-                      : t("nav.lastSession")
-                  }
-                  onClick={() => orbitActions.stepWorkspaceSession(1)}
-                  className={cn(
-                    "inline-flex size-[22px] shrink-0 items-center justify-center rounded-[6px] transition-colors",
-                    nextMember
-                      ? "text-ink-muted hover:text-ink-primary hover:bg-accent cursor-pointer"
-                      : "text-ink-faint/45 cursor-default",
-                  )}
-                >
-                  <ChevronRight className="size-[13.5px] stroke-[1.9]" />
-                </button>
-              </SimpleTooltip>
-            )}
+                <Plus className="size-[13.5px] stroke-[1.9]" />
+              </button>
+            </SimpleTooltip>
 
-            {hasMultiplePeers && (
-              <TopBarOrbitDots
-                members={directoryModel.members}
-                activeIndex={directoryModel.activeIndex}
-                onSelectMember={handleSelectDirectoryMember}
-                onOpenDirectory={() => setDirectoryOpen(true)}
-              />
-            )}
-
-            {previewTarget && (
-              <span className="bg-surface-raised text-ink-secondary border-border-subtle orbit-pill-enter hidden max-w-[140px] shrink-0 items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[11px] @[560px]:inline-flex">
-                <span>{swipePreviewDir < 0 ? "‹" : "›"}</span>
-                <span className="truncate">{previewTarget.effectiveTitle}</span>
-              </span>
-            )}
+            {/* Native window drag handle occupying remaining horizontal whitespace after tabs */}
+            <div data-tauri-drag-region className="h-full min-w-[12px] flex-1" />
           </div>
         ) : (
           <span
@@ -891,15 +1001,19 @@ export const TopBar = memo(function TopBar() {
           <span
             data-tauri-drag-region
             title={`Worktree branch: ${activeWorktreeWorkspace.git_branch}`}
-            className="text-ink-muted hidden max-w-[144px] shrink-0 items-center gap-1 font-mono text-[11px] leading-none @[640px]:inline-flex"
+            className={cn(
+              "text-ink-muted hidden max-w-[144px] shrink-0 items-center gap-1 font-mono text-[11px] leading-none",
+              hasMultiplePeers ? "@[960px]:inline-flex" : "@[640px]:inline-flex",
+            )}
           >
             <GitBranch className="size-3 shrink-0 opacity-70" />
             <span className="truncate">{activeWorktreeWorkspace.git_branch}</span>
           </span>
         )}
 
-        {/* Native window drag handle occupying remaining horizontal whitespace */}
-        <div data-tauri-drag-region className="h-full min-w-[12px] flex-1" />
+        {(!showWorkspaceControls || !directoryModel) && (
+          <div data-tauri-drag-region className="h-full min-w-[12px] flex-1" />
+        )}
       </div>
 
       {/* Right: Quiet Conversation Actions | Hairline | Overview Toggle (Zero MiniDock Clutter) */}

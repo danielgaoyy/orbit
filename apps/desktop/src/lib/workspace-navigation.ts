@@ -544,6 +544,21 @@ export function resolveAdjacentWorkspaceMember<T extends Pick<WorkspaceDirectory
   return members[nextIdx];
 }
 
+/**
+ * Chrome-style tab close focus selection:
+ * When archiving the currently active session inside a workspace, prefer the next sibling
+ * tab to the right (`idx + 1`), or the previous sibling to the left (`idx - 1`) when closing
+ * the rightmost tab. Returns `null` when no other sibling remains in the workspace.
+ */
+export function resolveNextWorkspaceMemberAfterArchive<
+  T extends Pick<WorkspaceDirectoryMember, "agent">,
+>(members: readonly T[], archivingAgentId: string): T | null {
+  if (members.length <= 1) return null;
+  const idx = members.findIndex((m) => m.agent.agent_id === archivingAgentId);
+  if (idx < 0) return null;
+  return members[idx + 1] ?? members[idx - 1] ?? null;
+}
+
 export interface HorizontalSwipeTrackerState {
   accumulatedX: number;
   accumulatedY: number;

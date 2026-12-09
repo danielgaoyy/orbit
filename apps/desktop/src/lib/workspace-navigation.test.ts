@@ -6,6 +6,7 @@ import {
   evaluateTitlebarHorizontalSwipe,
   resolveAdjacentWorkspaceMember,
   resolveEffectiveSessionTitle,
+  resolveNextWorkspaceMemberAfterArchive,
   resolveSessionSecondaryLine,
   resolveSessionSignal,
   resolveWorkspaceDirectoryModel,
@@ -238,5 +239,20 @@ describe("workspace-navigation shared primitives", () => {
   it("preserves full readable titles without hard 17-char truncation", () => {
     const longChinese = "解决多工作区和多会话下的侧边栏平铺过载与顶栏堆叠问题";
     assert.equal(resolveEffectiveSessionTitle(makeAgent("a1", longChinese)), longChinese);
+  });
+
+  it("picks Chrome-style adjacent workspace sibling after archiving an active tab", () => {
+    const members = [
+      { agent: makeAgent("a1", "One") },
+      { agent: makeAgent("a2", "Two") },
+      { agent: makeAgent("a3", "Three") },
+    ];
+    // Closing first/middle tab focuses the sibling to its right
+    assert.equal(resolveNextWorkspaceMemberAfterArchive(members, "a1")?.agent.agent_id, "a2");
+    assert.equal(resolveNextWorkspaceMemberAfterArchive(members, "a2")?.agent.agent_id, "a3");
+    // Closing the rightmost tab falls back to the sibling on its left
+    assert.equal(resolveNextWorkspaceMemberAfterArchive(members, "a3")?.agent.agent_id, "a2");
+    // Closing the sole remaining tab returns null
+    assert.equal(resolveNextWorkspaceMemberAfterArchive([members[0]], "a1"), null);
   });
 });

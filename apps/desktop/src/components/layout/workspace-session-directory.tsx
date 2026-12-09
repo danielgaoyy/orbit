@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlarmClock,
   AlertTriangle,
+  Archive,
   AtSign,
   Check,
   Columns2,
@@ -1234,6 +1235,22 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
                                   </IconButton>
                                 </SimpleTooltip>
                               )}
+
+                              <SimpleTooltip label={t("sidebar.archiveConversation")}>
+                                <IconButton
+                                  size="xs"
+                                  data-slot="workspace-directory-archive"
+                                  aria-label={`${t("sidebar.archiveConversation")}: ${member.effectiveTitle}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const wasLast = model.members.length <= 1;
+                                    orbitActions.archiveThread(member.hostId, ag.agent_id);
+                                    if (wasLast) onClose();
+                                  }}
+                                >
+                                  <Archive className="size-[11.5px]" />
+                                </IconButton>
+                              </SimpleTooltip>
                             </div>
                           </div>
                         </>

@@ -184,9 +184,16 @@ describe("desktop flexbox truncation & overflow guards", () => {
     assert.match(topBarSrc, /data-slot="topbar-session-switcher"/);
     assert.match(topBarSrc, /data-slot="topbar-session-tabs"/);
     assert.match(topBarSrc, /data-slot="topbar-session-tab"/);
+    assert.match(topBarSrc, /data-slot="topbar-session-tab-close"/);
     assert.match(topBarSrc, /data-slot="topbar-new-session"/);
     assert.doesNotMatch(topBarSrc, /topbar-orbit-dots/);
     assert.match(topBarSrc, /data-overview-trigger/);
+
+    const dirSrc = readFileSync(
+      join(COMPONENTS_ROOT, "layout/workspace-session-directory.tsx"),
+      "utf8",
+    );
+    assert.match(dirSrc, /data-slot="workspace-directory-archive"/);
 
     const stageOverviewSrc = readFileSync(
       join(COMPONENTS_ROOT, "stage/stage-overview-panel.tsx"),

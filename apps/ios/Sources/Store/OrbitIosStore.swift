@@ -3050,8 +3050,12 @@ public final class OrbitIosStore: ObservableObject {
         defer { isApplyingRemoteComposerDraft = prevApplying }
 
         var didMutate = false
-        let clearEntryText: (String) -> Void = { [weak self] key in
-            guard let self, var existing = self.composerDraftsByScope[key] else { return }
+        // Use a plain nested function instead of a local `{ [weak self] ... }` closure:
+        // Xcode 26.6's `-O` SIL stack-promotion pass miscompiles stack-promoted weak captures
+        // in local non-escaping closures (emitting `swift_weakInit` immediately followed by
+        // `swift_weakDestroy` and reusing the stack slot before calling the closure).
+        func clearEntryText(_ key: String) {
+            guard var existing = composerDraftsByScope[key] else { return }
             if !existing.text.isEmpty || existing.isFromRemote {
                 existing.text = ""
                 existing.isFromRemote = false
@@ -3062,9 +3066,9 @@ public final class OrbitIosStore: ObservableObject {
                 || !existing.quotedDiffSnippets.isEmpty
                 || !existing.registeredInlineMentions.isEmpty
             if stillHasAttachments {
-                self.composerDraftsByScope[key] = existing
+                composerDraftsByScope[key] = existing
             } else {
-                self.composerDraftsByScope.removeValue(forKey: key)
+                composerDraftsByScope.removeValue(forKey: key)
                 didMutate = true
             }
         }
@@ -4415,56 +4419,8 @@ public final class OrbitIosStore: ObservableObject {
         }
 
         let selectionGen = stageSelectionGeneration
-        let runSecondaryPostSwitchWork: @MainActor () -> Void = { [weak self] in
-            guard let self,
-                  self.stageSelectionGeneration == selectionGen,
-                  self.selectedHostId == hostId,
-                  self.selectedAgentId == agentId else {
-                return
-            }
-            if let core = self.core {
-                self.coreWriteQueue.async {
-                    core.listProviderSubagents(hostId: hostId, parentAgentId: agentId)
-                    if let wsId = fetchWorkspaceId, !wsId.isEmpty {
-                        core.fetchWorkspaceEvents(hostId: hostId, workspaceId: wsId, limit: 40)
-                        if shouldFetchBoard {
-                            core.fetchWorkspaceBoard(hostId: hostId, workspaceId: wsId)
-                        }
-                    }
-                }
-            }
-            if let cwd = deferredCwdRefresh {
-                self.dispatchWorkspaceCwdRefresh(hostId: hostId, cwd: cwd)
-            }
-            let seenSeq = max(cardSnapshot?.latestSeq ?? 0, self.agentStage?.latestSeq ?? 0)
-            self.markAgentSeen(
-                hostId: hostId,
-                agentId: agentId,
-                seq: seenSeq,
-                force: true,
-                refreshSidebarAfter: false
-            )
-            self.markAgentReadOnCore(hostId: hostId, agentId: agentId)
-            if agentChanged {
-                self.hydrateRemoteSyncedComposerDraft(hostId: hostId, agentId: agentId)
-                if hostChanged {
-                    self.refreshUsageInsights()
-                }
-            }
-            if !isPersonalAgent {
-                self.refreshContextOccupancy(force: true)
-                self.syncContextOccupancyPolling()
-            } else {
-                self.resetActiveSessionOccupancyState(clearInsights: false)
-            }
-            self.refreshSidebar()
-            self.refreshGlobalPendingDecisions()
-            self.refreshPersonalAgentBriefingState()
-            if wasDrawerOpen {
-                self.syncLiveActivityFromFleetState(stageAgent: self.stageState.agentStage?.agent)
-            }
-        }
-
+        let deferredCwd = deferredCwdRefresh
+        let seenSeqSnapshot = cardSnapshot?.latestSeq ?? 0
         if wasDrawerOpen {
             // Defer non-critical RPC/SQLite/LiveActivity work until the ~280ms drawer close spring finishes.
             postSwitchWorkTask?.cancel()
@@ -4476,13 +4432,98 @@ public final class OrbitIosStore: ObservableObject {
                 }
                 guard let self, !Task.isCancelled else { return }
                 self.postSwitchWorkTask = nil
-                runSecondaryPostSwitchWork()
+                self.runSecondaryPostSwitchWork(
+                    selectionGen: selectionGen,
+                    hostId: hostId,
+                    agentId: agentId,
+                    fetchWorkspaceId: fetchWorkspaceId,
+                    shouldFetchBoard: shouldFetchBoard,
+                    deferredCwd: deferredCwd,
+                    cardLatestSeq: seenSeqSnapshot,
+                    agentChanged: agentChanged,
+                    hostChanged: hostChanged,
+                    isPersonalAgent: isPersonalAgent,
+                    wasDrawerOpen: wasDrawerOpen
+                )
             }
         } else {
-            runSecondaryPostSwitchWork()
+            runSecondaryPostSwitchWork(
+                selectionGen: selectionGen,
+                hostId: hostId,
+                agentId: agentId,
+                fetchWorkspaceId: fetchWorkspaceId,
+                shouldFetchBoard: shouldFetchBoard,
+                deferredCwd: deferredCwd,
+                cardLatestSeq: seenSeqSnapshot,
+                agentChanged: agentChanged,
+                hostChanged: hostChanged,
+                isPersonalAgent: isPersonalAgent,
+                wasDrawerOpen: wasDrawerOpen
+            )
         }
         maybeOpenPendingLaunchPadDiff()
         hapticLight()
+    }
+
+    private func runSecondaryPostSwitchWork(
+        selectionGen: UInt64,
+        hostId: String,
+        agentId: String,
+        fetchWorkspaceId: String?,
+        shouldFetchBoard: Bool,
+        deferredCwd: String?,
+        cardLatestSeq: UInt64,
+        agentChanged: Bool,
+        hostChanged: Bool,
+        isPersonalAgent: Bool,
+        wasDrawerOpen: Bool
+    ) {
+        guard stageSelectionGeneration == selectionGen,
+              selectedHostId == hostId,
+              selectedAgentId == agentId else {
+            return
+        }
+        if let core {
+            coreWriteQueue.async {
+                core.listProviderSubagents(hostId: hostId, parentAgentId: agentId)
+                if let wsId = fetchWorkspaceId, !wsId.isEmpty {
+                    core.fetchWorkspaceEvents(hostId: hostId, workspaceId: wsId, limit: 40)
+                    if shouldFetchBoard {
+                        core.fetchWorkspaceBoard(hostId: hostId, workspaceId: wsId)
+                    }
+                }
+            }
+        }
+        if let cwd = deferredCwd {
+            dispatchWorkspaceCwdRefresh(hostId: hostId, cwd: cwd)
+        }
+        let seenSeq = max(cardLatestSeq, agentStage?.latestSeq ?? 0)
+        markAgentSeen(
+            hostId: hostId,
+            agentId: agentId,
+            seq: seenSeq,
+            force: true,
+            refreshSidebarAfter: false
+        )
+        markAgentReadOnCore(hostId: hostId, agentId: agentId)
+        if agentChanged {
+            hydrateRemoteSyncedComposerDraft(hostId: hostId, agentId: agentId)
+            if hostChanged {
+                refreshUsageInsights()
+            }
+        }
+        if !isPersonalAgent {
+            refreshContextOccupancy(force: true)
+            syncContextOccupancyPolling()
+        } else {
+            resetActiveSessionOccupancyState(clearInsights: false)
+        }
+        refreshSidebar()
+        refreshGlobalPendingDecisions()
+        refreshPersonalAgentBriefingState()
+        if wasDrawerOpen {
+            syncLiveActivityFromFleetState(stageAgent: stageState.agentStage?.agent)
+        }
     }
 
     func refreshStageProjection(using agent: FfiAgentCard? = nil) {

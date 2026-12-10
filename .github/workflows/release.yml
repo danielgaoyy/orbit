@@ -668,6 +668,8 @@ jobs:
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             build
+          python3 scripts/check-ios-release-binary.py \
+            build/DerivedData/Build/Products/Release-iphoneos/OrbitMobile.app/OrbitMobile
           mkdir -p Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/OrbitMobile.app Payload/
           zip -r -9 Orbit-iOS-sideload.ipa Payload

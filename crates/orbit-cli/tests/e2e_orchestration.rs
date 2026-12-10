@@ -2401,5 +2401,250 @@ async fn scenario_15_multi_agent_violence_stress_test() {
     drop(client_a);
 }
 
+// ============================================================================
+// Scenario 16: Subagent Lifecycle Outcome Preservation, Bounded Admission,
+//              Depth Guard, Fail-Fast Wait Barrier, and Remote KillAgent Parity
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_16_subagent_lifecycle_admission_depth_and_remote_kill() {
+    ensure_mock_claude_installed();
+    let home_a = new_temp_dir("s16_a");
+    let home_b = new_temp_dir("s16_b");
+    let repo_a = new_temp_dir("s16_ra");
+    let repo_b = new_temp_dir("s16_rb");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    let (addr_a, rt_a) = spawn_embedded_daemon(home_a.to_path_buf(), None)
+        .await
+        .expect("daemon A");
+    let (addr_b, rt_b) = spawn_embedded_daemon(home_b.to_path_buf(), None)
+        .await
+        .expect("daemon B");
+    add_peer_and_wait_online(&rt_a, &rt_b, addr_b, "Peer-B").await;
+
+    // Tighten concurrency to 2 and depth to 2 so admission queueing & nested-wait non-deadlock
+    // are both exercised deterministically.
+    {
+        let mut cfg = rt_a.orch_config.write().await;
+        cfg.max_concurrent_subagents = 2;
+        cfg.max_subagent_depth = 2;
+    }
+    rt_a.orchestrator.subagent_scheduler.notify_config_updated();
+
+    let client_a = connect_direct_daemon(addr_a, &rt_a).await;
+    let root = create_agent_rpc(
+        &client_a,
+        &repo_a.to_string_lossy(),
+        "[MOCK:ECHO] s16-root-ready",
+        SessionMode::AcceptEdits,
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            rt_a.store
+                .get_agent(&root.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Idle) && a.latest_seq > 0)
+        },
+        "root must be ready",
+    )
+    .await;
+
+    // 1. Bounded concurrency (limit=2) with 2 nested coordinators each spawning 2 grandchildren
+    //    (6 subagents total). Without slot yielding during `wait`, coordinators would deadlock!
+    let mut coord_ids = Vec::new();
+    for idx in 0..2 {
+        coord_ids.push(
+            exec_create_agent_tool(
+                &rt_a,
+                Some(&root.agent_id),
+                json!({
+                    "provider": "claude_code",
+                    "cwd": repo_a.to_string_lossy(),
+                    "title": format!("S16 Coordinator {idx}"),
+                    "initial_prompt": format!("[MOCK:BARRIER_COORDINATOR] WORKERS=2 DELAY_MS=60 TAG=s16c{idx}"),
+                    "notify_on_finish": false
+                }),
+            )
+            .await,
+        );
+    }
+    let coord_wait = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": coord_ids,
+            "wait_mode": "all",
+            "timeout_seconds": 30
+        }),
+    )
+    .await;
+    assert!(
+        !coord_wait.is_error && coord_wait.structured["completed"] == json!(true),
+        "nested coordinators under max_concurrent_subagents=2 must complete without deadlock: {}",
+        coord_wait.text
+    );
+
+    // 2. Idle runtime cleanup must preserve AgentStatus::Idle (Finished), NEVER rewrite to Closed!
+    rt_a.orchestrator.close_idle_runtime(&coord_ids[0]).await;
+    let after_idle_cleanup = rt_a
+        .store
+        .get_agent(&coord_ids[0])
+        .expect("get coord0")
+        .expect("coord0 exists");
+    assert_eq!(
+        after_idle_cleanup.status,
+        AgentStatus::Idle,
+        "close_idle_runtime must preserve Idle (Finished) instead of rewriting to Closed"
+    );
+
+    // 3. Depth guard: grandchildren live at depth 2; attempting to spawn depth 3 fails cleanly.
+    let children_of_c0 = rt_a
+        .store
+        .list_child_agents(&coord_ids[0])
+        .expect("list grandchildren");
+    assert!(
+        !children_of_c0.is_empty(),
+        "coordinator 0 must have spawned grandchildren at depth 2"
+    );
+    let depth_err = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&children_of_c0[0].agent_id),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "initial_prompt": "[MOCK:ECHO] too-deep",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert!(
+        depth_err.is_error && depth_err.text.contains("subagent_depth_limit_exceeded"),
+        "depth-3 spawn must fail with subagent_depth_limit_exceeded: {}",
+        depth_err.text
+    );
+
+    // 4. `wait_mode="all"` with opt-in `break_on_error: true` returns early as soon as one fails.
+    let w_err = exec_create_agent_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "S16 Fail Fast",
+            "initial_prompt": "[MOCK:FAIL_TURN]",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    let w_slow = exec_create_agent_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "S16 Slow Sibling",
+            "initial_prompt": "[MOCK:DELAY_ECHO] DELAY_MS=4000 TEXT=s16_slow",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    let fast_break = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": [&w_err, &w_slow],
+            "wait_mode": "all",
+            "break_on_error": true,
+            "timeout_seconds": 15
+        }),
+    )
+    .await;
+    assert!(!fast_break.is_error, "wait RPC failed: {}", fast_break.text);
+    assert_eq!(
+        fast_break.structured["broken_on_error"],
+        json!(true),
+        "expected broken_on_error=true: {}",
+        fast_break.text
+    );
+    assert_eq!(
+        fast_break.structured["completed"],
+        json!(false),
+        "expected completed=false when break_on_error interrupts pending sibling: {}",
+        fast_break.text
+    );
+    assert_eq!(
+        fast_break.structured["pending_count"],
+        json!(1),
+        "slow sibling should still be pending on early break: {}",
+        fast_break.text
+    );
+    let _ = rt_a.orchestrator.kill_agent(&w_slow).await;
+
+    // 5. Remote `orbit_agent(action="kill")` uses WireMessage::KillAgent (preserves history, sets Closed).
+    let remote_sub = exec_create_agent_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        json!({
+            "provider": "claude_code",
+            "host_id": rt_b.host_info.host_id,
+            "cwd": repo_b.to_string_lossy(),
+            "title": "S16 Remote Worker",
+            "initial_prompt": "[MOCK:DELAY_ECHO] DELAY_MS=5000 TEXT=s16_remote_slow",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || rt_b.store.get_agent(&remote_sub).ok().flatten().is_some(),
+        "remote subagent must exist on daemon B",
+    )
+    .await;
+    let kill_res = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "kill",
+            "agent_id": remote_sub,
+            "host_id": rt_b.host_info.host_id
+        }),
+    )
+    .await;
+    assert!(
+        !kill_res.is_error,
+        "remote kill_agent must succeed: {}",
+        kill_res.text
+    );
+    let remote_after = rt_b
+        .store
+        .get_agent(&remote_sub)
+        .expect("query remote")
+        .expect("remote kill_agent MUST preserve agent history instead of deleting it");
+    assert_eq!(
+        remote_after.status,
+        AgentStatus::Closed,
+        "remote kill_agent must transition remote agent to Closed (Stopped)"
+    );
+    assert!(
+        remote_after.archived_at.is_none(),
+        "remote kill_agent must not archive or delete the agent record"
+    );
+
+    drop(client_a);
+}
+
 #[path = "plugins/lifecycle.rs"]
 mod plugin_lifecycle;

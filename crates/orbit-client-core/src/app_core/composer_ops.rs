@@ -565,6 +565,7 @@ impl OrbitAppCore {
                 acp_agent_id: clean_acp_agent_id,
                 labels: std::collections::HashMap::new(),
                 mesh_scope,
+                max_duration_secs: None,
             })),
         );
 
@@ -2232,7 +2233,15 @@ impl OrbitAppCore {
                 if let Some(ag) = h.agents.get_mut(child_id) {
                     ag.archived_at = Some(now);
                     ag.attention = AttentionState::None;
-                    ag.status = AgentStatus::Closed;
+                    if matches!(
+                        ag.status,
+                        AgentStatus::Running { .. }
+                            | AgentStatus::Initializing
+                            | AgentStatus::AutonomousWakeup { .. }
+                            | AgentStatus::AwaitingPermission { .. }
+                    ) {
+                        ag.status = AgentStatus::Closed;
+                    }
                 }
                 h.pending_permissions.retain(|p| p.agent_id != *child_id);
                 h.mark_stage_meta_dirty(child_id);
@@ -2259,7 +2268,15 @@ impl OrbitAppCore {
                     if let Some(ag) = h.agents.get_mut(agent_id) {
                         ag.archived_at = Some(Utc::now());
                         ag.attention = AttentionState::None;
-                        ag.status = AgentStatus::Closed;
+                        if matches!(
+                            ag.status,
+                            AgentStatus::Running { .. }
+                                | AgentStatus::Initializing
+                                | AgentStatus::AutonomousWakeup { .. }
+                                | AgentStatus::AwaitingPermission { .. }
+                        ) {
+                            ag.status = AgentStatus::Closed;
+                        }
                     }
                     h.pending_permissions.retain(|p| p.agent_id != agent_id);
                     h.mark_stage_meta_dirty(agent_id);

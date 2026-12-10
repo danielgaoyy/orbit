@@ -1538,6 +1538,7 @@ async fn handle_acp_session_update(
                 child_agent_id: Some(ref child_conv_id),
                 ref role,
                 ref prompt_preview,
+                ..
             } = detail
             {
                 if effective_status == ToolCallStatus::Failed {

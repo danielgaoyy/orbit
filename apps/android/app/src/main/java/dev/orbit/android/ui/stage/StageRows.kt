@@ -1547,6 +1547,19 @@ fun resolveManagedChildSubagents(
  * 2. Live cross-host & same-host managed children from `ui.hostDetail` + `ui.hostDetailsByHostId`,
  * 3. Live `providerSubagents[parentAgentId]` descriptors on the parent host not yet in insights.
  */
+private fun managedAgentSubagentStatus(agent: FfiAgentCard): FfiToolStatus {
+    val label = agent.statusLabel.trim().lowercase()
+    val isFailed = label.contains("error") || label.contains("fail")
+    val isStopped = label == "closed" || label.contains("stopped") || label.contains("cancel")
+    return when {
+        isFailed -> FfiToolStatus.FAILED
+        isStopped -> FfiToolStatus.DENIED
+        agent.archivedAtRfc3339 != null -> FfiToolStatus.COMPLETED
+        agent.isAwaitingPermission || agent.isSessionInFlight() -> FfiToolStatus.RUNNING
+        else -> FfiToolStatus.COMPLETED
+    }
+}
+
 fun resolveSessionSubagents(ui: OrbitUiState): List<ResolvedSessionSubagent> {
     val parentHostId = ui.selectedHostId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
     val parentAgentId = ui.selectedAgentId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
@@ -1574,10 +1587,10 @@ fun resolveSessionSubagents(ui: OrbitUiState): List<ResolvedSessionSubagent> {
         if (provId != null) {
             seenProvider.add("$entryParentHost::$entryParentAgent::$provId")
         }
-        val effectiveStatus = when {
-            liveManaged?.agent?.archivedAtRfc3339 != null -> FfiToolStatus.COMPLETED
-            liveManaged?.agent?.isForegroundRunning() == true -> FfiToolStatus.RUNNING
-            else -> entry.status
+        val effectiveStatus = if (liveManaged != null) {
+            managedAgentSubagentStatus(liveManaged.agent)
+        } else {
+            entry.status
         }
         out.add(
             ResolvedSessionSubagent(
@@ -1599,11 +1612,7 @@ fun resolveSessionSubagents(ui: OrbitUiState): List<ResolvedSessionSubagent> {
     for (child in managedChildren) {
         val key = "${child.hostId}::${child.agent.agentId}"
         if (!seenManaged.add(key)) continue
-        val status = when {
-            child.agent.archivedAtRfc3339 != null -> FfiToolStatus.COMPLETED
-            child.agent.isSessionInFlight() -> FfiToolStatus.RUNNING
-            else -> FfiToolStatus.COMPLETED
-        }
+        val status = managedAgentSubagentStatus(child.agent)
         out.add(
             ResolvedSessionSubagent(
                 id = child.agent.agentId,

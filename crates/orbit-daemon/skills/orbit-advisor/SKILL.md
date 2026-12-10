@@ -14,4 +14,4 @@ Spawn a fresh, unbiased reviewer agent to critique a design, migration plan, or 
    - **Do not edit, create, or delete any files.**
    - Inspect the exact diff, design, or question (prefer individual read-only inspection commands over `&&`-chained shell commands when running under non-`FullAccess` modes).
    - Report concrete correctness bugs, concurrency/security edge cases, missing tests, and unnecessary complexity, with exact file paths and line numbers.
-3. Wait for Orbit's automatic finish notification, critically evaluate the advisor's findings, fix valid issues, and present a concise summary to the user.
+3. Either await the reviewer via `orbit_agent(action="wait", agent_id=..., timeout_seconds=600)` or end your turn for Orbit's automatic finish notification, critically evaluate the advisor's findings, fix valid issues, and present a concise summary to the user. Use `auto_archive: true` (or `orbit_agent(action="archive")`) for one-shot reviews instead of `kill`.

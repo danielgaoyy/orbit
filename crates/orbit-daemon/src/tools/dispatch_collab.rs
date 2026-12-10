@@ -477,12 +477,18 @@ pub(super) async fn execute_tool_inner_collab(
 
         "spawn_workspace_peer" => Box::pin(async move {
             let ws_id = ctx.local_ws_id(args)?;
+            let creates_primary = ctx.caller_id.is_none() || ctx.is_router();
+            if !creates_primary {
+                ctx.enforce_subagent_depth_limit().await?;
+            }
+            let max_duration_secs = opt_u64(args, "max_duration_secs")
+                .filter(|&v| v > 0)
+                .map(|v| v.clamp(10, 14_400));
             let ws = rt.store.get_workspace(&ws_id)?.ok_or_else(|| anyhow::anyhow!("workspace `{ws_id}` not found"))?;
             let cfg = ctx.resolve_spawn_config(args, false, Some(Some(&ws.cwd)), true).await?;
             let initial_prompt = opt_str_any(args, &["initial_prompt", "prompt"]).unwrap_or_default();
             let (wait, explicit_notify, mut notify_on_finish) = resolve_wait_notify(args, ctx.caller_id);
             let cwd = opt_str(args, "cwd").or_else(|| ws.source_cwd.clone()).unwrap_or_else(|| ws.cwd.clone());
-            let creates_primary = ctx.caller_id.is_none() || ctx.is_router();
             let peer_labels = ctx.spawn_labels(creates_primary, true, cfg.task_route_decision.as_ref());
             let peer = Box::pin(rt.orchestrator.create_and_start_agent_with_labels(
                 CreateAgentSpec {
@@ -497,6 +503,7 @@ pub(super) async fn execute_tool_inner_collab(
                     base_ref: opt_str(args, "base_ref"), worktree_mode: parse_worktree_mode(opt_str(args, "worktree_mode").as_deref()),
                     branch: opt_str(args, "branch"), pr_number: None, handle: opt_str(args, "handle"),
                     auto_cluster: Some(false), acp_agent_id: cfg.acp_agent_id, mesh_scope: ctx.scope.cloned(),
+                    max_duration_secs,
                 },
                 peer_labels,
             ))

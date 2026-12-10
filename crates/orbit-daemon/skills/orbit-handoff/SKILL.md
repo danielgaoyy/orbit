@@ -17,4 +17,4 @@ Transfer the active task cleanly to another agent with complete context so it ca
    - **Progress & Decisions**: what is already done and key design choices made.
    - **Constraints & Pitfalls**: edge cases, invariants, or files not to touch.
 4. Launch the receiving agent with `create_agent` (passing the briefing as `initial_prompt`, and **omitting `mode`** so it inherits the current session's permission mode unless the user explicitly requested a narrower restriction).
-5. Report the spawned agent ID, chosen provider/model/profile, and workspace path back to the user. Wait for Orbit's automatic finish notification if supervision is requested.
+5. Report the spawned agent ID, chosen provider/model/profile, and workspace path back to the user. Wait for Orbit's automatic finish notification (or call `orbit_agent(action="wait", ...)`) if supervision is requested; retire finished handoffs with `archive` and reserve `kill` for force-stopping an active runaway turn.

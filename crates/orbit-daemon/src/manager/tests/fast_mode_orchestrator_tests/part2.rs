@@ -6831,11 +6831,75 @@ async fn kill_question_interrupt_and_status_transitions_clear_permission_attenti
     orch.ingest_driver_event("ag_int", int_gen, DriverEvent::Exited { code: Some(0) })
         .await;
     let exited = store.get_agent("ag_int").expect("get").expect("ag");
-    assert_eq!(exited.status, AgentStatus::Closed);
+    assert_eq!(
+        exited.status,
+        AgentStatus::Idle,
+        "Clean DriverEvent::Exited on an already-settled Idle agent must preserve Idle (Finished)"
+    );
     assert_eq!(
         exited.attention,
         AttentionState::None,
         "DriverEvent::Exited must clear stale Permission attention"
+    );
+
+    // 3b. Active non-zero exit transitions to Error, active signal exit transitions to Closed,
+    //     existing Error survives clean exit, and close_idle_runtime preserves Idle & Error.
+    store
+        .update_agent_status(
+            "ag_int",
+            &AgentStatus::Running {
+                turn_id: "t_crash".into(),
+            },
+        )
+        .expect("seed running crash");
+    orch.ingest_driver_event("ag_int", int_gen, DriverEvent::Exited { code: Some(137) })
+        .await;
+    let crashed = store.get_agent("ag_int").expect("get").expect("ag");
+    assert!(
+        matches!(&crashed.status, AgentStatus::Error { message, .. } if message.contains("137")),
+        "Active non-zero driver exit must become AgentStatus::Error, got {:?}",
+        crashed.status
+    );
+    orch.ingest_driver_event("ag_int", int_gen, DriverEvent::Exited { code: Some(0) })
+        .await;
+    let still_err = store.get_agent("ag_int").expect("get").expect("ag");
+    assert!(
+        matches!(still_err.status, AgentStatus::Error { .. }),
+        "Subsequent clean exit must preserve existing AgentStatus::Error, got {:?}",
+        still_err.status
+    );
+    orch.close_idle_runtime("ag_int").await;
+    assert!(
+        matches!(
+            store.get_agent("ag_int").expect("get").expect("ag").status,
+            AgentStatus::Error { .. }
+        ),
+        "close_idle_runtime must preserve AgentStatus::Error"
+    );
+    store
+        .update_agent_status("ag_int", &AgentStatus::Idle)
+        .expect("seed idle");
+    orch.close_idle_runtime("ag_int").await;
+    assert_eq!(
+        store.get_agent("ag_int").expect("get").expect("ag").status,
+        AgentStatus::Idle,
+        "close_idle_runtime must preserve AgentStatus::Idle (Finished)"
+    );
+    store
+        .update_agent_status(
+            "ag_int",
+            &AgentStatus::Running {
+                turn_id: "t_sig".into(),
+            },
+        )
+        .expect("seed running signal");
+    let sig_gen = orch.bump_generation("ag_int").await;
+    orch.ingest_driver_event("ag_int", sig_gen, DriverEvent::Exited { code: None })
+        .await;
+    assert_eq!(
+        store.get_agent("ag_int").expect("get").expect("ag").status,
+        AgentStatus::Closed,
+        "Active signal/clean termination mid-turn must transition to AgentStatus::Closed (Stopped)"
     );
 
     // 4. reattach_or_recover_agents self-heals orphaned Permission attention on dead/closed agents.
@@ -6896,6 +6960,7 @@ async fn create_agent_with_initial_prompt_source_persists_sourced_direct_agent_m
         auto_cluster: Some(false),
         acp_agent_id: None,
         mesh_scope: None,
+        max_duration_secs: None,
     };
     let ag = orch
         .create_and_start_agent(sourced_spec)

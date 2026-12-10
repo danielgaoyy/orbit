@@ -16419,10 +16419,13 @@ public struct FfiSessionSubagentEntry: Equatable, Hashable {
     public var depth: UInt32
     public var lineage: [FfiSubagentLineageStep]
     public var avatarSlug: String?
+    public var provider: FfiProviderKind?
+    public var model: String?
+    public var updatedAtMs: Int64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, role: String, promptPreview: String, status: FfiToolStatus, childAgentId: String?, providerSubagentId: String?, lastSeq: UInt64, hostId: String? = nil, hostName: String? = nil, parentAgentId: String? = nil, parentHostId: String? = nil, depth: UInt32 = UInt32(0), lineage: [FfiSubagentLineageStep] = [], avatarSlug: String? = nil) {
+    public init(id: String, role: String, promptPreview: String, status: FfiToolStatus, childAgentId: String?, providerSubagentId: String?, lastSeq: UInt64, hostId: String? = nil, hostName: String? = nil, parentAgentId: String? = nil, parentHostId: String? = nil, depth: UInt32 = UInt32(0), lineage: [FfiSubagentLineageStep] = [], avatarSlug: String? = nil, provider: FfiProviderKind? = nil, model: String? = nil, updatedAtMs: Int64? = nil) {
         self.id = id
         self.role = role
         self.promptPreview = promptPreview
@@ -16437,6 +16440,9 @@ public struct FfiSessionSubagentEntry: Equatable, Hashable {
         self.depth = depth
         self.lineage = lineage
         self.avatarSlug = avatarSlug
+        self.provider = provider
+        self.model = model
+        self.updatedAtMs = updatedAtMs
     }
 
     
@@ -16468,7 +16474,10 @@ public struct FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer {
                 parentHostId: FfiConverterOptionString.read(from: &buf), 
                 depth: FfiConverterUInt32.read(from: &buf), 
                 lineage: FfiConverterSequenceTypeFfiSubagentLineageStep.read(from: &buf), 
-                avatarSlug: FfiConverterOptionString.read(from: &buf)
+                avatarSlug: FfiConverterOptionString.read(from: &buf), 
+                provider: FfiConverterOptionTypeFfiProviderKind.read(from: &buf), 
+                model: FfiConverterOptionString.read(from: &buf), 
+                updatedAtMs: FfiConverterOptionInt64.read(from: &buf)
         )
     }
 
@@ -16487,6 +16496,9 @@ public struct FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.depth, into: &buf)
         FfiConverterSequenceTypeFfiSubagentLineageStep.write(value.lineage, into: &buf)
         FfiConverterOptionString.write(value.avatarSlug, into: &buf)
+        FfiConverterOptionTypeFfiProviderKind.write(value.provider, into: &buf)
+        FfiConverterOptionString.write(value.model, into: &buf)
+        FfiConverterOptionInt64.write(value.updatedAtMs, into: &buf)
     }
 }
 

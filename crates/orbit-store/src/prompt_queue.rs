@@ -1036,6 +1036,18 @@ impl OrbitStore {
             .optional()?;
         Ok(found.is_some())
     }
+    /// Returns true if any unfinalized prompt dispatch intent exists for `agent_id`.
+    pub fn has_any_pending_prompt_dispatch(&self, agent_id: &str) -> Result<bool, StoreError> {
+        let conn = self.read_conn()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pending_prompt_dispatches WHERE agent_id = ?1 LIMIT 1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
     /// Phase C of two-phase recoverable prompt dispatch (R5-03 / R5-07): atomically deletes the
     /// queued prompt (when `delete_queue_item` is true), inserts `UserPrompt` + FTS5 + turn
     /// checkpoint + `agents` cursor updates, and clears `pending_prompt_dispatches` in ONE SQLite

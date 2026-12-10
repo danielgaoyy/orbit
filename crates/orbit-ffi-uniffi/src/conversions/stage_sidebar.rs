@@ -74,7 +74,8 @@ ffi_from_struct!(SessionPullRequestView => FfiSessionPullRequest { url, number, 
 ffi_from_struct!(SessionLinkView => FfiSessionLink { url, label, host, last_seq });
 ffi_from_struct!(SessionSubagentEntryView => FfiSessionSubagentEntry {
     id, role, prompt_preview, status, child_agent_id, provider_subagent_id, last_seq, host_id,
-    host_name, parent_agent_id, parent_host_id, depth, vec lineage, avatar_slug
+    host_name, parent_agent_id, parent_host_id, depth, vec lineage, avatar_slug,
+    opt provider, model, updated_at_ms
 });
 ffi_from_struct!(SessionInsightsView => FfiSessionInsights {
     plan_steps, outline_prompts, vec touched_files, vec background_tasks, vec subagents,

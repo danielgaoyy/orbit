@@ -2821,3 +2821,186 @@ fn personal_router_authority_ceiling_allows_account_baseline_without_full_access
         Some(SessionMode::Default)
     );
 }
+
+#[test]
+fn wait_barrier_options_clamps_up_to_1800s_and_parses_break_on_error() {
+    let default_opts =
+        wait_barrier::WaitBarrierOptions::from_args(&serde_json::json!({}), true).expect("default");
+    assert_eq!(default_opts.timeout, std::time::Duration::from_secs(120));
+
+    let max_opts = wait_barrier::WaitBarrierOptions::from_args(
+        &serde_json::json!({
+            "timeout_seconds": 9999,
+            "break_on_error": true
+        }),
+        true,
+    )
+    .expect("clamped");
+    assert_eq!(max_opts.timeout, std::time::Duration::from_secs(1800));
+
+    let custom_opts = wait_barrier::WaitBarrierOptions::from_args(
+        &serde_json::json!({
+            "timeout_seconds": 900
+        }),
+        true,
+    )
+    .expect("900s");
+    assert_eq!(custom_opts.timeout, std::time::Duration::from_secs(900));
+}
+
+#[tokio::test]
+async fn subagent_depth_guard_enforces_limit_and_allows_unlimited_zero() {
+    let exe = if cfg!(windows) {
+        std::path::PathBuf::from("C:\\Windows\\System32\\cmd.exe")
+    } else {
+        std::path::PathBuf::from("/bin/true")
+    };
+    orbit_providers::set_provider_executable_override(ProviderKind::ClaudeCode, exe);
+
+    let tmp_home = std::env::temp_dir().join(format!(
+        "orbit-tools-depth-guard-{}",
+        Uuid::new_v4().simple()
+    ));
+    let ws_dir = tmp_home.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("mkdir repo");
+
+    let rt = DaemonRuntime::bootstrap(&tmp_home)
+        .await
+        .expect("bootstrap runtime");
+    rt.orch_config.write().await.max_subagent_depth = 2;
+
+    let now = Utc::now();
+    rt.store
+        .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+            workspace_id: "ws_depth".into(),
+            title: "Depth WS".into(),
+            cwd: ws_dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert ws");
+
+    let insert_agent = |id: &str, parent: Option<&str>| {
+        rt.store
+            .upsert_agent(
+                &orbit_protocol::AgentSummary {
+                    agent_id: id.into(),
+                    workspace_id: "ws_depth".into(),
+                    cwd: ws_dir.to_string_lossy().to_string(),
+                    title: id.into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::AcceptEdits,
+                    status: orbit_protocol::AgentStatus::Idle,
+                    parent_agent_id: parent.map(ToOwned::to_owned),
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: std::collections::HashMap::new(),
+                    attention: orbit_protocol::AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
+                },
+                None,
+            )
+            .expect("upsert agent");
+    };
+    insert_agent("ag_root", None);
+    insert_agent("ag_l1", Some("ag_root"));
+    insert_agent("ag_l2", Some("ag_l1"));
+
+    // Depth-2 agent spawning a depth-3 child must be rejected when max_subagent_depth = 2.
+    let rejected = execute_tool(
+        &rt,
+        Some("ag_l2"),
+        "create_agent",
+        serde_json::json!({
+            "provider": "claude_code",
+            "initial_prompt": "spawn level 3",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert!(
+        rejected.is_error,
+        "depth 3 must be rejected when limit is 2"
+    );
+    assert!(
+        rejected.text.contains("subagent_depth_limit_exceeded"),
+        "expected subagent_depth_limit_exceeded, got: {}",
+        rejected.text
+    );
+
+    // Depth-1 agent spawning a depth-2 child succeeds.
+    let allowed = execute_tool(
+        &rt,
+        Some("ag_l1"),
+        "create_agent",
+        serde_json::json!({
+            "provider": "claude_code",
+            "initial_prompt": "spawn level 2",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert!(
+        !allowed.is_error,
+        "depth 2 must be allowed: {}",
+        allowed.text
+    );
+
+    // Setting max_subagent_depth = 0 disables the guard.
+    rt.orch_config.write().await.max_subagent_depth = 0;
+    let unlimited = execute_tool(
+        &rt,
+        Some("ag_l2"),
+        "create_agent",
+        serde_json::json!({
+            "provider": "claude_code",
+            "initial_prompt": "spawn level 3 unlimited",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert!(
+        !unlimited.is_error,
+        "max_subagent_depth=0 must allow deeper nesting: {}",
+        unlimited.text
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_home);
+}

@@ -4457,6 +4457,14 @@ pub fn map_claude_tool_detail(
                 .and_then(|v| v.as_str())
                 .map(|s| truncate_claude(s, 240))
                 .unwrap_or_default(),
+            provider: Some(ProviderKind::ClaudeCode),
+            model: input
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+                .map(ToOwned::to_owned),
+            error_preview: None,
         },
         _ => ToolCallDetail::Generic {
             tool_name: name.to_string(),

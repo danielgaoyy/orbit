@@ -811,6 +811,7 @@ impl TriggerDispatcher for OrchestratorTriggerDispatcher {
                         auto_cluster: Some(false),
                         acp_agent_id: None,
                         mesh_scope: None,
+                        max_duration_secs: None,
                     };
                     let agent = self
                         .orchestrator

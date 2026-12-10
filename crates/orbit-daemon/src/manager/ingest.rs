@@ -1561,6 +1561,13 @@ impl AgentOrchestrator {
                 } else if was_background_waiting {
                     effects.should_check_auto_archive = true;
                 }
+                let has_pending_initial = self
+                    .slots
+                    .with_existing_state(agent_id, |st| st.pending_initial_prompt)
+                    .unwrap_or(false);
+                if !was_initializing || !has_pending_initial {
+                    self.subagent_scheduler.release_slot(agent_id);
+                }
             }
             AgentStatus::AutonomousWakeup { .. } if status.is_background_waiting() => {
                 self.clear_pending_requests(agent_id).await;
@@ -1586,6 +1593,7 @@ impl AgentOrchestrator {
                         mgr.record_turn_succeeded(agent_id).await;
                     }
                 }
+                self.subagent_scheduler.release_slot(agent_id);
                 if was_foreground_busy {
                     should_touch_activity = true;
                     if !suppressed && prev.as_ref().is_some_and(|a| !a.background) {
@@ -1609,6 +1617,7 @@ impl AgentOrchestrator {
                 message,
                 recoverable,
             } => {
+                self.subagent_scheduler.release_slot(agent_id);
                 self.cancel_pending_permissions_and_questions(agent_id)
                     .await;
                 self.clear_pending_requests(agent_id).await;
@@ -1741,6 +1750,7 @@ impl AgentOrchestrator {
                 if was_auto_resolved && !self.pending_permissions.read().await.contains_key(&key) {
                     return Ok(None);
                 }
+                self.subagent_scheduler.release_slot(agent_id);
                 self.cancel_deferred_finish(agent_id);
                 if let Some(ref ag) = prev {
                     if !ag.background {
@@ -1810,6 +1820,7 @@ impl AgentOrchestrator {
                 should_touch_activity = true;
             }
             AgentStatus::Closed => {
+                self.subagent_scheduler.release_slot(agent_id);
                 self.cancel_pending_permissions_and_questions(agent_id)
                     .await;
                 self.clear_pending_requests(agent_id).await;
@@ -2053,15 +2064,18 @@ impl AgentOrchestrator {
         self.slots.with_existing_state_mut(agent_id, |st| {
             st.turn_usage_recorded = false;
         });
-        self.keep_awake
-            .notify_agent_status(agent_id, &AgentStatus::Closed);
         let subagent_terminal = if code.is_some_and(|c| c != 0) {
             orbit_protocol::ProviderSubagentStatus::Failed
         } else {
             orbit_protocol::ProviderSubagentStatus::Completed
         };
+        let has_pending_initial_prompt = self
+            .slots
+            .with_existing_state(agent_id, |st| st.pending_initial_prompt)
+            .unwrap_or(false);
         let aid_ex = agent_id.to_string();
-        if let Ok((ag_opt, settled_subs)) = self
+        let mut resolved_status = AgentStatus::Closed;
+        if let Ok((ag_opt, settled_subs, has_pending_dispatch)) = self
             .try_store(move |s| -> anyhow::Result<_> {
                 if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid_ex)
                     && !stale_bg.is_empty()
@@ -2077,13 +2091,44 @@ impl AgentOrchestrator {
                     .unwrap_or_default();
                 let _ = Self::clear_permission_attention_in_store(s, &aid_ex);
                 let _ = s.clear_pending_permission_requests_for_agent(&aid_ex);
-                Ok((s.get_agent(&aid_ex)?, settled_subs))
+                let has_pending = s.has_any_pending_prompt_dispatch(&aid_ex).unwrap_or(false);
+                Ok((s.get_agent(&aid_ex)?, settled_subs, has_pending))
             })
             .await
         {
             self.broadcast_settled_provider_subagents(agent_id, settled_subs)
                 .await;
             if let Some(ag) = ag_opt {
+                // Decouple runtime process exit from settled task outcome:
+                // - Existing `Error` stays `Error` (never erase an explicit failure into `Closed`).
+                // - Existing `Idle` with zero unresolved prompt dispatches stays `Idle` (a clean
+                //   post-idle CLI exit or hibernation must not degrade `Finished` into `Stopped`).
+                // - Active non-zero crash exits become `Error` (`Failed`) with the exit code.
+                // - Active clean/signal exits or exits with pending prepared prompts become `Closed`.
+                resolved_status = match &ag.status {
+                    AgentStatus::Error { .. } => ag.status.clone(),
+                    AgentStatus::Idle if !has_pending_dispatch && !has_pending_initial_prompt => {
+                        AgentStatus::Idle
+                    }
+                    _ => match code {
+                        Some(c) if c != 0 => AgentStatus::Error {
+                            message: format!("Agent process exited unexpectedly (code {c})"),
+                            recoverable: true,
+                        },
+                        _ => AgentStatus::Closed,
+                    },
+                };
+                if matches!(resolved_status, AgentStatus::Error { .. })
+                    && !matches!(ag.status, AgentStatus::Error { .. })
+                    && !ag.background
+                {
+                    let aid_attn = agent_id.to_string();
+                    let _ = self
+                        .with_store(move |s| {
+                            let _ = s.set_agent_attention(&aid_attn, AttentionState::Error);
+                        })
+                        .await;
+                }
                 let prov_slug = ag.provider.slug().to_string();
                 let payload = serde_json::json!({
                     "event": "session_end",
@@ -2102,10 +2147,13 @@ impl AgentOrchestrator {
                 );
             }
         }
+        self.keep_awake
+            .notify_agent_status(agent_id, &resolved_status);
+        self.subagent_scheduler.release_slot(agent_id);
         effects.should_check_auto_archive = true;
         (
             TimelinePayload::StatusChanged {
-                status: AgentStatus::Closed,
+                status: resolved_status,
             },
             effects,
         )

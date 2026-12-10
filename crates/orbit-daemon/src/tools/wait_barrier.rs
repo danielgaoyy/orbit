@@ -54,6 +54,7 @@ pub(super) struct WaitBarrierOptions {
     wait_mode: WaitMode,
     pub(super) timeout: Duration,
     break_on_permission: bool,
+    break_on_error: bool,
     suppress_finish_notifications: bool,
     pub(super) max_response_chars: usize,
 }
@@ -65,9 +66,10 @@ impl WaitBarrierOptions {
             timeout: Duration::from_secs(
                 opt_u64(args, "timeout_seconds")
                     .unwrap_or(120)
-                    .clamp(1, 300),
+                    .clamp(1, 1800),
             ),
             break_on_permission: bool_or(args, "break_on_permission", true),
+            break_on_error: bool_or(args, "break_on_error", false),
             suppress_finish_notifications: bool_or(
                 args,
                 "suppress_finish_notifications",
@@ -77,6 +79,19 @@ impl WaitBarrierOptions {
                 .unwrap_or(4000)
                 .clamp(200, 16_000) as usize,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct EvalBreak {
+    permission: bool,
+    error: bool,
+}
+
+impl EvalBreak {
+    fn merge(&mut self, other: Self) {
+        self.permission |= other.permission;
+        self.error |= other.error;
     }
 }
 
@@ -467,7 +482,7 @@ async fn evaluate_target(
     state: &mut WaitTargetState,
     is_initial: bool,
     final_snapshot: bool,
-) -> bool {
+) -> EvalBreak {
     let (aid, host_id) = (state.spec.agent_id.clone(), ec.backend.host_id());
     let Some(ag) = ag_opt else {
         let outcome = if state.disappeared || (!is_initial && state.existed_at_start) {
@@ -488,7 +503,10 @@ async fn evaluate_target(
                 pending_permissions: Vec::new(),
             });
         }
-        return false;
+        return EvalBreak {
+            permission: false,
+            error: ec.opts.break_on_error,
+        };
     };
     if is_initial {
         state.existed_at_start = true;
@@ -516,13 +534,13 @@ async fn evaluate_target(
     if ag.archived_at.is_some() {
         let raw = ec.backend.last_assistant_text(&aid).await;
         state.settled = Some(make("archived", None, raw, Vec::new()));
-        return false;
+        return EvalBreak::default();
     }
 
     match &ag.status {
         AgentStatus::Initializing => {}
         AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
-            state.saw_active = true
+            state.saw_active = true;
         }
         AgentStatus::AwaitingPermission { request_id, .. } => {
             state.saw_active = true;
@@ -534,18 +552,27 @@ async fn evaluate_target(
             {
                 let raw = ec.backend.last_assistant_text(&aid).await;
                 state.settled = Some(make("awaiting_permission", None, raw, perms));
-                return true;
+                return EvalBreak {
+                    permission: true,
+                    error: false,
+                };
             }
         }
         AgentStatus::Error { message, .. } => {
             let raw = ec.backend.last_assistant_text(&aid).await;
             state.settled = Some(make("error", Some(message.clone()), raw, Vec::new()));
-            return false;
+            return EvalBreak {
+                permission: false,
+                error: ec.opts.break_on_error,
+            };
         }
         AgentStatus::Closed => {
             let raw = ec.backend.last_assistant_text(&aid).await;
             state.settled = Some(make("closed", None, raw, Vec::new()));
-            return false;
+            return EvalBreak {
+                permission: false,
+                error: ec.opts.break_on_error,
+            };
         }
         AgentStatus::Idle => {
             if ec.backend.has_pending_work(ag).await {
@@ -555,7 +582,7 @@ async fn evaluate_target(
                 if timeline_ready_for_wait(&events, state.spec.min_settled_seq, state.saw_active) {
                     let raw = ec.backend.completed_assistant_text(&aid, &events);
                     state.settled = Some(make("completed", None, raw, Vec::new()));
-                    return false;
+                    return EvalBreak::default();
                 }
             }
         }
@@ -566,7 +593,7 @@ async fn evaluate_target(
         let raw = ec.backend.last_assistant_text(&aid).await;
         state.settled = Some(make("pending", None, raw, perms));
     }
-    false
+    EvalBreak::default()
 }
 
 async fn run_eval_pass(
@@ -575,7 +602,7 @@ async fn run_eval_pass(
     is_initial: bool,
     final_snapshot: bool,
     timed_out: bool,
-) -> bool {
+) -> EvalBreak {
     let remote_snap: Option<HashMap<String, AgentSummary>> = match ec.backend {
         WaitBackend::Remote {
             rt,
@@ -597,7 +624,7 @@ async fn run_eval_pass(
         ),
         WaitBackend::Local { .. } => None,
     };
-    let mut broke = false;
+    let mut broke = EvalBreak::default();
     for st in states.iter_mut().filter(|s| s.settled.is_none()) {
         let local_ag = match ec.backend {
             WaitBackend::Local { rt, .. } => rt.store.get_agent(&st.spec.agent_id).ok().flatten(),
@@ -606,9 +633,7 @@ async fn run_eval_pass(
         let ag_ref = remote_snap
             .as_ref()
             .map_or(local_ag.as_ref(), |m| m.get(&st.spec.agent_id));
-        if evaluate_target(ec, ag_ref, st, is_initial, final_snapshot).await {
-            broke = true;
-        }
+        broke.merge(evaluate_target(ec, ag_ref, st, is_initial, final_snapshot).await);
         if final_snapshot
             && timed_out
             && let Some(ref mut res) = st.settled
@@ -668,6 +693,11 @@ pub(super) async fn await_agents_barrier(
         "missing required non-empty `agent_ids` or `agent_id` for wait"
     );
 
+    // Temporarily yield the calling subagent's execution slot while parked in the wait barrier so
+    // nested parent->child waits can never deadlock under bounded `max_concurrent_subagents`.
+    let _wait_slot_guard =
+        caller_agent_id.map(|cid| rt.orchestrator.subagent_scheduler.suspend_for_wait(cid));
+
     let tracked: HashSet<String> = states.iter().map(|s| s.spec.agent_id.clone()).collect();
     let started_at = Instant::now();
     let deadline = started_at + opts.timeout;
@@ -699,14 +729,20 @@ pub(super) async fn await_agents_barrier(
         None
     };
 
-    let (mut timed_out, mut broken_on_permission, mut first_eval) = (false, false, true);
+    let (mut timed_out, mut broken_on_permission, mut broken_on_error, mut first_eval) =
+        (false, false, false, true);
     loop {
-        if run_eval_pass(ec, &mut states, first_eval, false, false).await {
+        let pass_break = run_eval_pass(ec, &mut states, first_eval, false, false).await;
+        if pass_break.permission {
             broken_on_permission = true;
+        }
+        if pass_break.error {
+            broken_on_error = true;
         }
         first_eval = false;
         let settled = states.iter().filter(|s| s.settled.is_some()).count();
         let done = broken_on_permission
+            || broken_on_error
             || match opts.wait_mode {
                 WaitMode::All => settled == states.len(),
                 WaitMode::Any => settled > 0,
@@ -791,6 +827,7 @@ pub(super) async fn await_agents_barrier(
     };
     let completed = !timed_out
         && !broken_on_permission
+        && !broken_on_error
         && match opts.wait_mode {
             WaitMode::All => pending_count == 0,
             WaitMode::Any => terminal_count > 0,
@@ -799,6 +836,7 @@ pub(super) async fn await_agents_barrier(
     Ok(json!({
         "ok": true, "wait_mode": opts.wait_mode.as_str(), "completed": completed,
         "timed_out": timed_out, "broken_on_permission": broken_on_permission,
+        "broken_on_error": broken_on_error,
         "elapsed_ms": started_at.elapsed().as_millis() as u64,
         "settled_count": terminal_count, "pending_count": pending_count,
         "suppressed_finish_notifications": suppressed, "results": results_json,
@@ -810,7 +848,7 @@ pub(super) fn merge_inline_wait_fields(target: &mut Value, wait_res: Value, upda
         return;
     };
     obj.insert("waited".into(), Value::Bool(true));
-    for key in ["timed_out", "broken_on_permission"] {
+    for key in ["timed_out", "broken_on_permission", "broken_on_error"] {
         if let Some(v) = wait_res.get(key).cloned() {
             obj.insert(key.into(), v);
         }

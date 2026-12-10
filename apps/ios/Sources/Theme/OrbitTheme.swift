@@ -1946,7 +1946,7 @@ public enum OrbitFormatters {
             return OrbitL10n.tr("Queued")
         case "failed", "error":
             return OrbitL10n.tr("Failed")
-        case "canceled", "cancelled", "stopped", "interrupted":
+        case "canceled", "cancelled", "stopped", "interrupted", "closed":
             return OrbitL10n.tr("Canceled")
         case "offline", "disconnected":
             return OrbitL10n.tr("Offline")

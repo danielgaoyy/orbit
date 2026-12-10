@@ -830,6 +830,7 @@ fn render_tool_detail_markdown(detail: &ToolCallDetail) -> String {
             child_agent_id,
             role,
             prompt_preview,
+            ..
         } => {
             let mut buf = format!("Role: {}", wrap_inline_code(role));
             if let Some(cid) = child_agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1911,6 +1912,7 @@ fn render_tool_detail_html(detail: &ToolCallDetail) -> String {
             child_agent_id,
             role,
             prompt_preview,
+            ..
         } => {
             let mut buf = format!("<p>Role: <code>{}</code>", escape_html(role));
             if let Some(cid) = child_agent_id.as_deref().filter(|s| !s.trim().is_empty()) {

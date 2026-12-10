@@ -1011,11 +1011,17 @@ pub(super) fn merge_tool_details(
                 child_agent_id: old_child,
                 role: old_role,
                 prompt_preview: old_prompt,
+                provider: old_provider,
+                model: old_model,
+                error_preview: old_error,
             },
             ToolCallDetail::Subagent {
                 child_agent_id: new_child,
                 role: new_role,
                 prompt_preview: new_prompt,
+                provider: new_provider,
+                model: new_model,
+                error_preview: new_error,
             },
         ) => ToolCallDetail::Subagent {
             child_agent_id: new_child.or_else(|| old_child.clone()),
@@ -1030,6 +1036,9 @@ pub(super) fn merge_tool_details(
             } else {
                 new_prompt
             },
+            provider: new_provider.or(*old_provider),
+            model: new_model.or_else(|| old_model.clone()),
+            error_preview: new_error.or_else(|| old_error.clone()),
         },
         (_, other) => other,
     }
@@ -1050,6 +1059,7 @@ pub(super) struct WakeupToolEntry {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum AcpToolResolution {
     SkipDuplicate,
     Emit {
@@ -1061,6 +1071,7 @@ pub(super) enum AcpToolResolution {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum WakeupToolResolution {
     SkipDuplicate,
     Emit {
@@ -2862,10 +2873,15 @@ pub(super) fn map_transcript_tool_detail(tool_name: &str, args: Option<&Value>) 
         let role = transcript_arg_str(args, &["Role", "TypeName", "role"])
             .unwrap_or_else(|| "Subagent".into());
         let prompt = transcript_arg_str(args, &["Prompt", "prompt"]).unwrap_or_default();
+        let model = transcript_arg_str(args, &["Model", "model"])
+            .filter(|m| !m.eq_ignore_ascii_case("inherit") && !m.eq_ignore_ascii_case("default"));
         return ToolCallDetail::Subagent {
             child_agent_id: None,
             role,
             prompt_preview: truncate_preview(&prompt, 240),
+            provider: Some(orbit_protocol::ProviderKind::Antigravity),
+            model,
+            error_preview: None,
         };
     }
 

@@ -382,6 +382,51 @@ impl<'a> ToolCtx<'a> {
         Ok(())
     }
 
+    pub(super) async fn enforce_subagent_depth_limit(&self) -> anyhow::Result<()> {
+        let Some(cid) = self.caller_id else {
+            return Ok(());
+        };
+        if self.is_router() {
+            return Ok(());
+        }
+        let max_depth = self.rt.orch_config.read().await.max_subagent_depth;
+        if max_depth == 0 {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.rt.store);
+        let start_id = cid.to_string();
+        let caller_depth = tokio::task::spawn_blocking(move || -> u32 {
+            let mut depth: u32 = 0;
+            let mut visited = HashSet::new();
+            let mut cur_id = start_id;
+            while visited.insert(cur_id.clone()) && depth < 16 {
+                let Ok(Some(ag)) = store.get_agent(&cur_id) else {
+                    break;
+                };
+                match ag.parent_agent_id {
+                    Some(pid) if !pid.trim().is_empty() => {
+                        depth = depth.saturating_add(1);
+                        if ag.parent_host_id.is_some() {
+                            break;
+                        }
+                        cur_id = pid;
+                    }
+                    _ => break,
+                }
+            }
+            depth
+        })
+        .await
+        .unwrap_or(0);
+        let child_depth = caller_depth.saturating_add(1);
+        if child_depth > max_depth {
+            anyhow::bail!(
+                "subagent_depth_limit_exceeded: spawning a subagent from `{cid}` would reach depth {child_depth}, exceeding max_subagent_depth ({max_depth}); complete the task directly or report findings back to your parent agent"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn resolve_spawn_config(
         &self,
         args: &Value,

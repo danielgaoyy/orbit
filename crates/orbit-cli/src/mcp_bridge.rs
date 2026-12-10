@@ -310,7 +310,7 @@ where
             let _permit = permit;
             let mut req_builder = client_task
                 .post(endpoint_task.as_str())
-                .timeout(Duration::from_secs(360))
+                .timeout(Duration::from_secs(1920))
                 .bearer_auth(token_task.as_str())
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json");

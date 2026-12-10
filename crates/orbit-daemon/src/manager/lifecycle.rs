@@ -742,6 +742,7 @@ impl AgentOrchestrator {
             st.pending_initial_prompt = false;
         });
         self.keep_awake.mark_agent_idle(agent_id);
+        self.subagent_scheduler.release_slot(agent_id);
         next_gen
     }
 
@@ -1737,6 +1738,7 @@ impl AgentOrchestrator {
             });
         }
 
+        let max_duration_secs = spec.max_duration_secs.filter(|&s| s > 0);
         let initial_rule_badges = spec.initial_badges.clone();
         // Persist the initial prompt IMMEDIATELY (`< 1ms`) so `AgentCreated` returns right away
         // and clients see the clean message + badges (or sourced agent dispatch bubble) at 0ms
@@ -1812,6 +1814,21 @@ impl AgentOrchestrator {
             });
         }
         tokio::spawn(async move {
+            let is_managed_subagent = summary_bg.parent_agent_id.is_some();
+            if is_managed_subagent {
+                let acquired = mgr
+                    .subagent_scheduler
+                    .acquire_slot(&ag_id_bg, || {
+                        mgr.current_generation_sync(&ag_id_bg) != launch_gen
+                    })
+                    .await;
+                if !acquired {
+                    mgr.slots.with_existing_state_mut(&ag_id_bg, |st| {
+                        st.pending_initial_prompt = false;
+                    });
+                    return;
+                }
+            }
             if let Some((ref turn_id, prompt_seq)) = initial_turn
                 && mgr.current_generation(&ag_id_bg).await == launch_gen
                 && let Some(tree_oid) = capture_git_tree_snapshot(Path::new(&summary_bg.cwd)).await
@@ -1830,28 +1847,104 @@ impl AgentOrchestrator {
                 mgr.slots.with_existing_state_mut(&ag_id_bg, |st| {
                     st.pending_initial_prompt = false;
                 });
+                mgr.subagent_scheduler.release_slot(&ag_id_bg);
                 return;
             }
-            match mgr
-                .spawn_and_wire_driver(
-                    &summary_bg,
-                    executable,
-                    None,
-                    None,
-                    false,
-                    None,
-                    false,
-                    launch_gen,
-                )
-                .await
-            {
+
+            // Transient startup retry (up to 2 retries with bounded 1s/3s backoff) plus a
+            // launch-burst semaphore for managed subagents so simultaneous fan-out spawns never
+            // stampede local OAuth/PTY startup.
+            const RETRY_DELAYS_SECS: [u64; 2] = [1, 3];
+            let mut attempt: usize = 0;
+            let spawn_result = loop {
+                let launch_permit = if is_managed_subagent {
+                    match mgr
+                        .subagent_scheduler
+                        .acquire_launch_permit(|| {
+                            mgr.current_generation_sync(&ag_id_bg) != launch_gen
+                        })
+                        .await
+                    {
+                        Some(p) => Some(p),
+                        None => {
+                            mgr.slots.with_existing_state_mut(&ag_id_bg, |st| {
+                                st.pending_initial_prompt = false;
+                            });
+                            mgr.subagent_scheduler.release_slot(&ag_id_bg);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let res = mgr
+                    .spawn_and_wire_driver(
+                        &summary_bg,
+                        executable.clone(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        false,
+                        launch_gen,
+                    )
+                    .await;
+                drop(launch_permit);
+
+                match res {
+                    Ok(cmd_tx) => break Ok(cmd_tx),
+                    Err(e) => {
+                        let err_str = e.to_string();
+                        if attempt < RETRY_DELAYS_SECS.len()
+                            && mgr.current_generation(&ag_id_bg).await == launch_gen
+                            && crate::manager::subagent_scheduler::is_transient_startup_error(
+                                &err_str,
+                            )
+                        {
+                            let delay_s = RETRY_DELAYS_SECS[attempt];
+                            attempt += 1;
+                            tracing::warn!(
+                                agent_id = %ag_id_bg,
+                                attempt,
+                                delay_s,
+                                error = %err_str,
+                                "Transient initial driver startup failure; retrying after bounded backoff"
+                            );
+                            tokio::time::sleep(Duration::from_secs(delay_s)).await;
+                            if mgr.current_generation(&ag_id_bg).await != launch_gen {
+                                mgr.slots.with_existing_state_mut(&ag_id_bg, |st| {
+                                    st.pending_initial_prompt = false;
+                                });
+                                mgr.subagent_scheduler.release_slot(&ag_id_bg);
+                                return;
+                            }
+                            continue;
+                        }
+                        break Err(e);
+                    }
+                }
+            };
+
+            match spawn_result {
                 Ok(cmd_tx) => {
                     if mgr.current_generation(&ag_id_bg).await != launch_gen {
                         mgr.slots.with_existing_state_mut(&ag_id_bg, |st| {
                             st.pending_initial_prompt = false;
                         });
+                        mgr.subagent_scheduler.release_slot(&ag_id_bg);
                         let _ = cmd_tx.send(DriverCommand::Shutdown).await;
                         return;
+                    }
+                    if let Some(secs) = max_duration_secs {
+                        let mgr_wd = Arc::clone(&mgr);
+                        let ag_id_wd = ag_id_bg.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(secs)).await;
+                            mgr_wd
+                                .enforce_subagent_max_duration(&ag_id_wd, launch_gen, secs)
+                                .await;
+                        });
                     }
                     if let Some((turn_id, _)) = initial_turn {
                         let sanitized = sanitize_human_prompt_for_wire(&initial_prompt, &turn_id);
@@ -1881,13 +1974,14 @@ impl AgentOrchestrator {
                                 })
                                 .unwrap_or(false);
                         if !should_dispatch {
+                            mgr.subagent_scheduler.release_slot(&ag_id_bg);
                             return;
                         }
                         mgr.unfinalized_prompts
                             .write()
                             .await
                             .note_turn_started(&ag_id_bg, &turn_id);
-                        let _ = cmd_tx
+                        if cmd_tx
                             .send(DriverCommand::SendPrompt {
                                 turn_id,
                                 prompt: wire,
@@ -1897,7 +1991,11 @@ impl AgentOrchestrator {
                                 message_id: None,
                                 delivery_receipt: None,
                             })
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            mgr.subagent_scheduler.release_slot(&ag_id_bg);
+                        }
                     }
                 }
                 Err(e) => {
@@ -1913,12 +2011,104 @@ impl AgentOrchestrator {
         Ok(final_agent_opt.unwrap_or(summary))
     }
 
+    async fn enforce_subagent_max_duration(&self, agent_id: &str, launch_gen: u64, secs: u64) {
+        if self.current_generation(agent_id).await != launch_gen {
+            return;
+        }
+        let aid_check = agent_id.to_string();
+        let still_active = self
+            .with_store(move |s| {
+                s.get_agent(&aid_check).ok().flatten().is_some_and(|ag| {
+                    ag.archived_at.is_none()
+                        && matches!(
+                            ag.status,
+                            AgentStatus::Initializing
+                                | AgentStatus::Running { .. }
+                                | AgentStatus::AutonomousWakeup { .. }
+                                | AgentStatus::AwaitingPermission { .. }
+                        )
+                })
+            })
+            .await
+            .unwrap_or(false);
+        if !still_active {
+            return;
+        }
+        tracing::warn!(
+            agent_id,
+            max_duration_secs = secs,
+            "Subagent exceeded max_duration_secs; stopping driver and marking Error"
+        );
+        self.cancel_deferred_finish(agent_id);
+        self.sync_async_work_cache(agent_id, false, None);
+        let _ = self
+            .stop_and_wait_driver_with_cleanup(agent_id, PendingGateCleanup::ResolveInTimeline)
+            .await;
+        self.subagent_scheduler.release_slot(agent_id);
+        let aid_err = agent_id.to_string();
+        let err_msg = format!("Subagent timed out after {secs}s");
+        if let Ok((ev_opt, ag_opt)) = self
+            .with_store(move |s| {
+                let Some(existing) = s.get_agent(&aid_err).ok().flatten() else {
+                    return (None, None);
+                };
+                if existing.archived_at.is_some()
+                    || matches!(
+                        existing.status,
+                        AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed
+                    )
+                {
+                    return (None, None);
+                }
+                let ev = s
+                    .append_timeline_event(
+                        &aid_err,
+                        1,
+                        None,
+                        TimelinePayload::StatusChanged {
+                            status: AgentStatus::Error {
+                                message: err_msg,
+                                recoverable: true,
+                            },
+                        },
+                    )
+                    .ok();
+                if !existing.background {
+                    let _ = s.set_agent_attention(&aid_err, AttentionState::Error);
+                }
+                let ag = s.get_agent(&aid_err).ok().flatten();
+                (ev, ag)
+            })
+            .await
+        {
+            if let Some(ev) = ev_opt {
+                let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            }
+            if let Some(ag) = ag_opt {
+                let parent_id = ag.parent_agent_id.clone();
+                let ws_id = ag.workspace_id.clone();
+                let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+                if let Some(timers) = self.conditional_timers().await {
+                    if let Some(ref pid) = parent_id {
+                        let all_settled = self.are_all_subagents_settled_async(pid).await;
+                        timers.notify_subagent_settled(pid, all_settled).await;
+                    }
+                    timers.notify_workspace_peer_settled(&ws_id, agent_id).await;
+                }
+                if let Some(ref pid) = parent_id {
+                    self.notify_ancestors_async_dependency_settled(pid).await;
+                }
+            }
+        }
+    }
+
     async fn record_initial_driver_startup_error(
         &self,
         agent_id: &str,
         launch_gen: u64,
         err_msg: String,
     ) {
+        self.subagent_scheduler.release_slot(agent_id);
         if self.current_generation(agent_id).await != launch_gen {
             return;
         }
@@ -4081,6 +4271,7 @@ impl AgentOrchestrator {
     pub async fn kill_agent(&self, agent_id: &str) -> anyhow::Result<()> {
         self.cancel_deferred_finish(agent_id);
         self.sync_async_work_cache(agent_id, false, None);
+        self.subagent_scheduler.release_slot(agent_id);
         let _ = self
             .stop_and_wait_driver_with_cleanup(agent_id, PendingGateCleanup::ResolveInTimeline)
             .await;

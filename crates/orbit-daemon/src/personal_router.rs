@@ -1911,6 +1911,7 @@ fn build_router_create_spec(
         auto_cluster: Some(false),
         acp_agent_id,
         mesh_scope: None,
+        max_duration_secs: None,
     }
 }
 

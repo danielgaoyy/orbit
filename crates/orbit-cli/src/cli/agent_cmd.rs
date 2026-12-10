@@ -283,6 +283,7 @@ pub async fn cmd_run(
                 mesh_scope: opts
                     .mesh_id
                     .and_then(|mid| orbit_protocol::MeshScope::new(mid, Vec::<String>::new())),
+                max_duration_secs: None,
             })),
             Duration::from_secs(45),
         )

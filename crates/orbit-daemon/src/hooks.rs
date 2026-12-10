@@ -1702,6 +1702,7 @@ pub fn tool_detail_input_value(detail: &ToolCallDetail) -> Value {
             child_agent_id,
             role,
             prompt_preview,
+            ..
         } => json!({
             "child_agent_id": child_agent_id,
             "role": role,
@@ -3676,6 +3677,7 @@ mod tests {
                 auto_cluster: Some(false),
                 acp_agent_id: Some("mock-acp-hook-test".into()),
                 mesh_scope: None,
+                max_duration_secs: None,
             })
             .await
             .expect_err("PrePromptSubmit block must reject create_and_start_agent");

@@ -616,6 +616,8 @@ export interface OrchestrationConfigDto {
   installed_skills: string[];
   auto_cluster_enabled: boolean;
   keep_awake_while_running: boolean;
+  max_concurrent_subagents?: number;
+  max_subagent_depth?: number;
 }
 
 export interface OrchestrationSkillInfoDto {
@@ -1272,6 +1274,9 @@ export interface SessionSubagentEntryDto {
   depth?: number;
   lineage?: SubagentLineageStepDto[];
   avatar_slug?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  updated_at_ms?: number | null;
 }
 
 export function isSubagentSettledStatus(status: string): boolean {

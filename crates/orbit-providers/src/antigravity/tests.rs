@@ -1681,7 +1681,7 @@ fn managed_dispatch_partial_acp_and_transcript_results_link_orbit_thread() {
         );
         for detail in [done, replay] {
             assert!(
-                matches!(detail, ToolCallDetail::Subagent { child_agent_id: Some(id), role, prompt_preview }
+                matches!(detail, ToolCallDetail::Subagent { child_agent_id: Some(id), role, prompt_preview, .. }
                 if id == "ag_one" && role == "Review" && prompt_preview == "Check permissions")
             );
         }
@@ -1728,6 +1728,7 @@ fn subagent_classification_and_text_conversation_id_and_subagent_monitor() {
             child_agent_id: Some(ref cid),
             ref role,
             ref prompt_preview,
+            ..
         } if cid == "dbb609d7-d67b-42cb-a105-6c660888af12"
             && role == "Action Cinema Directing Researcher"
             && prompt_preview == "Investigate camera framing"

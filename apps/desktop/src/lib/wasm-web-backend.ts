@@ -1302,6 +1302,14 @@ export class WasmWebBackend implements OrbitTransportBackend {
           workspace_id: String(a.workspaceId ?? ""), new_goal: a.newGoal ?? null, keep_notes: a.keepNotes ?? null,
         });
         return;
+      case "resolve_workspace_conflict":
+        await this.rpc(h, cmd, {
+          workspace_id: String(a.workspaceId ?? ""),
+          file_path: a.filePath ?? null,
+          resolution: a.resolution ?? null,
+          resolved_by: "human",
+        });
+        return;
       case "harvest_conversation":
         await this.rpc(h, cmd, {
           agent_id: agent, summary_note: a.summaryNote ?? null,

@@ -823,6 +823,7 @@ pub enum WorkspaceEventKind {
     PeerMessage,
     FileEdited,
     ConflictWarning,
+    ConflictResolved,
     WorkspaceMerged,
 }
 
@@ -840,6 +841,177 @@ pub struct WorkspaceEventRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Default idle decay window (30 minutes) for stale unresolved Conflict Radar warnings
+/// once every peer in the workspace is idle (no peer foreground-running or awaiting permission).
+pub const WORKSPACE_CONFLICT_IDLE_DECAY_MS: i64 = 30 * 60 * 1000;
+
+/// Normalize a workspace-relative or absolute conflict file path for cross-platform matching:
+/// strips Windows verbatim prefixes (`\\?\C:\...`, `\\?\UNC\...`), converts `\` to `/`,
+/// removes leading `./` segments, and collapses redundant slashes (preserving UNC `//`).
+pub fn normalize_conflict_file_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = if let Some(unc) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        format!("//{unc}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            rest.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut slashed = stripped.replace('\\', "/");
+    while let Some(rest) = slashed.strip_prefix("./") {
+        slashed = rest.to_string();
+    }
+    let is_unc = slashed.starts_with("//");
+    let mut collapsed = String::with_capacity(slashed.len());
+    let mut prev_slash = false;
+    for (idx, ch) in slashed.chars().enumerate() {
+        if ch == '/' {
+            if (is_unc && idx < 2) || !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    while collapsed.len() > 1 && collapsed.ends_with('/') {
+        let bytes = collapsed.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        collapsed.pop();
+    }
+    collapsed
+}
+
+/// Canonical comparison key for a normalized conflict file path.
+/// Windows drive (`C:/...`) and UNC (`//server/share/...`) paths always fold ASCII case;
+/// relative paths fold case when `case_insensitive` is `true` (e.g. on Windows hosts).
+pub fn conflict_file_path_key(raw: &str, case_insensitive: bool) -> String {
+    let norm = normalize_conflict_file_path(raw);
+    let bytes = norm.as_bytes();
+    let is_windows_abs = norm.starts_with("//")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+    if case_insensitive || is_windows_abs {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+/// Compute active, unresolved Conflict Radar warnings from a workspace event log.
+///
+/// Order-agnostic Single Source of Truth across daemon, `orbit-client-core`, sidebar,
+/// and all desktop/mobile clients:
+/// - Ignores warnings at or before `max(board_reset_seq, latest "Reset Shared Board" seq)`.
+/// - A `ConflictResolved` with `file_path == None` (or blank) clears all earlier warnings.
+/// - A `ConflictResolved` with `file_path == Some(p)` clears earlier warnings matching `p`
+///   while allowing newer warnings (`seq > resolved.seq`) on `p` to re-surface.
+/// - Deduplicates multiple active warnings for the same file to the latest warning per file.
+/// - When `all_peers_idle` is `true` and `now_ms` is provided, warnings older than
+///   `WORKSPACE_CONFLICT_IDLE_DECAY_MS` (30 minutes) naturally decay.
+///
+/// Returns active conflicts sorted newest-first (`seq` descending).
+pub fn compute_active_workspace_conflicts(
+    events: &[WorkspaceEventRecord],
+    board_reset_seq: u64,
+    now_ms: Option<i64>,
+    all_peers_idle: bool,
+) -> Vec<WorkspaceEventRecord> {
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let mut effective_reset_seq = board_reset_seq;
+    let mut global_resolved_seq: u64 = 0;
+    let mut resolved_by_path: HashMap<String, u64> = HashMap::new();
+
+    for ev in events {
+        if ev.kind == WorkspaceEventKind::BoardUpdated
+            && ev.summary.starts_with("Reset Shared Board")
+            && ev.seq > effective_reset_seq
+        {
+            effective_reset_seq = ev.seq;
+        }
+    }
+
+    for ev in events {
+        if ev.seq <= effective_reset_seq || ev.kind != WorkspaceEventKind::ConflictResolved {
+            continue;
+        }
+        let key = ev
+            .file_path
+            .as_deref()
+            .map(|p| conflict_file_path_key(p, false))
+            .filter(|k| !k.is_empty());
+        match key {
+            None => {
+                if ev.seq > global_resolved_seq {
+                    global_resolved_seq = ev.seq;
+                }
+            }
+            Some(path_key) => {
+                let entry = resolved_by_path.entry(path_key).or_insert(0);
+                if ev.seq > *entry {
+                    *entry = ev.seq;
+                }
+            }
+        }
+    }
+
+    let cutoff_seq = effective_reset_seq.max(global_resolved_seq);
+    let idle_cutoff_ms = if all_peers_idle {
+        now_ms.map(|now| now.saturating_sub(WORKSPACE_CONFLICT_IDLE_DECAY_MS))
+    } else {
+        None
+    };
+
+    let mut latest_by_key: HashMap<String, WorkspaceEventRecord> = HashMap::new();
+    for ev in events {
+        if ev.kind != WorkspaceEventKind::ConflictWarning || ev.seq <= cutoff_seq {
+            continue;
+        }
+        if let Some(min_ms) = idle_cutoff_ms
+            && ev.created_at.timestamp_millis() < min_ms
+        {
+            continue;
+        }
+        let path_key = ev
+            .file_path
+            .as_deref()
+            .map(|p| conflict_file_path_key(p, false))
+            .filter(|k| !k.is_empty());
+        if let Some(ref pk) = path_key
+            && resolved_by_path.get(pk).is_some_and(|&rseq| rseq > ev.seq)
+        {
+            continue;
+        }
+        let dedup_key = path_key.unwrap_or_else(|| format!("__seq_{}", ev.seq));
+        match latest_by_key.get(&dedup_key) {
+            Some(existing) if existing.seq >= ev.seq => {}
+            _ => {
+                latest_by_key.insert(dedup_key, ev.clone());
+            }
+        }
+    }
+
+    let mut active: Vec<WorkspaceEventRecord> = latest_by_key.into_values().collect();
+    active.sort_by_key(|a| std::cmp::Reverse(a.seq));
+    active
 }
 
 /// Phase of an AI-assisted project workspace organization / triage run.
@@ -940,5 +1112,133 @@ mod tests {
         open.write_labels(&mut labels);
         assert!(!labels.contains_key(LABEL_MESH_HOSTS));
         assert_eq!(MeshScope::from_labels(&labels), Some(open));
+    }
+
+    #[test]
+    fn conflict_radar_resolution_windows_paths_and_idle_decay() {
+        assert_eq!(
+            normalize_conflict_file_path(r"\\?\C:\Repo\src\lib.rs"),
+            "C:/Repo/src/lib.rs"
+        );
+        assert_eq!(
+            normalize_conflict_file_path(r"\\?\UNC\server\share\repo\"),
+            "//server/share/repo"
+        );
+        assert_eq!(
+            normalize_conflict_file_path(r".\src\main.rs"),
+            "src/main.rs"
+        );
+        assert_eq!(
+            conflict_file_path_key(r"\\?\C:\Repo\SRC\Main.rs", false),
+            "c:/repo/src/main.rs"
+        );
+
+        let kind_json =
+            serde_json::to_string(&WorkspaceEventKind::ConflictResolved).expect("serialize kind");
+        assert_eq!(kind_json, r#""conflict_resolved""#);
+        let roundtrip: WorkspaceEventKind =
+            serde_json::from_str(&kind_json).expect("deserialize kind");
+        assert_eq!(roundtrip, WorkspaceEventKind::ConflictResolved);
+
+        let now = Utc::now();
+        let old = now - chrono::Duration::minutes(45);
+        let mk = |seq: u64,
+                  kind: WorkspaceEventKind,
+                  summary: &str,
+                  file_path: Option<&str>,
+                  created_at: DateTime<Utc>| WorkspaceEventRecord {
+            seq,
+            workspace_id: "ws_1".into(),
+            agent_id: Some("ag_1".into()),
+            agent_handle: Some("peer".into()),
+            kind,
+            summary: summary.into(),
+            file_path: file_path.map(str::to_string),
+            created_at,
+        };
+
+        // Per-file resolution clears matching warning across Windows/POSIX variants while keeping other files active.
+        let events = vec![
+            mk(
+                1,
+                WorkspaceEventKind::ConflictWarning,
+                "Conflict A",
+                Some(r"src\a.rs"),
+                now,
+            ),
+            mk(
+                2,
+                WorkspaceEventKind::ConflictWarning,
+                "Conflict B",
+                Some("src/b.rs"),
+                now,
+            ),
+            mk(
+                3,
+                WorkspaceEventKind::ConflictResolved,
+                "Resolved A",
+                Some("./src/a.rs"),
+                now,
+            ),
+        ];
+        let active =
+            compute_active_workspace_conflicts(&events, 0, Some(now.timestamp_millis()), false);
+        assert_eq!(active.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2]);
+
+        // Re-warning on the resolved file surfaces again (newest-first).
+        let mut rewarn = events.clone();
+        rewarn.push(mk(
+            4,
+            WorkspaceEventKind::ConflictWarning,
+            "Conflict A2",
+            Some("src/a.rs"),
+            now,
+        ));
+        let active2 =
+            compute_active_workspace_conflicts(&rewarn, 0, Some(now.timestamp_millis()), false);
+        assert_eq!(
+            active2.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![4, 2]
+        );
+
+        // Order-agnostic global resolution clears all earlier warnings.
+        let global = vec![
+            mk(
+                5,
+                WorkspaceEventKind::ConflictResolved,
+                "Cleared all",
+                None,
+                now,
+            ),
+            mk(
+                2,
+                WorkspaceEventKind::ConflictWarning,
+                "Conflict B",
+                Some("src/b.rs"),
+                now,
+            ),
+        ];
+        assert!(
+            compute_active_workspace_conflicts(&global, 0, Some(now.timestamp_millis()), false)
+                .is_empty()
+        );
+
+        // Idle decay (> 30 min) clears stale warnings only when all peers are idle.
+        let stale = vec![mk(
+            1,
+            WorkspaceEventKind::ConflictWarning,
+            "Old",
+            Some("src/old.rs"),
+            old,
+        )];
+        assert_eq!(
+            compute_active_workspace_conflicts(&stale, 0, Some(now.timestamp_millis()), false)
+                .len(),
+            1
+        );
+        assert!(
+            compute_active_workspace_conflicts(&stale, 0, Some(now.timestamp_millis()), true)
+                .is_empty()
+        );
     }
 }

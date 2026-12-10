@@ -1213,6 +1213,14 @@
       "value": "旧版守护进程已禁用普通保存（草稿已保留），请升级守护进程或使用强制覆盖"
     },
     {
+      "name": "board_conflictResolvedToast",
+      "value": "冲突雷达告警已消除"
+    },
+    {
+      "name": "board_conflictsTitle",
+      "value": "文件冲突雷达 (%d)"
+    },
+    {
       "name": "board_dev_scripts",
       "value": "脚本"
     },
@@ -1279,6 +1287,14 @@
     {
       "name": "board_refresh_aria",
       "value": "刷新 BOARD.md"
+    },
+    {
+      "name": "board_resolveAllConflicts",
+      "value": "全部消警"
+    },
+    {
+      "name": "board_resolveConflictAction",
+      "value": "标记已解决"
     },
     {
       "name": "board_revision_badge",

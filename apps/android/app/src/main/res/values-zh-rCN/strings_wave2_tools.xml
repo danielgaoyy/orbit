@@ -103,6 +103,9 @@
     <string name="w2_tools_board_goal_placeholder">设定共享任务目标…</string>
     <string name="w2_tools_board_goal_empty">尚未设定目标，点击编辑与协作者对齐方向。</string>
     <string name="w2_tools_board_conflict_radar">文件冲突雷达 (%1$d)</string>
+    <string name="w2_tools_board_resolve_conflict">标记已解决</string>
+    <string name="w2_tools_board_resolve_all_conflicts">全部标记已解决</string>
+    <string name="w2_tools_board_conflict_resolved_toast">已消除冲突预警</string>
     <string name="w2_tools_board_peers_section">协作者 (%1$d)</string>
     <string name="w2_tools_board_add_peer">添加协作者</string>
     <string name="w2_tools_board_peer_handle_hint">\@代号（如 reviewer、tester）</string>

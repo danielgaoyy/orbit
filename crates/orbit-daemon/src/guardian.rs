@@ -1009,6 +1009,36 @@ fn classify_generic_tool(
         );
     }
 
+    // Safe read-only & non-mutating conflict-radar bookkeeping on `orbit_workspace`
+    // (`list`, `list_scripts`, `resolve_conflict`) never edits code or destroys workspaces.
+    if matches!(
+        lower_tool.as_str(),
+        "mcp__orbit__orbit_workspace" | "orbit/orbit_workspace"
+    ) && parsed
+        .as_ref()
+        .and_then(|v| v.get("action"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|a| {
+            matches!(
+                a.trim().to_ascii_lowercase().as_str(),
+                "list"
+                    | "list_scripts"
+                    | "resolve_conflict"
+                    | "clear_conflict"
+                    | "dismiss_conflict"
+            )
+        })
+        && !contains_sensitive_secret_reference(arguments_json)
+    {
+        return Tier1Result::final_decision(
+            GuardianRiskLevel::Low,
+            GuardianDecision::AutoAllow,
+            0.97,
+            format!("Orbit read-only/conflict-resolution workspace action `{tool_name}`"),
+            vec!["orbit_mcp_readonly".into()],
+        );
+    }
+
     // Safe read-only & workspace coordination Orbit MCP tools are Low risk and AutoAllow cleanly.
     if matches!(
         lower_tool.as_str(),

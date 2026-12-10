@@ -2523,9 +2523,15 @@ impl OrbitAppCore {
                 }
                 WireMessage::WorkspaceEventsSnapshot {
                     workspace_id,
-                    events,
+                    mut events,
                     ..
                 } => {
+                    events.sort_by_key(|ev| ev.seq);
+                    events.dedup_by_key(|ev| ev.seq);
+                    if events.len() > 200 {
+                        let excess = events.len() - 200;
+                        events.drain(..excess);
+                    }
                     state.workspace_events.insert(workspace_id, events);
                     notify_fleet = true;
                     notify_host = true;
@@ -2538,10 +2544,14 @@ impl OrbitAppCore {
                     if is_board_reset {
                         list.retain(|existing| existing.seq >= event.seq);
                     }
-                    if !list.iter().any(|existing| existing.seq == event.seq) {
-                        list.insert(0, event);
-                        if list.len() > 200 {
-                            list.truncate(200);
+                    match list.binary_search_by_key(&event.seq, |existing| existing.seq) {
+                        Ok(_) => {}
+                        Err(pos) => {
+                            list.insert(pos, event);
+                            if list.len() > 200 {
+                                let excess = list.len() - 200;
+                                list.drain(..excess);
+                            }
                         }
                     }
                     notify_fleet = true;

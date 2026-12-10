@@ -182,11 +182,35 @@ struct SidebarData {
 pub fn project_fleet_sidebar(data: JsValue, request: JsValue) -> Result<JsValue, JsError> {
     let data: SidebarData = from_js(data)?;
     let req: contract::FleetSidebarRequest = from_js(request)?;
-    let conflicts = Default::default();
+    let conflicts_per_host: Vec<std::collections::HashSet<String>> = data
+        .hosts
+        .iter()
+        .map(|h| {
+            h.workspace_events
+                .iter()
+                .filter_map(|(ws_id, evs)| {
+                    let all_peers_idle = !h.agents.iter().any(|a| {
+                        a.workspace_id == *ws_id
+                            && a.archived_at_rfc3339.is_none()
+                            && !a.background
+                            && (a.is_foreground_running || a.is_awaiting_permission)
+                    });
+                    let active = orbit_protocol::compute_active_workspace_conflicts(
+                        evs,
+                        0,
+                        None,
+                        all_peers_idle,
+                    );
+                    (!active.is_empty()).then(|| ws_id.clone())
+                })
+                .collect()
+        })
+        .collect();
     let hosts = data
         .hosts
         .iter()
-        .map(|h| sidebar::SidebarHostInput {
+        .zip(conflicts_per_host.iter())
+        .map(|(h, conflicts)| sidebar::SidebarHostInput {
             host_id: &h.host.host_id,
             host_name: &h.host.display_name,
             workspaces: &h.workspaces,
@@ -194,7 +218,7 @@ pub fn project_fleet_sidebar(data: JsValue, request: JsValue) -> Result<JsValue,
             agents: h.agents.iter().map(|a| (a.clone(), 0)).collect(),
             active_git_branch: None,
             git_repos_by_cwd: &h.git_repos_by_cwd,
-            workspace_conflict_ids: &conflicts,
+            workspace_conflict_ids: conflicts,
         })
         .collect();
     js(&sidebar::build_fleet_sidebar(sidebar::FleetSidebarParams {

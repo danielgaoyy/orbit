@@ -303,7 +303,14 @@ struct WorkspaceBoardPanel: View {
         if cachedEventsKey == eventsSyncKey {
             return cachedConflictEvents
         }
-        return Self.computeConflictEvents(events)
+        return Self.computeConflictEvents(events, allPeersIdle: areAllPeersIdle)
+    }
+
+    private var areAllPeersIdle: Bool {
+        OrbitIosStore.areWorkspacePeersIdle(
+            agents: targetHostDetail?.agents ?? [],
+            workspaceId: workspaceId
+        )
     }
 
     private var touchedFiles: [String] {
@@ -334,8 +341,11 @@ struct WorkspaceBoardPanel: View {
         )
     }
 
-    private static func computeConflictEvents(_ source: [FfiWorkspaceEvent]) -> [FfiWorkspaceEvent] {
-        source.filter { $0.kind == .conflictWarning }
+    private static func computeConflictEvents(
+        _ source: [FfiWorkspaceEvent],
+        allPeersIdle: Bool = false
+    ) -> [FfiWorkspaceEvent] {
+        OrbitIosStore.activeWorkspaceConflicts(from: source, allPeersIdle: allPeersIdle)
     }
 
     private static func computeTouchedFiles(_ source: [FfiWorkspaceEvent]) -> [String] {
@@ -355,7 +365,7 @@ struct WorkspaceBoardPanel: View {
         let key = eventsSyncKey
         guard cachedEventsKey != key else { return }
         let snapshot = events
-        cachedConflictEvents = Self.computeConflictEvents(snapshot)
+        cachedConflictEvents = Self.computeConflictEvents(snapshot, allPeersIdle: areAllPeersIdle)
         cachedTouchedFiles = Self.computeTouchedFiles(snapshot)
         cachedEventsKey = key
     }
@@ -875,9 +885,22 @@ struct WorkspaceBoardPanel: View {
                     .font(OrbitTypography.subhead(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(palette.warning)
+                Spacer(minLength: OrbitSpacing.xs)
+                Button {
+                    store.resolveWorkspaceConflict(workspaceId: workspaceId, hostId: currentHostId)
+                } label: {
+                    Text(conflicts.count > 1 ? OrbitL10n.tr("Resolve all") : OrbitL10n.tr("Mark resolved"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.warning)
+                        .padding(.horizontal, OrbitSpacing.sm)
+                        .padding(.vertical, OrbitSpacing.xs)
+                        .background(palette.warning.opacity(palette.isDark ? 0.18 : 0.14))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
             }
 
-            ForEach(Array(conflicts.suffix(5))) { ev in
+            ForEach(Array(conflicts.prefix(5))) { ev in
                 HStack(alignment: .top, spacing: OrbitSpacing.sm) {
                     Circle()
                         .fill(palette.warning)
@@ -895,6 +918,22 @@ struct WorkspaceBoardPanel: View {
                         }
                     }
                     Spacer(minLength: 0)
+                    Button {
+                        store.resolveWorkspaceConflict(
+                            workspaceId: workspaceId,
+                            filePath: ev.filePath,
+                            hostId: currentHostId
+                        )
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .font(OrbitTypography.iconMicro)
+                            .foregroundStyle(palette.warning)
+                            .frame(width: 28, height: 28)
+                            .background(palette.warning.opacity(palette.isDark ? 0.16 : 0.12))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Mark resolved"))
                 }
             }
         }
@@ -1572,7 +1611,11 @@ struct WorkspaceBoardPanel: View {
                             HStack(alignment: .top, spacing: OrbitSpacing.sm) {
                                 Image(systemName: eventIcon(ev.kind))
                                     .font(OrbitTypography.iconMicro)
-                                    .foregroundStyle(ev.kind == .conflictWarning ? palette.warning : palette.fgMuted)
+                                    .foregroundStyle(
+                                        ev.kind == .conflictWarning
+                                            ? palette.warning
+                                            : (ev.kind == .conflictResolved ? palette.direct : palette.fgMuted)
+                                    )
                                     .frame(width: 16)
                                     .padding(.top, 2)
                                     .accessibilityHidden(true)
@@ -1607,6 +1650,7 @@ struct WorkspaceBoardPanel: View {
         case .peerMessage: return "bubble.left.and.bubble.right"
         case .fileEdited: return "pencil"
         case .conflictWarning: return "exclamationmark.triangle.fill"
+        case .conflictResolved: return "checkmark.circle.fill"
         case .workspaceMerged: return "arrow.triangle.merge"
         }
     }

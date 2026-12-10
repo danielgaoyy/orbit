@@ -1462,3 +1462,215 @@ async fn test_06_board_server_side_cas_and_explicit_terminal_slot() {
     drop_core(core_b).await;
     drop(rt);
 }
+
+// ============================================================================
+// TEST 7: Conflict Radar Self-Resolution, Post-Resolution Fence & Auto-Clear
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_07_conflict_radar_self_resolution_and_auto_clear_e2e() {
+    ensure_mock_claude_installed();
+    let home = new_temp_dir("cr_home");
+    let repo = new_temp_dir("cr_repo");
+    init_git_repo_on_branch(&repo, "main");
+    let repo_canon = std::fs::canonicalize(&*repo).expect("canon repo");
+    let repo_str = repo_canon.to_string_lossy().to_string();
+
+    let (_addr, rt, uri) = spawn_daemon_with_uri(&home, None).await;
+    let (client_a, host_id) = open_and_connect_core(home.join("client_a.db"), uri.clone()).await;
+    let (client_b, _) = open_and_connect_core(home.join("client_b.db"), uri.clone()).await;
+
+    // 1. Create a curated Mission Workspace via Client A and wait until both clients observe it.
+    client_a.create_workspace_v2(
+        &host_id,
+        &repo_str,
+        Some("Conflict Radar E2E".into()),
+        WorkspaceIsolation::Local,
+        WorktreeCreateMode::BranchOff,
+        None,
+        None,
+        None,
+    );
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            client_a
+                .host_detail(&host_id)
+                .is_some_and(|d| d.workspaces.iter().any(|w| w.title == "Conflict Radar E2E"))
+        },
+        "Client A must observe Conflict Radar E2E workspace",
+    )
+    .await;
+    let ws_id = client_a
+        .host_detail(&host_id)
+        .expect("host detail")
+        .workspaces
+        .into_iter()
+        .find(|w| w.title == "Conflict Radar E2E")
+        .expect("workspace")
+        .workspace_id;
+
+    // Spawn two sibling peers in the same checkout inside the workspace.
+    client_a.spawn_workspace_peer(spawn_peer_req(
+        &host_id,
+        &ws_id,
+        &repo_canon,
+        ProviderKind::ClaudeCode,
+        SessionMode::AcceptEdits,
+        "Peer alpha",
+        Some("alpha"),
+        None,
+    ));
+    client_a.spawn_workspace_peer(spawn_peer_req(
+        &host_id,
+        &ws_id,
+        &repo_canon,
+        ProviderKind::ClaudeCode,
+        SessionMode::AcceptEdits,
+        "Peer beta",
+        Some("beta"),
+        None,
+    ));
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            rt.store
+                .list_agents_filtered(Some(&ws_id), false, false, None)
+                .is_ok_and(|agents| agents.len() >= 2)
+        },
+        "Both peers must register in the workspace",
+    )
+    .await;
+    let peers = rt
+        .store
+        .list_agents_filtered(Some(&ws_id), false, false, None)
+        .expect("list peers");
+    let ag1_id = peers[0].agent_id.clone();
+    let ag2_id = peers[1].agent_id.clone();
+
+    // 2. Both peers edit `src/main.rs` -> triggers Conflict Radar warning & sidebar `has_conflict = true`.
+    rt.orchestrator
+        .record_file_edit_and_check_conflict(&ag1_id, "src/main.rs")
+        .await;
+    rt.orchestrator
+        .record_file_edit_and_check_conflict(&ag2_id, "src/main.rs")
+        .await;
+
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            let sb = client_b.fleet_sidebar(
+                SidebarProjectSort::Recent,
+                SidebarThreadFilter::All,
+                "",
+                Some(host_id.as_str()),
+                None,
+                None,
+            );
+            sb.projects.iter().any(|p| {
+                p.workspaces
+                    .iter()
+                    .any(|w| w.workspace_id == ws_id && w.has_conflict)
+            })
+        },
+        "Sidebar must show has_conflict=true after concurrent peer edits",
+    )
+    .await;
+
+    // 3. Resolve conflict via Client A RPC (confirmed) -> ConflictResolved syncs to Client B & clears badge!
+    client_a
+        .resolve_workspace_conflict_confirmed(
+            &host_id,
+            &ws_id,
+            Some("./src/main.rs".into()),
+            Some("Merged changes cleanly".into()),
+        )
+        .await
+        .expect("resolve workspace conflict");
+
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            let sb = client_b.fleet_sidebar(
+                SidebarProjectSort::Recent,
+                SidebarThreadFilter::All,
+                "",
+                Some(host_id.as_str()),
+                None,
+                None,
+            );
+            sb.projects.iter().any(|p| {
+                p.workspaces
+                    .iter()
+                    .any(|w| w.workspace_id == ws_id && !w.has_conflict)
+            })
+        },
+        "Sidebar has_conflict must immediately clear on Client B after ConflictResolved",
+    )
+    .await;
+
+    // 4. Single follow-up edit by ag2 alone must NOT falsely re-trigger Conflict Radar!
+    rt.orchestrator
+        .record_file_edit_and_check_conflict(&ag2_id, "src/main.rs")
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let events_after_single = rt
+        .store
+        .list_workspace_events(&ws_id, 50)
+        .expect("list events");
+    assert!(
+        orbit_protocol::compute_active_workspace_conflicts(&events_after_single, 0, None, false)
+            .is_empty(),
+        "Single follow-up edit after resolution must not re-trigger Conflict Radar"
+    );
+
+    // 5. New concurrent edit by ag1 DOES re-trigger Conflict Radar -> archiving ag2 auto-resolves!
+    rt.orchestrator
+        .record_file_edit_and_check_conflict(&ag1_id, "src/main.rs")
+        .await;
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            let sb = client_b.fleet_sidebar(
+                SidebarProjectSort::Recent,
+                SidebarThreadFilter::All,
+                "",
+                Some(host_id.as_str()),
+                None,
+                None,
+            );
+            sb.projects.iter().any(|p| {
+                p.workspaces
+                    .iter()
+                    .any(|w| w.workspace_id == ws_id && w.has_conflict)
+            })
+        },
+        "Subsequent concurrent edits by both peers must re-trigger Conflict Radar",
+    )
+    .await;
+
+    client_a.archive_agent(&host_id, &ag2_id);
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            let sb = client_b.fleet_sidebar(
+                SidebarProjectSort::Recent,
+                SidebarThreadFilter::All,
+                "",
+                Some(host_id.as_str()),
+                None,
+                None,
+            );
+            sb.projects.iter().any(|p| {
+                p.workspaces
+                    .iter()
+                    .any(|w| w.workspace_id == ws_id && !w.has_conflict)
+            })
+        },
+        "Archiving conflicting peer down to 1 active peer must auto-resolve stale Conflict Radar",
+    )
+    .await;
+
+    drop_core(client_a).await;
+    drop_core(client_b).await;
+    drop(rt);
+}

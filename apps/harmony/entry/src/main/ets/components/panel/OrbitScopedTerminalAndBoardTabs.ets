@@ -11,9 +11,11 @@ import {
   WorkspaceEventRecordDto,
   applyTerminalScreenDelta,
   basenameOfPath,
+  computeActiveWorkspaceConflicts,
   formatCompactRelativeTime,
   mergeBoardCasDraft,
-  parsePeerHandleAliases
+  parsePeerHandleAliases,
+  shortConflictFileLabel
 } from '../../model/OrbitTypes';
 import { writeClipboardText } from '../../model/OrbitDeviceBridge';
 import {
@@ -105,6 +107,13 @@ interface OrbitScopedBoardEventProjection {
   stableKey: string;
   summary: string;
   metaLine: string;
+}
+
+interface OrbitScopedBoardConflictProjection {
+  stableKey: string;
+  summary: string;
+  fileLabel: string;
+  rawFilePath: string | null;
 }
 
 interface OrbitScopedTerminalCell {
@@ -1544,6 +1553,7 @@ export struct OrbitScopedBoardTabView {
   @Local private parsedBoardBlocks: RichBlockDto[] = [];
   @Local private hasBoardContent: boolean = false;
   @Local private peerRows: OrbitScopedPeerRowProjection[] = [];
+  @Local private conflictRows: OrbitScopedBoardConflictProjection[] = [];
   @Local private eventRows: OrbitScopedBoardEventProjection[] = [];
   @Local private casConflictRevision: number = 0;
   @Local private casConflictRemoteContent: string = '';
@@ -1687,6 +1697,7 @@ export struct OrbitScopedBoardTabView {
       this.hasLastParsedBoardContent = false;
       this.peerRows = [];
       this.lastPeerProjectionSig = '';
+      this.conflictRows = [];
       this.eventRows = [];
       this.lastEventProjectionSig = '';
       if (this.tab.hostId.trim().length > 0) {
@@ -1771,16 +1782,39 @@ export struct OrbitScopedBoardTabView {
   private rebuildEventRowsIfChanged(): void {
     const wsId = this.boardData !== null ? this.boardData.workspaceId : '';
     const events: WorkspaceEventRecordDto[] = this.boardData !== null ? this.boardData.events : [];
+    const peers: AgentCardDto[] = this.boardData !== null ? this.boardData.peers : [];
+    const allIdle = peers.every(
+      (ag: AgentCardDto): boolean => !ag.is_running && !ag.is_awaiting_permission && ag.has_pending_async_work !== true
+    );
+    const rootCwd = this.boardData !== null && this.boardData.workspace !== null
+      ? this.boardData.workspace.cwd
+      : (this.tab.cwd ?? '');
     const timeBucket = Math.floor(Date.now() / 30000);
-    let sig = `${wsId}|${timeBucket}|${events.length}`;
+    let sig = `${wsId}|${timeBucket}|${events.length}|${allIdle ? 1 : 0}`;
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
-      sig += `|${ev.seq}:${ev.created_at}:${ev.agent_handle ?? ''}:${ev.summary.length}`;
+      sig += `|${ev.seq}:${ev.kind}:${ev.created_at}:${ev.agent_handle ?? ''}:${ev.summary.length}`;
     }
     if (sig === this.lastEventProjectionSig) {
       return;
     }
     this.lastEventProjectionSig = sig;
+    const activeConflicts = computeActiveWorkspaceConflicts(events, 0, Date.now(), allIdle);
+    const projectedConflicts: OrbitScopedBoardConflictProjection[] = [];
+    const maxConflicts = Math.min(activeConflicts.length, 5);
+    for (let i = 0; i < maxConflicts; i++) {
+      const ev = activeConflicts[i];
+      const rawFile = ev.file_path !== undefined && ev.file_path !== null && ev.file_path.trim().length > 0
+        ? ev.file_path
+        : null;
+      projectedConflicts.push({
+        stableKey: `sb_cf_${wsId}_${ev.seq}`,
+        summary: ev.summary,
+        fileLabel: rawFile !== null ? shortConflictFileLabel(rawFile, rootCwd) : '',
+        rawFilePath: rawFile
+      });
+    }
+    this.conflictRows = projectedConflicts;
     const projected: OrbitScopedBoardEventProjection[] = [];
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
@@ -1805,6 +1839,7 @@ export struct OrbitScopedBoardTabView {
       this.hasLastParsedBoardContent = false;
       this.peerRows = [];
       this.lastPeerProjectionSig = '';
+      this.conflictRows = [];
       this.eventRows = [];
       this.lastEventProjectionSig = '';
       return;
@@ -2462,6 +2497,85 @@ export struct OrbitScopedBoardTabView {
         }
       } else {
         List({ space: OrbitTokens.SPACE_SM }) {
+          if (this.conflictRows.length > 0 && this.boardData !== null) {
+            ListItem() {
+              Column({ space: OrbitTokens.SPACE_SM }) {
+                Row({ space: OrbitTokens.SPACE_XS }) {
+                  Text($r('app.string.board_conflicts_title', this.conflictRows.length))
+                    .attributeModifier(orbitTextSubhead(ORBIT_COLOR.statusWarning, FontWeight.Bold))
+                    .layoutWeight(1)
+                  Button(
+                    this.conflictRows.length > 1
+                      ? $r('app.string.board_resolve_all_conflicts')
+                      : $r('app.string.board_resolve_conflict_action'),
+                    { type: ButtonType.Capsule, stateEffect: true }
+                  )
+                    .attributeModifier(orbitButtonMeta(ORBIT_COLOR.statusWarning, ORBIT_COLOR.statusWarningSoft))
+                    .constraintSize({ minHeight: 28 })
+                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                    .onClick((): void => {
+                      if (this.boardData !== null) {
+                        this.store.resolveWorkspaceConflict(this.boardData.workspaceId, null, null, this.tab.hostId);
+                        this.reloadBoard(true);
+                      }
+                    })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+
+                ForEach(
+                  this.conflictRows,
+                  (cf: OrbitScopedBoardConflictProjection): void => {
+                    Row({ space: OrbitTokens.SPACE_SM }) {
+                      Column({ space: 2 }) {
+                        Text(cf.summary)
+                          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary))
+                          .maxLines(2)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        if (cf.fileLabel.length > 0) {
+                          Text(cf.fileLabel)
+                            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        }
+                      }
+                      .alignItems(HorizontalAlign.Start)
+                      .layoutWeight(1)
+
+                      Button({ type: ButtonType.Circle, stateEffect: true }) {
+                        SymbolGlyph($r('sys.symbol.checkmark'))
+                          .fontSize(13)
+                          .fontColor([ORBIT_COLOR.statusWarning])
+                      }
+                      .width(28)
+                      .height(28)
+                      .backgroundColor(ORBIT_COLOR.statusWarningSoft)
+                      .accessibilityText($r('app.string.board_resolve_conflict_action'))
+                      .onClick((): void => {
+                        if (this.boardData !== null) {
+                          this.store.resolveWorkspaceConflict(
+                            this.boardData.workspaceId,
+                            cf.rawFilePath,
+                            null,
+                            this.tab.hostId
+                          );
+                          this.reloadBoard(true);
+                        }
+                      })
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Top)
+                  },
+                  (cf: OrbitScopedBoardConflictProjection): string => cf.stableKey
+                )
+              }
+              .width('100%')
+              .padding(OrbitTokens.SPACE_MD)
+              .backgroundColor(ORBIT_COLOR.statusWarningSoft)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          }
+
           if (this.peerRows.length === 0) {
             ListItem() {
               Text($r('app.string.peers_empty_notice'))

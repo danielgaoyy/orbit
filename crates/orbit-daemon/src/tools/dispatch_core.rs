@@ -670,6 +670,52 @@ pub(super) async fn execute_tool_inner(
             Ok(json!({ "ok": true, "host_id": ctx.host_id(), "board": board }))
         }
 
+        "resolve_workspace_conflict" => {
+            let ws_id = ctx.ws_id(args)?;
+            let file_path = opt_str_any(args, &["file_path", "path"]);
+            let resolution = opt_str_any(args, &["resolution", "note", "reason"]);
+            let resolved_by = ctx
+                .caller
+                .and_then(|c| c.handle.clone())
+                .or_else(|| opt_str(args, "resolved_by"))
+                .unwrap_or_else(|| "peer".into());
+            if let Some(remote) = ctx.host {
+                ctx.rpc_ok(remote, 15, |request_id| WireMessage::ResolveWorkspaceConflict {
+                    request_id,
+                    workspace_id: ws_id.clone(),
+                    file_path: file_path.clone(),
+                    resolution: resolution.clone(),
+                    resolved_by: Some(resolved_by.clone()),
+                })
+                .await?;
+                return Ok(json!({
+                    "ok": true,
+                    "host_id": remote,
+                    "workspace_id": ws_id,
+                    "file_path": file_path,
+                    "resolved": true,
+                }));
+            }
+            let event = rt
+                .orchestrator
+                .resolve_workspace_conflict(
+                    &ws_id,
+                    file_path.as_deref(),
+                    resolution.as_deref(),
+                    Some(&resolved_by),
+                    ctx.caller_id,
+                )
+                .await?;
+            Ok(json!({
+                "ok": true,
+                "host_id": rt.host_info.host_id,
+                "workspace_id": ws_id,
+                "file_path": file_path,
+                "resolved": event.is_some(),
+                "event": event,
+            }))
+        }
+
         "archive_workspace" => {
             let workspace_id = str_arg(args, "workspace_id")?;
             if let Some(remote) = ctx.host {

@@ -1589,10 +1589,21 @@ pub fn extract_paths_from_unified_diff(
         if s.is_empty() || s == "/dev/null" {
             return;
         }
-        if let Some(stripped) = s.strip_prefix("a/").or_else(|| s.strip_prefix("b/")) {
+        if let Some(stripped) = s
+            .strip_prefix("a/")
+            .or_else(|| s.strip_prefix("b/"))
+            .or_else(|| s.strip_prefix(r"a\"))
+            .or_else(|| s.strip_prefix(r"b\"))
+        {
             s = stripped;
         }
-        if !s.is_empty() && s != "/dev/null" && !out.iter().any(|p| p == s) {
+        let dedup_key = orbit_protocol::conflict_file_path_key(s, cfg!(windows));
+        if !s.is_empty()
+            && s != "/dev/null"
+            && !out
+                .iter()
+                .any(|p| orbit_protocol::conflict_file_path_key(p, cfg!(windows)) == dedup_key)
+        {
             out.push(s.to_string());
         }
     };
@@ -1605,8 +1616,9 @@ pub fn extract_paths_from_unified_diff(
             } else if let Some(rest) = line.strip_prefix("--- ") {
                 push_clean(rest);
             } else if let Some(rest) = line.strip_prefix("diff --git ") {
-                // Handle unquoted `a/<old> b/<new>` segments cleanly.
-                if let Some((lhs, rhs)) = rest.split_once(" b/") {
+                // Handle unquoted `a/<old> b/<new>` (or Windows `a\<old> b\<new>`) segments cleanly.
+                if let Some((lhs, rhs)) = rest.split_once(" b/").or_else(|| rest.split_once(r" b\"))
+                {
                     push_clean(lhs);
                     push_clean(rhs);
                 }

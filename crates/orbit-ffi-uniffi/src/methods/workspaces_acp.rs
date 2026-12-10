@@ -283,6 +283,17 @@ impl OrbitMobileCore {
         ffi_vec(self.inner.workspace_events(&host_id, &workspace_id))
     }
 
+    pub fn resolve_workspace_conflict(
+        &self,
+        host_id: String,
+        workspace_id: String,
+        file_path: Option<String>,
+        resolution: Option<String>,
+    ) {
+        self.inner
+            .resolve_workspace_conflict(&host_id, &workspace_id, file_path, resolution);
+    }
+
     pub fn request_git_repos_inspection(
         &self,
         host_id: String,

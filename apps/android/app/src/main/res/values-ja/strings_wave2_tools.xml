@@ -103,6 +103,9 @@
     <string name="w2_tools_board_goal_placeholder">共有ミッションの目標を設定…</string>
     <string name="w2_tools_board_goal_empty">目標は未設定です。編集をタップしてピアと認識を揃えましょう。</string>
     <string name="w2_tools_board_conflict_radar">ファイル競合レーダー (%1$d)</string>
+    <string name="w2_tools_board_resolve_conflict">解決済みにする</string>
+    <string name="w2_tools_board_resolve_all_conflicts">すべて解決済みにする</string>
+    <string name="w2_tools_board_conflict_resolved_toast">競合アラートを解消しました</string>
     <string name="w2_tools_board_peers_section">ピア (%1$d)</string>
     <string name="w2_tools_board_add_peer">ピアを追加</string>
     <string name="w2_tools_board_peer_handle_hint">\@ハンドル（例：reviewer, tester）</string>

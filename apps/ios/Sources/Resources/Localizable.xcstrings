@@ -9070,6 +9070,28 @@
         }
       }
     },
+    "Conflict alert cleared": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflict alert cleared"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已消除冲突预警"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "競合アラートを解消しました"
+          }
+        }
+      }
+    },
     "Connect Local Host": {
       "localizations": {
         "en": {
@@ -21626,6 +21648,28 @@
         }
       }
     },
+    "Mark resolved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark resolved"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标记已解决"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解決済みにする"
+          }
+        }
+      }
+    },
     "Markdown": {
       "localizations": {
         "en": {
@@ -31901,6 +31945,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "解决 %@"
+          }
+        }
+      }
+    },
+    "Resolve all": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resolve all"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部标记已解决"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて解決済みにする"
           }
         }
       }

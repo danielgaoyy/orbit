@@ -156,6 +156,7 @@ fun WorkspaceBoardSheet(
     onFetchBoardAndEvents: (workspaceId: String) -> Unit,
     onUpdateGoal: (workspaceId: String, goal: String) -> Unit,
     onUpdateBoard: (workspaceId: String, content: String) -> Unit,
+    onResolveConflict: (workspaceId: String, filePath: String?) -> Unit = { _, _ -> },
     onSelectPeer: (agentId: String) -> Unit,
     onSpawnPeer: (workspaceId: String, handle: String, prompt: String, worktree: Boolean) -> Unit,
     onDismiss: () -> Unit,
@@ -229,11 +230,18 @@ fun WorkspaceBoardSheet(
             }
         }
     }
-    val conflictEvents = remember(events) {
-        events.filter { it.kind == FfiWorkspaceEventKind.CONFLICT_WARNING }
+    val allPeersIdle = remember(peers) {
+        peers.all { ag -> !ag.isRunning && !ag.isAwaitingPermission && !ag.hasPendingAsyncWork }
+    }
+    val conflictEvents = remember(events, allPeersIdle) {
+        activeWorkspaceConflicts(
+            events = events,
+            allPeersIdle = allPeersIdle,
+            nowMs = System.currentTimeMillis(),
+        )
     }
     val recentConflictEvents = remember(conflictEvents) {
-        conflictEvents.takeLast(5)
+        conflictEvents.take(5)
     }
     val recentTimelineEvents = remember(events) {
         events.asReversed().take(25)
@@ -794,6 +802,7 @@ fun WorkspaceBoardSheet(
                                 verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                             ) {
                                 Row(
+                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
@@ -807,14 +816,68 @@ fun WorkspaceBoardSheet(
                                         text = stringResource(R.string.w2_tools_board_conflict_radar, conflictEvents.size),
                                         style = typography.subheadSemiBold.copy(fontFeatureSettings = "tnum"),
                                         color = colors.warning,
+                                        modifier = Modifier.weight(1f),
                                     )
+                                    TextButton(
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            onResolveConflict(workspace.workspaceId, null)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.heightIn(min = 32.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(
+                                                if (conflictEvents.size > 1) {
+                                                    R.string.w2_tools_board_resolve_all_conflicts
+                                                } else {
+                                                    R.string.w2_tools_board_resolve_conflict
+                                                },
+                                            ),
+                                            style = typography.metaSemiBold,
+                                            color = colors.warning,
+                                        )
+                                    }
                                 }
                                 recentConflictEvents.forEach { ev ->
-                                    Text(
-                                        text = ev.summary,
-                                        style = typography.meta,
-                                        color = colors.fgPrimary,
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                text = ev.summary,
+                                                style = typography.meta,
+                                                color = colors.fgPrimary,
+                                            )
+                                            val fp = ev.filePath?.takeIf { it.isNotBlank() }
+                                            if (fp != null) {
+                                                Text(
+                                                    text = OrbitFormatters.shortFileLabel(fp, workspace.cwd),
+                                                    style = typography.code,
+                                                    color = colors.fgMuted,
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                onResolveConflict(workspace.workspaceId, ev.filePath)
+                                            },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            OrbitLucideIcon(
+                                                iconRes = OrbitLucideIcons.Check,
+                                                contentDescription = stringResource(R.string.w2_tools_board_resolve_conflict),
+                                                tint = colors.warning,
+                                                size = 15.dp,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1462,10 +1525,10 @@ fun WorkspaceBoardSheet(
                                                     OrbitLucideIcon(
                                                         iconRes = workspaceEventLucideIcon(ev.kind),
                                                         contentDescription = null,
-                                                        tint = if (ev.kind == FfiWorkspaceEventKind.CONFLICT_WARNING) {
-                                                            colors.warning
-                                                        } else {
-                                                            colors.fgMuted
+                                                        tint = when (ev.kind) {
+                                                            FfiWorkspaceEventKind.CONFLICT_WARNING -> colors.warning
+                                                            FfiWorkspaceEventKind.CONFLICT_RESOLVED -> colors.directAdded
+                                                            else -> colors.fgMuted
                                                         },
                                                         size = 14.dp,
                                                         modifier = Modifier.padding(top = 2.dp),
@@ -1572,5 +1635,65 @@ private fun workspaceEventLucideIcon(kind: FfiWorkspaceEventKind): Int = when (k
     FfiWorkspaceEventKind.PEER_MESSAGE -> OrbitLucideIcons.MessageSquareText
     FfiWorkspaceEventKind.FILE_EDITED -> OrbitLucideIcons.FilePenLine
     FfiWorkspaceEventKind.CONFLICT_WARNING -> OrbitLucideIcons.TriangleAlert
+    FfiWorkspaceEventKind.CONFLICT_RESOLVED -> OrbitLucideIcons.CircleCheck
     FfiWorkspaceEventKind.WORKSPACE_MERGED -> OrbitLucideIcons.GitCompareArrows
+}
+
+private const val WORKSPACE_CONFLICT_IDLE_DECAY_MS: Long = 30L * 60L * 1000L
+
+internal fun activeWorkspaceConflicts(
+    events: List<FfiWorkspaceEvent>,
+    boardResetSeq: ULong = 0uL,
+    nowMs: Long? = null,
+    allPeersIdle: Boolean = false,
+): List<FfiWorkspaceEvent> {
+    if (events.isEmpty()) return emptyList()
+    var effectiveResetSeq = boardResetSeq
+    var globalResolvedSeq = 0uL
+    val resolvedByPath = HashMap<String, ULong>()
+
+    for (ev in events) {
+        if (ev.kind == FfiWorkspaceEventKind.BOARD_UPDATED &&
+            ev.summary.startsWith("Reset Shared Board") &&
+            ev.seq > effectiveResetSeq
+        ) {
+            effectiveResetSeq = ev.seq
+        }
+    }
+
+    for (ev in events) {
+        if (ev.seq <= effectiveResetSeq || ev.kind != FfiWorkspaceEventKind.CONFLICT_RESOLVED) continue
+        val pathKey = ev.filePath?.let { OrbitFormatters.conflictFilePathKey(it) }?.takeIf { it.isNotEmpty() }
+        if (pathKey == null) {
+            if (ev.seq > globalResolvedSeq) globalResolvedSeq = ev.seq
+        } else {
+            val prev = resolvedByPath[pathKey] ?: 0uL
+            if (ev.seq > prev) resolvedByPath[pathKey] = ev.seq
+        }
+    }
+
+    val cutoffSeq = if (effectiveResetSeq >= globalResolvedSeq) effectiveResetSeq else globalResolvedSeq
+    val idleCutoffMs = if (allPeersIdle && nowMs != null) maxOf(0L, nowMs - WORKSPACE_CONFLICT_IDLE_DECAY_MS) else null
+
+    val latestByKey = LinkedHashMap<String, FfiWorkspaceEvent>()
+    for (ev in events) {
+        if (ev.kind != FfiWorkspaceEventKind.CONFLICT_WARNING || ev.seq <= cutoffSeq) continue
+        if (idleCutoffMs != null) {
+            val evMs = runCatching { java.time.Instant.parse(ev.createdAtRfc3339.trim()).toEpochMilli() }.getOrNull()
+                ?: runCatching { java.time.OffsetDateTime.parse(ev.createdAtRfc3339.trim()).toInstant().toEpochMilli() }.getOrNull()
+            if (evMs != null && evMs < idleCutoffMs) continue
+        }
+        val pathKey = ev.filePath?.let { OrbitFormatters.conflictFilePathKey(it) }?.takeIf { it.isNotEmpty() }
+        if (pathKey != null) {
+            val resolvedSeq = resolvedByPath[pathKey]
+            if (resolvedSeq != null && resolvedSeq > ev.seq) continue
+        }
+        val dedupKey = pathKey ?: "__seq_${ev.seq}"
+        val existing = latestByKey[dedupKey]
+        if (existing == null || ev.seq > existing.seq) {
+            latestByKey[dedupKey] = ev
+        }
+    }
+
+    return latestByKey.values.sortedByDescending { it.seq }
 }

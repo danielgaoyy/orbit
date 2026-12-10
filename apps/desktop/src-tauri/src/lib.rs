@@ -352,6 +352,7 @@ pub fn run() {
             workspace::fetch_workspace_events,
             workspace::update_workspace_goal,
             workspace::reset_workspace_board,
+            workspace::resolve_workspace_conflict,
             workspace::move_agent_to_workspace_v2,
             workspace::organize_project_workspaces,
             workspace::merge_workspaces,

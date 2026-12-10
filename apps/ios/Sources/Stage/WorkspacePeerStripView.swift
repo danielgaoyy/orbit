@@ -98,13 +98,20 @@ struct WorkspacePeerStripView: View {
             let isCurated = activeWorkspace?.isCurated == true
             let peers = store.activeWorkspacePeers
             let detail = selectedHostId.flatMap { store.detail(forHostId: $0) }
-            // Pure read-only conflict count from live host detail snapshot (refresh stays in `.task`).
+            // Pure read-only active conflict count from live host detail snapshot (refresh stays in `.task`).
             let conflictCount: Int = {
                 guard let wsId = activeWorkspace?.workspaceId,
                       let events = detail?.workspaceEvents[wsId] else {
                     return 0
                 }
-                return events.reduce(0) { $0 + ($1.kind == .conflictWarning ? 1 : 0) }
+                let allPeersIdle = OrbitIosStore.areWorkspacePeersIdle(
+                    agents: detail?.agents ?? [],
+                    workspaceId: wsId
+                )
+                return OrbitIosStore.activeWorkspaceConflicts(
+                    from: events,
+                    allPeersIdle: allPeersIdle
+                ).count
             }()
             let shouldShowStripRow = OrbitSidebarLogic.shouldShowWorkspacePeerStrip(
                 isExplicitCluster: isCurated,

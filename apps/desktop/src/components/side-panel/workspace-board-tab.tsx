@@ -42,6 +42,10 @@ import {
   resolveAgentItemRuntime,
 } from "@/lib/agent-list-item";
 import { assignSubagentCharacters } from "@/lib/subagent-avatar";
+import {
+  getActiveWorkspaceConflicts,
+  normalizeConflictFilePath,
+} from "@/lib/workspace-navigation";
 import { MarkdownBlocksView } from "@/components/markdown-blocks";
 import { SidePanelIconBtn, createScopeLruCache } from "@/components/side-panel/side-panel-primitives";
 import { AgentListItem } from "@/components/ui/agent-list-item";
@@ -171,11 +175,15 @@ function SectionIcon({ kind }: { kind: ParsedBoardSection["kind"] }) {
 }
 
 function shortFileLabel(rawPath: string, rootCwd?: string): string {
-  const clean = rawPath.trim().replace(/^`|`$/g, "");
+  const clean = normalizeConflictFilePath(rawPath);
   if (!clean) return "";
   if (rootCwd) {
-    const cleanRoot = rootCwd.replace(/\/+$/, "");
-    if (clean.startsWith(`${cleanRoot}/`)) {
+    const cleanRoot = normalizeConflictFilePath(rootCwd).replace(/\/+$/, "");
+    const isWindows = cleanRoot.startsWith("//") || /^[a-zA-Z]:/.test(cleanRoot);
+    const matchesRoot = isWindows
+      ? clean.toLowerCase().startsWith(`${cleanRoot.toLowerCase()}/`)
+      : clean.startsWith(`${cleanRoot}/`);
+    if (matchesRoot) {
       const rel = clean.slice(cleanRoot.length + 1);
       const parts = rel.split("/");
       return parts.length > 3 ? `…/${parts.slice(-2).join("/")}` : rel;
@@ -219,6 +227,11 @@ function buildHumanActivities(
       case "conflict_warning": {
         const f = ev.file_path ? shortFileLabel(ev.file_path, rootCwd) : "a shared file";
         description = `concurrent edit detected on ${f}`;
+        break;
+      }
+      case "conflict_resolved": {
+        const f = ev.file_path ? shortFileLabel(ev.file_path, rootCwd) : "workspace conflicts";
+        description = `resolved conflict on ${f}`;
         break;
       }
       case "board_updated": {
@@ -287,6 +300,8 @@ function EventIcon({ kind }: { kind: WorkspaceEventRecord["kind"] }) {
   switch (kind) {
     case "conflict_warning":
       return <AlertTriangle className="h-[13px] w-[13px] shrink-0 text-amber-500" />;
+    case "conflict_resolved":
+      return <CheckCircle2 className="text-signal-success h-[13px] w-[13px] shrink-0" />;
     case "board_updated":
       return <FileText className="h-[13px] w-[13px] shrink-0 text-sky-500" />;
     case "peer_message":
@@ -568,9 +583,18 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
 
   const rootCwd = workspace?.project_root || workspace?.source_cwd || workspace?.cwd || "";
 
+  const allPeersIdle = useMemo(
+    () => !peers.some((p) => isAgentForegroundRunning(p) || p.is_awaiting_permission),
+    [peers],
+  );
+
   const conflictEvents = useMemo(
-    () => events.filter((ev) => ev.kind === "conflict_warning").slice(0, 5),
-    [events],
+    () =>
+      getActiveWorkspaceConflicts(rawEvents, {
+        nowMs: Date.now(),
+        allPeersIdle,
+      }).slice(0, 8),
+    [rawEvents, allPeersIdle],
   );
 
   const touchedFiles = useMemo(() => {
@@ -927,9 +951,27 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
         {/* 2. Conflict Alerts */}
         {conflictEvents.length > 0 && (
           <section className="space-y-1.5 rounded-xl border border-amber-500/30 bg-amber-500/[0.07] p-3">
-            <div className="flex items-center gap-1.5 text-[12px] font-medium text-amber-700 dark:text-amber-300">
-              <AlertTriangle className="h-[13.5px] w-[13.5px]" />
-              <span>Conflicts ({conflictEvents.length})</span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[12px] font-medium text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="h-[13.5px] w-[13.5px]" />
+                <span>{t("board.conflictsTitle", { count: conflictEvents.length })}</span>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  if (!hostId || !workspaceId) return;
+                  void orbitActions.resolveWorkspaceConflict(hostId, workspaceId);
+                }}
+              >
+                <Check className="h-[11.5px] w-[11.5px]" />
+                <span>
+                  {conflictEvents.length > 1
+                    ? t("board.resolveAllConflicts")
+                    : t("board.resolveConflictAction")}
+                </span>
+              </Button>
             </div>
             <div className="space-y-1">
               {conflictEvents.map((ev) => (
@@ -937,13 +979,30 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
                   key={ev.seq}
                   className="flex items-center justify-between gap-2 text-[12px] text-amber-800/90 dark:text-amber-200/90"
                 >
-                  <span className="truncate">
+                  <span className="min-w-0 truncate">
                     {ev.agent_handle ? `${ev.agent_handle} · ` : ""}
                     {ev.file_path ? shortFileLabel(ev.file_path, rootCwd) : ev.summary}
                   </span>
-                  <span className="shrink-0 text-[11px] opacity-75">
-                    {formatEventTime(ev.created_at)}
-                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="text-[11px] opacity-75">
+                      {formatEventTime(ev.created_at)}
+                    </span>
+                    {conflictEvents.length > 1 && (
+                      <IconButton
+                        size="xs"
+                        tooltip={t("board.resolveConflictAction")}
+                        aria-label={t("board.resolveConflictAction")}
+                        onClick={() => {
+                          if (!hostId || !workspaceId) return;
+                          void orbitActions.resolveWorkspaceConflict(hostId, workspaceId, {
+                            filePath: ev.file_path ?? null,
+                          });
+                        }}
+                      >
+                        <Check className="size-[12px]" />
+                      </IconButton>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

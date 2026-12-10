@@ -1364,7 +1364,6 @@ impl OrbitAppCore {
                 .unwrap_or_default();
 
             let mut host_inputs_owned: Vec<OwnedSidebarHostData> = Vec::new();
-            let conflict_cutoff_ms = (now_ms as i64).saturating_sub(15 * 60 * 1000);
 
             if let Some(ref hg) = hosts_guard {
                 let active_subagent_parents = collect_parents_with_running_subagents(hg);
@@ -1419,21 +1418,24 @@ impl OrbitAppCore {
                         .workspace_events
                         .iter()
                         .filter_map(|(ws_id, evs)| {
-                            let reset_seq = evs
-                                .iter()
-                                .filter(|ev| {
-                                    ev.kind == WorkspaceEventKind::BoardUpdated
-                                        && ev.summary.starts_with("Reset Shared Board")
-                                })
-                                .map(|ev| ev.seq)
-                                .max()
-                                .unwrap_or(0);
-                            let recent_conflict = evs.iter().any(|ev| {
-                                ev.kind == WorkspaceEventKind::ConflictWarning
-                                    && ev.seq > reset_seq
-                                    && ev.created_at.timestamp_millis() >= conflict_cutoff_ms
+                            let all_peers_idle = !state.agents.values().any(|a| {
+                                a.workspace_id == *ws_id
+                                    && a.archived_at.is_none()
+                                    && !a.background
+                                    && matches!(
+                                        a.status,
+                                        AgentStatus::Running { .. }
+                                            | AgentStatus::AutonomousWakeup { .. }
+                                            | AgentStatus::AwaitingPermission { .. }
+                                    )
                             });
-                            recent_conflict.then(|| ws_id.clone())
+                            let active = orbit_protocol::compute_active_workspace_conflicts(
+                                evs,
+                                0,
+                                Some(now_ms as i64),
+                                all_peers_idle,
+                            );
+                            (!active.is_empty()).then(|| ws_id.clone())
                         })
                         .collect();
 

@@ -1033,6 +1033,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_task_route_json(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_workspace_conflict(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resume_schedule(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rewind_agent(
@@ -1671,6 +1673,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_task_route_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,`explicitRole`: RustBuffer.ByValue,`workspaceCwd`: RustBuffer.ByValue,`parentProvider`: RustBuffer.ByValue,`parentModel`: RustBuffer.ByValue,`parentAccountSlotId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_workspace_conflict(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,`resolution`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resume_schedule(`ptr`: Long,`hostId`: RustBuffer.ByValue,`scheduleId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rewind_agent(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`toBeforeSeq`: Long,`restoreFiles`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -2572,6 +2576,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_task_route_json() and 0xFFFF) != 60901) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_workspace_conflict() and 0xFFFF) != 65419) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resume_schedule() and 0xFFFF) != 32926) {
@@ -4208,6 +4215,8 @@ public interface OrbitMobileCoreInterface {
     fun `resolvePermission`(`hostId`: kotlin.String, `agentId`: kotlin.String, `permissionRequestId`: kotlin.String, `decision`: kotlin.String)
     
     fun `resolveTaskRouteJson`(`hostId`: kotlin.String, `prompt`: kotlin.String, `explicitRole`: kotlin.String?, `workspaceCwd`: kotlin.String?, `parentProvider`: kotlin.String?, `parentModel`: kotlin.String?, `parentAccountSlotId`: kotlin.String?): kotlin.String
+    
+    fun `resolveWorkspaceConflict`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `filePath`: kotlin.String?, `resolution`: kotlin.String?)
     
     fun `resumeSchedule`(`hostId`: kotlin.String, `scheduleId`: kotlin.String)
     
@@ -6832,6 +6841,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     )
     }
+    
+
+    override fun `resolveWorkspaceConflict`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `filePath`: kotlin.String?, `resolution`: kotlin.String?)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_workspace_conflict(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`workspaceId`),
+        FfiConverterOptionalString.lower(`filePath`),
+        FfiConverterOptionalString.lower(`resolution`),_status)
+}
+    }
+    
     
 
     override fun `resumeSchedule`(`hostId`: kotlin.String, `scheduleId`: kotlin.String)
@@ -30415,6 +30440,7 @@ enum class FfiWorkspaceEventKind {
     PEER_MESSAGE,
     FILE_EDITED,
     CONFLICT_WARNING,
+    CONFLICT_RESOLVED,
     WORKSPACE_MERGED;
 
     

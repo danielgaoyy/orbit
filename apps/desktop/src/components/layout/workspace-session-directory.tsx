@@ -590,24 +590,49 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
         </div>
       </div>
 
-      {/* Conflict Alert Banner (only when workspace reports file conflicts) */}
+      {/* Conflict Alert Banner (only when workspace reports unresolved file conflicts) */}
       {model.hasConflict && model.latestConflictSummary && activePanel === "list" && (
         <ContextBanner
           variant="strip"
           tone="warning"
           icon={<AlertTriangle className="size-[13px] shrink-0" />}
           actions={
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={() => {
-                onClose();
-                orbitActions.openWorkspaceBoardTab(model.hostId, model.workspaceId, workspaceTitle);
-              }}
-            >
-              {t("peerStrip.notes")}
-            </Button>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  onClose();
+                  orbitActions.openWorkspaceBoardTab(model.hostId, model.workspaceId, workspaceTitle);
+                }}
+              >
+                {t("peerStrip.notes")}
+              </Button>
+              <SimpleTooltip
+                label={
+                  model.activeConflictCount > 1
+                    ? t("board.resolveAllConflicts")
+                    : t("board.resolveConflictAction")
+                }
+              >
+                <IconButton
+                  size="xs"
+                  aria-label={
+                    model.activeConflictCount > 1
+                      ? t("board.resolveAllConflicts")
+                      : t("board.resolveConflictAction")
+                  }
+                  onClick={() => {
+                    void orbitActions.resolveWorkspaceConflict(model.hostId, model.workspaceId, {
+                      filePath: model.activeConflictCount === 1 ? model.latestConflictFilePath : null,
+                    });
+                  }}
+                >
+                  <Check className="size-[13px] stroke-[2]" />
+                </IconButton>
+              </SimpleTooltip>
+            </div>
           }
         >
           <span className="truncate">{model.latestConflictSummary}</span>

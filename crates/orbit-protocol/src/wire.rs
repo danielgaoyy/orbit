@@ -1949,6 +1949,17 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updated_by: Option<String>,
     },
+    /// Resolve active Conflict Radar alert(s) in a workspace (single `file_path` or all when `None`).
+    ResolveWorkspaceConflict {
+        request_id: Uuid,
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_by: Option<String>,
+    },
     /// Explicitly reclaim/harvest a completed `Conversation` (triggered ONLY by user button or command):
     /// distills concise summary notes (optionally into the Workspace `BOARD.md`) and archives the thread.
     HarvestConversation {
@@ -3629,6 +3640,7 @@ impl WireMessage {
             | Self::WorkspaceEventRecorded { .. }
             | Self::UpdateWorkspaceGoal { .. }
             | Self::ResetWorkspaceBoard { .. }
+            | Self::ResolveWorkspaceConflict { .. }
             | Self::HarvestConversation { .. }
             | Self::MoveAgentToWorkspace { .. }
             | Self::MergeWorkspaces { .. }

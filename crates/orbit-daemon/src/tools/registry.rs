@@ -338,6 +338,7 @@ pub(super) fn resolve_composite_dispatch(name: &str, args: &Value) -> anyhow::Re
             "orbit_workspace" => {
                 "create" => "create_workspace", "list" => "list_workspaces", "rename" => "rename_workspace",
                 "update_goal" | "set_goal" => "update_workspace_goal", "reset_board" | "refresh_board" => "reset_workspace_board",
+                "resolve_conflict" | "clear_conflict" | "dismiss_conflict" => "resolve_workspace_conflict",
                 "archive" => "archive_workspace", "list_scripts" => "list_workspace_scripts",
                 "start_script" => "start_workspace_script", "stop_script" => "stop_workspace_script",
             },
@@ -753,13 +754,13 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "workspace_board",
-            "Read or update the Mission Workspace Shared Blackboard (`BOARD.md`). Supports per-section upsert (`section`) and optimistic locking (`expected_revision` CAS).",
+            "Read/update Mission Workspace `BOARD.md` (supports `section` upsert & `expected_revision` CAS).",
             req: [], strict: false, s: ["workspace_id"],
             x: {
                 "action": endef(&["read", "update"], "read"),
-                "content": sd("Markdown body when action=update."),
-                "section": sd("Optional `## Section` heading to upsert."),
-                "expected_revision": json!({ "type": "integer", "description": "Optional optimistic lock revision for CAS." }),
+                "content": sd("Markdown body for update."),
+                "section": sd("`## Section` heading to upsert."),
+                "expected_revision": json!({ "type": "integer", "description": "CAS lock revision." }),
             }
         ),
         tool_def!(
@@ -811,12 +812,12 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "orbit_workspace",
-            "Manage workspaces, whiteboard goals (`update_goal`, `reset_board`), and dev scripts.",
+            "Manage workspaces, goals (`update_goal`, `reset_board`), conflict resolution (`resolve_conflict`), and dev scripts.",
             req: ["action"], strict: false,
-            s: ["workspace_id", "source_cwd", "branch", "base_ref", "title", "goal", "keep_notes", "script_name", "host_id", "mesh_id"],
+            s: ["workspace_id", "source_cwd", "branch", "base_ref", "title", "goal", "keep_notes", "file_path", "resolution", "script_name", "host_id", "mesh_id"],
             b: ["include_archived"], i: ["pr_number"],
             x: {
-                "action": en(&["create", "list", "rename", "update_goal", "reset_board", "archive", "list_scripts", "start_script", "stop_script"]),
+                "action": en(&["create", "list", "rename", "update_goal", "reset_board", "resolve_conflict", "archive", "list_scripts", "start_script", "stop_script"]),
                 "isolation": en(&["local", "worktree"]), "worktree_mode": en(&["branch_off", "checkout_branch", "checkout_pr"]),
             }
         ),

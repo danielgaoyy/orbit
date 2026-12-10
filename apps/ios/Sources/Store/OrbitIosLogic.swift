@@ -6,18 +6,36 @@ import CoreGraphics
 // MARK: - Path & File Target Logic
 
 public enum OrbitPathLogic {
-    /// Normalizes path separators, collapses repeated slashes, and drops trailing slashes except for `/`.
+    /// Normalizes path separators (including Windows verbatim `\\?\` / `\\?\UNC\` prefixes),
+    /// collapses repeated slashes, and drops trailing slashes except for `/`.
     public static func normalizePath(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
-        var result = trimmed.replacingOccurrences(of: "\\", with: "/")
+        var stripped = trimmed
+        let uncPrefix = "\\\\?\\unc\\"
+        if stripped.count >= uncPrefix.count,
+           stripped.prefix(uncPrefix.count).lowercased() == uncPrefix {
+            stripped = "\\\\" + String(stripped.dropFirst(uncPrefix.count))
+        } else if stripped.hasPrefix("\\\\?\\") {
+            stripped = String(stripped.dropFirst(4))
+        }
+
+        let isUnc = stripped.hasPrefix("\\\\") || stripped.hasPrefix("//")
+        var result = stripped.replacingOccurrences(of: "\\", with: "/")
         // Preserve URL scheme slashes when normalizing file URLs elsewhere; here collapse repeated slashes.
         while result.contains("//") {
             result = result.replacingOccurrences(of: "//", with: "/")
         }
+        if isUnc, result.hasPrefix("/") {
+            result = "/" + result
+        }
         if result.count > 1, result.hasSuffix("/") {
-            result.removeLast()
+            let chars = Array(result)
+            let isDriveRoot = chars.count == 3 && chars[0].isLetter && chars[1] == ":" && chars[2] == "/"
+            if !isDriveRoot && result != "//" {
+                result.removeLast()
+            }
         }
         return result
     }
@@ -100,12 +118,23 @@ public enum OrbitPathLogic {
         let compactCwd = compactPath(normCwd)
 
         if !normCwd.isEmpty {
-            if normPath == normCwd || compactRaw == compactCwd {
+            let isWindowsPath: (String) -> Bool = { p in
+                let chars = Array(p)
+                return p.hasPrefix("//") || (chars.count >= 2 && chars[0].isLetter && chars[1] == ":")
+            }
+            let caseFold = isWindowsPath(normPath) && isWindowsPath(normCwd)
+            if normPath == normCwd
+                || compactRaw == compactCwd
+                || (caseFold && normPath.lowercased() == normCwd.lowercased()) {
                 return "."
             }
             for (candidatePath, candidateCwd) in [(normPath, normCwd), (compactRaw, compactCwd)] where !candidateCwd.isEmpty {
-                let prefix = candidateCwd == "/" ? "/" : candidateCwd + "/"
+                let prefix = candidateCwd == "/" ? "/" : (candidateCwd.hasSuffix("/") ? candidateCwd : candidateCwd + "/")
                 if candidatePath.hasPrefix(prefix) {
+                    let rel = String(candidatePath.dropFirst(prefix.count))
+                    return rel.isEmpty ? "." : rel
+                }
+                if caseFold, candidatePath.lowercased().hasPrefix(prefix.lowercased()) {
                     let rel = String(candidatePath.dropFirst(prefix.count))
                     return rel.isEmpty ? "." : rel
                 }
@@ -5956,5 +5985,128 @@ public enum OrbitNumericSafety {
     /// Returns a finite, non-negative `CGFloat` width/height, collapsing `NaN`, `±Inf`, or negatives to `0`.
     public static func finiteNonNegative(_ value: Double) -> Double {
         value.isFinite && value > 0 ? value : 0
+    }
+}
+
+// MARK: - Workspace Conflict Radar Resolution Logic
+
+/// Order-agnostic Single Source of Truth mirroring Rust `compute_active_workspace_conflicts`
+/// (`crates/orbit-protocol/src/orchestration.rs`).
+public enum OrbitWorkspaceConflictLogic {
+    /// Idle decay window (30 minutes) when every peer in the workspace is idle.
+    public static let idleDecayMs: Int64 = 30 * 60 * 1000
+
+    public enum EventKind: Equatable, Sendable {
+        case conflictWarning
+        case conflictResolved
+        case boardUpdated
+        case other
+    }
+
+    public struct EventInput: Equatable, Sendable {
+        public let index: Int
+        public let seq: UInt64
+        public let kind: EventKind
+        public let summary: String
+        public let filePath: String?
+        public let createdAtRfc3339: String
+
+        public init(
+            index: Int,
+            seq: UInt64,
+            kind: EventKind,
+            summary: String,
+            filePath: String?,
+            createdAtRfc3339: String
+        ) {
+            self.index = index
+            self.seq = seq
+            self.kind = kind
+            self.summary = summary
+            self.filePath = filePath
+            self.createdAtRfc3339 = createdAtRfc3339
+        }
+    }
+
+    public static func normalizeConflictFilePath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var norm = OrbitPathLogic.normalizePath(trimmed)
+        while norm.hasPrefix("./") {
+            norm = String(norm.dropFirst(2))
+        }
+        return norm
+    }
+
+    public static func conflictFilePathKey(_ raw: String, caseInsensitive: Bool = false) -> String {
+        let norm = normalizeConflictFilePath(raw)
+        guard !norm.isEmpty else { return "" }
+        let chars = Array(norm)
+        let isWindowsAbs = norm.hasPrefix("//") || (chars.count >= 2 && chars[0].isLetter && chars[1] == ":")
+        return (caseInsensitive || isWindowsAbs) ? norm.lowercased() : norm
+    }
+
+    /// Returns original input indices of active, unresolved conflicts sorted newest-first (`seq` descending).
+    public static func activeConflictIndices(
+        from inputs: [EventInput],
+        boardResetSeq: UInt64 = 0,
+        nowMs: Int64? = nil,
+        allPeersIdle: Bool = false
+    ) -> [Int] {
+        guard !inputs.isEmpty else { return [] }
+
+        var effectiveResetSeq = boardResetSeq
+        var globalResolvedSeq: UInt64 = 0
+        var resolvedByPath: [String: UInt64] = [:]
+
+        for ev in inputs {
+            if ev.kind == .boardUpdated,
+               ev.summary.hasPrefix("Reset Shared Board"),
+               ev.seq > effectiveResetSeq {
+                effectiveResetSeq = ev.seq
+            }
+        }
+
+        for ev in inputs {
+            guard ev.seq > effectiveResetSeq, ev.kind == .conflictResolved else { continue }
+            let pathKey = ev.filePath
+                .map { conflictFilePathKey($0) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+            if let key = pathKey {
+                if ev.seq > (resolvedByPath[key] ?? 0) {
+                    resolvedByPath[key] = ev.seq
+                }
+            } else if ev.seq > globalResolvedSeq {
+                globalResolvedSeq = ev.seq
+            }
+        }
+
+        let cutoffSeq = max(effectiveResetSeq, globalResolvedSeq)
+        let idleCutoffMs: Int64? = allPeersIdle ? nowMs.map { max(0, $0 - idleDecayMs) } : nil
+
+        var latestByKey: [String: EventInput] = [:]
+        for ev in inputs {
+            guard ev.kind == .conflictWarning, ev.seq > cutoffSeq else { continue }
+            if let minMs = idleCutoffMs,
+               let secs = OrbitDateLogic.parseRfc3339EpochSeconds(ev.createdAtRfc3339) {
+                let evMs = OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: secs)
+                if evMs < minMs { continue }
+            }
+            let pathKey = ev.filePath
+                .map { conflictFilePathKey($0) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+            if let key = pathKey, let resolvedSeq = resolvedByPath[key], resolvedSeq > ev.seq {
+                continue
+            }
+            let dedupKey = pathKey ?? "__seq_\(ev.seq)"
+            if let existing = latestByKey[dedupKey], existing.seq >= ev.seq {
+                continue
+            }
+            latestByKey[dedupKey] = ev
+        }
+
+        return latestByKey.values
+            .sorted { $0.seq > $1.seq }
+            .map(\.index)
     }
 }

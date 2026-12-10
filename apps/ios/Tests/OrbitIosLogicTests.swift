@@ -3138,6 +3138,57 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkEqual(OrbitNumericSafety.finiteNonNegative(-5), 0)
         try checkEqual(OrbitNumericSafety.finiteNonNegative(24.5), 24.5)
     }
+
+    func testWorkspaceConflictResolutionAndWindowsPathNormalization() throws {
+        try checkEqual(OrbitPathLogic.normalizePath("\\\\?\\C:\\Repo\\src\\lib.rs"), "C:/Repo/src/lib.rs")
+        try checkEqual(OrbitPathLogic.normalizePath("\\\\?\\UNC\\server\\share\\repo\\"), "//server/share/repo")
+        try checkEqual(
+            OrbitPathLogic.shortFileLabel("\\\\?\\C:\\Repo\\src\\lib.rs", rootCwd: "c:/repo"),
+            "src/lib.rs"
+        )
+        try checkEqual(
+            OrbitWorkspaceConflictLogic.conflictFilePathKey(".\\src\\main.rs"),
+            "src/main.rs"
+        )
+        try checkEqual(
+            OrbitWorkspaceConflictLogic.conflictFilePathKey("\\\\?\\C:\\Repo\\SRC\\Main.rs"),
+            "c:/repo/src/main.rs"
+        )
+
+        let t0 = "2026-12-10T10:00:00Z"
+        let tOld = "2026-12-10T09:00:00Z"
+        let nowMs = OrbitNumericSafety.clampedInt64Milliseconds(
+            fromSeconds: OrbitDateLogic.parseRfc3339EpochSeconds("2026-12-10T10:15:00Z")!
+        )
+
+        // Per-file resolution clears matching warning across Windows/POSIX path variants while leaving others active
+        let events: [OrbitWorkspaceConflictLogic.EventInput] = [
+            .init(index: 0, seq: 1, kind: .conflictWarning, summary: "Conflict A", filePath: "src\\a.rs", createdAtRfc3339: t0),
+            .init(index: 1, seq: 2, kind: .conflictWarning, summary: "Conflict B", filePath: "src/b.rs", createdAtRfc3339: t0),
+            .init(index: 2, seq: 3, kind: .conflictResolved, summary: "Resolved A", filePath: "./src/a.rs", createdAtRfc3339: t0),
+        ]
+        try checkEqual(OrbitWorkspaceConflictLogic.activeConflictIndices(from: events, nowMs: nowMs, allPeersIdle: false), [1])
+
+        // Re-warning after resolution surfaces again
+        let rewarn = events + [
+            .init(index: 3, seq: 4, kind: .conflictWarning, summary: "Conflict A again", filePath: "src/a.rs", createdAtRfc3339: t0)
+        ]
+        try checkEqual(OrbitWorkspaceConflictLogic.activeConflictIndices(from: rewarn, nowMs: nowMs, allPeersIdle: false), [3, 1])
+
+        // Global resolution clears all prior warnings (order-agnostic)
+        let globalResolved: [OrbitWorkspaceConflictLogic.EventInput] = [
+            .init(index: 0, seq: 5, kind: .conflictResolved, summary: "All clear", filePath: nil, createdAtRfc3339: t0),
+            .init(index: 1, seq: 2, kind: .conflictWarning, summary: "Conflict B", filePath: "src/b.rs", createdAtRfc3339: t0),
+        ]
+        try checkEqual(OrbitWorkspaceConflictLogic.activeConflictIndices(from: globalResolved, nowMs: nowMs, allPeersIdle: false), [])
+
+        // Idle decay (> 30m) clears old conflicts only when all peers are idle
+        let stale: [OrbitWorkspaceConflictLogic.EventInput] = [
+            .init(index: 0, seq: 1, kind: .conflictWarning, summary: "Old conflict", filePath: "src/old.rs", createdAtRfc3339: tOld)
+        ]
+        try checkEqual(OrbitWorkspaceConflictLogic.activeConflictIndices(from: stale, nowMs: nowMs, allPeersIdle: false), [0])
+        try checkEqual(OrbitWorkspaceConflictLogic.activeConflictIndices(from: stale, nowMs: nowMs, allPeersIdle: true), [])
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -3239,6 +3290,7 @@ enum OrbitLogicCliMain {
             ("testStageActivityWaveSummarizationMatchesDesktop", suite.testStageActivityWaveSummarizationMatchesDesktop),
             ("testStageActivityWaveTimerMergingAndSubagentDeduplication", suite.testStageActivityWaveTimerMergingAndSubagentDeduplication),
             ("testNumericSafetyClampsNonFiniteAndOverflowWithoutTrapping", suite.testNumericSafetyClampsNonFiniteAndOverflowWithoutTrapping),
+            ("testWorkspaceConflictResolutionAndWindowsPathNormalization", suite.testWorkspaceConflictResolutionAndWindowsPathNormalization),
         ]
 
         var passed = 0

@@ -303,6 +303,55 @@ impl OrbitAppCore {
         });
     }
 
+    pub fn resolve_workspace_conflict(
+        self: &Arc<Self>,
+        host_id: &str,
+        workspace_id: &str,
+        file_path: Option<String>,
+        resolution: Option<String>,
+    ) {
+        self.dispatch_wire_queued(
+            host_id,
+            WireMessage::ResolveWorkspaceConflict {
+                request_id: Uuid::new_v4(),
+                workspace_id: workspace_id.to_string(),
+                file_path,
+                resolution,
+                resolved_by: Some("human".to_string()),
+            },
+        );
+    }
+
+    pub async fn resolve_workspace_conflict_confirmed(
+        &self,
+        host_id: &str,
+        workspace_id: &str,
+        file_path: Option<String>,
+        resolution: Option<String>,
+    ) -> Result<(), String> {
+        let ws_id = workspace_id.trim();
+        if ws_id.is_empty() {
+            return Err("resolve_workspace_conflict requires a non-empty workspace_id".into());
+        }
+        host_rpc_ack!(
+            self,
+            host_id,
+            20,
+            "resolve_workspace_conflict",
+            |request_id| {
+                WireMessage::ResolveWorkspaceConflict {
+                    request_id,
+                    workspace_id: ws_id.to_string(),
+                    file_path: file_path.clone(),
+                    resolution: resolution.clone(),
+                    resolved_by: Some("human".to_string()),
+                }
+            }
+        )?;
+        self.emit_fleet_and_host_changed(host_id);
+        Ok(())
+    }
+
     pub fn move_agent_to_workspace(
         self: &Arc<Self>,
         host_id: &str,

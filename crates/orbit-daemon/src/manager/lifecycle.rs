@@ -4208,6 +4208,7 @@ impl AgentOrchestrator {
             if let Some(updated) = updated_opt {
                 let wt_branch = updated.labels.get("orbit.worktree_branch").cloned();
                 let wt_cwd = updated.cwd.clone();
+                let archived_ws_id = updated.workspace_id.clone();
                 let _ = self
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(updated));
@@ -4222,6 +4223,11 @@ impl AgentOrchestrator {
                     self.reconcile_worktree_pool_after_archive(Path::new(&src))
                         .await;
                 }
+                self.auto_resolve_stale_workspace_conflicts(
+                    &archived_ws_id,
+                    "Conflicting peer archived",
+                )
+                .await;
             }
             Ok(())
         })
@@ -4299,6 +4305,8 @@ impl AgentOrchestrator {
             if let Some(ref pid) = parent_id {
                 self.notify_ancestors_async_dependency_settled(pid).await;
             }
+            self.auto_resolve_stale_workspace_conflicts(&ws_id, "Conflicting peer closed")
+                .await;
         }
         Ok(())
     }

@@ -11118,6 +11118,39 @@ export class OrbitHarmonyStore {
     }
   }
 
+  public resolveWorkspaceConflict(
+    workspaceId: string,
+    filePath?: string | null,
+    resolution?: string | null,
+    hostId?: string | null
+  ): void {
+    const resolvedHost = (hostId !== undefined && hostId !== null && hostId.trim().length > 0)
+      ? hostId.trim()
+      : this.selectedHostId;
+    const cleanWsId = workspaceId.trim();
+    if (this.bridge === null || resolvedHost.length === 0 || cleanWsId.length === 0) {
+      return;
+    }
+    const cleanFile = filePath !== undefined && filePath !== null && filePath.trim().length > 0
+      ? filePath.trim()
+      : null;
+    const cleanRes = resolution !== undefined && resolution !== null && resolution.trim().length > 0
+      ? resolution.trim()
+      : null;
+    try {
+      this.bridge.resolveWorkspaceConflict(resolvedHost, cleanWsId, cleanFile, cleanRes);
+      this.bridge.fetchWorkspaceEvents(resolvedHost, cleanWsId, 60);
+      this.showToastResource($r('app.string.board_conflict_resolved_toast'), false);
+      this.triggerHapticPreset('selection');
+      if (resolvedHost === this.selectedHostId && cleanWsId === this.activeWorkspaceId()) {
+        this.refreshWorkspaceBoard();
+      }
+      this.panelDataRevision += 1;
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'resolveWorkspaceConflict failed', err as Object);
+    }
+  }
+
   public spawnWorkspacePeer(handle: string, prompt: string, provider: string): boolean {
     const wsId = this.activeWorkspaceId();
     const cleanPrompt = prompt.trim();

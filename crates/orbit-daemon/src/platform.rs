@@ -97,6 +97,73 @@ pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
     Ok(strip_windows_verbatim_prefix(&canon))
 }
 
+/// Normalize a checkout / workspace directory path into a comparison key that treats
+/// Windows `\\?\` verbatim prefixes, `/` vs `\`, trailing slashes, and Windows drive/path
+/// case variations as equivalent while preserving POSIX case sensitivity.
+pub fn normalize_workspace_cwd_key(raw: &str) -> String {
+    let norm = orbit_protocol::normalize_conflict_file_path(raw);
+    orbit_protocol::conflict_file_path_key(&norm, cfg!(windows))
+}
+
+/// Return `true` when two workspace/agent CWD paths refer to the same checkout directory
+/// across POSIX and Windows path representations.
+pub fn workspace_cwds_equivalent(a: &str, b: &str) -> bool {
+    let ka = normalize_workspace_cwd_key(a);
+    let kb = normalize_workspace_cwd_key(b);
+    !ka.is_empty() && ka == kb
+}
+
+/// Normalize an edited file path relative to `agent_cwd` for Conflict Radar & workspace events.
+/// Handles Windows `\\?\` verbatim prefixes, `\` separators, `.\` relative prefixes, UNC paths,
+/// and Windows case-insensitive drive/path prefix stripping.
+pub fn normalize_workspace_file_path(raw_path: &str, agent_cwd: &str) -> String {
+    let norm_file = orbit_protocol::normalize_conflict_file_path(raw_path);
+    if norm_file.is_empty() {
+        return String::new();
+    }
+    let norm_cwd = orbit_protocol::normalize_conflict_file_path(agent_cwd);
+    if norm_cwd.is_empty() {
+        return norm_file;
+    }
+
+    let is_windows_path = cfg!(windows)
+        || norm_cwd.starts_with("//")
+        || (norm_cwd.len() >= 2
+            && norm_cwd.as_bytes()[0].is_ascii_alphabetic()
+            && norm_cwd.as_bytes()[1] == b':');
+    let cwd_trimmed = norm_cwd.trim_end_matches('/');
+
+    let relative_opt = if is_windows_path {
+        let file_lower = norm_file.to_ascii_lowercase();
+        let cwd_lower = cwd_trimmed.to_ascii_lowercase();
+        if file_lower.starts_with(&cwd_lower) {
+            let rest = &norm_file[cwd_trimmed.len()..];
+            if let Some(after_slash) = rest.strip_prefix('/') {
+                Some(after_slash)
+            } else if rest.is_empty() {
+                Some("")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if let Some(rest) = norm_file.strip_prefix(cwd_trimmed) {
+        if let Some(after_slash) = rest.strip_prefix('/') {
+            Some(after_slash)
+        } else if rest.is_empty() {
+            Some("")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let candidate = relative_opt.unwrap_or(norm_file.as_str());
+    orbit_protocol::normalize_conflict_file_path(candidate)
+}
+
 /// Async counterpart of [`canonicalize_clean`].
 pub async fn canonicalize_clean_async(path: &Path) -> std::io::Result<PathBuf> {
     let canon = tokio::fs::canonicalize(path).await?;
@@ -734,6 +801,37 @@ mod tests {
         assert!(
             canary_alive_after_sync,
             "canary {canary_pid} must survive terminate_process_tree_sync"
+        );
+    }
+
+    #[test]
+    fn windows_workspace_path_normalization_and_equivalence() {
+        assert_eq!(
+            normalize_workspace_cwd_key(r"\\?\C:\Users\Dev\Orbit\"),
+            "c:/users/dev/orbit"
+        );
+        assert_eq!(
+            normalize_workspace_cwd_key(r"c:/users/dev/orbit"),
+            "c:/users/dev/orbit"
+        );
+        assert!(workspace_cwds_equivalent(
+            r"\\?\C:\Users\Dev\Orbit\",
+            r"c:\users\dev\orbit"
+        ));
+        assert!(workspace_cwds_equivalent(
+            r"\\?\UNC\server\share\repo\",
+            r"//SERVER/Share/repo"
+        ));
+        assert_eq!(
+            normalize_workspace_file_path(
+                r"\\?\C:\Users\Dev\Orbit\src\main.rs",
+                r"c:/users/dev/orbit"
+            ),
+            "src/main.rs"
+        );
+        assert_eq!(
+            normalize_workspace_file_path(r".\src\lib.rs", r"C:\Users\Dev\Orbit"),
+            "src/lib.rs"
         );
     }
 }

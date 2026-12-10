@@ -1610,6 +1610,7 @@ enum OrbitStageRowBuilder {
                 }
                 return lastTurnKey
             }()
+            let isLastTurn = (turn.key == lastTurnKey)
             let isTurnActive = isLatestTurnActive && (turn.key == resolvedActiveTurnKey)
             let isFirstTurn = (turn.key == firstTurnKey)
             let isFirstStepBearingTurn = (turn.key == firstStepBearingTurnKey)

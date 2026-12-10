@@ -99,12 +99,20 @@ describe("P0-3: ConfirmDialog destructive default focus & migrations", () => {
       resolve(DESKTOP_SRC, "components/sidebar/sidebar-menus.tsx"),
       "utf8",
     );
+    const fleetSidebarSrc = readFileSync(
+      resolve(DESKTOP_SRC, "components/sidebar/fleet-sidebar.tsx"),
+      "utf8",
+    );
+    const wasmBackendSrc = readFileSync(
+      resolve(DESKTOP_SRC, "lib/wasm-web-backend.ts"),
+      "utf8",
+    );
     const archivedSectionSrc = readFileSync(
       resolve(DESKTOP_SRC, "components/settings/archived-section.tsx"),
       "utf8",
     );
 
-    // DeleteConversationDialog, DeleteProjectDialog, and SharedWorkspaceMenu all use ConfirmDialog tone="danger"
+    // DeleteConversationDialog, DeleteProjectDialog, and WorkspaceConfirmDialog all use ConfirmDialog tone="danger"
     const confirmMatches = sidebarMenusSrc.match(/<ConfirmDialog\b[\s\S]*?tone="danger"/g) ?? [];
     assert.ok(
       confirmMatches.length >= 3,
@@ -114,6 +122,25 @@ describe("P0-3: ConfirmDialog destructive default focus & migrations", () => {
     assert.match(sidebarMenusSrc, /kind:\s*"archive_all"/);
     assert.match(sidebarMenusSrc, /kind:\s*"merge"/);
     assert.match(sidebarMenusSrc, /kind:\s*"delete"/);
+
+    // Regression: WorkspaceConfirmDialog must be lifted out of lazy-mounted SharedWorkspaceMenu so
+    // closing wsMenu on item selection never unmounts ConfirmDialog before confirmation completes.
+    const sharedWsMenuStart = sidebarMenusSrc.indexOf("export function SharedWorkspaceMenu(");
+    assert.ok(sharedWsMenuStart > 0, "Expected SharedWorkspaceMenu export in sidebar-menus.tsx");
+    const sharedWsMenuSrc = sidebarMenusSrc.slice(sharedWsMenuStart);
+    assert.doesNotMatch(
+      sharedWsMenuSrc,
+      /<ConfirmDialog\b/,
+      "SharedWorkspaceMenu must delegate confirmations to sibling WorkspaceConfirmDialog instead of owning ConfirmDialog locally",
+    );
+    assert.match(sharedWsMenuSrc, /onRequestConfirm\(/);
+    assert.match(fleetSidebarSrc, /LazyWorkspaceConfirmDialog/);
+    assert.match(fleetSidebarSrc, /workspaceConfirmTarget\s*&&\s*\(\s*<LazyWorkspaceConfirmDialog\b/);
+    assert.match(fleetSidebarSrc, /onRequestConfirm=\{setWorkspaceConfirmTarget\}/);
+
+    // Web PWA parity: archive_workspace_v2 maps to wire op archive_workspace.
+    assert.match(wasmBackendSrc, /case "archive_workspace_v2":/);
+    assert.match(wasmBackendSrc, /cmd === "archive_workspace_v2"\s*\?\s*"archive_workspace"/);
 
     // ArchivedSection Empty Archive uses ConfirmDialog tone="danger" without autoFocus on destructive button
     assert.match(archivedSectionSrc, /<ConfirmDialog\b[\s\S]*?tone="danger"/);

@@ -1054,7 +1054,11 @@ export class WasmWebBackend implements OrbitTransportBackend {
       case "enqueue_prompt":
       case "remove_queued_prompt":
       case "flush_queued_prompt_now":
-      case "reorder_queued_prompts": {
+      case "reorder_queued_prompts":
+      case "archive_workspace_v2":
+      case "unarchive_workspace":
+      case "rename_workspace":
+      case "merge_workspaces": {
         const fields: Args = {};
         for (const [key, value] of Object.entries(a)) {
           if (key !== "hostId" && value != null)
@@ -1071,7 +1075,9 @@ export class WasmWebBackend implements OrbitTransportBackend {
         const wireOp =
           cmd === "interrupt_agent" || cmd === "interrupt_agent_and_continue"
             ? "interrupt_turn"
-            : cmd;
+            : cmd === "archive_workspace_v2"
+              ? "archive_workspace"
+              : cmd;
         const reply = await this.rpc(h, wireOp, fields);
         if (cmd === "create_agent") return reply.agent?.agent_id;
         if (cmd === "enqueue_prompt") return fields.queue_id;

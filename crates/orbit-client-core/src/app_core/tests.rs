@@ -25382,3 +25382,199 @@ fn open_with_master_key_and_mobile_rpc_succeed_on_512k_ios_stack() {
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
+
+#[test]
+fn archive_workspace_confirmed_updates_local_workspace_and_agent_cache_immediately_on_ack() {
+    use crate::OutboundPayload;
+    use crate::sidebar::{SidebarProjectSort, SidebarThreadFilter};
+    use orbit_protocol::WorkspaceSetupStatus;
+
+    const HOST: &str = "ws-archive-ack-host";
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let (session, mut out) = HostSessionHandle::new_test_channel();
+    let now = Utc::now();
+
+    let make_ws = |id: &str, title: &str| WorkspaceSummary {
+        workspace_id: id.into(),
+        title: title.into(),
+        cwd: "/repo".into(),
+        git_branch: Some("main".into()),
+        is_worktree: false,
+        source_cwd: Some("/repo".into()),
+        base_ref: None,
+        parent_workspace_id: None,
+        archived_at: None,
+        background: false,
+        setup_status: WorkspaceSetupStatus::default(),
+        mission_goal: None,
+        project_root: Some("/repo".into()),
+        board_revision: 0,
+        title_locked: true,
+        auto_clustered: false,
+        is_curated: true,
+        updated_at: now,
+    };
+    let make_agent = |id: &str, ws_id: &str| AgentSummary {
+        agent_id: id.into(),
+        workspace_id: ws_id.into(),
+        cwd: "/repo".into(),
+        title: format!("Agent {id}"),
+        provider: ProviderKind::Codex,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::Default,
+        status: AgentStatus::Idle,
+        parent_agent_id: None,
+        parent_host_id: None,
+        latest_seq: 1,
+        timeline_epoch: 1,
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+        background: false,
+        auto_archive: false,
+        profile_id: None,
+        labels: HashMap::new(),
+        attention: AttentionState::None,
+        last_activity_at: Some(now),
+        last_human_prompt_at: Some(now),
+        read_seq: 1,
+        is_pinned: false,
+        pinned_order: 0,
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: None,
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        acp_agent_id: None,
+        has_pending_async_work: false,
+        waiting_on: None,
+        foreground_started_at_ms: None,
+        queued_prompts: Vec::new(),
+    };
+
+    let mut state = HostMemoryState::new(SavedHostProfile {
+        host_id: HOST.into(),
+        hostname: HOST.into(),
+        custom_name: None,
+        ssh_alias: None,
+        route_mode: HostRouteMode::Auto,
+        remote_daemon_port: 6868,
+        custom_direct_endpoint: None,
+        daemon_pubkey_b64: "test-key".into(),
+        direct_endpoints: vec![],
+        relay_url: None,
+        pairing_secret: "paired".into(),
+        pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
+        state: HostConnectionState::OnlineDirect,
+    });
+    state.session = Some(session.clone());
+    state.workspaces = vec![
+        make_ws("ws_archive_all", "Archive All Group"),
+        make_ws("ws_disband", "Disband Group"),
+    ];
+    state
+        .agents
+        .insert("ag_1".into(), make_agent("ag_1", "ws_archive_all"));
+    state
+        .agents
+        .insert("ag_2".into(), make_agent("ag_2", "ws_disband"));
+    core.hosts
+        .write()
+        .expect("hosts")
+        .insert(HOST.into(), state);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        // 1. Archive all (`keep_agents_unclassified = false`): reply with ONLY Ack (no WorkspaceUpdated yet).
+        let daemon_all = async {
+            let OutboundPayload::Wire(WireMessage::ArchiveWorkspace {
+                request_id,
+                workspace_id,
+                keep_agents_unclassified,
+            }) = out.recv().await.expect("archive_all request")
+            else {
+                panic!("expected ArchiveWorkspace wire message");
+            };
+            assert_eq!(workspace_id, "ws_archive_all");
+            assert!(!keep_agents_unclassified);
+            session.inject_test_wire(WireMessage::Ack { request_id });
+        };
+        let (res_all, _) = tokio::join!(
+            core.archive_workspace_confirmed(HOST, "ws_archive_all", false),
+            daemon_all
+        );
+        res_all.expect("archive_workspace_confirmed(false) must succeed");
+
+        let sb_after_all = core.fleet_sidebar(
+            SidebarProjectSort::Recent,
+            SidebarThreadFilter::All,
+            "",
+            Some(HOST),
+            None,
+            None,
+        );
+        assert!(
+            !sb_after_all
+                .projects
+                .iter()
+                .any(|p| p.workspaces.iter().any(|w| w.workspace_id == "ws_archive_all")),
+            "archived curated workspace must vanish from sidebar immediately on Ack"
+        );
+        assert!(
+            !sb_after_all
+                .projects
+                .iter()
+                .any(|p| p.conversations.iter().any(|c| c.agent.agent_id == "ag_1")),
+            "agents in archived workspace must vanish immediately when keep_agents_unclassified=false"
+        );
+
+        // 2. Disband (`keep_agents_unclassified = true`): workspace disappears while agent moves to unclassified.
+        let daemon_disband = async {
+            let OutboundPayload::Wire(WireMessage::ArchiveWorkspace {
+                request_id,
+                workspace_id,
+                keep_agents_unclassified,
+            }) = out.recv().await.expect("disband request")
+            else {
+                panic!("expected ArchiveWorkspace wire message");
+            };
+            assert_eq!(workspace_id, "ws_disband");
+            assert!(keep_agents_unclassified);
+            session.inject_test_wire(WireMessage::Ack { request_id });
+        };
+        let (res_disband, _) = tokio::join!(
+            core.archive_workspace_confirmed(HOST, "ws_disband", true),
+            daemon_disband
+        );
+        res_disband.expect("archive_workspace_confirmed(true) must succeed");
+
+        let sb_after_disband = core.fleet_sidebar(
+            SidebarProjectSort::Recent,
+            SidebarThreadFilter::All,
+            "",
+            Some(HOST),
+            None,
+            None,
+        );
+        assert!(
+            !sb_after_disband
+                .projects
+                .iter()
+                .any(|p| p.workspaces.iter().any(|w| w.workspace_id == "ws_disband")),
+            "disbanded curated workspace must vanish from sidebar immediately on Ack"
+        );
+        assert!(
+            sb_after_disband.projects.iter().any(|p| p
+                .unclassified_conversations
+                .iter()
+                .any(|c| c.agent.agent_id == "ag_2")),
+            "agent in disbanded workspace must remain visible in unclassified conversations"
+        );
+    });
+}

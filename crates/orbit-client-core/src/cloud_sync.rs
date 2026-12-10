@@ -1599,7 +1599,7 @@ pub enum DevicePollOutcome {
 
 #[derive(Debug, Clone)]
 pub struct GitHubCloudClient {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     web_base: String,
     api_base: String,
 }
@@ -1620,12 +1620,25 @@ impl GitHubCloudClient {
             .timeout(Duration::from_secs(25))
             .user_agent(USER_AGENT)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .or_else(|_| {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(25))
+                    .user_agent(USER_AGENT)
+                    .build()
+            })
+            .map_err(|e| format!("failed to initialize HTTP client: {e}"));
         Self {
             http,
             web_base: web_base.into().trim_end_matches('/').to_string(),
             api_base: api_base.into().trim_end_matches('/').to_string(),
         }
+    }
+
+    fn http_client(&self) -> Result<&reqwest::Client, CloudSyncError> {
+        self.http
+            .as_ref()
+            .map_err(|e| CloudSyncError::Http(e.clone()))
     }
 
     /// Initiate GitHub OAuth 2.0 Device Authorization Grant (`scope=gist`).
@@ -1639,7 +1652,7 @@ impl GitHubCloudClient {
         }
         let url = format!("{}/login/device/code", self.web_base);
         let resp = self
-            .http
+            .http_client()?
             .post(&url)
             .header("Accept", "application/json")
             .form(&[("client_id", cid), ("scope", "gist")])
@@ -1705,7 +1718,7 @@ impl GitHubCloudClient {
         }
         let url = format!("{}/login/oauth/access_token", self.web_base);
         let resp = self
-            .http
+            .http_client()?
             .post(&url)
             .header("Accept", "application/json")
             .form(&[
@@ -1763,7 +1776,7 @@ impl GitHubCloudClient {
         }
         let url = format!("{}/user", self.api_base);
         let resp = self
-            .http
+            .http_client()?
             .get(&url)
             .header("Authorization", format!("Bearer {trimmed}"))
             .header("Accept", "application/vnd.github+json")
@@ -1858,7 +1871,7 @@ impl GitHubCloudClient {
         for page in 1..=5u32 {
             let url = format!("{}/gists?per_page=100&page={page}", self.api_base);
             let resp = self
-                .http
+                .http_client()?
                 .get(&url)
                 .header("Authorization", format!("Bearer {}", token.trim()))
                 .header("Accept", "application/vnd.github+json")
@@ -1917,7 +1930,7 @@ impl GitHubCloudClient {
     ) -> Result<Option<RemoteAutoUnlockKey>, CloudSyncError> {
         let url = format!("{}/gists/{}", self.api_base, gist_id.trim());
         let resp = self
-            .http
+            .http_client()?
             .get(&url)
             .header("Authorization", format!("Bearer {}", token.trim()))
             .header("Accept", "application/vnd.github+json")
@@ -1964,7 +1977,7 @@ impl GitHubCloudClient {
                     CloudSyncError::InvalidVault("truncated key gist missing raw_url".into())
                 })?;
             let raw_resp = self
-                .http
+                .http_client()?
                 .get(raw_url)
                 .header("Authorization", format!("Bearer {}", token.trim()))
                 .send()
@@ -2020,7 +2033,7 @@ impl GitHubCloudClient {
         for page in 1..=5u32 {
             let url = format!("{}/gists?per_page=100&page={page}", self.api_base);
             let resp = self
-                .http
+                .http_client()?
                 .get(&url)
                 .header("Authorization", format!("Bearer {}", token.trim()))
                 .header("Accept", "application/vnd.github+json")
@@ -2100,7 +2113,7 @@ impl GitHubCloudClient {
     ) -> Result<GistConditionalFetch, CloudSyncError> {
         let url = format!("{}/gists/{}", self.api_base, gist_id.trim());
         let mut req = self
-            .http
+            .http_client()?
             .get(&url)
             .header("Authorization", format!("Bearer {}", token.trim()))
             .header("Accept", "application/vnd.github+json")
@@ -2164,7 +2177,7 @@ impl GitHubCloudClient {
                     CloudSyncError::InvalidVault("truncated gist missing raw_url".into())
                 })?;
             let raw_resp = self
-                .http
+                .http_client()?
                 .get(raw_url)
                 .header("Authorization", format!("Bearer {}", token.trim()))
                 .send()
@@ -2218,7 +2231,7 @@ impl GitHubCloudClient {
                     }
                 });
                 let r = self
-                    .http
+                    .http_client()?
                     .patch(&url)
                     .header("Authorization", format!("Bearer {}", token.trim()))
                     .header("Accept", "application/vnd.github+json")
@@ -2240,7 +2253,7 @@ impl GitHubCloudClient {
                     }
                 });
                 let r = self
-                    .http
+                    .http_client()?
                     .post(&url)
                     .header("Authorization", format!("Bearer {}", token.trim()))
                     .header("Accept", "application/vnd.github+json")
@@ -2335,7 +2348,7 @@ impl GitHubCloudClient {
                 }
             });
             let r = self
-                .http
+                .http_client()?
                 .patch(&url)
                 .header("Authorization", format!("Bearer {}", token.trim()))
                 .header("Accept", "application/vnd.github+json")
@@ -2357,7 +2370,7 @@ impl GitHubCloudClient {
                 }
             });
             let r = self
-                .http
+                .http_client()?
                 .post(&url)
                 .header("Authorization", format!("Bearer {}", token.trim()))
                 .header("Accept", "application/vnd.github+json")
@@ -2403,7 +2416,7 @@ impl GitHubCloudClient {
         }
         let url = format!("{}/gists/{gid}", self.api_base);
         let resp = self
-            .http
+            .http_client()?
             .delete(&url)
             .header("Authorization", format!("Bearer {}", token.trim()))
             .header("Accept", "application/vnd.github+json")

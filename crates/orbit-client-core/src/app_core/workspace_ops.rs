@@ -930,21 +930,21 @@ impl OrbitAppCore {
 
     define_blocking_rpcs! {
         pub fn list_artifacts_blocking(self: &Arc<Self>, host_id: &str, workspace_id: Option<String>, agent_id: Option<String>) -> Vec<ArtifactSummary> =>
-            self.runtime.block_on(self.list_artifacts_async(host_id, workspace_id, agent_id));
+            self.run_mobile_rpc(self.list_artifacts_async(host_id, workspace_id, agent_id));
         pub fn get_artifact_blocking(self: &Arc<Self>, host_id: &str, artifact_id: &str, version: Option<u32>) -> ArtifactDetail =>
-            self.runtime.block_on(self.get_artifact_async(host_id, artifact_id, version));
+            self.run_mobile_rpc(self.get_artifact_async(host_id, artifact_id, version));
         pub fn upsert_artifact_blocking(self: &Arc<Self>, req: UpsertArtifactRequest) -> ArtifactSummary =>
-            self.runtime.block_on(self.upsert_artifact_async(req));
+            self.run_mobile_rpc(self.upsert_artifact_async(req));
         pub fn delete_artifact_blocking(self: &Arc<Self>, host_id: &str, artifact_id: &str) -> String =>
-            self.runtime.block_on(self.delete_artifact_async(host_id, artifact_id));
+            self.run_mobile_rpc(self.delete_artifact_async(host_id, artifact_id));
         pub fn upsert_custom_acp_agent_blocking(self: &Arc<Self>, host_id: &str, spec: AcpAgentSpec) -> Vec<AcpAgentAvailability> =>
-            self.runtime.block_on(self.upsert_custom_acp_agent_async(host_id, spec));
+            self.run_mobile_rpc(self.upsert_custom_acp_agent_async(host_id, spec));
         pub fn delete_custom_acp_agent_blocking(self: &Arc<Self>, host_id: &str, agent_id: &str) -> Vec<AcpAgentAvailability> =>
-            self.runtime.block_on(self.delete_custom_acp_agent_async(host_id, agent_id));
+            self.run_mobile_rpc(self.delete_custom_acp_agent_async(host_id, agent_id));
         pub fn refresh_acp_registry_blocking(self: &Arc<Self>, host_id: &str, registry_url: Option<String>) -> crate::contract::AcpRegistryRefreshView =>
-            self.runtime.block_on(self.refresh_acp_registry_async(host_id, registry_url));
+            self.run_mobile_rpc(self.refresh_acp_registry_async(host_id, registry_url));
         pub fn test_acp_agent_blocking(self: &Arc<Self>, host_id: &str, agent_id: &str, cwd: Option<String>) -> AcpProbeResult =>
-            self.runtime.block_on(self.test_acp_agent_async(host_id, agent_id, cwd));
+            self.run_mobile_rpc(self.test_acp_agent_async(host_id, agent_id, cwd));
     }
 
     // --- Universal ACP Agent Registry & Live Probing ---
@@ -1750,7 +1750,7 @@ impl OrbitAppCore {
                 is_tunneled: true,
             };
 
-            let runtime_handle = core.runtime.handle().clone();
+            let runtime_handle = core.runtime.clone();
             if let Ok(mut guard) = core.hosts.write() {
                 if let Some(h) = guard.get_mut(&host_id_owned)
                     && h.session_gen == session_gen
@@ -1885,10 +1885,10 @@ impl OrbitAppCore {
         pub fn delete_workspace_entry_blocking(self: &Arc<Self>, req: DeleteWorkspaceEntryRequest) -> WorkspaceEntryMutationResultView =>
             self.run_mobile_rpc(self.delete_workspace_entry_on_host(req));
         pub fn list_instruction_files_blocking(self: &Arc<Self>, req: ListInstructionFilesRequest) -> InstructionFilesSnapshotView =>
-            self.runtime.block_on(self.list_instruction_files_on_host(req));
+            self.run_mobile_rpc(self.list_instruction_files_on_host(req));
         pub fn read_instruction_file_blocking(self: &Arc<Self>, req: ReadInstructionFileRequest) -> InstructionFileContentView =>
-            self.runtime.block_on(self.read_instruction_file_on_host(req));
+            self.run_mobile_rpc(self.read_instruction_file_on_host(req));
         pub fn save_instruction_file_blocking(self: &Arc<Self>, req: SaveInstructionFileRequest) -> InstructionFileSavedView =>
-            self.runtime.block_on(self.save_instruction_file_on_host(req));
+            self.run_mobile_rpc(self.save_instruction_file_on_host(req));
     }
 }

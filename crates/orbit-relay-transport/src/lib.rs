@@ -1458,11 +1458,12 @@ fn percent_decode_fp(raw: &str) -> Result<String, RelayTransportError> {
 fn normalize_sha256_fp(raw: &str) -> Result<String, RelayTransportError> {
     let decoded = percent_decode_fp(raw.trim())?;
     let trimmed = decoded.trim();
-    let without_prefix = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("SHA256:") {
-        &trimmed[7..]
-    } else {
-        trimmed
-    };
+    let without_prefix =
+        if trimmed.is_char_boundary(7) && trimmed[..7].eq_ignore_ascii_case("SHA256:") {
+            &trimmed[7..]
+        } else {
+            trimmed
+        };
     let bytes = decode_32_bytes_flexible(without_prefix)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
@@ -2342,5 +2343,12 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<SshRelaySession>();
         assert_send_sync::<RelayConnector>();
+    }
+
+    #[test]
+    fn normalize_sha256_fp_rejects_multibyte_utf8_without_panicking() {
+        assert!(normalize_sha256_fp("测试指纹fp").is_err());
+        assert!(normalize_sha256_fp("a测试123456").is_err());
+        assert!(normalize_sha256_fp("SHA256:测试").is_err());
     }
 }

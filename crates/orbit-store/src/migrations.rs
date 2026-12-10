@@ -180,6 +180,10 @@ impl OrbitStore {
         db_path: Option<std::path::PathBuf>,
     ) -> Result<Self, StoreError> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.execute_batch(&format!(
+            "PRAGMA cache_size = -{};",
+            crate::SQLITE_CACHE_SIZE_KIB
+        ))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -187,7 +191,6 @@ impl OrbitStore {
             PRAGMA foreign_keys = ON;
             PRAGMA wal_autocheckpoint = 1000;
             PRAGMA journal_size_limit = 16777216;
-            PRAGMA cache_size = -16000;
             PRAGMA temp_store = MEMORY;
 
             CREATE TABLE IF NOT EXISTS client_pending_outbox (
@@ -766,6 +769,12 @@ impl OrbitStore {
                 ",
             )?;
         }
+        // Ensure `client_replica_agents(agent_id)` is indexed BEFORE rebuilding legacy replica tables
+        // so the correlated host lookup avoids O(events * agents) scans on pre-v6 upgraded DBs.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_replica_agents_agent_id
+                 ON client_replica_agents(agent_id);",
+        )?;
         // Idempotent multi-host table rebuild for pre-existing DBs whose `client_replica_events`
         // or `client_replica_cursors` lacked `host_id` in their PRIMARY KEY. Preserves exact
         // `rowid` values on `client_replica_events` so `client_timeline_fts.rowid` remains aligned.

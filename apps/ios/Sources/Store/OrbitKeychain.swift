@@ -54,6 +54,7 @@ public final class OrbitKeychain: @unchecked Sendable {
     /// or transiently unreadable, falls back cleanly to a 0600 backup-excluded file inside `fallbackDirectory`.
     public func loadOrCreateMasterKey(fallbackDirectory: URL? = nil) throws -> MasterKeyResult {
         var keychainUnavailable = false
+        var keychainReadError: Error?
         do {
             if let existing = try readKeychainData(account: Self.masterKeyAccount) {
                 guard existing.count == Self.masterKeyByteCount else {
@@ -66,6 +67,7 @@ public final class OrbitKeychain: @unchecked Sendable {
                 throw error
             }
             keychainUnavailable = true
+            keychainReadError = error
         }
 
         // If a protected fallback key already exists (e.g. from an unsigned local build),
@@ -76,6 +78,15 @@ public final class OrbitKeychain: @unchecked Sendable {
                 return MasterKeyResult(key: migrated, source: .hardwareKeychain, newlyGenerated: false)
             }
             return MasterKeyResult(key: migrated, source: .protectedFileFallback, newlyGenerated: false)
+        }
+
+        // Never fabricate a brand-new fallback key when Keychain failed transiently (e.g. pre-first-unlock
+        // `errSecInteractionNotAllowed`) and an existing encrypted SQLite database is already on disk.
+        if keychainUnavailable, let dir = fallbackDirectory {
+            let existingDb = dir.appendingPathComponent("orbit_ios_v3.sqlite", isDirectory: false)
+            if FileManager.default.fileExists(atPath: existingDb.path), let err = keychainReadError {
+                throw err
+            }
         }
 
         let fresh = try Self.generateRandomBytes(count: Self.masterKeyByteCount)

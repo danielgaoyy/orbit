@@ -347,11 +347,11 @@ impl OrbitAppCore {
 
     define_blocking_rpcs! {
         pub fn list_push_devices_blocking(self: &Arc<Self>, host_id: &str) -> PushDevicesSnapshotView =>
-            self.runtime.block_on(self.list_push_devices_on_host(host_id));
+            self.run_mobile_rpc(self.list_push_devices_on_host(host_id));
         pub fn register_push_device_blocking(self: &Arc<Self>, host_id: &str, req: RegisterPushDeviceRequest) -> PushDevicesSnapshotView =>
-            self.runtime.block_on(self.register_push_device_on_host(host_id, req));
+            self.run_mobile_rpc(self.register_push_device_on_host(host_id, req));
         pub fn unregister_push_device_blocking(self: &Arc<Self>, host_id: &str, device_id: &str) -> PushDevicesSnapshotView =>
-            self.runtime.block_on(self.unregister_push_device_on_host(host_id, device_id.to_string()));
+            self.run_mobile_rpc(self.unregister_push_device_on_host(host_id, device_id.to_string()));
     }
 
     pub async fn list_conditional_timers_on_host(

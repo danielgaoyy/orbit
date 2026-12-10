@@ -1140,8 +1140,11 @@ fn find_svg_tag_end(s: &str, lt: usize) -> Option<usize> {
 
 fn parse_svg_relative_length(raw: &str, font_size: f32) -> Option<f32> {
     let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("em") {
-        let mult = trimmed[..trimmed.len() - 2].trim().parse::<f32>().ok()?;
+    if let Some(split) = trimmed.len().checked_sub(2)
+        && trimmed.is_char_boundary(split)
+        && trimmed[split..].eq_ignore_ascii_case("em")
+    {
+        let mult = trimmed[..split].trim().parse::<f32>().ok()?;
         Some(mult * font_size)
     } else {
         parse_svg_length(trimmed)
@@ -3029,5 +3032,12 @@ mod tests {
             }
         }
         assert_eq!(edge_count, 6, "expected 6 directed edges");
+    }
+
+    #[test]
+    fn parse_svg_relative_length_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_svg_relative_length("12中文", 14.0), Some(12.0));
+        assert_eq!(parse_svg_relative_length("中", 14.0), None);
+        assert_eq!(parse_svg_relative_length("1.5EM", 10.0), Some(15.0));
     }
 }

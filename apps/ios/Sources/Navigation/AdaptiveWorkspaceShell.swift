@@ -590,6 +590,7 @@ struct AdaptiveWorkspaceShell: View {
         return CompactDrawerTransition(
             isEnabled: !isSplitLayout,
             isModalPresented: store.isShellModalPresented,
+            canWarmMountDrawer: store.hasCompletedInitialFleetLoad,
             isOpen: $store.isDrawerOpen,
             drawerWidth: drawerWidth,
             reduceMotion: reduceMotion,
@@ -1989,6 +1990,7 @@ private extension View {
 private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
     let isEnabled: Bool
     let isModalPresented: Bool
+    let canWarmMountDrawer: Bool
     @Binding var isOpen: Bool
     let drawerWidth: CGFloat
     let reduceMotion: Bool
@@ -2008,6 +2010,7 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
     init(
         isEnabled: Bool = true,
         isModalPresented: Bool = false,
+        canWarmMountDrawer: Bool = true,
         isOpen: Binding<Bool>,
         drawerWidth: CGFloat,
         reduceMotion: Bool,
@@ -2017,6 +2020,7 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
     ) {
         self.isEnabled = isEnabled
         self.isModalPresented = isModalPresented
+        self.canWarmMountDrawer = canWarmMountDrawer
         _isOpen = isOpen
         self.drawerWidth = drawerWidth
         self.reduceMotion = reduceMotion
@@ -2126,15 +2130,16 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
             .ignoresSafeArea(edges: .horizontal)
             .allowsHitTesting(false)
         }
-        .task(id: isEnabled) {
-            // Warm-mount the compact drawer after the initial frame so the first swipe has zero mount hitch.
-            guard isEnabled, !isDrawerMounted else { return }
+        .task(id: isEnabled && canWarmMountDrawer) {
+            // Warm-mount the compact drawer after initial fleet hydration settles so offscreen
+            // List mounting never collides with the 0 -> N host hydration structural transition.
+            guard isEnabled, canWarmMountDrawer, !isDrawerMounted else { return }
             do {
                 try await Task.sleep(nanoseconds: 250_000_000)
             } catch {
                 return
             }
-            guard !Task.isCancelled, isEnabled else { return }
+            guard !Task.isCancelled, isEnabled, canWarmMountDrawer else { return }
             isDrawerMounted = true
         }
         .onAppear {

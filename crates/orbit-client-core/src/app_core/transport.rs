@@ -599,7 +599,7 @@ impl OrbitAppCore {
                 // or lag the control `WireMessage` stream.
                 let term_core = Arc::clone(self);
                 let term_host_id = host_id.to_string();
-                tokio::spawn(async move {
+                self.runtime.spawn(async move {
                     loop {
                         match term_rx.recv().await {
                             Ok(frame) => {
@@ -635,7 +635,7 @@ impl OrbitAppCore {
                 let loop_core = Arc::clone(self);
                 let loop_handle = handle.clone();
                 let owned_host_id = host_id.to_string();
-                tokio::spawn(async move {
+                self.runtime.spawn(async move {
                     loop {
                         match wire_rx.recv().await {
                             Ok(ev) => {
@@ -1147,7 +1147,7 @@ impl OrbitAppCore {
         if let Some(alias) = ssh_self_heal_alias {
             let heal_core = Arc::clone(self);
             let owned_id = host_id.to_string();
-            tokio::spawn(async move {
+            self.runtime.spawn(async move {
                 let healed =
                     tokio::task::spawn_blocking(move || bootstrap_ssh_host_and_pair(&alias, None))
                         .await

@@ -1176,6 +1176,7 @@ public final class OrbitIosStore: ObservableObject {
     private let coreReadQueue = DispatchQueue(label: "dev.orbit.ios.core-read", qos: .userInitiated)
     private let stageReadQueue = DispatchQueue(label: "dev.orbit.ios.stage-read", qos: .userInitiated)
     let coreWriteQueue = DispatchQueue(label: "dev.orbit.ios.core-write", qos: .userInitiated)
+    let coreRpcQueue = DispatchQueue(label: "dev.orbit.ios.core-rpc", qos: .userInitiated, attributes: .concurrent)
     let localComposerDraftIOQueue = DispatchQueue(label: "dev.orbit.ios.sqlite-draft", qos: .utility)
     private let draftPersistQueue = DispatchQueue(label: "dev.orbit.ios.draft-persist", qos: .utility)
     private var stageFetchEpoch: UInt64 = 0
@@ -1241,6 +1242,7 @@ public final class OrbitIosStore: ObservableObject {
 
     var core: OrbitMobileCore?
     @Published public private(set) var isCoreReady: Bool = false
+    @Published public private(set) var hasCompletedInitialFleetLoad: Bool = false
     private var pendingLaunchPairUri: String? = nil
     private var pendingDeepLinkURLs: [URL] = []
     private var isResettingLocalVault = false
@@ -1443,7 +1445,9 @@ public final class OrbitIosStore: ObservableObject {
             )
             : nil
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        // Run cold-start SQLite/Rust bootstrap on a dedicated GCD queue rather than Swift
+        // Concurrency's fixed-width cooperative thread pool.
+        DispatchQueue(label: "dev.orbit.ios.bootstrap", qos: .userInitiated).async { [weak self] in
             let t0 = DispatchTime.now().uptimeNanoseconds
             do {
                 let payload = try Self.prepareCoreBootstrap(
@@ -1454,14 +1458,15 @@ public final class OrbitIosStore: ObservableObject {
                     legacyUiPrefsSeed: legacyUiPrefsSeed
                 )
                 let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
-                await MainActor.run { [weak self] in
+                Task { @MainActor [weak self] in
                     self?.finishCoreBootstrapOnMainActor(payload, elapsedMs: elapsedMs)
                 }
             } catch {
-                await MainActor.run { [weak self] in
+                Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.lastError = OrbitErrorFormatter.humanize(error)
                     self.isCoreReady = true
+                    self.hasCompletedInitialFleetLoad = true
                 }
             }
         }
@@ -1890,13 +1895,13 @@ public final class OrbitIosStore: ObservableObject {
 
     public var diffTotals: (additions: UInt32, deletions: UInt32, fileCount: Int) {
         if let review = gitReview, !review.diffFiles.isEmpty {
-            let add = review.diffFiles.reduce(0) { $0 + $1.additions }
-            let del = review.diffFiles.reduce(0) { $0 + $1.deletions }
+            let add = review.diffFiles.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.additions) }
+            let del = review.diffFiles.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.deletions) }
             return (add, del, review.diffFiles.count)
         }
         if let turnDiffs = agentStage?.sessionTurnDiffs, !turnDiffs.isEmpty {
-            let add = turnDiffs.reduce(0) { $0 + $1.additions }
-            let del = turnDiffs.reduce(0) { $0 + $1.deletions }
+            let add = turnDiffs.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.additions) }
+            let del = turnDiffs.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.deletions) }
             return (add, del, turnDiffs.count)
         }
         return (0, 0, 0)
@@ -2018,8 +2023,8 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public var otherHostsPendingApprovals: UInt32 {
-        hosts.reduce(0) { total, host in
-            host.hostId == selectedHostId ? total : total + host.pendingApprovalCount
+        hosts.reduce(UInt32(0)) { total, host in
+            host.hostId == selectedHostId ? total : OrbitNumericSafety.saturatingAdd(total, host.pendingApprovalCount)
         }
     }
 
@@ -2432,14 +2437,9 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func refreshPasteboardAvailability() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let hasStrings = UIPasteboard.general.hasStrings || UIPasteboard.general.hasURLs
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.pasteboardHasStrings != hasStrings {
-                    self.pasteboardHasStrings = hasStrings
-                }
-            }
+        let hasStrings = UIPasteboard.general.hasStrings || UIPasteboard.general.hasURLs
+        if self.pasteboardHasStrings != hasStrings {
+            self.pasteboardHasStrings = hasStrings
         }
     }
 
@@ -3715,6 +3715,9 @@ public final class OrbitIosStore: ObservableObject {
                 guard let self else { return }
                 defer { self.finishSidebarUpstreamRead() }
                 guard self.fleetFetchEpoch == epoch, !self.isDemoChatMode, self.core === core else { return }
+                if !self.hasCompletedInitialFleetLoad {
+                    self.hasCompletedInitialFleetLoad = true
+                }
                 let removedHosts = Set(self.hosts.map(\.hostId))
                     .union(self.hostDetailsByHostId.keys).subtracting(snap.hosts.map(\.hostId))
                 if self.hosts != snap.hosts { self.hosts = snap.hosts }
@@ -9097,12 +9100,13 @@ public final class OrbitIosStore: ObservableObject {
         let delay = max(0, 0.20 - elapsed)
         providerTimelineTasks[key] = Task { [weak self] in
             if delay > 0 {
-                do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
+                do { try await Task.sleep(nanoseconds: OrbitNumericSafety.clampedNanoseconds(fromSeconds: delay)) } catch { return }
             }
-            let events = await Task.detached(priority: .utility) {
+            guard let self else { return }
+            let events = await self.runOnCoreRpcQueue {
                 core.providerSubagentTimeline(hostId: hid, parentAgentId: parentAgentId, subagentId: subagentId)
-            }.value
-            guard let self, !Task.isCancelled else { return }
+            }
+            guard !Task.isCancelled else { return }
             self.providerTimelineTasks.removeValue(forKey: key)
             guard self.core === core else { return }
             self.providerTimelineReadAt[key] = ProcessInfo.processInfo.systemUptime
@@ -10582,12 +10586,36 @@ public final class OrbitIosStore: ObservableObject {
             return FfiPrimaryRouterSelection(
                 hostId: clean,
                 agentId: agentId,
-                updatedAtMs: UInt64(Date().timeIntervalSince1970 * 1000)
+                updatedAtMs: OrbitNumericSafety.clampedUInt64Milliseconds(fromTimeInterval: Date().timeIntervalSince1970)
             )
         }
         syncedPrimaryRouterSelection = selection
         coreWriteQueue.async {
             _ = try? core.setPrimaryRouterSelection(selection: selection)
+        }
+    }
+
+    // MARK: - Dedicated GCD RPC Execution (Protects Swift Concurrency Cooperative Pool)
+
+    func runOnCoreRpcQueue<Value>(
+        _ operation: @escaping @Sendable () throws -> Value
+    ) async throws -> Value {
+        let queue = coreRpcQueue
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                continuation.resume(with: Result { try operation() })
+            }
+        }
+    }
+
+    func runOnCoreRpcQueue<Value>(
+        _ operation: @escaping @Sendable () -> Value
+    ) async -> Value {
+        let queue = coreRpcQueue
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: operation())
+            }
         }
     }
 

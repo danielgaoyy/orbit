@@ -135,15 +135,9 @@ extension OrbitIosStore {
             return .failure(OrbitL10n.tr("No host selected"))
         }
         let capturedHostId = scope.hostId
-        let detached = Task.detached(priority: priority) {
-            try Task.checkCancellation()
-            return try operation(core, capturedHostId)
-        }
         do {
-            let value: T = try await withTaskCancellationHandler {
-                try await detached.value
-            } onCancel: {
-                detached.cancel()
+            let value: T = try await runOnCoreRpcQueue {
+                try operation(core, capturedHostId)
             }
             guard !Task.isCancelled, self.core === core, isScopeCurrent(scope) else { return .stale }
             return .success(value)
@@ -161,14 +155,8 @@ extension OrbitIosStore {
         _ operation: @escaping @Sendable (OrbitMobileCore) -> T
     ) async -> T? {
         guard !Task.isCancelled, let core else { return nil }
-        let detached = Task.detached(priority: priority) { () -> T? in
-            guard !Task.isCancelled else { return nil }
-            return operation(core)
-        }
-        let result = await withTaskCancellationHandler {
-            await detached.value
-        } onCancel: {
-            detached.cancel()
+        let result = await runOnCoreRpcQueue {
+            operation(core)
         }
         guard !Task.isCancelled, self.core === core else { return nil }
         return result
@@ -353,7 +341,7 @@ extension OrbitIosStore {
         let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanAgent = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty, !cleanAgent.isEmpty else { return }
-        Task.detached(priority: .utility) {
+        coreWriteQueue.async {
             core.markAgentRead(hostId: cleanHost, agentId: cleanAgent)
         }
     }

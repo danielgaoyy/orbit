@@ -461,7 +461,7 @@ enum OrbitStageLocalization {
                 return OrbitL10n.fmt("Scheduled (%@)", cron)
             }
             if let seconds = parsed.durationSeconds {
-                let ms = Int64((seconds * 1000.0).rounded())
+                let ms = OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: seconds)
                 return OrbitL10n.fmt("Timer (%@)", OrbitFormatters.formatStageDuration(ms))
             }
             return OrbitL10n.tr("Armed timer")
@@ -2875,7 +2875,7 @@ private struct ScopedStageFilePreviewSheet: View {
         return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
     }
 
-    private static func decodeBoundedBase64Image(_ base64: String, maxPixelSize: Int = 2560) -> UIImage? {
+    nonisolated private static func decodeBoundedBase64Image(_ base64: String, maxPixelSize: Int = 2560) -> UIImage? {
         guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else {
             return nil
         }

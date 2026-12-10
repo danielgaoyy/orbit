@@ -2885,7 +2885,7 @@ impl OrbitAppCore {
         self: &Arc<Self>,
         req: SearchMessagesRequest,
     ) -> SearchMessagesResponse {
-        self.runtime.block_on(self.search_messages_remote(req))
+        self.run_mobile_rpc(self.search_messages_remote(req))
     }
 
     pub(super) fn resolve_local_candidate_host_ids(

@@ -4114,8 +4114,8 @@ private struct OrbitCreateAutomationPage: View {
                 objective: goalObjective.trimmingCharacters(in: .whitespacesAndNewlines),
                 criteria: criteria,
                 verifyCommand: cleanVerify.isEmpty ? nil : cleanVerify,
-                maxIterations: UInt32(goalMaxIterations),
-                maxDurationSecs: UInt64(goalDurationMins * 60),
+                maxIterations: UInt32(max(1, goalMaxIterations)),
+                maxDurationSecs: UInt64(max(0, goalDurationMins)) * 60,
                 replaceExisting: false,
                 dispatchInitialPrompt: nil
             )
@@ -4199,7 +4199,7 @@ private struct OrbitCreateAutomationPage: View {
                 agentId: agentId,
                 name: monName.trimmingCharacters(in: .whitespacesAndNewlines),
                 kind: kind,
-                expiresInSecs: monExpiryHours > 0 ? UInt64(monExpiryHours * 3600) : nil
+                expiresInSecs: monExpiryHours > 0 ? UInt64(max(0, monExpiryHours)) * 3600 : nil
             )
             let outcome = await store.runScopedCoreRpc(hostId: hostId) { core, _ in
                 try core.createMonitor(req: req)

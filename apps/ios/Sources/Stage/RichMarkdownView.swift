@@ -1428,7 +1428,9 @@ private final class OrbitSelectableTextViewPool {
     }
 
     func dequeue() -> OrbitSelectableUITextView {
-        if let reused = pool.popLast() {
+        while let reused = pool.popLast() {
+            // Never hand SwiftUI a view still attached to an outgoing PlatformViewHost or window.
+            guard reused.superview == nil, reused.window == nil else { continue }
             reused.textContainer.size = CGSize(width: lastKnownProseWidth, height: Self.unboundedExtent)
             return reused
         }
@@ -1473,8 +1475,17 @@ private final class OrbitSelectableTextViewPool {
         view.overrideUserInterfaceStyle = .unspecified
         view.isHidden = false
         view.alpha = 1
-        guard pool.count < Self.maxPoolSize else { return }
-        pool.append(view)
+        // Defer returning the view to the pool past the current SwiftUI teardown commit so a
+        // same-transaction `makeUIView` never reparents a UIView still owned by an outgoing host.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard view.superview == nil, view.window == nil else { return }
+                guard self.pool.count < Self.maxPoolSize else { return }
+                guard !self.pool.contains(where: { $0 === view }) else { return }
+                self.pool.append(view)
+            }
+        }
     }
 
     func measure(

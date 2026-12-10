@@ -44,6 +44,12 @@ core_passthrough! {
         new_goal: Option<String>,
         keep_notes: Option<String>
     ) => |c| c.reset_workspace_board(&host_id, &workspace_id, new_goal, keep_notes);
+    resolve_workspace_conflict(
+        host_id: String,
+        workspace_id: String,
+        file_path: Option<String>,
+        resolution: Option<String>
+    ) => |c| c.resolve_workspace_conflict(&host_id, &workspace_id, file_path, resolution);
     move_agent_to_workspace_v2(
         host_id: String,
         agent_id: String,

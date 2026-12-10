@@ -103,6 +103,9 @@
     <string name="w2_tools_board_goal_placeholder">Define the shared mission objective…</string>
     <string name="w2_tools_board_goal_empty">No mission goal set yet. Tap Edit to align all peers.</string>
     <string name="w2_tools_board_conflict_radar">File Conflict Radar (%1$d)</string>
+    <string name="w2_tools_board_resolve_conflict">Mark resolved</string>
+    <string name="w2_tools_board_resolve_all_conflicts">Resolve all</string>
+    <string name="w2_tools_board_conflict_resolved_toast">Conflict alert cleared</string>
     <string name="w2_tools_board_peers_section">Peers (%1$d)</string>
     <string name="w2_tools_board_add_peer">Add Peer</string>
     <string name="w2_tools_board_peer_handle_hint">\@handle (e.g. reviewer, tester)</string>

@@ -457,7 +457,7 @@ impl AgentOrchestrator {
                     }
                 };
 
-                execute_worktree_handoff_paths(HandoffExecutePathsSpec {
+                let outcome = execute_worktree_handoff_paths(HandoffExecutePathsSpec {
                     source_cwd,
                     target_cwd,
                     direction: WorktreeHandoffDirection::WorktreeToLocal,
@@ -468,7 +468,22 @@ impl AgentOrchestrator {
                     target_workspace: None,
                     backup_source_as_primary: false,
                 })
-                .await
+                .await?;
+                if !outcome.had_conflicts
+                    && outcome.conflict_files.is_empty()
+                    && outcome.applied_files > 0
+                {
+                    let _ = self
+                        .resolve_workspace_conflict(
+                            &source_ws.workspace_id,
+                            None,
+                            Some("Resolved via clean worktree handoff"),
+                            Some("handoff"),
+                            spec.source_agent_id.as_deref(),
+                        )
+                        .await;
+                }
+                Ok(outcome)
             }
             WorktreeHandoffDirection::LocalToWorktree => {
                 if let Some(tid) = spec
@@ -485,9 +500,10 @@ impl AgentOrchestrator {
                             })
                         })
                         .await?;
+                    let target_ws_id = target_ws.workspace_id.clone();
                     let target_cwd = resolved_target_cwd
                         .unwrap_or_else(|| crate::expand_host_path(&target_ws.cwd));
-                    return execute_worktree_handoff_paths(HandoffExecutePathsSpec {
+                    let outcome = execute_worktree_handoff_paths(HandoffExecutePathsSpec {
                         source_cwd,
                         target_cwd,
                         direction: WorktreeHandoffDirection::LocalToWorktree,
@@ -498,7 +514,34 @@ impl AgentOrchestrator {
                         target_workspace: Some(target_ws),
                         backup_source_as_primary: false,
                     })
-                    .await;
+                    .await?;
+                    if !outcome.had_conflicts
+                        && outcome.conflict_files.is_empty()
+                        && outcome.applied_files > 0
+                        && spec.mode == WorktreeHandoffMode::Move
+                    {
+                        let _ = self
+                            .resolve_workspace_conflict(
+                                &source_ws.workspace_id,
+                                None,
+                                Some("Isolated conflicting edits via worktree handoff"),
+                                Some("handoff"),
+                                spec.source_agent_id.as_deref(),
+                            )
+                            .await;
+                        if target_ws_id != source_ws.workspace_id {
+                            let _ = self
+                                .resolve_workspace_conflict(
+                                    &target_ws_id,
+                                    None,
+                                    Some("Isolated conflicting edits via worktree handoff"),
+                                    Some("handoff"),
+                                    spec.source_agent_id.as_deref(),
+                                )
+                                .await;
+                        }
+                    }
+                    return Ok(outcome);
                 }
 
                 // Provision a fresh isolated worktree off current local HEAD.
@@ -563,6 +606,21 @@ impl AgentOrchestrator {
                             if let Some(ref mut ws_out) = outcome.target_workspace {
                                 ws_out.setup_status = WorkspaceSetupStatus::Running;
                             }
+                        }
+                        if !outcome.had_conflicts
+                            && outcome.conflict_files.is_empty()
+                            && outcome.applied_files > 0
+                            && spec.mode == WorktreeHandoffMode::Move
+                        {
+                            let _ = self
+                                .resolve_workspace_conflict(
+                                    &source_ws.workspace_id,
+                                    None,
+                                    Some("Isolated conflicting edits via worktree handoff"),
+                                    Some("handoff"),
+                                    spec.source_agent_id.as_deref(),
+                                )
+                                .await;
                         }
                         Ok(outcome)
                     }
@@ -1518,6 +1576,13 @@ impl AgentOrchestrator {
                 .broadcast_tx
                 .send(DaemonBroadcast::WorkspaceUpdated(refreshed_ws));
         }
+        if agent.workspace_id != updated.workspace_id {
+            self.auto_resolve_stale_workspace_conflicts(
+                &agent.workspace_id,
+                "Conflicting peer moved out of workspace",
+            )
+            .await;
+        }
         Ok(updated)
     }
 
@@ -1942,11 +2007,216 @@ impl AgentOrchestrator {
         }
     }
 
+    /// Resolve active Conflict Radar alert(s) in `workspace_id`.
+    ///
+    /// - `file_path = Some(path)`: resolves active warning(s) matching `path` (normalized for
+    ///   POSIX/Windows paths).
+    /// - `file_path = None` (or blank): resolves all active warnings in `workspace_id`.
+    /// - Idempotent: if no matching active unresolved warning exists, returns `Ok(None)` without
+    ///   appending duplicate resolution events.
+    pub async fn resolve_workspace_conflict(
+        &self,
+        workspace_id: &str,
+        file_path: Option<&str>,
+        resolution: Option<&str>,
+        resolved_by: Option<&str>,
+        resolver_agent_id: Option<&str>,
+    ) -> anyhow::Result<Option<WorkspaceEventRecord>> {
+        let ws_id = workspace_id.trim().to_string();
+        anyhow::ensure!(!ws_id.is_empty(), "workspace_id is required");
+        let raw_file = file_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let clean_resolution = resolution
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect::<String>());
+        let actor = resolved_by
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("user")
+            .to_string();
+        let aid_opt = resolver_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let ws_id_s = ws_id.clone();
+        let actor_s = actor.clone();
+        let aid_s = aid_opt.clone();
+        let (event_opt, cleared_path_key, ws_agent_ids) = self
+            .try_store(move |s| -> anyhow::Result<_> {
+                let ws = s
+                    .get_workspace(&ws_id_s)?
+                    .ok_or_else(|| anyhow::anyhow!("workspace `{ws_id_s}` not found"))?;
+                let events = s.list_active_workspace_events(&ws_id_s, 200)?;
+                let active =
+                    orbit_protocol::compute_active_workspace_conflicts(&events, 0, None, false);
+                if active.is_empty() {
+                    return Ok((None, None, Vec::new()));
+                }
+
+                let target_norm_path: Option<String> = if let Some(ref raw) = raw_file {
+                    let norm = crate::platform::normalize_workspace_file_path(raw, &ws.cwd);
+                    let target_key = orbit_protocol::conflict_file_path_key(&norm, cfg!(windows));
+                    // Prefer the exact `file_path` stored on the matching active warning so
+                    // case-folding on Windows resolves the warning cleanly across all clients.
+                    let matched_exact = active.iter().find_map(|ev| {
+                        let fp = ev.file_path.as_deref()?;
+                        let k = orbit_protocol::conflict_file_path_key(fp, cfg!(windows));
+                        (k == target_key).then(|| fp.to_string())
+                    });
+                    let Some(resolved_path) = matched_exact else {
+                        return Ok((None, None, Vec::new()));
+                    };
+                    Some(resolved_path)
+                } else {
+                    None
+                };
+
+                let summary = match (&target_norm_path, &clean_resolution) {
+                    (Some(p), Some(note)) => {
+                        format!("Resolved conflict on `{p}`: {note}")
+                    }
+                    (Some(p), None) => format!("Resolved conflict on `{p}`"),
+                    (None, Some(note)) => format!("Resolved workspace conflicts: {note}"),
+                    (None, None) => "Resolved workspace conflicts".to_string(),
+                };
+
+                let ev = s.append_workspace_event(
+                    &ws_id_s,
+                    aid_s.as_deref(),
+                    Some(&actor_s),
+                    WorkspaceEventKind::ConflictResolved,
+                    &summary,
+                    target_norm_path.as_deref(),
+                )?;
+                let peer_ids: Vec<String> = s
+                    .list_agents_filtered(Some(&ws_id_s), true, true, None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| a.agent_id)
+                    .collect();
+                let key_out = target_norm_path
+                    .as_deref()
+                    .map(|p| orbit_protocol::conflict_file_path_key(p, cfg!(windows)));
+                Ok((Some(ev), key_out, peer_ids))
+            })
+            .await?;
+
+        if let Some(ev) = event_opt {
+            // Clear matching cooldown entries so a brand new future conflict re-triggers promptly.
+            {
+                let mut guard = self.conflict_cooldowns.write().await;
+                match cleared_path_key {
+                    Some(ref path_key) => {
+                        let xwt_key = format!("xwt:{path_key}");
+                        guard
+                            .retain(|(w, k), _| !(w == &ws_id && (k == path_key || k == &xwt_key)));
+                    }
+                    None => {
+                        guard.retain(|(w, _), _| w != &ws_id);
+                    }
+                }
+            }
+            for pid in ws_agent_ids {
+                self.slots.with_existing_state_mut(&pid, |st| {
+                    st.roster_state = None;
+                });
+            }
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::WorkspaceEventRecorded(ev.clone()));
+            Ok(Some(ev))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Automatically resolve stale Conflict Radar alerts when a peer leaves a workspace
+    /// (archived, killed, or moved) so <= 1 active peer remains in the workspace (or in a
+    /// conflicted shared checkout).
+    pub(super) async fn auto_resolve_stale_workspace_conflicts(
+        &self,
+        workspace_id: &str,
+        reason: &str,
+    ) {
+        let ws_id = workspace_id.trim().to_string();
+        if ws_id.is_empty() {
+            return;
+        }
+        let ws_id_s = ws_id.clone();
+        let Ok((active_conflicts, active_peers)) = self
+            .try_store(move |s| -> anyhow::Result<_> {
+                let events = s.list_active_workspace_events(&ws_id_s, 200)?;
+                let active =
+                    orbit_protocol::compute_active_workspace_conflicts(&events, 0, None, false);
+                if active.is_empty() {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                let peers: Vec<AgentSummary> = s
+                    .list_agents_filtered(Some(&ws_id_s), false, false, None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| {
+                        a.archived_at.is_none()
+                            && !a.background
+                            && !matches!(a.status, AgentStatus::Closed)
+                    })
+                    .collect();
+                Ok((active, peers))
+            })
+            .await
+        else {
+            return;
+        };
+        if active_conflicts.is_empty() {
+            return;
+        }
+        // If <= 1 live peer remains in the entire workspace, no multi-peer file conflict can remain.
+        if active_peers.len() <= 1 {
+            let _ = self
+                .resolve_workspace_conflict(&ws_id, None, Some(reason), Some("system"), None)
+                .await;
+            return;
+        }
+        // Check if any remaining pair of live peers still share the same checkout directory.
+        let mut cwd_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for p in &active_peers {
+            let key = crate::platform::normalize_workspace_cwd_key(&p.cwd);
+            if !key.is_empty() {
+                *cwd_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let any_shared_checkout = cwd_counts.values().any(|&c| c > 1);
+        if !any_shared_checkout {
+            // Only resolve same-checkout warnings (`Conflict Radar: ... in the same checkout`),
+            // keeping cross-worktree warnings intact until merged via `handoff_worktree` or resolved.
+            for ev in active_conflicts {
+                if ev.summary.contains("in the same checkout")
+                    && let Some(fp) = ev.file_path.as_deref()
+                {
+                    let _ = self
+                        .resolve_workspace_conflict(
+                            &ws_id,
+                            Some(fp),
+                            Some(reason),
+                            Some("system"),
+                            None,
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
     /// Track file edits inside a Mission Workspace and emit live Conflict Radar alerts:
     /// - Same-directory edits within 10m emit `ConflictWarning` + UI Notice + active `Steer`
     ///   (strictly to currently `Running` / `AutonomousWakeup` peers — never wakes `Idle` agents).
     /// - Cross-worktree edits on the same path emit an early-warning `ConflictWarning` + active `Steer`.
-    pub(super) async fn record_file_edit_and_check_conflict(&self, agent_id: &str, raw_path: &str) {
+    pub async fn record_file_edit_and_check_conflict(&self, agent_id: &str, raw_path: &str) {
         let trimmed = raw_path.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -1958,10 +2228,11 @@ impl AgentOrchestrator {
                 if agent.background {
                     return None;
                 }
-                let norm_path = Path::new(&trimmed)
-                    .strip_prefix(&agent.cwd)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| trimmed.trim_start_matches("./").replace('\\', "/"));
+                let norm_path =
+                    crate::platform::normalize_workspace_file_path(&trimmed, &agent.cwd);
+                if norm_path.is_empty() {
+                    return None;
+                }
 
                 let handle = agent.handle.as_deref().unwrap_or("peer");
                 let edit_ev = s
@@ -1985,11 +2256,12 @@ impl AgentOrchestrator {
                     if let Ok(Some(other_ag)) = s.get_agent(&other_id)
                         && other_ag.archived_at.is_none()
                         && !other_ag.background
+                        && !matches!(other_ag.status, AgentStatus::Closed)
                     {
                         let label = other_handle
                             .or(other_ag.handle)
                             .unwrap_or_else(|| other_ag.title.clone());
-                        if other_ag.cwd == agent.cwd {
+                        if crate::platform::workspace_cwds_equivalent(&other_ag.cwd, &agent.cwd) {
                             same_dir_peers.push((other_id, label));
                         } else {
                             cross_wt_peers.push((other_id, label));
@@ -2011,10 +2283,11 @@ impl AgentOrchestrator {
             return;
         }
         let handle = agent.handle.as_deref().unwrap_or("peer");
+        let cooldown_path_key = orbit_protocol::conflict_file_path_key(&norm_path, cfg!(windows));
 
         if !same_dir_peers.is_empty()
             && self
-                .check_conflict_cooldown(&agent.workspace_id, &norm_path, 60)
+                .check_conflict_cooldown(&agent.workspace_id, &cooldown_path_key, 60)
                 .await
         {
             let others_str = same_dir_peers
@@ -2023,7 +2296,7 @@ impl AgentOrchestrator {
                 .collect::<Vec<_>>()
                 .join(", ");
             let msg = format!(
-                "Conflict Radar: @{handle} and {others_str} both edited `{norm_path}` in the same checkout (`{}`). Unless hard-blocked, isolate one track into its own git worktree via `orbit_agent(action=\"fork\", worktree=true, branch=..., initial_prompt=...)` or `spawn_workspace_peer(worktree=true, ...)` and continue in parallel; rebase/merge via `handoff_worktree` later.",
+                "Conflict Radar: @{handle} and {others_str} both edited `{norm_path}` in the same checkout (`{}`). Unless hard-blocked, isolate one track into its own git worktree via `orbit_agent(action=\"fork\", worktree=true, branch=..., initial_prompt=...)` or `spawn_workspace_peer(worktree=true, ...)` and continue in parallel; rebase/merge via `handoff_worktree` later. Once coordinated, isolated, or merged, clear this alert via `orbit_workspace(action=\"resolve_conflict\", file_path=\"{norm_path}\", resolution=\"...\")`.",
                 agent.cwd
             );
             let ws_id_c = agent.workspace_id.clone();
@@ -2079,7 +2352,11 @@ impl AgentOrchestrator {
 
         if !cross_wt_peers.is_empty()
             && self
-                .check_conflict_cooldown(&agent.workspace_id, &format!("xwt:{norm_path}"), 120)
+                .check_conflict_cooldown(
+                    &agent.workspace_id,
+                    &format!("xwt:{cooldown_path_key}"),
+                    120,
+                )
                 .await
         {
             let others_str = cross_wt_peers
@@ -2088,7 +2365,7 @@ impl AgentOrchestrator {
                 .collect::<Vec<_>>()
                 .join(", ");
             let msg = format!(
-                "Cross-worktree conflict heads-up: @{handle} and {others_str} both edited `{norm_path}` in separate checkouts. Align contracts on `workspace_board` and merge with `handoff_worktree(allow_three_way_conflicts=true)`."
+                "Cross-worktree conflict heads-up: @{handle} and {others_str} both edited `{norm_path}` in separate checkouts. Align contracts on `workspace_board` and merge with `handoff_worktree(allow_three_way_conflicts=true)`. Once resolved or merged, clear this alert via `orbit_workspace(action=\"resolve_conflict\", file_path=\"{norm_path}\", resolution=\"...\")`."
             );
             let ws_id_c = agent.workspace_id.clone();
             let aid_c = agent_id.to_string();

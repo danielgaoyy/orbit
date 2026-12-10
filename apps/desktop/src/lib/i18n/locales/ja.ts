@@ -2749,6 +2749,10 @@ export const ja: MessageDictionary = {
   "board.resetKeepNotesPlaceholder": "次フェーズでも維持する設計方針や規約…",
   "board.resetConfirmAction": "ボードをリセット",
   "board.resetSuccessToast": "共有ボードをリセットしました（旧内容は BOARD.history.md に保存済み）",
+  "board.conflictsTitle": "ファイル競合 ({count})",
+  "board.resolveConflictAction": "解決済みにする",
+  "board.resolveAllConflicts": "すべて解決",
+  "board.conflictResolvedToast": "競合アラートを解消しました",
 
   // サイド質問 (/btw) ウォーム隔離サイドセッション
   "sideQuestion.title": "サイド質問",

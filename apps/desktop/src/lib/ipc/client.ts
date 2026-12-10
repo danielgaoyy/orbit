@@ -281,6 +281,8 @@ export const orbitIpc = {
     invokeVoid("update_workspace_goal", { hostId, workspaceId, goal }),
   resetWorkspaceBoard: (params: { hostId: string; workspaceId: string; newGoal?: string | null; keepNotes?: string | null }): Promise<void> =>
     invokeVoid("reset_workspace_board", withDefaults(params, { newGoal: null, keepNotes: null })),
+  resolveWorkspaceConflict: (params: { hostId: string; workspaceId: string; filePath?: string | null; resolution?: string | null }): Promise<void> =>
+    invokeVoid("resolve_workspace_conflict", withDefaults(params, { filePath: null, resolution: null })),
   harvestConversation: (params: { hostId: string; agentId: string; summaryNote?: string | null; appendToWorkspaceBoard?: boolean }): Promise<void> =>
     invokeVoid("harvest_conversation", withDefaults(params, { summaryNote: null, appendToWorkspaceBoard: false })),
   moveAgentToWorkspace: (hostId: string, agentId: string, targetWorkspaceId?: string | null, opts?: { newWorkspaceTitle?: string | null; makeUnclassified?: boolean }): Promise<void> =>

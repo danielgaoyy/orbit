@@ -227,3 +227,9 @@ settings.stepDisplayExpandedDesc
 stage.delegatedDirective
 stage.showFullDirective
 stage.hideFullDirective
+
+# Conflict Radar resolution
+board.conflictsTitle
+board.resolveConflictAction
+board.resolveAllConflicts
+board.conflictResolvedToast

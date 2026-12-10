@@ -31,6 +31,13 @@ impl OhosCoreFacade {
             self.inner.update_workspace_board(host_id, workspace_id, content, section, updated_by);
         pub fn fetch_workspace_events(&self, host_id: &str, workspace_id: &str, limit: Option<u32>) =>
             self.inner.fetch_workspace_events(host_id, workspace_id, limit);
+        pub fn resolve_workspace_conflict(
+            &self,
+            host_id: &str,
+            workspace_id: &str,
+            file_path: Option<String>,
+            resolution: Option<String>,
+        ) => self.inner.resolve_workspace_conflict(host_id, workspace_id, file_path, resolution);
         #[allow(clippy::too_many_arguments)]
         pub fn create_mission_workspace(
             &self,

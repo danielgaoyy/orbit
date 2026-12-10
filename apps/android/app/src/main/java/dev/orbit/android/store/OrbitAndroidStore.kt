@@ -12,6 +12,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.orbit.android.BuildConfig
+import dev.orbit.android.R
 import dev.orbit.android.notifications.ExternalDeepLinkDisposition
 import dev.orbit.android.notifications.OrbitDeepLinkAction
 import dev.orbit.android.notifications.OrbitDeepLinkSecurityPolicy
@@ -837,8 +838,66 @@ object OrbitFormatters {
     private fun hasWindowsDrivePrefix(path: String): Boolean =
         path.length >= 2 && path[0].isLetter() && path[1] == ':'
 
+    fun stripWindowsVerbatimPrefix(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.length >= 8 && trimmed.substring(0, 8).equals("\\\\?\\UNC\\", ignoreCase = true)) {
+            return "\\\\" + trimmed.substring(8)
+        }
+        if (trimmed.startsWith("\\\\?\\")) {
+            return trimmed.substring(4)
+        }
+        return trimmed
+    }
+
+    fun normalizeConflictFilePath(raw: String): String {
+        val stripped = stripWindowsVerbatimPrefix(raw)
+        if (stripped.isEmpty()) return ""
+        val isUnc = stripped.startsWith("\\\\") || stripped.startsWith("//")
+        var norm = stripped.replace('\\', '/')
+        while (norm.contains("//")) {
+            norm = norm.replace("//", "/")
+        }
+        if (isUnc && norm.startsWith("/")) {
+            norm = "/$norm"
+        }
+        while (norm.startsWith("./")) {
+            norm = norm.removePrefix("./")
+        }
+        while (norm.length > 1 && norm.endsWith("/")) {
+            val isDriveRoot = norm.length == 3 && hasWindowsDrivePrefix(norm) && norm[2] == '/'
+            if (isDriveRoot || norm == "//") break
+            norm = norm.dropLast(1)
+        }
+        return norm
+    }
+
+    fun conflictFilePathKey(raw: String, caseInsensitive: Boolean = false): String {
+        val norm = normalizeConflictFilePath(raw)
+        if (norm.isEmpty()) return ""
+        val isWinAbs = norm.startsWith("//") || hasWindowsDrivePrefix(norm)
+        return if (caseInsensitive || isWinAbs) norm.lowercase() else norm
+    }
+
+    fun shortFileLabel(path: String, rootCwd: String): String {
+        val normPath = normalizeConflictFilePath(path)
+        if (normPath.isEmpty()) return ""
+        val normRoot = normalizeConflictFilePath(rootCwd)
+        if (normRoot.isNotEmpty()) {
+            val caseFold = (hasWindowsDrivePrefix(normPath) || normPath.startsWith("//")) &&
+                (hasWindowsDrivePrefix(normRoot) || normRoot.startsWith("//"))
+            if (normPath == normRoot || (caseFold && normPath.equals(normRoot, ignoreCase = true))) {
+                return "."
+            }
+            val prefix = if (normRoot == "/" || normRoot.endsWith("/")) normRoot else "$normRoot/"
+            if (normPath.startsWith(prefix, ignoreCase = caseFold)) {
+                return normPath.substring(prefix.length).ifEmpty { "." }
+            }
+        }
+        return normPath
+    }
+
     private fun normalizeComparablePath(raw: String): String {
-        val normalized = raw.trim().replace('\\', '/')
+        val normalized = stripWindowsVerbatimPrefix(raw).replace('\\', '/')
         val trimmed = if (normalized.length > 1) normalized.trimEnd('/') else normalized
         return if (hasWindowsDrivePrefix(trimmed)) {
             trimmed[0].lowercaseChar() + trimmed.substring(1)
@@ -5655,6 +5714,30 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 reloadHostDetailIfSelected(hostId)
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to save board"))
+            }
+        }
+    }
+
+    fun resolveWorkspaceConflict(
+        workspaceId: String,
+        filePath: String? = null,
+        resolution: String? = null,
+    ) {
+        val hostId = _state.value.selectedHostId ?: return
+        val cleanFile = filePath?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanResolution = resolution?.trim()?.takeIf { it.isNotEmpty() }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
+                activeCore.resolveWorkspaceConflict(hostId, workspaceId, cleanFile, cleanResolution)
+                runCatching { activeCore.fetchWorkspaceEvents(hostId, workspaceId, 60u) }
+            }.onSuccess {
+                postToast(getApplication<Application>().getString(R.string.w2_tools_board_conflict_resolved_toast))
+                delay(150)
+                reloadHostDetailIfSelected(hostId)
+                refreshSidebarInternal()
+            }.onFailure { t ->
+                postToast(extractErrorMessage(t, "Failed to resolve conflict"))
             }
         }
     }

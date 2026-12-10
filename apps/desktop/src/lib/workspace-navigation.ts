@@ -16,6 +16,7 @@ import type {
   HostDetailView,
   PendingPermissionSummary,
   SidebarConversationView,
+  WorkspaceEventRecord,
   WorkspaceSummary,
 } from "./orbit-ipc.ts";
 import type {
@@ -294,6 +295,8 @@ export interface WorkspaceDirectoryModel {
   isCurated: boolean;
   hasConflict: boolean;
   latestConflictSummary: string | null;
+  latestConflictFilePath: string | null;
+  activeConflictCount: number;
   boardRevision: number;
   members: WorkspaceDirectoryMember[];
   activeIndex: number;
@@ -304,6 +307,96 @@ export interface WorkspaceDirectoryModel {
   unreadCount: number;
   timerCount: number;
   topSignal: SessionSignalKind;
+}
+
+const WORKSPACE_CONFLICT_IDLE_DECAY_MS = 30 * 60 * 1000;
+
+export function normalizeConflictFilePath(raw: string): string {
+  const trimmed = raw.trim().replace(/^`|`$/g, "");
+  if (!trimmed) return "";
+  let stripped = trimmed;
+  if (/^\\\\\?\\unc\\/i.test(stripped)) {
+    stripped = `//${stripped.slice(8)}`;
+  } else if (/^\\\\\?\\[a-zA-Z]:/.test(stripped)) {
+    stripped = stripped.slice(4);
+  }
+  let slashed = stripped.replace(/\\/g, "/");
+  while (slashed.startsWith("./")) {
+    slashed = slashed.slice(2);
+  }
+  const isUnc = slashed.startsWith("//");
+  const collapsed = isUnc
+    ? `//${slashed.slice(2).replace(/\/{2,}/g, "/")}`
+    : slashed.replace(/\/{2,}/g, "/");
+  if (collapsed.length > 1 && collapsed.endsWith("/") && !/^[a-zA-Z]:\/$/.test(collapsed)) {
+    return collapsed.replace(/\/+$/, "");
+  }
+  return collapsed;
+}
+
+export function conflictFilePathKey(raw: string): string {
+  const norm = normalizeConflictFilePath(raw);
+  if (norm.startsWith("//") || /^[a-zA-Z]:/.test(norm)) {
+    return norm.toLowerCase();
+  }
+  return norm;
+}
+
+/**
+ * Mirrors Rust `orbit_protocol::compute_active_workspace_conflicts`:
+ * order-agnostic active unresolved conflict alerts (newest-first, deduplicated per file).
+ */
+export function getActiveWorkspaceConflicts(
+  events: readonly WorkspaceEventRecord[],
+  opts?: { nowMs?: number | null; allPeersIdle?: boolean },
+): WorkspaceEventRecord[] {
+  if (!events || events.length === 0) return [];
+  let resetSeq = 0;
+  let globalResolvedSeq = 0;
+  const resolvedByPath = new Map<string, number>();
+
+  for (const ev of events) {
+    if (ev.kind === "board_updated" && ev.summary.startsWith("Reset Shared Board") && ev.seq > resetSeq) {
+      resetSeq = ev.seq;
+    }
+  }
+  for (const ev of events) {
+    if (ev.seq <= resetSeq || ev.kind !== "conflict_resolved") continue;
+    const key = ev.file_path ? conflictFilePathKey(ev.file_path) : "";
+    if (!key) {
+      if (ev.seq > globalResolvedSeq) globalResolvedSeq = ev.seq;
+    } else {
+      const prev = resolvedByPath.get(key) ?? 0;
+      if (ev.seq > prev) resolvedByPath.set(key, ev.seq);
+    }
+  }
+
+  const cutoffSeq = Math.max(resetSeq, globalResolvedSeq);
+  const idleCutoffMs =
+    opts?.allPeersIdle && typeof opts.nowMs === "number"
+      ? opts.nowMs - WORKSPACE_CONFLICT_IDLE_DECAY_MS
+      : null;
+
+  const latestByKey = new Map<string, WorkspaceEventRecord>();
+  for (const ev of events) {
+    if (ev.kind !== "conflict_warning" || ev.seq <= cutoffSeq) continue;
+    if (idleCutoffMs !== null) {
+      const createdMs = Date.parse(ev.created_at);
+      if (Number.isFinite(createdMs) && createdMs < idleCutoffMs) continue;
+    }
+    const pathKey = ev.file_path ? conflictFilePathKey(ev.file_path) : "";
+    if (pathKey) {
+      const resolvedSeq = resolvedByPath.get(pathKey);
+      if (resolvedSeq !== undefined && resolvedSeq > ev.seq) continue;
+    }
+    const dedupKey = pathKey || `__seq_${ev.seq}`;
+    const existing = latestByKey.get(dedupKey);
+    if (!existing || ev.seq > existing.seq) {
+      latestByKey.set(dedupKey, ev);
+    }
+  }
+
+  return Array.from(latestByKey.values()).sort((a, b) => b.seq - a.seq);
 }
 
 export function workspaceScopeKey(hostId: string, workspaceId: string): string {
@@ -485,8 +578,12 @@ export function resolveWorkspaceDirectoryModel(params: {
       : -1;
 
   const events = hostDetail?.workspace_events?.[workspaceId] ?? [];
-  const conflicts = events.filter((ev) => ev.kind === "conflict_warning");
-  const latestConflict = conflicts.length > 0 ? conflicts[conflicts.length - 1] : null;
+  const allPeersIdle = awaitingCount === 0 && runningCount === 0;
+  const activeConflicts = getActiveWorkspaceConflicts(events, {
+    nowMs: Date.now(),
+    allPeersIdle,
+  });
+  const latestConflict = activeConflicts.length > 0 ? activeConflicts[0] : null;
   const boardRevision =
     hostDetail?.workspace_boards?.[workspaceId]?.revision ?? workspace?.board_revision ?? 0;
 
@@ -495,8 +592,10 @@ export function resolveWorkspaceDirectoryModel(params: {
     workspaceId,
     workspace,
     isCurated,
-    hasConflict: conflicts.length > 0,
+    hasConflict: activeConflicts.length > 0,
     latestConflictSummary: latestConflict?.summary ?? null,
+    latestConflictFilePath: latestConflict?.file_path ?? null,
+    activeConflictCount: activeConflicts.length,
     boardRevision,
     members,
     activeIndex,

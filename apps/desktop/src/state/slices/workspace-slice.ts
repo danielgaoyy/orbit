@@ -3314,6 +3314,23 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
     },
 
 
+    async resolveWorkspaceConflict(
+      hostId: string,
+      workspaceId: string,
+      params?: { filePath?: string | null; resolution?: string | null },
+    ): Promise<void> {
+      await orbitIpc.resolveWorkspaceConflict({
+        hostId,
+        workspaceId,
+        filePath: params?.filePath ?? null,
+        resolution: params?.resolution ?? null,
+      });
+      await ctx.actions.fetchWorkspaceBoardAndEvents(hostId, workspaceId);
+      ctx.actions.refreshSidebarView();
+      notifyToast(t("board.conflictResolvedToast"));
+    },
+
+
     async renameWorkspace(hostId: string, workspaceId: string, title: string): Promise<void> {
       const trimmed = title.trim();
       if (!trimmed) return;

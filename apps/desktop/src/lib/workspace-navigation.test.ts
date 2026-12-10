@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AgentCardView, HostDetailView, SidebarConversationView } from "./orbit-ipc.ts";
 import {
+  conflictFilePathKey,
   createHorizontalSwipeTrackerState,
   evaluateTitlebarHorizontalSwipe,
+  getActiveWorkspaceConflicts,
+  normalizeConflictFilePath,
   resolveAdjacentWorkspaceMember,
   resolveEffectiveSessionTitle,
   resolveNextWorkspaceMemberAfterArchive,
@@ -254,5 +257,47 @@ describe("workspace-navigation shared primitives", () => {
     assert.equal(resolveNextWorkspaceMemberAfterArchive(members, "a3")?.agent.agent_id, "a2");
     // Closing the sole remaining tab returns null
     assert.equal(resolveNextWorkspaceMemberAfterArchive([members[0]], "a1"), null);
+  });
+
+  it("computes active conflicts with per-file resolution, global resolution, idle decay, and Windows paths", () => {
+    assert.equal(normalizeConflictFilePath("\\\\?\\C:\\Repo\\src\\lib.rs"), "C:/Repo/src/lib.rs");
+    assert.equal(normalizeConflictFilePath("\\\\?\\UNC\\server\\share\\repo\\"), "//server/share/repo");
+    assert.equal(conflictFilePathKey(".\\src\\main.rs"), "src/main.rs");
+    assert.equal(conflictFilePathKey("\\\\?\\C:\\Repo\\SRC\\Main.rs"), "c:/repo/src/main.rs");
+
+    const nowMs = Date.parse("2026-12-10T10:15:00Z");
+    const t0 = "2026-12-10T10:00:00Z";
+    const tOld = "2026-12-10T09:00:00Z";
+
+    const events = [
+      { seq: 1, workspace_id: "ws_1", kind: "conflict_warning" as const, summary: "A", file_path: "src\\a.rs", created_at: t0 },
+      { seq: 2, workspace_id: "ws_1", kind: "conflict_warning" as const, summary: "B", file_path: "src/b.rs", created_at: t0 },
+      { seq: 3, workspace_id: "ws_1", kind: "conflict_resolved" as const, summary: "Resolved A", file_path: "./src/a.rs", created_at: t0 },
+    ];
+    assert.deepEqual(
+      getActiveWorkspaceConflicts(events, { nowMs, allPeersIdle: false }).map((e) => e.seq),
+      [2],
+    );
+
+    const rewarn = [
+      ...events,
+      { seq: 4, workspace_id: "ws_1", kind: "conflict_warning" as const, summary: "A2", file_path: "src/a.rs", created_at: t0 },
+    ];
+    assert.deepEqual(
+      getActiveWorkspaceConflicts(rewarn, { nowMs, allPeersIdle: false }).map((e) => e.seq),
+      [4, 2],
+    );
+
+    const globalClear = [
+      { seq: 5, workspace_id: "ws_1", kind: "conflict_resolved" as const, summary: "All clear", file_path: null, created_at: t0 },
+      { seq: 2, workspace_id: "ws_1", kind: "conflict_warning" as const, summary: "B", file_path: "src/b.rs", created_at: t0 },
+    ];
+    assert.deepEqual(getActiveWorkspaceConflicts(globalClear, { nowMs, allPeersIdle: false }), []);
+
+    const stale = [
+      { seq: 1, workspace_id: "ws_1", kind: "conflict_warning" as const, summary: "Old", file_path: "src/old.rs", created_at: tOld },
+    ];
+    assert.equal(getActiveWorkspaceConflicts(stale, { nowMs, allPeersIdle: false }).length, 1);
+    assert.equal(getActiveWorkspaceConflicts(stale, { nowMs, allPeersIdle: true }).length, 0);
   });
 });

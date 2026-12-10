@@ -1213,6 +1213,14 @@
       "value": "Normal save disabled on older daemon — draft preserved. Upgrade daemon or use Force Overwrite."
     },
     {
+      "name": "board_conflictResolvedToast",
+      "value": "Conflict alert cleared"
+    },
+    {
+      "name": "board_conflictsTitle",
+      "value": "Conflicts (%d)"
+    },
+    {
       "name": "board_dev_scripts",
       "value": "Scripts"
     },
@@ -1279,6 +1287,14 @@
     {
       "name": "board_refresh_aria",
       "value": "Refresh board"
+    },
+    {
+      "name": "board_resolveAllConflicts",
+      "value": "Resolve all"
+    },
+    {
+      "name": "board_resolveConflictAction",
+      "value": "Mark resolved"
     },
     {
       "name": "board_revision_badge",

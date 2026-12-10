@@ -441,6 +441,7 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::ListWorkspaceEvents { request_id, .. }
         | WireMessage::UpdateWorkspaceGoal { request_id, .. }
         | WireMessage::ResetWorkspaceBoard { request_id, .. }
+        | WireMessage::ResolveWorkspaceConflict { request_id, .. }
         | WireMessage::MergeWorkspaces { request_id, .. }
         | WireMessage::OrganizeProjectWorkspaces { request_id, .. }
         | WireMessage::PreviewWorktreeHandoff { request_id, .. }

@@ -89,6 +89,7 @@ pub(crate) async fn handle_wire_rpc_workspace_collab_and_lsp(
     let req = rpc_dispatch_ack!(req;
         MoveAgentToWorkspace { request_id: r, agent_id, target_workspace_id, new_workspace_title, make_unclassified } => "move_agent_failed" => orch.move_agent_to_workspace_v2(&agent_id, target_workspace_id, new_workspace_title, make_unclassified).await;
         MergeWorkspaces { request_id: r, source_workspace_id, target_workspace_id } => "merge_workspaces_failed" => orch.merge_workspaces(&source_workspace_id, &target_workspace_id).await;
+        ResolveWorkspaceConflict { request_id: r, workspace_id, file_path, resolution, resolved_by } => "resolve_conflict_failed" => orch.resolve_workspace_conflict(&workspace_id, file_path.as_deref(), resolution.as_deref(), resolved_by.as_deref().or(Some("user")), None).await.map(|_| ());
         DismissClusterSuggestion { request_id: r, agent_id } => "dismiss_cluster_failed" => orch.dismiss_cluster_suggestion(&agent_id);
         RecommendPermission { request_id: r, agent_id, permission_request_id, decision, reason } => "recommend_permission_failed" => orch.recommend_permission(&agent_id, &permission_request_id, decision, reason).await;
         ResolvePlanApproval { request_id: r, agent_id, permission_request_id, action, edited_plan_markdown, feedback, target_mode } => "resolve_plan_approval_failed" => Box::pin(orch.resolve_plan_approval(&agent_id, permission_request_id, action, edited_plan_markdown, feedback, target_mode)).await;

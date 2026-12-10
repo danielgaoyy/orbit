@@ -323,6 +323,7 @@ pub(super) async fn execute_tool_inner_collab(
                 .collect();
             let board = rt.orchestrator.get_workspace_board(&ws_id).ok();
             let events = rt.orchestrator.list_active_workspace_events(&ws_id, 20)?;
+            let active_conflicts = orbit_protocol::compute_active_workspace_conflicts(&events, 0, None, false);
             let workspace_edited_files = rt.store.list_workspace_edited_files(&ws_id, 20).unwrap_or_default();
             let caller_cwd = ctx.caller.map(|c| c.cwd.as_str());
             let mut shared_checkout_peers = Vec::new();
@@ -348,7 +349,9 @@ pub(super) async fn execute_tool_inner_collab(
                 "workspace": ws, "peers": peer_cards, "shared_checkout_peers": shared_checkout_peers,
                 "board_revision": board.as_ref().map(|b| b.revision).unwrap_or(0),
                 "board_path": board.as_ref().and_then(|b| b.board_path.clone()),
-                "workspace_edited_files": workspace_edited_files, "recent_events": events,
+                "workspace_edited_files": workspace_edited_files,
+                "active_conflicts": active_conflicts,
+                "recent_events": events,
             }))
         }
 

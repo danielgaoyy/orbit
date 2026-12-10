@@ -981,6 +981,7 @@ export type WorkspaceEventKind =
   | "peer_message"
   | "file_edited"
   | "conflict_warning"
+  | "conflict_resolved"
   | "workspace_merged";
 
 export interface WorkspaceEventRecord {

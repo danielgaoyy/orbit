@@ -172,7 +172,7 @@ fn build_full_workspace_xml(
             continue;
         }
         let handle = peer.handle.as_deref().unwrap_or("peer");
-        if !self_cwd.is_empty() && peer.cwd == self_cwd {
+        if !self_cwd.is_empty() && crate::platform::workspace_cwds_equivalent(&peer.cwd, self_cwd) {
             shared_checkout_peers.push(handle);
         }
         let status_slug = status_short_slug(&peer.status);
@@ -219,11 +219,16 @@ fn build_full_workspace_xml(
         xml.push_str("\n  </shared-board>\n");
     }
 
+    let active_conflicts =
+        orbit_protocol::compute_active_workspace_conflicts(recent_events, 0, None, false);
+    let active_conflict_seqs: std::collections::HashSet<u64> =
+        active_conflicts.iter().map(|e| e.seq).collect();
     let peer_events: Vec<&WorkspaceEventRecord> = recent_events
         .iter()
-        .filter(|e| {
-            e.agent_id.as_deref() != Some(current_agent_id)
-                || e.kind == WorkspaceEventKind::ConflictWarning
+        .filter(|e| match e.kind {
+            WorkspaceEventKind::ConflictWarning => active_conflict_seqs.contains(&e.seq),
+            WorkspaceEventKind::ConflictResolved => true,
+            _ => e.agent_id.as_deref() != Some(current_agent_id),
         })
         .rev()
         .take(6)
@@ -249,6 +254,11 @@ fn build_full_workspace_xml(
     let mut hint = String::from(
         "You share this Mission Workspace with the peers above. Use Orbit MCP tools (`workspace_peers`, `message_peer`, `workspace_board`, `spawn_workspace_peer`, `orbit_agent(action=\"fork\", worktree=true)`, `handoff_worktree`, `orbit_timer`) to coordinate directly by @handle without polling. Parallel-first rule: release order != hard block — after aligning contracts/order, ONLY wait if strictly hard-blocked by an unbuilt dependency; otherwise self-isolate onto a dedicated git worktree (`orbit_agent(action=\"fork\", worktree=true, branch=..., initial_prompt=...)` keeps your context inside this same Mission Workspace, or `spawn_workspace_peer(worktree=true, ...)`) and keep developing in parallel, then rebase/merge later via `handoff_worktree`. If you genuinely must wait on a peer, NEVER go idle silently — arm `orbit_timer(action=\"create\", condition=\"all_peers\" | \"sender:@handle\", ...)` or pass `notify_on_finish=true` on `message_peer`.",
     );
+    if !active_conflicts.is_empty() {
+        hint.push_str(
+            " Active Conflict Radar: after resolving, isolating, or merging a flagged file conflict, clear the alert with `orbit_workspace(action=\"resolve_conflict\", file_path=\"...\", resolution=\"...\")`.",
+        );
+    }
     if !shared_checkout_peers.is_empty() {
         let peer_list = shared_checkout_peers
             .iter()
@@ -419,12 +429,20 @@ pub fn build_workspace_roster_context_incremental(
     let board_changed = !board_trimmed.is_empty()
         && (prev_state.board_revision != board_rev || prev_state.board_hash != board_hash);
 
+    let active_conflict_seqs: std::collections::HashSet<u64> =
+        orbit_protocol::compute_active_workspace_conflicts(recent_events, 0, None, false)
+            .into_iter()
+            .map(|e| e.seq)
+            .collect();
     let new_events: Vec<&WorkspaceEventRecord> = recent_events
         .iter()
         .filter(|e| {
             e.seq > prev_state.last_event_seq
                 && match e.kind {
-                    WorkspaceEventKind::ConflictWarning => true,
+                    WorkspaceEventKind::ConflictWarning => active_conflict_seqs.contains(&e.seq),
+                    WorkspaceEventKind::ConflictResolved => {
+                        e.agent_id.as_deref() != Some(current_agent_id)
+                    }
                     WorkspaceEventKind::PeerJoined | WorkspaceEventKind::WorkspaceMerged => {
                         e.agent_id.as_deref() != Some(current_agent_id)
                     }

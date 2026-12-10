@@ -4769,3 +4769,159 @@ export interface ConversationFailoverStateDto {
   detail?: string | null;
   updated_at: string;
 }
+
+export const WORKSPACE_CONFLICT_IDLE_DECAY_MS: number = 30 * 60 * 1000;
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function hasWindowsDrivePrefix(path: string): boolean {
+  return path.length >= 2 && isAsciiLetter(path.charCodeAt(0)) && path.charAt(1) === ':';
+}
+
+export function normalizeConflictFilePath(raw: string): string {
+  let trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const lowerPrefix = trimmed.slice(0, 8).toLowerCase();
+  if (lowerPrefix === '\\\\?\\unc\\') {
+    trimmed = '\\\\' + trimmed.slice(8);
+  } else if (trimmed.startsWith('\\\\?\\')) {
+    trimmed = trimmed.slice(4);
+  }
+  const isUnc = trimmed.startsWith('\\\\') || trimmed.startsWith('//');
+  let norm = trimmed.replace(/\\/g, '/');
+  while (norm.indexOf('//') >= 0) {
+    norm = norm.replace(/\/\//g, '/');
+  }
+  if (isUnc && norm.startsWith('/')) {
+    norm = '/' + norm;
+  }
+  while (norm.startsWith('./')) {
+    norm = norm.slice(2);
+  }
+  while (norm.length > 1 && norm.endsWith('/')) {
+    const isDriveRoot = norm.length === 3 && hasWindowsDrivePrefix(norm) && norm.charAt(2) === '/';
+    if (isDriveRoot || norm === '//') {
+      break;
+    }
+    norm = norm.slice(0, norm.length - 1);
+  }
+  return norm;
+}
+
+export function conflictFilePathKey(raw: string, caseInsensitive: boolean = false): string {
+  const norm = normalizeConflictFilePath(raw);
+  if (norm.length === 0) {
+    return '';
+  }
+  const isWinAbs = norm.startsWith('//') || hasWindowsDrivePrefix(norm);
+  return (caseInsensitive || isWinAbs) ? norm.toLowerCase() : norm;
+}
+
+export function shortConflictFileLabel(path: string, rootCwd: string): string {
+  const normPath = normalizeConflictFilePath(path);
+  if (normPath.length === 0) {
+    return '';
+  }
+  const normRoot = normalizeConflictFilePath(rootCwd);
+  if (normRoot.length > 0) {
+    const caseFold = (hasWindowsDrivePrefix(normPath) || normPath.startsWith('//')) &&
+      (hasWindowsDrivePrefix(normRoot) || normRoot.startsWith('//'));
+    if (normPath === normRoot || (caseFold && normPath.toLowerCase() === normRoot.toLowerCase())) {
+      return '.';
+    }
+    const prefix = normRoot === '/' || normRoot.endsWith('/') ? normRoot : `${normRoot}/`;
+    if (caseFold) {
+      if (normPath.toLowerCase().startsWith(prefix.toLowerCase())) {
+        const rel = normPath.slice(prefix.length);
+        return rel.length > 0 ? rel : '.';
+      }
+    } else if (normPath.startsWith(prefix)) {
+      const rel = normPath.slice(prefix.length);
+      return rel.length > 0 ? rel : '.';
+    }
+  }
+  return normPath;
+}
+
+export function computeActiveWorkspaceConflicts(
+  events: WorkspaceEventRecordDto[],
+  boardResetSeq: number = 0,
+  nowMs?: number,
+  allPeersIdle: boolean = false
+): WorkspaceEventRecordDto[] {
+  if (events.length === 0) {
+    return [];
+  }
+  let effectiveResetSeq = boardResetSeq;
+  let globalResolvedSeq = 0;
+  const resolvedByPath: Map<string, number> = new Map<string, number>();
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (ev.kind === 'board_updated' && ev.summary.startsWith('Reset Shared Board') && ev.seq > effectiveResetSeq) {
+      effectiveResetSeq = ev.seq;
+    }
+  }
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (ev.seq <= effectiveResetSeq || ev.kind !== 'conflict_resolved') {
+      continue;
+    }
+    const rawPath = ev.file_path !== undefined && ev.file_path !== null ? ev.file_path : '';
+    const key = conflictFilePathKey(rawPath, false);
+    if (key.length === 0) {
+      if (ev.seq > globalResolvedSeq) {
+        globalResolvedSeq = ev.seq;
+      }
+    } else {
+      const prev = resolvedByPath.get(key) ?? 0;
+      if (ev.seq > prev) {
+        resolvedByPath.set(key, ev.seq);
+      }
+    }
+  }
+
+  const cutoffSeq = Math.max(effectiveResetSeq, globalResolvedSeq);
+  const effectiveNowMs = nowMs !== undefined ? nowMs : Date.now();
+  const hasIdleCutoff = allPeersIdle && effectiveNowMs > 0;
+  const idleCutoffMs = hasIdleCutoff ? Math.max(0, effectiveNowMs - WORKSPACE_CONFLICT_IDLE_DECAY_MS) : 0;
+
+  const latestByKey: Map<string, WorkspaceEventRecordDto> = new Map<string, WorkspaceEventRecordDto>();
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (ev.kind !== 'conflict_warning' || ev.seq <= cutoffSeq) {
+      continue;
+    }
+    if (hasIdleCutoff) {
+      const evMs = Date.parse(ev.created_at);
+      if (!Number.isNaN(evMs) && evMs < idleCutoffMs) {
+        continue;
+      }
+    }
+    const rawPath = ev.file_path !== undefined && ev.file_path !== null ? ev.file_path : '';
+    const pathKey = conflictFilePathKey(rawPath, false);
+    if (pathKey.length > 0) {
+      const resolvedSeq = resolvedByPath.get(pathKey);
+      if (resolvedSeq !== undefined && resolvedSeq > ev.seq) {
+        continue;
+      }
+    }
+    const dedupKey = pathKey.length > 0 ? pathKey : `__seq_${ev.seq}`;
+    const existing = latestByKey.get(dedupKey);
+    if (existing === undefined || ev.seq > existing.seq) {
+      latestByKey.set(dedupKey, ev);
+    }
+  }
+
+  const result: WorkspaceEventRecordDto[] = [];
+  latestByKey.forEach((value: WorkspaceEventRecordDto): void => {
+    result.push(value);
+  });
+  result.sort((a: WorkspaceEventRecordDto, b: WorkspaceEventRecordDto): number => b.seq - a.seq);
+  return result;
+}

@@ -1773,6 +1773,7 @@ fun OrbitAppShell(
                             onFetchBoardAndEvents = { store.fetchWorkspaceBoardAndEvents(it) },
                             onUpdateGoal = { wsId, goal -> store.updateWorkspaceGoal(wsId, goal) },
                             onUpdateBoard = { wsId, content -> store.updateWorkspaceBoard(wsId, content) },
+                            onResolveConflict = { wsId, fp -> store.resolveWorkspaceConflict(wsId, fp) },
                             onSelectPeer = { store.selectAgent(it) },
                             onSpawnPeer = { wsId, handle, prompt, worktree ->
                                 store.spawnWorkspacePeer(wsId, handle, prompt, worktree)

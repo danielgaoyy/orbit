@@ -1181,6 +1181,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func resolveTaskRouteJson(hostId: String, prompt: String, explicitRole: String?, workspaceCwd: String?, parentProvider: String?, parentModel: String?, parentAccountSlotId: String?) throws  -> String
     
+    func resolveWorkspaceConflict(hostId: String, workspaceId: String, filePath: String?, resolution: String?) 
+    
     func resumeSchedule(hostId: String, scheduleId: String) 
     
     func rewindAgent(hostId: String, agentId: String, toBeforeSeq: UInt64, restoreFiles: Bool) throws  -> FfiRewindAgentResult
@@ -3142,6 +3144,18 @@ open func resolveTaskRouteJson(hostId: String, prompt: String, explicitRole: Str
         FfiConverterOptionString.lower(parentAccountSlotId),uniffiCallStatus
     )
 })
+}
+    
+open func resolveWorkspaceConflict(hostId: String, workspaceId: String, filePath: String?, resolution: String?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_workspace_conflict(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(workspaceId),
+        FfiConverterOptionString.lower(filePath),
+        FfiConverterOptionString.lower(resolution),uniffiCallStatus
+    )
+}
 }
     
 open func resumeSchedule(hostId: String, scheduleId: String)  {try! rustCall() {
@@ -29700,6 +29714,7 @@ public enum FfiWorkspaceEventKind: Equatable, Hashable {
     case peerMessage
     case fileEdited
     case conflictWarning
+    case conflictResolved
     case workspaceMerged
 
 
@@ -29734,7 +29749,9 @@ public struct FfiConverterTypeFfiWorkspaceEventKind: FfiConverterRustBuffer {
         
         case 6: return .conflictWarning
         
-        case 7: return .workspaceMerged
+        case 7: return .conflictResolved
+        
+        case 8: return .workspaceMerged
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -29768,8 +29785,12 @@ public struct FfiConverterTypeFfiWorkspaceEventKind: FfiConverterRustBuffer {
             writeInt(&buf, Int32(6))
         
         
-        case .workspaceMerged:
+        case .conflictResolved:
             writeInt(&buf, Int32(7))
+        
+        
+        case .workspaceMerged:
+            writeInt(&buf, Int32(8))
         
         }
     }
@@ -37496,6 +37517,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_task_route_json() != 60901) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_workspace_conflict() != 65419) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resume_schedule() != 32926) {

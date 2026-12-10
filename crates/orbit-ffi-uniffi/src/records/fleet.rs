@@ -177,6 +177,7 @@ pub enum FfiWorkspaceEventKind {
     PeerMessage,
     FileEdited,
     ConflictWarning,
+    ConflictResolved,
     WorkspaceMerged,
 }
 

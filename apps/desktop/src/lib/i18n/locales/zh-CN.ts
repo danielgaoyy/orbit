@@ -2719,6 +2719,10 @@ export const zhCN: MessageDictionary = {
   "board.resetKeepNotesPlaceholder": "需要延续到新白板的架构红线或接口约定…",
   "board.resetConfirmAction": "确认重置白板",
   "board.resetSuccessToast": "共享白板已重置（旧内容已备份至 BOARD.history.md）",
+  "board.conflictsTitle": "文件冲突雷达 ({count})",
+  "board.resolveConflictAction": "标记已解决",
+  "board.resolveAllConflicts": "全部消警",
+  "board.conflictResolvedToast": "冲突雷达告警已消除",
 
   // 侧栏速问 (/btw) 热驻留安全隔离分叉会话
   "sideQuestion.title": "侧栏速问",

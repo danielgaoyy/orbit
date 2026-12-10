@@ -18,6 +18,11 @@
 - **分节局部更新 + 乐观并发控制**：修改特定 `## Section` 时应传入 `section` 与 `expected_revision`，通过 Compare-And-Swap（CAS）避免并发全量覆盖他人刚写入的决策与进展。
 - **`mission_goal` 与 `## Goal` 原子双向同步**：`update_workspace_goal_and_board` 与 `upsert_workspace_board_with_cas` 在同一 SQLite 事务内保持 `workspaces.mission_goal` 与 `BOARD.md` 中 `## Goal` 的一致性，避免创建期目标锁定。
 - **长期复用阶段重置（`reset_board` + `BOARD.history.md`）**：长期复用的 Workspace 可通过 `orbit_workspace(action="reset_board")` 或 `WireMessage::ResetWorkspaceBoard` 开启新阶段——若旧看板包含实质笔记，先追加备份至 `$ORBIT_HOME/workspaces/<ws_id>/BOARD.history.md`，再写入干净的 `BOARD.md`（新目标 + 可选保留约定）并推进 `workspaces.board_reset_seq` 文件编辑/冲突水位线，**同时保持左侧边栏中的历史会话完全不变**。
+- **冲突雷达闭环自消解（Conflict Radar Self-Resolution）**：
+  - 协议新增 `WorkspaceEventKind::ConflictResolved` 与 `WireMessage::ResolveWorkspaceConflict`；全仓通过 `orbit_protocol::compute_active_workspace_conflicts`（顺序无关 SSOT）计算未解冲突：支持按文件或全工作区消解，消解后若同一文件再发新一轮冲突预警仍可重新浮出；全员 Idle 超过 30 分钟（`WORKSPACE_CONFLICT_IDLE_DECAY_MS`）自动自然衰减。
+  - **Agent 自治闭环**：Agent 解决冲突后可直接调用 `orbit_workspace(action="resolve_conflict", file_path?, resolution?)`（Guardian Tier-1 自动放行），同步清除冷却缓存与 `roster_state` 并在 SQLite `recent_workspace_file_editors` 建立水位线，防止单方后续二次编辑误触发假冲突；冲突预警 Steer 提示与 `<orbit-workspace>` 注入均引导自消解并过滤已消解冲突，`workspace_peers` 同步返回 `active_conflicts`。
+  - **自动与人工消解**：干净的 `execute_worktree_handoff`（无 `--3way` 冲突）、归档/终止/移出导致冲突检出目录仅剩 ≤ 1 个活跃 Peer 时自动触发 `auto_resolve_stale_workspace_conflicts`；Desktop / Web / iOS / Android / HarmonyOS 均提供一键按文件或全部消解按钮。
+  - **Windows 路径归一**：Rust Daemon / Store / Hooks 与五端 UI 统一剥离 `\\?\` / `\\?\UNC\`、将 `\` 转为 `/` 后再剥离 `./`，并在 Windows 盘符/UNC 路径上执行大小写不敏感比对。
 
 ---
 

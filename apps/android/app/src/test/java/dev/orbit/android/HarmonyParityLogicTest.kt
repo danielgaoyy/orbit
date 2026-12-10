@@ -1,5 +1,6 @@
 package dev.orbit.android
 
+import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.parseStepDisplayModeStorage
 import dev.orbit.android.store.resolveCoalesceExplorationToggle
@@ -9,6 +10,7 @@ import dev.orbit.android.store.toStorageSlug
 import dev.orbit.android.ui.composer.COMPOSER_LONG_PRESS_DURATION_MS
 import dev.orbit.android.ui.composer.modelSupportsFastMode
 import dev.orbit.android.ui.sheets.SettingsDestination
+import dev.orbit.android.ui.sheets.activeWorkspaceConflicts
 import dev.orbit.android.ui.sheets.matchesGitDiscardConfirmation
 import dev.orbit.android.ui.sheets.searchOrbitSettings
 import dev.orbit.android.ui.shell.OrbitHeaderDegradedTone
@@ -69,6 +71,8 @@ import uniffi.orbit_ffi_uniffi.FfiToolStatus
 import uniffi.orbit_ffi_uniffi.FfiTurnLiveSegment
 import uniffi.orbit_ffi_uniffi.FfiTurnWorkCounts
 import uniffi.orbit_ffi_uniffi.FfiWorkSummaryResult
+import uniffi.orbit_ffi_uniffi.FfiWorkspaceEvent
+import uniffi.orbit_ffi_uniffi.FfiWorkspaceEventKind
 
 class HarmonyParityLogicTest {
 
@@ -1300,5 +1304,50 @@ class HarmonyParityLogicTest {
             FfiAgentMessageDeliveryStatus.DROPPED,
             visibleAgentMessageDeliveryStatus(FfiAgentMessageDeliveryStatus.DROPPED),
         )
+    }
+
+    @Test
+    fun workspaceConflictResolutionAndWindowsPathNormalization() {
+        assertEquals("C:/Repo/src/lib.rs", OrbitFormatters.normalizeConflictFilePath("\\\\?\\C:\\Repo\\src\\lib.rs"))
+        assertEquals("//server/share/repo", OrbitFormatters.normalizeConflictFilePath("\\\\?\\UNC\\server\\share\\repo\\"))
+        assertEquals("src/lib.rs", OrbitFormatters.shortFileLabel("\\\\?\\C:\\Repo\\src\\lib.rs", "c:/repo"))
+        assertEquals("src/main.rs", OrbitFormatters.conflictFilePathKey(".\\src\\main.rs"))
+        assertEquals("c:/repo/src/main.rs", OrbitFormatters.conflictFilePathKey("\\\\?\\C:\\Repo\\SRC\\Main.rs"))
+
+        val t0 = "2026-12-10T10:00:00Z"
+        val tOld = "2026-12-10T09:00:00Z"
+        val nowMs = java.time.Instant.parse("2026-12-10T10:15:00Z").toEpochMilli()
+
+        fun ev(seq: ULong, kind: FfiWorkspaceEventKind, filePath: String?, ts: String = t0) = FfiWorkspaceEvent(
+            seq = seq,
+            workspaceId = "ws_1",
+            agentId = "ag_1",
+            agentHandle = "peer",
+            kind = kind,
+            summary = "event $seq",
+            filePath = filePath,
+            createdAtRfc3339 = ts,
+        )
+
+        val events = listOf(
+            ev(1uL, FfiWorkspaceEventKind.CONFLICT_WARNING, "src\\a.rs"),
+            ev(2uL, FfiWorkspaceEventKind.CONFLICT_WARNING, "src/b.rs"),
+            ev(3uL, FfiWorkspaceEventKind.CONFLICT_RESOLVED, "./src/a.rs"),
+        )
+        val afterSingleResolve = activeWorkspaceConflicts(events, nowMs = nowMs, allPeersIdle = false)
+        assertEquals(listOf(2uL), afterSingleResolve.map { it.seq })
+
+        val afterRewarn = events + ev(4uL, FfiWorkspaceEventKind.CONFLICT_WARNING, "src/a.rs")
+        assertEquals(listOf(4uL, 2uL), activeWorkspaceConflicts(afterRewarn, nowMs = nowMs, allPeersIdle = false).map { it.seq })
+
+        val globalResolved = listOf(
+            ev(5uL, FfiWorkspaceEventKind.CONFLICT_RESOLVED, null),
+            ev(2uL, FfiWorkspaceEventKind.CONFLICT_WARNING, "src/b.rs"),
+        )
+        assertTrue(activeWorkspaceConflicts(globalResolved, nowMs = nowMs, allPeersIdle = false).isEmpty())
+
+        val stale = listOf(ev(1uL, FfiWorkspaceEventKind.CONFLICT_WARNING, "src/old.rs", tOld))
+        assertEquals(listOf(1uL), activeWorkspaceConflicts(stale, nowMs = nowMs, allPeersIdle = false).map { it.seq })
+        assertTrue(activeWorkspaceConflicts(stale, nowMs = nowMs, allPeersIdle = true).isEmpty())
     }
 }

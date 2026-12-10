@@ -1716,7 +1716,8 @@ impl OrbitStore {
     }
 
     /// Return distinct peer `(agent_id, agent_handle)` pairs who edited `file_path` in `workspace_id`
-    /// after `since` AND after the latest `board_reset_seq` (excluding `exclude_agent_id`). Used by the live Conflict Radar.
+    /// after `since`, after the latest `board_reset_seq`, AND after the latest matching
+    /// `conflict_resolved` watermark (excluding `exclude_agent_id`). Used by the live Conflict Radar.
     pub fn recent_workspace_file_editors(
         &self,
         workspace_id: &str,
@@ -1725,17 +1726,44 @@ impl OrbitStore {
         since: DateTime<Utc>,
     ) -> Result<Vec<(String, Option<String>)>, StoreError> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
+        let sql = if cfg!(windows) {
             "SELECT DISTINCT agent_id, agent_handle
              FROM workspace_events
              WHERE workspace_id = ?1
-               AND seq > COALESCE((SELECT board_reset_seq FROM workspaces WHERE workspace_id = ?1), 0)
+               AND seq > MAX(
+                   COALESCE((SELECT board_reset_seq FROM workspaces WHERE workspace_id = ?1), 0),
+                   COALESCE((
+                       SELECT MAX(seq) FROM workspace_events
+                       WHERE workspace_id = ?1
+                         AND kind = 'conflict_resolved'
+                         AND (file_path IS NULL OR file_path = '' OR LOWER(file_path) = LOWER(?2))
+                   ), 0)
+               )
+               AND kind = 'file_edited'
+               AND LOWER(file_path) = LOWER(?2)
+               AND agent_id IS NOT NULL
+               AND agent_id != ?3
+               AND created_at >= ?4"
+        } else {
+            "SELECT DISTINCT agent_id, agent_handle
+             FROM workspace_events
+             WHERE workspace_id = ?1
+               AND seq > MAX(
+                   COALESCE((SELECT board_reset_seq FROM workspaces WHERE workspace_id = ?1), 0),
+                   COALESCE((
+                       SELECT MAX(seq) FROM workspace_events
+                       WHERE workspace_id = ?1
+                         AND kind = 'conflict_resolved'
+                         AND (file_path IS NULL OR file_path = '' OR file_path = ?2)
+                   ), 0)
+               )
                AND kind = 'file_edited'
                AND file_path = ?2
                AND agent_id IS NOT NULL
                AND agent_id != ?3
-               AND created_at >= ?4",
-        )?;
+               AND created_at >= ?4"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(
             params![
                 workspace_id,
@@ -1825,6 +1853,7 @@ fn workspace_event_kind_str(kind: WorkspaceEventKind) -> &'static str {
         WorkspaceEventKind::PeerMessage => "peer_message",
         WorkspaceEventKind::FileEdited => "file_edited",
         WorkspaceEventKind::ConflictWarning => "conflict_warning",
+        WorkspaceEventKind::ConflictResolved => "conflict_resolved",
         WorkspaceEventKind::WorkspaceMerged => "workspace_merged",
     }
 }
@@ -1837,6 +1866,7 @@ fn parse_workspace_event_kind(raw: &str) -> WorkspaceEventKind {
         "peer_message" => WorkspaceEventKind::PeerMessage,
         "file_edited" => WorkspaceEventKind::FileEdited,
         "conflict_warning" => WorkspaceEventKind::ConflictWarning,
+        "conflict_resolved" => WorkspaceEventKind::ConflictResolved,
         "workspace_merged" => WorkspaceEventKind::WorkspaceMerged,
         _ => WorkspaceEventKind::PeerMessage,
     }
@@ -2725,5 +2755,78 @@ mod tests {
             a2.pinned_order > a1.pinned_order,
             "first pinned key must receive higher pinned_order so DESC sort places it first"
         );
+    }
+
+    #[test]
+    fn recent_workspace_file_editors_fences_edits_after_conflict_resolved() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let since = Utc::now() - chrono::Duration::minutes(30);
+        store
+            .upsert_workspace(&sample_ws("ws_fence", "Fence Test", "/repo"))
+            .expect("upsert workspace");
+
+        // Peer 1 and Peer 2 edit src/app.rs -> Peer 2 sees Peer 1 as a recent editor.
+        store
+            .append_workspace_event(
+                "ws_fence",
+                Some("ag_1"),
+                Some("alpha"),
+                WorkspaceEventKind::FileEdited,
+                "Edited src/app.rs",
+                Some("src/app.rs"),
+            )
+            .expect("edit 1");
+        store
+            .append_workspace_event(
+                "ws_fence",
+                Some("ag_2"),
+                Some("beta"),
+                WorkspaceEventKind::FileEdited,
+                "Edited src/app.rs",
+                Some("src/app.rs"),
+            )
+            .expect("edit 2");
+        let before_resolve = store
+            .recent_workspace_file_editors("ws_fence", "src/app.rs", "ag_2", since)
+            .expect("editors before resolve");
+        assert_eq!(before_resolve.len(), 1);
+        assert_eq!(before_resolve[0].0, "ag_1");
+
+        // Resolve conflict on src/app.rs -> prior edits are fenced off so a single follow-up edit
+        // by ag_2 does NOT falsely re-trigger against pre-resolution edits by ag_1.
+        store
+            .append_workspace_event(
+                "ws_fence",
+                Some("ag_2"),
+                Some("beta"),
+                WorkspaceEventKind::ConflictResolved,
+                "Resolved src/app.rs",
+                Some("src/app.rs"),
+            )
+            .expect("resolve");
+        let after_resolve = store
+            .recent_workspace_file_editors("ws_fence", "src/app.rs", "ag_2", since)
+            .expect("editors after resolve");
+        assert!(
+            after_resolve.is_empty(),
+            "edits at or before ConflictResolved must be fenced off"
+        );
+
+        // A NEW edit by ag_1 after resolution IS visible again to ag_2.
+        store
+            .append_workspace_event(
+                "ws_fence",
+                Some("ag_1"),
+                Some("alpha"),
+                WorkspaceEventKind::FileEdited,
+                "Edited src/app.rs again",
+                Some("src/app.rs"),
+            )
+            .expect("edit 3");
+        let after_new_edit = store
+            .recent_workspace_file_editors("ws_fence", "src/app.rs", "ag_2", since)
+            .expect("editors after new edit");
+        assert_eq!(after_new_edit.len(), 1);
+        assert_eq!(after_new_edit[0].0, "ag_1");
     }
 }

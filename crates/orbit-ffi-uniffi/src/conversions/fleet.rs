@@ -71,7 +71,7 @@ ffi_from_struct!(WorkspaceBoardSnapshot => FfiWorkspaceBoardSnapshot |v| {
 });
 ffi_from_enum!(WorkspaceEventKind => FfiWorkspaceEventKind {
     PeerJoined, PeerFinished, BoardUpdated, PeerMessage, FileEdited,
-    ConflictWarning, WorkspaceMerged
+    ConflictWarning, ConflictResolved, WorkspaceMerged
 });
 ffi_from_struct!(WorkspaceEventRecord => FfiWorkspaceEvent |v| {
     seq, workspace_id, agent_id, agent_handle, kind, summary, file_path,

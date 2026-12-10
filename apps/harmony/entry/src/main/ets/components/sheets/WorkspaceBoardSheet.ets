@@ -6,8 +6,10 @@ import {
 import {
   AgentCardDto,
   WorkspaceEventRecordDto,
+  computeActiveWorkspaceConflicts,
   formatCompactRelativeTime,
-  formatProviderLabel
+  formatProviderLabel,
+  shortConflictFileLabel
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
@@ -209,11 +211,86 @@ export struct WorkspaceBoardSheet {
     .layoutWeight(1)
   }
 
+  private activeConflicts(): WorkspaceEventRecordDto[] {
+    const allIdle = this.peerList.every(
+      (ag: AgentCardDto): boolean => !ag.is_running && !ag.is_awaiting_permission && ag.has_pending_async_work !== true
+    );
+    return computeActiveWorkspaceConflicts(this.store.workspaceEvents, 0, Date.now(), allIdle);
+  }
+
   @Builder
   private renderPeersTab() {
     List({ space: OrbitTokens.SPACE_MD }) {
+      if (this.activeConflicts().length > 0) {
+        ListItem() {
+          Column({ space: OrbitTokens.SPACE_SM }) {
+            Row({ space: OrbitTokens.SPACE_XS }) {
+              Text($r('app.string.board_conflictsTitle', this.activeConflicts().length))
+                .attributeModifier(orbitTextSubhead(this.store.palette.statusWarning, FontWeight.Bold))
+                .layoutWeight(1)
+              Button(
+                this.activeConflicts().length > 1
+                  ? $r('app.string.board_resolveAllConflicts')
+                  : $r('app.string.board_resolveConflictAction'),
+                { type: ButtonType.Capsule, stateEffect: true }
+              )
+                .attributeModifier(orbitButtonMeta(this.store.palette.statusWarning, this.store.palette.statusWarningSoft))
+                .height(28)
+                .padding({ left: 10, right: 10 })
+                .onClick((): void => {
+                  this.store.resolveWorkspaceConflict(this.store.activeWorkspaceId(), null);
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            ForEach(
+              this.activeConflicts().slice(0, 5),
+              (ev: WorkspaceEventRecordDto): void => {
+                Row({ space: OrbitTokens.SPACE_SM }) {
+                  Column({ space: 2 }) {
+                    Text(ev.summary)
+                      .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary))
+                      .maxLines(2)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (ev.file_path !== undefined && ev.file_path !== null && ev.file_path.trim().length > 0) {
+                      Text(shortConflictFileLabel(ev.file_path, this.store.activeCwd))
+                        .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  Button({ type: ButtonType.Circle, stateEffect: true }) {
+                    SymbolGlyph($r('sys.symbol.checkmark'))
+                      .fontSize(13)
+                      .fontColor([this.store.palette.statusWarning])
+                  }
+                  .width(28)
+                  .height(28)
+                  .backgroundColor(this.store.palette.statusWarningSoft)
+                  .accessibilityText($r('app.string.board_resolveConflictAction'))
+                  .onClick((): void => {
+                    this.store.resolveWorkspaceConflict(this.store.activeWorkspaceId(), ev.file_path ?? null);
+                  })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Top)
+              },
+              (ev: WorkspaceEventRecordDto): string => `ws_conflict_${ev.seq}`
+            )
+          }
+          .width('100%')
+          .padding(OrbitTokens.SPACE_MD)
+          .backgroundColor(this.store.palette.statusWarningSoft)
+          .borderRadius(OrbitTokens.RADIUS_LG)
+        }
+      }
+
       ListItem() {
-        OrbitSectionHeader({ title: `Workspace Peers (${this.peerList.length})`, isFirst: true })
+        OrbitSectionHeader({ title: `Workspace Peers (${this.peerList.length})`, isFirst: this.activeConflicts().length === 0 })
       }
 
       if (this.peerList.length === 0) {

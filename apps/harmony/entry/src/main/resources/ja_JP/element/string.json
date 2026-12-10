@@ -1213,6 +1213,14 @@
       "value": "旧デーモンでは通常保存が無効です（下書き保持）。更新または強制上書きしてください"
     },
     {
+      "name": "board_conflictResolvedToast",
+      "value": "競合アラートを解消しました"
+    },
+    {
+      "name": "board_conflictsTitle",
+      "value": "ファイル競合 (%d)"
+    },
+    {
       "name": "board_dev_scripts",
       "value": "スクリプト"
     },
@@ -1279,6 +1287,14 @@
     {
       "name": "board_refresh_aria",
       "value": "BOARD.md を更新"
+    },
+    {
+      "name": "board_resolveAllConflicts",
+      "value": "すべて解決"
+    },
+    {
+      "name": "board_resolveConflictAction",
+      "value": "解決済みにする"
     },
     {
       "name": "board_revision_badge",

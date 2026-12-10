@@ -2751,6 +2751,10 @@ export const en = {
   "board.resetKeepNotesPlaceholder": "Architecture invariants or conventions to carry forward…",
   "board.resetConfirmAction": "Reset board",
   "board.resetSuccessToast": "Shared board reset (previous notes backed up to BOARD.history.md)",
+  "board.conflictsTitle": "Conflicts ({count})",
+  "board.resolveConflictAction": "Mark resolved",
+  "board.resolveAllConflicts": "Resolve all",
+  "board.conflictResolvedToast": "Conflict alert cleared",
 
   // Side Question (/btw) warm isolated side sessions
   "sideQuestion.title": "Side Question",

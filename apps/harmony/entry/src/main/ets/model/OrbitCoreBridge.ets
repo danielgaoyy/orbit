@@ -1120,6 +1120,17 @@ export class OrbitCoreBridge
     });
   }
 
+  public resolveWorkspaceConflict(
+    hostId: string,
+    workspaceId: string,
+    filePath?: string | null,
+    resolution?: string | null
+  ): void {
+    this.traceVoidSync('resolveWorkspaceConflict', 0, (): void => {
+      this.core.resolveWorkspaceConflict(hostId, workspaceId, filePath, resolution);
+    });
+  }
+
   public spawnWorkspacePeerJson(reqJson: string): string {
     return this.traceJsonSync('spawnWorkspacePeerJson', (): string => {
       return this.core.spawnWorkspacePeerJson(reqJson);

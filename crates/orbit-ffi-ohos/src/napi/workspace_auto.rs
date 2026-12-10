@@ -69,6 +69,18 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn resolve_workspace_conflict(
+        &self,
+        host_id: String,
+        workspace_id: String,
+        file_path: Option<String>,
+        resolution: Option<String>,
+    ) {
+        self.facade
+            .resolve_workspace_conflict(&host_id, &workspace_id, file_path, resolution);
+    }
+
+    #[napi]
     pub fn spawn_workspace_peer_json(&self, req_json: String) -> Result<String> {
         self.facade
             .spawn_workspace_peer_json(&req_json)

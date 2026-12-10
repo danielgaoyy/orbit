@@ -4071,7 +4071,11 @@ public final class OrbitIosStore: ObservableObject {
                 where oldEvents[workspaceId] != detail.workspaceEvents[workspaceId] {
                 let key = WorkspaceEventsKey(hostId: hostId, workspaceId: workspaceId)
                 let events = detail.workspaceEvents[workspaceId] ?? workspaceEventsCache[key] ?? []
-                workspaceConflictCounts[key] = events.reduce(0) { $0 + ($1.kind == .conflictWarning ? 1 : 0) }
+                let allPeersIdle = Self.areWorkspacePeersIdle(agents: detail.agents, workspaceId: workspaceId)
+                workspaceConflictCounts[key] = Self.activeWorkspaceConflicts(
+                    from: events,
+                    allPeersIdle: allPeersIdle
+                ).count
             }
             hostDetailsByHostId[hostId] = detail
         }
@@ -8239,7 +8243,14 @@ public final class OrbitIosStore: ObservableObject {
                 self.workspaceEventReadAt[key] = ProcessInfo.processInfo.systemUptime
                 self.touchWorkspaceEvents(key)
                 let visibleEvents = self.detail(forHostId: hid)?.workspaceEvents[workspaceId] ?? events
-                self.workspaceConflictCounts[key] = visibleEvents.reduce(0) { $0 + ($1.kind == .conflictWarning ? 1 : 0) }
+                let allPeersIdle = Self.areWorkspacePeersIdle(
+                    agents: self.detail(forHostId: hid)?.agents ?? [],
+                    workspaceId: workspaceId
+                )
+                self.workspaceConflictCounts[key] = Self.activeWorkspaceConflicts(
+                    from: visibleEvents,
+                    allPeersIdle: allPeersIdle
+                ).count
                 var nextCache = self.workspaceEventsCache
                 nextCache[key] = events
                 if self.workspaceEventRecency.count > 64 {
@@ -8255,9 +8266,81 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
+    public static func areWorkspacePeersIdle(agents: [FfiAgentCard], workspaceId: String) -> Bool {
+        let activePeers = agents.filter {
+            $0.workspaceId == workspaceId && $0.archivedAtRfc3339 == nil
+        }
+        return activePeers.allSatisfy { ag in
+            !ag.isRunning && !ag.isAwaitingPermission && !ag.hasPendingAsyncWork
+        }
+    }
+
+    public static func activeWorkspaceConflicts(
+        from events: [FfiWorkspaceEvent],
+        boardResetSeq: UInt64 = 0,
+        allPeersIdle: Bool = false,
+        nowMs: Int64? = nil
+    ) -> [FfiWorkspaceEvent] {
+        guard !events.isEmpty else { return [] }
+        let inputs: [OrbitWorkspaceConflictLogic.EventInput] = events.enumerated().map { idx, ev in
+            let kind: OrbitWorkspaceConflictLogic.EventKind
+            switch ev.kind {
+            case .conflictWarning: kind = .conflictWarning
+            case .conflictResolved: kind = .conflictResolved
+            case .boardUpdated: kind = .boardUpdated
+            default: kind = .other
+            }
+            return OrbitWorkspaceConflictLogic.EventInput(
+                index: idx,
+                seq: ev.seq,
+                kind: kind,
+                summary: ev.summary,
+                filePath: ev.filePath,
+                createdAtRfc3339: ev.createdAtRfc3339
+            )
+        }
+        let effectiveNowMs = nowMs ?? OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: Date().timeIntervalSince1970)
+        let indices = OrbitWorkspaceConflictLogic.activeConflictIndices(
+            from: inputs,
+            boardResetSeq: boardResetSeq,
+            nowMs: effectiveNowMs,
+            allPeersIdle: allPeersIdle
+        )
+        return indices.map { events[$0] }
+    }
+
     public var activeWorkspaceConflictEvents: [FfiWorkspaceEvent] {
         guard let ws = activeWorkspace else { return [] }
-        return workspaceEvents(for: ws.workspaceId).filter { $0.kind == .conflictWarning }
+        let agents = selectedHostId.flatMap { detail(forHostId: $0)?.agents } ?? []
+        let allPeersIdle = Self.areWorkspacePeersIdle(agents: agents, workspaceId: ws.workspaceId)
+        return Self.activeWorkspaceConflicts(
+            from: workspaceEvents(for: ws.workspaceId),
+            allPeersIdle: allPeersIdle
+        )
+    }
+
+    public func resolveWorkspaceConflict(
+        workspaceId: String,
+        filePath: String? = nil,
+        resolution: String? = nil,
+        hostId: String? = nil
+    ) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let core, let hid = resolvedHost, !hid.isEmpty else { return }
+        let cleanFile = filePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanResolution = resolution?.trimmingCharacters(in: .whitespacesAndNewlines)
+        coreWriteQueue.async {
+            core.resolveWorkspaceConflict(
+                hostId: hid,
+                workspaceId: workspaceId,
+                filePath: (cleanFile?.isEmpty == false) ? cleanFile : nil,
+                resolution: (cleanResolution?.isEmpty == false) ? cleanResolution : nil
+            )
+            core.fetchWorkspaceEvents(hostId: hid, workspaceId: workspaceId, limit: 60)
+        }
+        hapticLight()
+        showToast(OrbitL10n.tr("Conflict alert cleared"))
     }
 
     public func organizeStatus(forProjectRoot root: String, hostId: String? = nil) -> FfiWorkspaceOrganizeStatus? {

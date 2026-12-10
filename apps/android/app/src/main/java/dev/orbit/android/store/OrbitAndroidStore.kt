@@ -12,6 +12,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.orbit.android.BuildConfig
+import dev.orbit.android.R
 import dev.orbit.android.notifications.ExternalDeepLinkDisposition
 import dev.orbit.android.notifications.OrbitDeepLinkAction
 import dev.orbit.android.notifications.OrbitDeepLinkSecurityPolicy

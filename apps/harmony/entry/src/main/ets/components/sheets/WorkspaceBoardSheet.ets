@@ -225,13 +225,13 @@ export struct WorkspaceBoardSheet {
         ListItem() {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Row({ space: OrbitTokens.SPACE_XS }) {
-              Text($r('app.string.board_conflicts_title', this.activeConflicts().length))
+              Text($r('app.string.board_conflictsTitle', this.activeConflicts().length))
                 .attributeModifier(orbitTextSubhead(this.store.palette.statusWarning, FontWeight.Bold))
                 .layoutWeight(1)
               Button(
                 this.activeConflicts().length > 1
-                  ? $r('app.string.board_resolve_all_conflicts')
-                  : $r('app.string.board_resolve_conflict_action'),
+                  ? $r('app.string.board_resolveAllConflicts')
+                  : $r('app.string.board_resolveConflictAction'),
                 { type: ButtonType.Capsule, stateEffect: true }
               )
                 .attributeModifier(orbitButtonMeta(this.store.palette.statusWarning, this.store.palette.statusWarningSoft))
@@ -271,7 +271,7 @@ export struct WorkspaceBoardSheet {
                   .width(28)
                   .height(28)
                   .backgroundColor(this.store.palette.statusWarningSoft)
-                  .accessibilityText($r('app.string.board_resolve_conflict_action'))
+                  .accessibilityText($r('app.string.board_resolveConflictAction'))
                   .onClick((): void => {
                     this.store.resolveWorkspaceConflict(this.store.activeWorkspaceId(), ev.file_path ?? null);
                   })

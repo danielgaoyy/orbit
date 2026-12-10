@@ -2501,13 +2501,13 @@ export struct OrbitScopedBoardTabView {
             ListItem() {
               Column({ space: OrbitTokens.SPACE_SM }) {
                 Row({ space: OrbitTokens.SPACE_XS }) {
-                  Text($r('app.string.board_conflicts_title', this.conflictRows.length))
+                  Text($r('app.string.board_conflictsTitle', this.conflictRows.length))
                     .attributeModifier(orbitTextSubhead(ORBIT_COLOR.statusWarning, FontWeight.Bold))
                     .layoutWeight(1)
                   Button(
                     this.conflictRows.length > 1
-                      ? $r('app.string.board_resolve_all_conflicts')
-                      : $r('app.string.board_resolve_conflict_action'),
+                      ? $r('app.string.board_resolveAllConflicts')
+                      : $r('app.string.board_resolveConflictAction'),
                     { type: ButtonType.Capsule, stateEffect: true }
                   )
                     .attributeModifier(orbitButtonMeta(ORBIT_COLOR.statusWarning, ORBIT_COLOR.statusWarningSoft))
@@ -2550,7 +2550,7 @@ export struct OrbitScopedBoardTabView {
                       .width(28)
                       .height(28)
                       .backgroundColor(ORBIT_COLOR.statusWarningSoft)
-                      .accessibilityText($r('app.string.board_resolve_conflict_action'))
+                      .accessibilityText($r('app.string.board_resolveConflictAction'))
                       .onClick((): void => {
                         if (this.boardData !== null) {
                           this.store.resolveWorkspaceConflict(

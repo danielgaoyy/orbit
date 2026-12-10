@@ -11140,7 +11140,7 @@ export class OrbitHarmonyStore {
     try {
       this.bridge.resolveWorkspaceConflict(resolvedHost, cleanWsId, cleanFile, cleanRes);
       this.bridge.fetchWorkspaceEvents(resolvedHost, cleanWsId, 60);
-      this.showToastResource($r('app.string.board_conflict_resolved_toast'), false);
+      this.showToastResource($r('app.string.board_conflictResolvedToast'), false);
       this.triggerHapticPreset('selection');
       if (resolvedHost === this.selectedHostId && cleanWsId === this.activeWorkspaceId()) {
         this.refreshWorkspaceBoard();

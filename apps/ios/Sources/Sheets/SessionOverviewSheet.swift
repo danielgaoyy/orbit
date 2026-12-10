@@ -166,6 +166,28 @@ struct SessionOverviewPanel: View {
         store.activeProviderSubagents.filter { !store.isSubagentArchived(kind: "native", id: $0.subagentId) }
     }
 
+    private func standaloneInsightSubagents(
+        managed: [(hostId: String, agent: FfiAgentCard)],
+        native: [FfiProviderSubagentDescriptor]
+    ) -> [FfiSessionSubagentEntry] {
+        let managedIds = Set(managed.map(\.agent.agentId))
+        let nativeIds = Set(native.map(\.subagentId))
+        let managedTitles = Set(managed.map { $0.agent.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        return (insights?.subagents ?? []).filter { entry in
+            if let childId = entry.childAgentId, !childId.isEmpty, managedIds.contains(childId) {
+                return false
+            }
+            if let providerId = entry.providerSubagentId, !providerId.isEmpty, nativeIds.contains(providerId) {
+                return false
+            }
+            let normRole = entry.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normRole.isEmpty && managedTitles.contains(normRole) && (entry.childAgentId ?? "").isEmpty {
+                return false
+            }
+            return true
+        }
+    }
+
     private func scrollToOverviewSection(
         _ section: OrbitStageActivityPrimarySection,
         using proxy: ScrollViewProxy,
@@ -191,6 +213,7 @@ struct SessionOverviewPanel: View {
         let outline = (cachedOutlineKey == outlineKey) ? cachedOutlineItems : computeTurnOutlineItems()
         let managed = managedSubagents
         let native = providerSubagents
+        let standaloneInsights = standaloneInsightSubagents(managed: managed, native: native)
         let tasks = insights?.backgroundTasks ?? []
         let files = insights?.touchedFiles ?? []
 
@@ -205,8 +228,8 @@ struct SessionOverviewPanel: View {
                         sessionUsageCard(usage)
                     }
 
-                    if !managed.isEmpty || !native.isEmpty {
-                        subagentsSection(managed: managed, native: native)
+                    if !managed.isEmpty || !native.isEmpty || !standaloneInsights.isEmpty {
+                        subagentsSection(managed: managed, native: native, standaloneInsights: standaloneInsights)
                             .id(OrbitStageActivityPrimarySection.subagents)
                     }
 
@@ -231,12 +254,12 @@ struct SessionOverviewPanel: View {
             .orbitSoftScrollEdgeEffect()
             .onAppear {
                 if let focus = store.overviewFocusSection {
-                    scrollToOverviewSection(focus, using: scrollProxy, hasSubagents: !managed.isEmpty || !native.isEmpty, hasTasks: !tasks.isEmpty)
+                    scrollToOverviewSection(focus, using: scrollProxy, hasSubagents: !managed.isEmpty || !native.isEmpty || !standaloneInsights.isEmpty, hasTasks: !tasks.isEmpty)
                 }
             }
             .onChange(of: store.overviewFocusSection) { focus in
                 if let focus {
-                    scrollToOverviewSection(focus, using: scrollProxy, hasSubagents: !managed.isEmpty || !native.isEmpty, hasTasks: !tasks.isEmpty)
+                    scrollToOverviewSection(focus, using: scrollProxy, hasSubagents: !managed.isEmpty || !native.isEmpty || !standaloneInsights.isEmpty, hasTasks: !tasks.isEmpty)
                 }
             }
         }
@@ -361,12 +384,13 @@ struct SessionOverviewPanel: View {
 
     private func subagentsSection(
         managed: [(hostId: String, agent: FfiAgentCard)],
-        native: [FfiProviderSubagentDescriptor]
+        native: [FfiProviderSubagentDescriptor],
+        standaloneInsights: [FfiSessionSubagentEntry]
     ) -> some View {
         let managedRows = managed.enumerated().map { idx, entry in
             ManagedSubagentRow(index: idx, hostId: entry.hostId, agent: entry.agent)
         }
-        let total = managed.count + native.count
+        let total = managed.count + native.count + standaloneInsights.count
         let parentHost = store.selectedHostId ?? ""
         let parentAgent = store.selectedAgentId ?? ""
         let parentInFlight = store.activeAgent?.isSessionInFlight ?? false
@@ -454,7 +478,7 @@ struct SessionOverviewPanel: View {
                     }
                     .buttonStyle(.plain)
 
-                    if row.index < managedRows.count - 1 || !native.isEmpty {
+                    if row.index < managedRows.count - 1 || !native.isEmpty || !standaloneInsights.isEmpty {
                         OrbitHairline().padding(.leading, 44)
                     }
                 }
@@ -515,7 +539,52 @@ struct SessionOverviewPanel: View {
                     }
                     .buttonStyle(.plain)
 
-                    if idx < native.count - 1 {
+                    if idx < native.count - 1 || !standaloneInsights.isEmpty {
+                        OrbitHairline().padding(.leading, 44)
+                    }
+                }
+
+                ForEach(Array(standaloneInsights.enumerated()), id: \.element.id) { idx, entry in
+                    let isRunning = entry.status == .running && parentInFlight
+                    let dotColor: Color? = isRunning
+                        ? palette.direct
+                        : (entry.status == .failed ? palette.danger : nil)
+                    let displayTitle = entry.role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? OrbitL10n.tr("Subagent")
+                        : entry.role
+                    let statusLabel: String = {
+                        switch entry.status {
+                        case .running: return isRunning ? OrbitL10n.tr("Running") : OrbitL10n.tr("Completed")
+                        case .completed: return OrbitL10n.tr("Completed")
+                        case .failed: return OrbitL10n.tr("Failed")
+                        case .denied: return OrbitL10n.tr("Canceled")
+                        }
+                    }()
+                    HStack(spacing: OrbitSpacing.sm) {
+                        CachedSubagentAvatarView(
+                            seed: entry.avatarSlug ?? entry.id,
+                            size: 22,
+                            statusDotColor: dotColor
+                        )
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(displayTitle)
+                                .font(OrbitTypography.subhead(.medium))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+                            Text(statusLabel)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(entry.status == .failed ? palette.danger : palette.fgMuted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, OrbitSpacing.md)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+                    .accessibilityElement(children: .combine)
+
+                    if idx < standaloneInsights.count - 1 {
                         OrbitHairline().padding(.leading, 44)
                     }
                 }

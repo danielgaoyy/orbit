@@ -169,6 +169,8 @@ import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiGoalStatus
 import uniffi.orbit_ffi_uniffi.FfiHighlightedCode
 import uniffi.orbit_ffi_uniffi.FfiHighlightedLine
+import uniffi.orbit_ffi_uniffi.FfiProviderSubagentStatus
+import uniffi.orbit_ffi_uniffi.FfiSessionBackgroundTaskStatus
 import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceFile
@@ -381,6 +383,17 @@ fun StreamStageScreen(
                 !it.agent.isAwaitingPermission
         }
     }
+    val runningProviderSubagentsCount = remember(ui.hostDetail?.providerSubagents, currentAgentId) {
+        if (currentAgentId.isBlank()) 0
+        else ui.hostDetail?.providerSubagents?.get(currentAgentId).orEmpty().count {
+            it.status == FfiProviderSubagentStatus.RUNNING
+        }
+    }
+    val runningBackgroundTasksCount = remember(stage?.insights?.backgroundTasks) {
+        stage?.insights?.backgroundTasks.orEmpty().count {
+            it.status == FfiSessionBackgroundTaskStatus.RUNNING
+        }
+    }
     val armedTimersCount = remember(ui.hostDetail?.conditionalTimers, currentAgentId) {
         if (currentAgentId.isBlank()) 0
         else ui.hostDetail?.conditionalTimers.orEmpty().count {
@@ -394,8 +407,11 @@ fun StreamStageScreen(
                 (it.status == FfiGoalStatus.RUNNING || it.status == FfiGoalStatus.VERIFYING)
         }
     }
-    val showBackgroundActivityWave = !isActiveAgentRunning &&
-        (runningSubagents.isNotEmpty() || armedTimersCount > 0 || activeGoalRunning)
+    val totalRunningSubagentsCount = runningSubagents.size + runningProviderSubagentsCount
+    val showBackgroundActivityWave = awaitingSubagents.isNotEmpty() || (
+        !isActiveAgentRunning &&
+            (totalRunningSubagentsCount > 0 || runningBackgroundTasksCount > 0 || armedTimersCount > 0 || activeGoalRunning)
+        )
 
     val listState = rememberLazyListState()
 
@@ -1236,9 +1252,13 @@ fun StreamStageScreen(
                                     contentType = "activity_wave",
                                 ) {
                                     StageActivityWaveRow(
+                                        awaitingSubagents = awaitingSubagents,
                                         runningSubagents = runningSubagents,
+                                        totalRunningSubagentsCount = totalRunningSubagentsCount,
+                                        runningBackgroundTasksCount = runningBackgroundTasksCount,
                                         armedTimersCount = armedTimersCount,
                                         activeGoalRunning = activeGoalRunning,
+                                        isForegroundRunning = isActiveAgentRunning,
                                         onOpenSubagent = { child ->
                                             if (onInspectSubagent != null) {
                                                 onInspectSubagent(
@@ -1260,16 +1280,17 @@ fun StreamStageScreen(
                                 }
                             }
 
-                            // Trailing scroll-under clearance so last row clears the floating composer (`H-19`)
+                            // Trailing scroll-under clearance so last row & ActivityWave clear BOTH
+                            // the bottom feather veil (34dp) AND the 48dp Jump-to-Bottom FAB (`H-19`).
                             if (hasTrailingClearance) {
                                 item(
                                     key = "stage_composer_clearance",
                                     contentType = "clearance",
                                 ) {
                                     val clearanceDp = if (scrollUnderEnabled) {
-                                        (bottomDeckHeightDp + OrbitSpacing.xl).coerceAtLeast(112.dp)
+                                        (bottomDeckHeightDp + 56.dp).coerceAtLeast(124.dp)
                                     } else {
-                                        OrbitSpacing.lg
+                                        48.dp
                                     }
                                     Spacer(modifier = Modifier.height(clearanceDp))
                                 }
@@ -1849,9 +1870,13 @@ internal fun OrbitJumpToBottomButton(
 
 @Composable
 private fun StageActivityWaveRow(
+    awaitingSubagents: List<ScopedChildSubagent>,
     runningSubagents: List<ScopedChildSubagent>,
+    totalRunningSubagentsCount: Int,
+    runningBackgroundTasksCount: Int,
     armedTimersCount: Int,
     activeGoalRunning: Boolean,
+    isForegroundRunning: Boolean,
     onOpenSubagent: (ScopedChildSubagent) -> Unit,
     onOpenAutomations: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1868,16 +1893,44 @@ private fun StageActivityWaveRow(
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (runningSubagents.isNotEmpty()) {
-            val first = runningSubagents.first()
+        if (awaitingSubagents.isNotEmpty()) {
+            val first = awaitingSubagents.first()
             ActivityWavePill(onClick = { onOpenSubagent(first) }) {
-                OrbitSubagentAvatar(
-                    seed = first.agent.agentId,
-                    size = 16.dp,
-                    statusDotColor = colors.primary,
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.TriangleAlert,
+                    contentDescription = null,
+                    tint = colors.warning,
+                    size = 13.dp,
                 )
                 Text(
-                    text = stringResource(R.string.stage_w1_activity_running_subagents, runningSubagents.size),
+                    text = stringResource(R.string.stage_w1_activity_awaiting_subagents, awaitingSubagents.size),
+                    style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
+                    color = colors.warning,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        if (!isForegroundRunning && totalRunningSubagentsCount > 0) {
+            val first = runningSubagents.firstOrNull()
+            ActivityWavePill(onClick = { if (first != null) onOpenSubagent(first) else onOpenAutomations() }) {
+                if (first != null) {
+                    OrbitSubagentAvatar(
+                        seed = first.agent.agentId,
+                        size = 16.dp,
+                        statusDotColor = colors.primary,
+                    )
+                } else {
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.Layers,
+                        contentDescription = null,
+                        tint = colors.primary,
+                        size = 13.dp,
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.stage_w1_activity_running_subagents, totalRunningSubagentsCount),
                     style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.fgSecondary,
                     maxLines = 1,
@@ -1886,7 +1939,25 @@ private fun StageActivityWaveRow(
             }
         }
 
-        if (armedTimersCount > 0) {
+        if (!isForegroundRunning && runningBackgroundTasksCount > 0) {
+            ActivityWavePill(onClick = onOpenAutomations) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.Terminal,
+                    contentDescription = null,
+                    tint = colors.fgSecondary,
+                    size = 13.dp,
+                )
+                Text(
+                    text = stringResource(R.string.stage_w1_activity_background_tasks, runningBackgroundTasksCount),
+                    style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
+                    color = colors.fgSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        if (!isForegroundRunning && armedTimersCount > 0) {
             ActivityWavePill(onClick = onOpenAutomations) {
                 OrbitLucideIcon(
                     iconRes = OrbitLucideIcons.Timer,
@@ -1904,7 +1975,7 @@ private fun StageActivityWaveRow(
             }
         }
 
-        if (activeGoalRunning) {
+        if (!isForegroundRunning && activeGoalRunning) {
             ActivityWavePill(onClick = onOpenAutomations) {
                 OrbitLucideIcon(
                     iconRes = OrbitLucideIcons.Target,

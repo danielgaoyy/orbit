@@ -5193,6 +5193,14 @@
       "value": "%d subagents waiting for approval"
     },
     {
+      "name": "stage_activity_background_tasks",
+      "value": "%d background task"
+    },
+    {
+      "name": "stage_activity_background_tasks_plural",
+      "value": "%d background tasks"
+    },
+    {
       "name": "stage_activity_goal",
       "value": "Autonomous goal running"
     },

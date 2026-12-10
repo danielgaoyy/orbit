@@ -5193,6 +5193,14 @@
       "value": "%d 个子代理等待审批"
     },
     {
+      "name": "stage_activity_background_tasks",
+      "value": "%d 个后台任务"
+    },
+    {
+      "name": "stage_activity_background_tasks_plural",
+      "value": "%d 个后台任务"
+    },
+    {
       "name": "stage_activity_goal",
       "value": "自主目标运行中"
     },

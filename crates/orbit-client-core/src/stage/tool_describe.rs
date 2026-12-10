@@ -998,6 +998,28 @@ pub fn summarize_work_items(
                 }
             )
         })
+        .or_else(|| {
+            items.iter().rev().find(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::PermissionRequest {
+                        resolved_decision: None,
+                        ..
+                    } | TimelineItemView::QuestionRequest {
+                        resolved_answers: None,
+                        ..
+                    }
+                )
+            })
+        })
+        .or_else(|| {
+            items.iter().rev().find(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::ToolCall { .. } | TimelineItemView::AssistantThinking { .. }
+                )
+            })
+        })
         .or_else(|| items.last());
     let (live_label, live_detail) = build_live_step_status(active_tail);
 

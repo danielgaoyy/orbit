@@ -3979,6 +3979,11 @@
     "zh-CN": "%d 个子代理运行中",
     "ja": "%d 件のサブエージェントが実行中"
   },
+  "stage_activity_background_tasks": {
+    "en": "%d background task",
+    "zh-CN": "%d 个后台任务",
+    "ja": "%d 件のバックグラウンドタスク"
+  },
   "stage_activity_timers": {
     "en": "%d timer armed",
     "zh-CN": "%d 个定时器等待中",
@@ -6368,6 +6373,11 @@
     "en": "%d subagents running",
     "zh-CN": "%d 个子代理运行中",
     "ja": "%d 件のサブエージェントが実行中"
+  },
+  "stage_activity_background_tasks_plural": {
+    "en": "%d background tasks",
+    "zh-CN": "%d 个后台任务",
+    "ja": "%d 件のバックグラウンドタスク"
   },
   "stage_activity_timers_plural": {
     "en": "%d timers armed",

@@ -5193,6 +5193,14 @@
       "value": "%d 件のサブエージェントが承認待ち"
     },
     {
+      "name": "stage_activity_background_tasks",
+      "value": "%d 件のバックグラウンドタスク"
+    },
+    {
+      "name": "stage_activity_background_tasks_plural",
+      "value": "%d 件のバックグラウンドタスク"
+    },
+    {
       "name": "stage_activity_goal",
       "value": "自律ゴール実行中"
     },

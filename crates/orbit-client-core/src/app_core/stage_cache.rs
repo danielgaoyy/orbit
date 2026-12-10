@@ -616,6 +616,8 @@ pub(super) fn agent_stage_meta_unchanged(prev: &AgentSummary, next: &AgentSummar
         && prev.forked_from_agent_id == next.forked_from_agent_id
         && prev.forked_at_seq == next.forked_at_seq
         && prev.has_pending_async_work == next.has_pending_async_work
+        && prev.waiting_on == next.waiting_on
+        && prev.foreground_started_at_ms == next.foreground_started_at_ms
         && prev.queued_prompts.len() == next.queued_prompts.len()
         && prev
             .queued_prompts

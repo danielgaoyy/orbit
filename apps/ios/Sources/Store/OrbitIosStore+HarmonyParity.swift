@@ -908,4 +908,47 @@ extension OrbitIosStore {
             )
         }
     }
+
+    public func forkConversationScoped(
+        hostId: String,
+        agentId: String,
+        worktree: Bool
+    ) {
+        guard !hostId.isEmpty, !agentId.isEmpty else { return }
+        OrbitHaptics.trigger(.action)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.runScopedCoreRpc(hostId: hostId) { core, hid in
+                try core.forkAgentRequest(
+                    req: FfiForkAgentRequest(
+                        hostId: hid,
+                        sourceAgentId: agentId,
+                        upToSeq: nil,
+                        worktree: worktree,
+                        branch: nil,
+                        baseRef: nil,
+                        title: nil,
+                        initialPrompt: nil
+                    )
+                )
+            }
+            switch outcome {
+            case let .success(result):
+                OrbitHaptics.trigger(.success)
+                self.reloadHostDetail(hostId)
+                self.selectAgent(hostId: hostId, agentId: result.agent.agentId)
+                self.markAgentReadOnCore(hostId: hostId, agentId: result.agent.agentId)
+                self.showToast(
+                    worktree
+                        ? OrbitL10n.tr("Forked in worktree")
+                        : OrbitL10n.tr("Forked conversation")
+                )
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                self.showToast(message, isWarning: true)
+            }
+        }
+    }
 }

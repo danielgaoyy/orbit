@@ -1325,6 +1325,22 @@ pub(super) fn build_coalesced_display_segments(
         }
     }
 
+    // Recompute `has_following_content` against visible coalesced segments so stripping
+    // trailing hidden subagent finish callbacks / wakeups never leaves the final StepGroup
+    // falsely marked `has_following_content = true` (which caused premature collapse and
+    // spurious trailing `Working…` popups).
+    let mut seen_visible_after = false;
+    for seg in coalesced.iter_mut().rev() {
+        if let TurnLiveSegmentView::StepGroup {
+            has_following_content,
+            ..
+        } = seg
+        {
+            *has_following_content = seen_visible_after;
+        }
+        seen_visible_after = true;
+    }
+
     Some(coalesced)
 }
 
@@ -2112,6 +2128,24 @@ pub(super) fn build_live_step_status(item: Option<&TimelineItemView>) -> (String
                 (label, None)
             }
         },
+        TimelineItemView::PermissionRequest {
+            resolved_decision, ..
+        } => {
+            if resolved_decision.is_some() {
+                ("Thinking…".to_string(), None)
+            } else {
+                ("Waiting for approval…".to_string(), None)
+            }
+        }
+        TimelineItemView::QuestionRequest {
+            resolved_answers, ..
+        } => {
+            if resolved_answers.is_some() {
+                ("Thinking…".to_string(), None)
+            } else {
+                ("Waiting for answer…".to_string(), None)
+            }
+        }
         _ => ("Working…".to_string(), None),
     }
 }

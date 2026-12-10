@@ -64,7 +64,7 @@ private enum ShellPresentedModal: Identifiable, Equatable {
 
     var presentationDetents: Set<PresentationDetent> {
         switch self {
-        case .contextOccupancy, .destination(.sessionOverview, _):
+        case .contextOccupancy, .destination(.sessionOverview, _), .destination(.workspaceSessionDirectory, _):
             return [.medium, .large]
         default:
             return [.large]
@@ -554,9 +554,9 @@ struct AdaptiveWorkspaceShell: View {
                     }
                 }
             }
-        case let .project(pid, _):
+        case let .project(hid, pid, _):
             if !title.isEmpty {
-                store.renameProject(projectId: pid, newName: title)
+                store.renameProject(projectId: pid, newName: title, hostId: hid)
             }
         }
     }
@@ -741,6 +741,8 @@ struct AdaptiveWorkspaceShell: View {
             SettingsAndQuotasSheet(store: store, appearanceRaw: $appearanceRaw)
         case let .workspaceBoard(workspaceId, hostId):
             WorkspaceBoardSheet(store: store, workspaceId: workspaceId, hostId: hostId)
+        case let .workspaceSessionDirectory(hostId, workspaceId):
+            WorkspaceSessionDirectorySheet(store: store, hostId: hostId, workspaceId: workspaceId)
         case .sessionOverview:
             SessionOverviewSheet(store: store)
                 .modifier(renameAlert(isEnabled: true))
@@ -1266,12 +1268,9 @@ fileprivate struct WorkspaceHeaderContext {
         return store.isThreadPinned(hostId: hid, agentId: aid)
     }
 
-    func overviewDotColor(palette: OrbitPalette) -> Color? {
+    func overviewDotColor(palette: OrbitPalette, isOverviewVisible: Bool = false) -> Color? {
         guard let agent = activeAgent, let hid = scopedHostId else { return nil }
-        if agent.isPersonalRouter {
-            return store.totalPendingApprovals > 0 ? palette.warning : nil
-        }
-        switch store.overviewBadgeTone(forAgent: agent, hostId: hid) {
+        switch store.topBarOverviewBadgeTone(forAgent: agent, hostId: hid, isOverviewVisible: isOverviewVisible) {
         case .critical: return palette.warning
         case .accent: return palette.direct
         case .muted: return palette.accentSky
@@ -1279,14 +1278,21 @@ fileprivate struct WorkspaceHeaderContext {
         }
     }
 
-    var overviewBadgeAccessibilityValue: String {
+    func overviewBadgeAccessibilityValue(isOverviewVisible: Bool = false) -> String {
         guard let agent = activeAgent, let hid = scopedHostId else { return "" }
+        if isOverviewVisible { return "" }
         if agent.isPersonalRouter {
-            let count = store.totalPendingApprovals
-            guard count > 0 else { return "" }
-            return OrbitL10n.fmt(count == 1 ? "%d pending approval" : "%d pending approvals", count)
+            let needsYou = Int(store.personalAgentBriefing?.counts.needsYou ?? store.totalPendingApprovals)
+            if needsYou > 0 {
+                return OrbitL10n.fmt(needsYou == 1 ? "%d pending approval" : "%d pending approvals", needsYou)
+            }
+            let running = Int(store.personalAgentBriefing?.counts.running ?? 0)
+            if running > 0 {
+                return OrbitL10n.tr("Active update")
+            }
+            return ""
         }
-        switch store.overviewBadgeTone(forAgent: agent, hostId: hid) {
+        switch store.topBarOverviewBadgeTone(forAgent: agent, hostId: hid, isOverviewVisible: false) {
         case .critical: return OrbitL10n.tr("Attention needed")
         case .accent: return OrbitL10n.tr("Active update")
         case .muted: return OrbitL10n.tr("Activity available")
@@ -3140,20 +3146,28 @@ struct WorkspaceTopBar: View {
                     }
                 } else {
                     if ctx.model.showsOverviewButton {
-                        let dotColor = ctx.overviewDotColor(palette: palette)
                         let isBriefingActive = ctx.model.mode == .personalAgent
                             && isWideBriefingLayout
                             && isBriefingRailVisible
+                        let isOverviewPanelVisible = isBriefingActive
+                            || (ctx.model.mode != .personalAgent
+                                && canShowInlineInspector
+                                && store.isPadDiffInspectorVisible
+                                && store.padInspectorTab == .overview)
+                        let dotColor = ctx.overviewDotColor(
+                            palette: palette,
+                            isOverviewVisible: isOverviewPanelVisible
+                        )
                         OrbitFloatingChromeButton(
                             systemName: "list.bullet.rectangle",
                             accessibilityLabel: ctx.model.mode == .personalAgent
                                 ? OrbitL10n.tr("Personal Agent Briefing")
                                 : OrbitL10n.tr("Session Overview"),
-                            isActive: isBriefingActive,
+                            isActive: isOverviewPanelVisible,
                             badgeColor: dotColor,
                             action: onTriggerOverviewOrBriefing
                         )
-                        .accessibilityValue(ctx.overviewBadgeAccessibilityValue)
+                        .accessibilityValue(ctx.overviewBadgeAccessibilityValue(isOverviewVisible: isOverviewPanelVisible))
                     }
 
                     // Suppress `•••` on Global Overview & Personal Agent Setup (no menu actions); NO badge dot on `•••`!
@@ -3374,6 +3388,12 @@ private struct OrbitRenameAlertModifier: ViewModifier {
                     }
                     clearRequest()
                 }
+                if case let .agent(hid, aid, _, _) = editingTarget {
+                    Button(OrbitL10n.tr("Reset to Auto-Title")) {
+                        store.resetAgentToAutoTitle(hostId: hid, agentId: aid)
+                        clearRequest()
+                    }
+                }
                 Button(OrbitL10n.tr("Cancel"), role: .cancel, action: clearRequest)
             } message: {
                 if case .agent = editingTarget {
@@ -3389,7 +3409,7 @@ private struct OrbitRenameAlertModifier: ViewModifier {
         case let .agent(_, _, title, handle):
             primaryField = title
             secondaryField = handle ?? ""
-        case let .workspace(_, _, title), let .project(_, title):
+        case let .workspace(_, _, title), let .project(_, _, title):
             primaryField = title
             secondaryField = ""
         case nil:

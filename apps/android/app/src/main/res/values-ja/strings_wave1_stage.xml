@@ -40,6 +40,7 @@
 
     <string name="stage_w1_activity_awaiting_subagents">%1$d 件のサブエージェントが承認待ち</string>
     <string name="stage_w1_activity_running_subagents">%1$d 件のサブエージェントが稼働中</string>
+    <string name="stage_w1_activity_background_tasks">%1$d 件のバックグラウンドタスク</string>
     <string name="stage_w1_activity_timers">%1$d 件のタイマーが待機中</string>
     <string name="stage_w1_activity_goal">ゴール実行中</string>
     <string name="stage_w1_subagent_needs_approval">承認待ち</string>

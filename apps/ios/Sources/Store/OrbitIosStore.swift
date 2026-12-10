@@ -13,6 +13,7 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
     case directoryBrowser
     case settings
     case workspaceBoard(workspaceId: String, hostId: String? = nil)
+    case workspaceSessionDirectory(hostId: String, workspaceId: String)
     case sessionOverview
     case sideQuestion
     case workspaceFiles(initialPath: String? = nil, hostId: String? = nil, rootCwd: String? = nil)
@@ -35,6 +36,7 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
         case .directoryBrowser: return "directoryBrowser"
         case .settings: return "settings"
         case let .workspaceBoard(wsId, hid): return "workspaceBoard:\(hid ?? ""):\(wsId)"
+        case let .workspaceSessionDirectory(hid, wsId): return "workspaceSessionDirectory:\(hid):\(wsId)"
         case .sessionOverview: return "sessionOverview"
         case .sideQuestion: return "sideQuestion"
         case let .workspaceFiles(path, hostId, rootCwd):
@@ -117,13 +119,13 @@ public enum OrbitPadInspectorTab: String, CaseIterable, Identifiable, Equatable 
 public enum OrbitRenameTarget: Identifiable, Equatable {
     case agent(hostId: String, agentId: String, currentTitle: String, currentHandle: String?)
     case workspace(hostId: String, workspaceId: String, currentTitle: String)
-    case project(projectId: String, currentName: String)
+    case project(hostId: String, projectId: String, currentName: String)
 
     public var id: String {
         switch self {
         case let .agent(hid, aid, _, _): return "agent:\(hid):\(aid)"
         case let .workspace(hid, wid, _): return "ws:\(hid):\(wid)"
-        case let .project(pid, _): return "proj:\(pid)"
+        case let .project(hid, pid, _): return "proj:\(hid):\(pid)"
         }
     }
 }
@@ -851,6 +853,15 @@ public final class OrbitIosStore: ObservableObject {
     @Published public private(set) var pasteboardHasStrings: Bool = false
 
     // Mission Workspaces, Side Questions, Subagents, Schedules & Updates
+    /// Desktop `#182` parity: curated workspaces default collapsed to single rows;
+    /// `expandedWorkspaceIds` tracks workspaces explicitly expanded inline.
+    @Published public var expandedWorkspaceIds: Set<String> = [] {
+        didSet {
+            guard oldValue != expandedWorkspaceIds else { return }
+            sidebarState.expandedWorkspaceIds = expandedWorkspaceIds
+            scheduleSidebarProjection()
+        }
+    }
     @Published public var collapsedWorkspaceIds: Set<String> = [] {
         didSet {
             guard oldValue != collapsedWorkspaceIds else { return }
@@ -858,6 +869,8 @@ public final class OrbitIosStore: ObservableObject {
             scheduleSidebarProjection()
         }
     }
+    public var lastSelectedAgentByWorkspace: [String: String] = [:]
+    public private(set) var threadManualOrder: [String: [String]] = [:]
     @Published public var collapsedInboxProjectIds: Set<String> = [] {
         didSet {
             guard oldValue != collapsedInboxProjectIds else { return }
@@ -1686,23 +1699,29 @@ public final class OrbitIosStore: ObservableObject {
 
     public var activeAgent: FfiAgentCard? {
         guard let aid = selectedAgentId else { return nil }
-        // Prefer freshly updated `HostChanged` host-detail cards over `agentStage?.agent`
-        // (matching Desktop `stream-stage.tsx`) so status transitions (`Running -> Idle / waiting`)
-        // reflect immediately without waiting for another `TimelineChanged` event.
-        if let selectedHostId,
-           let matched = hostDetailsByHostId[selectedHostId]?.agents.first(where: { $0.agentId == aid }) {
-            return matched
+        let stageCard: FfiAgentCard? = {
+            guard let sa = agentStage?.agent,
+                  sa.agentId == aid,
+                  (agentStageHostId == nil || agentStageHostId == selectedHostId) else { return nil }
+            return sa
+        }()
+        let detailCard: FfiAgentCard? = {
+            if let selectedHostId,
+               let matched = hostDetailsByHostId[selectedHostId]?.agents.first(where: { $0.agentId == aid }) {
+                return matched
+            }
+            if currentHostDetail?.host.hostId == selectedHostId,
+               let matched = currentHostDetail?.agents.first(where: { $0.agentId == aid }) {
+                return matched
+            }
+            return nil
+        }()
+        // Prefer whichever card carries a strictly newer `latestSeq`; on ties prefer `detailCard`
+        // so `HostChanged` transitions (`Running -> Idle / waiting`) reflect immediately.
+        if let stageCard, let detailCard {
+            return stageCard.latestSeq > detailCard.latestSeq ? stageCard : detailCard
         }
-        if currentHostDetail?.host.hostId == selectedHostId,
-           let matched = currentHostDetail?.agents.first(where: { $0.agentId == aid }) {
-            return matched
-        }
-        if let stageAgent = agentStage?.agent,
-           stageAgent.agentId == aid,
-           (agentStageHostId == nil || agentStageHostId == selectedHostId) {
-            return stageAgent
-        }
-        return nil
+        return detailCard ?? stageCard
     }
 
     public var isDraftNewSession: Bool {
@@ -1818,6 +1837,52 @@ public final class OrbitIosStore: ObservableObject {
             hasUnread: isThreadUnread(hostId: hostId, agent: agent),
             hasBackgroundTasks: agent.hasBackgroundTasks,
             isRunning: agent.isForegroundRunning
+        )
+    }
+
+    public func topBarOverviewBadgeTone(
+        forAgent agent: FfiAgentCard,
+        hostId: String,
+        isOverviewVisible: Bool
+    ) -> OrbitBadgeTone {
+        if agent.isPersonalRouter {
+            let needsYou = Int(personalAgentBriefing?.counts.needsYou ?? totalPendingApprovals)
+            let running = Int(personalAgentBriefing?.counts.running ?? 0)
+            return OrbitAgentLogic.topBarOverviewBadgeTone(
+                isOverviewVisible: isOverviewVisible,
+                isPersonalAgent: true,
+                briefingNeedsYouCount: needsYou,
+                briefingRunningCount: running,
+                hasPendingApproval: agent.isAwaitingPermission
+            )
+        }
+        let detail = detail(forHostId: hostId)
+        let subagentApproval = pendingSubagentApprovalCount(forParentHostId: hostId, parentAgentId: agent.agentId) > 0
+        let isError = agent.statusLabel == "Error" || agent.attentionLabel == "error"
+        let hasRunningManagedSubagents = detail?.agents.contains(where: { child in
+            let sameHost = (child.parentHostId ?? hostId) == hostId
+            return sameHost && child.parentAgentId == agent.agentId && child.archivedAtRfc3339 == nil
+                && (child.isForegroundRunning || child.isAsyncWorkRunning)
+        }) ?? false
+        let hasRunningProviderSubagents = (detail?.providerSubagents[agent.agentId] ?? [])
+            .contains(where: { $0.status == .running })
+        let hasRunningSubagents = agent.hasRunningSubagents || hasRunningManagedSubagents || hasRunningProviderSubagents
+        let hasActiveGoal = (detail?.goalRuns ?? []).contains(where: {
+            $0.agentId == agent.agentId && OrbitGoalShelfModel.isActiveOrPaused($0.status)
+        })
+        let hasArmedTimers = agent.hasArmedTimers || (detail?.conditionalTimers ?? []).contains(where: {
+            $0.agentId == agent.agentId && $0.state == .armed
+        })
+        return OrbitAgentLogic.topBarOverviewBadgeTone(
+            isOverviewVisible: isOverviewVisible,
+            isPersonalAgent: false,
+            hasPendingApproval: agent.isAwaitingPermission,
+            hasSubagentApproval: subagentApproval,
+            isError: isError,
+            hasRunningSubagents: hasRunningSubagents,
+            hasBackgroundTasks: agent.hasBackgroundTasks,
+            hasActiveGoal: hasActiveGoal,
+            hasArmedTimers: hasArmedTimers
         )
     }
 
@@ -1944,14 +2009,28 @@ public final class OrbitIosStore: ObservableObject {
         scheduleSidebarProjection()
     }
 
+    private func currentUnsentDraftAgentKeys() -> Set<String> {
+        var keys = Set<String>()
+        for (scopeKey, draft) in composerDraftsByScope {
+            guard scopeKey.hasPrefix("agent::"),
+                  !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            keys.insert(String(scopeKey.dropFirst("agent::".count)))
+        }
+        return keys
+    }
+
     private func projectSidebarRows() {
         sidebarProjectionInFlight = true
         let generation = sidebarProjectionGeneration
         let builder = OrbitSidebarProjectionBuilder(
             expandedMoreProjectIds: expandedMoreProjectIds,
             collapsedProjectIds: collapsedProjectIds,
+            expandedWorkspaceIds: expandedWorkspaceIds,
             collapsedWorkspaceIds: collapsedWorkspaceIds,
-            collapsedInboxProjectIds: collapsedInboxProjectIds
+            collapsedInboxProjectIds: collapsedInboxProjectIds,
+            draftAgentKeys: currentUnsentDraftAgentKeys(),
+            threadManualOrder: threadManualOrder,
+            useManualOrder: sidebarProjectSort == .manual
         )
         let sidebar = sidebarView
         let hosts = hosts
@@ -2062,6 +2141,53 @@ public final class OrbitIosStore: ObservableObject {
             FfiClientUiPreferencesPatch(collapsedProjectIds: [projectId: nextCollapsed])
         )
         hapticLight()
+    }
+
+    public var areAllProjectsCollapsed: Bool {
+        let projectIds = Array(sidebarState.projectsById.keys)
+        guard !projectIds.isEmpty else { return false }
+        return projectIds.allSatisfy { collapsedProjectIds.contains($0) }
+    }
+
+    public func collapseOrExpandAllProjects() {
+        let projectIds = Array(sidebarState.projectsById.keys)
+        guard !projectIds.isEmpty else { return }
+        let shouldCollapseAll = !areAllProjectsCollapsed
+        var patch: [String: Bool] = [:]
+        if shouldCollapseAll {
+            for pid in projectIds {
+                collapsedProjectIds.insert(pid)
+                patch[pid] = true
+            }
+        } else {
+            for pid in projectIds {
+                collapsedProjectIds.remove(pid)
+                patch[pid] = false
+            }
+        }
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(collapsedProjectIds: patch))
+        hapticLight()
+    }
+
+    public func hideProject(hostId: String, primaryCwd: String) {
+        let key = "\(hostId)::\(OrbitPathLogic.normalizePath(primaryCwd))"
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(hiddenProjectKeys: [key: true]))
+        hapticLight()
+        showToast(OrbitL10n.tr("Project hidden"))
+        refreshSidebar()
+    }
+
+    public func renameSidebarProject(_ project: FfiSidebarProjectGroup, newName: String) {
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if let pinnedId = project.pinnedProjectId {
+            renameProject(projectId: pinnedId, newName: clean, hostId: project.hostId)
+        } else {
+            let dirs = project.directories.isEmpty ? [project.primaryCwd] : project.directories
+            mutateProject(successMessage: OrbitL10n.fmt("Renamed project to %@", clean)) { core in
+                _ = try core.upsertProject(projectId: nil, hostId: project.hostId, name: clean, directories: dirs)
+            }
+        }
     }
 
     public func markAgentSeen(
@@ -4389,6 +4515,9 @@ public final class OrbitIosStore: ObservableObject {
 
         let cardSnapshot = detail(forHostId: hostId)?.agents.first(where: { $0.agentId == agentId }) ?? activeAgent
         let isPersonalAgent = cardSnapshot?.isPersonalRouter == true
+        if !isPersonalAgent, let wsId = cardSnapshot?.workspaceId, !wsId.isEmpty {
+            lastSelectedAgentByWorkspace["\(hostId)::\(wsId)"] = agentId
+        }
         let fetchWorkspaceId = isPersonalAgent ? nil : cardSnapshot?.workspaceId
         let shouldFetchBoard: Bool = fetchWorkspaceId.flatMap { wsId in
             detail(forHostId: hostId)?.workspaces.first(where: { $0.workspaceId == wsId })
@@ -4533,10 +4662,12 @@ public final class OrbitIosStore: ObservableObject {
     func refreshStageProjection(using agent: FfiAgentCard? = nil) {
         let card = agent ?? activeAgent
         let running = card?.isForegroundRunning == true && !(agentStage?.turns.isEmpty ?? true)
+        let hasLiveBg = agentStage?.insights.backgroundTasks.contains(where: { $0.status == .running }) ?? false
         stageState.updateCachedFlattenedRows(
             isLatestTurnActive: running,
+            activeTurnKey: stageState.activeTurnKey,
             agentStatusLabel: running ? card?.statusLabel : nil,
-            hasLiveBackgroundTasks: running && !(agentStage?.insights.backgroundTasks.isEmpty ?? true),
+            hasLiveBackgroundTasks: running && hasLiveBg,
             stepDisplayMode: stepDisplayMode,
             isPersonalAgentSession: selectedAgentId != nil && card?.isPersonalRouter == true
         )
@@ -4735,18 +4866,28 @@ public final class OrbitIosStore: ObservableObject {
         }
 
         let reuseAux = canIncremental && delta.auxUnchanged && delta.auxRevision == stageState.auxRevision
-        let projectionAgent = activeAgent ?? stage.agent
+        let projectionAgent: FfiAgentCard? = {
+            if let sa = stage.agent, let aa = activeAgent {
+                return sa.latestSeq >= aa.latestSeq ? sa : aa
+            }
+            return stage.agent ?? activeAgent
+        }()
         let changedMetadata = stageState.auxRevision != delta.auxRevision
         let projectionRunning = projectionAgent?.isForegroundRunning == true && !stage.turns.isEmpty
+        let hasLiveBg = stage.insights.backgroundTasks.contains(where: { $0.status == .running })
         // Prime projection options BEFORE `setAgentStage` so `didSet` flattens exactly once (eliminates double flatten).
         // Pass `replaceFromTurnIndex` hint on incremental tail updates so `OrbitStageStreamState` only re-flattens changed tail turns.
+        if stageState.activeTurnKey != delta.activeTurnKey {
+            stageState.activeTurnKey = delta.activeTurnKey
+        }
         stageState.setIncrementalReplaceHint(
             fromTurnIndex: canIncremental ? Int(delta.replaceFromTurnIndex) : nil
         )
         stageState.prepareProjectionOptions(
             isLatestTurnActive: projectionRunning,
+            activeTurnKey: delta.activeTurnKey,
             agentStatusLabel: projectionRunning ? projectionAgent?.statusLabel : nil,
-            hasLiveBackgroundTasks: projectionRunning && !stage.insights.backgroundTasks.isEmpty,
+            hasLiveBackgroundTasks: projectionRunning && hasLiveBg,
             stepDisplayMode: stepDisplayMode,
             isPersonalAgentSession: selectedAgentId != nil && projectionAgent?.isPersonalRouter == true
         )
@@ -8149,15 +8290,126 @@ public final class OrbitIosStore: ObservableObject {
         return nil
     }
 
+    /// Canonically ordered, non-subagent, non-archived workspace members matching Desktop
+    /// `resolveWorkspaceDirectoryModel` (`#182`, `#186`, C7).
+    public func workspaceMembers(hostId: String, workspaceId: String) -> [FfiAgentCard] {
+        guard !hostId.isEmpty, !workspaceId.isEmpty,
+              let detail = detail(forHostId: hostId) else { return [] }
+        let filtered = detail.agents.filter { ag in
+            ag.workspaceId == workspaceId
+                && ag.archivedAtRfc3339 == nil
+                && !ag.isPersonalRouter
+                && !OrbitWorkspaceNavigationLogic.isSubagentCard(
+                    parentAgentId: ag.parentAgentId,
+                    sessionTierLabel: ag.labels["orbit.session_tier"]
+                )
+        }
+        let sorted = filtered.sorted { lhs, rhs in
+            let lt = lhs.lastHumanPromptAtRfc3339 ?? lhs.updatedAtRfc3339
+            let rt = rhs.lastHumanPromptAtRfc3339 ?? rhs.updatedAtRfc3339
+            if lt != rt { return lt > rt }
+            return lhs.updatedAtRfc3339 > rhs.updatedAtRfc3339
+        }
+        if sidebarProjectSort == .manual,
+           let manualIds = threadManualOrder["ws:\(hostId)::\(workspaceId)"],
+           !manualIds.isEmpty,
+           sorted.count > 1 {
+            var rank: [String: Int] = [:]
+            rank.reserveCapacity(manualIds.count)
+            for (idx, id) in manualIds.enumerated() where rank[id] == nil {
+                rank[id] = idx
+            }
+            return sorted.enumerated().sorted { lhs, rhs in
+                let lr = rank[lhs.element.agentId] ?? Int.max
+                let rr = rank[rhs.element.agentId] ?? Int.max
+                if lr != rr { return lr < rr }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+        }
+        return sorted
+    }
+
     public var activeWorkspacePeers: [FfiAgentCard] {
         guard let ws = activeWorkspace,
-              let hid = selectedHostId,
-              let detail = detail(forHostId: hid) else { return [] }
-        return detail.agents.filter { ag in
-            let isSameHostChild = ag.parentAgentId != nil && (ag.parentHostId == nil || ag.parentHostId == hid)
-            return ag.workspaceId == ws.workspaceId
-                && ag.archivedAtRfc3339 == nil
-                && !isSameHostChild
+              let hid = selectedHostId else { return [] }
+        return workspaceMembers(hostId: hid, workspaceId: ws.workspaceId)
+    }
+
+    /// Opens the primary / last-visited session inside a curated workspace, or starts a new
+    /// blank draft in that workspace when empty (Desktop `#182` parity, fixes C4 & C6).
+    public func openWorkspacePrimarySession(hostId: String, workspaceId: String) {
+        let members = workspaceMembers(hostId: hostId, workspaceId: workspaceId)
+        let ws = detail(forHostId: hostId)?.workspaces.first(where: { $0.workspaceId == workspaceId })
+        let activeId = (selectedHostId == hostId && !isDraftNewSession) ? selectedAgentId : nil
+        let lastVisited = lastSelectedAgentByWorkspace["\(hostId)::\(workspaceId)"]
+        var signals: [String: OrbitWorkspaceNavigationLogic.SessionSignalKind] = [:]
+        for ag in members {
+            let unread = isThreadUnread(hostId: hostId, agent: ag)
+            signals[ag.agentId] = OrbitWorkspaceNavigationLogic.resolveSessionSignal(
+                isAwaitingPermission: ag.isAwaitingPermission,
+                statusLabel: ag.statusLabel,
+                attentionLabel: ag.attentionLabel,
+                isForegroundRunning: ag.isForegroundRunning,
+                isAsyncWorkRunning: ag.isAsyncWorkRunning,
+                isTimerWaiting: ag.isTimerWaiting,
+                isUnread: unread,
+                isWorktree: ag.worktreeBranch != nil || ws?.isWorktree == true
+            )
+        }
+        if let entryId = OrbitWorkspaceNavigationLogic.resolveWorkspaceEntryAgentId(
+            memberIds: members.map(\.agentId),
+            lastVisitedId: lastVisited,
+            activeAgentId: activeId,
+            signalsByAgentId: signals
+        ) {
+            selectAgent(hostId: hostId, agentId: entryId)
+        } else {
+            startNewSessionDraft(
+                cwd: ws?.cwd ?? activeCwd,
+                workspaceId: workspaceId,
+                hostId: hostId
+            )
+        }
+    }
+
+    /// Chrome-style close/archive on TopBar session tabs & Directory rows with adjacent-tab focus (`#186`).
+    public func archiveWorkspaceMemberWithAdjacentFocus(
+        hostId: String,
+        workspaceId: String,
+        agentId: String
+    ) {
+        let members = workspaceMembers(hostId: hostId, workspaceId: workspaceId)
+        let nextAgentId = OrbitWorkspaceNavigationLogic.resolveNextWorkspaceMemberAfterArchive(
+            orderedMemberIds: members.map(\.agentId),
+            archivedAgentId: agentId,
+            selectedAgentId: selectedHostId == hostId ? selectedAgentId : nil
+        )
+        archiveSession(agentId, hostId: hostId)
+        if let nextAgentId {
+            selectAgent(hostId: hostId, agentId: nextAgentId)
+        }
+    }
+
+    public func resetAgentToAutoTitle(hostId: String, agentId: String) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.updateAgentFull(
+                hostId: hostId,
+                agentId: agentId,
+                labels: ["orbit.title_locked": "0"]
+            )
+            switch outcome {
+            case .success:
+                self.hapticLight()
+                self.reloadHostDetail(hostId)
+                self.refreshSidebar()
+                self.showToast(OrbitL10n.tr("Reset to auto-title"))
+            case .stale:
+                break
+            case let .failure(message):
+                self.hapticWarning()
+                self.showToast(message, isWarning: true)
+            }
         }
     }
 
@@ -8186,15 +8438,38 @@ public final class OrbitIosStore: ObservableObject {
         activeWorkspace?.projectRoot ?? activeProjectGroup?.primaryCwd ?? activeCwd
     }
 
-    public var activeProjectCuratedWorkspaces: [FfiWorkspaceSummary] {
-        guard let detail = currentHostDetail else { return [] }
-        let root = activeProjectRoot
-        return detail.workspaces.filter { ws in
-            ws.isCurated && (
-                OrbitPathLogic.areCanonicalPathsEqual(ws.projectRoot ?? ws.sourceCwd ?? ws.cwd, root)
-                    || OrbitPathLogic.areCanonicalPathsEqual(ws.cwd, root)
-            )
+    /// C13: Matches nested-directory curated workspaces and sorts by most recent human prompt.
+    public func curatedWorkspaces(forHostId hostId: String, rootCwd: String) -> [FfiWorkspaceSummary] {
+        guard let detail = detail(forHostId: hostId) else { return [] }
+        let normRoot = OrbitPathLogic.normalizePath(rootCwd)
+        guard !normRoot.isEmpty else { return [] }
+        let matched = detail.workspaces.filter { ws in
+            guard ws.isCurated else { return false }
+            let wRoot = OrbitPathLogic.normalizePath(ws.projectRoot ?? ws.sourceCwd ?? ws.cwd)
+            let wCwd = OrbitPathLogic.normalizePath(ws.cwd)
+            return wRoot == normRoot
+                || wCwd == normRoot
+                || wRoot.hasPrefix("\(normRoot)/")
+                || normRoot.hasPrefix("\(wRoot)/")
         }
+        var latestPromptByWs: [String: String] = [:]
+        for ag in detail.agents where ag.archivedAtRfc3339 == nil && !ag.workspaceId.isEmpty {
+            let ts = ag.lastHumanPromptAtRfc3339 ?? ag.updatedAtRfc3339
+            if ts > (latestPromptByWs[ag.workspaceId] ?? "") {
+                latestPromptByWs[ag.workspaceId] = ts
+            }
+        }
+        return matched.sorted { lhs, rhs in
+            let lt = latestPromptByWs[lhs.workspaceId] ?? ""
+            let rt = latestPromptByWs[rhs.workspaceId] ?? ""
+            if lt != rt { return lt > rt }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    public var activeProjectCuratedWorkspaces: [FfiWorkspaceSummary] {
+        guard let hid = selectedHostId else { return [] }
+        return curatedWorkspaces(forHostId: hid, rootCwd: activeProjectRoot)
     }
 
     public func workspaceBoard(for workspaceId: String, hostId: String? = nil) -> FfiWorkspaceBoardSnapshot? {
@@ -8309,14 +8584,24 @@ public final class OrbitIosStore: ObservableObject {
         return indices.map { events[$0] }
     }
 
-    public var activeWorkspaceConflictEvents: [FfiWorkspaceEvent] {
-        guard let ws = activeWorkspace else { return [] }
-        let agents = selectedHostId.flatMap { detail(forHostId: $0)?.agents } ?? []
-        let allPeersIdle = Self.areWorkspacePeersIdle(agents: agents, workspaceId: ws.workspaceId)
+    public func activeWorkspaceConflicts(for workspaceId: String, hostId: String? = nil) -> [FfiWorkspaceEvent] {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hid = (explicit?.isEmpty == false) ? explicit : selectedHostId, !hid.isEmpty else {
+            return []
+        }
+        let key = WorkspaceEventsKey(hostId: hid, workspaceId: workspaceId)
+        let detailSnap = detail(forHostId: hid)
+        let events = detailSnap?.workspaceEvents[workspaceId] ?? workspaceEventsCache[key] ?? []
+        let allPeersIdle = Self.areWorkspacePeersIdle(agents: detailSnap?.agents ?? [], workspaceId: workspaceId)
         return Self.activeWorkspaceConflicts(
-            from: workspaceEvents(for: ws.workspaceId),
+            from: events,
             allPeersIdle: allPeersIdle
         )
+    }
+
+    public var activeWorkspaceConflictEvents: [FfiWorkspaceEvent] {
+        guard let ws = activeWorkspace else { return [] }
+        return activeWorkspaceConflicts(for: ws.workspaceId, hostId: selectedHostId)
     }
 
     public func resolveWorkspaceConflict(
@@ -8353,12 +8638,14 @@ public final class OrbitIosStore: ObservableObject {
 
     public func toggleWorkspaceCollapsed(_ workspaceId: String) {
         let nextCollapsed: Bool
-        if collapsedWorkspaceIds.contains(workspaceId) {
-            collapsedWorkspaceIds.remove(workspaceId)
-            nextCollapsed = false
-        } else {
+        if expandedWorkspaceIds.contains(workspaceId) {
+            expandedWorkspaceIds.remove(workspaceId)
             collapsedWorkspaceIds.insert(workspaceId)
             nextCollapsed = true
+        } else {
+            expandedWorkspaceIds.insert(workspaceId)
+            collapsedWorkspaceIds.remove(workspaceId)
+            nextCollapsed = false
         }
         updateUiPreferencesPatch(
             FfiClientUiPreferencesPatch(collapsedWorkspaceIds: [workspaceId: nextCollapsed])
@@ -8412,14 +8699,16 @@ public final class OrbitIosStore: ObservableObject {
     ) {
         let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
-        guard let hid = resolvedHost else { return }
-        core?.updateWorkspaceBoard(
-            hostId: hid,
-            workspaceId: workspaceId,
-            content: content,
-            section: section,
-            updatedBy: "user"
-        )
+        guard let core, let hid = resolvedHost else { return }
+        coreWriteQueue.async {
+            core.updateWorkspaceBoard(
+                hostId: hid,
+                workspaceId: workspaceId,
+                content: content,
+                section: section,
+                updatedBy: "user"
+            )
+        }
         hapticLight()
         showToast(OrbitL10n.tr("Board updated"))
     }
@@ -8434,20 +8723,22 @@ public final class OrbitIosStore: ObservableObject {
     ) {
         let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
-        guard let hid = resolvedHost else { return }
+        guard let core, let hid = resolvedHost else { return }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return }
         let cleanGoal = missionGoal?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedGoal = (cleanGoal?.isEmpty == false) ? cleanGoal : nil
         if let moveId = moveAgentId {
             let previousWorkspaceId = detail(forHostId: hid)?.agents.first(where: { $0.agentId == moveId })?.workspaceId
-            core?.moveAgentToWorkspaceV2(
-                hostId: hid,
-                agentId: moveId,
-                targetWorkspaceId: nil,
-                newWorkspaceTitle: cleanTitle,
-                makeUnclassified: false
-            )
+            coreWriteQueue.async {
+                core.moveAgentToWorkspaceV2(
+                    hostId: hid,
+                    agentId: moveId,
+                    targetWorkspaceId: nil,
+                    newWorkspaceTitle: cleanTitle,
+                    makeUnclassified: false
+                )
+            }
             if let goalToApply = normalizedGoal {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -8459,7 +8750,11 @@ public final class OrbitIosStore: ObservableObject {
                         })?.workspaceId ?? targetDetail?.workspaces.first(where: {
                             $0.title == cleanTitle
                         })?.workspaceId {
-                            self.core?.updateWorkspaceGoal(hostId: hid, workspaceId: createdWsId, goal: goalToApply)
+                            if let activeCore = self.core {
+                                self.coreWriteQueue.async {
+                                    activeCore.updateWorkspaceGoal(hostId: hid, workspaceId: createdWsId, goal: goalToApply)
+                                }
+                            }
                             break
                         }
                         if attempt < 3 {
@@ -8473,23 +8768,27 @@ public final class OrbitIosStore: ObservableObject {
             showToast(OrbitL10n.fmt("Created \"%@\"", cleanTitle))
             return
         }
-        core?.createMissionWorkspace(
-            hostId: hid,
-            sourceCwd: sourceCwd,
-            title: cleanTitle,
-            missionGoal: normalizedGoal,
-            useWorktree: useWorktree,
-            worktreeBranch: nil,
-            baseRef: nil
-        )
+        coreWriteQueue.async {
+            core.createMissionWorkspace(
+                hostId: hid,
+                sourceCwd: sourceCwd,
+                title: cleanTitle,
+                missionGoal: normalizedGoal,
+                useWorktree: useWorktree,
+                worktreeBranch: nil,
+                baseRef: nil
+            )
+        }
         hapticSuccess()
         showToast(OrbitL10n.fmt("Created workspace \"%@\"", cleanTitle))
     }
 
     public func renameWorkspace(hostId: String, workspaceId: String, title: String) {
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        core?.renameWorkspace(hostId: hostId, workspaceId: workspaceId, title: clean)
+        guard let core, !clean.isEmpty else { return }
+        coreWriteQueue.async {
+            core.renameWorkspace(hostId: hostId, workspaceId: workspaceId, title: clean)
+        }
         hapticLight()
         showToast(OrbitL10n.tr("Renamed workspace"))
     }
@@ -8497,35 +8796,51 @@ public final class OrbitIosStore: ObservableObject {
     public func updateWorkspaceGoal(workspaceId: String, goal: String, hostId: String? = nil) {
         let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
-        guard let hid = resolvedHost else { return }
-        core?.updateWorkspaceGoal(
-            hostId: hid,
-            workspaceId: workspaceId,
-            goal: goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
+        guard let core, let hid = resolvedHost else { return }
+        let trimmedGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        coreWriteQueue.async {
+            core.updateWorkspaceGoal(
+                hostId: hid,
+                workspaceId: workspaceId,
+                goal: trimmedGoal
+            )
+        }
         hapticLight()
         showToast(OrbitL10n.tr("Updated mission goal"))
     }
 
-    public func archiveWorkspace(_ workspaceId: String, keepAgentsUnclassified: Bool) {
-        guard let hid = selectedHostId else { return }
-        let archivedWs = currentHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })
-        core?.archiveWorkspace(
-            hostId: hid,
-            workspaceId: workspaceId,
-            keepAgentsUnclassified: keepAgentsUnclassified
-        )
-        if activeWorkspace?.workspaceId == workspaceId && !keepAgentsUnclassified {
-            selectedAgentId = nil
-            agentStage = nil
-            if let wsCwd = archivedWs?.cwd, !wsCwd.isEmpty {
-                let fallback = projects.first(where: {
-                    $0.hostId == hid && $0.directories.contains(where: { wsCwd.hasPrefix($0) })
-                })?.directories.first ?? "~"
-                if activeCwd.contains("/worktrees/") || OrbitPathLogic.areCanonicalPathsEqual(activeCwd, wsCwd) {
-                    activeCwd = fallback
-                }
+    public func clearStageIfActiveWorkspaceArchived(hostId: String, workspaceId: String) {
+        guard selectedHostId == hostId, activeWorkspace?.workspaceId == workspaceId else { return }
+        let archivedWs = detail(forHostId: hostId)?.workspaces.first(where: { $0.workspaceId == workspaceId })
+        selectedAgentId = nil
+        agentStage = nil
+        agentStageHostId = nil
+        agentStageScopeKey = nil
+        if let wsCwd = archivedWs?.cwd, !wsCwd.isEmpty {
+            let fallback = projects.first(where: {
+                $0.hostId == hostId && $0.directories.contains(where: { wsCwd.hasPrefix($0) })
+            })?.directories.first ?? "~"
+            if activeCwd.contains("/worktrees/") || OrbitPathLogic.areCanonicalPathsEqual(activeCwd, wsCwd) {
+                activeCwd = fallback
             }
+        }
+    }
+
+    public func archiveWorkspace(_ workspaceId: String, keepAgentsUnclassified: Bool) {
+        guard let core, let hid = selectedHostId else { return }
+        coreWriteQueue.async { [weak self] in
+            core.archiveWorkspace(
+                hostId: hid,
+                workspaceId: workspaceId,
+                keepAgentsUnclassified: keepAgentsUnclassified
+            )
+            Task { @MainActor [weak self] in
+                self?.reloadHostDetail(hid)
+                self?.refreshSidebar()
+            }
+        }
+        if !keepAgentsUnclassified {
+            clearStageIfActiveWorkspaceArchived(hostId: hid, workspaceId: workspaceId)
         }
         hapticMedium()
         showToast(keepAgentsUnclassified ? OrbitL10n.tr("Dissolved workspace") : OrbitL10n.tr("Archived workspace"))
@@ -8538,12 +8853,18 @@ public final class OrbitIosStore: ObservableObject {
     ) {
         let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
-        guard let hid = resolvedHost, sourceWorkspaceId != targetWorkspaceId else { return }
-        core?.mergeWorkspaces(
-            hostId: hid,
-            sourceWorkspaceId: sourceWorkspaceId,
-            targetWorkspaceId: targetWorkspaceId
-        )
+        guard let core, let hid = resolvedHost, sourceWorkspaceId != targetWorkspaceId else { return }
+        coreWriteQueue.async { [weak self] in
+            core.mergeWorkspaces(
+                hostId: hid,
+                sourceWorkspaceId: sourceWorkspaceId,
+                targetWorkspaceId: targetWorkspaceId
+            )
+            Task { @MainActor [weak self] in
+                self?.reloadHostDetail(hid)
+                self?.refreshSidebar()
+            }
+        }
         hapticSuccess()
         showToast(OrbitL10n.tr("Merged workspaces"))
     }
@@ -8557,14 +8878,20 @@ public final class OrbitIosStore: ObservableObject {
     ) {
         let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
-        guard let hid = resolvedHost else { return }
-        core?.moveAgentToWorkspaceV2(
-            hostId: hid,
-            agentId: agentId,
-            targetWorkspaceId: targetWorkspaceId,
-            newWorkspaceTitle: newWorkspaceTitle,
-            makeUnclassified: makeUnclassified
-        )
+        guard let core, let hid = resolvedHost else { return }
+        coreWriteQueue.async { [weak self] in
+            core.moveAgentToWorkspaceV2(
+                hostId: hid,
+                agentId: agentId,
+                targetWorkspaceId: targetWorkspaceId,
+                newWorkspaceTitle: newWorkspaceTitle,
+                makeUnclassified: makeUnclassified
+            )
+            Task { @MainActor [weak self] in
+                self?.reloadHostDetail(hid)
+                self?.refreshSidebar()
+            }
+        }
         hapticLight()
         if makeUnclassified {
             showToast(OrbitL10n.tr("Moved to Unassigned"))
@@ -8583,13 +8910,15 @@ public final class OrbitIosStore: ObservableObject {
     ) {
         let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
-        guard let hid = resolvedHost else { return }
-        core?.organizeProjectWorkspaces(
-            hostId: hid,
-            projectRoot: projectRoot,
-            agentIds: agentIds,
-            autoApply: autoApply
-        )
+        guard let core, let hid = resolvedHost else { return }
+        coreWriteQueue.async {
+            core.organizeProjectWorkspaces(
+                hostId: hid,
+                projectRoot: projectRoot,
+                agentIds: agentIds,
+                autoApply: autoApply
+            )
+        }
         hapticLight()
         showToast(agentIds.count == 1 ? OrbitL10n.tr("AI classifying conversation…") : OrbitL10n.tr("AI organizing workspaces…"))
     }
@@ -8622,15 +8951,22 @@ public final class OrbitIosStore: ObservableObject {
         lockHandle: Bool = false,
         lockTitle: Bool = false
     ) {
-        core?.updateAgentIdentity(
-            hostId: hostId,
-            agentId: agentId,
-            handle: handle,
-            title: title,
-            taskSummary: taskSummary,
-            lockHandle: lockHandle,
-            lockTitle: lockTitle
-        )
+        guard let core else { return }
+        coreWriteQueue.async { [weak self] in
+            core.updateAgentIdentity(
+                hostId: hostId,
+                agentId: agentId,
+                handle: handle,
+                title: title,
+                taskSummary: taskSummary,
+                lockHandle: lockHandle,
+                lockTitle: lockTitle
+            )
+            Task { @MainActor [weak self] in
+                self?.reloadHostDetail(hostId)
+                self?.refreshSidebar()
+            }
+        }
         hapticLight()
         showToast(OrbitL10n.tr("Updated session"))
     }
@@ -8648,7 +8984,7 @@ public final class OrbitIosStore: ObservableObject {
     ) {
         let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
-        guard let hid = resolvedHost else { return }
+        guard let core, let hid = resolvedHost else { return }
         let ws = detail(forHostId: hid)?.workspaces.first(where: { $0.workspaceId == workspaceId })
         let cwd = ws?.cwd ?? (hid == selectedHostId ? activeCwd : "~")
         let cleanHandle = handle?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -8668,56 +9004,67 @@ public final class OrbitIosStore: ObservableObject {
             handle: (cleanHandle?.isEmpty == false) ? cleanHandle : nil,
             profileId: nil
         )
-        let newId = core?.spawnWorkspacePeer(req: req) ?? ""
-        if !newId.isEmpty {
-            if hid != selectedHostId {
-                selectAgent(hostId: hid, agentId: newId)
-            } else {
-                selectedAgentId = newId
-                core?.openAgentTimeline(hostId: hid, agentId: newId)
-                reloadHostDetail(hid)
-                reloadAgentStage(hostId: hid, agentId: newId)
+        coreWriteQueue.async { [weak self] in
+            let newId = core.spawnWorkspacePeer(req: req)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !newId.isEmpty {
+                    self.selectAgent(hostId: hid, agentId: newId)
+                    self.reloadHostDetail(hid)
+                }
+                self.hapticSuccess()
+                self.showToast(OrbitL10n.tr("Spawned workspace peer"))
             }
         }
-        hapticSuccess()
-        showToast(OrbitL10n.tr("Spawned workspace peer"))
     }
 
     public func unarchiveAgent(_ agentId: String, hostId: String? = nil) {
-        guard let hid = hostId ?? selectedHostId else { return }
-        core?.unarchiveAgent(hostId: hid, agentId: agentId)
+        guard let core, let hid = hostId ?? selectedHostId else { return }
         if pendingArchiveUndo?.agentId == agentId && pendingArchiveUndo?.hostId == hid {
             pendingArchiveUndo = nil
         }
-        reloadHostDetail(hid)
-        refreshSidebar()
+        coreWriteQueue.async { [weak self] in
+            core.unarchiveAgent(hostId: hid, agentId: agentId)
+            Task { @MainActor [weak self] in
+                self?.reloadHostDetail(hid)
+                self?.refreshSidebar()
+            }
+        }
         hapticSuccess()
         showToast(OrbitL10n.tr("Conversation restored"))
     }
 
     public func deleteAgentPermanently(_ agentId: String, hostId: String? = nil) {
-        guard let hid = hostId ?? selectedHostId else { return }
+        guard let core, let hid = hostId ?? selectedHostId else { return }
         if let scope = OrbitAgentLogic.stageScopeKey(hostId: hid, agentId: agentId) {
             stageState.evictCachedSession(scopeKey: scope)
         }
-        core?.deleteAgent(hostId: hid, agentId: agentId)
         if selectedAgentId == agentId && selectedHostId == hid {
             selectedAgentId = nil
             agentStage = nil
             agentStageHostId = nil
             agentStageScopeKey = nil
         }
-        reloadHostDetail(hid)
-        refreshSidebar()
+        coreWriteQueue.async { [weak self] in
+            core.deleteAgent(hostId: hid, agentId: agentId)
+            Task { @MainActor [weak self] in
+                self?.reloadHostDetail(hid)
+                self?.refreshSidebar()
+            }
+        }
         hapticMedium()
         showToast(OrbitL10n.tr("Conversation deleted"))
     }
 
     public func detachAgent(_ agentId: String, hostId: String? = nil) {
-        guard let hid = hostId ?? selectedHostId else { return }
-        core?.detachAgent(hostId: hid, agentId: agentId)
-        reloadHostDetail(hid)
-        refreshSidebar()
+        guard let core, let hid = hostId ?? selectedHostId else { return }
+        coreWriteQueue.async { [weak self] in
+            core.detachAgent(hostId: hid, agentId: agentId)
+            Task { @MainActor [weak self] in
+                self?.reloadHostDetail(hid)
+                self?.refreshSidebar()
+            }
+        }
         hapticLight()
         showToast(OrbitL10n.tr("Detached as standalone session"))
     }
@@ -10416,6 +10763,14 @@ public final class OrbitIosStore: ObservableObject {
         let nextCollapsedWorkspaces = Set(prefs.collapsedWorkspaceIds)
         if collapsedWorkspaceIds != nextCollapsedWorkspaces {
             collapsedWorkspaceIds = nextCollapsedWorkspaces
+            let prunedExpanded = expandedWorkspaceIds.subtracting(nextCollapsedWorkspaces)
+            if expandedWorkspaceIds != prunedExpanded {
+                expandedWorkspaceIds = prunedExpanded
+            }
+            sidebarChanged = true
+        }
+        if threadManualOrder != prefs.threadManualOrder {
+            threadManualOrder = prefs.threadManualOrder
             sidebarChanged = true
         }
 

@@ -695,7 +695,7 @@ export const orbitIpc = {
   provisionCloudflareTunnelRelay: (params: {
     targetHostId: string; sshAlias: string; relayPort: number; publicHostname?: string | null; tunnelToken?: string | null; applyToAllHosts?: boolean;
   }): Promise<string> => invoke("provision_cloudflare_tunnel_relay", params),
-  getAppVersion: (): Promise<string> => invokeOrFallback("get_app_version", "0.15.0"),
+  getAppVersion: (): Promise<string> => invokeOrFallback("get_app_version", "0.15.1"),
   checkAppUpdate: (): Promise<T.ReleaseUpdateInfo> => invoke("check_app_update"),
   performAppSelfUpdate: async (targetTag: string | null | undefined, onProgress: (ev: T.AppUpdateProgress) => void): Promise<void> => {
     if (!isTauriRuntime()) throw new Error("Native updates require Orbit Desktop");

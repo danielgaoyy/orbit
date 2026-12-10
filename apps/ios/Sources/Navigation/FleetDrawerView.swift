@@ -71,6 +71,16 @@ struct FleetDrawerView: View, Equatable {
         let workspaceId: String
         let title: String
         let keepUnclassified: Bool
+        var isEmptyDelete: Bool = false
+    }
+
+    private struct MergeWorkspaceRequest: Equatable {
+        let hostId: String
+        let sourceWorkspaceId: String
+        let sourceTitle: String
+        let targetWorkspaceId: String
+        let targetTitle: String
+        let threadCount: Int
     }
 
     private struct DeleteAgentRequest: Equatable {
@@ -84,6 +94,7 @@ struct FleetDrawerView: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isSearchFocused: Bool
     @State private var confirmArchiveWorkspace: ArchiveWorkspaceRequest? = nil
+    @State private var confirmMergeWorkspace: MergeWorkspaceRequest? = nil
     @State private var confirmDeleteAgent: DeleteAgentRequest? = nil
     @State private var confirmRemoveProject: FfiSidebarProjectGroup? = nil
     @State private var pendingFooterTask: Task<Void, Never>? = nil
@@ -129,15 +140,20 @@ struct FleetDrawerView: View, Equatable {
             .background(drawerSurfaceBackground)
         .onReceive(store.$isDrawerOpen.removeDuplicates()) { isOpen in
             if isCompactOverlay && !isOpen && isSearchFocused { isSearchFocused = false }
+            if isOpen {
+                store.refreshPersonalAgentBriefingState()
+            }
         }
         .onDisappear {
             pendingFooterTask?.cancel()
             pendingFooterTask = nil
         }
         .confirmationDialog(
-            confirmArchiveWorkspace?.keepUnclassified == true
-                ? OrbitL10n.fmt("Dissolve \"%@\"?", confirmArchiveWorkspace?.title ?? "")
-                : OrbitL10n.fmt("Archive \"%@\"?", confirmArchiveWorkspace?.title ?? ""),
+            confirmArchiveWorkspace?.isEmptyDelete == true
+                ? OrbitL10n.fmt("Delete \"%@\"?", confirmArchiveWorkspace?.title ?? "")
+                : confirmArchiveWorkspace?.keepUnclassified == true
+                    ? OrbitL10n.fmt("Dissolve \"%@\"?", confirmArchiveWorkspace?.title ?? "")
+                    : OrbitL10n.fmt("Archive \"%@\"?", confirmArchiveWorkspace?.title ?? ""),
             isPresented: Binding(
                 get: { confirmArchiveWorkspace != nil },
                 set: { if !$0 { confirmArchiveWorkspace = nil } }
@@ -146,16 +162,19 @@ struct FleetDrawerView: View, Equatable {
         ) {
             if let req = confirmArchiveWorkspace {
                 Button(
-                    req.keepUnclassified
-                        ? OrbitL10n.tr("Dissolve Workspace")
-                        : OrbitL10n.tr("Archive Workspace & Sessions"),
+                    req.isEmptyDelete
+                        ? OrbitL10n.tr("Delete Workspace")
+                        : req.keepUnclassified
+                            ? OrbitL10n.tr("Dissolve Workspace")
+                            : OrbitL10n.tr("Archive Workspace & Sessions"),
                     role: .destructive
                 ) {
                     confirmArchiveWorkspace = nil
                     archiveProjectWorkspace(
                         hostId: req.hostId,
                         workspaceId: req.workspaceId,
-                        keepUnclassified: req.keepUnclassified
+                        keepUnclassified: req.keepUnclassified,
+                        isEmptyDelete: req.isEmptyDelete
                     )
                 }
             }
@@ -164,10 +183,44 @@ struct FleetDrawerView: View, Equatable {
             }
         } message: {
             Text(
-                confirmArchiveWorkspace?.keepUnclassified == true
-                    ? OrbitL10n.tr("Conversations will be kept in Unassigned.")
-                    : OrbitL10n.tr("All conversations in this workspace will be archived.")
+                confirmArchiveWorkspace?.isEmptyDelete == true
+                    ? OrbitL10n.tr("This empty workspace will be removed.")
+                    : confirmArchiveWorkspace?.keepUnclassified == true
+                        ? OrbitL10n.tr("Conversations will be kept in Unassigned.")
+                        : OrbitL10n.tr("All conversations in this workspace will be archived.")
             )
+        }
+        .confirmationDialog(
+            confirmMergeWorkspace.map {
+                OrbitL10n.fmt("Merge \"%@\" into \"%@\"?", $0.sourceTitle, $0.targetTitle)
+            } ?? OrbitL10n.tr("Merge Workspaces?"),
+            isPresented: Binding(
+                get: { confirmMergeWorkspace != nil },
+                set: { if !$0 { confirmMergeWorkspace = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let req = confirmMergeWorkspace {
+                Button(OrbitL10n.tr("Merge Workspaces"), role: .destructive) {
+                    confirmMergeWorkspace = nil
+                    store.mergeWorkspaces(
+                        sourceWorkspaceId: req.sourceWorkspaceId,
+                        targetWorkspaceId: req.targetWorkspaceId,
+                        hostId: req.hostId
+                    )
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                confirmMergeWorkspace = nil
+            }
+        } message: {
+            if let req = confirmMergeWorkspace {
+                Text(
+                    req.threadCount > 0
+                        ? OrbitL10n.fmt("Moves %d sessions into \"%@\" and removes \"%@\".", req.threadCount, req.targetTitle, req.sourceTitle)
+                        : OrbitL10n.fmt("Merges \"%@\" into \"%@\".", req.sourceTitle, req.targetTitle)
+                )
+            }
         }
         .confirmationDialog(
             confirmDeleteAgent.map {
@@ -197,17 +250,28 @@ struct FleetDrawerView: View, Equatable {
             Text(OrbitL10n.tr("This permanently removes the session history from the host daemon and cannot be undone."))
         }
         .alert(
-            OrbitL10n.tr("Remove Project?"),
+            confirmRemoveProject?.pinnedProjectId != nil
+                ? OrbitL10n.tr("Remove Project?")
+                : OrbitL10n.tr("Hide Project?"),
             isPresented: Binding(
                 get: { confirmRemoveProject != nil },
                 set: { if !$0 { confirmRemoveProject = nil } }
             )
         ) {
-            if let proj = confirmRemoveProject, let pinnedId = proj.pinnedProjectId {
-                Button(OrbitL10n.tr("Remove Project"), role: .destructive) {
+            if let proj = confirmRemoveProject {
+                Button(
+                    proj.pinnedProjectId != nil
+                        ? OrbitL10n.tr("Remove Project")
+                        : OrbitL10n.tr("Hide Project"),
+                    role: .destructive
+                ) {
                     OrbitHaptics.trigger(.warning)
                     confirmRemoveProject = nil
-                    store.deleteProject(pinnedId, hostId: proj.hostId)
+                    if let pinnedId = proj.pinnedProjectId {
+                        store.deleteProject(pinnedId, hostId: proj.hostId)
+                    } else {
+                        store.hideProject(hostId: proj.hostId, primaryCwd: proj.primaryCwd)
+                    }
                 }
             }
             Button(OrbitL10n.tr("Cancel"), role: .cancel) {
@@ -234,8 +298,8 @@ struct FleetDrawerView: View, Equatable {
         ) {
             TextField(OrbitL10n.tr("Title"), text: $projectName)
             Button(OrbitL10n.tr("Save")) {
-                if let project = projectToRename, let projectId = project.pinnedProjectId {
-                    store.renameProject(projectId: projectId, newName: projectName, hostId: project.hostId)
+                if let project = projectToRename {
+                    store.renameSidebarProject(project, newName: projectName)
                 }
                 projectToRename = nil
             }
@@ -354,7 +418,9 @@ struct FleetDrawerView: View, Equatable {
     }
 
     private func projectsSectionHeaderRow(hasPreProjectRows: Bool) -> some View {
-        let hasCustomSortOrFilter = chrome.state.filter != .all || chrome.state.sort != .recent
+        // C11: Light filter indicator dot ONLY when filter != .all (never on sort-only changes).
+        let isFilterActive = chrome.state.filter != .all
+        let allProjectsCollapsed = store.areAllProjectsCollapsed
         return HStack(spacing: -4) {
             Text(OrbitL10n.tr("Projects"))
                 .font(DrawerTypography.sectionHeader())
@@ -403,16 +469,33 @@ struct FleetDrawerView: View, Equatable {
                     }
                     .pickerStyle(.inline)
                 }
+
+                if !sidebarState.projectsById.isEmpty {
+                    Section {
+                        Button {
+                            OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+                                store.collapseOrExpandAllProjects()
+                            }
+                        } label: {
+                            Label(
+                                allProjectsCollapsed ? OrbitL10n.tr("Expand All") : OrbitL10n.tr("Collapse All"),
+                                systemImage: allProjectsCollapsed
+                                    ? "rectangle.expand.vertical"
+                                    : "rectangle.compress.vertical"
+                            )
+                        }
+                    }
+                }
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "line.3.horizontal.decrease")
                         .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(hasCustomSortOrFilter ? palette.fgPrimary : palette.fgMuted)
+                        .foregroundStyle(isFilterActive ? palette.fgPrimary : palette.fgMuted)
                         .frame(width: 30, height: 30)
                         .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .hoverEffect(.highlight)
 
-                    if hasCustomSortOrFilter {
+                    if isFilterActive {
                         Circle()
                             .fill(palette.accentSky)
                             .frame(width: 5.5, height: 5.5)
@@ -427,7 +510,7 @@ struct FleetDrawerView: View, Equatable {
             .tint(palette.fgPrimary)
             .accessibilityLabel(OrbitL10n.tr("Sort and filter projects"))
             .accessibilityValue("\(OrbitL10n.tr(chrome.state.sort.label)), \(OrbitL10n.tr(chrome.state.filter.label))")
-            .accessibilityAddTraits(hasCustomSortOrFilter ? .isSelected : [])
+            .accessibilityAddTraits(isFilterActive ? .isSelected : [])
 
             if chrome.state.hostCount == 1, let onlyHostId = chrome.state.firstHostId {
                 Button {
@@ -779,6 +862,10 @@ struct FleetDrawerView: View, Equatable {
 
                 projectsSectionHeaderRow(hasPreProjectRows: !preProjectRows.isEmpty)
 
+                if chrome.state.filter == .activeUnread {
+                    activeUnreadFilterBannerRow
+                }
+
                 ForEach(projectRows) { row in
                     displayRow(row, hasAttention: hasAttention)
                 }
@@ -846,13 +933,38 @@ struct FleetDrawerView: View, Equatable {
         .listRowSeparator(.hidden)
     }
 
+    private var activeUnreadFilterBannerRow: some View {
+        HStack(spacing: OrbitSpacing.xs) {
+            Text(OrbitL10n.tr("Showing active & unread"))
+                .font(DrawerTypography.meta(.medium))
+                .foregroundStyle(palette.fgMuted)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                OrbitHaptics.trigger(.light)
+                store.sidebarThreadFilter = .all
+            } label: {
+                Text(OrbitL10n.tr("Reset"))
+                    .font(DrawerTypography.meta(.semibold))
+                    .foregroundStyle(palette.accentSky)
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, DrawerLayout.rowInnerLeading)
+        .padding(.vertical, 2)
+        .listRowInsets(EdgeInsets(top: 0, leading: DrawerLayout.rowOuterInset, bottom: 4, trailing: DrawerLayout.rowOuterInset))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
     @ViewBuilder
     private func displayRow(_ row: OrbitSidebarDisplayRow, hasAttention: Bool) -> some View {
         switch row.kind {
         case let .attentionRow(conversation), let .sessionRow(conversation):
-            let isIndented = conversation.workspaceId != nil || (
-                row.section == .projects && conversation.projectId.map(sidebarState.projectsWithCuratedWorkspaces.contains) == true
-            )
+            let isIndented = conversation.workspaceId != nil
             let goalLookupKey = "\(conversation.conversation.hostId)::\(conversation.conversation.agent.agentId)"
             FleetDrawerConversationRow(
                 store: store,
@@ -1246,110 +1358,211 @@ struct FleetDrawerView: View, Equatable {
         let status = sidebarState.workspaceStatusByKey[
             OrbitSidebarProjectionBuilder.workspaceKey(projectId: project.id, workspaceId: workspace.workspaceId)
         ]
+        let memberCount = max(status?.activeThreadCount ?? 0, Int(workspace.peerCount))
+        let hasThreads = memberCount > 0
+        let hasActiveMember = status?.hasActiveMember == true
+        let soleSubtitle = (isCollapsed && memberCount == 1)
+            ? OrbitWorkspaceNavigationLogic.soleMemberSubtitle(
+                workspaceTitle: workspace.title,
+                soleMemberTitle: status?.soleMemberTitle
+            )
+            : nil
+        let awaitingCount = status?.awaitingCount ?? 0
+        let errorCount = status?.errorCount ?? 0
+        let runningCount = status?.runningCount ?? 0
+        let unreadCount = status?.unreadCount ?? 0
+        let timerCount = status?.timerCount ?? 0
         let workspaceStatusA11y: String = {
-            if status?.hasAwaitingPermission == true || workspace.hasConflict {
+            if workspace.hasConflict {
+                return OrbitL10n.tr("Conflict warning")
+            }
+            if awaitingCount > 0 {
                 return OrbitL10n.tr("Approval required")
             }
-            if status?.hasForegroundRunning == true {
+            if errorCount > 0 {
+                return OrbitL10n.tr("Error")
+            }
+            if runningCount > 0 {
                 return OrbitL10n.tr("Working")
             }
-            if status?.hasUnreadSettled == true {
+            if unreadCount > 0 {
                 return OrbitL10n.tr("Unread")
+            }
+            if timerCount > 0 {
+                return OrbitL10n.tr("Timer waiting")
             }
             return ""
         }()
 
-        return HStack(spacing: 0) {
+        return HStack(spacing: 2) {
+            // Desktop `#182` parity: tapping curated workspace row opens its active/last-visited session.
             Button {
-                OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                    store.toggleWorkspaceCollapsed(workspace.workspaceId)
-                }
+                OrbitHaptics.trigger(.selection)
+                store.openWorkspacePrimarySession(hostId: project.hostId, workspaceId: workspace.workspaceId)
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "square.stack.3d.up")
+                    Image(systemName: workspace.isWorktree ? "arrow.triangle.branch" : "square.stack.3d.up")
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
+                        .foregroundStyle(hasActiveMember ? palette.fgPrimary : palette.fgMuted)
                         .frame(width: 18, height: 18, alignment: .center)
                         .accessibilityHidden(true)
 
-                    HStack(spacing: 5) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(workspace.title)
-                            .font(.system(.footnote, design: .default, weight: .medium))
-                            .foregroundStyle(palette.fgSecondary)
+                            .font(.system(.footnote, design: .default, weight: hasActiveMember ? .semibold : .medium))
+                            .foregroundStyle(hasActiveMember ? palette.fgPrimary : palette.fgSecondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
 
-                        if workspace.peerCount > 0 {
-                            Text("\(workspace.peerCount)")
+                        if let soleSubtitle {
+                            Text(soleSubtitle)
                                 .font(DrawerTypography.meta(.regular))
-                                .foregroundStyle(palette.fgFaint)
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
-
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(palette.fgFaint)
-                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                            .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: isCollapsed)
-                            .accessibilityHidden(true)
                     }
 
                     Spacer(minLength: 2)
                 }
                 .padding(.leading, DrawerLayout.rowInnerLeading + DrawerLayout.workspaceIndent)
-                .padding(.vertical, 6)
+                .padding(.vertical, soleSubtitle == nil ? 6 : 5)
                 .frame(minHeight: DrawerLayout.projectHeaderMinHeight)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(OrbitSidebarRowButtonStyle(isSelected: false, selectedFill: selectedRowFill))
+            .buttonStyle(
+                OrbitSidebarRowButtonStyle(
+                    isSelected: isCollapsed && hasActiveMember,
+                    selectedFill: selectedRowFill
+                )
+            )
             .accessibilityElement(children: .combine)
+            .accessibilityLabel(workspace.title)
             .accessibilityValue(
                 workspaceStatusA11y.isEmpty
-                    ? OrbitL10n.tr(isCollapsed ? "Collapsed" : "Expanded")
-                    : "\(OrbitL10n.tr(isCollapsed ? "Collapsed" : "Expanded")), \(workspaceStatusA11y)"
+                    ? OrbitL10n.fmt("%d sessions", memberCount)
+                    : "\(OrbitL10n.fmt("%d sessions", memberCount)), \(workspaceStatusA11y)"
             )
 
-            if status?.hasAwaitingPermission == true || workspace.hasConflict {
-                Circle()
-                    .fill(palette.warning)
-                    .frame(width: 5.5, height: 5.5)
-                    .padding(.trailing, 2)
+            // Priority signal cluster: Conflict > Approval > Error > Running > Unread > Timer (C10)
+            if workspace.hasConflict {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.warning)
+                    .padding(.trailing, 3)
                     .accessibilityHidden(true)
-            } else if status?.hasForegroundRunning == true {
-                OrbitSpinnerRingView(color: palette.fgSecondary, size: 10.5, lineWidth: 1.3)
-                    .padding(.trailing, 2)
-            } else if status?.hasUnreadSettled == true {
+            } else if awaitingCount > 0 {
+                HStack(spacing: 3) {
+                    Circle()
+                        .fill(palette.warning)
+                        .frame(width: 6, height: 6)
+                    if awaitingCount > 1 {
+                        Text("\(awaitingCount)")
+                            .font(DrawerTypography.meta(.semibold))
+                            .foregroundStyle(palette.warning)
+                    }
+                }
+                .padding(.trailing, 3)
+                .accessibilityHidden(true)
+            } else if errorCount > 0 {
+                Circle()
+                    .fill(palette.danger)
+                    .frame(width: 6, height: 6)
+                    .padding(.trailing, 3)
+                    .accessibilityHidden(true)
+            } else if runningCount > 0 {
+                HStack(spacing: 3) {
+                    OrbitSpinnerRingView(color: palette.fgSecondary, size: 10.5, lineWidth: 1.3)
+                    if runningCount > 1 {
+                        Text("\(runningCount)")
+                            .font(DrawerTypography.meta(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .padding(.trailing, 3)
+                .accessibilityHidden(true)
+            } else if unreadCount > 0 {
                 Circle()
                     .fill(palette.accentSky)
                     .frame(width: 5.5, height: 5.5)
-                    .padding(.trailing, 2)
+                    .padding(.trailing, 3)
+                    .accessibilityHidden(true)
+            } else if timerCount > 0 {
+                Image(systemName: "alarm")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.trailing, 3)
                     .accessibilityHidden(true)
             }
 
-            Button {
-                OrbitHaptics.trigger(.selection)
-                store.startNewSessionDraft(
-                    cwd: workspace.cwd,
-                    extraDirs: Array(extraDirs),
-                    workspaceId: workspace.workspaceId,
-                    hostId: project.hostId
-                )
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 28, height: 28)
-                    .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .hoverEffect(.highlight)
-                    .frame(width: DrawerLayout.trailingActionButtonWidth, height: DrawerLayout.projectHeaderMinHeight)
+            // Trailing `N ▾` Directory trigger (when populated) or `+` New Session (when empty)
+            if hasThreads {
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    if isCompactOverlay {
+                        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                            store.isDrawerOpen = false
+                        }
+                    }
+                    store.presentSheetSafely(
+                        .workspaceSessionDirectory(hostId: project.hostId, workspaceId: workspace.workspaceId)
+                    )
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("\(memberCount)")
+                            .font(DrawerTypography.meta(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(palette.fgFaint)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(softSurfaceFill, in: Capsule())
+                    .frame(minWidth: DrawerLayout.trailingActionButtonWidth, minHeight: DrawerLayout.projectHeaderMinHeight)
                     .contentShape(Rectangle())
+                }
+                .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
+                .accessibilityLabel(OrbitL10n.fmt("Open %@ directory (%d sessions)", workspace.title, memberCount))
+            } else {
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    store.startNewSessionDraft(
+                        cwd: workspace.cwd,
+                        extraDirs: Array(extraDirs),
+                        workspaceId: workspace.workspaceId,
+                        hostId: project.hostId
+                    )
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .hoverEffect(.highlight)
+                        .frame(width: DrawerLayout.trailingActionButtonWidth, height: DrawerLayout.projectHeaderMinHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
+                .accessibilityLabel(OrbitL10n.fmt("New Session in %@", workspace.title))
             }
-            .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: false))
-            .accessibilityLabel(OrbitL10n.fmt("New Session in %@", workspace.title))
         }
         .padding(.trailing, DrawerLayout.trailingActionOuterOffset)
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: DrawerLayout.rowCornerRadius, style: .continuous))
         .contextMenu {
             Section {
+                Button {
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+                        store.toggleWorkspaceCollapsed(workspace.workspaceId)
+                    }
+                } label: {
+                    Label(
+                        isCollapsed ? OrbitL10n.tr("Expand Inline") : OrbitL10n.tr("Collapse Inline"),
+                        systemImage: isCollapsed ? "chevron.down.circle" : "chevron.up.circle"
+                    )
+                }
+
                 Button {
                     store.startNewSessionDraft(
                         cwd: workspace.cwd,
@@ -1375,6 +1588,15 @@ struct FleetDrawerView: View, Equatable {
                     Label(OrbitL10n.tr("Add Workspace Peer"), systemImage: "person.badge.plus")
                 }
 
+                if workspace.isWorktree || project.isGitRepo {
+                    Button {
+                        if isCompactOverlay { store.isDrawerOpen = false }
+                        store.presentSheetSafely(.worktreeHandoff(workspaceId: workspace.workspaceId))
+                    } label: {
+                        Label(OrbitL10n.tr("Worktree Handoff"), systemImage: "arrow.triangle.branch")
+                    }
+                }
+
                 if !project.hostId.isEmpty {
                     Button {
                         store.renameTarget = .workspace(
@@ -1393,10 +1615,13 @@ struct FleetDrawerView: View, Equatable {
                     Menu {
                         ForEach(otherWorkspaces) { target in
                             Button(target.title) {
-                                store.mergeWorkspaces(
+                                confirmMergeWorkspace = MergeWorkspaceRequest(
+                                    hostId: project.hostId,
                                     sourceWorkspaceId: workspace.workspaceId,
+                                    sourceTitle: workspace.title,
                                     targetWorkspaceId: target.workspaceId,
-                                    hostId: project.hostId
+                                    targetTitle: target.title,
+                                    threadCount: memberCount
                                 )
                             }
                         }
@@ -1407,30 +1632,44 @@ struct FleetDrawerView: View, Equatable {
             }
 
             Section {
-                Button {
-                    confirmArchiveWorkspace = ArchiveWorkspaceRequest(
-                        hostId: project.hostId,
-                        workspaceId: workspace.workspaceId,
-                        title: workspace.title,
-                        keepUnclassified: true
-                    )
-                } label: {
-                    Label(OrbitL10n.tr("Dissolve (Keep Sessions)"), systemImage: "tray")
-                }
+                if hasThreads {
+                    Button {
+                        confirmArchiveWorkspace = ArchiveWorkspaceRequest(
+                            hostId: project.hostId,
+                            workspaceId: workspace.workspaceId,
+                            title: workspace.title,
+                            keepUnclassified: true
+                        )
+                    } label: {
+                        Label(OrbitL10n.tr("Dissolve (Keep Sessions)"), systemImage: "tray")
+                    }
 
-                Button(role: .destructive) {
-                    confirmArchiveWorkspace = ArchiveWorkspaceRequest(
-                        hostId: project.hostId,
-                        workspaceId: workspace.workspaceId,
-                        title: workspace.title,
-                        keepUnclassified: false
-                    )
-                } label: {
-                    Label(OrbitL10n.tr("Archive Workspace & Sessions"), systemImage: "archivebox")
+                    Button(role: .destructive) {
+                        confirmArchiveWorkspace = ArchiveWorkspaceRequest(
+                            hostId: project.hostId,
+                            workspaceId: workspace.workspaceId,
+                            title: workspace.title,
+                            keepUnclassified: false
+                        )
+                    } label: {
+                        Label(OrbitL10n.tr("Archive Workspace & Sessions"), systemImage: "archivebox")
+                    }
+                } else {
+                    Button(role: .destructive) {
+                        confirmArchiveWorkspace = ArchiveWorkspaceRequest(
+                            hostId: project.hostId,
+                            workspaceId: workspace.workspaceId,
+                            title: workspace.title,
+                            keepUnclassified: true,
+                            isEmptyDelete: true
+                        )
+                    } label: {
+                        Label(OrbitL10n.tr("Delete Workspace"), systemImage: "trash")
+                    }
                 }
             }
         }
-        .listRowInsets(EdgeInsets(top: 4, leading: DrawerLayout.rowOuterInset, bottom: 1, trailing: DrawerLayout.rowOuterInset))
+        .listRowInsets(EdgeInsets(top: 3, leading: DrawerLayout.rowOuterInset, bottom: 1, trailing: DrawerLayout.rowOuterInset))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
     }
@@ -1708,10 +1947,20 @@ struct FleetDrawerView: View, Equatable {
                         openDrawerSettings(initialSection: nil)
                     } label: {
                         HStack(spacing: 7) {
-                            Image(systemName: "gearshape")
-                                .font(.system(size: 14.5, weight: .medium))
-                                .foregroundStyle(palette.fgPrimary)
-                                .accessibilityHidden(true)
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: "gearshape")
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .accessibilityHidden(true)
+
+                                if chrome.state.hasOutdatedHosts {
+                                    Circle()
+                                        .fill(palette.warning)
+                                        .frame(width: 6, height: 6)
+                                        .offset(x: 3, y: -2)
+                                        .accessibilityHidden(true)
+                                }
+                            }
 
                             Text(OrbitL10n.tr("Settings"))
                                 .font(DrawerTypography.navTitle(.medium))
@@ -1740,6 +1989,7 @@ struct FleetDrawerView: View, Equatable {
                     Spacer(minLength: OrbitSpacing.xs)
 
                     if health.shouldShowPill {
+                        let isPureConnecting = health.connecting > 0 && health.offline == 0
                         let dotColor: Color = {
                             if health.offline == health.total { return palette.danger }
                             if health.offline > 0 || health.connecting > 0 { return palette.warning }
@@ -1754,10 +2004,14 @@ struct FleetDrawerView: View, Equatable {
                             openDrawerSettings(initialSection: "hosts")
                         } label: {
                             HStack(spacing: 6) {
-                                Circle()
-                                    .fill(dotColor)
-                                    .frame(width: 6, height: 6)
-                                    .accessibilityHidden(true)
+                                if isPureConnecting {
+                                    OrbitSpinnerRingView(color: palette.warning, size: 10, lineWidth: 1.3)
+                                } else {
+                                    Circle()
+                                        .fill(dotColor)
+                                        .frame(width: 6, height: 6)
+                                        .accessibilityHidden(true)
+                                }
                                 Text(pillLabel)
                                     .font(DrawerTypography.meta(.semibold))
                                     .foregroundStyle(palette.fgSecondary)
@@ -1890,7 +2144,8 @@ struct FleetDrawerView: View, Equatable {
     private func archiveProjectWorkspace(
         hostId: String,
         workspaceId: String,
-        keepUnclassified: Bool
+        keepUnclassified: Bool,
+        isEmptyDelete: Bool = false
     ) {
         OrbitHaptics.trigger(.warning)
         Task { @MainActor in
@@ -1902,11 +2157,17 @@ struct FleetDrawerView: View, Equatable {
             switch outcome {
             case .success:
                 OrbitHaptics.trigger(.success)
+                if !keepUnclassified {
+                    store.clearStageIfActiveWorkspaceArchived(hostId: hostId, workspaceId: workspaceId)
+                }
                 store.reloadHostDetail(hostId)
+                store.refreshSidebar()
                 store.showToast(
-                    keepUnclassified
-                        ? OrbitL10n.tr("Dissolved workspace")
-                        : OrbitL10n.tr("Archived workspace")
+                    isEmptyDelete
+                        ? OrbitL10n.tr("Deleted workspace")
+                        : keepUnclassified
+                            ? OrbitL10n.tr("Dissolved workspace")
+                            : OrbitL10n.tr("Archived workspace")
                 )
             case .stale:
                 break
@@ -1993,6 +2254,7 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
 
     private var collapsedStatusA11y: String {
         if meta?.hasCollapsedApproval == true { return OrbitL10n.tr("Approval required") }
+        if meta?.hasCollapsedError == true { return OrbitL10n.tr("Error") }
         if meta?.hasCollapsedRunning == true { return OrbitL10n.tr("Working") }
         if meta?.hasCollapsedUnread == true { return OrbitL10n.tr("Unread") }
         return ""
@@ -2073,6 +2335,12 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(palette.warning)
+                    .padding(.trailing, 2)
+                    .accessibilityHidden(true)
+            } else if meta?.hasCollapsedError == true {
+                Circle()
+                    .fill(palette.danger)
+                    .frame(width: 6, height: 6)
                     .padding(.trailing, 2)
                     .accessibilityHidden(true)
             } else if meta?.hasCollapsedRunning == true {
@@ -2165,13 +2433,13 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
                     Label(OrbitL10n.tr("Create Workspace"), systemImage: "plus.rectangle.on.folder")
                 }
 
-                if project.pinnedProjectId != nil {
-                    Button {
-                        onRenameProject(project)
-                    } label: {
-                        Label(OrbitL10n.tr("Rename Project"), systemImage: "pencil")
-                    }
-                } else {
+                Button {
+                    onRenameProject(project)
+                } label: {
+                    Label(OrbitL10n.tr("Rename Project"), systemImage: "pencil")
+                }
+
+                if project.pinnedProjectId == nil {
                     Button {
                         store.pinProject(name: project.name, directories: [project.primaryCwd], hostId: hostId)
                     } label: {
@@ -2316,20 +2584,25 @@ private struct FleetDrawerProjectHeaderRow: View, Equatable {
                 }
             }
 
-            // Group 4: Destructive Project Management
-            if let pinnedId = project.pinnedProjectId {
-                Section {
+            // Group 4: Destructive Project Management (supports both pinned & unpinned projects, C16)
+            Section {
+                if let pinnedId = project.pinnedProjectId {
                     Button {
                         store.unpinProject(pinnedId, hostId: project.hostId)
                     } label: {
                         Label(OrbitL10n.tr("Unpin Project"), systemImage: "pin.slash")
                     }
+                }
 
-                    Button(role: .destructive) {
-                        onConfirmRemoveProject(project)
-                    } label: {
-                        Label(OrbitL10n.tr("Remove Project"), systemImage: "trash")
-                    }
+                Button(role: .destructive) {
+                    onConfirmRemoveProject(project)
+                } label: {
+                    Label(
+                        project.pinnedProjectId != nil
+                            ? OrbitL10n.tr("Remove Project")
+                            : OrbitL10n.tr("Hide Project"),
+                        systemImage: project.pinnedProjectId != nil ? "trash" : "eye.slash"
+                    )
                 }
             }
         }
@@ -2431,6 +2704,7 @@ private struct FleetDrawerConversationRow: View, Equatable {
               lhs.row.isSelected == rhs.row.isSelected,
               lhs.row.isPinned == rhs.row.isPinned,
               lhs.row.isUnread == rhs.row.isUnread,
+              lhs.row.hasUnsentDraft == rhs.row.hasUnsentDraft,
               lhs.row.rightLabel == rhs.row.rightLabel,
               lhs.row.modelLabel == rhs.row.modelLabel,
               lhs.row.effortLabel == rhs.row.effortLabel,
@@ -2462,7 +2736,8 @@ private struct FleetDrawerConversationRow: View, Equatable {
               la.isForegroundRunning == ra.isForegroundRunning,
               la.isAsyncWorkRunning == ra.isAsyncWorkRunning,
               la.isTimerWaiting == ra.isTimerWaiting,
-              la.attentionLabel == ra.attentionLabel else {
+              la.attentionLabel == ra.attentionLabel,
+              la.labels["orbit.session_tier"] == ra.labels["orbit.session_tier"] else {
             return false
         }
         if la.provider == .acp {
@@ -2658,7 +2933,12 @@ private struct FleetDrawerConversationRow: View, Equatable {
         let isActiveSignal = isEmphasized || isRunning || agent.isAwaitingPermission || agent.statusLabel == "Error"
         let titleWeight: Font.Weight = isEmphasized ? .semibold : .regular
         let titleColor = isActiveSignal ? palette.fgPrimary : palette.fgPrimary.opacity(0.86)
-        let isCrewOrSubagent = isIndented || agent.parentAgentId != nil
+        // C3: Strictly render subagent animal avatars ONLY for actual child subagents,
+        // never for indented regular workspace conversations.
+        let isCrewOrSubagent = OrbitWorkspaceNavigationLogic.isSubagentCard(
+            parentAgentId: agent.parentAgentId,
+            sessionTierLabel: agent.labels["orbit.session_tier"]
+        )
         let rightText = displayRightLabel(agent: agent)
         let showContextProject = (section == .pinned || section == .searchConversations) && !row.projectName.isEmpty
 
@@ -2714,6 +2994,17 @@ private struct FleetDrawerConversationRow: View, Equatable {
                 .layoutPriority(1)
 
                 Spacer(minLength: OrbitSpacing.xs)
+
+                if row.hasUnsentDraft && !isSelected {
+                    Text(OrbitL10n.tr("Draft"))
+                        .font(DrawerTypography.badge(.medium))
+                        .foregroundStyle(palette.warning)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(palette.warning.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                        .fixedSize()
+                }
 
                 if let goalStatus = activeGoalStatus {
                     Image(systemName: "target")
@@ -2837,6 +3128,8 @@ private struct FleetDrawerConversationRow: View, Equatable {
         }
 
         if !agent.isPersonalRouter {
+            let canForkWorktree = row.projectId.flatMap { store.sidebarState.projectsById[$0]?.isGitRepo }
+                ?? store.isActiveFolderGitRepo(hostId: hostId, cwd: agent.cwd)
             Section {
                 Button {
                     store.startNewSessionDraft(cwd: agent.cwd, provider: agent.provider, hostId: hostId)
@@ -2845,16 +3138,40 @@ private struct FleetDrawerConversationRow: View, Equatable {
                 }
 
                 Button {
+                    store.forkConversationScoped(hostId: hostId, agentId: agent.agentId, worktree: false)
+                } label: {
+                    Label(OrbitL10n.tr("Fork"), systemImage: "arrow.triangle.branch")
+                }
+
+                if canForkWorktree {
+                    Button {
+                        store.forkConversationScoped(hostId: hostId, agentId: agent.agentId, worktree: true)
+                    } label: {
+                        Label(OrbitL10n.tr("Fork in Worktree"), systemImage: "folder.badge.plus")
+                    }
+                }
+
+                if !agent.workspaceId.isEmpty {
+                    Button {
+                        if isCompactOverlay { store.isDrawerOpen = false }
+                        store.openWorkspaceBoard(workspaceId: agent.workspaceId, hostId: hostId)
+                    } label: {
+                        Label(OrbitL10n.tr("Open Mission Board"), systemImage: "doc.richtext")
+                    }
+                }
+
+                Button {
                     store.openTerminal(inCwd: agent.cwd, hostId: hostId)
                 } label: {
                     Label(OrbitL10n.tr("Terminal"), systemImage: "terminal")
                 }
 
-                if !agent.workspaceId.isEmpty || agent.parentAgentId != nil {
+                // C8: Restrict Detach strictly to child subagents (not normal workspace sessions).
+                if agent.parentAgentId != nil {
                     Button {
                         store.detachAgent(agent.agentId, hostId: hostId)
                     } label: {
-                        Label(OrbitL10n.tr("Detach Session"), systemImage: "arrow.up.right.square")
+                        Label(OrbitL10n.tr("Detach Subagent"), systemImage: "arrow.up.right.square")
                     }
                 }
             }
@@ -2865,6 +3182,14 @@ private struct FleetDrawerConversationRow: View, Equatable {
                 store.copyThreadTranscript(hostId: hostId, agentId: agent.agentId)
             } label: {
                 Label(OrbitL10n.tr("Copy Transcript"), systemImage: "doc.on.doc")
+            }
+
+            Button {
+                if isCompactOverlay { store.isDrawerOpen = false }
+                store.selectAgent(hostId: hostId, agentId: agent.agentId)
+                store.presentSheetSafely(.transcriptExport)
+            } label: {
+                Label(OrbitL10n.tr("Export Transcript"), systemImage: "square.and.arrow.up")
             }
 
             if !agent.isPersonalRouter {

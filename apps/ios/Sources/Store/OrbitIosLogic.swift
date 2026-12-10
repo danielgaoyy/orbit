@@ -659,6 +659,46 @@ public enum OrbitAgentLogic {
         return .none
     }
 
+    /// Desktop TopBar-aligned Overview / Personal Agent Briefing indicator dot semantics (`#184`).
+    /// Never fires when the overview/briefing surface is already visible, and ignores plain
+    /// foreground streaming or unread state (which are already visible on the Stage / tabs).
+    public static func topBarOverviewBadgeTone(
+        isOverviewVisible: Bool,
+        isPersonalAgent: Bool,
+        briefingNeedsYouCount: Int = 0,
+        briefingRunningCount: Int = 0,
+        hasPendingApproval: Bool = false,
+        hasSubagentApproval: Bool = false,
+        isError: Bool = false,
+        hasRunningSubagents: Bool = false,
+        hasBackgroundTasks: Bool = false,
+        hasActiveGoal: Bool = false,
+        hasArmedTimers: Bool = false
+    ) -> OrbitBadgeTone {
+        if isOverviewVisible {
+            return .none
+        }
+        if isPersonalAgent {
+            if briefingNeedsYouCount > 0 || hasPendingApproval || hasSubagentApproval {
+                return .critical
+            }
+            if briefingRunningCount > 0 {
+                return .accent
+            }
+            return .none
+        }
+        if hasPendingApproval || hasSubagentApproval || isError {
+            return .critical
+        }
+        if hasRunningSubagents || hasBackgroundTasks {
+            return .accent
+        }
+        if hasActiveGoal || hasArmedTimers {
+            return .muted
+        }
+        return .none
+    }
+
     /// Distinguishes intentional cleared fields vs unchanged `nil` fields when saving host overrides.
     public static func hostConfigFieldValue(edited: String, original: String?) -> String? {
         let trimmed = edited.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6201,5 +6241,261 @@ public enum OrbitLiveActivityStabilityLogic {
         }
         // 5. Fallback to settled tracked session or selected session for graceful teardown.
         return currentlyTracked ?? selected
+    }
+}
+
+// MARK: - Workspace Navigation, Session Signal & Sidebar Parity Logic
+
+/// Single-source-of-truth workspace navigation, signal priority, effective title,
+/// Chrome-style adjacent-tab archive focus, and default-collapsed workspace rules
+/// mirroring Desktop `apps/desktop/src/lib/workspace-navigation.ts` (`#182`, `#184`, `#186`, `#194`).
+public enum OrbitWorkspaceNavigationLogic {
+    /// Priority: awaitingPermission (7) > error (6) > manualUnread (5) > running (4)
+    /// > timer (3) > unread (2) > worktree (1) > idle (0).
+    public enum SessionSignalKind: Int, Comparable, Equatable, Sendable {
+        case idle = 0
+        case worktree = 1
+        case unread = 2
+        case timer = 3
+        case running = 4
+        case manualUnread = 5
+        case error = 6
+        case awaitingPermission = 7
+
+        public static func < (lhs: Self, rhs: Self) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    public enum SecondaryLineTone: Equatable, Sendable {
+        case `default`
+        case warning
+        case danger
+    }
+
+    public struct SecondaryLineResult: Equatable, Sendable {
+        public let text: String?
+        public let tone: SecondaryLineTone
+
+        public init(text: String?, tone: SecondaryLineTone) {
+            self.text = text
+            self.tone = tone
+        }
+    }
+
+    private static let genericTitles: Set<String> = [
+        "new conversation",
+        "new session",
+        "新会话",
+        "新对话",
+        "新しい会話",
+        "新しいセッション",
+    ]
+
+    private static let genericStatusLabels: Set<String> = [
+        "",
+        "idle",
+        "running",
+        "working",
+        "working…",
+        "thinking",
+        "thinking…",
+        "ready",
+        "waiting",
+        "stopped",
+        "closed",
+        "error",
+    ]
+
+    public static func normalizeCompactText(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        return raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    /// True when a card represents any child subagent (local, cross-host, or label-tagged).
+    public static func isSubagentCard(parentAgentId: String?, sessionTierLabel: String?) -> Bool {
+        if let parent = parentAgentId?.trimmingCharacters(in: .whitespacesAndNewlines), !parent.isEmpty {
+            return true
+        }
+        return sessionTierLabel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "subagent"
+    }
+
+    public static func resolveSessionSignal(
+        isAwaitingPermission: Bool,
+        statusLabel: String,
+        attentionLabel: String?,
+        isForegroundRunning: Bool,
+        isAsyncWorkRunning: Bool,
+        isTimerWaiting: Bool,
+        isUnread: Bool,
+        isWorktree: Bool
+    ) -> SessionSignalKind {
+        if isAwaitingPermission { return .awaitingPermission }
+        if statusLabel == "Error" || attentionLabel == "error" { return .error }
+        if isUnread && attentionLabel == "manual_unread" { return .manualUnread }
+        if isForegroundRunning || isAsyncWorkRunning { return .running }
+        if isTimerWaiting { return .timer }
+        if isUnread { return .unread }
+        if isWorktree { return .worktree }
+        return .idle
+    }
+
+    /// Matches Desktop `resolveEffectiveSessionTitle`: semantic title first, then non-generic `@handle`,
+    /// never exposing generic harness handles (`@claude`, `@codex`, `@agy`, `@peer_1`) as primary titles.
+    public static func resolveEffectiveSessionTitle(
+        title: String?,
+        handle: String?,
+        fallback: String = "New Conversation"
+    ) -> String {
+        let cleanTitle = normalizeCompactText(title)
+        if !cleanTitle.isEmpty {
+            return cleanTitle
+        }
+        let rawHandle = normalizeCompactText(handle)
+        let strippedHandle = String(rawHandle.drop(while: { $0 == "@" }))
+        if !strippedHandle.isEmpty && !OrbitAgentLogic.isGenericHarnessHandle(strippedHandle) {
+            return "@\(strippedHandle)"
+        }
+        return fallback
+    }
+
+    public static func resolveSessionSecondaryLine(
+        effectiveTitle: String,
+        taskSummary: String?,
+        statusLabel: String,
+        worktreeBranch: String?,
+        signal: SessionSignalKind,
+        pendingPermissionTitle: String? = nil,
+        waitingApprovalLabel: String,
+        runningFallbackLabel: String,
+        errorFallbackLabel: String,
+        timerFallbackLabel: String,
+        remoteHostName: String? = nil
+    ) -> SecondaryLineResult {
+        let normTitle = normalizeCompactText(effectiveTitle).lowercased()
+        let rawSummary = normalizeCompactText(taskSummary)
+        let summaryDistinct = !rawSummary.isEmpty
+            && rawSummary.lowercased() != normTitle
+            && !normTitle.contains(rawSummary.lowercased())
+
+        if signal == .awaitingPermission {
+            let permText = normalizeCompactText(pendingPermissionTitle)
+            return SecondaryLineResult(
+                text: permText.isEmpty ? waitingApprovalLabel : "\(waitingApprovalLabel): \(permText)",
+                tone: .warning
+            )
+        }
+        if signal == .error {
+            return SecondaryLineResult(
+                text: summaryDistinct ? rawSummary : errorFallbackLabel,
+                tone: .danger
+            )
+        }
+        if signal == .running {
+            let rawStatus = normalizeCompactText(statusLabel)
+            if !rawStatus.isEmpty && !genericStatusLabels.contains(rawStatus.lowercased()) {
+                return SecondaryLineResult(text: rawStatus, tone: .default)
+            }
+            if summaryDistinct {
+                return SecondaryLineResult(text: rawSummary, tone: .default)
+            }
+            return SecondaryLineResult(text: runningFallbackLabel, tone: .default)
+        }
+        if summaryDistinct {
+            return SecondaryLineResult(text: rawSummary, tone: .default)
+        }
+        if signal == .timer {
+            return SecondaryLineResult(text: timerFallbackLabel, tone: .default)
+        }
+        let branch = normalizeCompactText(worktreeBranch)
+        let host = normalizeCompactText(remoteHostName)
+        if !branch.isEmpty && !host.isEmpty {
+            return SecondaryLineResult(text: "\(branch) · \(host)", tone: .default)
+        }
+        if !branch.isEmpty {
+            return SecondaryLineResult(text: branch, tone: .default)
+        }
+        if !host.isEmpty {
+            return SecondaryLineResult(text: host, tone: .default)
+        }
+        return SecondaryLineResult(text: nil, tone: .default)
+    }
+
+    /// Picks which member to enter when tapping a collapsed curated workspace row or switching
+    /// to another workspace:
+    /// 1. Already-active member if in this workspace
+    /// 2. Last-visited member in this workspace if still present
+    /// 3. First member needing attention (approval / error) if any
+    /// 4. First member in canonical order
+    public static func resolveWorkspaceEntryAgentId(
+        memberIds: [String],
+        lastVisitedId: String?,
+        activeAgentId: String?,
+        signalsByAgentId: [String: SessionSignalKind] = [:]
+    ) -> String? {
+        guard !memberIds.isEmpty else { return nil }
+        if let active = activeAgentId, memberIds.contains(active) {
+            return active
+        }
+        if let visited = lastVisitedId, memberIds.contains(visited) {
+            return visited
+        }
+        if let urgent = memberIds.first(where: {
+            let sig = signalsByAgentId[$0] ?? .idle
+            return sig == .awaitingPermission || sig == .error
+        }) {
+            return urgent
+        }
+        return memberIds.first
+    }
+
+    /// Chrome-style adjacent-tab focus when closing/archiving a workspace member (`#186`).
+    /// Returns the next member to focus if the closed tab was active (next neighbor, else previous),
+    /// or `nil` if closing a background tab or the last remaining tab.
+    public static func resolveNextWorkspaceMemberAfterArchive(
+        orderedMemberIds: [String],
+        archivedAgentId: String,
+        selectedAgentId: String?
+    ) -> String? {
+        guard selectedAgentId == archivedAgentId,
+              let idx = orderedMemberIds.firstIndex(of: archivedAgentId) else {
+            return nil
+        }
+        if idx + 1 < orderedMemberIds.count {
+            return orderedMemberIds[idx + 1]
+        }
+        if idx > 0 {
+            return orderedMemberIds[idx - 1]
+        }
+        return nil
+    }
+
+    /// Desktop `#182` parity: curated workspaces default to collapsed single rows.
+    /// Inline expansion is opt-in (`expandedWorkspaceIds`), or auto-expanded during search / activeUnread filter.
+    public static func isWorkspaceInlineExpanded(
+        workspaceId: String,
+        expandedWorkspaceIds: Set<String>,
+        isSearching: Bool,
+        isActiveUnreadFilter: Bool,
+        serverIsCollapsed: Bool
+    ) -> Bool {
+        if isSearching { return true }
+        if isActiveUnreadFilter && !serverIsCollapsed { return true }
+        return expandedWorkspaceIds.contains(workspaceId)
+    }
+
+    public static func soleMemberSubtitle(
+        workspaceTitle: String,
+        soleMemberTitle: String?
+    ) -> String? {
+        guard let member = soleMemberTitle else { return nil }
+        let cleanMember = normalizeCompactText(member)
+        let cleanWs = normalizeCompactText(workspaceTitle)
+        guard !cleanMember.isEmpty,
+              !genericTitles.contains(cleanMember.lowercased()),
+              cleanMember.lowercased() != cleanWs.lowercased() else {
+            return nil
+        }
+        return cleanMember
     }
 }

@@ -3273,6 +3273,217 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             "ag_need_ok"
         )
     }
+
+    func testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus() throws {
+        // Priority: awaitingPermission > error > manualUnread > running > timer > unread > worktree > idle
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveSessionSignal(
+                isAwaitingPermission: true,
+                statusLabel: "Error",
+                attentionLabel: "manual_unread",
+                isForegroundRunning: true,
+                isAsyncWorkRunning: true,
+                isTimerWaiting: true,
+                isUnread: true,
+                isWorktree: true
+            ),
+            .awaitingPermission
+        )
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveSessionSignal(
+                isAwaitingPermission: false,
+                statusLabel: "Error",
+                attentionLabel: nil,
+                isForegroundRunning: false,
+                isAsyncWorkRunning: false,
+                isTimerWaiting: false,
+                isUnread: false,
+                isWorktree: false
+            ),
+            .error
+        )
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveSessionSignal(
+                isAwaitingPermission: false,
+                statusLabel: "Idle",
+                attentionLabel: "manual_unread",
+                isForegroundRunning: true,
+                isAsyncWorkRunning: false,
+                isTimerWaiting: false,
+                isUnread: true,
+                isWorktree: false
+            ),
+            .manualUnread
+        )
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveSessionSignal(
+                isAwaitingPermission: false,
+                statusLabel: "Idle",
+                attentionLabel: nil,
+                isForegroundRunning: false,
+                isAsyncWorkRunning: false,
+                isTimerWaiting: true,
+                isUnread: true,
+                isWorktree: true
+            ),
+            .timer
+        )
+
+        // Generic harness handles are filtered out in favor of fallback title
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveEffectiveSessionTitle(title: "", handle: "@claude", fallback: "New Conversation"),
+            "New Conversation"
+        )
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveEffectiveSessionTitle(title: "", handle: "reviewer", fallback: "New Conversation"),
+            "@reviewer"
+        )
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveEffectiveSessionTitle(title: "Fix auth flow", handle: "reviewer", fallback: "New Conversation"),
+            "Fix auth flow"
+        )
+
+        // Subagent detection catches local, cross-host, and label-marked subagents
+        try checkTrue(OrbitWorkspaceNavigationLogic.isSubagentCard(parentAgentId: "ag_parent", sessionTierLabel: nil))
+        try checkTrue(OrbitWorkspaceNavigationLogic.isSubagentCard(parentAgentId: nil, sessionTierLabel: "subagent"))
+        try checkFalse(OrbitWorkspaceNavigationLogic.isSubagentCard(parentAgentId: nil, sessionTierLabel: nil))
+
+        // Workspace entry resolution: active > lastVisited > urgent > first
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveWorkspaceEntryAgentId(
+                memberIds: ["a", "b", "c"],
+                lastVisitedId: "b",
+                activeAgentId: "c"
+            ),
+            "c"
+        )
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveWorkspaceEntryAgentId(
+                memberIds: ["a", "b", "c"],
+                lastVisitedId: "b",
+                activeAgentId: "other"
+            ),
+            "b"
+        )
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveWorkspaceEntryAgentId(
+                memberIds: ["a", "b", "c"],
+                lastVisitedId: "deleted",
+                activeAgentId: nil,
+                signalsByAgentId: ["c": .awaitingPermission]
+            ),
+            "c"
+        )
+
+        // Chrome-style adjacent tab focus on archive
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveNextWorkspaceMemberAfterArchive(
+                orderedMemberIds: ["a", "b", "c"],
+                archivedAgentId: "b",
+                selectedAgentId: "b"
+            ),
+            "c"
+        )
+        try checkEqual(
+            OrbitWorkspaceNavigationLogic.resolveNextWorkspaceMemberAfterArchive(
+                orderedMemberIds: ["a", "b", "c"],
+                archivedAgentId: "c",
+                selectedAgentId: "c"
+            ),
+            "b"
+        )
+        try checkNil(
+            OrbitWorkspaceNavigationLogic.resolveNextWorkspaceMemberAfterArchive(
+                orderedMemberIds: ["a", "b"],
+                archivedAgentId: "b",
+                selectedAgentId: "a"
+            )
+        )
+
+        // Curated workspaces default collapsed unless opted-in or filtering
+        try checkFalse(
+            OrbitWorkspaceNavigationLogic.isWorkspaceInlineExpanded(
+                workspaceId: "ws1",
+                expandedWorkspaceIds: [],
+                isSearching: false,
+                isActiveUnreadFilter: false,
+                serverIsCollapsed: false
+            )
+        )
+        try checkTrue(
+            OrbitWorkspaceNavigationLogic.isWorkspaceInlineExpanded(
+                workspaceId: "ws1",
+                expandedWorkspaceIds: ["ws1"],
+                isSearching: false,
+                isActiveUnreadFilter: false,
+                serverIsCollapsed: true
+            )
+        )
+        try checkTrue(
+            OrbitWorkspaceNavigationLogic.isWorkspaceInlineExpanded(
+                workspaceId: "ws1",
+                expandedWorkspaceIds: [],
+                isSearching: false,
+                isActiveUnreadFilter: true,
+                serverIsCollapsed: false
+            )
+        )
+
+        // TopBar Overview badge rules match Desktop (#184)
+        try checkEqual(
+            OrbitAgentLogic.topBarOverviewBadgeTone(
+                isOverviewVisible: true,
+                isPersonalAgent: false,
+                hasPendingApproval: true
+            ),
+            .none
+        )
+        try checkEqual(
+            OrbitAgentLogic.topBarOverviewBadgeTone(
+                isOverviewVisible: false,
+                isPersonalAgent: false,
+                hasPendingApproval: false,
+                hasRunningSubagents: false,
+                hasBackgroundTasks: false,
+                hasActiveGoal: false,
+                hasArmedTimers: false
+            ),
+            .none
+        )
+        try checkEqual(
+            OrbitAgentLogic.topBarOverviewBadgeTone(
+                isOverviewVisible: false,
+                isPersonalAgent: false,
+                hasRunningSubagents: true
+            ),
+            .accent
+        )
+        try checkEqual(
+            OrbitAgentLogic.topBarOverviewBadgeTone(
+                isOverviewVisible: false,
+                isPersonalAgent: false,
+                hasActiveGoal: true
+            ),
+            .muted
+        )
+        try checkEqual(
+            OrbitAgentLogic.topBarOverviewBadgeTone(
+                isOverviewVisible: false,
+                isPersonalAgent: true,
+                briefingNeedsYouCount: 2
+            ),
+            .critical
+        )
+        try checkEqual(
+            OrbitAgentLogic.topBarOverviewBadgeTone(
+                isOverviewVisible: false,
+                isPersonalAgent: true,
+                briefingNeedsYouCount: 0,
+                briefingRunningCount: 1
+            ),
+            .accent
+        )
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -3376,6 +3587,7 @@ enum OrbitLogicCliMain {
             ("testNumericSafetyClampsNonFiniteAndOverflowWithoutTrapping", suite.testNumericSafetyClampsNonFiniteAndOverflowWithoutTrapping),
             ("testWorkspaceConflictResolutionAndWindowsPathNormalization", suite.testWorkspaceConflictResolutionAndWindowsPathNormalization),
             ("testLiveActivityStabilityAndNoGhostCompletedSubagents", suite.testLiveActivityStabilityAndNoGhostCompletedSubagents),
+            ("testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus", suite.testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus),
         ]
 
         var passed = 0

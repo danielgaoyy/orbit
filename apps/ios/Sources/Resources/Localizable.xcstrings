@@ -2,6 +2,50 @@
   "sourceLanguage": "en",
   "version": "1.0",
   "strings": {
+    "30": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30"
+          }
+        }
+      }
+    },
+    "200": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "200"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "200"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "200"
+          }
+        }
+      }
+    },
     "%.1f%%/h": {
       "localizations": {
         "en": {
@@ -20,6 +64,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "%.1f%%/小时"
+          }
+        }
+      }
+    },
+    "%@ (%d sessions)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (%d sessions)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（%d 个会话）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（%d 件のセッション）"
           }
         }
       }
@@ -1521,6 +1587,28 @@
         }
       }
     },
+    "%d sessions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 个会话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 件のセッション"
+          }
+        }
+      }
+    },
     "%d steps": {
       "localizations": {
         "en": {
@@ -2621,50 +2709,6 @@
         }
       }
     },
-    "200": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "200"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "200"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "200"
-          }
-        }
-      }
-    },
-    "30": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "30"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "30"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "30"
-          }
-        }
-      }
-    },
     "30 Days": {
       "localizations": {
         "en": {
@@ -3455,6 +3499,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "追加"
+          }
+        }
+      }
+    },
+    "Add Collaborator": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Collaborator"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加协作者"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コラボレーターを追加"
           }
         }
       }
@@ -5150,6 +5216,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "「%@」をアーカイブしますか？"
+          }
+        }
+      }
+    },
+    "Archive %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "归档 %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ をアーカイブ"
           }
         }
       }
@@ -8322,6 +8410,50 @@
         }
       }
     },
+    "Collapse All": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collapse All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部折叠"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて折りたたむ"
+          }
+        }
+      }
+    },
+    "Collapse Inline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collapse Inline"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起内联列表"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インライン表示を折りたたむ"
+          }
+        }
+      }
+    },
     "Collapse Plan": {
       "localizations": {
         "en": {
@@ -9070,6 +9202,50 @@
         }
       }
     },
+    "Conflict Radar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflict Radar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "冲突雷达"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンフリクトレーダー"
+          }
+        }
+      }
+    },
+    "Conflict Radar (%d)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflict Radar (%d)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "冲突雷达 (%d)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンフリクトレーダー (%d)"
+          }
+        }
+      }
+    },
     "Conflict alert cleared": {
       "localizations": {
         "en": {
@@ -9088,6 +9264,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "競合アラートを解消しました"
+          }
+        }
+      }
+    },
+    "Conflict warning": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflict warning"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "冲突警告"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンフリクト警告"
           }
         }
       }
@@ -12355,6 +12553,28 @@
         }
       }
     },
+    "Delete \"%@\"?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete \"%@\"?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除“%@”？"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」を削除しますか？"
+          }
+        }
+      }
+    },
     "Delete %@": {
       "localizations": {
         "en": {
@@ -12487,6 +12707,28 @@
         }
       }
     },
+    "Delete Workspace": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Workspace"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除工作区"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペースを削除"
+          }
+        }
+      }
+    },
     "Delete custom ACP agent?": {
       "localizations": {
         "en": {
@@ -12615,6 +12857,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "オートメーションを削除しました"
+          }
+        }
+      }
+    },
+    "Deleted workspace": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted workspace"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除工作区"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペースを削除しました"
           }
         }
       }
@@ -15505,6 +15769,28 @@
         }
       }
     },
+    "Expand All": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expand All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部展开"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて展開"
+          }
+        }
+      }
+    },
     "Expand Diagram": {
       "localizations": {
         "en": {
@@ -15523,6 +15809,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "図を拡大"
+          }
+        }
+      }
+    },
+    "Expand Inline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expand Inline"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内联展开会话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インラインで展開"
           }
         }
       }
@@ -16579,6 +16887,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "筛选项目…"
+          }
+        }
+      }
+    },
+    "Filter sessions…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filter sessions…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "筛选会话…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッションを絞り込み…"
           }
         }
       }
@@ -18406,6 +18736,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "隐藏行号"
+          }
+        }
+      }
+    },
+    "Hide Project": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Project"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏项目"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトを非表示"
+          }
+        }
+      }
+    },
+    "Hide Project?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Project?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏项目？"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトを非表示にしますか？"
           }
         }
       }
@@ -22066,6 +22440,28 @@
         }
       }
     },
+    "Merge \"%@\" into \"%@\"?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merge \"%@\" into \"%@\"?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将“%@”合并到“%@”？"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」を「%@」にマージしますか？"
+          }
+        }
+      }
+    },
     "Merge Conflicts": {
       "localizations": {
         "en": {
@@ -22106,6 +22502,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "合并到…"
+          }
+        }
+      }
+    },
+    "Merge Workspaces": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merge Workspaces"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合并工作区"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペースをマージ"
+          }
+        }
+      }
+    },
+    "Merge Workspaces?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merge Workspaces?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合并工作区？"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペースをマージしますか？"
           }
         }
       }
@@ -22172,6 +22612,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "ワークスペースを統合しました"
+          }
+        }
+      }
+    },
+    "Merges \"%@\" into \"%@\".": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merges \"%@\" into \"%@\"."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将“%@”合并到“%@”。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」を「%@」にマージします。"
           }
         }
       }
@@ -22924,6 +23386,28 @@
         }
       }
     },
+    "Moves %d sessions into \"%@\" and removes \"%@\".": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moves %d sessions into \"%@\" and removes \"%@\"."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将 %d 个会话移入“%@”并移除“%@”。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 件のセッションを「%@」へ移動し、「%@」を削除します。"
+          }
+        }
+      }
+    },
     "Multi-repo folder · %d nested Git repo": {
       "localizations": {
         "en": {
@@ -23470,6 +23954,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "新規モニター"
+          }
+        }
+      }
+    },
+    "New Session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建会话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新規セッション"
           }
         }
       }
@@ -24350,6 +24856,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "このワークスペースにはまだアクティブなセッションがありません。"
+          }
+        }
+      }
+    },
+    "No active sessions in this workspace.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No active sessions in this workspace."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该工作区暂无活跃会话。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このワークスペースにアクティブなセッションはありません。"
           }
         }
       }
@@ -25564,6 +26092,50 @@
         }
       }
     },
+    "Notes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享笔记"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有ノート"
+          }
+        }
+      }
+    },
+    "Notes v%llu": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notes v%llu"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享笔记 v%llu"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有ノート v%llu"
+          }
+        }
+      }
+    },
     "Nothing to preview yet.": {
       "localizations": {
         "en": {
@@ -25868,6 +26440,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@ を開く"
+          }
+        }
+      }
+    },
+    "Open %@ directory (%d sessions)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open %@ directory (%d sessions)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开 %@ 会话目录（%d 个会话）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ のセッション一覧を開く（%d 件）"
           }
         }
       }
@@ -26335,6 +26929,28 @@
         }
       }
     },
+    "Opens Workspace Session Directory": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens Workspace Session Directory"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开工作区会话目录"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペースセッション一覧を開きます"
+          }
+        }
+      }
+    },
     "Opens workspace actions and connection details": {
       "localizations": {
         "en": {
@@ -26551,6 +27167,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Orbit コアの準備ができていません。"
+          }
+        }
+      }
+    },
+    "Other Workspaces": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Other Workspaces"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他工作区"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他のワークスペース"
           }
         }
       }
@@ -28862,6 +29500,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "プロジェクトワークスペース"
+          }
+        }
+      }
+    },
+    "Project hidden": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Project hidden"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已隐藏项目"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトを非表示にしました"
           }
         }
       }
@@ -31773,6 +32433,50 @@
         }
       }
     },
+    "Reset to Auto-Title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset to Auto-Title"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复自动标题"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動タイトルに戻す"
+          }
+        }
+      }
+    },
+    "Reset to auto-title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset to auto-title"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已恢复自动标题"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動タイトルに戻しました"
+          }
+        }
+      }
+    },
     "Reset zoom": {
       "localizations": {
         "en": {
@@ -31945,6 +32649,72 @@
           "stringUnit": {
             "state": "translated",
             "value": "解决 %@"
+          }
+        }
+      }
+    },
+    "Resolve All": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resolve All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部解决"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて解決"
+          }
+        }
+      }
+    },
+    "Resolve All Conflicts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resolve All Conflicts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解决全部冲突"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのコンフリクトを解決"
+          }
+        }
+      }
+    },
+    "Resolve Conflict": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resolve Conflict"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解决冲突"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンフリクトを解決"
           }
         }
       }
@@ -34458,6 +35228,28 @@
         }
       }
     },
+    "Sessions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッション"
+          }
+        }
+      }
+    },
     "Set upstream (-u)": {
       "localizations": {
         "en": {
@@ -35114,6 +35906,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "显示或隐藏持久化多槽位终端"
+          }
+        }
+      }
+    },
+    "Showing active & unread": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing active & unread"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅显示活跃与未读"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アクティブ・未読のみ表示中"
           }
         }
       }
@@ -38241,6 +39055,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "このディレクトリは Git リポジトリではありません。"
+          }
+        }
+      }
+    },
+    "This empty workspace will be removed.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This empty workspace will be removed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此空工作区将被移除。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この空のワークスペースは削除されます。"
           }
         }
       }

@@ -26,59 +26,37 @@ private extension View {
     }
 }
 
-private struct PeerTabSnapshot: Equatable, Identifiable {
+private struct SessionTabSnapshot: Equatable, Identifiable {
     let agentId: String
-    let label: String
-    let title: String
+    let effectiveTitle: String
+    let rawTitle: String
     let handle: String?
-    let provider: FfiProviderKind
+    let signal: OrbitWorkspaceNavigationLogic.SessionSignalKind
     let isActive: Bool
-    let isAwaitingPermission: Bool
-    let isRunning: Bool
-    let isManualUnread: Bool
-    let isTimerWaiting: Bool
-    let isUnreadIdle: Bool
-    let worktreeBranch: String?
     let statusAccessibilityValue: String
 
     var id: String { agentId }
 }
 
-private struct WorkspaceOptionSnapshot: Equatable, Identifiable {
-    let workspaceId: String
-    let title: String
-    let missionGoal: String?
-    let isSelected: Bool
-
-    var id: String { workspaceId }
-}
-
-private struct WorkspacePeerStripSnapshot: Equatable {
+private struct WorkspaceSessionStripSnapshot: Equatable {
     let hostId: String?
     let agentId: String
     let activeWorkspaceId: String?
     let workspaceTitle: String
-    let workspaceRawTitle: String
+    let workspaceCwd: String
     let isCuratedWorkspace: Bool
-    let boardRevision: UInt64
     let shouldShowStripRow: Bool
-    let showPeerTabs: Bool
-    let showBoardButton: Bool
-    let showSpawnPeerButton: Bool
-    let showHandoffButton: Bool
     let conflictCount: Int
-    let peers: [PeerTabSnapshot]
-    let curatedWorkspaces: [WorkspaceOptionSnapshot]
+    let awaitingCount: Int
+    let tabs: [SessionTabSnapshot]
     let clusterSuggestion: FfiWorkspaceClusterSuggestion?
-    let projectRoot: String
-    let projectName: String
-    let isGitRepo: Bool
     let localeIdentifier: String
     let palette: OrbitPalette
 }
 
-/// Desktop-parity Mission Workspace Peer Strip, Cluster Suggestion Pill,
-/// Conflict Radar, Shared Blackboard trigger, Worktree Handoff, and `+ Peer` spawner.
+/// Desktop `#184` / `#186` parity: Unified single-row Chrome-style Workspace Session Strip
+/// (`[Layers/Alert · N ▾]` Directory trigger + restrained monochrome session tabs with active
+/// close/archive & adjacent-tab focus + `+` quick blank session).
 struct WorkspacePeerStripView: View {
     @ObservedObject var store: OrbitIosStore
 
@@ -91,27 +69,20 @@ struct WorkspacePeerStripView: View {
 
     var body: some View {
         let agent = store.isDraftNewSession ? nil : store.activeAgent
-        let isChildSubagent = agent?.parentAgentId.map { !$0.isEmpty } ?? false
-        if let agent, !isChildSubagent {
+        let isChildSubagent = agent.map {
+            OrbitWorkspaceNavigationLogic.isSubagentCard(
+                parentAgentId: $0.parentAgentId,
+                sessionTierLabel: $0.labels["orbit.session_tier"]
+            )
+        } ?? false
+        if let agent, !agent.isPersonalRouter, !isChildSubagent {
             let selectedHostId = store.selectedHostId
             let activeWorkspace = store.activeWorkspace
             let isCurated = activeWorkspace?.isCurated == true
             let peers = store.activeWorkspacePeers
-            let detail = selectedHostId.flatMap { store.detail(forHostId: $0) }
-            // Pure read-only active conflict count from live host detail snapshot (refresh stays in `.task`).
             let conflictCount: Int = {
-                guard let wsId = activeWorkspace?.workspaceId,
-                      let events = detail?.workspaceEvents[wsId] else {
-                    return 0
-                }
-                let allPeersIdle = OrbitIosStore.areWorkspacePeersIdle(
-                    agents: detail?.agents ?? [],
-                    workspaceId: wsId
-                )
-                return OrbitIosStore.activeWorkspaceConflicts(
-                    from: events,
-                    allPeersIdle: allPeersIdle
-                ).count
+                guard let wsId = activeWorkspace?.workspaceId else { return 0 }
+                return store.activeWorkspaceConflicts(for: wsId, hostId: selectedHostId).count
             }()
             let shouldShowStripRow = OrbitSidebarLogic.shouldShowWorkspacePeerStrip(
                 isExplicitCluster: isCurated,
@@ -123,95 +94,73 @@ struct WorkspacePeerStripView: View {
 
             if shouldShowStripRow || suggestion != nil {
                 let scope = WorkspaceScope(hostId: selectedHostId, workspaceId: activeWorkspace?.workspaceId)
-                let curatedWorkspaces = shouldShowStripRow ? store.activeProjectCuratedWorkspaces : []
-                let projectRoot = shouldShowStripRow ? store.activeProjectRoot : ""
-                let projectName = shouldShowStripRow
-                    ? (store.activeProjectGroup?.name ?? OrbitFormatters.shortPath(projectRoot))
-                    : ""
-                let isGitRepo = shouldShowStripRow
-                    ? (store.activeProjectGroup?.isGitRepo ?? (store.activeGitBranch != nil))
-                    : false
-                let peerSnapshots: [PeerTabSnapshot] = shouldShowStripRow && (isCurated || peers.count > 1)
+                var awaitingCount = 0
+                let tabSnapshots: [SessionTabSnapshot] = shouldShowStripRow
                     ? peers.map { peer in
                         let isActive = peer.agentId == agent.agentId
-                        let trimmedHandle = peer.handle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        let strippedHandle = trimmedHandle.drop { $0 == "@" }
-                        let label = !strippedHandle.isEmpty
-                            ? "@\(strippedHandle)"
-                            : OrbitFormatters.semanticAgentTabLabel(
-                                handle: peer.handle,
-                                title: peer.title,
-                                taskSummary: peer.taskSummary,
-                                agentId: peer.agentId
-                            )
-                        let isRunning = peer.isForegroundRunning || peer.isAsyncWorkRunning
-                        let isManualUnread = peer.attentionLabel == "manual_unread" && !isActive
-                        let isUnreadIdle = peer.isUnread && !isActive && !peer.isSessionInFlight
-                        let branch = peer.worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let cleanBranch = (branch?.isEmpty == false) ? branch : nil
-                        let statusPart: String = {
-                            if peer.isAwaitingPermission { return OrbitL10n.tr("Needs permission") }
-                            if isRunning { return OrbitL10n.tr("Running") }
-                            if isManualUnread || isUnreadIdle { return OrbitL10n.tr("Unread") }
-                            if peer.isTimerWaiting { return OrbitL10n.tr("Timer waiting") }
-                            return OrbitFormatters.localizedStatusLabel(peer.statusLabel)
-                        }()
-                        let statusValue = cleanBranch.map { "\(statusPart), \($0)" } ?? statusPart
-                        return PeerTabSnapshot(
-                            agentId: peer.agentId,
-                            label: label,
+                        if peer.isAwaitingPermission { awaitingCount += 1 }
+                        let isUnread = !isActive && selectedHostId.map {
+                            store.isThreadUnread(hostId: $0, agent: peer)
+                        } ?? false
+                        let isWorktree = peer.worktreeBranch != nil || activeWorkspace?.isWorktree == true
+                        let signal = OrbitWorkspaceNavigationLogic.resolveSessionSignal(
+                            isAwaitingPermission: peer.isAwaitingPermission,
+                            statusLabel: peer.statusLabel,
+                            attentionLabel: peer.attentionLabel,
+                            isForegroundRunning: peer.isForegroundRunning,
+                            isAsyncWorkRunning: peer.isAsyncWorkRunning,
+                            isTimerWaiting: peer.isTimerWaiting,
+                            isUnread: isUnread,
+                            isWorktree: isWorktree
+                        )
+                        let effectiveTitle = OrbitWorkspaceNavigationLogic.resolveEffectiveSessionTitle(
                             title: peer.title,
                             handle: peer.handle,
-                            provider: peer.provider,
+                            fallback: OrbitL10n.tr("New Conversation")
+                        )
+                        let statusPart: String = {
+                            switch signal {
+                            case .awaitingPermission: return OrbitL10n.tr("Needs permission")
+                            case .error: return OrbitL10n.tr("Error")
+                            case .running: return OrbitL10n.tr("Running")
+                            case .manualUnread, .unread: return OrbitL10n.tr("Unread")
+                            case .timer: return OrbitL10n.tr("Timer waiting")
+                            case .worktree, .idle: return OrbitFormatters.localizedStatusLabel(peer.statusLabel)
+                            }
+                        }()
+                        let cleanBranch = peer.worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let statusValue = (cleanBranch?.isEmpty == false)
+                            ? "\(statusPart), \(cleanBranch!)"
+                            : statusPart
+                        return SessionTabSnapshot(
+                            agentId: peer.agentId,
+                            effectiveTitle: effectiveTitle,
+                            rawTitle: peer.title,
+                            handle: peer.handle,
+                            signal: signal,
                             isActive: isActive,
-                            isAwaitingPermission: peer.isAwaitingPermission,
-                            isRunning: isRunning,
-                            isManualUnread: isManualUnread,
-                            isTimerWaiting: peer.isTimerWaiting,
-                            isUnreadIdle: isUnreadIdle,
-                            worktreeBranch: cleanBranch,
                             statusAccessibilityValue: statusValue
                         )
                     }
                     : []
-                let hasAnyWorktree = activeWorkspace?.isWorktree == true
-                    || agent.worktreeBranch != nil
-                    || peers.contains(where: { $0.worktreeBranch != nil })
-                let boardRevision = activeWorkspace?.boardRevision ?? 0
-                let rawTitle = activeWorkspace?.title ?? OrbitL10n.tr("Workspace")
-                let snapshot = WorkspacePeerStripSnapshot(
+                let rawTitle = activeWorkspace?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let snapshot = WorkspaceSessionStripSnapshot(
                     hostId: selectedHostId,
                     agentId: agent.agentId,
                     activeWorkspaceId: activeWorkspace?.workspaceId,
-                    workspaceTitle: isCurated ? rawTitle : OrbitL10n.tr("Unassigned"),
-                    workspaceRawTitle: rawTitle,
+                    workspaceTitle: rawTitle.isEmpty ? OrbitL10n.tr("Workspace") : rawTitle,
+                    workspaceCwd: activeWorkspace?.cwd ?? agent.cwd,
                     isCuratedWorkspace: isCurated,
-                    boardRevision: boardRevision,
                     shouldShowStripRow: shouldShowStripRow,
-                    showPeerTabs: isCurated || peers.count > 1,
-                    showBoardButton: activeWorkspace != nil && (isCurated || peers.count > 1 || boardRevision > 0),
-                    showSpawnPeerButton: activeWorkspace != nil && (isCurated || peers.count > 1),
-                    showHandoffButton: activeWorkspace != nil && hasAnyWorktree,
                     conflictCount: conflictCount,
-                    peers: peerSnapshots,
-                    curatedWorkspaces: curatedWorkspaces.map { ws in
-                        let cleanGoal = ws.missionGoal?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return WorkspaceOptionSnapshot(
-                            workspaceId: ws.workspaceId,
-                            title: ws.title,
-                            missionGoal: (cleanGoal?.isEmpty == false) ? cleanGoal : nil,
-                            isSelected: ws.workspaceId == agent.workspaceId
-                        )
-                    },
+                    awaitingCount: awaitingCount,
+                    tabs: tabSnapshots,
                     clusterSuggestion: suggestion,
-                    projectRoot: projectRoot,
-                    projectName: projectName,
-                    isGitRepo: isGitRepo,
                     localeIdentifier: OrbitL10n.effectiveLocale.identifier,
                     palette: palette
                 )
 
-                WorkspacePeerStripContent(store: store, snapshot: snapshot)
+                WorkspaceSessionStripContent(store: store, snapshot: snapshot)
                     .equatable()
                     .task(id: scope) {
                         guard let hostId = scope.hostId, let workspaceId = scope.workspaceId else { return }
@@ -222,9 +171,9 @@ struct WorkspacePeerStripView: View {
     }
 }
 
-private struct WorkspacePeerStripContent: View, Equatable {
+private struct WorkspaceSessionStripContent: View, Equatable {
     let store: OrbitIosStore
-    let snapshot: WorkspacePeerStripSnapshot
+    let snapshot: WorkspaceSessionStripSnapshot
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.store === rhs.store && lhs.snapshot == rhs.snapshot
@@ -235,405 +184,350 @@ private struct WorkspacePeerStripContent: View, Equatable {
     var body: some View {
         VStack(spacing: 0) {
             if snapshot.shouldShowStripRow {
-                workspaceStripRow
+                unifiedSessionStripRow
+            }
+
+            if snapshot.conflictCount > 0, let wsId = snapshot.activeWorkspaceId {
+                conflictRadarInlineBar(workspaceId: wsId)
             }
 
             if let suggestion = snapshot.clusterSuggestion {
                 clusterSuggestionBar(suggestion: suggestion)
             }
+
             OrbitHairline()
         }
         .background(palette.canvas)
     }
 
-    // MARK: - Workspace Switcher + Peer Tabs + Board & +Peer
+    // MARK: - Unified Single-Row Chrome-Style Session Switcher (Desktop `#184` / `#186`)
 
-    private var workspaceStripRow: some View {
-        // Horizontal ScrollView participates automatically in `DrawerEdgePanBridge.Coordinator`
-        // scroll-offset arbitration (Parity-2); edge fade overlays remain hit-test transparent.
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                // 1. Native SwiftUI Workspace Switcher Menu (non-interactive Section headers)
-                workspaceSwitcherMenu
+    private var unifiedSessionStripRow: some View {
+        let hasAlert = snapshot.conflictCount > 0 || snapshot.awaitingCount > 0
+        let activeIndex = snapshot.tabs.firstIndex(where: \.isActive) ?? -1
 
-                // 2. Peer Tabs (when curated workspace or > 1 peer)
-                if snapshot.showPeerTabs {
-                    ForEach(snapshot.peers) { peer in
-                        peerTabPill(peer: peer)
-                    }
-                }
-
-                // 3. Conflict Radar Badge
-                if snapshot.conflictCount > 0, let wsId = snapshot.activeWorkspaceId {
-                    let conflictLabel = snapshot.conflictCount == 1
-                        ? OrbitL10n.fmt("%d Conflict", snapshot.conflictCount)
-                        : OrbitL10n.fmt("%d Conflicts", snapshot.conflictCount)
-                    Button {
-                        store.hapticLight()
-                        store.openWorkspaceBoard(workspaceId: wsId)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 10.5, weight: .semibold))
+        return HStack(spacing: 4) {
+            // 1. Compact Directory Trigger `[Layers/Alert · N ▾]`
+            if let hid = snapshot.hostId, let wsId = snapshot.activeWorkspaceId {
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    store.presentSheetSafely(.workspaceSessionDirectory(hostId: hid, workspaceId: wsId))
+                } label: {
+                    HStack(spacing: 4) {
+                        if hasAlert {
+                            Circle()
+                                .fill(palette.warning)
+                                .frame(width: 6, height: 6)
                                 .accessibilityHidden(true)
-                            Text(conflictLabel)
-                                .font(OrbitTypography.meta(.semibold))
-                                .monospacedDigit()
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(palette.warning)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 28)
-                        .background(palette.warning.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.warning.opacity(0.32), lineWidth: 0.5))
-                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PeerStripPillPressStyle())
-                    .accessibilityLabel(conflictLabel)
-                    .accessibilityHint(OrbitL10n.tr("Open Mission Board"))
-                }
-
-                // 4. Shared Blackboard Button
-                if snapshot.showBoardButton, let wsId = snapshot.activeWorkspaceId {
-                    let boardLabel = snapshot.boardRevision > 0
-                        ? OrbitL10n.fmt("Board v%llu", snapshot.boardRevision)
-                        : OrbitL10n.tr("Board")
-                    Button {
-                        store.hapticLight()
-                        store.openWorkspaceBoard(workspaceId: wsId)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "doc.richtext")
+                        } else {
+                            Image(systemName: "square.stack.3d.up")
                                 .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
                                 .accessibilityHidden(true)
-                            Text(boardLabel)
-                                .font(OrbitTypography.meta(.medium))
-                                .monospacedDigit()
-                                .lineLimit(1)
                         }
-                        .foregroundStyle(palette.fgSecondary)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 28)
-                        .background(palette.subtleFill, in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(palette.hairline, lineWidth: 0.5)
+
+                        Text("\(snapshot.tabs.count)")
+                            .font(OrbitTypography.meta(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fgSecondary)
+
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(palette.fgFaint)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PeerStripPillPressStyle())
+                .accessibilityLabel(OrbitL10n.fmt("%@ (%d sessions)", snapshot.workspaceTitle, snapshot.tabs.count))
+                .accessibilityHint(OrbitL10n.tr("Opens Workspace Session Directory"))
+                .contextMenu {
+                    Button {
+                        store.startNewSessionDraft(
+                            cwd: snapshot.workspaceCwd,
+                            workspaceId: wsId,
+                            hostId: hid
                         )
-                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PeerStripPillPressStyle())
-                    .accessibilityLabel(boardLabel)
-                    .accessibilityHint(OrbitL10n.tr("Open Mission Board"))
-                }
-
-                // 5. + Peer Button
-                if snapshot.showSpawnPeerButton, let wsId = snapshot.activeWorkspaceId {
-                    Button {
-                        store.hapticLight()
-                        store.presentSheetSafely(.spawnPeer(workspaceId: wsId, hostId: snapshot.hostId))
                     } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .accessibilityHidden(true)
-                            Text(OrbitL10n.tr("Peer"))
-                                .font(OrbitTypography.meta(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(palette.primary)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 28)
-                        .background(palette.subtleFill, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
-                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
+                        Label(OrbitL10n.tr("New Session"), systemImage: "square.and.pencil")
                     }
-                    .buttonStyle(PeerStripPillPressStyle())
-                    .accessibilityLabel(OrbitL10n.tr("Add Peer"))
-                }
 
-                // 6. Worktree Handoff Button
-                if snapshot.showHandoffButton, let wsId = snapshot.activeWorkspaceId {
                     Button {
-                        store.hapticLight()
-                        store.presentSheetSafely(.worktreeHandoff(workspaceId: wsId))
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.triangle.swap")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .accessibilityHidden(true)
-                            Text(OrbitL10n.tr("Handoff"))
-                                .font(OrbitTypography.meta(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(palette.accentSky)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 28)
-                        .background(palette.accentSky.opacity(0.12), in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.accentSky.opacity(0.28), lineWidth: 0.5))
-                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PeerStripPillPressStyle())
-                    .accessibilityLabel(OrbitL10n.tr("Worktree Handoff"))
-                }
-            }
-            .padding(.horizontal, OrbitSpacing.lg)
-        }
-        .peerStripSoftHorizontalScrollEdgeEffect()
-        .overlay(alignment: .leading) {
-            LinearGradient(
-                colors: [palette.canvas, palette.canvas.opacity(0)],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: 14)
-            .allowsHitTesting(false)
-        }
-        .overlay(alignment: .trailing) {
-            LinearGradient(
-                colors: [palette.canvas, palette.canvas.opacity(0)],
-                startPoint: .trailing,
-                endPoint: .leading
-            )
-            .frame(width: 14)
-            .allowsHitTesting(false)
-        }
-    }
-
-    private var workspaceSwitcherMenu: some View {
-        let statusSuffix = snapshot.isCuratedWorkspace
-            ? OrbitL10n.tr("Active")
-            : OrbitL10n.tr("Unassigned")
-        return Menu {
-            Section("\(OrbitL10n.tr("Mission Workspace")) · \(statusSuffix)") {
-                Button {
-                    store.hapticLight()
-                    store.organizeProjectWorkspaces(
-                        projectRoot: snapshot.projectRoot,
-                        agentIds: [snapshot.agentId],
-                        autoApply: true
-                    )
-                } label: {
-                    Label(OrbitL10n.tr("AI Organize Session"), systemImage: "sparkles")
-                }
-
-                Button {
-                    store.hapticLight()
-                    store.summarizeAgent(snapshot.agentId)
-                } label: {
-                    Label(OrbitL10n.tr("AI Summarize Title & Summary"), systemImage: "text.badge.star")
-                }
-
-                if snapshot.isCuratedWorkspace, let wsId = snapshot.activeWorkspaceId {
-                    Button {
-                        store.hapticLight()
-                        store.openWorkspaceBoard(workspaceId: wsId)
+                        store.openWorkspaceBoard(workspaceId: wsId, hostId: hid)
                     } label: {
                         Label(OrbitL10n.tr("Open Mission Board"), systemImage: "doc.richtext")
                     }
 
-                    if let hid = snapshot.hostId {
+                    Button {
+                        store.presentSheetSafely(.spawnPeer(workspaceId: wsId, hostId: hid))
+                    } label: {
+                        Label(OrbitL10n.tr("Add Collaborator"), systemImage: "person.badge.plus")
+                    }
+
+                    if snapshot.conflictCount > 0 {
                         Button {
-                            store.hapticLight()
+                            store.resolveWorkspaceConflict(
+                                workspaceId: wsId,
+                                filePath: nil,
+                                resolution: nil,
+                                hostId: hid
+                            )
+                        } label: {
+                            Label(
+                                snapshot.conflictCount > 1
+                                    ? OrbitL10n.tr("Resolve All Conflicts")
+                                    : OrbitL10n.tr("Resolve Conflict"),
+                                systemImage: "checkmark.circle"
+                            )
+                        }
+                    }
+
+                    if snapshot.isCuratedWorkspace {
+                        Button {
                             store.renameTarget = .workspace(
                                 hostId: hid,
                                 workspaceId: wsId,
-                                currentTitle: snapshot.workspaceRawTitle
+                                currentTitle: snapshot.workspaceTitle
                             )
                         } label: {
                             Label(OrbitL10n.tr("Rename Workspace"), systemImage: "pencil")
                         }
                     }
                 }
+
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(width: 0.75, height: 14)
+                    .accessibilityHidden(true)
             }
 
-            if !snapshot.curatedWorkspaces.isEmpty {
-                Section(OrbitL10n.tr("Switch Workspace")) {
-                    ForEach(snapshot.curatedWorkspaces) { ws in
-                        Button {
-                            if !ws.isSelected {
-                                store.hapticLight()
-                                store.moveAgentToWorkspace(
-                                    agentId: snapshot.agentId,
-                                    targetWorkspaceId: ws.workspaceId
-                                )
+            // 2. Restrained Chrome-style Session Tabs
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(Array(snapshot.tabs.enumerated()), id: \.element.id) { idx, tab in
+                            let showDivider = idx > 0
+                                && !tab.isActive
+                                && (idx - 1) != activeIndex
+                            if idx > 0 {
+                                Rectangle()
+                                    .fill(showDivider ? palette.hairline : Color.clear)
+                                    .frame(width: 0.75, height: 11)
+                                    .accessibilityHidden(true)
                             }
-                        } label: {
-                            Text(ws.title)
-                            if let goal = ws.missionGoal {
-                                Text(goal)
-                            }
-                            Image(systemName: ws.isSelected ? "checkmark" : "square.stack.3d.up")
+                            sessionTab(tab)
+                                .id(tab.agentId)
                         }
                     }
+                    .padding(.horizontal, 2)
                 }
-            }
-
-            Section {
-                Button {
-                    store.hapticLight()
-                    store.presentSheetSafely(.createWorkspace(
-                        hostId: snapshot.hostId,
-                        projectRoot: snapshot.projectRoot,
-                        projectName: snapshot.projectName,
-                        isGitRepo: snapshot.isGitRepo,
-                        moveAgentId: snapshot.agentId
-                    ))
-                } label: {
-                    Label(OrbitL10n.tr("New Workspace & Move Here"), systemImage: "plus.rectangle.on.folder")
+                .peerStripSoftHorizontalScrollEdgeEffect()
+                .onAppear {
+                    if !snapshot.agentId.isEmpty {
+                        proxy.scrollTo(snapshot.agentId, anchor: .center)
+                    }
                 }
-
-                if snapshot.isCuratedWorkspace {
-                    Button {
-                        store.hapticLight()
-                        store.moveAgentToWorkspace(
-                            agentId: snapshot.agentId,
-                            targetWorkspaceId: nil,
-                            makeUnclassified: true
-                        )
-                    } label: {
-                        Label(OrbitL10n.tr("Move to Unassigned"), systemImage: "tray")
+                .onChange(of: snapshot.agentId) { nextId in
+                    guard !nextId.isEmpty else { return }
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo(nextId, anchor: .center)
                     }
                 }
             }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: snapshot.isCuratedWorkspace ? "square.stack.3d.up" : "tray")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(snapshot.isCuratedWorkspace ? palette.accentViolet : palette.fgMuted)
-                    .accessibilityHidden(true)
 
-                Text(snapshot.workspaceTitle)
-                    .font(OrbitTypography.meta(.semibold))
-                    .foregroundStyle(palette.fgPrimary)
-                    .lineLimit(1)
-
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(palette.fgMuted)
-                    .accessibilityHidden(true)
+            // 3. Compact `+` Quick New Session in Workspace
+            if let hid = snapshot.hostId, let wsId = snapshot.activeWorkspaceId {
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    store.startNewSessionDraft(
+                        cwd: snapshot.workspaceCwd,
+                        workspaceId: wsId,
+                        hostId: hid
+                    )
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 26, height: 26)
+                        .background(palette.subtleFill.opacity(0.6), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PeerStripPillPressStyle())
+                .accessibilityLabel(OrbitL10n.fmt("New Session in %@", snapshot.workspaceTitle))
             }
-            .padding(.horizontal, 10)
-            .frame(minHeight: 28)
-            .background(
-                snapshot.isCuratedWorkspace
-                    ? palette.accentViolet.opacity(palette.isDark ? 0.16 : 0.10)
-                    : palette.subtleFill,
-                in: Capsule()
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    snapshot.isCuratedWorkspace ? palette.accentViolet.opacity(0.28) : palette.hairline,
-                    lineWidth: 0.5
-                )
-            )
-            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(OrbitL10n.tr("Mission Workspace"))
-        .accessibilityValue(snapshot.workspaceTitle)
+        .padding(.leading, OrbitSpacing.md)
+        .padding(.trailing, OrbitSpacing.sm)
+        .frame(height: 36)
     }
 
-    private func peerTabPill(peer: PeerTabSnapshot) -> some View {
-        Button {
-            if !peer.isActive {
-                store.hapticLight()
-                store.selectAgent(peer.agentId)
-            }
-        } label: {
-            HStack(spacing: 5) {
-                if peer.isAwaitingPermission {
-                    Circle()
-                        .fill(palette.warning)
-                        .frame(width: 6, height: 6)
-                        .accessibilityHidden(true)
-                } else if peer.isRunning {
-                    OrbitSpinnerRingView(color: peer.isActive ? palette.primary : palette.fgSecondary, size: 11)
-                        .accessibilityHidden(true)
-                } else if peer.isManualUnread {
-                    Circle()
-                        .fill(palette.accentSky)
-                        .frame(width: 5.5, height: 5.5)
-                        .accessibilityHidden(true)
-                } else if peer.isTimerWaiting {
-                    Image(systemName: "timer")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .accessibilityHidden(true)
-                } else if peer.isUnreadIdle {
-                    Circle()
-                        .fill(palette.accentSky)
-                        .frame(width: 5.5, height: 5.5)
-                        .accessibilityHidden(true)
-                } else {
-                    OrbitProviderIcon(provider: peer.provider, size: 12)
-                        .accessibilityHidden(true)
-                }
+    private func sessionTab(_ tab: SessionTabSnapshot) -> some View {
+        let isAwaiting = tab.signal == .awaitingPermission
+        let bgFill: Color = {
+            if tab.isActive { return palette.activeRowFill }
+            if isAwaiting { return palette.warning.opacity(palette.isDark ? 0.14 : 0.10) }
+            return Color.clear
+        }()
+        let maxTabWidth: CGFloat = snapshot.tabs.count <= 1 ? 220 : 164
 
-                Text(peer.label)
-                    .font(OrbitTypography.meta(peer.isActive ? .semibold : .medium))
-                    .foregroundStyle(peer.isActive ? palette.fgPrimary : palette.fgSecondary)
-                    .lineLimit(1)
-
-                if peer.worktreeBranch != nil {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .accessibilityHidden(true)
+        return HStack(spacing: 3) {
+            Button {
+                if !tab.isActive {
+                    OrbitHaptics.trigger(.selection)
+                    if let hid = snapshot.hostId {
+                        store.selectAgent(hostId: hid, agentId: tab.agentId)
+                    } else {
+                        store.selectAgent(tab.agentId)
+                    }
                 }
+            } label: {
+                HStack(spacing: 5) {
+                    OrbitSessionSignalGlyph(signal: tab.signal, isSelected: tab.isActive, compact: true)
+                        .frame(width: 12, height: 12, alignment: .center)
+
+                    Text(tab.effectiveTitle)
+                        .font(OrbitTypography.meta(tab.isActive || isAwaiting ? .semibold : .regular))
+                        .foregroundStyle(tab.isActive || isAwaiting ? palette.fgPrimary : palette.fgSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, tab.isActive ? 2 : 8)
+                .frame(height: 26)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 9)
-            .frame(minHeight: 28)
-            .background(
-                peer.isActive ? palette.activeRowFill : Color.clear,
-                in: Capsule()
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    peer.isActive ? palette.hairline : palette.hairline.opacity(0.6),
-                    lineWidth: 0.5
-                )
-            )
-            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            if tab.isActive, let hid = snapshot.hostId, let wsId = snapshot.activeWorkspaceId {
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    store.archiveWorkspaceMemberWithAdjacentFocus(
+                        hostId: hid,
+                        workspaceId: wsId,
+                        agentId: tab.agentId
+                    )
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 20, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 3)
+                .accessibilityLabel(OrbitL10n.fmt("Archive %@", tab.effectiveTitle))
+            }
         }
-        .buttonStyle(PeerStripPillPressStyle())
+        .frame(maxWidth: maxTabWidth, alignment: .leading)
+        .background(bgFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .frame(minHeight: 36)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(peer.label)
-        .accessibilityValue(peer.statusAccessibilityValue)
-        .accessibilityAddTraits(peer.isActive ? .isSelected : [])
+        .accessibilityLabel(tab.effectiveTitle)
+        .accessibilityValue(tab.statusAccessibilityValue)
+        .accessibilityAddTraits(tab.isActive ? .isSelected : [])
         .contextMenu {
             if let hid = snapshot.hostId {
                 Button {
                     store.renameTarget = .agent(
                         hostId: hid,
-                        agentId: peer.agentId,
-                        currentTitle: peer.title,
-                        currentHandle: peer.handle
+                        agentId: tab.agentId,
+                        currentTitle: tab.rawTitle,
+                        currentHandle: tab.handle
                     )
                 } label: {
-                    Label(OrbitL10n.tr("Rename Tab / Handle"), systemImage: "pencil")
+                    Label(OrbitL10n.tr("Rename"), systemImage: "pencil")
                 }
 
                 Button {
-                    store.summarizeAgent(peer.agentId)
+                    store.summarizeAgent(tab.agentId, hostId: hid)
                 } label: {
-                    Label(OrbitL10n.tr("AI Update Label & Summary"), systemImage: "sparkles")
+                    Label(OrbitL10n.tr("AI Update Summary"), systemImage: "sparkles")
                 }
             }
 
             if let wsId = snapshot.activeWorkspaceId {
                 Button {
-                    store.openWorkspaceBoard(workspaceId: wsId)
+                    store.openWorkspaceBoard(workspaceId: wsId, hostId: snapshot.hostId)
                 } label: {
                     Label(OrbitL10n.tr("Open Mission Board"), systemImage: "doc.richtext")
                 }
             }
+
+            if let hid = snapshot.hostId, let wsId = snapshot.activeWorkspaceId {
+                Button {
+                    store.archiveWorkspaceMemberWithAdjacentFocus(
+                        hostId: hid,
+                        workspaceId: wsId,
+                        agentId: tab.agentId
+                    )
+                } label: {
+                    Label(OrbitL10n.tr("Archive"), systemImage: "archivebox")
+                }
+            }
         }
+    }
+
+    // MARK: - Inline Conflict Radar Strip (1-Click Resolve)
+
+    private func conflictRadarInlineBar(workspaceId: String) -> some View {
+        let count = snapshot.conflictCount
+        let label = count == 1
+            ? OrbitL10n.fmt("%d Conflict", count)
+            : OrbitL10n.fmt("%d Conflicts", count)
+        return HStack(spacing: OrbitSpacing.xs) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(palette.warning)
+                .accessibilityHidden(true)
+
+            Text(label)
+                .font(OrbitTypography.meta(.semibold))
+                .foregroundStyle(palette.warning)
+                .monospacedDigit()
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                store.hapticLight()
+                store.openWorkspaceBoard(workspaceId: workspaceId, hostId: snapshot.hostId)
+            } label: {
+                Text(OrbitL10n.tr("Notes"))
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                store.hapticSuccess()
+                store.resolveWorkspaceConflict(
+                    workspaceId: workspaceId,
+                    filePath: nil,
+                    resolution: nil,
+                    hostId: snapshot.hostId
+                )
+            } label: {
+                Text(count > 1 ? OrbitL10n.tr("Resolve All") : OrbitL10n.tr("Resolve"))
+                    .font(OrbitTypography.meta(.semibold))
+                    .foregroundStyle(palette.warning)
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 24)
+                    .background(palette.warning.opacity(0.16), in: Capsule())
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PeerStripPillPressStyle())
+        }
+        .padding(.horizontal, OrbitSpacing.lg)
+        .padding(.vertical, 5)
+        .background(palette.warning.opacity(palette.isDark ? 0.10 : 0.07))
     }
 
     // MARK: - Cluster Suggestion / Auto-Cluster Banner
@@ -724,7 +618,7 @@ private struct WorkspacePeerStripContent: View, Equatable {
         }
         .padding(.leading, OrbitSpacing.lg)
         .padding(.trailing, OrbitSpacing.sm)
-        .frame(minHeight: OrbitSpacing.hitTarget)
+        .padding(.vertical, 2)
         .background(palette.accentViolet.opacity(palette.isDark ? 0.10 : 0.06))
     }
 }

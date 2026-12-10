@@ -582,6 +582,9 @@ mod tests {
                     depth: 1,
                     lineage: Vec::new(),
                     avatar_slug: None,
+                    provider: None,
+                    model: None,
+                    updated_at_ms: None,
                 },
                 SessionSubagentEntryView {
                     id: "call_2".into(),
@@ -598,6 +601,9 @@ mod tests {
                     depth: 1,
                     lineage: Vec::new(),
                     avatar_slug: None,
+                    provider: None,
+                    model: None,
+                    updated_at_ms: None,
                 },
             ],
             ..Default::default()

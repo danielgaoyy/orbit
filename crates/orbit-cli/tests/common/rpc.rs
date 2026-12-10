@@ -55,6 +55,7 @@ pub fn default_create_agent_request(
         acp_agent_id: None,
         labels: HashMap::new(),
         mesh_scope: None,
+        max_duration_secs: None,
     }
 }
 

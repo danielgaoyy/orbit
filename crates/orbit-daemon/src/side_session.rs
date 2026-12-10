@@ -934,6 +934,7 @@ impl SideSessionManager {
                 auto_cluster: None,
                 acp_agent_id: effective_acp,
                 mesh_scope: None,
+                max_duration_secs: None,
             })
             .await
             .map_err(|e| e.to_string())?;

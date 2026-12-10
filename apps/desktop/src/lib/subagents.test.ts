@@ -886,4 +886,119 @@ describe("subagent runtime agent & model metadata", () => {
       0,
     );
   });
+
+  it("sorts terminal subagents by unified recency and preserves failed dispatch target provider/model", () => {
+    const parentCard = {
+      agent_id: "ag_parent",
+      parent_agent_id: null,
+      title: "Main Antigravity",
+      provider: "antigravity",
+      provider_label: "Antigravity",
+      model: "gemini-4-neon",
+      status: { state: "idle" },
+      status_label: "Idle",
+      is_running: false,
+      is_foreground_running: false,
+      is_awaiting_permission: false,
+      updated_at_rfc3339: "2026-12-10T10:00:00Z",
+      latest_seq: 100,
+    } as unknown as AgentCardView;
+
+    const runningChild = {
+      agent_id: "ag_running",
+      parent_agent_id: "ag_parent",
+      title: "Live Worker",
+      provider: "antigravity",
+      provider_label: "Antigravity",
+      model: "gemini-4-neon",
+      status: { state: "running", turn_id: "t1" },
+      status_label: "Working",
+      is_running: true,
+      is_foreground_running: true,
+      is_awaiting_permission: false,
+      updated_at_rfc3339: "2026-12-10T09:00:00Z",
+      latest_seq: 2,
+    } as unknown as AgentCardView;
+
+    const newestFinished = {
+      agent_id: "ag_finished_recent",
+      parent_agent_id: "ag_parent",
+      title: "Recent Finished Worker",
+      provider: "claude_code",
+      provider_label: "Claude Code",
+      model: "claude-opus-4-6",
+      status: { state: "idle" },
+      status_label: "Idle",
+      is_running: false,
+      is_foreground_running: false,
+      is_awaiting_permission: false,
+      updated_at_rfc3339: "2026-12-10T10:15:00Z",
+      latest_seq: 5,
+    } as unknown as AgentCardView;
+
+    const olderStopped = {
+      agent_id: "ag_stopped_old",
+      parent_agent_id: "ag_parent",
+      title: "Older Stopped Worker",
+      provider: "codex",
+      provider_label: "Codex",
+      model: "gpt-5.4",
+      status: { state: "closed" },
+      status_label: "Closed",
+      is_running: false,
+      is_foreground_running: false,
+      is_awaiting_permission: false,
+      updated_at_rfc3339: "2026-12-10T09:30:00Z",
+      latest_seq: 3,
+    } as unknown as AgentCardView;
+
+    const failedLaunchMs = Date.parse("2026-12-10T10:10:00Z");
+    const insights: SessionSubagentEntryView[] = [
+      {
+        id: "call_failed_claude",
+        role: "[Claude-Opus] Blind Audit",
+        prompt_preview: "Inspect diff",
+        status: "failed",
+        child_agent_id: null,
+        last_seq: 42,
+        provider: "claude_code",
+        model: "claude-opus-4-6",
+        updated_at_ms: failedLaunchMs,
+      },
+    ];
+
+    const resolved = resolveSessionSubagents({
+      hostId: "host-1",
+      agentId: "ag_parent",
+      insightsSubagents: insights,
+      hostDetails: {
+        "host-1": {
+          host: { host_id: "host-1", display_name: "Local" },
+          agents: [parentCard, runningChild, newestFinished, olderStopped],
+          provider_subagents: {},
+        } as unknown as HostDetailView,
+      },
+      fleetHosts: [],
+    });
+
+    // Active running item stays pinned at index 0; terminal items sort strictly by recency:
+    // newestFinished (10:15) -> failedLaunch (10:10) -> olderStopped (09:30).
+    assert.deepEqual(
+      resolved.map((r) => r.title),
+      [
+        "Live Worker",
+        "Recent Finished Worker",
+        "[Claude-Opus] Blind Audit",
+        "Older Stopped Worker",
+      ],
+    );
+
+    // Failed unlinked launch must display target Claude Code provider & model, NOT parent Antigravity!
+    const failedRow = resolved[2];
+    assert.equal(failedRow?.status, "failed");
+    assert.equal(failedRow?.childProvider, "claude_code");
+    assert.equal(failedRow?.childModel, "claude-opus-4-6");
+    assert.equal(failedRow?.agentLabel, "Claude Code");
+    assert.ok(failedRow?.modelLabel?.includes("Opus"), `expected Opus model label, got ${failedRow?.modelLabel}`);
+  });
 });

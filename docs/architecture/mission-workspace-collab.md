@@ -52,9 +52,10 @@ Mission Workspace 中会话标题与 `@handle` 会根据进展自动或手动更
 ## 5. Barrier-First 子代理编排与非侵入对话边界
 
 - **同步 Barrier 等待原语（`orbit_agent(action="wait")` + 内联 `wait=true`）**：
-  - `orbit_agent(action="wait" | "await", agent_ids, wait_mode="all" | "any", timeout_seconds=1..=300, break_on_permission=true, suppress_finish_notifications=true, max_response_chars=200..=16000)` 允许主控会话在单轮次内同步等待单个、扇出并行或跨主机的子代理收敛；`create_agent`、`send_agent_prompt` 与 `spawn_workspace_peer` 同步暴露内联 `wait=true` 参数。
-  - **零虚晃轮次（`min_settled_seq` + `flush_recipient`）**：`send_agent_prompt(wait=true)` 在投递前捕获目标当前 `latest_seq` 基线（含跨主机 RPC 预取），本地调用即时冲刷接收者队列并要求新轮次真正执行完结后才返回；超时且调用方未显式禁用 `notify_on_finish` 时自动回退注册异步完成订阅，保证不丢尾通知。
-  - **审批断点（`break_on_permission`）与 Guardian Tier-1 自动放行**：目标子代理进入 `AwaitingPermission` 时立即中断等待（即便是 `wait_mode="all"`）并携 `pending_permissions` 返回，避免主从死锁；`GuardianManager` 在无敏感凭证引用前提下对 `orbit_agent(list|status|activity|wait|await)` Tier-1 自动放行。`orbit mcp` stdio 桥接 HTTP 超时提升至 `360s` 以覆盖 `300s` 最大等待窗口。
-- **父会话主动销毁静音与多端合并修复**：
-  - `archive_agent`、`reclaim_conversation` 与 `kill_agent` 在由调用方发起时调用 `FinishSubscriptionManager::cancel_for_pair` 静默撤销对应监视，禁止将 `"was closed"` / `"was archived"` 回声反向注入父会话对话流。
+  - `orbit_agent(action="wait" | "await", agent_ids, wait_mode="all" | "any", timeout_seconds=1..=1800, break_on_permission=true, break_on_error=false, suppress_finish_notifications=true, max_response_chars=200..=16000)` 允许主控会话在单轮次内同步等待单个、扇出并行或跨主机的子代理收敛；默认保持即时逐个异步完成通知（不引入隐式全批抑制，避免慢尾阻塞与早错信号延迟），需要 fail-fast 语义的调用方可显式传入 `break_on_error=true`（触发时返回 `broken_on_error: true, completed: false`）。`create_agent`、`send_agent_prompt` 与 `spawn_workspace_peer` 同步暴露内联 `wait=true` 参数。
+  - **零虚晃轮次（`min_settled_seq` + `flush_recipient`）与无死锁深度/并发守卫**：`send_agent_prompt(wait=true)` 在投递前捕获目标当前 `latest_seq` 基线（含跨主机 RPC 预取），本地调用即时冲刷接收者队列并要求新轮次真正执行完结后才返回；超时且调用方未显式禁用 `notify_on_finish` 时自动回退注册异步完成订阅，保证不丢尾通知。嵌套子代理等待自动通过 `SubagentScheduler::suspend_for_wait` 临时让渡并发槽位；`create_agent` / `spawn_workspace_peer` 对非顶层调用强制校验 `OrchestrationConfig.max_subagent_depth`（默认 `4`，`0`=不限），超限时以 `subagent_depth_limit_exceeded` 拒绝递归风暴。
+  - **审批断点（`break_on_permission`）与 Guardian Tier-1 自动放行**：目标子代理进入 `AwaitingPermission` 时立即中断等待（即便是 `wait_mode="all"`）并携 `pending_permissions` 返回，避免主从死锁；`GuardianManager` 在无敏感凭证引用前提下对 `orbit_agent(list|status|activity|wait|await)` Tier-1 自动放行。`orbit mcp` stdio 桥接 HTTP 超时提升至 `1920s` 以覆盖 `1800s` 最大等待窗口。
+- **本地/远端终止一致性、精准失败归因与四端概览排序**：
+  - `orbit_agent(action="kill")` 统一通过 `WireMessage::KillAgent` 执行跨主机终止（仅在对接旧版远端 Daemon 时回退 `WireMessage::ArchiveAgent`，严禁误走 `DeleteAgent` 删除历史）；`archive_agent`、`reclaim_conversation` 与 `kill_agent` 在由调用方发起时静默撤销对应完成订阅，禁止将 `"was closed"` / `"was archived"` 回声反向注入父会话对话流。
+  - `ToolCallDetail::Subagent` 与 `SessionSubagentEntryView` 持久化目标 `provider`、`model`、`error_preview` 与 `updated_at_ms`，即使 `create_agent` 在创建子会话前失败也能在四端准确展示目标引擎/模型（而非误归因为父会话 `Antigravity`）；概览列表保持 `awaiting_permission` / `running` 置顶，全部终态（`Finished` / `Failed` / `Stopped`）同级并按统一 Unix 毫秒时间戳倒序排列。
   - 队列阻塞中的跨代理 `AgentMessage` 不再触发未定稿 turn 追踪或割裂 `ToolCall` 同源 `call_id` 合并；客户端 `stage` / `subagents` 按 `call_id -> child_agent_id` 升级去重并在父会话前台已收敛时自动结算无绑定幽灵行。

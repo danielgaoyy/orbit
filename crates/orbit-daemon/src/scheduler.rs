@@ -770,6 +770,7 @@ impl ScheduleEngine {
                     auto_cluster: Some(false),
                     acp_agent_id: cfg.acp_agent_id.clone(),
                     mesh_scope: sched.mesh_scope.clone(),
+                    max_duration_secs: None,
                 };
                 match self.orchestrator.create_and_start_agent(spec).await {
                     Ok(agent) => {

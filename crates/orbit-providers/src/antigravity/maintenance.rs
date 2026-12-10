@@ -683,6 +683,7 @@ impl super::actor::AgyActorState {
                         child_agent_id: Some(ref child_conv_id),
                         ref role,
                         ref prompt_preview,
+                        ..
                     } = emit_detail
                     {
                         if emit_status == ToolCallStatus::Failed {

@@ -1,5 +1,5 @@
 //! Orbit MCP dispatches return a managed thread ID in the result payload.
-use orbit_protocol::ToolCallDetail;
+use orbit_protocol::{ProviderKind, ToolCallDetail};
 use serde_json::Value;
 
 pub(super) fn is_launch(name: &str) -> bool {
@@ -81,11 +81,56 @@ pub(super) fn child_id(output: &Value) -> Option<String> {
     })
 }
 
+fn parse_requested_provider_and_model(
+    input: &Value,
+    output: &Value,
+) -> (Option<ProviderKind>, Option<String>) {
+    let raw_provider = field(input, &["provider"])
+        .map(str::to_owned)
+        .or_else(|| result_field(output, &["provider"], |v| !v.is_empty()));
+    let (provider, inline_model) = match raw_provider.as_deref() {
+        Some(raw) => match raw.split_once('/') {
+            Some((p, m)) => (
+                ProviderKind::from_slug(p.trim()),
+                (!m.trim().is_empty()).then(|| m.trim().to_string()),
+            ),
+            None => (ProviderKind::from_slug(raw.trim()), None),
+        },
+        None => (None, None),
+    };
+    let explicit_model = field(input, &["model", "Model"])
+        .filter(|m| !m.eq_ignore_ascii_case("inherit") && !m.eq_ignore_ascii_case("default"))
+        .map(str::to_owned)
+        .or(inline_model)
+        .or_else(|| {
+            result_field(output, &["model"], |v| {
+                !v.is_empty() && !v.eq_ignore_ascii_case("default")
+            })
+        });
+    (provider, explicit_model)
+}
+
+fn extract_error_preview(output: &Value) -> Option<String> {
+    let raw = result_field(output, &["error", "error_message", "message"], |v| {
+        !v.is_empty()
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(240).collect())
+}
+
 pub(super) fn acp_detail(update: &Value, previous: Option<&ToolCallDetail>) -> ToolCallDetail {
     let mut dispatch = detail(&update["rawInput"], &update["rawOutput"], previous);
+    let is_failed = update
+        .get("status")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("failed"));
     if let ToolCallDetail::Subagent {
         child_agent_id,
         role,
+        error_preview,
         ..
     } = &mut dispatch
     {
@@ -97,6 +142,10 @@ pub(super) fn acp_detail(update: &Value, previous: Option<&ToolCallDetail>) -> T
         {
             *role = summary.into();
         }
+        if is_failed && error_preview.is_none() {
+            *error_preview = extract_error_preview(&update["rawOutput"])
+                .or_else(|| extract_error_preview(&update["content"]));
+        }
     }
     dispatch
 }
@@ -106,18 +155,26 @@ pub(super) fn detail(
     output: &Value,
     previous: Option<&ToolCallDetail>,
 ) -> ToolCallDetail {
-    let (old_id, old_role, old_prompt) = match previous {
+    let (old_id, old_role, old_prompt, old_provider, old_model, old_error) = match previous {
         Some(ToolCallDetail::Subagent {
             child_agent_id,
             role,
             prompt_preview,
+            provider,
+            model,
+            error_preview,
         }) => (
             child_agent_id.as_ref(),
             role.as_str(),
             prompt_preview.as_str(),
+            *provider,
+            model.as_ref(),
+            error_preview.as_ref(),
         ),
-        _ => (None, "Subagent", ""),
+        _ => (None, "Subagent", "", None, None, None),
     };
+    let (parsed_provider, parsed_model) = parse_requested_provider_and_model(input, output);
+    let parsed_error = extract_error_preview(output);
     ToolCallDetail::Subagent {
         child_agent_id: child_id(output).or_else(|| old_id.cloned()),
         role: field(
@@ -139,6 +196,9 @@ pub(super) fn detail(
             .chars()
             .take(240)
             .collect(),
+        provider: parsed_provider.or(old_provider),
+        model: parsed_model.or_else(|| old_model.cloned()),
+        error_preview: parsed_error.or_else(|| old_error.cloned()),
     }
 }
 
@@ -178,5 +238,50 @@ mod tests {
             assert!(is_launch(title), "unrecognized launch title {title}");
         }
         assert!(!is_launch("other/create_agent"));
+    }
+
+    #[test]
+    fn failed_create_agent_preserves_target_provider_model_and_error_preview() {
+        let start = detail(
+            &json!({
+                "title": "[Claude-Opus] Global Attribution",
+                "provider": "claude_code",
+                "model": "claude-opus-4-6",
+                "initial_prompt": "Inspect timeline"
+            }),
+            &Value::Null,
+            None,
+        );
+        let failed = detail(
+            &Value::Null,
+            &json!({
+                "isError": true,
+                "error": "remote host offline: failed to reach daemon"
+            }),
+            Some(&start),
+        );
+        match failed {
+            ToolCallDetail::Subagent {
+                child_agent_id,
+                role,
+                prompt_preview,
+                provider,
+                model,
+                error_preview,
+            } => {
+                assert_eq!(child_agent_id, None);
+                assert_eq!(role, "[Claude-Opus] Global Attribution");
+                assert_eq!(prompt_preview, "Inspect timeline");
+                assert_eq!(provider, Some(ProviderKind::ClaudeCode));
+                assert_eq!(model.as_deref(), Some("claude-opus-4-6"));
+                assert!(
+                    error_preview
+                        .as_deref()
+                        .is_some_and(|e| e.contains("remote host offline")),
+                    "expected error_preview to be preserved, got {error_preview:?}"
+                );
+            }
+            other => panic!("expected ToolCallDetail::Subagent, got {other:?}"),
+        }
     }
 }

@@ -827,6 +827,7 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
                 auto_cluster: Some(false),
                 acp_agent_id: None,
                 mesh_scope: None,
+                max_duration_secs: None,
             };
 
             let agent = match orch.create_and_start_agent(spec).await {

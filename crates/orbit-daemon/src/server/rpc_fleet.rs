@@ -510,8 +510,18 @@ async fn handle_wire_rpc_fleet_inner(
                     config.default_session_mode_updated_at_ms =
                         cur.default_session_mode_updated_at_ms;
                 }
+                config.max_concurrent_subagents = config
+                    .max_concurrent_subagents
+                    .min(crate::manager::subagent_scheduler::MAX_CONFIGURABLE_SUBAGENT_CONCURRENCY);
+                config.max_subagent_depth = config
+                    .max_subagent_depth
+                    .min(crate::manager::subagent_scheduler::MAX_CONFIGURABLE_SUBAGENT_DEPTH);
                 *cur = config.clone();
             }
+            runtime
+                .orchestrator
+                .subagent_scheduler
+                .notify_config_updated();
             runtime
                 .keep_awake
                 .set_enabled(config.keep_awake_while_running);

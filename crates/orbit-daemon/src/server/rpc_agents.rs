@@ -244,41 +244,47 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 {
                     labels.insert(crate::tools::LABEL_MCP_PACKS.into(), "core,goals".into());
                 }
-                match Box::pin(rt.orchestrator.create_and_start_agent_with_labels(
-                    CreateAgentSpec {
-                        cwd: r.cwd,
-                        extra_dirs: r.extra_dirs,
-                        title: r.title,
-                        provider: r.provider,
-                        model: r.model,
-                        effort: r.effort,
-                        fast_mode: r.fast_mode,
-                        mode: r.mode,
-                        profile_mode_resolution:
-                            crate::manager::ProfileModeResolution::FallbackIfDefault,
-                        initial_prompt: r.initial_prompt,
-                        initial_display_prompt: r.initial_display_prompt,
-                        initial_badges: r.initial_badges,
-                        worktree: r.worktree,
-                        workspace_id: r.workspace_id,
-                        parent_agent_id: r.parent_agent_id,
-                        parent_host_id: r.parent_host_id,
-                        initial_prompt_source,
-                        initial_prompt_from_human: is_human_create,
-                        profile_id: r.profile_id,
-                        background: r.background,
-                        auto_archive: r.auto_archive,
-                        base_ref: r.base_ref,
-                        worktree_mode: r.worktree_mode,
-                        branch: r.branch,
-                        pr_number: None,
-                        handle: r.handle,
-                        auto_cluster: r.auto_cluster,
-                        acp_agent_id: r.acp_agent_id,
-                        mesh_scope: effective_mesh_scope,
-                    },
-                    labels,
-                ))
+                match Box::pin(
+                    rt.orchestrator.create_and_start_agent_with_labels(
+                        CreateAgentSpec {
+                            cwd: r.cwd,
+                            extra_dirs: r.extra_dirs,
+                            title: r.title,
+                            provider: r.provider,
+                            model: r.model,
+                            effort: r.effort,
+                            fast_mode: r.fast_mode,
+                            mode: r.mode,
+                            profile_mode_resolution:
+                                crate::manager::ProfileModeResolution::FallbackIfDefault,
+                            initial_prompt: r.initial_prompt,
+                            initial_display_prompt: r.initial_display_prompt,
+                            initial_badges: r.initial_badges,
+                            worktree: r.worktree,
+                            workspace_id: r.workspace_id,
+                            parent_agent_id: r.parent_agent_id,
+                            parent_host_id: r.parent_host_id,
+                            initial_prompt_source,
+                            initial_prompt_from_human: is_human_create,
+                            profile_id: r.profile_id,
+                            background: r.background,
+                            auto_archive: r.auto_archive,
+                            base_ref: r.base_ref,
+                            worktree_mode: r.worktree_mode,
+                            branch: r.branch,
+                            pr_number: None,
+                            handle: r.handle,
+                            auto_cluster: r.auto_cluster,
+                            acp_agent_id: r.acp_agent_id,
+                            mesh_scope: effective_mesh_scope,
+                            max_duration_secs: r
+                                .max_duration_secs
+                                .filter(|&v| v > 0)
+                                .map(|v| v.clamp(10, 14_400)),
+                        },
+                        labels,
+                    ),
+                )
                 .await
                 {
                     Ok(agent) => {
@@ -600,6 +606,14 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 orch.archive_agent(&agent_id).await,
             )
         }
+        WireMessage::KillAgent {
+            request_id,
+            agent_id,
+        } => rpc_ack(
+            request_id,
+            "kill_agent_failed",
+            orch.kill_agent(&agent_id).await,
+        ),
         WireMessage::DeleteAgent {
             request_id,
             agent_id,

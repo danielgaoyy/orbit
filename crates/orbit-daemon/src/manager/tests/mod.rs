@@ -129,6 +129,7 @@ mod fast_mode_orchestrator_tests {
             auto_cluster: Some(false),
             acp_agent_id: None,
             mesh_scope: None,
+            max_duration_secs: None,
         }
     }
 

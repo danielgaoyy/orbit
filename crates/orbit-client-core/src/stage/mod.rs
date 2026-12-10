@@ -411,6 +411,12 @@ pub struct SessionSubagentEntryView {
     pub lineage: Vec<SubagentLineageStepView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<orbit_protocol::ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -576,6 +582,15 @@ impl SessionInsightsView {
                     if entry.host_name.is_none() {
                         entry.host_name = Some(node.host_name.clone());
                     }
+                    entry.provider = Some(node.agent.provider);
+                    if node.agent.model.is_some() {
+                        entry.model = node.agent.model.clone();
+                    }
+                    if let Ok(dt) =
+                        chrono::DateTime::parse_from_rfc3339(&node.agent.updated_at_rfc3339)
+                    {
+                        entry.updated_at_ms = Some(dt.timestamp_millis());
+                    }
                 }
             } else if root_no_running_subagents
                 && cid.starts_with("ag_")
@@ -625,6 +640,14 @@ impl SessionInsightsView {
                 existing.parent_host_id = Some(desc.parent_host_id);
                 existing.depth = desc.depth;
                 existing.lineage = desc.lineage;
+                existing.provider = Some(desc.agent.provider);
+                if desc.agent.model.is_some() {
+                    existing.model = desc.agent.model.clone();
+                }
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&desc.agent.updated_at_rfc3339)
+                {
+                    existing.updated_at_ms = Some(dt.timestamp_millis());
+                }
                 if is_generic_subagent_role(&existing.role) {
                     existing.role = resolve_subagent_display_role(
                         &desc.agent.title,
@@ -659,6 +682,13 @@ impl SessionInsightsView {
                     depth: desc.depth,
                     lineage: desc.lineage,
                     avatar_slug: None,
+                    provider: Some(desc.agent.provider),
+                    model: desc.agent.model.clone(),
+                    updated_at_ms: chrono::DateTime::parse_from_rfc3339(
+                        &desc.agent.updated_at_rfc3339,
+                    )
+                    .ok()
+                    .map(|dt| dt.timestamp_millis()),
                 });
             }
         }
@@ -676,7 +706,12 @@ impl SessionInsightsView {
         leftover.sort_by(|a, b| {
             let a_run = u8::from(a.status == ToolCallStatus::Running);
             let b_run = u8::from(b.status == ToolCallStatus::Running);
-            b_run.cmp(&a_run).then_with(|| b.last_seq.cmp(&a.last_seq))
+            let a_ts = a.updated_at_ms.unwrap_or(0);
+            let b_ts = b.updated_at_ms.unwrap_or(0);
+            b_run
+                .cmp(&a_run)
+                .then_with(|| b_ts.cmp(&a_ts))
+                .then_with(|| b.last_seq.cmp(&a.last_seq))
         });
 
         ordered_managed.extend(leftover);

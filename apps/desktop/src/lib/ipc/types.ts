@@ -1104,6 +1104,8 @@ export interface OrchestrationConfig {
   keep_awake_while_running?: boolean;
   default_session_mode?: SessionMode | null;
   default_session_mode_updated_at_ms?: number;
+  max_concurrent_subagents?: number;
+  max_subagent_depth?: number;
 }
 
 export interface KeepAwakeStatus {
@@ -3152,6 +3154,9 @@ export interface SessionSubagentEntryView {
   depth?: number;
   lineage?: SubagentLineageStepView[];
   avatar_slug?: string | null;
+  provider?: ProviderKind | null;
+  model?: string | null;
+  updated_at_ms?: number | null;
 }
 
 export type RewindCheckpointKind = "git_tree" | "recorded_diffs" | "none";

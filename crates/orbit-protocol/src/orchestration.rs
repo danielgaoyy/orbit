@@ -297,6 +297,14 @@ fn default_idle_timeout_secs() -> u64 {
     3600
 }
 
+fn default_max_concurrent_subagents() -> u32 {
+    8
+}
+
+fn default_max_subagent_depth() -> u32 {
+    4
+}
+
 fn default_resume_prompt() -> String {
     "Resume working.".to_string()
 }
@@ -440,6 +448,12 @@ pub struct OrchestrationConfig {
     /// Monotonic client timestamp (ms since Unix epoch) for last-write-wins sync of `default_session_mode`.
     #[serde(default)]
     pub default_session_mode_updated_at_ms: i64,
+    /// Maximum concurrent active subagents executing simultaneously on this host (default: `8`, `0` = unlimited).
+    #[serde(default = "default_max_concurrent_subagents")]
+    pub max_concurrent_subagents: u32,
+    /// Maximum nested subagent delegation depth allowed on this host (default: `4`, `0` = unlimited).
+    #[serde(default = "default_max_subagent_depth")]
+    pub max_subagent_depth: u32,
 }
 
 impl Default for OrchestrationConfig {
@@ -455,6 +469,8 @@ impl Default for OrchestrationConfig {
             keep_awake_while_running: true,
             default_session_mode: None,
             default_session_mode_updated_at_ms: 0,
+            max_concurrent_subagents: default_max_concurrent_subagents(),
+            max_subagent_depth: default_max_subagent_depth(),
         }
     }
 }

@@ -3671,6 +3671,9 @@ async fn handle_codex_notification(
                                 child_agent_id: primary_child_id,
                                 role: "Codex Subagent".into(),
                                 prompt_preview: title,
+                                provider: Some(ProviderKind::Codex),
+                                model: model_opt.as_deref().map(ToOwned::to_owned),
+                                error_preview: None,
                             },
                             background_task: None,
                         })

@@ -174,8 +174,8 @@ const STATUS_PRIORITY: Record<ResolvedSubagentStatus, number> = {
   awaiting_permission: 0,
   running: 1,
   failed: 2,
-  canceled: 3,
-  completed: 4,
+  canceled: 2,
+  completed: 2,
 };
 
 // Rust serializes AgentStatus on AgentCardView. Older desktop snapshots only have the flags/label.
@@ -634,7 +634,11 @@ export function resolveSessionSubagents(params: {
         childWorktreeBranch: null,
         providerSubagentId: providerSub.subagent_id,
         createdAtMs: 0,
-        sortOrder: Math.max(sa.last_seq, parseTimestampMs(providerSub.updated_at)),
+        sortOrder: Math.max(
+          sa.updated_at_ms ?? 0,
+          sa.last_seq,
+          parseTimestampMs(providerSub.updated_at),
+        ),
         depth: insightDepth,
         parentAgentId: sa.parent_agent_id ?? agentId,
         parentHostId: sa.parent_host_id ?? hostId,
@@ -644,11 +648,15 @@ export function resolveSessionSubagents(params: {
       continue;
     }
 
+    const insightProvider = sa.provider ?? parentProvider;
+    const insightAcpId =
+      sa.provider && sa.provider !== parentProvider ? null : parentAcpAgentId;
+    const insightModel = sa.model?.trim() || null;
     const insightRuntime = formatRuntimeForHost(
       insightHostId,
-      parentProvider,
-      parentAcpAgentId,
-      null,
+      insightProvider,
+      insightAcpId,
+      insightModel,
       null,
     );
     out.push({
@@ -666,16 +674,16 @@ export function resolveSessionSubagents(params: {
       childHostId: insightHostId,
       remoteHostName: insightRemoteHost,
       childAgentId: sa.child_agent_id ?? null,
-      childProvider: parentProvider,
-      childAcpAgentId: parentAcpAgentId,
-      childModel: null,
-      childEffort: null,
+      childProvider: insightProvider,
+      childAcpAgentId: insightAcpId,
+      childModel: insightModel,
+      childEffort: insightRuntime.effort,
       agentLabel: insightRuntime.agentLabel,
-      modelLabel: null,
+      modelLabel: insightRuntime.modelLabel,
       childWorktreeBranch: null,
       providerSubagentId: sa.provider_subagent_id ?? null,
       createdAtMs: 0,
-      sortOrder: sa.last_seq,
+      sortOrder: Math.max(sa.updated_at_ms ?? 0, sa.last_seq),
       depth: insightDepth,
       parentAgentId: sa.parent_agent_id ?? agentId,
       parentHostId: sa.parent_host_id ?? hostId,
@@ -720,6 +728,7 @@ export function resolveSessionSubagents(params: {
       providerSubagentId: null,
       createdAtMs: parseTimestampMs(entry.agent.created_at_rfc3339),
       sortOrder: Math.max(
+        insight?.updated_at_ms ?? 0,
         insight?.last_seq ?? 0,
         entry.agent.latest_seq,
         parseTimestampMs(entry.agent.updated_at_rfc3339),

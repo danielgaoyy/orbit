@@ -139,6 +139,12 @@ pub(super) async fn execute_tool_inner(
         "create_agent" | "dispatch_conversation" => Box::pin(async move {
             let caller_is_router = ctx.is_router();
             let creates_primary = ctx.caller_id.is_none() || caller_is_router;
+            if !creates_primary {
+                ctx.enforce_subagent_depth_limit().await?;
+            }
+            let max_duration_secs = opt_u64(args, "max_duration_secs")
+                .filter(|&v| v > 0)
+                .map(|v| v.clamp(10, 14_400));
             let route_cwd = opt_str(args, "cwd");
             let cfg = ctx.resolve_spawn_config(args, true, Some(route_cwd.as_deref()), false).await?;
             let initial_prompt = opt_str_any(args, &["initial_prompt", "prompt"]).unwrap_or_default();
@@ -205,6 +211,7 @@ pub(super) async fn execute_tool_inner(
                             branch: opt_str(args, "branch"), handle: opt_str(args, "handle"),
                             auto_cluster: effective_auto_cluster, acp_agent_id: cfg.acp_agent_id,
                             labels: remote_init_labels.clone(), mesh_scope: ctx.scope.cloned(),
+                            max_duration_secs,
                         }))
                     })
                     .await;
@@ -258,6 +265,7 @@ pub(super) async fn execute_tool_inner(
                         branch: opt_str(args, "branch"), pr_number: opt_u32(args, "pr_number"),
                         handle: opt_str(args, "handle"), auto_cluster: effective_auto_cluster,
                         acp_agent_id: cfg.acp_agent_id, mesh_scope: ctx.scope.cloned(),
+                        max_duration_secs,
                     },
                     init_labels,
                 ))
@@ -455,10 +463,37 @@ pub(super) async fn execute_tool_inner(
                 rt.finish_subs.cancel_for_pair(cid, &agent_id, ctx.host).await;
             }
             if let Some(remote) = ctx.host {
-                let _ = ctx.rpc(remote, 15, |request_id| {
-                    if is_kill { WireMessage::DeleteAgent { request_id, agent_id: agent_id.clone() } }
-                    else { WireMessage::ArchiveAgent { request_id, agent_id: agent_id.clone() } }
-                }).await?;
+                if is_kill {
+                    // Match local `kill_agent` semantics: stop the process and mark `Closed` while
+                    // preserving timeline history and parent dispatch linkage (fall back to
+                    // `ArchiveAgent` on older remote daemons lacking `KillAgent`).
+                    let kill_res = ctx
+                        .rpc(remote, 15, |request_id| WireMessage::KillAgent {
+                            request_id,
+                            agent_id: agent_id.clone(),
+                        })
+                        .await;
+                    let needs_fallback = match &kill_res {
+                        Ok(WireMessage::Ack { .. }) => false,
+                        Ok(WireMessage::RpcError { .. }) | Err(_) => true,
+                        _ => false,
+                    };
+                    if needs_fallback {
+                        let _ = ctx
+                            .rpc(remote, 15, |request_id| WireMessage::ArchiveAgent {
+                                request_id,
+                                agent_id: agent_id.clone(),
+                            })
+                            .await?;
+                    }
+                } else {
+                    let _ = ctx
+                        .rpc(remote, 15, |request_id| WireMessage::ArchiveAgent {
+                            request_id,
+                            agent_id: agent_id.clone(),
+                        })
+                        .await?;
+                }
             } else {
                 rt.finish_subs.cancel_for_caller(&agent_id).await;
                 if is_kill { rt.orchestrator.kill_agent(&agent_id).await?; } else { rt.orchestrator.archive_agent(&agent_id).await?; }

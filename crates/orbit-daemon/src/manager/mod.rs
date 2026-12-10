@@ -71,6 +71,7 @@ mod permissions;
 mod prompt_delivery;
 mod slots;
 mod spill_journal;
+pub mod subagent_scheduler;
 mod terminals;
 #[cfg(test)]
 mod tests;
@@ -382,6 +383,7 @@ pub struct CreateAgentSpec {
     pub auto_cluster: Option<bool>,
     pub acp_agent_id: Option<String>,
     pub mesh_scope: Option<orbit_protocol::MeshScope>,
+    pub max_duration_secs: Option<u64>,
 }
 
 /// Monotonically combine two optional [`orbit_protocol::MeshScope`]s, rejecting cross-mesh switches
@@ -515,6 +517,9 @@ pub struct AgentOrchestrator {
     /// Bounded concurrency limiter for background Turn-1 AI auto-naming & summary tasks
     /// so bursts of completing sessions never saturate local CPU or provider API rate limits.
     auto_name_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Deadlock-free bounded concurrency admission controller and launch-burst smoother for
+    /// managed subagents.
+    pub subagent_scheduler: Arc<subagent_scheduler::SubagentScheduler>,
     conditional_timers: RwLock<Option<Arc<crate::timers::ConditionalTimerEngine>>>,
     message_delivery: RwLock<Option<Arc<AgentMessageDelivery>>>,
     personal_router: RwLock<Option<Arc<crate::personal_router::PersonalRouterManager>>>,
@@ -1140,6 +1145,8 @@ impl AgentOrchestrator {
             crate::DaemonPersistedConfig::load(&home_dir).memory_embedding,
             crate::platform::resolve_user_home_dir().map(|p| p.join(".hermes/memories")),
         );
+        let subagent_scheduler =
+            subagent_scheduler::SubagentScheduler::new(Arc::clone(&orch_config));
         Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
             memory,
@@ -1208,6 +1215,7 @@ impl AgentOrchestrator {
             notification_queued_at: RwLock::new(HashMap::new()),
             organizing_locks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             auto_name_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            subagent_scheduler,
             conditional_timers: RwLock::new(None),
             message_delivery: RwLock::new(None),
             personal_router: RwLock::new(None),
@@ -1599,6 +1607,12 @@ impl AgentOrchestrator {
             .unwrap_or(0)
     }
 
+    pub(super) fn current_generation_sync(&self, agent_id: &str) -> u64 {
+        self.slots
+            .with_existing_state(agent_id, |st| st.generation)
+            .unwrap_or(0)
+    }
+
     pub(super) async fn bump_generation(&self, agent_id: &str) -> u64 {
         self.slots.with_state_mut(agent_id, |st| {
             st.generation = st.generation.saturating_add(1);
@@ -1804,16 +1818,38 @@ impl AgentOrchestrator {
     }
 
     /// Release an idle resumable provider runtime without archiving or altering `last_activity_at`/`attention`.
+    /// Preserves settled terminal task outcomes (`Idle` -> Finished, `Error` -> Failed) so hibernating an
+    /// idle process to save memory NEVER degrades a finished subagent into `Closed` (`Stopped`).
     pub async fn close_idle_runtime(&self, agent_id: &str) -> bool {
         let had_live = self.live_agents.read().await.contains_key(agent_id);
         if !had_live {
+            return false;
+        }
+        let aid_check = agent_id.to_string();
+        let eligible_status = self
+            .with_store(move |s| s.get_agent(&aid_check).ok().flatten().map(|a| a.status))
+            .await
+            .ok()
+            .flatten();
+        if !matches!(
+            eligible_status,
+            Some(AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed)
+        ) {
             return false;
         }
         let _ = self.stop_and_wait_driver(agent_id).await;
         let aid = agent_id.to_string();
         if let Ok(Some(updated)) = self
             .with_store(move |s| {
-                let _ = s.update_agent_status(&aid, &AgentStatus::Closed);
+                // Only normalize if an unexpected transient state somehow persisted; preserve Idle/Error/Closed.
+                if let Ok(Some(cur)) = s.get_agent(&aid)
+                    && !matches!(
+                        cur.status,
+                        AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed
+                    )
+                {
+                    let _ = s.update_agent_status(&aid, &AgentStatus::Closed);
+                }
                 let _ = Self::clear_permission_attention_in_store(s, &aid);
                 s.get_agent(&aid).ok().flatten()
             })

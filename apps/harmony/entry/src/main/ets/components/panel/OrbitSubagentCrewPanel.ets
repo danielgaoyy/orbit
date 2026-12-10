@@ -451,10 +451,10 @@ export struct OrbitSubagentCrewPanel {
         statusLabel: wireLower === 'denied' ? $r('app.string.subagent_status_denied') : '',
         characterId: (sub.avatar_slug ?? '').trim(),
         avatarSeedKey: childId.length > 0 ? childId : (provId.length > 0 ? provId : sub.id),
-        provider: liveCard !== null ? liveCard.provider : '',
+        provider: liveCard !== null ? liveCard.provider : (sub.provider ?? ''),
         modelLabel: liveCard !== null
           ? resolveCompactAgentModelLabelFromIndex(liveCard, getModelIndex(actualHost))
-          : '',
+          : (sub.model ?? ''),
         effortLabel: resolveAgentEffortDisplay(liveCard),
         agentLabel: resolveAgentFallbackLabel(liveCard),
         depth: depth,

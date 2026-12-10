@@ -107,13 +107,6 @@ macro_rules! ffi_from_data_enum {
     };
 }
 
-macro_rules! ffi_bi_data_enum {
-    ($($a:ident)::+ <=> $($b:ident)::+ { $($body:tt)* }) => {
-        ffi_from_data_enum!($($a)::+ => $($b)::+ { $($body)* });
-        ffi_from_data_enum!($($b)::+ => $($a)::+ { $($body)* });
-    };
-}
-
 macro_rules! ffi_to_json {
     ($v:expr) => {
         serde_json::to_string(&$v).map_err(crate::conversions::ffi_err)

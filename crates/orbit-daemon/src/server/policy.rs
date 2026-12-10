@@ -153,6 +153,11 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
             agent_id,
             ..
         }
+        | WireMessage::KillAgent {
+            request_id,
+            agent_id,
+            ..
+        }
         | WireMessage::DeleteAgent {
             request_id,
             agent_id,

@@ -399,11 +399,19 @@ struct SessionOverviewPanel: View {
                 ForEach(managedRows) { row in
                     let child = row.agent
                     let isArchived = child.archivedAtRfc3339 != nil
+                    let lowerLabel = child.statusLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let isFailed = lowerLabel.contains("error") || lowerLabel.contains("fail")
+                    let isStopped = lowerLabel == "closed" || lowerLabel.contains("stopped") || lowerLabel.contains("cancel")
                     let dotColor: Color? = !isArchived && child.isAwaitingPermission
                         ? palette.warning
-                        : (!isArchived && child.isRunning ? palette.direct : nil)
+                        : (!isArchived && child.isRunning ? palette.direct : (isFailed ? palette.danger : nil))
                     let displayTitle = child.title.isEmpty ? child.providerLabel : child.title
-                    let statusText = isArchived ? OrbitL10n.tr("Completed") : OrbitFormatters.localizedStatusLabel(child.statusLabel)
+                    let statusText: String = {
+                        if isFailed { return OrbitL10n.tr("Failed") }
+                        if isStopped { return OrbitL10n.tr("Canceled") }
+                        if isArchived { return OrbitL10n.tr("Completed") }
+                        return OrbitFormatters.localizedStatusLabel(child.statusLabel)
+                    }()
                     Button {
                         store.hapticLight()
                         store.subagentInspectorTarget = OrbitSubagentInspectorTarget(

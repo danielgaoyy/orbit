@@ -49,14 +49,108 @@ ffi_bi_struct!(DiffLineView <=> FfiDiffLine {
 });
 ffi_bi_struct!(DiffFileView <=> FfiDiffFile { path, additions, deletions, vec lines });
 ffi_bi_enum!(ToolCallStatus <=> FfiToolStatus { Running, Completed, Failed, Denied });
-ffi_bi_data_enum!(ToolCallDetail <=> FfiToolCallDetail {
-    Shell { command, cwd, exit_code, output_preview },
-    FileRead { path, start_line, end_line },
-    FileEdit { path, unified_diff },
-    Search { query, scope },
-    Subagent { child_agent_id, role, prompt_preview },
-    Generic { tool_name, arguments_json },
-});
+impl From<ToolCallDetail> for FfiToolCallDetail {
+    fn from(v: ToolCallDetail) -> Self {
+        match v {
+            ToolCallDetail::Shell {
+                command,
+                cwd,
+                exit_code,
+                output_preview,
+            } => Self::Shell {
+                command,
+                cwd,
+                exit_code,
+                output_preview,
+            },
+            ToolCallDetail::FileRead {
+                path,
+                start_line,
+                end_line,
+            } => Self::FileRead {
+                path,
+                start_line,
+                end_line,
+            },
+            ToolCallDetail::FileEdit { path, unified_diff } => {
+                Self::FileEdit { path, unified_diff }
+            }
+            ToolCallDetail::Search { query, scope } => Self::Search { query, scope },
+            ToolCallDetail::Subagent {
+                child_agent_id,
+                role,
+                prompt_preview,
+                error_preview,
+                ..
+            } => Self::Subagent {
+                child_agent_id,
+                role,
+                prompt_preview: if !prompt_preview.trim().is_empty() {
+                    prompt_preview
+                } else {
+                    error_preview.unwrap_or_default()
+                },
+            },
+            ToolCallDetail::Generic {
+                tool_name,
+                arguments_json,
+            } => Self::Generic {
+                tool_name,
+                arguments_json,
+            },
+        }
+    }
+}
+
+impl From<FfiToolCallDetail> for ToolCallDetail {
+    fn from(v: FfiToolCallDetail) -> Self {
+        match v {
+            FfiToolCallDetail::Shell {
+                command,
+                cwd,
+                exit_code,
+                output_preview,
+            } => Self::Shell {
+                command,
+                cwd,
+                exit_code,
+                output_preview,
+            },
+            FfiToolCallDetail::FileRead {
+                path,
+                start_line,
+                end_line,
+            } => Self::FileRead {
+                path,
+                start_line,
+                end_line,
+            },
+            FfiToolCallDetail::FileEdit { path, unified_diff } => {
+                Self::FileEdit { path, unified_diff }
+            }
+            FfiToolCallDetail::Search { query, scope } => Self::Search { query, scope },
+            FfiToolCallDetail::Subagent {
+                child_agent_id,
+                role,
+                prompt_preview,
+            } => Self::Subagent {
+                child_agent_id,
+                role,
+                prompt_preview,
+                provider: None,
+                model: None,
+                error_preview: None,
+            },
+            FfiToolCallDetail::Generic {
+                tool_name,
+                arguments_json,
+            } => Self::Generic {
+                tool_name,
+                arguments_json,
+            },
+        }
+    }
+}
 ffi_from_enum!(ToolStepKind => FfiToolStepKind {
     FileRead, FileCreate, FileEdit, Search, Shell, Subagent, Generic
 });

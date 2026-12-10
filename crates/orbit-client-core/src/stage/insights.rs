@@ -1767,6 +1767,9 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                         child_agent_id,
                         role,
                         prompt_preview,
+                        provider,
+                        model,
+                        error_preview,
                     } => {
                         // Filter legacy misclassified subagent management calls (e.g. `manage_subagents`)
                         // stored before strict subagent launch classification.
@@ -1783,13 +1786,14 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                                 .unwrap_or(call_id.as_str())
                                 .to_string();
                             let mut skip_insert = false;
+                            let mut prev_removed: Option<SessionSubagentEntryView> = None;
                             if !call_id.is_empty()
                                 && let Some(prev_key) =
                                     subagent_key_by_call_id.get(call_id.as_str()).cloned()
                                 && prev_key != key
                             {
                                 if has_child_id {
-                                    subagent_map.remove(&prev_key);
+                                    prev_removed = subagent_map.remove(&prev_key);
                                 } else if subagent_map.get(&prev_key).is_some_and(|prev| {
                                     prev.child_agent_id
                                         .as_deref()
@@ -1803,15 +1807,36 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                                 if !call_id.is_empty() {
                                     subagent_key_by_call_id.insert(call_id.clone(), key.clone());
                                 }
+                                let existing_same_key = subagent_map.get(&key);
+                                let prev_entry = prev_removed.as_ref().or(existing_same_key);
+                                let resolved_provider =
+                                    (*provider).or_else(|| prev_entry.and_then(|p| p.provider));
+                                let resolved_model = model
+                                    .clone()
+                                    .or_else(|| prev_entry.and_then(|p| p.model.clone()));
+                                let effective_preview = if !prompt_preview.trim().is_empty() {
+                                    prompt_preview.clone()
+                                } else if let Some(err) =
+                                    error_preview.as_deref().filter(|s| !s.trim().is_empty())
+                                {
+                                    err.to_string()
+                                } else {
+                                    prev_entry
+                                        .map(|p| p.prompt_preview.clone())
+                                        .unwrap_or_default()
+                                };
+                                let resolved_updated_at = timestamp_ms
+                                    .filter(|&ms| ms > 0)
+                                    .or_else(|| prev_entry.and_then(|p| p.updated_at_ms));
                                 subagent_map.insert(
                                     key,
                                     SessionSubagentEntryView {
                                         id: call_id.clone(),
                                         role: resolve_subagent_display_role(
                                             role,
-                                            Some(prompt_preview.as_str()),
+                                            Some(effective_preview.as_str()),
                                         ),
-                                        prompt_preview: prompt_preview.clone(),
+                                        prompt_preview: effective_preview,
                                         status: *status,
                                         child_agent_id: child_agent_id.clone(),
                                         provider_subagent_id: None,
@@ -1823,6 +1848,9 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                                         depth: 1,
                                         lineage: Vec::new(),
                                         avatar_slug: None,
+                                        provider: resolved_provider,
+                                        model: resolved_model,
+                                        updated_at_ms: resolved_updated_at,
                                     },
                                 );
                             }
@@ -2030,6 +2058,13 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                 if let Some(existing) = subagent_map.get_mut(&ag.agent_id) {
                     existing.status = status;
                     existing.child_agent_id = Some(ag.agent_id.clone());
+                    existing.provider = Some(ag.provider);
+                    if ag.model.is_some() {
+                        existing.model = ag.model.clone();
+                    }
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ag.updated_at_rfc3339) {
+                        existing.updated_at_ms = Some(dt.timestamp_millis());
+                    }
                     if is_generic_subagent_role(&existing.role) {
                         existing.role = resolve_subagent_display_role(
                             &ag.title,
@@ -2060,6 +2095,13 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                             depth: 1,
                             lineage: Vec::new(),
                             avatar_slug: None,
+                            provider: Some(ag.provider),
+                            model: ag.model.clone(),
+                            updated_at_ms: chrono::DateTime::parse_from_rfc3339(
+                                &ag.updated_at_rfc3339,
+                            )
+                            .ok()
+                            .map(|dt| dt.timestamp_millis()),
                         },
                     );
                 }
@@ -2158,8 +2200,16 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
             {
                 existing.prompt_preview = sub.to_string();
             }
+            if existing.provider.is_none() {
+                existing.provider = current_agent.map(|a| a.provider);
+            }
+            let ps_ms = ps.updated_at.timestamp_millis();
+            if ps_ms > existing.updated_at_ms.unwrap_or(0) {
+                existing.updated_at_ms = Some(ps_ms);
+            }
         } else {
             let key = format!("provider:{}", ps.subagent_id);
+            let ps_ms = ps.updated_at.timestamp_millis();
             subagent_map.insert(
                 key.clone(),
                 SessionSubagentEntryView {
@@ -2169,7 +2219,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                     status,
                     child_agent_id: None,
                     provider_subagent_id: Some(ps.subagent_id.clone()),
-                    last_seq: ps.updated_at.timestamp_millis().max(0) as u64,
+                    last_seq: ps_ms.max(0) as u64,
                     host_id: None,
                     host_name: None,
                     parent_agent_id: current_agent.map(|a| a.agent_id.clone()),
@@ -2177,6 +2227,9 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                     depth: 1,
                     lineage: Vec::new(),
                     avatar_slug: None,
+                    provider: current_agent.map(|a| a.provider),
+                    model: None,
+                    updated_at_ms: (ps_ms > 0).then_some(ps_ms),
                 },
             );
         }
@@ -2247,7 +2300,12 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
     subagents.sort_by(|a, b| {
         let a_run = u8::from(a.status == ToolCallStatus::Running);
         let b_run = u8::from(b.status == ToolCallStatus::Running);
-        b_run.cmp(&a_run).then_with(|| b.last_seq.cmp(&a.last_seq))
+        let a_ts = a.updated_at_ms.unwrap_or(0);
+        let b_ts = b.updated_at_ms.unwrap_or(0);
+        b_run
+            .cmp(&a_run)
+            .then_with(|| b_ts.cmp(&a_ts))
+            .then_with(|| b.last_seq.cmp(&a.last_seq))
     });
     assign_subagent_entry_avatars(&mut subagents);
 

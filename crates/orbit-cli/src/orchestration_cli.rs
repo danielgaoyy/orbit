@@ -589,6 +589,12 @@ pub enum ConfigAction {
         /// Keep the host awake while agents are actively running.
         #[arg(long)]
         keep_awake: Option<bool>,
+        /// Maximum simultaneously active managed subagents on this host (`0` = unlimited, default 8).
+        #[arg(long)]
+        max_concurrent_subagents: Option<u32>,
+        /// Maximum nested subagent spawn depth on this host (`0` = unlimited, default 4).
+        #[arg(long)]
+        max_subagent_depth: Option<u32>,
     },
 }
 
@@ -2322,6 +2328,8 @@ pub async fn cmd_config(
             idle_timeout,
             resume_on_startup,
             keep_awake,
+            max_concurrent_subagents,
+            max_subagent_depth,
         } => {
             let get_id = Uuid::new_v4();
             let cur = match rpc(
@@ -2350,6 +2358,12 @@ pub async fn cmd_config(
             }
             if let Some(v) = keep_awake {
                 next.keep_awake_while_running = v;
+            }
+            if let Some(v) = max_concurrent_subagents {
+                next.max_concurrent_subagents = v;
+            }
+            if let Some(v) = max_subagent_depth {
+                next.max_subagent_depth = v;
             }
             let set_id = Uuid::new_v4();
             let resp = rpc(

@@ -515,8 +515,26 @@ struct SubagentInspectorSheet: View {
         return false
     }
 
+    private var isManagedFailed: Bool {
+        guard let child = managedChild else { return false }
+        let lower = child.statusLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("error") || lower.contains("fail")
+    }
+
+    private var isManagedStopped: Bool {
+        guard let child = managedChild else { return false }
+        let lower = child.statusLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "closed" || lower.contains("stopped") || lower.contains("cancel")
+    }
+
     private var statusText: String {
         if let child = managedChild {
+            if isManagedFailed {
+                return OrbitL10n.tr("Failed")
+            }
+            if isManagedStopped {
+                return OrbitL10n.tr("Canceled")
+            }
             if isManagedArchived {
                 return OrbitL10n.tr("Completed")
             }
@@ -537,6 +555,7 @@ struct SubagentInspectorSheet: View {
 
     private var statusDotColor: Color? {
         if let child = managedChild {
+            if isManagedFailed { return palette.danger }
             if isManagedArchived { return nil }
             if child.isAwaitingPermission { return palette.warning }
             if isForegroundRunning { return palette.direct }
@@ -554,7 +573,7 @@ struct SubagentInspectorSheet: View {
 
     private var statusLabelColor: Color {
         if managedChild?.isAwaitingPermission == true { return palette.warning }
-        if providerDescriptor?.status == .failed { return palette.danger }
+        if isManagedFailed || providerDescriptor?.status == .failed { return palette.danger }
         if isForegroundRunning { return palette.fgSecondary }
         return palette.fgMuted
     }

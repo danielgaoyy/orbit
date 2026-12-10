@@ -183,6 +183,9 @@ pub struct CreateAgentRequest {
     /// Optional isolated Mesh execution scope (`mesh_id` + host allowlist).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_scope: Option<MeshScope>,
+    /// Optional wall-clock execution limit (seconds) for managed subagents before timeout `Error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u64>,
 }
 
 /// Boxed wire payload for [`WireMessage::ForkAgent`] (identical flattened JSON representation).
@@ -1114,6 +1117,10 @@ pub enum WireMessage {
         agent_id: String,
     },
     UnarchiveAgent {
+        request_id: Uuid,
+        agent_id: String,
+    },
+    KillAgent {
         request_id: Uuid,
         agent_id: String,
     },
@@ -3523,6 +3530,7 @@ impl WireMessage {
             | Self::SwitchAgentProvider { .. }
             | Self::ArchiveAgent { .. }
             | Self::UnarchiveAgent { .. }
+            | Self::KillAgent { .. }
             | Self::DeleteAgent { .. }
             | Self::DetachAgent { .. }
             | Self::MarkAgentRead { .. }

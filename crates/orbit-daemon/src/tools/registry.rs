@@ -748,7 +748,7 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
             req: ["handle", "message"], strict: false, s: ["message", "workspace_id"],
             x: {
                 "handle": sd("Peer @handle or `all`."), "active_turn_behavior": p_turn_behavior(),
-                "notify_on_finish": json!({ "type": "boolean", "default": false, "description": "Set true only when you explicitly need an async wakeup after this peer finishes its turn (defaults to false to prevent peer echo loops)." }),
+                "notify_on_finish": json!({ "type": "boolean", "default": false, "description": "Async wakeup on peer finish (default false avoids echo loops)." }),
             }
         ),
         tool_def!(
@@ -784,10 +784,10 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "create_agent",
-            "Launch a child/remote agent (`wait=true` awaits completion inline; default async notify).",
+            "Launch child/remote agent (`wait=true`, `auto_archive`, `max_duration_secs`; default async notify).",
             req: ["initial_prompt"], strict: false,
             s: ["provider", "acp_agent_id", "model", "profile_id", "workspace_id", "cwd", "base_ref", "branch", "title", "task_type", "initial_prompt", "host_id", "mesh_id", "idempotency_key"],
-            b: ["fast_mode", "worktree", "background", "auto_archive", "wait"], i: ["timeout_seconds"],
+            b: ["fast_mode", "worktree", "background", "auto_archive", "wait"], i: ["timeout_seconds", "max_duration_secs"],
             x: { "effort": p_effort(), "mode": p_spawn_mode(), "notify_on_finish": bd(true) }
         ),
         tool_def!(
@@ -799,10 +799,10 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "orbit_agent",
-            "Manage agents: list, status, activity, wait, fork, update, set_mode, move_workspace, cancel, harvest, archive, kill.",
+            "Manage agents: list, status, activity, wait (<=1800s), fork, update, set_mode, move_workspace, cancel, harvest, archive, kill.",
             req: ["action"], strict: false,
             s: ["agent_id", "workspace_id", "target_workspace_id", "new_workspace_title", "branch", "base_ref", "title", "task_type", "initial_prompt", "summary_note", "model", "effort", "host_id", "mesh_id"],
-            b: ["break_on_permission", "suppress_finish_notifications", "worktree", "notify_on_finish", "append_to_workspace_board", "fast_mode", "include_archived", "include_background"],
+            b: ["break_on_permission", "break_on_error", "suppress_finish_notifications", "worktree", "notify_on_finish", "append_to_workspace_board", "fast_mode", "include_archived", "include_background"],
             i: ["timeout_seconds", "max_response_chars", "since_seq", "limit", "up_to_seq"], arr: ["agent_ids"],
             x: {
                 "action": en(&["list", "status", "activity", "wait", "fork", "update", "set_mode", "move_workspace", "cancel", "harvest", "archive", "kill"]),

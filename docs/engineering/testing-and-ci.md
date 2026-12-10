@@ -72,6 +72,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 `crates/orbit-cli/tests/e2e_orchestration.rs` 同时覆盖 Barrier-First 多代理量化基准与高压混沌场景：
 - **`scenario_14_multi_agent_barrier_vs_async_quantitative_benchmark`**：在同一 4 并行子代理 + 追问汇总负载下对比传统异步唤醒与 Barrier-First（`create_agent(notify_on_finish=false)` + `orbit_agent(action="wait")` + `send_agent_prompt(wait=true)`），量化校验主会话 LLM 唤醒轮次、`AgentMessage` 打断次数、端到端耗时、0 幽灵子代理与 0 悬挂订阅。
 - **`scenario_15_multi_agent_violence_stress_test`**：并发压测 16 个两级嵌套子代理/协调器、快速/慢速/报错/等待中归档混合结果、`break_on_permission` 审批断点续等、超时后切 `wait_mode="any"` 再排空、5 轮高速往返 `send_agent_prompt(wait=true)`、跨主机 Fleet Mesh `wait=true`，以及全链路 SQLite 与 `orbit-client-core` Stage 折叠审计。
+- **`scenario_16_subagent_lifecycle_admission_depth_and_remote_kill`**：验证 `close_idle_runtime` 完整保留 `AgentStatus::Idle`（`Finished`）、`max_concurrent_subagents = 2` 下两级嵌套协调器 `wait` 零死锁、`max_subagent_depth = 2` 拒绝第 3 层递归、`orbit_agent(action="wait", wait_mode="all", break_on_error=true)` 遇错提前返回，以及跨主机 `orbit_agent(action="kill")` 经 `WireMessage::KillAgent` 收敛为 `Closed` 且保留远端会话历史。
 
 > **编写规则**：凡修复涉及消息流转、分端状态同步、Relay 建连或并行协作的生产 Bug，必须在同一 PR 中新增最小复现回归用例。
 

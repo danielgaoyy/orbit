@@ -677,6 +677,9 @@ fn wakeup_live_detail_work_duration_compactions_and_insights_match_desktop() {
                 child_agent_id: Some("child_1".into()),
                 role: "Reviewer".into(),
                 prompt_preview: "Audit stage".into(),
+                provider: None,
+                model: None,
+                error_preview: None,
             },
             Vec::new(),
             9_000,
@@ -1058,6 +1061,9 @@ fn derive_session_insights_separates_background_tasks_from_foreground_shells_and
             child_agent_id: None,
             role: "Code Reviewer".into(),
             prompt_preview: "Inspect PR diff".into(),
+            provider: None,
+            model: None,
+            error_preview: None,
         },
         Vec::new(),
         2_400,
@@ -1211,6 +1217,9 @@ fn derive_session_insights_filters_legacy_manage_subagents_and_syncs_provider_su
                 child_agent_id: Some("ag_remote".into()),
                 role: "AI Video Action Prompting Researcher".into(),
                 prompt_preview: String::new(),
+                provider: None,
+                model: None,
+                error_preview: None,
             },
             Vec::new(),
             900,
@@ -1226,6 +1235,9 @@ fn derive_session_insights_filters_legacy_manage_subagents_and_syncs_provider_su
                 child_agent_id: None,
                 role: "subagent".into(),
                 prompt_preview: String::new(),
+                provider: None,
+                model: None,
+                error_preview: None,
             },
             background_task: None,
             step_descriptor: None,
@@ -1244,6 +1256,9 @@ fn derive_session_insights_filters_legacy_manage_subagents_and_syncs_provider_su
                 child_agent_id: Some("conv-uuid-1111".into()),
                 role: "Action Cinema Directing Researcher".into(),
                 prompt_preview: "Research directing patterns".into(),
+                provider: None,
+                model: None,
+                error_preview: None,
             },
             background_task: None,
             step_descriptor: None,
@@ -1261,6 +1276,9 @@ fn derive_session_insights_filters_legacy_manage_subagents_and_syncs_provider_su
                 child_agent_id: None,
                 role: "AI Video Action Prompting Researcher".into(),
                 prompt_preview: "Audit video prompts".into(),
+                provider: None,
+                model: None,
+                error_preview: None,
             },
             background_task: None,
             step_descriptor: None,
@@ -1378,6 +1396,9 @@ fn derive_session_insights_preserves_failed_launch_over_stale_running_provider_s
             child_agent_id: Some("1d30b95b-2118-463a-aabb-e8cd72ba25da".into()),
             role: "Stage File Drop Unifier".into(),
             prompt_preview: "Upgrade stage file drop".into(),
+            provider: None,
+            model: None,
+            error_preview: None,
         },
         Vec::new(),
         2_000,
@@ -1553,6 +1574,9 @@ fn intermediate_agent_message_callbacks_stay_inline_without_splitting_turn() {
                 child_agent_id: Some("child_rev".into()),
                 role: "Reviewer".into(),
                 prompt_preview: "Audit diff".into(),
+                provider: None,
+                model: None,
+                error_preview: None,
             },
             Vec::new(),
             2_500,
@@ -1972,6 +1996,9 @@ fn summarize_background_task_title_and_subagent_fallback_are_deterministic() {
             prompt_preview:
                 "## Audit OAuth token refresh edge cases across mobile and desktop\nSecond line"
                     .into(),
+            provider: None,
+            model: None,
+            error_preview: None,
         },
         Vec::new(),
         1_000,
@@ -4219,6 +4246,9 @@ fn display_segments_suppress_hidden_wakeups_dedup_consecutive_and_rejoin_step_gr
         depth: 1,
         lineage: Vec::new(),
         avatar_slug: None,
+        provider: None,
+        model: None,
+        updated_at_ms: None,
     };
     let mut order_ab = vec![mk_entry("call_a"), mk_entry("call_b")];
     assign_subagent_entry_avatars(&mut order_ab);
@@ -4480,6 +4510,9 @@ fn duplicate_call_id_upgrade_and_timer_waiting_parent_settle_unbound_subagents()
             role: "Codex Debate R2".into(),
             prompt_preview: "Run R2".into(),
             child_agent_id: None,
+            provider: None,
+            model: None,
+            error_preview: None,
         },
         Vec::new(),
         1_000,
@@ -4498,6 +4531,9 @@ fn duplicate_call_id_upgrade_and_timer_waiting_parent_settle_unbound_subagents()
             role: "Codex Debate R2".into(),
             prompt_preview: "Run R2".into(),
             child_agent_id: Some("ag_r2".into()),
+            provider: None,
+            model: None,
+            error_preview: None,
         },
         Vec::new(),
         2_000,
@@ -4516,6 +4552,9 @@ fn duplicate_call_id_upgrade_and_timer_waiting_parent_settle_unbound_subagents()
             role: "Ghost".into(),
             prompt_preview: "Orphan".into(),
             child_agent_id: None,
+            provider: None,
+            model: None,
+            error_preview: None,
         },
         Vec::new(),
         3_000,
@@ -4694,4 +4733,31 @@ fn trailing_activity_started_at_ms_never_anchors_to_19h_old_tail_slice_or_prior_
     let fresh_prompt = vec![p_fresh];
     let (fresh_turns, _, _, _) = process_timeline_for_stage(&fresh_prompt, Some("/repo"));
     assert_eq!(fresh_turns[0].trailing_activity_started_at_ms, Some(t_now));
+}
+
+#[test]
+fn failed_subagent_tool_call_projects_target_provider_model_and_timestamp_into_insights() {
+    let ts_ms: i64 = 1_796_892_000_000;
+    let items = vec![make_tool(
+        10,
+        ToolCallStatus::Failed,
+        "[Codex-Astra] FLUX 3 Audit",
+        ToolCallDetail::Subagent {
+            child_agent_id: None,
+            role: "[Codex-Astra] FLUX 3 Audit".into(),
+            prompt_preview: String::new(),
+            provider: Some(orbit_protocol::ProviderKind::Codex),
+            model: Some("gpt-5.4".into()),
+            error_preview: Some("remote host offline".into()),
+        },
+        Vec::new(),
+        ts_ms,
+    )];
+    let insights = derive_session_insights(&items, Some("/repo"), None, &[], &[]);
+    assert_eq!(insights.subagents.len(), 1);
+    let entry = &insights.subagents[0];
+    assert_eq!(entry.provider, Some(orbit_protocol::ProviderKind::Codex));
+    assert_eq!(entry.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(entry.updated_at_ms, Some(ts_ms));
+    assert_eq!(entry.prompt_preview, "remote host offline");
 }

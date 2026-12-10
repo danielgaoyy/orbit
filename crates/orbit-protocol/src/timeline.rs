@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentMessageDeliveryStatus, AgentMessageKind, AgentStatus, GuardianAssessment,
-    PermissionCheckpointRef, PlanApprovalPayload,
+    PermissionCheckpointRef, PlanApprovalPayload, ProviderKind,
 };
 
 /// Normalized tool call category for mobile-friendly rendering (cards, diffs, shell blocks).
@@ -36,6 +36,16 @@ pub enum ToolCallDetail {
         child_agent_id: Option<String>,
         role: String,
         prompt_preview: String,
+        /// Target provider requested when launching a managed subagent (e.g. `claude_code` / `codex`),
+        /// preserved even when launch fails before a `child_agent_id` is assigned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<ProviderKind>,
+        /// Target model slug requested when launching a subagent, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Concise failure summary captured when a subagent launch tool call fails.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_preview: Option<String>,
     },
     Generic {
         tool_name: String,

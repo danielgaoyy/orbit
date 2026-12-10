@@ -226,6 +226,12 @@ pub struct FfiSessionSubagentEntry {
     pub lineage: Vec<FfiSubagentLineageStep>,
     #[uniffi(default = None)]
     pub avatar_slug: Option<String>,
+    #[uniffi(default = None)]
+    pub provider: Option<FfiProviderKind>,
+    #[uniffi(default = None)]
+    pub model: Option<String>,
+    #[uniffi(default = None)]
+    pub updated_at_ms: Option<i64>,
 }
 
 use orbit_client_core::stage::SessionPlanStepStatus;

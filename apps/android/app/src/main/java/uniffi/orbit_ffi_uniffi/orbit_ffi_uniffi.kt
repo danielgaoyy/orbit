@@ -19497,6 +19497,12 @@ data class FfiSessionSubagentEntry (
     var `lineage`: List<FfiSubagentLineageStep> = listOf() 
     , 
     var `avatarSlug`: kotlin.String? = null 
+    , 
+    var `provider`: FfiProviderKind? = null 
+    , 
+    var `model`: kotlin.String? = null 
+    , 
+    var `updatedAtMs`: kotlin.Long? = null 
     
 ){
     
@@ -19527,6 +19533,9 @@ public object FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer<Ff
             FfiConverterUInt.read(buf),
             FfiConverterSequenceTypeFfiSubagentLineageStep.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiProviderKind.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalLong.read(buf),
         )
     }
 
@@ -19544,7 +19553,10 @@ public object FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.allocationSize(value.`parentHostId`) +
             FfiConverterUInt.allocationSize(value.`depth`) +
             FfiConverterSequenceTypeFfiSubagentLineageStep.allocationSize(value.`lineage`) +
-            FfiConverterOptionalString.allocationSize(value.`avatarSlug`)
+            FfiConverterOptionalString.allocationSize(value.`avatarSlug`) +
+            FfiConverterOptionalTypeFfiProviderKind.allocationSize(value.`provider`) +
+            FfiConverterOptionalString.allocationSize(value.`model`) +
+            FfiConverterOptionalLong.allocationSize(value.`updatedAtMs`)
     )
 
     override fun write(value: FfiSessionSubagentEntry, buf: ByteBuffer) {
@@ -19562,6 +19574,9 @@ public object FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer<Ff
             FfiConverterUInt.write(value.`depth`, buf)
             FfiConverterSequenceTypeFfiSubagentLineageStep.write(value.`lineage`, buf)
             FfiConverterOptionalString.write(value.`avatarSlug`, buf)
+            FfiConverterOptionalTypeFfiProviderKind.write(value.`provider`, buf)
+            FfiConverterOptionalString.write(value.`model`, buf)
+            FfiConverterOptionalLong.write(value.`updatedAtMs`, buf)
     }
 }
 

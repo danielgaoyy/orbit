@@ -42,6 +42,7 @@ import type {
   CreateWorkspaceRequest,
   DeleteConversationTarget,
   MenuAnchorBox,
+  PendingWorkspaceConfirm,
 } from "@/components/sidebar/sidebar-menus";
 
 const LazySharedConversationMenu = lazy(() =>
@@ -58,6 +59,9 @@ const LazyDeleteConversationDialog = lazy(() =>
 );
 const LazyDeleteProjectDialog = lazy(() =>
   import("@/components/sidebar/sidebar-menus").then((m) => ({ default: m.DeleteProjectDialog })),
+);
+const LazyWorkspaceConfirmDialog = lazy(() =>
+  import("@/components/sidebar/sidebar-menus").then((m) => ({ default: m.WorkspaceConfirmDialog })),
 );
 import {
   buildRunningParentThreadKeys,
@@ -227,6 +231,8 @@ export const FleetSidebar = memo(function FleetSidebar() {
     useState<DeleteConversationTarget | null>(null);
   const [deleteProjectTarget, setDeleteProjectTarget] =
     useState<SidebarProjectGroupView | null>(null);
+  const [workspaceConfirmTarget, setWorkspaceConfirmTarget] =
+    useState<PendingWorkspaceConfirm | null>(null);
 
   const trimmedFilter = filterQuery.trim();
   const isFilteringThreads = trimmedFilter.length > 0;
@@ -1252,7 +1258,12 @@ export const FleetSidebar = memo(function FleetSidebar() {
       </div>
 
       {/* Shared Single-Instance Context/Options Menus (lazy-mounted on demand) */}
-      {(convMenu || projMenu || wsMenu || deleteConversationTarget || deleteProjectTarget) && (
+      {(convMenu ||
+        projMenu ||
+        wsMenu ||
+        deleteConversationTarget ||
+        deleteProjectTarget ||
+        workspaceConfirmTarget) && (
         <Suspense fallback={null}>
           {convMenu && (
             <LazySharedConversationMenu
@@ -1278,6 +1289,7 @@ export const FleetSidebar = memo(function FleetSidebar() {
               target={wsMenu}
               onClose={handleCloseWsMenu}
               onStartRenameWorkspace={handleStartRenameWorkspace}
+              onRequestConfirm={setWorkspaceConfirmTarget}
             />
           )}
           {deleteConversationTarget && (
@@ -1291,6 +1303,12 @@ export const FleetSidebar = memo(function FleetSidebar() {
               project={deleteProjectTarget}
               archivedThreads={archivedThreads}
               onClose={() => setDeleteProjectTarget(null)}
+            />
+          )}
+          {workspaceConfirmTarget && (
+            <LazyWorkspaceConfirmDialog
+              target={workspaceConfirmTarget}
+              onClose={() => setWorkspaceConfirmTarget(null)}
             />
           )}
         </Suspense>

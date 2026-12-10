@@ -37,6 +37,8 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
   const eventListeners = new Map();
   let mockZoomPercent = 100;
   window.smokeZoomCalls = [];
+  let smokeWorkspaceArchived = false;
+  window.smokeArchiveWorkspaceCalls = [];
 
   const buildZoomState = (percent) => ({
     zoom_percent: percent,
@@ -91,8 +93,12 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
   const mockWorkspace = {
     workspace_id: "ws_smoke_1",
     cwd: "/tmp/smoke",
+    source_cwd: "/tmp/smoke",
+    project_root: "/tmp/smoke",
     title: "Smoke Workspace",
     is_worktree: false,
+    is_curated: true,
+    background: false,
     git_branch: "main",
     archived_at: null,
   };
@@ -335,13 +341,23 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
           };
         case "get_host_detail":
           return {
-            revision: 1,
+            revision: smokeWorkspaceArchived ? 2 : 1,
             host: mockHost,
             discovered_projects: [],
             directory_listing: null,
             models_by_provider: {},
-            workspaces: [mockWorkspace],
-            agents: [mockAgent],
+            workspaces: [
+              {
+                ...mockWorkspace,
+                archived_at: smokeWorkspaceArchived ? "2026-12-10T00:00:00Z" : null,
+              },
+            ],
+            agents: [
+              {
+                ...mockAgent,
+                archived_at_rfc3339: smokeWorkspaceArchived ? "2026-12-10T00:00:00Z" : null,
+              },
+            ],
             last_created_agent_id: null,
             replaced_optimistic_agents: {},
             quotas: [],
@@ -365,14 +381,70 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             active_failovers: [],
             qa_verdicts_by_agent: {},
           };
-        case "get_fleet_sidebar":
+        case "get_fleet_sidebar": {
+          const smokeConv = {
+            host_id: mockHost.host_id,
+            agent: mockAgent,
+            is_worktree: false,
+            is_pinned: false,
+            is_unread: false,
+            seen_seq: 0,
+          };
           return {
-            revision: 1,
-            projects: [],
+            revision: smokeWorkspaceArchived ? 2 : 1,
+            projects: [
+              {
+                id: "host_smoke_1::/tmp/smoke",
+                host_id: mockHost.host_id,
+                name: "smoke",
+                primary_cwd: "/tmp/smoke",
+                directories: ["/tmp/smoke"],
+                git_branch: "main",
+                is_git_repo: true,
+                pinned_project_id: null,
+                is_home_workspace: false,
+                sort_weight_ms: 1,
+                scope_key: "host_smoke_1::/tmp/smoke",
+                is_collapsed: false,
+                conversations: smokeWorkspaceArchived ? [] : [smokeConv],
+                workspaces: smokeWorkspaceArchived
+                  ? []
+                  : [
+                      {
+                        workspace_id: mockWorkspace.workspace_id,
+                        title: mockWorkspace.title,
+                        cwd: mockWorkspace.cwd,
+                        git_branch: mockWorkspace.git_branch,
+                        is_worktree: false,
+                        board_revision: 0,
+                        has_conflict: false,
+                        peer_count: 1,
+                        running_count: 0,
+                        awaiting_count: 0,
+                        unread_count: 0,
+                        is_multi_agent: false,
+                        is_curated: true,
+                        conversations: [smokeConv],
+                      },
+                    ],
+                unclassified_conversations: [],
+              },
+            ],
             launchpad_projects: [],
             needs_attention: [],
             pinned_conversations: [],
           };
+        }
+        case "archive_workspace_v2":
+          window.smokeArchiveWorkspaceCalls.push({
+            hostId: args.hostId,
+            workspaceId: args.workspaceId,
+            keepAgentsUnclassified: Boolean(args.keepAgentsUnclassified),
+          });
+          if (args.workspaceId === mockWorkspace.workspace_id) {
+            smokeWorkspaceArchived = true;
+          }
+          return null;
         case "get_agent_stage":
           await delay(80);
           return {
@@ -1460,6 +1532,123 @@ async function runPass({ port, serverUrl, name, initScript, assertHealth, exerci
   }
 }
 
+async function exerciseWorkspaceArchiveDialog(cdp) {
+  async function evalVal(expr) {
+    const res = await cdp.send("Runtime.evaluate", {
+      awaitPromise: true,
+      returnByValue: true,
+      expression: expr,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
+    }
+    return res.result.value;
+  }
+
+  async function waitFor(label, expr) {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const value = await evalVal(expr);
+      if (value) return value;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error(`Timed out waiting for ${label}`);
+  }
+
+  async function clickPoint(point) {
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      ...point,
+      button: "left",
+      clickCount: 1,
+    });
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      ...point,
+      button: "left",
+      clickCount: 1,
+    });
+  }
+
+  // Right-click the curated workspace row in the sidebar to open LazySharedWorkspaceMenu.
+  const wsPoint = await waitFor(
+    "curated workspace row in sidebar",
+    `(() => {
+      const btn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Smoke Workspace")
+      );
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+    })()`,
+  );
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...wsPoint });
+  await evalVal(`(() => {
+    const btn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Smoke Workspace")
+    );
+    const r = btn.getBoundingClientRect();
+    btn.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      clientX: r.left + r.width / 2,
+      clientY: r.top + r.height / 2,
+    }));
+    return true;
+  })()`);
+
+  // Click "Archive all" in the workspace dropdown menu.
+  const archiveMenuItemPoint = await waitFor(
+    "Archive all menu item",
+    `(() => {
+      const item = [...document.querySelectorAll('[data-slot="dropdown-menu-item"]')].find((el) =>
+        el.textContent?.trim() === "Archive all"
+      );
+      if (!item) return null;
+      const r = item.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+    })()`,
+  );
+  await clickPoint(archiveMenuItemPoint);
+
+  // ConfirmDialog MUST mount and stay open even after the dropdown menu closes and unmounts.
+  const confirmBtnPoint = await waitFor(
+    "Archive workspace ConfirmDialog",
+    `(() => {
+      const dialog = document.querySelector('[data-slot="confirm-dialog"]');
+      if (!dialog) return null;
+      const btn = [...dialog.querySelectorAll("button")].find((b) =>
+        b.textContent?.trim() === "Archive all"
+      );
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+    })()`,
+  );
+  await clickPoint(confirmBtnPoint);
+
+  // Verify IPC fired, ConfirmDialog closed, and the workspace disappeared from the sidebar.
+  await waitFor(
+    "archive_workspace_v2 invocation and sidebar removal",
+    `(() => {
+      const calls = window.smokeArchiveWorkspaceCalls || [];
+      const dialogOpen = Boolean(document.querySelector('[data-slot="confirm-dialog"]'));
+      const stillInSidebar = [...document.querySelectorAll("button")].some((b) =>
+        b.textContent?.includes("Smoke Workspace")
+      );
+      return (
+        calls.length === 1 &&
+        calls[0].hostId === "host_smoke_1" &&
+        calls[0].workspaceId === "ws_smoke_1" &&
+        calls[0].keepAgentsUnclassified === false &&
+        !dialogOpen &&
+        !stillInSidebar
+      );
+    })()`,
+  );
+}
+
 async function main() {
   const chromeBin = findChromeBinary();
   const { server, url: serverUrl } = await startStaticServer(DIST_DIR);
@@ -1514,6 +1703,8 @@ async function main() {
         serverUrl,
         name: "mocked-tauri-active-session",
         initScript: MOCK_TAURI_INIT_SCRIPT,
+        colorScheme: "light",
+        exercise: exerciseWorkspaceArchiveDialog,
         assertHealth: (health) => {
           const errs = [];
           if (!health.hasMain || !health.hasTextarea) {

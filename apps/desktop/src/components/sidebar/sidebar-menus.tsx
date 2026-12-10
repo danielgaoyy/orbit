@@ -1,4 +1,3 @@
-import { useState } from "react";
 import {
   Archive,
   ArrowLeftRight,
@@ -765,7 +764,7 @@ export function DeleteProjectDialog({
   );
 }
 
-type PendingWorkspaceConfirm =
+export type PendingWorkspaceConfirm =
   | {
       kind: "archive_all";
       hostId: string;
@@ -791,19 +790,129 @@ type PendingWorkspaceConfirm =
     };
 
 /**
+ * Shared Confirmation Dialog for destructive Curated Mission Workspace actions
+ * (`Archive all`, `Merge into`, and empty-group `Delete`). Mounted as a sibling
+ * to `SharedWorkspaceMenu` in `FleetSidebar` so closing the context menu never
+ * unmounts the dialog before confirmation completes.
+ */
+export function WorkspaceConfirmDialog({
+  target,
+  onClose,
+}: {
+  target: PendingWorkspaceConfirm | null;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+
+  const confirmTitle = !target
+    ? ""
+    : target.kind === "archive_all"
+      ? t("sidebar.archiveGroupTitle")
+      : target.kind === "merge"
+        ? t("sidebar.mergeGroupTitle")
+        : t("sidebar.deleteGroupTitle");
+
+  const confirmDescription = !target
+    ? undefined
+    : target.kind === "archive_all"
+      ? t("sidebar.archiveGroupConfirm", { title: target.workspaceTitle })
+      : target.kind === "merge"
+        ? t("sidebar.mergeGroupConfirm", {
+            source: target.sourceTitle,
+            target: target.targetTitle,
+          })
+        : t("sidebar.deleteGroupConfirm", { title: target.workspaceTitle });
+
+  const confirmDetail = !target ? undefined : (
+    <div className="flex flex-col gap-1.5">
+      {target.kind === "archive_all" && target.threadCount > 0 && (
+        <p className="text-ink-secondary">
+          {target.threadCount === 1
+            ? t("sidebar.deleteProjectActiveOne")
+            : t("sidebar.deleteProjectActiveMany", { count: target.threadCount })}
+        </p>
+      )}
+      {target.kind === "archive_all" && target.runningCount > 0 && (
+        <p className="text-signal-warning">
+          {target.runningCount === 1
+            ? t("sidebar.deleteProjectRunningOne")
+            : t("sidebar.deleteProjectRunningMany", { count: target.runningCount })}
+        </p>
+      )}
+      {target.kind === "merge" && target.threadCount > 0 && (
+        <p className="text-ink-secondary">
+          {target.threadCount === 1
+            ? t("sidebar.deleteProjectActiveOne")
+            : t("sidebar.deleteProjectActiveMany", { count: target.threadCount })}
+        </p>
+      )}
+      <p className="text-ink-muted">{t("sidebar.filesOnDiskUntouched")}</p>
+    </div>
+  );
+
+  const confirmActionLabel = !target
+    ? t("common.confirm")
+    : target.kind === "archive_all"
+      ? t("sidebar.archiveAll")
+      : target.kind === "merge"
+        ? t("sidebar.mergeInto")
+        : t("common.delete");
+
+  return (
+    <ConfirmDialog
+      open={target !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      tone="danger"
+      title={confirmTitle}
+      description={confirmDescription}
+      detail={confirmDetail}
+      confirmLabel={confirmActionLabel}
+      cancelLabel={t("common.cancel")}
+      onConfirm={async () => {
+        if (!target) return;
+        if (target.kind === "archive_all") {
+          await orbitActions.archiveWorkspace(
+            target.hostId,
+            target.workspaceId,
+            false,
+            { rethrow: true },
+          );
+        } else if (target.kind === "merge") {
+          await orbitActions.mergeWorkspaces(
+            target.hostId,
+            target.sourceWorkspaceId,
+            target.targetWorkspaceId,
+          );
+        } else {
+          await orbitActions.archiveWorkspace(
+            target.hostId,
+            target.workspaceId,
+            true,
+            { emptyDelete: true, rethrow: true },
+          );
+        }
+      }}
+    />
+  );
+}
+
+/**
  * Shared Context Menu for Curated Mission Workspaces in `FleetSidebar`.
  */
 export function SharedWorkspaceMenu({
   target,
   onClose,
   onStartRenameWorkspace,
+  onRequestConfirm,
 }: {
   target: ActiveWorkspaceMenuState | null;
   onClose: () => void;
   onStartRenameWorkspace: (workspaceId: string) => void;
+  onRequestConfirm: (target: PendingWorkspaceConfirm) => void;
 }) {
   const { t } = useI18n();
-  const [pendingConfirm, setPendingConfirm] = useState<PendingWorkspaceConfirm | null>(null);
   const hostDetail = useOrbitSelector((s) =>
     target ? (s.hostDetails[target.project.host_id] ?? null) : null,
   );
@@ -818,29 +927,23 @@ export function SharedWorkspaceMenu({
   const isExpandedInSidebar = useOrbitSelector((s) =>
     target ? s.collapsedWorkspaceIds[target.workspace.workspace_id] === false : false,
   );
-  const ws = target?.workspace ?? null;
-  const proj = target?.project ?? null;
-  const anchor = target?.anchor ?? null;
+  if (!target) return null;
+  const { workspace: ws, project: proj, anchor } = target;
   const isWorktreeWs = Boolean(wsSummary?.is_worktree);
-  const canHandoff = isWorktreeWs || Boolean(proj?.is_git_repo);
-  const siblingWorkspaces =
-    ws && proj
-      ? (proj.workspaces ?? []).filter(
-          (w) => w.workspace_id !== ws.workspace_id && w.is_curated !== false,
-        )
-      : [];
-  const activeThreads = ws
-    ? hostDetail
-      ? hostDetail.agents.filter(
-          (a) =>
-            a.workspace_id === ws.workspace_id &&
-            !a.archived_at_rfc3339 &&
-            !a.background &&
-            !isSubagentCard(a),
-        )
-      : ws.conversations.map((c) => c.agent)
-    : [];
-  const activeThreadCount = ws ? activeThreads.length || ws.peer_count : 0;
+  const canHandoff = isWorktreeWs || Boolean(proj.is_git_repo);
+  const siblingWorkspaces = (proj.workspaces ?? []).filter(
+    (w) => w.workspace_id !== ws.workspace_id && w.is_curated !== false,
+  );
+  const activeThreads = hostDetail
+    ? hostDetail.agents.filter(
+        (a) =>
+          a.workspace_id === ws.workspace_id &&
+          !a.archived_at_rfc3339 &&
+          !a.background &&
+          !isSubagentCard(a),
+      )
+    : ws.conversations.map((c) => c.agent);
+  const activeThreadCount = activeThreads.length || ws.peer_count;
   const runningThreadCount = activeThreads.filter(
     (a) =>
       isAgentForegroundRunning(a) ||
@@ -849,244 +952,149 @@ export function SharedWorkspaceMenu({
   ).length;
   const hasThreads = activeThreadCount > 0;
 
-  const confirmTitle = !pendingConfirm
-    ? ""
-    : pendingConfirm.kind === "archive_all"
-      ? t("sidebar.archiveGroupTitle")
-      : pendingConfirm.kind === "merge"
-        ? t("sidebar.mergeGroupTitle")
-        : t("sidebar.deleteGroupTitle");
-
-  const confirmDescription = !pendingConfirm
-    ? undefined
-    : pendingConfirm.kind === "archive_all"
-      ? t("sidebar.archiveGroupConfirm", { title: pendingConfirm.workspaceTitle })
-      : pendingConfirm.kind === "merge"
-        ? t("sidebar.mergeGroupConfirm", {
-            source: pendingConfirm.sourceTitle,
-            target: pendingConfirm.targetTitle,
-          })
-        : t("sidebar.deleteGroupConfirm", { title: pendingConfirm.workspaceTitle });
-
-  const confirmDetail = !pendingConfirm ? undefined : (
-    <div className="flex flex-col gap-1.5">
-      {pendingConfirm.kind === "archive_all" && pendingConfirm.threadCount > 0 && (
-        <p className="text-ink-secondary">
-          {pendingConfirm.threadCount === 1
-            ? t("sidebar.deleteProjectActiveOne")
-            : t("sidebar.deleteProjectActiveMany", { count: pendingConfirm.threadCount })}
-        </p>
-      )}
-      {pendingConfirm.kind === "archive_all" && pendingConfirm.runningCount > 0 && (
-        <p className="text-signal-warning">
-          {pendingConfirm.runningCount === 1
-            ? t("sidebar.deleteProjectRunningOne")
-            : t("sidebar.deleteProjectRunningMany", { count: pendingConfirm.runningCount })}
-        </p>
-      )}
-      {pendingConfirm.kind === "merge" && pendingConfirm.threadCount > 0 && (
-        <p className="text-ink-secondary">
-          {pendingConfirm.threadCount === 1
-            ? t("sidebar.deleteProjectActiveOne")
-            : t("sidebar.deleteProjectActiveMany", { count: pendingConfirm.threadCount })}
-        </p>
-      )}
-      <p className="text-ink-muted">{t("sidebar.filesOnDiskUntouched")}</p>
-    </div>
-  );
-
-  const confirmActionLabel = !pendingConfirm
-    ? t("common.confirm")
-    : pendingConfirm.kind === "archive_all"
-      ? t("sidebar.archiveAll")
-      : pendingConfirm.kind === "merge"
-        ? t("sidebar.mergeInto")
-        : t("common.delete");
-
   return (
-    <>
-      {ws && proj && anchor && (
-        <AnchoredMenu menuKey={ws.workspace_id} anchor={anchor} onClose={onClose}>
-          <DropdownMenuGroup>
-            <MenuAction
-              icon={Plus}
-              label={t("sidebar.groupNewConversation")}
-              onSelect={() => {
-                onClose();
-                orbitActions.startNewThreadDraft(
-                  proj.host_id,
-                  ws.cwd || proj.primary_cwd,
-                  undefined,
-                  undefined,
-                  ws.workspace_id,
-                );
-              }}
-            />
-            <MenuAction
-              icon={Pencil}
-              label={t("common.rename")}
-              onSelect={() => {
-                onClose();
-                window.requestAnimationFrame(() => onStartRenameWorkspace(ws.workspace_id));
-              }}
-            />
-            <MenuAction
-              icon={FileText}
-              label={t("sidebar.groupNotes")}
-              onSelect={() => {
-                onClose();
-                orbitActions.openWorkspaceBoardTab(proj.host_id, ws.workspace_id, ws.title);
-              }}
-            />
-            {hasThreads && (
-              <MenuAction
-                icon={Layers}
-                label={isExpandedInSidebar ? t("nav.collapseToSingleRow") : t("nav.expandMembersInSidebar")}
-                onSelect={() => {
-                  onClose();
-                  orbitActions.toggleWorkspaceCollapsed(ws.workspace_id);
-                }}
-              />
-            )}
-          </DropdownMenuGroup>
+    <AnchoredMenu menuKey={ws.workspace_id} anchor={anchor} onClose={onClose}>
+      <DropdownMenuGroup>
+        <MenuAction
+          icon={Plus}
+          label={t("sidebar.groupNewConversation")}
+          onSelect={() => {
+            onClose();
+            orbitActions.startNewThreadDraft(
+              proj.host_id,
+              ws.cwd || proj.primary_cwd,
+              undefined,
+              undefined,
+              ws.workspace_id,
+            );
+          }}
+        />
+        <MenuAction
+          icon={Pencil}
+          label={t("common.rename")}
+          onSelect={() => {
+            onClose();
+            window.requestAnimationFrame(() => onStartRenameWorkspace(ws.workspace_id));
+          }}
+        />
+        <MenuAction
+          icon={FileText}
+          label={t("sidebar.groupNotes")}
+          onSelect={() => {
+            onClose();
+            orbitActions.openWorkspaceBoardTab(proj.host_id, ws.workspace_id, ws.title);
+          }}
+        />
+        {hasThreads && (
+          <MenuAction
+            icon={Layers}
+            label={isExpandedInSidebar ? t("nav.collapseToSingleRow") : t("nav.expandMembersInSidebar")}
+            onSelect={() => {
+              onClose();
+              orbitActions.toggleWorkspaceCollapsed(ws.workspace_id);
+            }}
+          />
+        )}
+      </DropdownMenuGroup>
 
-          {(canHandoff || siblingWorkspaces.length > 0) && (
-            <>
-              <DropdownMenuSeparator />
-              <DropdownMenuGroup>
-                {canHandoff && (
-                  <MenuAction
-                    icon={ArrowLeftRight}
-                    label={isWorktreeWs ? t("topbar.applyToLocal") : t("sidebar.moveToWorktree")}
-                    onSelect={() => {
-                      onClose();
-                      orbitActions.openWorktreeHandoffDialog({
-                        hostId: proj.host_id,
-                        workspaceId: ws.workspace_id,
-                        direction: isWorktreeWs ? "worktree_to_local" : "local_to_worktree",
-                        defaultMode: isWorktreeWs ? "apply" : "move",
-                        sourceCwd: wsSummary?.cwd || ws.cwd || proj.primary_cwd,
-                      });
-                    }}
-                  />
-                )}
-
-                {siblingWorkspaces.length > 0 && (
-                  <DropdownMenuSub>
-                    <MenuSubHeader icon={GitMerge} label={t("sidebar.mergeInto")} />
-                    <DropdownMenuSubContent>
-                      <DropdownMenuGroup>
-                        {siblingWorkspaces.slice(0, 8).map((other) => (
-                          <MenuAction
-                            key={other.workspace_id}
-                            icon={Layers}
-                            label={other.title}
-                            truncate
-                            onSelect={() => {
-                              onClose();
-                              setPendingConfirm({
-                                kind: "merge",
-                                hostId: proj.host_id,
-                                sourceWorkspaceId: ws.workspace_id,
-                                sourceTitle: ws.title,
-                                targetWorkspaceId: other.workspace_id,
-                                targetTitle: other.title,
-                                threadCount: activeThreadCount,
-                              });
-                            }}
-                          />
-                        ))}
-                      </DropdownMenuGroup>
-                    </DropdownMenuSubContent>
-                  </DropdownMenuSub>
-                )}
-              </DropdownMenuGroup>
-            </>
-          )}
-
+      {(canHandoff || siblingWorkspaces.length > 0) && (
+        <>
           <DropdownMenuSeparator />
-
           <DropdownMenuGroup>
-            {hasThreads ? (
-              <>
-                <MenuAction
-                  icon={Inbox}
-                  label={t("sidebar.ungroup")}
-                  onSelect={() => void orbitActions.archiveWorkspace(proj.host_id, ws.workspace_id, true)}
-                />
-                <MenuAction
-                  icon={Archive}
-                  label={t("sidebar.archiveAll")}
-                  destructive
-                  onSelect={() => {
-                    onClose();
-                    setPendingConfirm({
-                      kind: "archive_all",
-                      hostId: proj.host_id,
-                      workspaceId: ws.workspace_id,
-                      workspaceTitle: ws.title,
-                      threadCount: activeThreadCount,
-                      runningCount: runningThreadCount,
-                    });
-                  }}
-                />
-              </>
-            ) : (
+            {canHandoff && (
               <MenuAction
-                icon={Trash2}
-                label={t("common.delete")}
-                destructive
+                icon={ArrowLeftRight}
+                label={isWorktreeWs ? t("topbar.applyToLocal") : t("sidebar.moveToWorktree")}
                 onSelect={() => {
                   onClose();
-                  setPendingConfirm({
-                    kind: "delete",
+                  orbitActions.openWorktreeHandoffDialog({
                     hostId: proj.host_id,
                     workspaceId: ws.workspace_id,
-                    workspaceTitle: ws.title,
+                    direction: isWorktreeWs ? "worktree_to_local" : "local_to_worktree",
+                    defaultMode: isWorktreeWs ? "apply" : "move",
+                    sourceCwd: wsSummary?.cwd || ws.cwd || proj.primary_cwd,
                   });
                 }}
               />
             )}
+
+            {siblingWorkspaces.length > 0 && (
+              <DropdownMenuSub>
+                <MenuSubHeader icon={GitMerge} label={t("sidebar.mergeInto")} />
+                <DropdownMenuSubContent>
+                  <DropdownMenuGroup>
+                    {siblingWorkspaces.slice(0, 8).map((other) => (
+                      <MenuAction
+                        key={other.workspace_id}
+                        icon={Layers}
+                        label={other.title}
+                        truncate
+                        onSelect={() => {
+                          onClose();
+                          onRequestConfirm({
+                            kind: "merge",
+                            hostId: proj.host_id,
+                            sourceWorkspaceId: ws.workspace_id,
+                            sourceTitle: ws.title,
+                            targetWorkspaceId: other.workspace_id,
+                            targetTitle: other.title,
+                            threadCount: activeThreadCount,
+                          });
+                        }}
+                      />
+                    ))}
+                  </DropdownMenuGroup>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            )}
           </DropdownMenuGroup>
-        </AnchoredMenu>
+        </>
       )}
 
-      <ConfirmDialog
-        open={pendingConfirm !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingConfirm(null);
-        }}
-        tone="danger"
-        title={confirmTitle}
-        description={confirmDescription}
-        detail={confirmDetail}
-        confirmLabel={confirmActionLabel}
-        cancelLabel={t("common.cancel")}
-        onConfirm={async () => {
-          if (!pendingConfirm) return;
-          if (pendingConfirm.kind === "archive_all") {
-            await orbitActions.archiveWorkspace(
-              pendingConfirm.hostId,
-              pendingConfirm.workspaceId,
-              false,
-              { rethrow: true },
-            );
-          } else if (pendingConfirm.kind === "merge") {
-            await orbitActions.mergeWorkspaces(
-              pendingConfirm.hostId,
-              pendingConfirm.sourceWorkspaceId,
-              pendingConfirm.targetWorkspaceId,
-            );
-          } else {
-            await orbitActions.archiveWorkspace(
-              pendingConfirm.hostId,
-              pendingConfirm.workspaceId,
-              true,
-              { emptyDelete: true, rethrow: true },
-            );
-          }
-        }}
-      />
-    </>
+      <DropdownMenuSeparator />
+
+      <DropdownMenuGroup>
+        {hasThreads ? (
+          <>
+            <MenuAction
+              icon={Inbox}
+              label={t("sidebar.ungroup")}
+              onSelect={() => void orbitActions.archiveWorkspace(proj.host_id, ws.workspace_id, true)}
+            />
+            <MenuAction
+              icon={Archive}
+              label={t("sidebar.archiveAll")}
+              destructive
+              onSelect={() => {
+                onClose();
+                onRequestConfirm({
+                  kind: "archive_all",
+                  hostId: proj.host_id,
+                  workspaceId: ws.workspace_id,
+                  workspaceTitle: ws.title,
+                  threadCount: activeThreadCount,
+                  runningCount: runningThreadCount,
+                });
+              }}
+            />
+          </>
+        ) : (
+          <MenuAction
+            icon={Trash2}
+            label={t("common.delete")}
+            destructive
+            onSelect={() => {
+              onClose();
+              onRequestConfirm({
+                kind: "delete",
+                hostId: proj.host_id,
+                workspaceId: ws.workspace_id,
+                workspaceTitle: ws.title,
+              });
+            }}
+          />
+        )}
+      </DropdownMenuGroup>
+    </AnchoredMenu>
   );
 }

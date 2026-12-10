@@ -578,6 +578,26 @@ impl OrbitAppCore {
                 keep_agents_unclassified,
             }
         })?;
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            let now = chrono::Utc::now();
+            if let Some(ws) = h
+                .workspaces
+                .iter_mut()
+                .find(|w| w.workspace_id == workspace_id)
+                && ws.archived_at.is_none()
+            {
+                ws.archived_at = Some(now);
+            }
+            if !keep_agents_unclassified {
+                for ag in h.agents.values_mut() {
+                    if ag.workspace_id == workspace_id && ag.archived_at.is_none() {
+                        ag.archived_at = Some(now);
+                    }
+                }
+            }
+        }
         self.emit_fleet_and_host_changed(host_id);
         Ok(())
     }

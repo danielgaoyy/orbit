@@ -2998,8 +2998,7 @@ impl OrbitAppCore {
             return Err(ClientCoreError::Transport("Attachment is empty".into()));
         }
         let info = self
-            .runtime
-            .block_on(self.stage_attachment_on_host(host_id, filename, bytes))
+            .run_mobile_rpc(self.stage_attachment_on_host(host_id, filename, bytes))
             .map_err(ClientCoreError::Transport)?;
         Ok(StagedAttachmentView {
             path: info.path,
@@ -3391,7 +3390,7 @@ impl OrbitAppCore {
             // Reap orphaned pending side-question channels if an older remote daemon never replies.
             let host_for_timeout = req.host_id;
             let core_for_timeout = Arc::clone(&core);
-            tokio::spawn(async move {
+            core.runtime.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(135)).await;
                 if let Ok(mut guard) = core_for_timeout.hosts.write()
                     && let Some(h) = guard.get_mut(&host_for_timeout)
@@ -3448,9 +3447,7 @@ impl OrbitAppCore {
         F: Fn(SideQuestionStreamEvent) + Send + Sync + 'static,
     {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let request_id = self
-            .runtime
-            .block_on(self.ask_side_question_on_host(req, tx))?;
+        let request_id = self.run_mobile_rpc(self.ask_side_question_on_host(req, tx))?;
         self.runtime.spawn(async move {
             while let Some(ev) = rx.recv().await {
                 on_event(ev);
@@ -3508,7 +3505,7 @@ impl OrbitAppCore {
         &self,
         req: WarmSideSessionRequest,
     ) -> Result<WarmSideSessionResultView, String> {
-        self.runtime.block_on(self.warm_side_session_on_host(req))
+        self.run_mobile_rpc(self.warm_side_session_on_host(req))
     }
 
     /// Cancel an active `/btw` request on the remote/local host daemon in real time.
@@ -3542,8 +3539,7 @@ impl OrbitAppCore {
         host_id: &str,
         target_request_id: &str,
     ) -> Result<(), String> {
-        self.runtime
-            .block_on(self.cancel_side_question_on_host(host_id, target_request_id))
+        self.run_mobile_rpc(self.cancel_side_question_on_host(host_id, target_request_id))
     }
 
     /// Load the daemon-persisted `/btw` side thread snapshot (projected with native Markdown blocks).
@@ -3576,8 +3572,7 @@ impl OrbitAppCore {
         agent_id: Option<String>,
         cwd: String,
     ) -> Result<Option<SideQuestionThreadView>, String> {
-        self.runtime
-            .block_on(self.get_side_question_thread_on_host(host_id, agent_id, cwd))
+        self.run_mobile_rpc(self.get_side_question_thread_on_host(host_id, agent_id, cwd))
     }
 
     /// Reset the warm `/btw` side worker (re-fork fresh on next turn) and optionally clear persisted history.
@@ -3614,13 +3609,12 @@ impl OrbitAppCore {
         cwd: String,
         clear_history: bool,
     ) -> Result<(), String> {
-        self.runtime
-            .block_on(self.reset_side_question_thread_on_host(
-                host_id,
-                agent_id,
-                cwd,
-                clear_history,
-            ))
+        self.run_mobile_rpc(self.reset_side_question_thread_on_host(
+            host_id,
+            agent_id,
+            cwd,
+            clear_history,
+        ))
     }
 
     /// Promote a `/btw` side thread into a full read-write Orbit session (same directory or new git worktree).
@@ -3665,7 +3659,6 @@ impl OrbitAppCore {
         self: &Arc<Self>,
         req: PromoteSideQuestionRequest,
     ) -> Result<ForkAgentResultView, String> {
-        self.runtime
-            .block_on(self.promote_side_question_to_session_on_host(req))
+        self.run_mobile_rpc(self.promote_side_question_to_session_on_host(req))
     }
 }

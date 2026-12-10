@@ -1005,7 +1005,7 @@ impl OrbitAppCore {
             });
             affected_hosts.push(hid);
             let owned_url = relay_url.to_string();
-            tokio::spawn(async move {
+            self.runtime.spawn(async move {
                 let _ = session
                     .send_wire(WireMessage::ConfigureHostRelay {
                         request_id: Uuid::new_v4(),
@@ -1233,8 +1233,7 @@ impl OrbitAppCore {
         host_id: &str,
         target_version: Option<String>,
     ) -> Result<String, String> {
-        self.runtime
-            .block_on(self.upgrade_host_daemon_over_wire(host_id, target_version))
+        self.run_mobile_rpc(self.upgrade_host_daemon_over_wire(host_id, target_version))
     }
 
     /// Fetch the Personal Router ("分工师") status snapshot for a specific host.
@@ -1331,7 +1330,7 @@ impl OrbitAppCore {
                 let mut tasks = Vec::with_capacity(host_entries.len());
                 for (hid, name, custom_alias, is_local, online) in host_entries {
                     let c = Arc::clone(&core);
-                    tasks.push(tokio::spawn(async move {
+                    tasks.push(core.runtime.spawn(async move {
                         if !online {
                             return fallback_cap(hid, name, is_local, false, 0, "主机未连接");
                         }
@@ -1688,7 +1687,7 @@ impl OrbitAppCore {
         )
         .ok_or(CloudSyncError::MissingClientId)?;
         let client = self.cloud_client();
-        let started = self.runtime.block_on(client.start_device_flow(&cid))?;
+        let started = self.run_mobile_rpc(client.start_device_flow(&cid))?;
         Ok(started)
     }
 
@@ -1706,9 +1705,7 @@ impl OrbitAppCore {
         )
         .ok_or(CloudSyncError::MissingClientId)?;
         let client = self.cloud_client();
-        let outcome = self
-            .runtime
-            .block_on(client.poll_device_flow_once(&cid, device_code))?;
+        let outcome = self.run_mobile_rpc(client.poll_device_flow_once(&cid, device_code))?;
 
         match outcome {
             DevicePollOutcome::Pending => Ok(CloudSyncDevicePollView {
@@ -1761,7 +1758,7 @@ impl OrbitAppCore {
     ) -> Result<CloudSyncStatusView, ClientCoreError> {
         let client = self.cloud_client();
         let existing_cfg = load_sync_config_from_store(&self.store);
-        let (user, remote_gist, remote_auto_key) = self.runtime.block_on(async {
+        let (user, remote_gist, remote_auto_key) = self.run_mobile_rpc(async {
             let user = client.verify_token(token).await?;
             let (gist, auto_key) = client
                 .fetch_vault_and_auto_key(
@@ -1824,7 +1821,7 @@ impl OrbitAppCore {
                         .derived_key()
                         .unwrap_or_else(orbit_crypto::generate_random_vault_key);
                     let existing_kid = cfg.key_gist_id.clone();
-                    let kid = self.runtime.block_on(client.save_auto_unlock_key_gist(
+                    let kid = self.run_mobile_rpc(client.save_auto_unlock_key_gist(
                         token,
                         existing_kid.as_deref(),
                         &key,
@@ -1893,7 +1890,7 @@ impl OrbitAppCore {
         let token = payload.github_access_token.trim().to_string();
         let client = self.cloud_client();
         let existing_cfg = load_sync_config_from_store(&self.store);
-        let (user, remote_gist, remote_auto_key) = self.runtime.block_on(async {
+        let (user, remote_gist, remote_auto_key) = self.run_mobile_rpc(async {
             let user = client.verify_token(&token).await?;
             let (gist, auto_key) = client
                 .fetch_vault_and_auto_key(
@@ -1991,8 +1988,7 @@ impl OrbitAppCore {
     ) -> Result<CloudSyncStatusView, ClientCoreError> {
         let core = Arc::clone(self);
         let pass = passphrase.to_string();
-        self.runtime
-            .block_on(core.cloud_sync_enable_manual_passphrase_async(&pass))
+        self.run_mobile_rpc(core.cloud_sync_enable_manual_passphrase_async(&pass))
             .map_err(Into::into)
     }
 
@@ -2246,8 +2242,7 @@ impl OrbitAppCore {
             .into());
         }
         let core = Arc::clone(self);
-        self.runtime
-            .block_on(core.cloud_sync_disable_manual_passphrase_async())
+        self.run_mobile_rpc(core.cloud_sync_disable_manual_passphrase_async())
             .map_err(Into::into)
     }
 
@@ -2390,16 +2385,14 @@ impl OrbitAppCore {
     ) -> Result<CloudSyncResultView, ClientCoreError> {
         let core = Arc::clone(self);
         let pass = passphrase.to_string();
-        self.runtime
-            .block_on(core.cloud_sync_unlock_async(&pass))
+        self.run_mobile_rpc(core.cloud_sync_unlock_async(&pass))
             .map_err(Into::into)
     }
 
     /// Run a full bidirectional pull -> LWW merge -> push Cloud Sync cycle now.
     pub fn cloud_sync_now(self: &Arc<Self>) -> Result<CloudSyncResultView, ClientCoreError> {
         let core = Arc::clone(self);
-        self.runtime
-            .block_on(core.cloud_sync_now_async())
+        self.run_mobile_rpc(core.cloud_sync_now_async())
             .map_err(Into::into)
     }
 
@@ -3257,7 +3250,7 @@ impl OrbitAppCore {
             let rev = outcome.merged.revision;
             for session in online_sessions {
                 let fp_clone = vault_fp.clone();
-                tokio::spawn(async move {
+                self.runtime.spawn(async move {
                     let _ = session
                         .send_wire(WireMessage::NotifyFleetVaultChanged {
                             request_id: Uuid::new_v4(),
@@ -3361,13 +3354,16 @@ impl OrbitAppCore {
     }
 
     pub(super) fn spawn_cloud_sync_etag_poller(self: &Arc<Self>) {
-        let core = Arc::clone(self);
+        let weak_core = Arc::downgrade(self);
         self.runtime.spawn(async move {
             let mut interval =
                 tokio::time::interval(Duration::from_secs(CLOUD_SYNC_ETAG_POLL_INTERVAL_SECS));
             interval.tick().await;
             loop {
                 interval.tick().await;
+                let Some(core) = weak_core.upgrade() else {
+                    break;
+                };
                 if unix_ms_now() < core.cloud_sync_backoff_until_ms.load(Ordering::SeqCst) {
                     continue;
                 }

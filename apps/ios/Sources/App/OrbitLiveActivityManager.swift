@@ -84,7 +84,7 @@ public final class OrbitLiveActivityManager: ObservableObject {
             let delaySeconds = max(0, Self.minimumUpdateInterval - elapsed)
             trailingPresentationTask = Task { [weak self] in
                 do {
-                    try await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+                    try await Task.sleep(nanoseconds: OrbitNumericSafety.clampedNanoseconds(fromSeconds: delaySeconds))
                 } catch {
                     return
                 }

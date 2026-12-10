@@ -1930,7 +1930,16 @@ public enum OrbitStorageProtection {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try storageDir.setResourceValues(values)
-        return storageDir.appendingPathComponent(fileName, isDirectory: false)
+        let targetURL = storageDir.appendingPathComponent(fileName, isDirectory: false)
+        #if os(iOS)
+        for path in [targetURL.path, "\(targetURL.path)-wal", "\(targetURL.path)-shm"] where fm.fileExists(atPath: path) {
+            try? fm.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: path
+            )
+        }
+        #endif
+        return targetURL
     }
 }
 
@@ -5888,5 +5897,64 @@ public enum OrbitStageActivityWaveLogic {
             seen.insert(timer.id)
         }
         return seen.count
+    }
+}
+
+// MARK: - Crash-Safe Numeric Conversions (No SIGTRAP on NaN / Inf / Overflow)
+
+public enum OrbitNumericSafety {
+    private static let maxClampedMsDouble = Double(Int64.max / 2)
+    private static let maxClampedUInt64MsDouble = Double(UInt64.max / 2)
+    private static let maxInt64SecondsForMs: UInt64 = UInt64(Int64.max / 1000)
+
+    /// Safely converts floating-point seconds (e.g. LLM tool JSON or `Date.timeIntervalSince`)
+    /// into clamped `Int64` milliseconds without trapping on `NaN`, `±Inf`, or out-of-range doubles.
+    public static func clampedInt64Milliseconds(fromSeconds seconds: Double) -> Int64 {
+        guard !seconds.isNaN else { return 0 }
+        if seconds.isInfinite {
+            return seconds > 0 ? (Int64.max / 2) : -(Int64.max / 2)
+        }
+        let scaled = (seconds * 1000.0).rounded()
+        guard !scaled.isNaN else { return 0 }
+        if scaled.isInfinite {
+            return scaled > 0 ? (Int64.max / 2) : -(Int64.max / 2)
+        }
+        if scaled >= maxClampedMsDouble { return Int64.max / 2 }
+        if scaled <= -maxClampedMsDouble { return -(Int64.max / 2) }
+        return Int64(scaled)
+    }
+
+    /// Safely converts non-negative `UInt64` seconds into `Int64` milliseconds without integer multiplication overflow.
+    public static func clampedInt64Milliseconds(fromUInt64Seconds seconds: UInt64) -> Int64 {
+        let clamped = min(seconds, maxInt64SecondsForMs)
+        return Int64(clamped) * 1000
+    }
+
+    /// Safely converts a `TimeInterval` (e.g. `Date().timeIntervalSince1970`) into non-negative `UInt64` milliseconds.
+    public static func clampedUInt64Milliseconds(fromTimeInterval interval: TimeInterval) -> UInt64 {
+        guard !interval.isNaN, interval > 0 else { return 0 }
+        if interval.isInfinite { return UInt64.max / 2 }
+        let scaled = interval * 1000.0
+        guard !scaled.isNaN, scaled > 0 else { return 0 }
+        if scaled.isInfinite || scaled >= maxClampedUInt64MsDouble { return UInt64.max / 2 }
+        return UInt64(scaled)
+    }
+
+    /// Safely converts a delay in seconds into `UInt64` nanoseconds for `Task.sleep(nanoseconds:)`.
+    public static func clampedNanoseconds(fromSeconds seconds: TimeInterval, maxSeconds: TimeInterval = 3600) -> UInt64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        let bounded = min(seconds, maxSeconds)
+        return UInt64((bounded * 1_000_000_000.0).rounded())
+    }
+
+    /// Saturating `UInt32` addition that never traps on overflow.
+    public static func saturatingAdd(_ lhs: UInt32, _ rhs: UInt32) -> UInt32 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? UInt32.max : sum
+    }
+
+    /// Returns a finite, non-negative `CGFloat` width/height, collapsing `NaN`, `±Inf`, or negatives to `0`.
+    public static func finiteNonNegative(_ value: Double) -> Double {
+        value.isFinite && value > 0 ? value : 0
     }
 }

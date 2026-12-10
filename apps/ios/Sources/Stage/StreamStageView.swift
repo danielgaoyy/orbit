@@ -66,7 +66,58 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         }
     }
 
+    private final class PanGestureProxy: NSObject {
+        weak var owner: StageScrollAnchorController?
+        weak var gesture: UIPanGestureRecognizer?
+
+        init(owner: StageScrollAnchorController, gesture: UIPanGestureRecognizer) {
+            self.owner = owner
+            self.gesture = gesture
+            super.init()
+        }
+
+        func detach() {
+            let targetGesture = gesture
+            gesture = nil
+            owner = nil
+            guard let targetGesture else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    targetGesture.removeTarget(self, action: #selector(handlePan(_:)))
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        targetGesture.removeTarget(self, action: #selector(PanGestureProxy.handlePan(_:)))
+                    }
+                }
+            }
+        }
+
+        @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let owner else {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        recognizer.removeTarget(self, action: #selector(handlePan(_:)))
+                    }
+                }
+                return
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    owner.panStateChanged(recognizer)
+                }
+            } else {
+                Task { @MainActor [weak owner, weak recognizer] in
+                    guard let owner, let recognizer else { return }
+                    owner.panStateChanged(recognizer)
+                }
+            }
+        }
+    }
+
     weak var scrollView: UIScrollView?
+    private var panGestureProxy: PanGestureProxy?
     private var contentOffsetObservation: NSKeyValueObservation?
     private var contentSizeObservation: NSKeyValueObservation?
     private var rowViews: [String: RowReference] = [:]
@@ -136,6 +187,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     var onScrolledFromTopChanged: ((Bool) -> Void)?
 
     deinit {
+        panGestureProxy?.detach()
         contentOffsetObservation?.invalidate()
         contentSizeObservation?.invalidate()
         prependDisplayLink?.invalidate()
@@ -148,7 +200,9 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         detach()
         self.scrollView = scrollView
         lastObservedOffsetY = scrollView.contentOffset.y
-        scrollView.panGestureRecognizer.addTarget(self, action: #selector(panStateChanged(_:)))
+        let panProxy = PanGestureProxy(owner: self, gesture: scrollView.panGestureRecognizer)
+        scrollView.panGestureRecognizer.addTarget(panProxy, action: #selector(PanGestureProxy.handlePan(_:)))
+        self.panGestureProxy = panProxy
 
         contentOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
             if Thread.isMainThread {
@@ -177,7 +231,8 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
 
     func detach(ifMatching target: UIScrollView? = nil) {
         if let target, scrollView !== target { return }
-        scrollView?.panGestureRecognizer.removeTarget(self, action: #selector(panStateChanged(_:)))
+        panGestureProxy?.detach()
+        panGestureProxy = nil
         contentOffsetObservation?.invalidate()
         contentOffsetObservation = nil
         contentSizeObservation?.invalidate()
@@ -560,7 +615,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         guard bottomFollowTask == nil else { return }
         let sinceInteraction = ProcessInfo.processInfo.systemUptime - lastScrollInteractionTime
         let delay = animated ? 0.064 : max(0.064, 0.25 - sinceInteraction)
-        let delayNanoseconds: UInt64 = initial ? 16_000_000 : UInt64(delay * 1_000_000_000)
+        let delayNanoseconds: UInt64 = initial ? 16_000_000 : OrbitNumericSafety.clampedNanoseconds(fromSeconds: delay)
         bottomFollowTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(nanoseconds: delayNanoseconds) } catch { return }
             guard let self else { return }
@@ -599,7 +654,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         }
     }
 
-    @objc private func panStateChanged(_ recognizer: UIPanGestureRecognizer) {
+    private func panStateChanged(_ recognizer: UIPanGestureRecognizer) {
         if deferredPrefetchPending,
            recognizer.state == .ended || recognizer.state == .cancelled || recognizer.state == .failed {
             scheduleDeferredPrefetchFlush()
@@ -800,7 +855,9 @@ private final class StageRowPositionMarkerPool {
     }
 
     func dequeue() -> StageRowPositionMarker.Marker {
-        if let reused = pool.popLast() {
+        while let reused = pool.popLast() {
+            // Never reuse a marker still attached to an outgoing PlatformViewHost or window.
+            guard reused.superview == nil, reused.window == nil else { continue }
             return reused
         }
         let view = StageRowPositionMarker.Marker()
@@ -814,8 +871,16 @@ private final class StageRowPositionMarkerPool {
         view.rowId = ""
         view.controller = nil
         view.isRegisteredMounted = false
-        guard pool.count < Self.maxPoolSize else { return }
-        pool.append(view)
+        // Defer returning the marker to the pool past the current SwiftUI teardown transaction.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard view.superview == nil, view.window == nil else { return }
+                guard self.pool.count < Self.maxPoolSize else { return }
+                guard !self.pool.contains(where: { $0 === view }) else { return }
+                self.pool.append(view)
+            }
+        }
     }
 }
 

@@ -5356,7 +5356,7 @@ fn coalescing_subscriber_collapses_fleet_and_host_bursts() {
     }
     let sub = CoalescingSubscriber::new(
         Arc::new(VecSub(Arc::clone(&received))),
-        core.runtime.handle().clone(),
+        core.runtime.clone(),
         Duration::from_millis(20),
         false,
     );
@@ -10953,7 +10953,7 @@ fn client_preview_tunnel_open_timeout_and_listener_close_send_remote_close() {
                 local_port: 54321,
                 local_url: "http://127.0.0.1:54321".to_string(),
                 session: session_handle.clone(),
-                runtime: core.runtime.handle().clone(),
+                runtime: core.runtime.clone(),
                 connections,
                 task: accept_handle.clone(),
             },
@@ -25322,4 +25322,63 @@ fn fleet_sidebar_and_git_review_caches_hit_and_invalidate_cleanly() {
     let gr3 = core.git_review_for_mode(host_id, "/repo", None, false);
     assert_eq!(gr3.diff_revision, 2);
     assert_eq!(gr3.diff_files[0].path, "b.rs");
+}
+
+#[test]
+fn file_backed_app_core_drops_cleanly_without_arc_cycle_or_tokio_drop_panic() {
+    let db_path = std::env::temp_dir().join(format!(
+        "orbit-app-core-drop-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let weak = {
+        let core = OrbitAppCore::open_with_master_key(&db_path, Some([0x42; 32]))
+            .expect("open file-backed core");
+        let w = Arc::downgrade(&core);
+        // Drop the final strong Arc from inside an async Tokio worker context to verify
+        // OwnedRuntime never panics with "Cannot drop a runtime in a context where blocking is not allowed".
+        let outer_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("outer rt");
+        outer_rt.block_on(async move {
+            drop(core);
+        });
+        w
+    };
+    // Background ETag poller and draft coalescer hold Weak<OrbitAppCore>, so dropping the owner releases the core.
+    assert!(
+        weak.upgrade().is_none(),
+        "OrbitAppCore leaked via strong Arc cycle in background task"
+    );
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+#[test]
+fn open_with_master_key_and_mobile_rpc_succeed_on_512k_ios_stack() {
+    let db_path = std::env::temp_dir().join(format!(
+        "orbit-app-core-512k-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let db_for_thread = db_path.clone();
+    std::thread::Builder::new()
+        .name("ios-512k-sim".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let core = OrbitAppCore::open_with_master_key(&db_for_thread, Some([0x24; 32]))
+                .expect("open on 512k stack");
+            let val = core.run_mobile_rpc(async { 42u32 });
+            assert_eq!(val, 42);
+            // Also verify re-entrant invocation from inside Tokio runtime.
+            let nested = core.run_mobile_rpc(async { core.run_mobile_rpc(async { 99u32 }) });
+            assert_eq!(nested, 99);
+            drop(core);
+        })
+        .expect("spawn 512k thread")
+        .join()
+        .expect("512k thread panicked");
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }

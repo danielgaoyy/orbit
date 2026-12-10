@@ -107,7 +107,18 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 
 /// Number of dedicated read-only WAL connections kept open for file-backed SQLite stores.
+/// Mobile targets use a smaller pool and page-cache ceiling to stay well clear of iOS/Android
+/// Jetsam/OOM limits while preserving concurrent WAL reads.
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(crate) const READ_POOL_SIZE: usize = 2;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 pub(crate) const READ_POOL_SIZE: usize = 4;
+
+/// Per-connection SQLite page cache ceiling in KiB (`PRAGMA cache_size = -N`).
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(crate) const SQLITE_CACHE_SIZE_KIB: i64 = 4_000;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+pub(crate) const SQLITE_CACHE_SIZE_KIB: i64 = 16_000;
 
 /// Bounded pool of read-only SQLite WAL connections (`PRAGMA query_only = ON`) allowing
 /// concurrent readers without contending with the primary write mutex or each other.
@@ -119,17 +130,18 @@ pub(crate) struct ReadPool {
 impl ReadPool {
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
         let mut conns = Vec::with_capacity(READ_POOL_SIZE);
+        let pragma_sql = format!(
+            "PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -{SQLITE_CACHE_SIZE_KIB};"
+        );
         for _ in 0..READ_POOL_SIZE {
             let conn = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             conn.busy_timeout(Duration::from_millis(5000))?;
-            conn.execute_batch(
-                "PRAGMA query_only = ON;
-                 PRAGMA temp_store = MEMORY;
-                 PRAGMA cache_size = -16000;",
-            )?;
+            conn.execute_batch(&pragma_sql)?;
             conns.push(conn);
         }
         Ok(Self {

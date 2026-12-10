@@ -525,6 +525,26 @@ impl SidebarViewCache {
     }
 }
 
+/// Minimum stack size (2 MiB) used for Tokio workers, mobile core bootstrap, and blocking
+/// mobile RPC polling so deep SQLite/TLS/async stacks never overflow iOS/Android 512 KB threads.
+const MOBILE_MIN_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Owns the backing multi-thread Tokio runtime and shuts it down cleanly without panicking
+/// even when the final `Arc<OrbitAppCore>` reference drops on a Tokio worker thread.
+struct OwnedRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for OwnedRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(Duration::from_millis(250));
+            }
+        }
+    }
+}
+
 /// Thread-safe, self-contained Rust Application Core with its own background Tokio runtime.
 pub struct OrbitAppCore {
     store: Arc<OrbitStore>,
@@ -564,9 +584,11 @@ pub struct OrbitAppCore {
     ui_prefs: Arc<RwLock<orbit_protocol::ClientUiPrefsState>>,
     client_instance_id: String,
     draft_coalescer: Arc<ComposerDraftCoalescer>,
+    /// Handle to the owned Tokio runtime (cheaply cloneable, safe to use from any thread).
+    runtime: tokio::runtime::Handle,
     /// MUST remain the LAST field so all channel senders (especially `replica_writer`) drop
-    /// before `tokio::runtime::Runtime::drop` waits for blocking workers to terminate.
-    runtime: tokio::runtime::Runtime,
+    /// before the owned Tokio runtime shuts down its blocking workers.
+    _runtime_guard: OwnedRuntime,
 }
 
 const CONNECT_QUOTA_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
@@ -674,16 +696,39 @@ impl OrbitAppCore {
         auto_discover_local_daemon: bool,
         master_key: Option<[u8; 32]>,
     ) -> Result<Arc<Self>, ClientCoreError> {
-        let store = Arc::new(OrbitStore::open_with_master_key(local_db_path, master_key)?);
-        if let Ok(purged) = store.purge_legacy_client_timeline_events()
-            && purged > 0
+        let path_buf = local_db_path.as_ref().to_path_buf();
+        let open_inner = move || {
+            let store = Arc::new(OrbitStore::open_with_master_key(&path_buf, master_key)?);
+            if let Ok(purged) = store.purge_legacy_client_timeline_events()
+                && purged > 0
+            {
+                tracing::info!(
+                    purged_rows = purged,
+                    "Purged legacy daemon timeline_events rows from client replica database"
+                );
+            }
+            Self::from_store(store, auto_discover_local_daemon, false)
+        };
+        #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
         {
-            tracing::info!(
-                purged_rows = purged,
-                "Purged legacy daemon timeline_events rows from client replica database"
-            );
+            std::thread::Builder::new()
+                .name("orbit-core-open".to_string())
+                .stack_size(MOBILE_MIN_STACK_BYTES)
+                .spawn(open_inner)
+                .map_err(|e| {
+                    ClientCoreError::Handshake(format!("core bootstrap thread spawn failed: {e}"))
+                })?
+                .join()
+                .map_err(|_| {
+                    ClientCoreError::Handshake(
+                        "core bootstrap thread terminated unexpectedly".into(),
+                    )
+                })?
         }
-        Self::from_store(store, auto_discover_local_daemon, false)
+        #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+        {
+            open_inner()
+        }
     }
 
     pub fn open_in_memory() -> Result<Arc<Self>, ClientCoreError> {
@@ -702,11 +747,13 @@ impl OrbitAppCore {
         auto_discover_local_daemon: bool,
         is_ephemeral_memory: bool,
     ) -> Result<Arc<Self>, ClientCoreError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime_owned = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .thread_stack_size(MOBILE_MIN_STACK_BYTES)
             .enable_all()
             .build()
             .map_err(|e| ClientCoreError::Handshake(format!("tokio init failed: {e}")))?;
+        let runtime = runtime_owned.handle().clone();
 
         let mut initial_prefs: HashMap<(String, String), ClientThreadPref> = HashMap::new();
         let mut max_pin_order = unix_ms_now();
@@ -902,10 +949,11 @@ impl OrbitAppCore {
             .as_ref()
             .and_then(|v| parse_session_mode_str(&v.value).map(|m| (m, v.updated_at_ms)));
 
-        let replica_writer = ReplicaWriter::new(Arc::clone(&store), &runtime);
+        let replica_writer = ReplicaWriter::new(Arc::clone(&store), &runtime_owned);
 
         let core = Arc::new(Self {
             runtime,
+            _runtime_guard: OwnedRuntime(Some(runtime_owned)),
             store,
             replica_writer,
             is_ephemeral_memory,
@@ -970,19 +1018,23 @@ impl OrbitAppCore {
                         }
                         (due, earliest)
                     };
-                    let Some(core_strong) = weak_core.upgrade() else {
+                    if weak_core.strong_count() == 0 {
                         break;
-                    };
-                    for (host_id, item) in due_batch {
-                        core_strong.flush_composer_draft_wire(
-                            &host_id,
-                            &item.scope_key,
-                            item.text,
-                            item.config,
-                            item.updated_at_ms,
-                        );
                     }
-                    drop(core_strong);
+                    if !due_batch.is_empty() {
+                        let Some(core_strong) = weak_core.upgrade() else {
+                            break;
+                        };
+                        for (host_id, item) in due_batch {
+                            core_strong.flush_composer_draft_wire(
+                                &host_id,
+                                &item.scope_key,
+                                item.text,
+                                item.config,
+                                item.updated_at_ms,
+                            );
+                        }
+                    }
                     match next_due {
                         Some(deadline) => {
                             let wait =
@@ -1088,7 +1140,7 @@ impl OrbitAppCore {
         } else {
             Arc::new(CoalescingSubscriber::new(
                 sub,
-                self.runtime.handle().clone(),
+                self.runtime.clone(),
                 Duration::from_millis(options.min_interval_ms),
                 options.include_terminal_raw_bytes,
             ))
@@ -1112,7 +1164,7 @@ impl OrbitAppCore {
         } else {
             Arc::new(CoalescingSubscriber::new(
                 sub,
-                self.runtime.handle().clone(),
+                self.runtime.clone(),
                 Duration::from_millis(options.min_interval_ms),
                 options.include_terminal_raw_bytes,
             ))
@@ -2864,22 +2916,48 @@ impl OrbitAppCore {
     }
 
     /// Drive a mobile bridge RPC on the application's Tokio runtime safely even if invoked
-    /// re-entrantly from a Tokio worker thread (e.g. inside `CoreEventSubscriber::on_notification`).
+    /// re-entrantly from a Tokio worker thread (e.g. inside `CoreEventSubscriber::on_notification`)
+    /// or from a 512 KB iOS/Android/HarmonyOS secondary thread.
     pub fn run_mobile_rpc<F>(&self, rpc: F) -> F::Output
     where
         F: std::future::Future + Send,
         F::Output: Send,
     {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(|| self.runtime.block_on(rpc))
-                    .join()
-                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-            })
-        } else {
-            self.runtime.block_on(rpc)
+        let on_tokio = tokio::runtime::Handle::try_current().is_ok();
+        let needs_large_stack = cfg!(any(
+            target_os = "ios",
+            target_os = "android",
+            target_env = "ohos"
+        ));
+        if on_tokio || needs_large_stack {
+            let rpc_slot = Mutex::new(Some(rpc));
+            let rpc_ref = &rpc_slot;
+            let spawned = std::thread::scope(|scope| {
+                match std::thread::Builder::new()
+                    .name("orbit-mobile-rpc".to_string())
+                    .stack_size(MOBILE_MIN_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        let fut = rpc_ref.lock().unwrap_or_else(|p| p.into_inner()).take();
+                        fut.map(|f| self.runtime.block_on(f))
+                    }) {
+                    Ok(handle) => handle
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to spawn orbit-mobile-rpc thread");
+                        None
+                    }
+                }
+            });
+            if let Some(res) = spawned {
+                return res;
+            }
+            let Some(fut) = rpc_slot.into_inner().unwrap_or_else(|p| p.into_inner()) else {
+                unreachable!("mobile RPC future missing after failed thread spawn");
+            };
+            return self.runtime.block_on(fut);
         }
+        self.runtime.block_on(rpc)
     }
 
     pub async fn get_session_usage(

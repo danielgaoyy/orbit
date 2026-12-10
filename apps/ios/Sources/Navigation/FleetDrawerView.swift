@@ -712,12 +712,55 @@ struct FleetDrawerView: View, Equatable {
     // MARK: - Main Scrollable List (Zero Hairlines, Unified Canvas)
 
     private var drawerContentList: some View {
-        let rows = sidebarState.rows
+        Group {
+            if chrome.state.hostCount == 0 {
+                ScrollView {
+                    unpairedDrawerContent
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 6)
+                        .padding(.bottom, 4)
+                        .padding(.horizontal, DrawerLayout.rowOuterInset)
+                }
+                .scrollContentBackground(.hidden)
+                .background(Color.clear)
+                .orbitSoftScrollEdgeEffect()
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    await refreshFleetFromDrawer()
+                }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    unpairedTopHeader
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    drawerFooterBar
+                }
+            } else {
+                pairedDrawerList
+            }
+        }
+    }
+
+    private func isRenderableRow(_ row: OrbitSidebarDisplayRow) -> Bool {
+        switch row.kind {
+        case .attentionRow, .sessionRow, .emptyProjectBanner, .organizingProgress,
+             .showMoreLess, .searchGlobalButton, .searchEmptyState, .searchProjectRow:
+            return true
+        case .sectionHeader:
+            return row.section != .projects && row.section != .search
+        case let .projectHeader(projectId, _, _, _), let .inboxHeader(projectId, _, _):
+            return sidebarState.projectsById[projectId] != nil
+        case let .workspaceHeader(projectId, workspaceId, _), let .emptyWorkspacePlaceholder(projectId, workspaceId):
+            guard sidebarState.projectsById[projectId] != nil else { return false }
+            let key = OrbitSidebarProjectionBuilder.workspaceKey(projectId: projectId, workspaceId: workspaceId)
+            return sidebarState.workspacesByKey[key] != nil
+        }
+    }
+
+    private var pairedDrawerList: some View {
+        let rows = sidebarState.rows.filter(isRenderableRow)
         let showingSearch = isShowingSearchResults
         return List {
-            if chrome.state.hostCount == 0 {
-                unpairedDrawerContent
-            } else if showingSearch {
+            if showingSearch {
                 ForEach(rows) { row in
                     displayRow(row, hasAttention: false)
                 }
@@ -751,11 +794,7 @@ struct FleetDrawerView: View, Equatable {
             await refreshFleetFromDrawer()
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if chrome.state.hostCount != 0 {
-                drawerTopBar
-            } else {
-                unpairedTopHeader
-            }
+            drawerTopBar
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             drawerFooterBar
@@ -3194,17 +3233,22 @@ private struct OrbitChromePressButtonStyle: ButtonStyle {
 private struct OrbitProjectTitleHostLayout: Layout {
     var spacing: CGFloat = 6
 
+    private static func safeExtent(_ value: CGFloat) -> CGFloat {
+        value.isFinite && value > 0 ? value : 0
+    }
+
     private func computeWidths(maxWidth: CGFloat?, subviews: Subviews) -> [CGFloat] {
         guard !subviews.isEmpty else { return [] }
         if subviews.count == 1 {
             if let maxWidth, maxWidth.isFinite {
+                guard maxWidth > 0 else { return [0] }
                 let measured = subviews[0].sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
-                return [min(maxWidth, measured.width)]
+                return [min(maxWidth, Self.safeExtent(measured.width))]
             }
-            return [subviews[0].sizeThatFits(.unspecified).width]
+            return [Self.safeExtent(subviews[0].sizeThatFits(.unspecified).width)]
         }
 
-        let ideals = subviews.map { $0.sizeThatFits(.unspecified).width }
+        let ideals = subviews.map { Self.safeExtent($0.sizeThatFits(.unspecified).width) }
         let totalSpacing = spacing * CGFloat(subviews.count - 1)
         let totalIdeal = ideals.reduce(0, +) + totalSpacing
         guard let maxWidth, maxWidth.isFinite else {
@@ -3235,7 +3279,7 @@ private struct OrbitProjectTitleHostLayout: Layout {
         }
 
         var remaining = max(0, budget - primaryWidth)
-        var widths: [CGFloat] = [primaryWidth]
+        var widths: [CGFloat] = [Self.safeExtent(primaryWidth)]
         if badgeIdealSum <= 0 {
             widths.append(contentsOf: Array(repeating: 0, count: badgeCount))
         } else {
@@ -3245,9 +3289,10 @@ private struct OrbitProjectTitleHostLayout: Layout {
                 if idx == badgeCount - 1 {
                     share = min(ideal, remaining)
                 } else {
-                    share = min(ideal, floor(remaining * (ideal / max(badgeIdealSum, 1))))
+                    let ratio = ideal / max(badgeIdealSum, 1)
+                    share = min(ideal, floor(remaining * (ratio.isFinite ? ratio : 0)))
                 }
-                let allocated = max(0, share)
+                let allocated = Self.safeExtent(share)
                 widths.append(allocated)
                 remaining = max(0, remaining - allocated)
             }
@@ -3263,30 +3308,31 @@ private struct OrbitProjectTitleHostLayout: Layout {
         for (idx, subview) in subviews.enumerated() {
             let size = subview.sizeThatFits(ProposedViewSize(width: widths[idx], height: proposal.height))
             if idx > 0 { totalWidth += spacing }
-            totalWidth += min(widths[idx], size.width)
-            maxHeight = max(maxHeight, size.height)
+            totalWidth += min(widths[idx], Self.safeExtent(size.width))
+            maxHeight = max(maxHeight, Self.safeExtent(size.height))
         }
         let clampedWidth: CGFloat
         if let maxWidth = proposal.width, maxWidth.isFinite {
-            clampedWidth = min(maxWidth, totalWidth)
+            clampedWidth = min(Self.safeExtent(maxWidth), totalWidth)
         } else {
             clampedWidth = totalWidth
         }
-        return CGSize(width: clampedWidth, height: maxHeight)
+        return CGSize(width: Self.safeExtent(clampedWidth), height: Self.safeExtent(maxHeight))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard !subviews.isEmpty else { return }
+        guard !subviews.isEmpty, bounds.width.isFinite, bounds.height.isFinite else { return }
         let widths = computeWidths(maxWidth: bounds.width, subviews: subviews)
         var x = bounds.minX
         for (idx, subview) in subviews.enumerated() {
-            let targetWidth = max(0, min(widths[idx], bounds.maxX - x))
+            let targetWidth = Self.safeExtent(min(widths[idx], bounds.maxX - x))
             let measured = subview.sizeThatFits(ProposedViewSize(width: targetWidth, height: bounds.height))
-            let placedWidth = min(targetWidth, measured.width)
+            let placedWidth = min(targetWidth, Self.safeExtent(measured.width))
+            let placedHeight = Self.safeExtent(measured.height)
             subview.place(
                 at: CGPoint(x: x, y: bounds.midY),
                 anchor: .leading,
-                proposal: ProposedViewSize(width: placedWidth, height: measured.height)
+                proposal: ProposedViewSize(width: placedWidth, height: placedHeight)
             )
             x += placedWidth + spacing
         }

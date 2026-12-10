@@ -3109,6 +3109,35 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         )
         try checkEqual(timerCount, 1)
     }
+
+    func testNumericSafetyClampsNonFiniteAndOverflowWithoutTrapping() throws {
+        try checkEqual(OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: .nan), 0)
+        try checkEqual(OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: .infinity), Int64.max / 2)
+        try checkEqual(OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: -.infinity), -(Int64.max / 2))
+        try checkEqual(OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: 1.5), 1_500)
+        try checkEqual(OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: 1e30), Int64.max / 2)
+
+        try checkEqual(OrbitNumericSafety.clampedInt64Milliseconds(fromUInt64Seconds: UInt64.max), (Int64.max / 1000) * 1000)
+        try checkEqual(OrbitNumericSafety.clampedInt64Milliseconds(fromUInt64Seconds: 42), 42_000)
+
+        try checkEqual(OrbitNumericSafety.clampedUInt64Milliseconds(fromTimeInterval: -10.0), 0)
+        try checkEqual(OrbitNumericSafety.clampedUInt64Milliseconds(fromTimeInterval: .nan), 0)
+        try checkEqual(OrbitNumericSafety.clampedUInt64Milliseconds(fromTimeInterval: .infinity), UInt64.max / 2)
+        try checkEqual(OrbitNumericSafety.clampedUInt64Milliseconds(fromTimeInterval: 12.5), 12_500)
+
+        try checkEqual(OrbitNumericSafety.clampedNanoseconds(fromSeconds: -1.0), 0)
+        try checkEqual(OrbitNumericSafety.clampedNanoseconds(fromSeconds: .nan), 0)
+        try checkEqual(OrbitNumericSafety.clampedNanoseconds(fromSeconds: 0.25), 250_000_000)
+        try checkEqual(OrbitNumericSafety.clampedNanoseconds(fromSeconds: 99_999.0, maxSeconds: 10.0), 10_000_000_000)
+
+        try checkEqual(OrbitNumericSafety.saturatingAdd(UInt32.max, 1), UInt32.max)
+        try checkEqual(OrbitNumericSafety.saturatingAdd(12, 30), 42)
+
+        try checkEqual(OrbitNumericSafety.finiteNonNegative(.nan), 0)
+        try checkEqual(OrbitNumericSafety.finiteNonNegative(.infinity), 0)
+        try checkEqual(OrbitNumericSafety.finiteNonNegative(-5), 0)
+        try checkEqual(OrbitNumericSafety.finiteNonNegative(24.5), 24.5)
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -3209,6 +3238,7 @@ enum OrbitLogicCliMain {
             ("testScrollScrubDetectionVelocityAndPrefetchDeferral", suite.testScrollScrubDetectionVelocityAndPrefetchDeferral),
             ("testStageActivityWaveSummarizationMatchesDesktop", suite.testStageActivityWaveSummarizationMatchesDesktop),
             ("testStageActivityWaveTimerMergingAndSubagentDeduplication", suite.testStageActivityWaveTimerMergingAndSubagentDeduplication),
+            ("testNumericSafetyClampsNonFiniteAndOverflowWithoutTrapping", suite.testNumericSafetyClampsNonFiniteAndOverflowWithoutTrapping),
         ]
 
         var passed = 0

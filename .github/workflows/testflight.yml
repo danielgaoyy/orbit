@@ -70,7 +70,9 @@ jobs:
         run: |
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
           ./apps/ios/scripts/build-rust-xcframework.sh --device-only
+          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: dev\.orbit\.app\.live-activity$/PRODUCT_BUNDLE_IDENTIFIER: ${TARGET_BUNDLE_ID}.live-activity/g" apps/ios/project.yml
           sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: dev\.orbit\.app$/PRODUCT_BUNDLE_IDENTIFIER: ${TARGET_BUNDLE_ID}/g" apps/ios/project.yml
+          sed -i '' "s/CFBundleURLName: dev\.orbit\.app$/CFBundleURLName: ${TARGET_BUNDLE_ID}/g" apps/ios/project.yml
           cd apps/ios && xcodegen generate
 
       - name: Provision Apple Signing & Upload Archive to TestFlight
@@ -79,6 +81,7 @@ jobs:
           pip3 install codemagic-cli-tools
           keychain initialize
           app-store-connect fetch-signing-files "$TARGET_BUNDLE_ID" --type IOS_APP_STORE --create
+          app-store-connect fetch-signing-files "${TARGET_BUNDLE_ID}.live-activity" --type IOS_APP_STORE --create
           keychain add-certificates
           xcode-project use-profiles --project OrbitMobile.xcodeproj
           xcode-project build-ipa --project OrbitMobile.xcodeproj --scheme OrbitMobile

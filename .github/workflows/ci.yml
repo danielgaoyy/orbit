@@ -238,31 +238,66 @@ jobs:
           PAIR_URI="$(./target/debug/orbit pair 2>/dev/null | grep -oE 'orbit://pair/[^[:space:]]+' | head -n 1 || true)"
           echo "Local daemon pair URI detected: ${PAIR_URI:+yes}"
 
+          SMOKE_START_MARKER="/tmp/orbit-ios-smoke-start"
+          touch "$SMOKE_START_MARKER"
+
+          assert_ios_app_alive() {
+            local label="$1"
+            local pid="$2"
+            if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::OrbitMobile crashed or exited during launch smoke mode '$label' (pid=${pid:-unknown})"
+              if [ -d "$HOME/Library/Logs/DiagnosticReports" ]; then
+                find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f -name 'OrbitMobile*.ips' -newer "$SMOKE_START_MARKER" -print -exec head -n 120 {} \; || true
+              fi
+              exit 1
+            fi
+          }
+
           for mode in stage drawer settings automations sidequestion files; do
             xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
             if [ -n "$PAIR_URI" ]; then
               if [ "$mode" = "stage" ]; then
-                xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitPairUri "$PAIR_URI"
+                LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitPairUri "$PAIR_URI")"
               else
-                xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitPairUri "$PAIR_URI" -orbitOpenSheet "$mode"
+                LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitPairUri "$PAIR_URI" -orbitOpenSheet "$mode")"
               fi
             else
               if [ "$mode" = "stage" ]; then
-                xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark
+                LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark)"
               else
-                xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitOpenSheet "$mode"
+                LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitOpenSheet "$mode")"
               fi
             fi
+            echo "$LAUNCH_OUT"
+            APP_PID="$(printf '%s\n' "$LAUNCH_OUT" | awk -F': ' -v bid="$BUNDLE_ID" '$1 == bid {print $2}' | tail -n 1 | tr -d '[:space:]')"
             sleep 2
+            assert_ios_app_alive "$mode" "$APP_PID"
             xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/${mode}.png"
           done
 
           for demo_theme in dark light; do
             xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
-            xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme "$demo_theme" -orbitDemoChat
+            LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme "$demo_theme" -orbitDemoChat)"
+            echo "$LAUNCH_OUT"
+            APP_PID="$(printf '%s\n' "$LAUNCH_OUT" | awk -F': ' -v bid="$BUNDLE_ID" '$1 == bid {print $2}' | tail -n 1 | tr -d '[:space:]')"
             sleep 2
+            assert_ios_app_alive "demo-chat-${demo_theme}" "$APP_PID"
             xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/demo-chat-${demo_theme}.png"
           done
+
+          if [ -d "$HOME/Library/Logs/DiagnosticReports" ]; then
+            NEW_CRASHES="$(find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f -name 'OrbitMobile*.ips' -newer "$SMOKE_START_MARKER" 2>/dev/null || true)"
+            if [ -n "$NEW_CRASHES" ]; then
+              echo "::error::Detected iOS crash report(s) during simulator smoke test:"
+              printf '%s\n' "$NEW_CRASHES"
+              while IFS= read -r crash_file; do
+                [ -n "$crash_file" ] || continue
+                echo "=== $crash_file ==="
+                head -n 120 "$crash_file" || true
+              done <<< "$NEW_CRASHES"
+              exit 1
+            fi
+          fi
           ls -la /tmp/ios-sim-screenshots
       - uses: actions/upload-artifact@v4
         if: always()

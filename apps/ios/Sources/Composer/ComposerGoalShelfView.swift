@@ -68,7 +68,7 @@ public enum OrbitGoalShelfModel {
             let remHours = hours % 24
             return remHours > 0 ? "\(days)d \(remHours)h" : "\(days)d"
         }
-        return OrbitFormatters.formatStageDuration(Int64(clamping: totalSecs) * 1000)
+        return OrbitFormatters.formatStageDuration(OrbitNumericSafety.clampedInt64Milliseconds(fromUInt64Seconds: totalSecs))
     }
 
     /// Computes active elapsed seconds matching Desktop & HarmonyOS verbatim:
@@ -417,7 +417,7 @@ struct ComposerGoalShelfView: View {
             pendingControlAction = nil
             isConfirmingStop = false
         }
-        .onReceive(store.$selectedHostId.removeDuplicates()) { nextHostId in
+        .onReceive(store.$selectedHostId.removeDuplicates().dropFirst()) { nextHostId in
             handleScopeOrGoalUpdate(
                 hostId: nextHostId,
                 agentId: store.selectedAgentId,
@@ -427,7 +427,7 @@ struct ComposerGoalShelfView: View {
                 dismissedIds: store.composerState.dismissedGoalIds
             )
         }
-        .onReceive(store.$selectedAgentId.removeDuplicates()) { nextAgentId in
+        .onReceive(store.$selectedAgentId.removeDuplicates().dropFirst()) { nextAgentId in
             handleScopeOrGoalUpdate(
                 hostId: store.selectedHostId,
                 agentId: nextAgentId,
@@ -437,7 +437,7 @@ struct ComposerGoalShelfView: View {
                 dismissedIds: store.composerState.dismissedGoalIds
             )
         }
-        .onReceive(store.$goalRuns) { nextGoalRuns in
+        .onReceive(store.$goalRuns.dropFirst()) { nextGoalRuns in
             handleScopeOrGoalUpdate(
                 hostId: store.selectedHostId,
                 agentId: store.selectedAgentId,
@@ -447,7 +447,7 @@ struct ComposerGoalShelfView: View {
                 dismissedIds: store.composerState.dismissedGoalIds
             )
         }
-        .onReceive(store.$hostDetailsByHostId) { nextDetails in
+        .onReceive(store.$hostDetailsByHostId.dropFirst()) { nextDetails in
             handleScopeOrGoalUpdate(
                 hostId: store.selectedHostId,
                 agentId: store.selectedAgentId,
@@ -457,7 +457,7 @@ struct ComposerGoalShelfView: View {
                 dismissedIds: store.composerState.dismissedGoalIds
             )
         }
-        .onReceive(store.$currentHostDetail) { nextCurrentDetail in
+        .onReceive(store.$currentHostDetail.dropFirst()) { nextCurrentDetail in
             handleScopeOrGoalUpdate(
                 hostId: store.selectedHostId,
                 agentId: store.selectedAgentId,
@@ -467,7 +467,7 @@ struct ComposerGoalShelfView: View {
                 dismissedIds: store.composerState.dismissedGoalIds
             )
         }
-        .onReceive(store.composerState.$dismissedGoalIds.removeDuplicates()) { nextDismissedIds in
+        .onReceive(store.composerState.$dismissedGoalIds.removeDuplicates().dropFirst()) { nextDismissedIds in
             handleScopeOrGoalUpdate(
                 hostId: store.selectedHostId,
                 agentId: store.selectedAgentId,
@@ -477,14 +477,14 @@ struct ComposerGoalShelfView: View {
                 dismissedIds: nextDismissedIds
             )
         }
-        .onReceive(store.stageState.$agentStage) { nextStage in
+        .onReceive(store.stageState.$agentStage.dropFirst()) { nextStage in
             guard shelfState.visibleGoal != nil || cachedInput.goal != nil else { return }
             handleStageUpdate(
                 stage: nextStage,
                 totalTurnCount: store.stageState.totalTurnCount
             )
         }
-        .onReceive(store.stageState.$totalTurnCount.removeDuplicates()) { nextTotalCount in
+        .onReceive(store.stageState.$totalTurnCount.removeDuplicates().dropFirst()) { nextTotalCount in
             guard shelfState.visibleGoal != nil || cachedInput.goal != nil else { return }
             handleStageUpdate(
                 stage: store.stageState.agentStage,

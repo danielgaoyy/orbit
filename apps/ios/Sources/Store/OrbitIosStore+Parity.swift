@@ -663,8 +663,9 @@ extension OrbitIosStore {
         let missing = targets.filter { backgroundDecisionCache[$0.key]?.target.version != $0.value.version }
         guard !missing.isEmpty else { return }
         backgroundDecisionRefreshInFlight = true
-        Task { [weak self] in
-            let fetched = await Task.detached(priority: .utility) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let fetched: [(OrbitDecisionSessionKey, OrbitBackgroundDecisionEntry)] = await self.runOnCoreRpcQueue {
                 return missing.map { key, target in
                     let delta = core.agentStageDeltaRequest(req: FfiAgentStageDeltaRequest(
                         hostId: key.hostId, agentId: key.agentId, sinceRevision: 0, sinceAuxRevision: nil,
@@ -677,8 +678,7 @@ extension OrbitIosStore {
                     )
                     return (key, OrbitBackgroundDecisionEntry(target: target, items: items))
                 }
-            }.value
-            guard let self else { return }
+            }
             self.backgroundDecisionRefreshInFlight = false
             let current = self.backgroundDecisionTargets()
             if self.core === core {
@@ -1215,7 +1215,7 @@ extension OrbitIosStore {
             return
         }
         guard let core else { return }
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let nowMs = OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: Date().timeIntervalSince1970)
         if !force && (nowMs - lastOccupancyFetchAtMs) < 2_500 {
             return
         }
@@ -1225,17 +1225,11 @@ extension OrbitIosStore {
         let hostEpoch = hostSelectionEpoch
         let selectionGen = stageSelectionGeneration
         Task { @MainActor [weak self] in
-            let detached = Task.detached(priority: .utility) { () -> FfiContextOccupancyBreakdown? in
-                guard !Task.isCancelled else { return nil }
-                return try? core.getContextOccupancy(hostId: hid, agentId: aid)
+            guard let self else { return }
+            let breakdown: FfiContextOccupancyBreakdown? = await self.runOnCoreRpcQueue {
+                try? core.getContextOccupancy(hostId: hid, agentId: aid)
             }
-            let breakdown: FfiContextOccupancyBreakdown? = await withTaskCancellationHandler {
-                await detached.value
-            } onCancel: {
-                detached.cancel()
-            }
-            guard let self,
-                  !Task.isCancelled,
+            guard !Task.isCancelled,
                   self.core === core,
                   self.contextOccupancyFetchEpoch == epoch,
                   self.hostSelectionEpoch == hostEpoch,
@@ -1272,11 +1266,11 @@ extension OrbitIosStore {
         usageInsightsFetchEpoch &+= 1
         let epoch = usageInsightsFetchEpoch
         Task { @MainActor [weak self] in
-            let snapshot: FfiUsageInsightsSnapshot? = await Task.detached(priority: .utility) {
+            guard let self else { return }
+            let snapshot: FfiUsageInsightsSnapshot? = await self.runOnCoreRpcQueue {
                 try? core.getUsageInsights(hostId: hid, days: targetDays)
-            }.value
-            guard let self,
-                  self.usageInsightsFetchEpoch == epoch,
+            }
+            guard self.usageInsightsFetchEpoch == epoch,
                   self.selectedHostId == hid,
                   self.usageInsightsDays == targetDays else {
                 return
@@ -1733,9 +1727,14 @@ struct OrbitSidebarProjectionBuilder: Sendable {
         }, uniquingKeysWith: { first, _ in first })
         var modelLabels: [OrbitDecisionSessionKey: String] = [:]
         var next: [OrbitSidebarDisplayRow] = []
+        var seenRowIds = Set<String>()
 
         func append(_ section: OrbitSidebarDisplayRow.Section, _ id: String, _ kind: OrbitSidebarDisplayRow.Kind) {
-            next.append(.init(id: "\(section.rawValue)::\(id)", section: section, kind: kind))
+            let fullId = "\(section.rawValue)::\(id)"
+            // SwiftUI `List(.plain)` uses `UICollectionViewDiffableDataSource`, which throws
+            // `NSInternalInconsistencyException` on duplicate item identifiers.
+            guard seenRowIds.insert(fullId).inserted else { return }
+            next.append(.init(id: fullId, section: section, kind: kind))
         }
         func isSelected(_ conv: FfiSidebarConversation) -> Bool {
             conv.hostId == selectedHostId && conv.agent.agentId == selectedAgentId

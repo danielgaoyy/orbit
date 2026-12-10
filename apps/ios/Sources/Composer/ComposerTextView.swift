@@ -218,8 +218,10 @@ struct ComposerTextView: UIViewRepresentable {
         }
         view.onLayout = { [weak coordinator] view in
             guard let coordinator,
+                  view.bounds.width.isFinite,
+                  view.bounds.width > 0,
                   abs(view.bounds.width - coordinator.lastLayoutWidth) > 0.5 else { return }
-            coordinator.parent.updateScrollEnabledAndIntrinsicHeightIfNeeded(view, coordinator: coordinator)
+            coordinator.scheduleLayoutUpdate(for: view)
         }
         return view
     }
@@ -320,12 +322,13 @@ struct ComposerTextView: UIViewRepresentable {
         font: UIFont? = nil
     ) {
         let width = uiView.bounds.width
-        guard width > 0 else { return }
+        guard width.isFinite, width > 0 else { return }
         coordinator.lastLayoutWidth = width
         let activeFont = font ?? Self.scaledBodyFont(for: uiView.traitCollection)
         let minHeight = ceil(activeFont.lineHeight) + 4
         let maxHeight = resolvedMaxHeight(for: activeFont)
-        let contentHeight = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let rawContentHeight = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let contentHeight = rawContentHeight.isFinite ? rawContentHeight : minHeight
         let needsScroll = uiView.isScrollEnabled
             ? (contentHeight > maxHeight - 1)
             : (contentHeight > maxHeight + 2)
@@ -345,13 +348,14 @@ struct ComposerTextView: UIViewRepresentable {
         context: Context
     ) -> CGSize? {
         let width = proposal.width ?? uiView.bounds.width
-        guard width > 0 else { return nil }
+        guard width.isFinite, width > 0 else { return nil }
 
         let activeFont = Self.scaledBodyFont(for: uiView.traitCollection)
         let minHeight = ceil(activeFont.lineHeight) + 4
         let maxHeight = resolvedMaxHeight(for: activeFont)
         let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        let clamped = min(max(fitting.height, minHeight), maxHeight)
+        let safeHeight = fitting.height.isFinite ? fitting.height : minHeight
+        let clamped = min(max(safeHeight, minHeight), maxHeight)
         return CGSize(width: width, height: clamped)
     }
 
@@ -386,11 +390,23 @@ struct ComposerTextView: UIViewRepresentable {
         private var lastHandledFocusNonce: Int = 0
         private var lastHandledBlurNonce: Int
         private var responderUpdateScheduled = false
+        private var layoutUpdateScheduled = false
         var isUpdatingProgrammatically: Bool = false
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
             self.lastHandledBlurNonce = parent.blurNonce
+        }
+
+        func scheduleLayoutUpdate(for view: OrbitComposerUITextView) {
+            guard !layoutUpdateScheduled else { return }
+            layoutUpdateScheduled = true
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self else { return }
+                self.layoutUpdateScheduled = false
+                guard let view, view.window != nil else { return }
+                self.parent.updateScrollEnabledAndIntrinsicHeightIfNeeded(view, coordinator: self)
+            }
         }
 
         func scheduleResponderUpdate(for view: OrbitComposerUITextView) {

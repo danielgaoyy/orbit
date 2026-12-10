@@ -2153,7 +2153,7 @@ public enum OrbitFormatters {
             return ""
         }
         guard let date = parseRfc3339(raw) else { return "" }
-        let ms = Int64(date.timeIntervalSince1970 * 1000.0)
+        let ms = OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: date.timeIntervalSince1970)
         return relativeTimeLabel(timestampMs: ms)
     }
 

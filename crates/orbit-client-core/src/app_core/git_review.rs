@@ -507,8 +507,7 @@ impl OrbitAppCore {
         path: &str,
         extra_dirs: Vec<String>,
     ) -> Result<GitReposInspectionView, String> {
-        self.runtime
-            .block_on(self.inspect_git_repos_on_host(host_id, path, extra_dirs))
+        self.run_mobile_rpc(self.inspect_git_repos_on_host(host_id, path, extra_dirs))
     }
 
     pub fn fetch_git_status(self: &Arc<Self>, host_id: &str, cwd: &str) {

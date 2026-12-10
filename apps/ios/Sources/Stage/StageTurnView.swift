@@ -1804,8 +1804,8 @@ struct InlineLiveElapsedText: View {
         let startDate = startedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? fallbackStartDate
 
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            let nowMs = Int64(context.date.timeIntervalSince1970 * 1000)
-            let elapsedMs = max(0, Int64(context.date.timeIntervalSince(startDate) * 1000))
+            let nowMs = OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: context.date.timeIntervalSince1970)
+            let elapsedMs = max(0, OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: context.date.timeIntervalSince(startDate)))
             let compact = elapsedMs >= 1000
                 ? OrbitFormatters.formatStageDuration(elapsedMs)
                 : nil
@@ -1881,14 +1881,14 @@ struct RelativeTimestampText: View {
 
     private var needsLiveRefresh: Bool {
         guard !expiredPastOneHour else { return false }
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let nowMs = OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: Date().timeIntervalSince1970)
         return (nowMs - timestampMs) < 3_600_000
     }
 
     var body: some View {
         if needsLiveRefresh {
             TimelineView(.periodic(from: Self.alignedEpoch, by: 30)) { context in
-                let nowMs = Int64(context.date.timeIntervalSince1970 * 1000)
+                let nowMs = OrbitNumericSafety.clampedInt64Milliseconds(fromSeconds: context.date.timeIntervalSince1970)
                 Text(OrbitFormatters.relativeTimeLabel(timestampMs: timestampMs, nowMs: nowMs))
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgSecondary.opacity(0.78))
@@ -1927,8 +1927,8 @@ struct TurnChangesBarView: View, Equatable {
 
     var body: some View {
         let primaryPath = diffs.first?.path
-        let totalAdd = diffs.reduce(UInt32(0)) { $0 + $1.additions }
-        let totalDel = diffs.reduce(UInt32(0)) { $0 + $1.deletions }
+        let totalAdd = diffs.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.additions) }
+        let totalDel = diffs.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.deletions) }
 
         let iconName: String = {
             if diffs.count == 1, let p = primaryPath {

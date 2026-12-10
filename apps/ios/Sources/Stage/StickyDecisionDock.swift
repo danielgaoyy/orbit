@@ -213,33 +213,28 @@ struct StickyDecisionDock: View {
                 OrbitBoundedDockScroll(maxHeight: heightBudget, estimatedHeight: estimatedTotalDockHeight) {
                     VStack(spacing: OrbitSpacing.xs) {
                         // 1. ALWAYS surface awaiting-permission subagents immediately (even while foreground streams, H-20)
+                        // Render directly inside the outer bounded scroll (avoid nested ScrollView gesture/clipping fights).
                         if hasPendingApprovals {
-                            let pendingCap = hasDecisionQueue ? heightBudget * 0.30 : heightBudget
-                            OrbitBoundedDockScroll(
-                                maxHeight: pendingCap,
-                                estimatedHeight: min(pendingCap, estimatedPendingHeight)
-                            ) {
-                                AwaitingSubagentPermissionsStrip(
-                                    pendingChildren: subagentApprovals,
-                                    onInspect: { child in
-                                        OrbitHaptics.trigger(.light)
-                                        let childHostId = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId ?? ""
-                                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
-                                            hostId: childHostId,
-                                            parentHostId: store.selectedHostId,
-                                            parentAgentId: store.selectedAgentId ?? "",
-                                            childAgentId: child.agentId,
-                                            title: child.title.isEmpty ? OrbitL10n.tr("Subagent") : child.title
-                                        )
-                                    },
-                                    onOpen: { child in
-                                        OrbitHaptics.trigger(.light)
-                                        if let hid = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId {
-                                            store.selectAgent(hostId: hid, agentId: child.agentId)
-                                        }
+                            AwaitingSubagentPermissionsStrip(
+                                pendingChildren: subagentApprovals,
+                                onInspect: { child in
+                                    OrbitHaptics.trigger(.light)
+                                    let childHostId = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId ?? ""
+                                    store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
+                                        hostId: childHostId,
+                                        parentHostId: store.selectedHostId,
+                                        parentAgentId: store.selectedAgentId ?? "",
+                                        childAgentId: child.agentId,
+                                        title: child.title.isEmpty ? OrbitL10n.tr("Subagent") : child.title
+                                    )
+                                },
+                                onOpen: { child in
+                                    OrbitHaptics.trigger(.light)
+                                    if let hid = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId {
+                                        store.selectAgent(hostId: hid, agentId: child.agentId)
                                     }
-                                )
-                            }
+                                }
+                            )
                         }
 
                         // 2. Pending permissions, clarifying questions, and Wave 0 pending plan approvals

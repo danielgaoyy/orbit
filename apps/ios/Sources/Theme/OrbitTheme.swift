@@ -534,12 +534,13 @@ public extension View {
         #endif
     }
 
-    /// Soft edge effect on iOS 26+ so scrolled content dissolves smoothly under floating Liquid Glass chrome.
+    /// Soft top edge effect on iOS 26+ so scrolled content dissolves under the floating header
+    /// without double-blurring the bottom composer feather veil.
     @ViewBuilder
     func orbitSoftScrollEdgeEffect() -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            self.scrollEdgeEffectStyle(.soft, for: .all)
+            self.scrollEdgeEffectStyle(.soft, for: .top)
         } else {
             self
         }

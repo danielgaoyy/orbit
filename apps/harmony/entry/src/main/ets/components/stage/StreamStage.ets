@@ -100,6 +100,7 @@ interface StageActivityWaveSummary {
   firstAwaitingSubagent: SessionSubagentEntryDto | null;
   leadingSymbol: Resource | null;
   label: Resource | null;
+  extraLabels: Resource[];
 }
 
 const EMPTY_ACTIVITY_WAVE_SUMMARY: StageActivityWaveSummary = {
@@ -109,12 +110,14 @@ const EMPTY_ACTIVITY_WAVE_SUMMARY: StageActivityWaveSummary = {
   awaitingSubagentCount: 0,
   firstAwaitingSubagent: null,
   leadingSymbol: null,
-  label: null
+  label: null,
+  extraLabels: []
 };
 
 @ComponentV2
 struct StageActivityWaveRow {
   @Param @Require label: Resource;
+  @Param extraLabels: Resource[] = [];
   @Param @Require leadingSymbol: Resource;
   @Param isWarning: boolean = false;
   @Param shouldShimmer: boolean = false;
@@ -234,6 +237,15 @@ struct StageActivityWaveRow {
       : 1.0;
   }
 
+  private extraSpanParts(): ResourceStr[] {
+    const parts: ResourceStr[] = [];
+    for (let i = 0; i < this.extraLabels.length; i++) {
+      parts.push(' · ');
+      parts.push(this.extraLabels[i]);
+    }
+    return parts;
+  }
+
   build() {
     Row({ space: OrbitTokens.SPACE_XS }) {
       SymbolGlyph(this.leadingSymbol)
@@ -248,7 +260,17 @@ struct StageActivityWaveRow {
         .flexShrink(0)
         .accessibilityLevel('no')
 
-      Text(this.label)
+      Text() {
+        Span(this.label)
+        ForEach(
+          this.extraSpanParts(),
+          (part: ResourceStr): void => {
+            Span(part)
+              .fontColor(ORBIT_COLOR.fgMuted)
+          },
+          (_part: ResourceStr, idx: number): string => `wave_extra_${this.extraLabels.length}_${idx}`
+        )
+      }
         .attributeModifier(
           orbitTextMeta(
             this.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted,
@@ -256,10 +278,10 @@ struct StageActivityWaveRow {
           )
         )
         .fontFeature('"tnum" 1')
-        .maxLines(1)
+        .maxLines(3)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .opacity(this.effectiveContentOpacity())
-        .flexShrink(1)
+        .layoutWeight(1)
 
       SymbolGlyph($r('sys.symbol.chevron_right'))
         .fontSize(11)
@@ -936,97 +958,121 @@ export struct StreamStage {
       }
     }
     // Desktop foreground suppression rule: awaiting-permission subagents ALWAYS surface immediately;
-    // all other background activity suppresses while the foreground turn is actively running.
+    // when foreground is idle, combine ALL active background categories (running subagents,
+    // background tasks, armed timers, standalone goal) instead of early-returning only one.
+    const labels: Resource[] = [];
+    let leadingSymbol: Resource | null = null;
+    let isWarning = false;
+    let openSubagents = false;
+
     if (awaitingSubagents > 0) {
-      return {
-        hasContent: true,
-        isWarning: true,
-        openSubagents: true,
-        awaitingSubagentCount: awaitingSubagents,
-        firstAwaitingSubagent: firstAwaiting,
-        leadingSymbol: $r('sys.symbol.exclamationmark_triangle'),
-        label: awaitingSubagents === 1
+      isWarning = true;
+      openSubagents = true;
+      leadingSymbol = $r('sys.symbol.exclamationmark_triangle');
+      labels.push(
+        awaitingSubagents === 1
           ? $r('app.string.stage_activity_awaiting_subagents', awaitingSubagents)
           : $r('app.string.stage_activity_awaiting_subagents_plural', awaitingSubagents)
-      };
+      );
     }
-    if (this.isGeneratingActive) {
-      return EMPTY_ACTIVITY_WAVE_SUMMARY;
-    }
-    if (runningSubagents > 0) {
-      return {
-        hasContent: true,
-        isWarning: false,
-        openSubagents: true,
-        awaitingSubagentCount: 0,
-        firstAwaitingSubagent: null,
-        leadingSymbol: $r('sys.symbol.person_2'),
-        label: runningSubagents === 1
-          ? $r('app.string.stage_activity_running_subagents', runningSubagents)
-          : $r('app.string.stage_activity_running_subagents_plural', runningSubagents)
-      };
-    }
-    let armedTimers = 0;
-    const timers = this.store.conditionalTimers;
-    for (let i = 0; i < timers.length; i++) {
-      if (
-        timers[i].agent_id === this.store.selectedAgentId &&
-        timers[i].state.toLowerCase() === 'armed'
-      ) {
-        armedTimers += 1;
+
+    if (!this.isGeneratingActive) {
+      if (runningSubagents > 0) {
+        if (leadingSymbol === null) {
+          leadingSymbol = $r('sys.symbol.person_2');
+          openSubagents = true;
+        }
+        labels.push(
+          runningSubagents === 1
+            ? $r('app.string.stage_activity_running_subagents', runningSubagents)
+            : $r('app.string.stage_activity_running_subagents_plural', runningSubagents)
+        );
       }
-    }
-    if (armedTimers > 0) {
-      return {
-        hasContent: true,
-        isWarning: false,
-        openSubagents: false,
-        awaitingSubagentCount: 0,
-        firstAwaitingSubagent: null,
-        leadingSymbol: $r('sys.symbol.clock'),
-        label: armedTimers === 1
-          ? $r('app.string.stage_activity_timers', armedTimers)
-          : $r('app.string.stage_activity_timers_plural', armedTimers)
-      };
-    }
-    // Suppress duplicate goal row while `ComposerGoalShelf` is actively displaying that goal.
-    const activeShelfGoal = this.store.activeSessionGoal();
-    let visibleShelfGoalId = '';
-    if (
-      activeShelfGoal !== null &&
-      (activeShelfGoal.status === 'running' || activeShelfGoal.status === 'verifying')
-    ) {
-      let isDismissed = false;
-      for (let d = 0; d < this.store.dismissedGoalIds.length; d++) {
-        if (this.store.dismissedGoalIds[d] === activeShelfGoal.goal_id) {
-          isDismissed = true;
+
+      const activeCard = this.store.currentAgent;
+      const bgTasks = activeCard !== null && activeCard.waiting_on !== undefined && activeCard.waiting_on !== null
+        ? activeCard.waiting_on.background_tasks
+        : 0;
+      if (bgTasks > 0) {
+        if (leadingSymbol === null) {
+          leadingSymbol = $r('sys.symbol.clock');
+        }
+        labels.push(
+          bgTasks === 1
+            ? $r('app.string.stage_activity_background_tasks', bgTasks)
+            : $r('app.string.stage_activity_background_tasks_plural', bgTasks)
+        );
+      }
+
+      let armedTimers = 0;
+      const timers = this.store.conditionalTimers;
+      for (let i = 0; i < timers.length; i++) {
+        if (
+          timers[i].agent_id === this.store.selectedAgentId &&
+          timers[i].state.toLowerCase() === 'armed'
+        ) {
+          armedTimers += 1;
+        }
+      }
+      if (armedTimers > 0) {
+        if (leadingSymbol === null) {
+          leadingSymbol = $r('sys.symbol.clock');
+        }
+        labels.push(
+          armedTimers === 1
+            ? $r('app.string.stage_activity_timers', armedTimers)
+            : $r('app.string.stage_activity_timers_plural', armedTimers)
+        );
+      }
+
+      // Suppress duplicate goal row while `ComposerGoalShelf` is actively displaying that goal.
+      const activeShelfGoal = this.store.activeSessionGoal();
+      let visibleShelfGoalId = '';
+      if (
+        activeShelfGoal !== null &&
+        (activeShelfGoal.status === 'running' || activeShelfGoal.status === 'verifying')
+      ) {
+        let isDismissed = false;
+        for (let d = 0; d < this.store.dismissedGoalIds.length; d++) {
+          if (this.store.dismissedGoalIds[d] === activeShelfGoal.goal_id) {
+            isDismissed = true;
+            break;
+          }
+        }
+        if (!isDismissed) {
+          visibleShelfGoalId = activeShelfGoal.goal_id;
+        }
+      }
+      const goals = this.store.goalRuns;
+      for (let i = 0; i < goals.length; i++) {
+        const g = goals[i];
+        if (
+          g.agent_id === this.store.selectedAgentId &&
+          (g.status === 'running' || g.status === 'verifying') &&
+          g.goal_id !== visibleShelfGoalId
+        ) {
+          if (leadingSymbol === null) {
+            leadingSymbol = $r('sys.symbol.dart_target');
+          }
+          labels.push($r('app.string.stage_activity_goal'));
           break;
         }
       }
-      if (!isDismissed) {
-        visibleShelfGoalId = activeShelfGoal.goal_id;
-      }
     }
-    const goals = this.store.goalRuns;
-    for (let i = 0; i < goals.length; i++) {
-      const g = goals[i];
-      if (
-        g.agent_id === this.store.selectedAgentId &&
-        (g.status === 'running' || g.status === 'verifying') &&
-        g.goal_id !== visibleShelfGoalId
-      ) {
-        return {
-          hasContent: true,
-          isWarning: false,
-          openSubagents: false,
-          awaitingSubagentCount: 0,
-          firstAwaitingSubagent: null,
-          leadingSymbol: $r('sys.symbol.dart_target'),
-          label: $r('app.string.stage_activity_goal')
-        };
-      }
+
+    if (labels.length === 0 || leadingSymbol === null) {
+      return EMPTY_ACTIVITY_WAVE_SUMMARY;
     }
-    return EMPTY_ACTIVITY_WAVE_SUMMARY;
+    return {
+      hasContent: true,
+      isWarning: isWarning,
+      openSubagents: openSubagents,
+      awaitingSubagentCount: awaitingSubagents,
+      firstAwaitingSubagent: firstAwaiting,
+      leadingSymbol: leadingSymbol,
+      label: labels[0],
+      extraLabels: labels.slice(1)
+    };
   }
 
   @Computed
@@ -1113,12 +1159,12 @@ export struct StreamStage {
 
   private effectiveFooterSpacerHeightVp(): number {
     // Reserve full floating bottom dock height (OmniComposer + optional Plan/Goal/Decision cards)
-    // plus generous 24vp breathing room so the final lines and Copy/Fork/Timestamp footer are
-    // never buried behind the composer at rest (BUG-004).
+    // PLUS strictly more than `bottomFeatherHeightVp()` (32vp) so the bottom gradient veil and
+    // Jump-to-Latest FAB NEVER obscure StageActivityWaveRow or the final turn row at rest.
     if (this.bottomDockInsetVp > 0) {
       return Math.max(
-        132,
-        this.bottomDockInsetVp + OrbitTokens.SPACE_XL
+        148,
+        this.bottomDockInsetVp + OrbitTokens.HEADER_FEATHER_TAIL_VP + OrbitTokens.SPACE_LG
       );
     }
     return OrbitTokens.SPACE_SECTION;
@@ -2772,6 +2818,7 @@ export struct StreamStage {
     ) {
       StageActivityWaveRow({
         label: this.activityWaveSummary.label as Resource,
+        extraLabels: this.activityWaveSummary.extraLabels,
         leadingSymbol: this.activityWaveSummary.leadingSymbol as Resource,
         isWarning: this.activityWaveSummary.isWarning,
         shouldShimmer: this.activityWaveShouldShimmer,

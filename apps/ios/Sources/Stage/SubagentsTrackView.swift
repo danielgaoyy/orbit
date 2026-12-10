@@ -1138,7 +1138,7 @@ struct SubagentInspectorSheet: View {
                 hasLiveBackgroundTasks: managedChild?.hasBackgroundTasks ?? false,
                 isHostOnline: isHostOnline,
                 allowInterrupt: target.childAgentId != nil && !isManagedArchived,
-                bottomInset: OrbitSpacing.lg,
+                bottomInset: 60,
                 delegatedPromptContext: delegatedPromptContext,
                 activityWave: nestedWave?.summary,
                 onTapActivityWave: onTapNestedWave,

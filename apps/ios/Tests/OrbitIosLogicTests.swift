@@ -3189,6 +3189,90 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkEqual(OrbitWorkspaceConflictLogic.activeConflictIndices(from: stale, nowMs: nowMs, allPeersIdle: false), [0])
         try checkEqual(OrbitWorkspaceConflictLogic.activeConflictIndices(from: stale, nowMs: nowMs, allPeersIdle: true), [])
     }
+
+    func testLiveActivityStabilityAndNoGhostCompletedSubagents() throws {
+        // Completed insight subagent with `ag_*` childAgentId missing from managedSubagents must NEVER count as running.
+        let ghostCheck = OrbitStageActivityWaveLogic.summarizeActiveSubagents(
+            managed: [],
+            provider: [],
+            insights: [
+                OrbitStageInsightSubagentRecord(
+                    id: "call_done",
+                    role: "Completed Worker",
+                    childAgentId: "ag_archived_child",
+                    isRunning: false,
+                    isCompleted: true
+                ),
+            ],
+            parentSettled: false
+        )
+        try checkEqual(ghostCheck.runningCount, 0)
+        try checkEqual(ghostCheck.awaitingCount, 0)
+
+        // Throttle bypass only triggers on urgent transitions (start from idle, disable, rising approvals),
+        // NOT on rapid `isRunning: true -> false` flickers.
+        try checkTrue(
+            OrbitLiveActivityStabilityLogic.shouldBypassThrottle(
+                prevWasActive: false,
+                prevPendingCount: 0,
+                nextIsDisabled: false,
+                nextIsActive: true,
+                nextPendingCount: 0
+            )
+        )
+        try checkFalse(
+            OrbitLiveActivityStabilityLogic.shouldBypassThrottle(
+                prevWasActive: true,
+                prevPendingCount: 0,
+                nextIsDisabled: false,
+                nextIsActive: false,
+                nextPendingCount: 0
+            )
+        )
+        try checkTrue(
+            OrbitLiveActivityStabilityLogic.shouldBypassThrottle(
+                prevWasActive: true,
+                prevPendingCount: 0,
+                nextIsDisabled: false,
+                nextIsActive: true,
+                nextPendingCount: 1
+            )
+        )
+
+        // Sticky tracked candidate with pending async/subagent work is NOT preempted by another running sibling,
+        // unless that sibling newly requires human approval.
+        let trackedAsync = OrbitLiveActivityCandidate(
+            hostId: "h1", agentId: "ag_parent", isSelected: true,
+            isForegroundRunning: false, isAwaitingPermission: false,
+            hasPendingAsyncWork: true, pendingDecisionCount: 0
+        )
+        let runningSibling = OrbitLiveActivityCandidate(
+            hostId: "h1", agentId: "ag_other", isSelected: false,
+            isForegroundRunning: true, isAwaitingPermission: false,
+            hasPendingAsyncWork: false, pendingDecisionCount: 0
+        )
+        let awaitingSibling = OrbitLiveActivityCandidate(
+            hostId: "h1", agentId: "ag_need_ok", isSelected: false,
+            isForegroundRunning: false, isAwaitingPermission: true,
+            hasPendingAsyncWork: false, pendingDecisionCount: 1
+        )
+        try checkEqual(
+            OrbitLiveActivityStabilityLogic.selectPriorityCandidate(
+                selected: trackedAsync,
+                currentlyTracked: trackedAsync,
+                otherActiveCandidates: [runningSibling]
+            )?.agentId,
+            "ag_parent"
+        )
+        try checkEqual(
+            OrbitLiveActivityStabilityLogic.selectPriorityCandidate(
+                selected: trackedAsync,
+                currentlyTracked: trackedAsync,
+                otherActiveCandidates: [runningSibling, awaitingSibling]
+            )?.agentId,
+            "ag_need_ok"
+        )
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -3291,6 +3375,7 @@ enum OrbitLogicCliMain {
             ("testStageActivityWaveTimerMergingAndSubagentDeduplication", suite.testStageActivityWaveTimerMergingAndSubagentDeduplication),
             ("testNumericSafetyClampsNonFiniteAndOverflowWithoutTrapping", suite.testNumericSafetyClampsNonFiniteAndOverflowWithoutTrapping),
             ("testWorkspaceConflictResolutionAndWindowsPathNormalization", suite.testWorkspaceConflictResolutionAndWindowsPathNormalization),
+            ("testLiveActivityStabilityAndNoGhostCompletedSubagents", suite.testLiveActivityStabilityAndNoGhostCompletedSubagents),
         ]
 
         var passed = 0

@@ -56,6 +56,7 @@ public final class OrbitLiveActivityManager: ObservableObject {
     private var appliedPresentation: OrbitLiveActivityPresentation?
     private var lastPresentationTime: TimeInterval = -.infinity
     private var trailingPresentationTask: Task<Void, Never>?
+    private var pendingGraceEndTask: Task<Void, Never>?
 
     var lastPresentedSession: OrbitLiveActivitySession? {
         guard case let .session(session) = appliedPresentation else { return nil }
@@ -76,6 +77,27 @@ public final class OrbitLiveActivityManager: ObservableObject {
         }
 
         let elapsed = ProcessInfo.processInfo.systemUptime - lastPresentationTime
+        // Cancel any pending graceful-end hold as soon as an active running/awaiting session arrives
+        // or Live Activities are explicitly disabled.
+        if case let .session(session) = presentation, session.isRunning || session.pendingDecisionCount > 0 {
+            pendingGraceEndTask?.cancel()
+            pendingGraceEndTask = nil
+        } else if presentation == .disabled {
+            pendingGraceEndTask?.cancel()
+            pendingGraceEndTask = nil
+        }
+
+        // Hold brief inter-turn / subagent-callback pauses before tearing down an active Live Activity,
+        // preventing repeated `end` -> `Activity.request("Working")` Dynamic Island popups.
+        if isActivityActive,
+           presentation != .disabled,
+           !Self.isPresentationActivelyDisplaying(presentation) {
+            trailingPresentationTask?.cancel()
+            trailingPresentationTask = nil
+            scheduleGracefulEndHold(for: presentation)
+            return
+        }
+
         if shouldBypassThrottle(for: presentation) || elapsed >= Self.minimumUpdateInterval {
             trailingPresentationTask?.cancel()
             trailingPresentationTask = nil
@@ -97,10 +119,37 @@ public final class OrbitLiveActivityManager: ObservableObject {
         }
     }
 
+    private static func isPresentationActivelyDisplaying(_ presentation: OrbitLiveActivityPresentation) -> Bool {
+        guard case let .session(session) = presentation else { return false }
+        return session.isRunning || session.pendingDecisionCount > 0
+    }
+
+    private func scheduleGracefulEndHold(for presentation: OrbitLiveActivityPresentation) {
+        guard pendingGraceEndTask == nil else { return }
+        pendingGraceEndTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(
+                    nanoseconds: OrbitNumericSafety.clampedNanoseconds(
+                        fromSeconds: OrbitLiveActivityStabilityLogic.graceEndSeconds
+                    )
+                )
+            } catch {
+                return
+            }
+            guard let self else { return }
+            self.pendingGraceEndTask = nil
+            let latest = self.submittedPresentation ?? presentation
+            guard latest != self.appliedPresentation else { return }
+            self.applyPresentation(latest)
+        }
+    }
+
     /// Immediately flushes any throttled Live Activity presentation before the app suspends in the background.
     public func flushPendingPresentationForBackground() {
         trailingPresentationTask?.cancel()
         trailingPresentationTask = nil
+        pendingGraceEndTask?.cancel()
+        pendingGraceEndTask = nil
         if let latest = submittedPresentation, latest != appliedPresentation {
             applyPresentation(latest)
         }
@@ -171,29 +220,32 @@ public final class OrbitLiveActivityManager: ObservableObject {
     }
 
     private func shouldBypassThrottle(for next: OrbitLiveActivityPresentation) -> Bool {
-        if next == .disabled {
-            return true
+        let prev = appliedPresentation ?? lastAttemptedPresentation
+        let prevWasActive: Bool
+        let prevPendingCount: Int
+        if case let .session(s) = prev {
+            prevWasActive = s.isRunning || s.pendingDecisionCount > 0
+            prevPendingCount = s.pendingDecisionCount
+        } else {
+            prevWasActive = false
+            prevPendingCount = 0
         }
-        guard let previous = appliedPresentation ?? lastAttemptedPresentation else {
-            return true
+        let nextIsActive: Bool
+        let nextPendingCount: Int
+        if case let .session(s) = next {
+            nextIsActive = s.isRunning || s.pendingDecisionCount > 0
+            nextPendingCount = s.pendingDecisionCount
+        } else {
+            nextIsActive = false
+            nextPendingCount = 0
         }
-        switch (previous, next) {
-        case let (.session(prev), .session(curr)):
-            if prev.hostId != curr.hostId || prev.agentId != curr.agentId {
-                return true
-            }
-            if prev.isRunning != curr.isRunning {
-                return true
-            }
-            if prev.pendingDecisionCount != curr.pendingDecisionCount {
-                return true
-            }
-            return false
-        case (.disabled, .session), (.noSession, .session), (.session, .noSession), (.session, .disabled):
-            return true
-        case (.disabled, .noSession), (.noSession, .disabled), (.noSession, .noSession), (.disabled, .disabled):
-            return false
-        }
+        return OrbitLiveActivityStabilityLogic.shouldBypassThrottle(
+            prevWasActive: prevWasActive,
+            prevPendingCount: prevPendingCount,
+            nextIsDisabled: next == .disabled,
+            nextIsActive: nextIsActive,
+            nextPendingCount: nextPendingCount
+        )
     }
 
     private func applyPresentation(_ presentation: OrbitLiveActivityPresentation) {
@@ -264,6 +316,8 @@ public final class OrbitLiveActivityManager: ObservableObject {
     public func endAllActivities() {
         trailingPresentationTask?.cancel()
         trailingPresentationTask = nil
+        pendingGraceEndTask?.cancel()
+        pendingGraceEndTask = nil
         lastAttemptedPresentation = nil
         appliedPresentation = nil
         #if canImport(ActivityKit)

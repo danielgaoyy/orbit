@@ -40,6 +40,7 @@
 
     <string name="stage_w1_activity_awaiting_subagents">%1$d subagent(s) awaiting approval</string>
     <string name="stage_w1_activity_running_subagents">%1$d subagent(s) running</string>
+    <string name="stage_w1_activity_background_tasks">%1$d background task(s)</string>
     <string name="stage_w1_activity_timers">%1$d timer(s) armed</string>
     <string name="stage_w1_activity_goal">Goal running</string>
     <string name="stage_w1_subagent_needs_approval">Needs approval</string>

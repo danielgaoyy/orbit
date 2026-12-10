@@ -4761,3 +4761,114 @@ fn failed_subagent_tool_call_projects_target_provider_model_and_timestamp_into_i
     assert_eq!(entry.updated_at_ms, Some(ts_ms));
     assert_eq!(entry.prompt_preview, "remote host offline");
 }
+
+#[test]
+fn coalesced_display_segments_clear_has_following_content_after_trailing_hidden_agent_message() {
+    let items = vec![
+        make_simple_prompt(1, "Run multiple subagents"),
+        make_tool(
+            2,
+            ToolCallStatus::Running,
+            "Spawn worker",
+            ToolCallDetail::Subagent {
+                child_agent_id: Some("ag_child_1".into()),
+                role: "Auditor".into(),
+                prompt_preview: "Inspect".into(),
+                provider: None,
+                model: None,
+                error_preview: None,
+            },
+            Vec::new(),
+            2_000,
+        ),
+        TimelineItemView::AgentMessage {
+            turn_id: None,
+            seq: 3,
+            message_id: "am_finish_1".into(),
+            kind: AgentMessageKind::FinishNotification,
+            source_agent_id: Some("ag_child_1".into()),
+            source_host_id: None,
+            source_title: Some("Auditor".into()),
+            event: Some("finished".into()),
+            display_source_agent_id: None,
+            display_source_host_id: None,
+            display_source_title: None,
+            display_event: None,
+            text: "Child finished".into(),
+            permission_context: None,
+            delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+            delivery_turn_id: None,
+            blocking_turn_id: None,
+            queued_at_ms: None,
+            dispatched_at_ms: None,
+            settled_at_ms: Some(3_000),
+            visibility: AgentMessageVisibility::Hidden,
+            clean_text: None,
+            blocks: Vec::new(),
+            timestamp_ms: Some(3_000),
+        },
+    ];
+
+    let (turns, _, _, _) = process_timeline_for_stage(&items, Some("/repo"));
+    assert_eq!(turns.len(), 1);
+    let display = turns[0]
+        .display_segments
+        .as_ref()
+        .expect("hidden AgentMessage must produce coalesced display_segments");
+    assert_eq!(display.len(), 1);
+    match &display[0] {
+        TurnLiveSegmentView::StepGroup {
+            has_following_content,
+            ..
+        } => {
+            assert!(
+                !*has_following_content,
+                "trailing StepGroup after stripped hidden AgentMessage must have has_following_content=false"
+            );
+        }
+        other => panic!("expected trailing StepGroup, got {other:?}"),
+    }
+}
+
+#[test]
+fn resolved_permission_at_step_group_tail_does_not_regress_live_status_to_working() {
+    let items = vec![
+        make_tool(
+            1,
+            ToolCallStatus::Completed,
+            "Read Cargo.toml",
+            ToolCallDetail::FileRead {
+                path: "/repo/Cargo.toml".into(),
+                start_line: None,
+                end_line: None,
+            },
+            Vec::new(),
+            1_000,
+        ),
+        TimelineItemView::PermissionRequest {
+            seq: 2,
+            turn_id: None,
+            request_id: "perm_1".into(),
+            title: "Run cargo test".into(),
+            detail: ToolCallDetail::Shell {
+                command: "cargo test".into(),
+                cwd: Some("/repo".into()),
+                exit_code: None,
+                output_preview: None,
+            },
+            allowed_decisions: vec!["allow".into(), "deny".into()],
+            guardian_assessment: None,
+            plan_approval: None,
+            resolved_decision: Some("allow".into()),
+            diff_files: Vec::new(),
+            timestamp_ms: Some(2_000),
+        },
+    ];
+    let summary = super::tool_describe::summarize_work_items(&items, None);
+    assert_eq!(summary.live_label, "Reading Cargo.toml…");
+    assert_ne!(summary.live_label, "Working…");
+
+    // Standalone resolved permission falls back to Thinking… instead of generic Working…
+    let standalone = super::tool_describe::summarize_work_items(&items[1..], None);
+    assert_eq!(standalone.live_label, "Thinking…");
+}

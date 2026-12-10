@@ -1079,39 +1079,90 @@ extension OrbitIosStore {
             manager.submitPresentation(.disabled)
             return
         }
-        let activeCard = stageAgent ?? activeAgent
-        let priority: (host: FfiHostCard, agent: FfiAgentCard)?
-        if let host = activeHost, let agent = activeCard,
-           agent.isForegroundRunning || agent.isAwaitingPermission || !activePendingDecisionItems.isEmpty {
-            priority = (host, agent)
-        } else {
-            priority = liveFleetSessions.first {
-                !($0.host.hostId == selectedHostId && $0.agent.agentId == selectedAgentId)
-                    && ($0.agent.isAwaitingPermission || $0.agent.isForegroundRunning)
+        let stageCardForSelected: FfiAgentCard? = {
+            if let stageAgent { return stageAgent }
+            if let sa = stageState.agentStage?.agent,
+               sa.agentId == selectedAgentId,
+               (agentStageHostId == nil || agentStageHostId == selectedHostId) {
+                if let detailCard = activeAgent, sa.latestSeq <= detailCard.latestSeq {
+                    return detailCard
+                }
+                return sa
             }
+            return activeAgent
+        }()
+
+        func makeCandidate(host: FfiHostCard, agent: FfiAgentCard) -> OrbitLiveActivityCandidate {
+            let isSelected = host.hostId == selectedHostId && agent.agentId == selectedAgentId
+            let pending = max(agent.isAwaitingPermission ? 1 : 0, isSelected ? activePendingDecisionItems.count : 0)
+            return OrbitLiveActivityCandidate(
+                hostId: host.hostId,
+                agentId: agent.agentId,
+                isSelected: isSelected,
+                isForegroundRunning: agent.isForegroundRunning,
+                isAwaitingPermission: agent.isAwaitingPermission,
+                hasPendingAsyncWork: agent.hasPendingAsyncWork || agent.hasRunningSubagents,
+                pendingDecisionCount: pending
+            )
         }
-        let settledPrevious: (host: FfiHostCard, agent: FfiAgentCard)? = {
+
+        var entriesByKey: [String: (host: FfiHostCard, agent: FfiAgentCard)] = [:]
+        let selectedCandidate: OrbitLiveActivityCandidate? = {
+            guard let host = activeHost, let agent = stageCardForSelected else { return nil }
+            entriesByKey["\(host.hostId)::\(agent.agentId)"] = (host, agent)
+            return makeCandidate(host: host, agent: agent)
+        }()
+
+        let trackedCandidate: OrbitLiveActivityCandidate? = {
             guard let previous = manager.lastPresentedSession,
                   let host = hosts.first(where: { $0.hostId == previous.hostId }) else { return nil }
-            if host.hostId == selectedHostId, let activeCard, activeCard.agentId == previous.agentId {
-                return (host, activeCard)
+            let resolved: FfiAgentCard?
+            if host.hostId == selectedHostId, let stageCardForSelected, stageCardForSelected.agentId == previous.agentId {
+                resolved = stageCardForSelected
+            } else {
+                resolved = hostDetailsByHostId[host.hostId]?.agents.first(where: { $0.agentId == previous.agentId })
             }
-            return hostDetailsByHostId[host.hostId]?.agents.first(where: { $0.agentId == previous.agentId })
-                .map { (host, $0) }
+            guard let agent = resolved else { return nil }
+            entriesByKey["\(host.hostId)::\(agent.agentId)"] = (host, agent)
+            return makeCandidate(host: host, agent: agent)
         }()
-        let target = priority ?? settledPrevious ?? activeHost.flatMap { host in activeCard.map { (host, $0) } }
-        guard let target else {
+
+        var otherCandidates: [OrbitLiveActivityCandidate] = []
+        for entry in liveFleetSessions {
+            let isSelected = entry.host.hostId == selectedHostId && entry.agent.agentId == selectedAgentId
+            if isSelected { continue }
+            guard entry.agent.isAwaitingPermission || entry.agent.isForegroundRunning else { continue }
+            entriesByKey["\(entry.host.hostId)::\(entry.agent.agentId)"] = entry
+            otherCandidates.append(makeCandidate(host: entry.host, agent: entry.agent))
+        }
+
+        guard let chosen = OrbitLiveActivityStabilityLogic.selectPriorityCandidate(
+            selected: selectedCandidate,
+            currentlyTracked: trackedCandidate,
+            otherActiveCandidates: otherCandidates
+        ),
+              let target = entriesByKey["\(chosen.hostId)::\(chosen.agentId)"] else {
             manager.submitPresentation(.noSession)
             return
         }
+
         let agent = target.agent
         let isActive = target.host.hostId == selectedHostId && agent.agentId == selectedAgentId
         let pending = max(agent.isAwaitingPermission ? 1 : 0, isActive ? activePendingDecisionItems.count : 0)
+        // Keep Live Activity alive in-place when tracking a session with active subagents/async work
+        // so brief parent idle gaps between subagent waves don't end and re-request a fresh banner.
+        let effectivelyRunning = agent.isForegroundRunning
+            || (chosen.hasPendingAsyncWork && manager.isActivityActive
+                && manager.lastPresentedSession?.hostId == target.host.hostId
+                && manager.lastPresentedSession?.agentId == agent.agentId)
         manager.submitPresentation(.session(.init(
             hostId: target.host.hostId,
             hostName: OrbitFormatters.compactHostLabel(for: target.host, in: hosts),
-            agentId: agent.agentId, agentTitle: agent.title, providerLabel: agent.providerLabel,
-            statusLabel: agent.statusLabel, isRunning: agent.isForegroundRunning,
+            agentId: agent.agentId,
+            agentTitle: agent.title,
+            providerLabel: agent.providerLabel,
+            statusLabel: agent.statusLabel,
+            isRunning: effectivelyRunning,
             pendingDecisionCount: pending
         )))
     }

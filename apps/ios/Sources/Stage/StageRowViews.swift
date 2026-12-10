@@ -479,6 +479,22 @@ enum OrbitStageLocalization {
                     return descriptor?.isRunning ?? (status == .running)
                 }
                 return false
+            }) ?? items.last(where: { item in
+                switch item {
+                case let .permissionRequest(_, _, _, _, _, _, resolvedDecision, _, _, _, _):
+                    return resolvedDecision == nil
+                case let .questionRequest(_, _, _, resolvedAnswers, _):
+                    return resolvedAnswers == nil
+                default:
+                    return false
+                }
+            }) ?? items.last(where: { item in
+                switch item {
+                case .toolCall, .assistantThinking:
+                    return true
+                default:
+                    return false
+                }
             }) ?? items.last
 
             let isTimerTail: Bool = {
@@ -588,6 +604,10 @@ enum OrbitStageLocalization {
                 }
                 return OrbitL10n.tr("Using a tool…")
             }
+        case let .permissionRequest(_, _, _, _, _, _, resolvedDecision, _, _, _, _):
+            return resolvedDecision == nil ? OrbitL10n.tr("Waiting for approval…") : OrbitL10n.tr("Thinking…")
+        case let .questionRequest(_, _, _, resolvedAnswers, _):
+            return resolvedAnswers == nil ? OrbitL10n.tr("Waiting for answer…") : OrbitL10n.tr("Thinking…")
         default:
             return OrbitL10n.tr("Working…")
         }
@@ -1485,6 +1505,7 @@ enum OrbitStageRowBuilder {
     static func flatten(
         turns: [FfiStageTurn],
         isLatestTurnActive: Bool,
+        activeTurnKey: String? = nil,
         agentStatusLabel: String?,
         hasLiveBackgroundTasks: Bool,
         stepDisplayMode: OrbitStepDisplayMode,
@@ -1494,6 +1515,7 @@ enum OrbitStageRowBuilder {
             turns: turns,
             fromTurnIndex: 0,
             isLatestTurnActive: isLatestTurnActive,
+            activeTurnKey: activeTurnKey,
             agentStatusLabel: agentStatusLabel,
             hasLiveBackgroundTasks: hasLiveBackgroundTasks,
             stepDisplayMode: stepDisplayMode,
@@ -1521,6 +1543,7 @@ enum OrbitStageRowBuilder {
         turns: [FfiStageTurn],
         fromTurnIndex: Int,
         isLatestTurnActive: Bool,
+        activeTurnKey: String? = nil,
         agentStatusLabel: String?,
         hasLiveBackgroundTasks: Bool,
         stepDisplayMode: OrbitStepDisplayMode,
@@ -1579,8 +1602,15 @@ enum OrbitStageRowBuilder {
                 ))
             }
 
-            let isLastTurn = (turn.key == lastTurnKey)
-            let isTurnActive = isLastTurn && isLatestTurnActive
+            let resolvedActiveTurnKey: String? = {
+                if let explicit = activeTurnKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !explicit.isEmpty,
+                   turns.contains(where: { $0.key == explicit }) {
+                    return explicit
+                }
+                return lastTurnKey
+            }()
+            let isTurnActive = isLatestTurnActive && (turn.key == resolvedActiveTurnKey)
             let isFirstTurn = (turn.key == firstTurnKey)
             let isFirstStepBearingTurn = (turn.key == firstStepBearingTurnKey)
             let turnStableAnchor = stableTurnAnchorKey(for: turn)
@@ -1681,7 +1711,7 @@ enum OrbitStageRowBuilder {
             let visibleSegments = OrbitStageFoldLogic.filterVisibleSegments(rawSegments)
             let trailingLabel = computeTrailingActivityLabel(
                 turn: turn,
-                rawSegments: turn.liveSegments,
+                rawSegments: visibleSegments,
                 isTurnActive: isTurnActive,
                 agentStatusLabel: agentStatusLabel,
                 hasLiveBackgroundTasks: hasLiveBackgroundTasks
@@ -3228,23 +3258,6 @@ struct StageActivityWaveView: View, Equatable {
         return primary
     }
 
-    private func concatenatedNormalPartsText(_ parts: [OrbitStageActivityPart], leadingSeparator: Bool) -> Text {
-        var result = leadingSeparator
-            ? Text(" · ").font(OrbitTypography.subhead(.regular)).foregroundColor(palette.fgMuted)
-            : Text("")
-        for (idx, part) in parts.enumerated() {
-            if idx > 0 {
-                result = result + Text(" · ")
-                    .font(OrbitTypography.subhead(.regular))
-                    .foregroundColor(palette.fgMuted)
-            }
-            result = result + Text(Self.localizedText(for: part))
-                .font(OrbitTypography.subhead(.regular).monospacedDigit())
-                .foregroundColor(palette.fgPrimary)
-        }
-        return result
-    }
-
     private var wrappedAccessibilityText: Text {
         var result = Text("")
         for (idx, part) in summary.parts.enumerated() {
@@ -3279,48 +3292,14 @@ struct StageActivityWaveView: View, Equatable {
         let warningParts = summary.parts.filter { $0.tone == .warning }
         let normalParts = summary.parts.filter { $0.tone == .normal }
 
-        Group {
-            if dynamicTypeSize.isAccessibilitySize {
-                wrappedAccessibilityText
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .orbitStatusPulse(isActive: warningParts.isEmpty && !normalParts.isEmpty)
-            } else {
-                HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    if !warningParts.isEmpty {
-                        let warningText = warningParts.map(Self.localizedText(for:)).joined(separator: " · ")
-                        Text(warningText)
-                            .font(OrbitTypography.subhead(.medium).monospacedDigit())
-                            .foregroundStyle(palette.warning)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .layoutPriority(2)
-                    }
-
-                    if !normalParts.isEmpty {
-                        concatenatedNormalPartsText(normalParts, leadingSeparator: !warningParts.isEmpty)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .orbitStatusPulse(isActive: true)
-                            .layoutPriority(1)
-                    }
-
-                    if let hint = summary.secondaryHint, !hint.isEmpty {
-                        (Text(" · ").foregroundColor(palette.fgMuted)
-                            + Text(hint).foregroundColor(palette.fgMuted))
-                            .font(OrbitTypography.subhead(.regular))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .layoutPriority(0)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-        .contentShape(Rectangle())
+        wrappedAccessibilityText
+            .multilineTextAlignment(.leading)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+            .fixedSize(horizontal: false, vertical: true)
+            .orbitStatusPulse(isActive: warningParts.isEmpty && !normalParts.isEmpty)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+            .contentShape(Rectangle())
     }
 
     var body: some View {
@@ -3650,7 +3629,7 @@ struct StageScopedConversationView: View {
                         }
 
                         Color.clear
-                            .frame(height: max(OrbitSpacing.lg, bottomInset))
+                            .frame(height: max(60, bottomInset))
                             .id(bottomAnchorId)
                             .onAppear {
                                 isBottomAnchorVisible = true

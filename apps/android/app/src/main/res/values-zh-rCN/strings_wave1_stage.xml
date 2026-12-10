@@ -40,6 +40,7 @@
 
     <string name="stage_w1_activity_awaiting_subagents">%1$d 个子代理等待审批</string>
     <string name="stage_w1_activity_running_subagents">%1$d 个子代理运行中</string>
+    <string name="stage_w1_activity_background_tasks">%1$d 个后台任务</string>
     <string name="stage_w1_activity_timers">%1$d 个定时器等待中</string>
     <string name="stage_w1_activity_goal">目标任务运行中</string>
     <string name="stage_w1_subagent_needs_approval">等待审批</string>

@@ -11,8 +11,8 @@ private struct StageSessionKey: Hashable {
 /// Tracks the native viewport without publishing a SwiftUI update for each scroll sample.
 @MainActor
 final class StageScrollAnchorController: NSObject, ObservableObject {
-    private static let nearBottomEnterThreshold: CGFloat = 24
-    private static let nearBottomExitThreshold: CGFloat = 64
+    private static let nearBottomEnterThreshold: CGFloat = 44
+    private static let nearBottomExitThreshold: CGFloat = 84
     private static let prependSettleTimeout: TimeInterval = 0.35
     private static let prependMinSettleWindow: TimeInterval = 0.08
     private static let prependQuietFramesRequired: Int = 4
@@ -763,9 +763,14 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                     self.suppressBottomFollowIsExpansion = false
                 }
                 let remaining = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.contentOffset.y - sv.bounds.height
-                let nearBottom = self.lastReportedNearBottom
+                let rawNearBottom = self.lastReportedNearBottom
                     ? remaining <= Self.nearBottomExitThreshold
                     : remaining <= Self.nearBottomEnterThreshold
+                // Do not falsely flip `nearBottom = false` (which pops Jump-to-Bottom + veil over the bottom
+                // status wave) when programmatic streaming content growth already has an auto-follow task pending.
+                let nearBottom = (!rawNearBottom && self.lastReportedNearBottom && self.bottomFollowTask != nil && !interacting && !movedUp)
+                    ? true
+                    : rawNearBottom
                 let shouldReleasePin = movedUp || OrbitStageDisclosureScrollLogic.shouldReleaseBottomPin(
                     isSuppressedForExpansion: isSuppressed && self.suppressBottomFollowIsExpansion,
                     isNearBottom: nearBottom
@@ -1092,6 +1097,7 @@ struct StreamStageView: View {
 
     private struct RowProjectionInput: Equatable {
         let running: Bool
+        let activeTurnKey: String?
         let status: String?
         let hasBackgroundTasks: Bool
         let stepDisplayMode: OrbitStepDisplayMode
@@ -1101,10 +1107,12 @@ struct StreamStageView: View {
     private var rowProjectionInput: RowProjectionInput {
         let agent = store.activeAgent
         let running = agent?.isForegroundRunning == true && !turns.isEmpty
+        let hasLiveBg = stageState.agentStage?.insights.backgroundTasks.contains(where: { $0.status == .running }) ?? false
         return RowProjectionInput(
             running: running,
+            activeTurnKey: stageState.activeTurnKey,
             status: running ? agent?.statusLabel : nil,
-            hasBackgroundTasks: running && !(stageState.agentStage?.insights.backgroundTasks.isEmpty ?? true),
+            hasBackgroundTasks: running && hasLiveBg,
             stepDisplayMode: store.stepDisplayMode,
             isPersonalAgentSession: agent?.isPersonalRouter == true
         )
@@ -1113,6 +1121,7 @@ struct StreamStageView: View {
     private func updateRowProjection(_ input: RowProjectionInput) {
         stageState.updateCachedFlattenedRows(
             isLatestTurnActive: input.running,
+            activeTurnKey: input.activeTurnKey,
             agentStatusLabel: input.status,
             hasLiveBackgroundTasks: input.hasBackgroundTasks,
             stepDisplayMode: input.stepDisplayMode,
@@ -1147,7 +1156,9 @@ struct StreamStageView: View {
 
     private var trailingDockClearance: CGFloat {
         guard showFloatingComposerDock && isComposerDockMounted else { return 0 }
-        return OrbitDockLayoutLogic.computeTrailingDockClearance(dockHeight: bottomDockHeight, veilHeight: 36)
+        // Reserve 56pt above the composer dock so both the compact bottom feather veil (28-44pt)
+        // and the 48pt Jump-to-Bottom FAB never obscure StageActivityWaveView or the final row.
+        return OrbitDockLayoutLogic.computeTrailingDockClearance(dockHeight: bottomDockHeight, veilHeight: 56)
     }
 
     private var showFloatingComposerDock: Bool {
@@ -2951,6 +2962,9 @@ private struct StageTurnStreamView: View {
                 .onChange(of: stageState.agentStage?.latestSeq) { _ in
                     scheduleBottomFollow(proxy: proxy)
                 }
+                .onChange(of: rowsVersion) { _ in
+                    scheduleBottomFollow(proxy: proxy)
+                }
                 .onChange(of: rows.last?.id) { _ in
                     scheduleBottomFollow(proxy: proxy)
                 }
@@ -2969,7 +2983,7 @@ private struct StageTurnStreamView: View {
                             stops: shouldShowJumpToBottom
                                 ? [
                                     .init(color: palette.canvas.opacity(0.0), location: 0.0),
-                                    .init(color: palette.canvas.opacity(0.62), location: 0.48),
+                                    .init(color: palette.canvas.opacity(0.55), location: 0.52),
                                     .init(color: palette.canvas, location: 1.0)
                                 ]
                                 : [
@@ -2979,7 +2993,7 @@ private struct StageTurnStreamView: View {
                             startPoint: .top,
                             endPoint: .bottom
                         )
-                        .frame(height: shouldShowJumpToBottom ? 64 : 36)
+                        .frame(height: shouldShowJumpToBottom ? 44 : 28)
                         .padding(.bottom, bottomDockHeight)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
@@ -3182,9 +3196,9 @@ private struct StageTurnStreamView: View {
                     }
                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                 }
-                // Secondary safety check when initial LazyVStack layout lands in empty estimated space:
-                // wait one layout pass and re-anchor if still blank.
-                if initial && !scrollController.hasVisibleMountedRow {
+                // Secondary safety check when initial LazyVStack layout lands in estimated space
+                // OR when a tall streaming tail grows after the first scroll pass.
+                if (initial && !scrollController.hasVisibleMountedRow) || !scrollController.isAlreadyFlushAtBottom {
                     Task { @MainActor [weak scrollController] in
                         try? await Task.sleep(nanoseconds: 120_000_000)
                         guard let scrollController, !Task.isCancelled,
@@ -3192,11 +3206,14 @@ private struct StageTurnStreamView: View {
                               wasPinnedToBottom.wrappedValue,
                               !getKeepStageScrolledToTop(),
                               !scrollController.isUserScrollInteracting,
-                              !scrollController.hasVisibleMountedRow else { return }
-                        if let lastRowId = stageState.cachedFlattenedRows.last?.id {
+                              !scrollController.isBottomFollowSuppressedForDisclosure,
+                              !scrollController.hasVisibleMountedRow || !scrollController.isAlreadyFlushAtBottom else { return }
+                        if !scrollController.hasVisibleMountedRow,
+                           let lastRowId = stageState.cachedFlattenedRows.last?.id {
                             proxy.scrollTo(lastRowId, anchor: .bottom)
                         }
                         proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                        scrollController.checkViewportAfterLayout()
                     }
                 }
             }
@@ -3327,12 +3344,14 @@ private struct StageFlattenedRowsList: View, Equatable {
                 )
                 .equatable()
                 .id("stage_activity_wave")
+                .background(StageRowPositionMarker(rowId: "stage_activity_wave", controller: scrollController).equatable())
                 .transition(.opacity)
             }
 
             Color.clear
                 .frame(height: bottomAnchorHeight)
                 .id(bottomAnchorId)
+                .background(StageRowPositionMarker(rowId: bottomAnchorId, controller: scrollController).equatable())
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .background(StageScrollViewBridge(controller: scrollController).equatable())

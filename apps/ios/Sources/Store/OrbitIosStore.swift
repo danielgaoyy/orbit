@@ -1686,23 +1686,29 @@ public final class OrbitIosStore: ObservableObject {
 
     public var activeAgent: FfiAgentCard? {
         guard let aid = selectedAgentId else { return nil }
-        // Prefer freshly updated `HostChanged` host-detail cards over `agentStage?.agent`
-        // (matching Desktop `stream-stage.tsx`) so status transitions (`Running -> Idle / waiting`)
-        // reflect immediately without waiting for another `TimelineChanged` event.
-        if let selectedHostId,
-           let matched = hostDetailsByHostId[selectedHostId]?.agents.first(where: { $0.agentId == aid }) {
-            return matched
+        let stageCard: FfiAgentCard? = {
+            guard let sa = agentStage?.agent,
+                  sa.agentId == aid,
+                  (agentStageHostId == nil || agentStageHostId == selectedHostId) else { return nil }
+            return sa
+        }()
+        let detailCard: FfiAgentCard? = {
+            if let selectedHostId,
+               let matched = hostDetailsByHostId[selectedHostId]?.agents.first(where: { $0.agentId == aid }) {
+                return matched
+            }
+            if currentHostDetail?.host.hostId == selectedHostId,
+               let matched = currentHostDetail?.agents.first(where: { $0.agentId == aid }) {
+                return matched
+            }
+            return nil
+        }()
+        // Prefer whichever card carries a strictly newer `latestSeq`; on ties prefer `detailCard`
+        // so `HostChanged` transitions (`Running -> Idle / waiting`) reflect immediately.
+        if let stageCard, let detailCard {
+            return stageCard.latestSeq > detailCard.latestSeq ? stageCard : detailCard
         }
-        if currentHostDetail?.host.hostId == selectedHostId,
-           let matched = currentHostDetail?.agents.first(where: { $0.agentId == aid }) {
-            return matched
-        }
-        if let stageAgent = agentStage?.agent,
-           stageAgent.agentId == aid,
-           (agentStageHostId == nil || agentStageHostId == selectedHostId) {
-            return stageAgent
-        }
-        return nil
+        return detailCard ?? stageCard
     }
 
     public var isDraftNewSession: Bool {
@@ -4533,10 +4539,12 @@ public final class OrbitIosStore: ObservableObject {
     func refreshStageProjection(using agent: FfiAgentCard? = nil) {
         let card = agent ?? activeAgent
         let running = card?.isForegroundRunning == true && !(agentStage?.turns.isEmpty ?? true)
+        let hasLiveBg = agentStage?.insights.backgroundTasks.contains(where: { $0.status == .running }) ?? false
         stageState.updateCachedFlattenedRows(
             isLatestTurnActive: running,
+            activeTurnKey: stageState.activeTurnKey,
             agentStatusLabel: running ? card?.statusLabel : nil,
-            hasLiveBackgroundTasks: running && !(agentStage?.insights.backgroundTasks.isEmpty ?? true),
+            hasLiveBackgroundTasks: running && hasLiveBg,
             stepDisplayMode: stepDisplayMode,
             isPersonalAgentSession: selectedAgentId != nil && card?.isPersonalRouter == true
         )
@@ -4735,18 +4743,28 @@ public final class OrbitIosStore: ObservableObject {
         }
 
         let reuseAux = canIncremental && delta.auxUnchanged && delta.auxRevision == stageState.auxRevision
-        let projectionAgent = activeAgent ?? stage.agent
+        let projectionAgent: FfiAgentCard? = {
+            if let sa = stage.agent, let aa = activeAgent {
+                return sa.latestSeq >= aa.latestSeq ? sa : aa
+            }
+            return stage.agent ?? activeAgent
+        }()
         let changedMetadata = stageState.auxRevision != delta.auxRevision
         let projectionRunning = projectionAgent?.isForegroundRunning == true && !stage.turns.isEmpty
+        let hasLiveBg = stage.insights.backgroundTasks.contains(where: { $0.status == .running })
         // Prime projection options BEFORE `setAgentStage` so `didSet` flattens exactly once (eliminates double flatten).
         // Pass `replaceFromTurnIndex` hint on incremental tail updates so `OrbitStageStreamState` only re-flattens changed tail turns.
+        if stageState.activeTurnKey != delta.activeTurnKey {
+            stageState.activeTurnKey = delta.activeTurnKey
+        }
         stageState.setIncrementalReplaceHint(
             fromTurnIndex: canIncremental ? Int(delta.replaceFromTurnIndex) : nil
         )
         stageState.prepareProjectionOptions(
             isLatestTurnActive: projectionRunning,
+            activeTurnKey: delta.activeTurnKey,
             agentStatusLabel: projectionRunning ? projectionAgent?.statusLabel : nil,
-            hasLiveBackgroundTasks: projectionRunning && !stage.insights.backgroundTasks.isEmpty,
+            hasLiveBackgroundTasks: projectionRunning && hasLiveBg,
             stepDisplayMode: stepDisplayMode,
             isPersonalAgentSession: selectedAgentId != nil && projectionAgent?.isPersonalRouter == true
         )

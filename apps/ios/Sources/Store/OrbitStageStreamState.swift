@@ -229,6 +229,7 @@ public final class OrbitStageStreamState: ObservableObject {
 
     private struct ProjectionOptions: Equatable {
         var isLatestTurnActive = false
+        var activeTurnKey: String? = nil
         var agentStatusLabel: String?
         var hasLiveBackgroundTasks = false
         var stepDisplayMode: OrbitStepDisplayMode = .defaultMode
@@ -236,7 +237,8 @@ public final class OrbitStageStreamState: ObservableObject {
         var languageCode: String = OrbitL10n.resolvedLanguageCode
 
         func matchesGlobalFields(of other: ProjectionOptions) -> Bool {
-            stepDisplayMode == other.stepDisplayMode
+            activeTurnKey == other.activeTurnKey
+                && stepDisplayMode == other.stepDisplayMode
                 && isPersonalAgentSession == other.isPersonalAgentSession
                 && languageCode == other.languageCode
         }
@@ -271,6 +273,7 @@ public final class OrbitStageStreamState: ObservableObject {
 
     internal func prepareProjectionOptions(
         isLatestTurnActive: Bool,
+        activeTurnKey: String? = nil,
         agentStatusLabel: String?,
         hasLiveBackgroundTasks: Bool,
         stepDisplayMode: OrbitStepDisplayMode,
@@ -278,6 +281,7 @@ public final class OrbitStageStreamState: ObservableObject {
     ) {
         projectionOptions = ProjectionOptions(
             isLatestTurnActive: isLatestTurnActive,
+            activeTurnKey: activeTurnKey,
             agentStatusLabel: agentStatusLabel,
             hasLiveBackgroundTasks: hasLiveBackgroundTasks,
             stepDisplayMode: stepDisplayMode,
@@ -287,6 +291,7 @@ public final class OrbitStageStreamState: ObservableObject {
 
     public func updateCachedFlattenedRows(
         isLatestTurnActive: Bool,
+        activeTurnKey: String? = nil,
         agentStatusLabel: String?,
         hasLiveBackgroundTasks: Bool,
         stepDisplayMode: OrbitStepDisplayMode,
@@ -294,6 +299,7 @@ public final class OrbitStageStreamState: ObservableObject {
     ) {
         let options = ProjectionOptions(
             isLatestTurnActive: isLatestTurnActive,
+            activeTurnKey: activeTurnKey,
             agentStatusLabel: agentStatusLabel,
             hasLiveBackgroundTasks: hasLiveBackgroundTasks,
             stepDisplayMode: stepDisplayMode,
@@ -415,6 +421,7 @@ public final class OrbitStageStreamState: ObservableObject {
                         turns: turns,
                         fromTurnIndex: rebuildFrom,
                         isLatestTurnActive: options.isLatestTurnActive,
+                        activeTurnKey: options.activeTurnKey,
                         agentStatusLabel: options.agentStatusLabel,
                         hasLiveBackgroundTasks: options.hasLiveBackgroundTasks,
                         stepDisplayMode: options.stepDisplayMode,
@@ -480,6 +487,7 @@ public final class OrbitStageStreamState: ObservableObject {
             turns: turns,
             fromTurnIndex: 0,
             isLatestTurnActive: options.isLatestTurnActive,
+            activeTurnKey: options.activeTurnKey,
             agentStatusLabel: options.agentStatusLabel,
             hasLiveBackgroundTasks: options.hasLiveBackgroundTasks,
             stepDisplayMode: options.stepDisplayMode,
@@ -571,6 +579,11 @@ public final class OrbitStageStreamState: ObservableObject {
                 && lhs.revision == rhs.revision
                 && lhs.agent?.statusLabel == rhs.agent?.statusLabel
                 && lhs.agent?.isRunning == rhs.agent?.isRunning
+                && lhs.agent?.isForegroundRunning == rhs.agent?.isForegroundRunning
+                && lhs.agent?.isBackgroundWaiting == rhs.agent?.isBackgroundWaiting
+                && lhs.agent?.hasPendingAsyncWork == rhs.agent?.hasPendingAsyncWork
+                && lhs.agent?.hasRunningSubagents == rhs.agent?.hasRunningSubagents
+                && lhs.agent?.waitingOn == rhs.agent?.waitingOn
                 && lhs.agent?.isAwaitingPermission == rhs.agent?.isAwaitingPermission
                 && lhs.turns.count == rhs.turns.count
                 && lhs.turns.first?.key == rhs.turns.first?.key
@@ -579,7 +592,9 @@ public final class OrbitStageStreamState: ObservableObject {
                 && lhs.pendingPermissions.count == rhs.pendingPermissions.count
                 && lhs.pendingQuestions.count == rhs.pendingQuestions.count
                 && lhs.sessionTurnDiffs.count == rhs.sessionTurnDiffs.count
-                && lhs.insights.backgroundTasks.count == rhs.insights.backgroundTasks.count
+                && lhs.insights.backgroundTasks == rhs.insights.backgroundTasks
+                && lhs.insights.subagents == rhs.insights.subagents
+                && lhs.insights.planSteps == rhs.insights.planSteps
             if unchanged {
                 return
             }
@@ -1025,8 +1040,9 @@ extension OrbitIosStore {
                 let running = card?.isForegroundRunning == true
                 stageState.prepareProjectionOptions(
                     isLatestTurnActive: running,
+                    activeTurnKey: stageState.activeTurnKey,
                     agentStatusLabel: running ? card?.statusLabel : nil,
-                    hasLiveBackgroundTasks: running && !stage.insights.backgroundTasks.isEmpty,
+                    hasLiveBackgroundTasks: running && stage.insights.backgroundTasks.contains(where: { $0.status == .running }),
                     stepDisplayMode: stepDisplayMode,
                     isPersonalAgentSession: selectedAgentId != nil && card?.isPersonalRouter == true
                 )
@@ -1090,8 +1106,9 @@ extension OrbitIosStore {
             let projectedRunning = projectionCard?.isForegroundRunning == true && projectedNonEmpty
             stageState.prepareProjectionOptions(
                 isLatestTurnActive: projectedRunning,
+                activeTurnKey: stageState.activeTurnKey,
                 agentStatusLabel: projectedRunning ? projectionCard?.statusLabel : nil,
-                hasLiveBackgroundTasks: projectedRunning && !nextInsights.backgroundTasks.isEmpty,
+                hasLiveBackgroundTasks: projectedRunning && nextInsights.backgroundTasks.contains(where: { $0.status == .running }),
                 stepDisplayMode: stepDisplayMode,
                 isPersonalAgentSession: selectedAgentId != nil && projectionCard?.isPersonalRouter == true
             )

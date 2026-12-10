@@ -5866,12 +5866,6 @@ public enum OrbitStageActivityWaveLogic {
                 if parentSettled && (sa.providerSubagentId ?? "").isEmpty && sa.isRunning {
                     return false
                 }
-                if !parentSettled,
-                   let childId = sa.childAgentId,
-                   childId.hasPrefix("ag_"),
-                   sa.isCompleted {
-                    return true
-                }
                 return sa.isRunning
             }()
             if isActiveInsight {
@@ -6108,5 +6102,104 @@ public enum OrbitWorkspaceConflictLogic {
         return latestByKey.values
             .sorted { $0.seq > $1.seq }
             .map(\.index)
+    }
+}
+
+// MARK: - Live Activity Anti-Flap Stability Logic
+
+public struct OrbitLiveActivityCandidate: Equatable, Sendable {
+    public let hostId: String
+    public let agentId: String
+    public let isSelected: Bool
+    public let isForegroundRunning: Bool
+    public let isAwaitingPermission: Bool
+    public let hasPendingAsyncWork: Bool
+    public let pendingDecisionCount: Int
+
+    public init(
+        hostId: String,
+        agentId: String,
+        isSelected: Bool,
+        isForegroundRunning: Bool,
+        isAwaitingPermission: Bool,
+        hasPendingAsyncWork: Bool,
+        pendingDecisionCount: Int
+    ) {
+        self.hostId = hostId
+        self.agentId = agentId
+        self.isSelected = isSelected
+        self.isForegroundRunning = isForegroundRunning
+        self.isAwaitingPermission = isAwaitingPermission
+        self.hasPendingAsyncWork = hasPendingAsyncWork
+        self.pendingDecisionCount = pendingDecisionCount
+    }
+
+    public var needsApproval: Bool {
+        isAwaitingPermission || pendingDecisionCount > 0
+    }
+
+    public var isUrgentlyActive: Bool {
+        isForegroundRunning || needsApproval
+    }
+}
+
+public enum OrbitLiveActivityStabilityLogic {
+    /// Hold brief `isRunning: true -> false` inter-turn / subagent-callback gaps before ending a Live Activity
+    /// so iOS updates the existing Activity in-place instead of popping a fresh `"Working"` Dynamic Island banner.
+    public static let graceEndSeconds: TimeInterval = 3.5
+
+    /// Only bypass the 1s throttle for truly urgent transitions:
+    /// disabling Live Activities, starting one from idle, or increasing pending approval count.
+    /// Avoid bypassing on rapid `isRunning: true -> false` flickers or sibling swaps.
+    public static func shouldBypassThrottle(
+        prevWasActive: Bool,
+        prevPendingCount: Int,
+        nextIsDisabled: Bool,
+        nextIsActive: Bool,
+        nextPendingCount: Int
+    ) -> Bool {
+        if nextIsDisabled {
+            return true
+        }
+        if !prevWasActive && nextIsActive {
+            return true
+        }
+        if nextPendingCount > prevPendingCount {
+            return true
+        }
+        return false
+    }
+
+    /// Picks a stable priority target for ActivityKit so concurrent subagent/peer runs do not thrash
+    /// between sessions on `updatedAt` ties. Keeps tracking the currently displayed session while it
+    /// remains foreground-running, awaiting approval, or holding pending async/subagent work unless
+    /// another session newly requires human approval.
+    public static func selectPriorityCandidate(
+        selected: OrbitLiveActivityCandidate?,
+        currentlyTracked: OrbitLiveActivityCandidate?,
+        otherActiveCandidates: [OrbitLiveActivityCandidate]
+    ) -> OrbitLiveActivityCandidate? {
+        // 1. Selected session always wins if it needs approval or is actively foreground-running.
+        if let selected, selected.isUrgentlyActive {
+            return selected
+        }
+        // 2. Any session awaiting human approval takes priority if the currently tracked session does not need approval.
+        if let tracked = currentlyTracked, tracked.needsApproval {
+            return tracked
+        }
+        if let awaitingOther = otherActiveCandidates.first(where: { $0.needsApproval }) {
+            return awaitingOther
+        }
+        // 3. Keep the currently tracked session sticky while it is still running or awaiting async/subagent work.
+        if let tracked = currentlyTracked,
+           tracked.isForegroundRunning || tracked.hasPendingAsyncWork {
+            return tracked
+        }
+        // 4. Otherwise pick the first other foreground-running session.
+        if let runningOther = otherActiveCandidates.first(where: { $0.isForegroundRunning }) {
+            return runningOther
+        }
+        // 5. Fallback to settled tracked session or selected session for graceful teardown.
+        return currentlyTracked ?? selected
     }
 }

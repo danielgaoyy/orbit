@@ -2588,6 +2588,132 @@ export function resolveGitDiffRowActionPath(rowPath: string, selectedPath: strin
   return rowPath;
 }
 
+export interface OrbitHostRootEntry {
+  hostId: string;
+  roots: string[];
+}
+
+export interface OrbitCrossHostFileTarget {
+  hostId: string;
+  cwd: string;
+  path: string;
+}
+
+interface NormalizedAbsoluteHostPath {
+  cleanPath: string;
+  matchKey: string;
+}
+
+interface CrossHostBestMatch {
+  target: OrbitCrossHostFileTarget;
+  matchKeyLen: number;
+}
+
+function isAsciiAlphaChar(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+function normalizeAbsoluteHostPathForCrossHost(raw: string): NormalizedAbsoluteHostPath | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.startsWith('~')) {
+    return null;
+  }
+  const slash = trimmed.split('\\').join('/');
+  const isWinDrive =
+    slash.length >= 3 &&
+    isAsciiAlphaChar(slash.charAt(0)) &&
+    slash.charAt(1) === ':' &&
+    slash.charAt(2) === '/';
+  const isUnc = slash.length > 2 && slash.startsWith('//');
+  const isPosix = slash.startsWith('/') && !isUnc;
+  if (!isWinDrive && !isUnc && !isPosix) {
+    return null;
+  }
+
+  const rawParts = slash.split('/');
+  const segments: string[] = [];
+  for (let i = 0; i < rawParts.length; i++) {
+    const seg = rawParts[i];
+    if (seg.length === 0 || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      return null;
+    }
+    segments.push(seg);
+  }
+  if (segments.length < 2) {
+    return null;
+  }
+
+  const cleanPath = isWinDrive
+    ? segments.join('/')
+    : (isUnc ? `//${segments.join('/')}` : `/${segments.join('/')}`);
+  const matchKey = isWinDrive || isUnc ? cleanPath.toLowerCase() : cleanPath;
+  return {
+    cleanPath: cleanPath,
+    matchKey: matchKey
+  };
+}
+
+/**
+ * Resolves an absolute path against known workspaces/projects/agents across all hosts when a
+ * markdown link omits or mismatches the owning host. Returns a target only when strictly one
+ * distinct host matches so ambiguous paths (e.g. `/tmp/foo.txt`) never misroute.
+ */
+export function resolveUniqueCrossHostFileTarget(
+  rawPath: string,
+  hostEntries: OrbitHostRootEntry[],
+  excludeHostId?: string
+): OrbitCrossHostFileTarget | null {
+  const target = normalizeAbsoluteHostPathForCrossHost(rawPath);
+  if (target === null) {
+    return null;
+  }
+  const cleanExclude = excludeHostId !== undefined ? excludeHostId.trim() : '';
+  const matchesByHost: Map<string, CrossHostBestMatch> = new Map<string, CrossHostBestMatch>();
+
+  for (let i = 0; i < hostEntries.length; i++) {
+    const entry = hostEntries[i];
+    const entryHostId = entry.hostId.trim();
+    if (entryHostId.length === 0 || (cleanExclude.length > 0 && entryHostId === cleanExclude)) {
+      continue;
+    }
+    for (let j = 0; j < entry.roots.length; j++) {
+      const root = normalizeAbsoluteHostPathForCrossHost(entry.roots[j]);
+      if (root === null) {
+        continue;
+      }
+      if (
+        target.matchKey !== root.matchKey &&
+        !target.matchKey.startsWith(`${root.matchKey}/`)
+      ) {
+        continue;
+      }
+      const prev = matchesByHost.get(entryHostId);
+      if (prev === undefined || root.matchKey.length > prev.matchKeyLen) {
+        matchesByHost.set(entryHostId, {
+          target: {
+            hostId: entryHostId,
+            cwd: root.cleanPath,
+            path: target.cleanPath
+          },
+          matchKeyLen: root.matchKey.length
+        });
+      }
+    }
+  }
+
+  if (matchesByHost.size !== 1) {
+    return null;
+  }
+  let matched: OrbitCrossHostFileTarget | null = null;
+  matchesByHost.forEach((item: CrossHostBestMatch): void => {
+    matched = item.target;
+  });
+  return matched;
+}
+
 function normalizeGitRelPathSegments(rawPath: string): string {
   if (rawPath.length === 0) {
     return '';
@@ -4884,4 +5010,93 @@ export function computeActiveWorkspaceConflicts(
   });
   result.sort((a: WorkspaceEventRecordDto, b: WorkspaceEventRecordDto): number => b.seq - a.seq);
   return result;
+}
+
+export interface HarmonyPlanShelfState {
+  visible: boolean;
+  done: number;
+  skipped: number;
+  total: number;
+  allSettled: boolean;
+  hasFailed: boolean;
+  hasRunning: boolean;
+  canDismiss: boolean;
+  isFromPreviousTurn: boolean;
+  versionKey: string;
+}
+
+export function evaluatePlanShelfState(
+  steps: SessionPlanStepDto[],
+  latestTurnAnchorSeq: number | null,
+  isTurnBusy: boolean,
+  dismissedVersionKey: string,
+  hasPendingDecisions: boolean
+): HarmonyPlanShelfState {
+  const total = steps.length;
+  if (total === 0) {
+    return {
+      visible: false,
+      done: 0,
+      skipped: 0,
+      total: 0,
+      allSettled: false,
+      hasFailed: false,
+      hasRunning: false,
+      canDismiss: true,
+      isFromPreviousTurn: false,
+      versionKey: ''
+    };
+  }
+
+  let completed = 0;
+  let skipped = 0;
+  let hasFailed = false;
+  let hasInProgress = false;
+  let latestSeq = steps[0].updated_seq;
+  const keyParts: string[] = [];
+
+  for (let i = 0; i < total; i++) {
+    const step = steps[i];
+    if (step.updated_seq > latestSeq) {
+      latestSeq = step.updated_seq;
+    }
+    if (step.status === 'completed') {
+      completed += 1;
+    } else if (step.status === 'skipped') {
+      skipped += 1;
+    } else if (step.status === 'failed') {
+      hasFailed = true;
+    } else if (step.status === 'in_progress') {
+      hasInProgress = true;
+    }
+    keyParts.push(`${step.id}:${step.status}:${step.updated_seq}`);
+  }
+
+  const done = completed + skipped;
+  const allSettled = done === total;
+  const isFromPreviousTurn =
+    latestTurnAnchorSeq !== null &&
+    (latestTurnAnchorSeq === 0 ? latestSeq > 0 : latestSeq < latestTurnAnchorSeq);
+  const canDismiss = allSettled || !isTurnBusy || isFromPreviousTurn;
+  const versionKey = keyParts.join('|');
+  const retiredByNextTurn = allSettled && isFromPreviousTurn;
+  const keptDismissed =
+    dismissedVersionKey.length > 0 &&
+    dismissedVersionKey === versionKey &&
+    (canDismiss || allSettled);
+  const visible = !hasPendingDecisions && !retiredByNextTurn && !keptDismissed;
+  const hasRunning = hasInProgress && isTurnBusy && !isFromPreviousTurn;
+
+  return {
+    visible: visible,
+    done: done,
+    skipped: skipped,
+    total: total,
+    allSettled: allSettled,
+    hasFailed: hasFailed,
+    hasRunning: hasRunning,
+    canDismiss: canDismiss,
+    isFromPreviousTurn: isFromPreviousTurn,
+    versionKey: versionKey
+  };
 }

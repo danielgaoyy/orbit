@@ -3539,6 +3539,87 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             )
         )
     }
+
+    func testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped() throws {
+        let active = [OrbitPlanShelfStepInput(id: "1", status: .inProgress, updatedSeq: 12)]
+        let activeEval = OrbitPlanShelfLogic.evaluate(
+            steps: active,
+            latestTurnAnchorSeq: 10,
+            isTurnBusy: true,
+            dismissedVersionKey: nil,
+            observedLiveInSession: true
+        )
+        try checkTrue(activeEval.visible)
+        try checkFalse(activeEval.allSettled)
+        try checkTrue(activeEval.hasRunning)
+        try checkFalse(activeEval.canDismiss)
+
+        // Settling live with completed + skipped stays visible across idle until next turn
+        let settled = [
+            OrbitPlanShelfStepInput(id: "1", status: .completed, updatedSeq: 15),
+            OrbitPlanShelfStepInput(id: "2", status: .skipped, updatedSeq: 15)
+        ]
+        let settledStreaming = OrbitPlanShelfLogic.evaluate(
+            steps: settled,
+            latestTurnAnchorSeq: 10,
+            isTurnBusy: true,
+            dismissedVersionKey: nil,
+            observedLiveInSession: true
+        )
+        try checkTrue(settledStreaming.visible)
+        try checkEqual(settledStreaming.done, 2)
+        try checkEqual(settledStreaming.skipped, 1)
+        try checkTrue(settledStreaming.allSettled)
+        try checkTrue(settledStreaming.canDismiss)
+
+        let settledIdle = OrbitPlanShelfLogic.evaluate(
+            steps: settled,
+            latestTurnAnchorSeq: 10,
+            isTurnBusy: false,
+            dismissedVersionKey: nil,
+            observedLiveInSession: true
+        )
+        try checkTrue(settledIdle.visible)
+
+        // Cold-opened historical settled session stays hidden when not observed live
+        let historicalCold = OrbitPlanShelfLogic.evaluate(
+            steps: settled,
+            latestTurnAnchorSeq: 10,
+            isTurnBusy: false,
+            dismissedVersionKey: nil,
+            observedLiveInSession: false
+        )
+        try checkFalse(historicalCold.visible)
+
+        // Manual dismiss hides matching version
+        let dismissedEval = OrbitPlanShelfLogic.evaluate(
+            steps: settled,
+            latestTurnAnchorSeq: 10,
+            isTurnBusy: false,
+            dismissedVersionKey: settledIdle.versionKey,
+            observedLiveInSession: true
+        )
+        try checkFalse(dismissedEval.visible)
+
+        // Sending next turn (optimistic anchorSeq == 0, then committed anchorSeq == 20) retires immediately
+        let nextTurnOptimistic = OrbitPlanShelfLogic.evaluate(
+            steps: settled,
+            latestTurnAnchorSeq: 0,
+            isTurnBusy: true,
+            dismissedVersionKey: nil,
+            observedLiveInSession: true
+        )
+        try checkFalse(nextTurnOptimistic.visible)
+
+        let nextTurnCommitted = OrbitPlanShelfLogic.evaluate(
+            steps: settled,
+            latestTurnAnchorSeq: 20,
+            isTurnBusy: true,
+            dismissedVersionKey: nil,
+            observedLiveInSession: true
+        )
+        try checkFalse(nextTurnCommitted.visible)
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -3644,6 +3725,7 @@ enum OrbitLogicCliMain {
             ("testLiveActivityStabilityAndNoGhostCompletedSubagents", suite.testLiveActivityStabilityAndNoGhostCompletedSubagents),
             ("testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus", suite.testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus),
             ("testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState", suite.testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState),
+            ("testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped", suite.testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped),
         ]
 
         var passed = 0

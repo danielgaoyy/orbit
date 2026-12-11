@@ -25580,3 +25580,86 @@ fn pending_side_question_stream_extends_idle_deadline_and_respects_max_cap() {
     assert!(hit_max2);
     assert_eq!(dl2, st.started_at + max);
 }
+
+#[test]
+fn resolve_registered_local_cwd_for_external_open_handles_tilde_and_registered_roots() {
+    let core = OrbitAppCore::open_in_memory().expect("core");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+    let offer = PairingOffer {
+        host_id: "host_ext_open_test".into(),
+        hostname: "macbook".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "sec".into(),
+    };
+    core.pair_host(&offer.to_qr_uri().expect("uri"))
+        .expect("pair");
+
+    let root = std::env::temp_dir().join(format!("orbit_ext_open_{}", uuid::Uuid::new_v4()));
+    let registered_dir = root.join("registered");
+    let nested_dir = registered_dir.join("docs");
+    let outside_dir = root.join("outside");
+    std::fs::create_dir_all(&nested_dir).expect("mkdir nested");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    let nested_pdf = nested_dir.join("report.pdf");
+    let outside_pdf = outside_dir.join("escape.pdf");
+    std::fs::write(&nested_pdf, b"%PDF-1.4\n").expect("write nested pdf");
+    std::fs::write(&outside_pdf, b"%PDF-1.4\n").expect("write outside pdf");
+
+    let reg_canon = std::fs::canonicalize(&registered_dir).expect("canon reg");
+    let reg_str = registered_dir.to_string_lossy().to_string();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut("host_ext_open_test").expect("host");
+        h.is_local = true;
+        h.discovered_projects.push(DiscoveredProject {
+            path: reg_str.clone(),
+            name: "registered".into(),
+            git_branch: None,
+            is_git_repo: true,
+            last_modified_unix: 0,
+            nested_git_repos: Vec::new(),
+        });
+    }
+
+    assert_eq!(
+        core.resolve_registered_local_cwd_for_external_open(
+            "host_ext_open_test",
+            "~",
+            &nested_pdf.to_string_lossy(),
+        ),
+        Some(reg_canon.to_string_lossy().to_string()),
+        "registered project file opened from cwd=~ should resolve to the registered root"
+    );
+    assert_eq!(
+        core.resolve_registered_local_cwd_for_external_open(
+            "host_ext_open_test",
+            &reg_str,
+            "docs/report.pdf",
+        ),
+        Some(reg_str.clone()),
+        "already-registered cwd must pass through directly"
+    );
+    assert_eq!(
+        core.resolve_registered_local_cwd_for_external_open(
+            "host_ext_open_test",
+            "~",
+            &outside_pdf.to_string_lossy(),
+        ),
+        None,
+        "unregistered external path must stay blocked"
+    );
+    assert_eq!(
+        core.resolve_registered_local_cwd_for_external_open(
+            "host_ext_open_test",
+            "~",
+            &format!("{}/../../outside/escape.pdf", registered_dir.display()),
+        ),
+        None,
+        "parent-dir traversal must stay blocked"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

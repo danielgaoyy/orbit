@@ -445,7 +445,11 @@ export const SidePanelLaunchpad = memo(function SidePanelLaunchpad({
         key: `file:${filePath}`,
         kind: "file",
         filePath,
-        onSelect: () => orbitActions.openFileInSidePanel(filePath),
+        onSelect: () =>
+          orbitActions.openFileInSidePanel(filePath, {
+            hostId: selectedHostId ?? undefined,
+            cwd: cwd || undefined,
+          }),
       });
     }
 
@@ -720,7 +724,13 @@ export const SidePanelLaunchpad = memo(function SidePanelLaunchpad({
                             type="button"
                             title={file.path}
                             {...makeFilePrefetchProps(file.path, {
-                              onOpen: () => orbitActions.openFileInSidePanel(file.path),
+                              hostId: selectedHostId ?? undefined,
+                              cwd: cwd || undefined,
+                              onOpen: () =>
+                                orbitActions.openFileInSidePanel(file.path, {
+                                  hostId: selectedHostId ?? undefined,
+                                  cwd: cwd || undefined,
+                                }),
                             })}
                             className="text-foreground/85 flex h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 text-left text-[12.5px] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
                           >

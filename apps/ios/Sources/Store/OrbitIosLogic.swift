@@ -6516,3 +6516,121 @@ public enum OrbitWorkspaceNavigationLogic {
         return cleanMember
     }
 }
+
+public enum OrbitPlanShelfStepStatus: String, Equatable, Sendable {
+    case pending
+    case inProgress = "in_progress"
+    case completed
+    case skipped
+    case failed
+}
+
+public struct OrbitPlanShelfStepInput: Equatable, Sendable {
+    public let id: String
+    public let status: OrbitPlanShelfStepStatus
+    public let updatedSeq: UInt64
+
+    public init(id: String, status: OrbitPlanShelfStepStatus, updatedSeq: UInt64) {
+        self.id = id
+        self.status = status
+        self.updatedSeq = updatedSeq
+    }
+}
+
+public struct OrbitPlanShelfEvaluation: Equatable, Sendable {
+    public let visible: Bool
+    public let done: Int
+    public let skipped: Int
+    public let total: Int
+    public let allSettled: Bool
+    public let hasFailed: Bool
+    public let hasRunning: Bool
+    public let canDismiss: Bool
+    public let isFromPreviousTurn: Bool
+    public let versionKey: String
+}
+
+public enum OrbitPlanShelfLogic {
+    public static func evaluate(
+        steps: [OrbitPlanShelfStepInput],
+        latestTurnAnchorSeq: UInt64?,
+        isTurnBusy: Bool,
+        dismissedVersionKey: String?,
+        observedLiveInSession: Bool
+    ) -> OrbitPlanShelfEvaluation {
+        let total = steps.count
+        guard total > 0 else {
+            return OrbitPlanShelfEvaluation(
+                visible: false,
+                done: 0,
+                skipped: 0,
+                total: 0,
+                allSettled: false,
+                hasFailed: false,
+                hasRunning: false,
+                canDismiss: true,
+                isFromPreviousTurn: false,
+                versionKey: ""
+            )
+        }
+
+        var completed = 0
+        var skipped = 0
+        var hasFailed = false
+        var hasInProgress = false
+        var latestSeq = steps[0].updatedSeq
+        var keyParts: [String] = []
+        keyParts.reserveCapacity(total)
+
+        for step in steps {
+            if step.updatedSeq > latestSeq {
+                latestSeq = step.updatedSeq
+            }
+            switch step.status {
+            case .completed:
+                completed += 1
+            case .skipped:
+                skipped += 1
+            case .failed:
+                hasFailed = true
+            case .inProgress:
+                hasInProgress = true
+            case .pending:
+                break
+            }
+            keyParts.append("\(step.id):\(step.status.rawValue):\(step.updatedSeq)")
+        }
+
+        let done = completed + skipped
+        let allSettled = done == total
+        let isFromPreviousTurn: Bool
+        if let anchor = latestTurnAnchorSeq {
+            isFromPreviousTurn = anchor == 0 ? latestSeq > 0 : latestSeq < anchor
+        } else {
+            isFromPreviousTurn = false
+        }
+        let canDismiss = allSettled || !isTurnBusy || isFromPreviousTurn
+        let versionKey = keyParts.joined(separator: "|")
+        let retiredByNextTurn = allSettled && isFromPreviousTurn
+        let historicalColdHidden = allSettled && !isTurnBusy && !observedLiveInSession
+        let keptDismissed =
+            (dismissedVersionKey?.isEmpty == false)
+            && dismissedVersionKey == versionKey
+            && (canDismiss || allSettled)
+        let visible = !retiredByNextTurn && !historicalColdHidden && !keptDismissed
+        let hasRunning = hasInProgress && isTurnBusy && !isFromPreviousTurn
+
+        return OrbitPlanShelfEvaluation(
+            visible: visible,
+            done: done,
+            skipped: skipped,
+            total: total,
+            allSettled: allSettled,
+            hasFailed: hasFailed,
+            hasRunning: hasRunning,
+            canDismiss: canDismiss,
+            isFromPreviousTurn: isFromPreviousTurn,
+            versionKey: versionKey
+        )
+    }
+}

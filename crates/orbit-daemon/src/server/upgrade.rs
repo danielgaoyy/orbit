@@ -1091,11 +1091,9 @@ pub(crate) async fn authorize_optional_hooks_cwd(
     Ok(Some(authorized))
 }
 
-pub(crate) fn authorize_workspace_mutation_cwd_sync(
-    store: &OrbitStore,
-    resolved_cwd: &Path,
-) -> Result<PathBuf, String> {
-    let canon_cwd = canonicalize_workspace_root(resolved_cwd)?;
+/// Collect all canonicalized project/workspace directories registered or discovered on this
+/// host (excluding filesystem root, `$HOME`, `.git`, and missing dirs).
+pub(crate) fn collect_authorized_host_roots_sync(store: &OrbitStore) -> Vec<PathBuf> {
     let mut candidate_roots: Vec<String> = Vec::new();
 
     if let Ok(workspaces) = store.list_workspaces() {
@@ -1123,6 +1121,7 @@ pub(crate) fn authorize_workspace_mutation_cwd_sync(
         candidate_roots.push(dp.path);
     }
 
+    let mut roots: Vec<PathBuf> = Vec::new();
     for raw_root in candidate_roots {
         if raw_root.trim().is_empty() {
             continue;
@@ -1130,8 +1129,21 @@ pub(crate) fn authorize_workspace_mutation_cwd_sync(
         let expanded = expand_host_path(&raw_root);
         // `canonicalize_workspace_root` automatically filters out `/`, `$HOME`, `.git`, and missing dirs.
         if let Ok(canon_root) = canonicalize_workspace_root(&expanded)
-            && (canon_cwd == canon_root || canon_cwd.starts_with(&canon_root))
+            && !roots.contains(&canon_root)
         {
+            roots.push(canon_root);
+        }
+    }
+    roots
+}
+
+pub(crate) fn authorize_workspace_mutation_cwd_sync(
+    store: &OrbitStore,
+    resolved_cwd: &Path,
+) -> Result<PathBuf, String> {
+    let canon_cwd = canonicalize_workspace_root(resolved_cwd)?;
+    for canon_root in collect_authorized_host_roots_sync(store) {
+        if canon_cwd == canon_root || canon_cwd.starts_with(&canon_root) {
             return Ok(canon_cwd);
         }
     }

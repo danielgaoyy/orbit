@@ -152,10 +152,9 @@ core_blocking_try! {
         if !c.is_local_host(&host_id) {
             return Err("Only files on the local host can be opened externally".to_string());
         }
-        let authorized_cwd = c
-            .is_registered_local_cwd(&host_id, &cwd)
-            .then_some(cwd.as_str());
-        open_local_file_os(authorized_cwd, &path)
+        let authorized_cwd =
+            c.resolve_registered_local_cwd_for_external_open(&host_id, &cwd, &path);
+        open_local_file_os(authorized_cwd.as_deref(), &path)
     };
 }
 

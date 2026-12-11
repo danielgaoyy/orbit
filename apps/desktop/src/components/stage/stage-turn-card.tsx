@@ -420,6 +420,11 @@ const PersonalAgentReportDetailCard = memo(function PersonalAgentReportDetailCar
   );
   const targetHostId = item.display_source_host_id ?? item.source_host_id ?? fallbackHostId;
   const targetAgentId = item.display_source_agent_id ?? item.source_agent_id ?? null;
+  const targetCwd = useOrbitSelector((s) => {
+    if (!targetHostId || !targetAgentId) return undefined;
+    return s.hostDetails[targetHostId]?.agents.find((a) => a.agent_id === targetAgentId)?.cwd;
+  });
+  const effectiveLinkCwd = targetCwd || (targetHostId === fallbackHostId ? cwd : "~");
   const sourceLabel =
     item.display_source_title?.trim() || item.source_title?.trim() || targetAgentId || "Worker";
 
@@ -461,7 +466,7 @@ const PersonalAgentReportDetailCard = memo(function PersonalAgentReportDetailCar
       {expanded && (
         <div className="mt-1.5 rounded-xl border border-border-subtle bg-surface-recessed px-3 py-2.5 text-[13px] leading-[1.55] text-ink-secondary selectable-text">
           {parsedBlocks && parsedBlocks.length > 0 ? (
-            <MarkdownLinkProvider hostId={targetHostId} cwd={cwd}>
+            <MarkdownLinkProvider hostId={targetHostId} cwd={effectiveLinkCwd}>
               <MarkdownBlocksView blocks={parsedBlocks} streaming={false} />
             </MarkdownLinkProvider>
           ) : (

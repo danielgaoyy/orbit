@@ -1362,15 +1362,17 @@ impl OrbitAppCore {
         max_bytes: Option<u64>,
         expected_etag: Option<String>,
         writable: bool,
+        extra_allowed_roots: Vec<std::path::PathBuf>,
     ) -> Result<RawFileReadResponse, String> {
         tokio::task::spawn_blocking(move || {
-            let local = crate::desktop_ops::read_local_workspace_file_chunk_with_writable(
+            let local = crate::desktop_ops::read_local_workspace_file_chunk_with_roots(
                 &cwd,
                 &path,
                 offset_bytes,
                 max_bytes,
                 expected_etag.as_deref(),
                 writable,
+                &extra_allowed_roots,
             )?;
             Ok(RawFileReadResponse {
                 resolved_path: local.resolved_path,
@@ -1414,6 +1416,17 @@ impl OrbitAppCore {
             (h.session.is_some(), h.is_local)
         };
 
+        let trimmed_path = path.trim();
+        let extra_local_roots = if is_local
+            && (std::path::Path::new(trimmed_path).is_absolute()
+                || trimmed_path.starts_with("~/")
+                || trimmed_path.starts_with(r"~\"))
+        {
+            self.collect_registered_local_roots(host_id)
+        } else {
+            Vec::new()
+        };
+
         if is_local {
             let local_raw = Self::read_local_raw_file(
                 cwd.to_string(),
@@ -1422,6 +1435,7 @@ impl OrbitAppCore {
                 max_bytes,
                 expected_etag.clone(),
                 has_session,
+                extra_local_roots.clone(),
             )
             .await;
             match local_raw {
@@ -1467,6 +1481,7 @@ impl OrbitAppCore {
                     max_bytes,
                     expected_etag,
                     false,
+                    extra_local_roots.clone(),
                 )
                 .await
                 .map_err(|_| err)?
@@ -1479,6 +1494,7 @@ impl OrbitAppCore {
                     max_bytes,
                     expected_etag,
                     false,
+                    extra_local_roots,
                 )
                 .await?
             }

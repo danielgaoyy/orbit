@@ -19,7 +19,7 @@ import {
   ScrollText,
   X,
 } from "lucide-react";
-import { MarkdownBlocksView } from "@/components/markdown-blocks";
+import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ShortcutKbd } from "@/components/ui/kbd";
@@ -422,7 +422,9 @@ function PlanReviewCardInner({
                 {t("planReview.emptyPlan")}
               </p>
             ) : previewBlocks && previewBlocks.length > 0 ? (
-              <MarkdownBlocksView blocks={previewBlocks} compact />
+              <MarkdownLinkProvider hostId={hostId} cwd={cwd}>
+                <MarkdownBlocksView blocks={previewBlocks} compact />
+              </MarkdownLinkProvider>
             ) : (
               <pre className="text-ink-primary m-0 font-sans text-[13px] leading-[1.55] whitespace-pre-wrap break-words">
                 {draft.markdown}

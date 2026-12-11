@@ -2809,93 +2809,146 @@ impl OrbitAppCore {
             .unwrap_or(false)
     }
 
+    fn resolve_non_root_local_dir(
+        raw: &str,
+        canon_home: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        let t = raw.trim();
+        if t.is_empty() || t == "~" {
+            return None;
+        }
+        let expanded = if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix(r"~\")) {
+            crate::desktop_ops::resolve_user_home()?.join(rest)
+        } else {
+            std::path::PathBuf::from(t)
+        };
+        let canon = std::fs::canonicalize(&expanded).ok()?;
+        if !canon.is_dir() || canon.parent().is_none() {
+            return None;
+        }
+        if canon_home.is_some_and(|home| canon == home) {
+            return None;
+        }
+        Some(canon)
+    }
+
+    /// Collect all canonicalized registered/discovered project roots on `host_id` when local.
+    pub fn collect_registered_local_roots(&self, host_id: &str) -> Vec<std::path::PathBuf> {
+        let canon_home =
+            crate::desktop_ops::resolve_user_home().and_then(|h| std::fs::canonicalize(h).ok());
+        let mut raw_roots: Vec<String> = Vec::new();
+        if let Ok(hosts) = self.hosts.read() {
+            let Some(h) = hosts.get(host_id) else {
+                return Vec::new();
+            };
+            if !h.is_local {
+                return Vec::new();
+            }
+            for ws in &h.workspaces {
+                raw_roots.push(ws.cwd.clone());
+                if let Some(src) = ws.source_cwd.as_ref() {
+                    raw_roots.push(src.clone());
+                }
+                if let Some(root) = ws.project_root.as_ref() {
+                    raw_roots.push(root.clone());
+                }
+            }
+            for ag in h.agents.values() {
+                raw_roots.push(ag.cwd.clone());
+            }
+            for proj in &h.discovered_projects {
+                raw_roots.push(proj.path.clone());
+            }
+        } else {
+            return Vec::new();
+        }
+        if let Ok(projects) = self.projects.read() {
+            for proj in projects.values() {
+                if proj.host_id == host_id {
+                    raw_roots.extend(proj.directories.iter().cloned());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for raw in raw_roots {
+            if let Some(canon) = Self::resolve_non_root_local_dir(&raw, canon_home.as_deref())
+                && !out.contains(&canon)
+            {
+                out.push(canon);
+            }
+        }
+        out
+    }
+
     /// Verify that `cwd` resolves to (or inside) a registered workspace, agent `cwd`,
     /// discovered project root, or sidebar project directory on the given local host.
     /// Rejects unregistered roots, `"~"`, `$HOME`, and filesystem root `"/"`.
     pub fn is_registered_local_cwd(&self, host_id: &str, cwd: &str) -> bool {
-        let trimmed = cwd.trim();
-        if trimmed.is_empty() || trimmed == "~" {
-            return false;
-        }
-        let resolve_dir = |raw: &str| -> Option<std::path::PathBuf> {
-            let t = raw.trim();
-            if t.is_empty() || t == "~" {
-                return None;
-            }
-            let expanded = if let Some(rest) = t.strip_prefix("~/") {
-                crate::desktop_ops::resolve_user_home()?.join(rest)
-            } else {
-                std::path::PathBuf::from(t)
-            };
-            let canon = std::fs::canonicalize(&expanded).ok()?;
-            if !canon.is_dir() || canon.parent().is_none() {
-                return None;
-            }
-            Some(canon)
-        };
-
-        let Some(canon_cwd) = resolve_dir(trimmed) else {
-            return false;
-        };
         let canon_home =
             crate::desktop_ops::resolve_user_home().and_then(|h| std::fs::canonicalize(h).ok());
-        if canon_home.as_ref().is_some_and(|home| canon_cwd == *home) {
+        let Some(canon_cwd) = Self::resolve_non_root_local_dir(cwd, canon_home.as_deref()) else {
             return false;
-        }
-
-        let matches_registered_root = |raw: &str| -> bool {
-            let Some(canon_root) = resolve_dir(raw) else {
-                return false;
-            };
-            if canon_home.as_ref().is_some_and(|home| canon_root == *home) {
-                return false;
-            }
-            canon_cwd == canon_root || canon_cwd.starts_with(&canon_root)
         };
+        self.collect_registered_local_roots(host_id)
+            .into_iter()
+            .any(|canon_root| canon_cwd == canon_root || canon_cwd.starts_with(&canon_root))
+    }
 
-        if let Ok(hosts) = self.hosts.read() {
-            let Some(h) = hosts.get(host_id) else {
-                return false;
-            };
-            if !h.is_local {
-                return false;
-            }
-            if h.workspaces.iter().any(|ws| {
-                matches_registered_root(&ws.cwd)
-                    || ws
-                        .source_cwd
-                        .as_deref()
-                        .is_some_and(&matches_registered_root)
-                    || ws
-                        .project_root
-                        .as_deref()
-                        .is_some_and(&matches_registered_root)
-            }) {
-                return true;
-            }
-            if h.agents.values().any(|ag| matches_registered_root(&ag.cwd)) {
-                return true;
-            }
-            if h.discovered_projects
-                .iter()
-                .any(|proj| matches_registered_root(&proj.path))
-            {
-                return true;
-            }
+    /// Resolve a safe registered local `cwd` for `open_local_file_externally`:
+    /// uses `cwd` when registered, or resolves an absolute/`~/` target path against this local
+    /// host's registered roots so files opened from `"~"` (e.g., Personal Agent) or sibling
+    /// registered projects work safely without opening arbitrary host files.
+    pub fn resolve_registered_local_cwd_for_external_open(
+        &self,
+        host_id: &str,
+        cwd: &str,
+        raw_path: &str,
+    ) -> Option<String> {
+        if self.is_registered_local_cwd(host_id, cwd) {
+            return Some(cwd.to_string());
+        }
+        let trimmed = raw_path.trim();
+        let candidate = if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix(r"~\"))
+        {
+            crate::desktop_ops::resolve_user_home()?.join(rest)
         } else {
-            return false;
+            let p = std::path::Path::new(trimmed);
+            if !p.is_absolute() {
+                return None;
+            }
+            p.to_path_buf()
+        };
+        if candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
         }
-
-        if let Ok(projects) = self.projects.read() {
-            return projects.values().any(|proj| {
-                proj.host_id == host_id
-                    && proj
-                        .directories
-                        .iter()
-                        .any(|dir| matches_registered_root(dir))
-            });
+        let canonical_target = std::fs::canonicalize(&candidate).ok()?;
+        if crate::desktop_ops::is_sensitive_local_read_only_path(&canonical_target)
+            || canonical_target.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(seg)
+                        if seg.to_string_lossy().eq_ignore_ascii_case(".git")
+                )
+            })
+        {
+            return None;
         }
-        false
+        let canon_orbit_home = crate::desktop_ops::resolve_orbit_home_dir()
+            .and_then(|oh| std::fs::canonicalize(oh).ok());
+        for root in self.collect_registered_local_roots(host_id) {
+            if canon_orbit_home.as_ref().is_some_and(|oh| root == *oh) {
+                continue;
+            }
+            if canonical_target.starts_with(&root) {
+                return Some(root.to_string_lossy().to_string());
+            }
+        }
+        None
     }
 
     pub async fn set_project_hooks_trust_on_host(

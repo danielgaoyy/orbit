@@ -70,7 +70,9 @@ const toProviderKind = (provider: string): ProviderKind =>
 function formatUsd(amount: number): string {
   if (!Number.isFinite(amount) || amount <= 0) return "$0.00";
   if (amount < 0.01) return `$${amount.toFixed(4)}`;
-  return amount < 100 ? `$${amount.toFixed(2)}` : `$${amount.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  return amount < 100
+    ? `$${amount.toFixed(2)}`
+    : `$${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 function formatCompactTokens(tokens: number): string {
@@ -311,7 +313,21 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
     };
   }, [breakdownRows]);
 
-  const visibleRows = breakdownExpanded ? sortedRows : sortedRows.slice(0, DEFAULT_VISIBLE_ROWS);
+  const visibleRows = useMemo(
+    () => (breakdownExpanded ? sortedRows : sortedRows.slice(0, DEFAULT_VISIBLE_ROWS)),
+    [breakdownExpanded, sortedRows],
+  );
+  const formattedBreakdownValues = useMemo(
+    () =>
+      visibleRows.map((row) =>
+        totalCost > 0 ? formatUsd(row.cost) : formatCompactTokens(row.tokens),
+      ),
+    [visibleRows, totalCost],
+  );
+  const breakdownValueMinWidthCh = useMemo(
+    () => Math.max(7, ...formattedBreakdownValues.map((value) => value.length)),
+    [formattedBreakdownValues],
+  );
   const rangeOptions: readonly SegmentedOption<RangeDaysKey>[] = [
     { value: "7", label: t("usage.days", { days: 7 }) },
     { value: "30", label: t("usage.days", { days: 30 }) },
@@ -408,130 +424,155 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                       )}
                     </div>
                     {windowGroups.length > 0 && (
-                      <div className="flex flex-col gap-4">
-                        {windowGroups.map((groupItem, groupIdx) => (
-                          <div
-                            key={groupItem.group ?? "__default__"}
-                            className={cn(
-                              "flex flex-col gap-2",
-                              groupIdx > 0 && "border-border-subtle/70 border-t pt-4",
-                            )}
-                          >
-                            {groupItem.group && (
+                      <div
+                        data-slot={windowGroups.length >= 2 ? "quota-group-grid" : undefined}
+                        className={cn(
+                          windowGroups.length >= 2
+                            ? "grid grid-cols-1 gap-y-4 @lg:grid-cols-2 @lg:gap-x-0 @lg:gap-y-5"
+                            : "flex flex-col gap-4",
+                        )}
+                      >
+                        {windowGroups.map((groupItem, groupIdx) => {
+                          const singleGroupGrid =
+                            windowGroups.length === 1 && groupItem.windows.length >= 2;
+                          return (
+                            <div
+                              key={groupItem.group ?? "__default__"}
+                              className={cn(
+                                "flex min-w-0 flex-col gap-2",
+                                windowGroups.length >= 2
+                                  ? cn(
+                                      groupIdx > 0 && "border-border-subtle/70 border-t pt-4",
+                                      groupIdx < 2 && "@lg:border-t-0 @lg:pt-0",
+                                      groupIdx % 2 === 0
+                                        ? "@lg:pr-6"
+                                        : "@lg:border-border-subtle/70 @lg:border-l @lg:pl-6",
+                                    )
+                                  : groupIdx > 0 && "border-border-subtle/70 border-t pt-4",
+                              )}
+                            >
+                              {groupItem.group && (
+                                <div
+                                  data-slot="quota-group-heading"
+                                  className="text-ink-muted text-[11px] font-medium leading-[1.35]"
+                                >
+                                  {groupItem.group}
+                                </div>
+                              )}
                               <div
-                                data-slot="quota-group-heading"
-                                className="text-ink-muted text-[11px] font-medium leading-[1.35]"
+                                className={cn(
+                                  singleGroupGrid
+                                    ? "grid grid-cols-1 gap-3 @lg:grid-cols-2 @lg:gap-x-12 @lg:gap-y-4"
+                                    : "flex flex-col gap-3",
+                                )}
                               >
-                                {groupItem.group}
-                              </div>
-                            )}
-                            <div className="flex flex-col gap-3">
-                              {groupItem.windows.map((parsed, windowIdx) => {
-                                const w = parsed.window;
-                                const displayLabel = formatQuotaWindowLabel(parsed, t);
-                                const isUnknown =
-                                  Boolean(w.unknown) || !Number.isFinite(w.used_percent);
-                                const resetLabel = formatResetTime(w.resets_at);
-                                const forecast =
-                                  forecastByKey.get(
-                                    `${q.provider}::${q.account_slot_id ?? ""}::${parsed.rawLabel}`,
-                                  ) ??
-                                  forecastByKey.get(`${q.provider}::::${parsed.rawLabel}`) ??
-                                  null;
-                                const depletionLabel =
-                                  !isUnknown &&
-                                  forecast?.estimated_depletion_secs != null &&
-                                  forecast.burn_rate_pct_per_hour > 0.01
-                                    ? t("usage.pace", {
-                                        duration: formatDurationShort(
-                                          forecast.estimated_depletion_secs,
-                                        ),
-                                      })
-                                    : null;
-                                const isDanger = !isUnknown && w.used_percent >= 90;
-                                const isWarning = !isUnknown && !isDanger && w.used_percent >= 75;
-                                const progressAriaLabel = groupItem.group
-                                  ? `${formatProviderLabel(q.provider)} ${groupItem.group} ${displayLabel}`
-                                  : `${formatProviderLabel(q.provider)} ${displayLabel}`;
-                                return (
-                                  <div
-                                    key={`${parsed.rawLabel}::${windowIdx}`}
-                                    data-slot="quota-window-row"
-                                    className="flex flex-col gap-1"
-                                  >
-                                    <div className="flex items-baseline justify-between gap-3">
-                                      <span
-                                        data-slot="quota-window-label"
-                                        className="text-ink-primary min-w-0 flex-1 break-words text-[13px] leading-[1.45]"
-                                      >
-                                        {displayLabel}
-                                      </span>
-                                      <span
-                                        data-slot="quota-window-value"
-                                        className={cn(
-                                          "shrink-0 text-right font-mono text-[13px] font-medium leading-[1.45] tabular-nums",
-                                          isUnknown
-                                            ? "text-ink-muted"
-                                            : isDanger
-                                              ? "text-signal-danger"
-                                              : isWarning
-                                                ? "text-signal-warning"
-                                                : "text-ink-primary",
-                                        )}
-                                      >
-                                        {isUnknown ? "—" : `${Math.round(w.used_percent)}%`}
-                                      </span>
-                                    </div>
-                                    <Progress
-                                      value={
-                                        isUnknown
-                                          ? 0
-                                          : Math.min(100, Math.max(0, w.used_percent))
-                                      }
-                                      max={100}
-                                      aria-label={progressAriaLabel}
-                                      className="h-[4px]"
-                                      indicatorClassName={
-                                        isDanger
-                                          ? "bg-signal-danger"
-                                          : isWarning
-                                            ? "bg-signal-warning"
-                                            : "bg-ink-secondary"
-                                      }
-                                    />
-                                    {(resetLabel || depletionLabel) && (
-                                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-[1.35] tabular-nums">
-                                        {resetLabel && (
-                                          <span className="text-ink-muted">{resetLabel}</span>
-                                        )}
-                                        {resetLabel && depletionLabel && (
-                                          <span aria-hidden className="text-ink-faint">
-                                            ·
-                                          </span>
-                                        )}
-                                        {depletionLabel && (
-                                          <span
-                                            className={cn(
-                                              "inline-flex items-center gap-1",
-                                              forecast?.likely_to_exhaust_before_reset
-                                                ? "text-signal-warning font-medium"
-                                                : "text-ink-muted",
-                                            )}
-                                          >
-                                            {forecast?.likely_to_exhaust_before_reset && (
-                                              <span className="bg-signal-warning size-[6px] shrink-0 rounded-full" />
-                                            )}
-                                            <span>{depletionLabel}</span>
-                                          </span>
-                                        )}
+                                {groupItem.windows.map((parsed, windowIdx) => {
+                                  const w = parsed.window;
+                                  const displayLabel = formatQuotaWindowLabel(parsed, t);
+                                  const isUnknown =
+                                    Boolean(w.unknown) || !Number.isFinite(w.used_percent);
+                                  const resetLabel = formatResetTime(w.resets_at);
+                                  const forecast =
+                                    forecastByKey.get(
+                                      `${q.provider}::${q.account_slot_id ?? ""}::${parsed.rawLabel}`,
+                                    ) ??
+                                    forecastByKey.get(`${q.provider}::::${parsed.rawLabel}`) ??
+                                    null;
+                                  const depletionLabel =
+                                    !isUnknown &&
+                                    forecast?.estimated_depletion_secs != null &&
+                                    forecast.burn_rate_pct_per_hour > 0.01
+                                      ? t("usage.pace", {
+                                          duration: formatDurationShort(
+                                            forecast.estimated_depletion_secs,
+                                          ),
+                                        })
+                                      : null;
+                                  const isDanger = !isUnknown && w.used_percent >= 90;
+                                  const isWarning = !isUnknown && !isDanger && w.used_percent >= 75;
+                                  const progressAriaLabel = groupItem.group
+                                    ? `${formatProviderLabel(q.provider)} ${groupItem.group} ${displayLabel}`
+                                    : `${formatProviderLabel(q.provider)} ${displayLabel}`;
+                                  return (
+                                    <div
+                                      key={`${parsed.rawLabel}::${windowIdx}`}
+                                      data-slot="quota-window-row"
+                                      className="flex min-w-0 flex-col gap-1"
+                                    >
+                                      <div className="flex items-baseline justify-between gap-3">
+                                        <span
+                                          data-slot="quota-window-label"
+                                          className="text-ink-primary min-w-0 flex-1 break-words text-[13px] leading-[1.45]"
+                                        >
+                                          {displayLabel}
+                                        </span>
+                                        <span
+                                          data-slot="quota-window-value"
+                                          className={cn(
+                                            "shrink-0 text-right font-mono text-[13px] font-medium leading-[1.45] tabular-nums",
+                                            isUnknown
+                                              ? "text-ink-muted"
+                                              : isDanger
+                                                ? "text-signal-danger"
+                                                : isWarning
+                                                  ? "text-signal-warning"
+                                                  : "text-ink-primary",
+                                          )}
+                                        >
+                                          {isUnknown ? "—" : `${Math.round(w.used_percent)}%`}
+                                        </span>
                                       </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
+                                      <Progress
+                                        value={
+                                          isUnknown
+                                            ? 0
+                                            : Math.min(100, Math.max(0, w.used_percent))
+                                        }
+                                        max={100}
+                                        aria-label={progressAriaLabel}
+                                        className="h-[4px]"
+                                        indicatorClassName={
+                                          isDanger
+                                            ? "bg-signal-danger"
+                                            : isWarning
+                                              ? "bg-signal-warning"
+                                              : "bg-ink-secondary"
+                                        }
+                                      />
+                                      {(resetLabel || depletionLabel) && (
+                                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-[1.35] tabular-nums">
+                                          {resetLabel && (
+                                            <span className="text-ink-muted">{resetLabel}</span>
+                                          )}
+                                          {resetLabel && depletionLabel && (
+                                            <span aria-hidden className="text-ink-faint">
+                                              ·
+                                            </span>
+                                          )}
+                                          {depletionLabel && (
+                                            <span
+                                              className={cn(
+                                                "inline-flex items-center gap-1",
+                                                forecast?.likely_to_exhaust_before_reset
+                                                  ? "text-signal-warning font-medium"
+                                                  : "text-ink-muted",
+                                              )}
+                                            >
+                                              {forecast?.likely_to_exhaust_before_reset && (
+                                                <span className="bg-signal-warning size-[6px] shrink-0 rounded-full" />
+                                              )}
+                                              <span>{depletionLabel}</span>
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -862,7 +903,7 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
           {insightsEmptyOrLoading ?? (sortedRows.length === 0 ? (
             <p className="text-ink-muted px-4 py-6 text-center text-[13px]">{t("usage.noActivity")}</p>
           ) : (
-            visibleRows.map((row) => {
+            visibleRows.map((row, idx) => {
               const rowMetric = totalCost > 0 ? row.cost : row.tokens;
               const barPct = peakMetric > 0 ? (rowMetric / peakMetric) * 100 : 0;
               return (
@@ -871,13 +912,17 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                     {row.provider ? <ProviderIcon provider={toProviderKind(row.provider)} className="size-[14px]" /> : <Folder className="text-ink-muted size-[14px]" />}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
                       <span className="text-ink-primary min-w-0 flex-1 truncate text-[13px] font-medium">{row.label}</span>
                       <div className="bg-surface-recessed h-[4px] w-[72px] shrink-0 overflow-hidden rounded-full @md:w-[104px]">
                         <div className="bg-ink-secondary h-full rounded-full" style={{ width: `${barPct}%` }} />
                       </div>
-                      <span className="text-ink-primary w-[68px] shrink-0 text-right font-mono text-[13px] font-medium tabular-nums">
-                        {totalCost > 0 ? formatUsd(row.cost) : formatCompactTokens(row.tokens)}
+                      <span
+                        data-slot="usage-breakdown-value"
+                        style={{ minWidth: `${breakdownValueMinWidthCh}ch` }}
+                        className="text-ink-primary shrink-0 whitespace-nowrap text-right font-mono text-[13px] font-medium tabular-nums"
+                      >
+                        {formattedBreakdownValues[idx]}
                       </span>
                     </div>
                     <div className="text-ink-faint mt-1 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums">

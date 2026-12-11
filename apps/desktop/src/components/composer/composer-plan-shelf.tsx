@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -21,14 +21,12 @@ import { useI18n } from "@/lib/i18n";
 import type { SessionPlanStepView } from "@/lib/orbit-ipc";
 import { cn } from "@/lib/utils";
 import {
-  PLAN_AUTO_DISMISS_MS,
   createPlanShelfCache,
   describePlan,
   reconcilePlanShelf,
   traceStatus,
   type PlanActivityMode,
   type PlanRowState,
-  type PlanShelfPreference,
 } from "./composer-plan-shelf-model";
 
 const sessionPreferences = createPlanShelfCache();
@@ -101,8 +99,6 @@ export const ComposerPlanShelf = memo(function ComposerPlanShelf({
 
 type DescribedPlan = NonNullable<ReturnType<typeof describePlan>>;
 
-const COLLAPSE_HOVER_RESYNC_MS = 220;
-
 function SessionPlanShelf({
   scope,
   planSteps,
@@ -127,58 +123,37 @@ function SessionPlanShelf({
     sessionPreferences.save(scope, preference);
   }, [scope, preference]);
 
-  const handleAutoDismiss = useCallback((version: string, latestSeq: number) => {
-    setSaved((prev) =>
-      prev && prev.version === version && prev.latestSeq === latestSeq
-        ? { ...prev, dismissed: true, settledLive: false }
-        : prev,
-    );
-  }, []);
-
   if (!plan || !preference || preference.dismissed) return null;
 
   return (
     <VisiblePlanShelf
       plan={plan}
-      preference={preference}
       open={open}
       hasPendingDecisions={hasPendingDecisions}
       onOpenChange={(nextOpen) => {
         if (!hasPendingDecisions) {
-          setSaved({
-            ...preference,
-            open: nextOpen,
-            settledLive: nextOpen ? false : plan.shouldAutoDismiss,
-          });
+          setSaved({ ...preference, open: nextOpen });
         }
       }}
-      onDismiss={() => setSaved({ ...preference, dismissed: true, settledLive: false })}
-      onAutoDismiss={handleAutoDismiss}
+      onDismiss={() => setSaved({ ...preference, dismissed: true })}
     />
   );
 }
 
 function VisiblePlanShelf({
   plan,
-  preference,
   open,
   hasPendingDecisions,
   onOpenChange,
   onDismiss,
-  onAutoDismiss,
 }: {
   plan: DescribedPlan;
-  preference: PlanShelfPreference;
   open: boolean;
   hasPendingDecisions: boolean;
   onOpenChange: (nextOpen: boolean) => void;
   onDismiss: () => void;
-  onAutoDismiss: (version: string, latestSeq: number) => void;
 }) {
   const { t } = useI18n();
-  // Kept on the mounted shelf body so unmounting (dismiss / turn retirement) always resets hover.
-  const [hovered, setHovered] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
 
@@ -188,40 +163,6 @@ function VisiblePlanShelf({
       triggerRef.current?.focus({ preventScroll: true });
     }
   }, [open]);
-
-  useEffect(() => {
-    if (open) return;
-    // When the shelf auto-collapses on completion, layout shrinks out from under a stationary
-    // pointer and WebKit/Chromium may not fire `mouseleave`. Re-sync hover immediately and once
-    // the 180ms collapse animation settles so auto-dismiss is never stranded by stale hover state.
-    const syncHover = () => {
-      setHovered(Boolean(containerRef.current?.matches(":hover")));
-    };
-    const raf = window.requestAnimationFrame(syncHover);
-    const settleTimer = window.setTimeout(syncHover, COLLAPSE_HOVER_RESYNC_MS);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      window.clearTimeout(settleTimer);
-    };
-  }, [open]);
-
-  // Auto-dismiss cleanly after a brief dwell once a live plan finishes all steps.
-  // Pause auto-dismiss while the reader is hovering or manually inspecting the list.
-  const shouldScheduleAutoDismiss = Boolean(
-    preference.settledLive &&
-      plan.shouldAutoDismiss &&
-      !open &&
-      !hovered &&
-      !hasPendingDecisions,
-  );
-  const { version, latestSeq } = preference;
-  useEffect(() => {
-    if (!shouldScheduleAutoDismiss) return;
-    const timer = window.setTimeout(() => {
-      onAutoDismiss(version, latestSeq);
-    }, PLAN_AUTO_DISMISS_MS);
-    return () => window.clearTimeout(timer);
-  }, [shouldScheduleAutoDismiss, version, latestSeq, onAutoDismiss]);
 
   const { rows, done, skipped, headline } = plan;
   const progress = t("plan.progress", { done, total: rows.length });
@@ -238,12 +179,9 @@ function VisiblePlanShelf({
   return (
     <div className="w-full px-[24px] pb-2">
       <Collapsible
-        ref={containerRef}
         data-slot="composer-plan-shelf"
         open={open}
         onOpenChange={onOpenChange}
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
         className={cn(
           "composer-queue-surface orbit-stage-enter mx-auto w-full max-w-[var(--orbit-stage-max-w,740px)] overflow-hidden rounded-2xl transition-[opacity,border-color] duration-180 ease-[var(--ease-out-quart)]",
           hasPendingDecisions && "opacity-75",

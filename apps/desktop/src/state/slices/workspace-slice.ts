@@ -2,8 +2,10 @@ import {
   t,
 } from "@/lib/i18n";
 import {
+  type CrossHostRootEntry,
   normalizeLineRange,
   normalizeWorkspacePathCandidate,
+  resolveUniqueCrossHostFileTarget,
   resolveUniqueWorkspaceFileSuffix,
 } from "@/lib/file-links";
 import {
@@ -40,6 +42,7 @@ import {
   applyReopenClosedSidePanelTab,
   normalizeSidePanelSplit,
   pushClosedSidePanelTab,
+  resolveActiveFileTargetScope,
   resolveCurrentTabScope,
   resolveSidebarYieldForSidePanel,
 } from "../side-panel-scope";
@@ -60,6 +63,7 @@ import type {
   DiffLayoutMode,
   FileEditorDraftState,
   FileViewCacheEntry,
+  OrbitUiState,
   OverviewSectionId,
   ReviewScope,
   SidePanelOpenSource,
@@ -67,6 +71,44 @@ import type {
   SideQuestionEntry,
   SideQuestionModelOverride,
 } from "../store-types";
+
+function collectDesktopHostRootEntries(snap: OrbitUiState): CrossHostRootEntry[] {
+  const rootsByHost = new Map<string, Set<string>>();
+  const pushRoot = (hid: string | undefined | null, candidate: string | undefined | null) => {
+    const h = hid?.trim();
+    const c = candidate?.trim();
+    if (!h || !c || c === "~" || c.startsWith("~/")) return;
+    let set = rootsByHost.get(h);
+    if (!set) {
+      set = new Set<string>();
+      rootsByHost.set(h, set);
+    }
+    set.add(c);
+  };
+
+  for (const project of snap.fleet.projects ?? []) {
+    for (const dir of project.directories ?? []) {
+      pushRoot(project.host_id, dir);
+    }
+  }
+  for (const [hid, detail] of Object.entries(snap.hostDetails)) {
+    for (const dp of detail.discovered_projects ?? []) {
+      pushRoot(hid, dp.path);
+    }
+    for (const ws of detail.workspaces ?? []) {
+      pushRoot(hid, ws.cwd);
+      pushRoot(hid, ws.source_cwd);
+      pushRoot(hid, ws.project_root);
+    }
+    for (const ag of detail.agents ?? []) {
+      pushRoot(hid, ag.cwd);
+    }
+  }
+  return Array.from(rootsByHost.entries()).map(([hid, roots]) => ({
+    hostId: hid,
+    roots: Array.from(roots),
+  }));
+}
 
 export function createWorkspaceSlice(ctx: OrbitStoreContext) {
   const {
@@ -846,7 +888,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       },
     ): void {
       const snap = getState();
-      const scope = resolveCurrentTabScope(snap);
+      const scope = resolveActiveFileTargetScope(snap);
       const hostId = opts?.hostId ?? scope.hostId ?? snap.selectedHostId;
       const cwd = opts?.cwd ?? scope.cwd ?? snap.selectedWorkspaceCwd ?? "~";
       const normalizedCandidate = normalizeWorkspacePathCandidate(rawPath, cwd);
@@ -897,9 +939,15 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         ),
       );
 
-      const replaceFailedFileTab = (resolvedAltPath: string) => {
-        const nextTabId = `tab:file:${hostId}::${cwd}::${resolvedAltPath}`;
-        const nextTitle = basenameFromPath(resolvedAltPath) || resolvedAltPath;
+      const replaceFailedFileTab = (resolved: {
+        hostId?: string;
+        cwd?: string;
+        filePath: string;
+      }) => {
+        const nextHostId = resolved.hostId ?? hostId;
+        const nextCwd = resolved.cwd ?? cwd;
+        const nextTabId = `tab:file:${nextHostId}::${nextCwd}::${resolved.filePath}`;
+        const nextTitle = basenameFromPath(resolved.filePath) || resolved.filePath;
         setState((s) => {
           if (!s.sidePanelTabs.some((t) => t.id === tabId)) return s;
           const alreadyHasNext = s.sidePanelTabs.some((t) => t.id === nextTabId);
@@ -922,7 +970,9 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
                       ...t,
                       id: nextTabId,
                       title: nextTitle,
-                      filePath: resolvedAltPath,
+                      filePath: resolved.filePath,
+                      hostId: nextHostId,
+                      cwd: nextCwd,
                     }
                   : t,
               );
@@ -983,24 +1033,68 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
           await ctx.actions.loadWorkspaceFile(hostId, cwd, directAlt, false);
           const altKey = `${hostId}::${cwd}::${directAlt}`;
           if (getState().fileViewCache[altKey]?.status === "ready") {
-            replaceFailedFileTab(directAlt);
+            replaceFailedFileTab({ filePath: directAlt });
+            if (opts?.initialMode === "edit") {
+              ctx.actions.enterFileEditMode(hostId, cwd, directAlt);
+            }
             return;
           }
           const suffixFromFallback = await trySuffixResolve(fallbackCandidate);
           if (suffixFromFallback) {
             await ctx.actions.loadWorkspaceFile(hostId, cwd, suffixFromFallback, false);
             if (getState().fileViewCache[`${hostId}::${cwd}::${suffixFromFallback}`]?.status === "ready") {
-              replaceFailedFileTab(suffixFromFallback);
+              replaceFailedFileTab({ filePath: suffixFromFallback });
+              if (opts?.initialMode === "edit") {
+                ctx.actions.enterFileEditMode(hostId, cwd, suffixFromFallback);
+              }
+              return;
             }
           }
-          return;
         }
 
         const suffixMatch = await trySuffixResolve(cleanPath);
         if (suffixMatch) {
           await ctx.actions.loadWorkspaceFile(hostId, cwd, suffixMatch, false);
           if (getState().fileViewCache[`${hostId}::${cwd}::${suffixMatch}`]?.status === "ready") {
-            replaceFailedFileTab(suffixMatch);
+            replaceFailedFileTab({ filePath: suffixMatch });
+            if (opts?.initialMode === "edit") {
+              ctx.actions.enterFileEditMode(hostId, cwd, suffixMatch);
+            }
+            return;
+          }
+        }
+
+        // Cross-host fallback: if an absolute path unambiguously belongs to another online/paired host's
+        // project or workspace root, switch the tab cleanly instead of leaving an Access Denied error.
+        const crossHostTarget = resolveUniqueCrossHostFileTarget(
+          cleanPath,
+          collectDesktopHostRootEntries(getState()),
+          hostId,
+        );
+        if (crossHostTarget) {
+          await ctx.actions.loadWorkspaceFile(
+            crossHostTarget.hostId,
+            crossHostTarget.cwd,
+            crossHostTarget.path,
+            false,
+          );
+          if (
+            getState().fileViewCache[
+              `${crossHostTarget.hostId}::${crossHostTarget.cwd}::${crossHostTarget.path}`
+            ]?.status === "ready"
+          ) {
+            replaceFailedFileTab({
+              hostId: crossHostTarget.hostId,
+              cwd: crossHostTarget.cwd,
+              filePath: crossHostTarget.path,
+            });
+            if (opts?.initialMode === "edit") {
+              ctx.actions.enterFileEditMode(
+                crossHostTarget.hostId,
+                crossHostTarget.cwd,
+                crossHostTarget.path,
+              );
+            }
           }
         }
       })();
@@ -1011,8 +1105,10 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       rawPath: string,
       opts?: { hostId?: string; cwd?: string; fallbackPath?: string; intent?: "hover" | "press" },
     ): void {
-      const hostId = opts?.hostId ?? getState().selectedHostId;
-      const cwd = opts?.cwd ?? getState().selectedWorkspaceCwd ?? "~";
+      const snap = getState();
+      const scope = resolveActiveFileTargetScope(snap);
+      const hostId = opts?.hostId ?? scope.hostId ?? snap.selectedHostId;
+      const cwd = opts?.cwd ?? scope.cwd ?? snap.selectedWorkspaceCwd ?? "~";
       const normalizedCandidate = normalizeWorkspacePathCandidate(rawPath, cwd);
       if (!hostId || !normalizedCandidate) return;
 

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { after, before, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createElement } from "react";
@@ -16,6 +18,8 @@ import {
   remapOptimisticSidePanelScopes,
   rebindDraftSidePanelCwd,
   removeSubagentTabsFromScopes,
+  resolveActiveFileTargetScope,
+  resolveCurrentTabScope,
   resolveSidePanelScopeKey,
   savePersistedSidePanelSnapshots,
   serializeSidePanelPersistence,
@@ -1371,4 +1375,83 @@ it("treats attachExistingTerminal as user-initiated and skips archived/deleted t
   assert.equal(reopened.reopenedTab?.id, "tab:files");
   assert.equal(reopened.state.activeSidePanelTabId, "tab:files");
   assert.equal(reopened.state.sidePanelClosedTabs.length, 0);
+});
+
+it("resolveActiveFileTargetScope stays on active cross-host agent instead of climbing to parent host", () => {
+  const hostParent = makeHostDetail("host-parent", [
+    { agent_id: "root-agent", cwd: "/home/ec2-user/Code/orbit" },
+  ]);
+  const hostChild = makeHostDetail("host-child", [
+    {
+      agent_id: "child-agent",
+      cwd: "/Users/alice/projects/mobile",
+      parent_host_id: "host-parent",
+      parent_agent_id: "root-agent",
+    },
+  ]);
+
+  const snap = {
+    selectedHostId: "host-child",
+    selectedAgentId: "child-agent",
+    isDraftNewSession: false,
+    selectedWorkspaceCwd: "/home/ec2-user/Code/orbit",
+    hostDetails: {
+      "host-parent": hostParent as never,
+      "host-child": hostChild as never,
+    },
+  };
+
+  assert.deepEqual(resolveCurrentTabScope(snap), {
+    hostId: "host-parent",
+    agentId: "root-agent",
+    cwd: "/home/ec2-user/Code/orbit",
+  });
+  assert.deepEqual(resolveActiveFileTargetScope(snap), {
+    hostId: "host-child",
+    agentId: "child-agent",
+    cwd: "/Users/alice/projects/mobile",
+  });
+});
+
+it("Desktop multi-host MarkdownLinkProvider & file-open callsites forward hostId and cwd consistently", () => {
+  const srcRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const read = (rel: string) => readFileSync(resolve(srcRoot, rel), "utf8");
+
+  assert.match(
+    read("components/artifacts/artifacts-tab.tsx"),
+    /<MarkdownLinkProvider\s+hostId=\{hostId\}\s+cwd=\{cwd\}>/,
+  );
+  assert.match(
+    read("components/stage/plan-review-card.tsx"),
+    /<MarkdownLinkProvider\s+hostId=\{hostId\}\s+cwd=\{cwd\}>[\s\S]{0,120}<MarkdownBlocksView/,
+  );
+  assert.match(
+    read("components/side-panel/workspace-board-tab.tsx"),
+    /<MarkdownLinkProvider\s+hostId=\{hostId\}\s+cwd=\{rootCwd\s*\|\|\s*undefined\}>[\s\S]{0,120}<MarkdownBlocksView/,
+  );
+  assert.match(
+    read("components/stage/stage-tool-renderers.tsx"),
+    /<MarkdownLinkProvider\s+hostId=\{hostId\}\s+cwd=\{cwd\}>[\s\S]{0,120}<MarkdownBlocksView/,
+  );
+  assert.match(
+    read("components/stage/stage-prompt-controls.tsx"),
+    /<MarkdownLinkProvider[\s\S]{0,180}resolvedSourceHostId[\s\S]{0,180}resolvedSourceAgent\?\.cwd[\s\S]{0,180}<MarkdownBlocksView\s+blocks=\{item\.blocks\}\s+bubble/,
+  );
+  assert.match(
+    read("components/stage/subagents-track.tsx"),
+    /<MarkdownLinkProvider\s+hostId=\{targetHost\}\s+cwd=\{effectiveLinkCwd\}>[\s\S]{0,120}<LazyMarkdownMessageBody/,
+  );
+  assert.match(
+    read("components/stage/stage-turn-card.tsx"),
+    /<MarkdownLinkProvider\s+hostId=\{targetHostId\}\s+cwd=\{effectiveLinkCwd\}>[\s\S]{0,120}<MarkdownBlocksView\s+blocks=\{parsedBlocks\}/,
+  );
+  const launchpad = read("components/side-panel/side-panel-launchpad.tsx");
+  assert.match(
+    launchpad,
+    /orbitActions\.openFileInSidePanel\(filePath,\s*\{\s*hostId:\s*selectedHostId\s*\?\?\s*undefined,\s*cwd:\s*cwd\s*\|\|\s*undefined/,
+  );
+  assert.match(
+    launchpad,
+    /makeFilePrefetchProps\(file\.path,\s*\{\s*hostId:\s*selectedHostId\s*\?\?\s*undefined,\s*cwd:\s*cwd\s*\|\|\s*undefined/,
+  );
 });

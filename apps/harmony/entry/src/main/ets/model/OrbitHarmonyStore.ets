@@ -187,7 +187,10 @@ import {
   resolveSubagentDirectParentAgentId,
   resolveSubagentDirectParentHostId,
   shouldConnectHostOnRefresh,
+  OrbitCrossHostFileTarget,
+  OrbitHostRootEntry,
   StepDisplayMode,
+  resolveUniqueCrossHostFileTarget,
   stepDisplayModeCoalesces
 } from './OrbitTypes';
 import {
@@ -14037,13 +14040,14 @@ export class OrbitHarmonyStore {
     if (cleanHost.length === 0 || cleanPath.length === 0) {
       return;
     }
-    const cleanCwd = nonBlankPath(cwd);
+    const rawCwd = nonBlankPath(cwd);
+    const cleanCwd = rawCwd.length > 0 ? rawCwd : '~';
     const tab: OrbitSidePanelTab = {
       tabId: canonicalFileTabId(cleanHost, cleanCwd, cleanPath),
       kind: 'file',
       hostId: cleanHost,
       agentId: this.isNewSessionDraft ? null : (this.selectedAgentId.length > 0 ? this.selectedAgentId : null),
-      cwd: cleanCwd.length > 0 ? cleanCwd : null,
+      cwd: cleanCwd,
       path: cleanPath,
       parentHostId: cleanHost,
       title: basenameOfPath(cleanPath),
@@ -15665,6 +15669,94 @@ export class OrbitHarmonyStore {
       }
       return null;
     }
+  }
+
+  public async readScopedWorkspaceFileOutcome(
+    hostId: string,
+    cwd: string,
+    path: string
+  ): Promise<OrbitScopedActionOutcome<WorkspaceFileViewDto>> {
+    const cleanHost = hostId.trim();
+    const rawCwd = nonBlankPath(cwd);
+    const cleanCwd = rawCwd.length > 0 ? rawCwd : '~';
+    const cleanPath = nonBlankPath(path);
+    if (this.bridge === null || cleanHost.length === 0 || cleanPath.length === 0) {
+      return { ok: false, data: null, errorDetail: '' };
+    }
+    try {
+      const json = await this.bridge.readWorkspaceFileJson(cleanHost, cleanCwd, cleanPath);
+      return {
+        ok: true,
+        data: JSON.parse(json) as WorkspaceFileViewDto,
+        errorDetail: ''
+      };
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'readScopedWorkspaceFileOutcome failed', err as Object);
+      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
+      return { ok: false, data: null, errorDetail: detail };
+    }
+  }
+
+  public resolveUniqueCrossHostFileTargetForPath(
+    rawPath: string,
+    excludeHostId?: string
+  ): OrbitCrossHostFileTarget | null {
+    const rootsByHost: Map<string, Set<string>> = new Map<string, Set<string>>();
+    const pushRoot = (hid: string | null | undefined, candidate: string | null | undefined): void => {
+      if (hid === null || hid === undefined || candidate === null || candidate === undefined) {
+        return;
+      }
+      const h = hid.trim();
+      const c = nonBlankPath(candidate);
+      if (h.length === 0 || c.length === 0 || c === '~' || c.startsWith('~/')) {
+        return;
+      }
+      let set = rootsByHost.get(h);
+      if (set === undefined) {
+        set = new Set<string>();
+        rootsByHost.set(h, set);
+      }
+      set.add(c);
+    };
+
+    const projects = this.fleetStore.projects;
+    for (let i = 0; i < projects.length; i++) {
+      const project = projects[i];
+      for (let j = 0; j < project.directories.length; j++) {
+        pushRoot(project.host_id, project.directories[j]);
+      }
+    }
+
+    const hosts = this.fleetStore.hosts;
+    for (let i = 0; i < hosts.length; i++) {
+      const hid = hosts[i].host_id;
+      const detail = this.fleetStore.getCachedHostDetail(hid);
+      if (detail === null) {
+        continue;
+      }
+      for (let j = 0; j < detail.discovered_projects.length; j++) {
+        pushRoot(hid, detail.discovered_projects[j].path);
+      }
+      for (let j = 0; j < detail.workspaces.length; j++) {
+        const ws = detail.workspaces[j];
+        pushRoot(hid, ws.cwd);
+        pushRoot(hid, ws.source_cwd);
+        pushRoot(hid, ws.project_root);
+      }
+      for (let j = 0; j < detail.agents.length; j++) {
+        pushRoot(hid, detail.agents[j].cwd);
+      }
+    }
+
+    const entries: OrbitHostRootEntry[] = [];
+    rootsByHost.forEach((set: Set<string>, hid: string): void => {
+      const roots: string[] = [];
+      set.forEach((r: string): void => {
+        roots.push(r);
+      });
+      entries.push({ hostId: hid, roots: roots });
+    });
+    return resolveUniqueCrossHostFileTarget(rawPath, entries, excludeHostId);
   }
 
   public async readScopedWorkspaceFileChunk(

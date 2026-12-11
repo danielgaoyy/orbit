@@ -1129,6 +1129,8 @@ public final class OrbitIosStore: ObservableObject {
     @Published public var isShowingPersonalAgentSetup: Bool = false
     @Published public internal(set) var personalAgentBriefing: FfiPersonalAgentBriefing? = nil
     @Published public var dismissedAwayBannerKey: String? = nil
+    @Published public var dismissedPlanVersionBySession: [String: String] = [:]
+    @Published public var observedLivePlanSessions: Set<String> = []
     @Published public private(set) var masterKeySource: OrbitKeychain.MasterKeySource? = nil
     @Published public var liveActivitiesEnabled: Bool = true
     @Published public internal(set) var apnsDeviceTokenHex: String? = nil
@@ -1762,6 +1764,63 @@ public final class OrbitIosStore: ObservableObject {
         if agent.isBackgroundWaiting { return true }
         let hasBgTasks = agent.hasBackgroundTasks || !(agentStage?.insights.backgroundTasks.isEmpty ?? true)
         return hasBgTasks && !agent.isForegroundRunning
+    }
+
+    private var activePlanSessionKey: String? {
+        guard let hostId = selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !hostId.isEmpty,
+              let agentId = selectedAgentId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !agentId.isEmpty else {
+            return nil
+        }
+        return "\(hostId)::\(agentId)"
+    }
+
+    public func activePlanShelfEvaluation() -> OrbitPlanShelfEvaluation {
+        let steps = stageState.agentStage?.insights.planSteps ?? []
+        let inputs: [OrbitPlanShelfStepInput] = steps.map { step in
+            let mappedStatus: OrbitPlanShelfStepStatus
+            switch step.status {
+            case .completed:
+                mappedStatus = .completed
+            case .inProgress:
+                mappedStatus = .inProgress
+            case .skipped:
+                mappedStatus = .skipped
+            case .failed:
+                mappedStatus = .failed
+            case .pending:
+                mappedStatus = .pending
+            }
+            return OrbitPlanShelfStepInput(id: step.id, status: mappedStatus, updatedSeq: step.updatedSeq)
+        }
+        let latestAnchorSeq = stageState.agentStage?.turns.last?.anchorSeq
+        let sessionKey = activePlanSessionKey
+        let dismissedKey = sessionKey.flatMap { dismissedPlanVersionBySession[$0] }
+        let observedLive = sessionKey.map { observedLivePlanSessions.contains($0) } ?? false
+        return OrbitPlanShelfLogic.evaluate(
+            steps: inputs,
+            latestTurnAnchorSeq: latestAnchorSeq,
+            isTurnBusy: isActiveAgentTurnBusy,
+            dismissedVersionKey: dismissedKey,
+            observedLiveInSession: observedLive
+        )
+    }
+
+    public func markActivePlanObservedLiveIfNeeded() {
+        guard let sessionKey = activePlanSessionKey else { return }
+        let eval = activePlanShelfEvaluation()
+        guard eval.total > 0 else { return }
+        if (!eval.allSettled || isActiveAgentTurnBusy) && !eval.isFromPreviousTurn {
+            observedLivePlanSessions.insert(sessionKey)
+        }
+    }
+
+    public func dismissActivePlanShelf() {
+        guard let sessionKey = activePlanSessionKey else { return }
+        let eval = activePlanShelfEvaluation()
+        guard !eval.versionKey.isEmpty else { return }
+        dismissedPlanVersionBySession[sessionKey] = eval.versionKey
     }
 
     public func detail(forHostId hostId: String?) -> FfiHostDetail? {

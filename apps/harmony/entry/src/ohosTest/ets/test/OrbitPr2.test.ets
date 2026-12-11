@@ -12,6 +12,7 @@ import {
   GoalRunRecordDto,
   HostCardDto,
   HostDetailDto,
+  OrbitHostRootEntry,
   MonitorWatchRecordDto,
   PersonalAgentActivityEntryDto,
   PersonalAgentBriefingDto,
@@ -20,13 +21,16 @@ import {
   ProviderModelSpecDto,
   PushPreferencesDto,
   ScheduleSpecDto,
+  SessionPlanStepDto,
   SessionSubagentEntryDto,
   SidebarConversationDto,
   SidebarProjectGroupDto,
   TimelineItemDto,
   WorkflowRunRecordDto,
   cwdPathsEquivalent,
-  modelSupportsFastMode
+  evaluatePlanShelfState,
+  modelSupportsFastMode,
+  resolveUniqueCrossHostFileTarget
 } from '../../../main/ets/model/OrbitTypes';
 import {
   ORBIT_AUTOMATION_CUSTOM_CRON,
@@ -3893,6 +3897,108 @@ export default function orbitPr2Test(): void {
       } finally {
         orbitDrawerHorizontalScrollArbiter.reset();
       }
+    });
+
+    it('resolveUniqueCrossHostFileTarget_matches_unique_host_and_rejects_ambiguous_or_shallow_roots', (): void => {
+      const hostEntries: OrbitHostRootEntry[] = [
+        {
+          hostId: 'host-linux',
+          roots: ['/home/ec2-user/Code', '/home/ec2-user/Code/orbit', '/tmp/shared']
+        },
+        {
+          hostId: 'host-mac',
+          roots: ['/Users/alice/projects/client', '/tmp/shared']
+        },
+        {
+          hostId: 'host-win',
+          roots: ['C:\\Users\\bob\\work\\app']
+        }
+      ];
+
+      const matched = resolveUniqueCrossHostFileTarget(
+        '/home/ec2-user/Code/orbit/crates/orbit-daemon/src/git.rs',
+        hostEntries,
+        'host-mac'
+      );
+      expect(matched !== null).assertTrue();
+      expect(matched!.hostId).assertEqual('host-linux');
+      expect(matched!.cwd).assertEqual('/home/ec2-user/Code/orbit');
+      expect(matched!.path).assertEqual('/home/ec2-user/Code/orbit/crates/orbit-daemon/src/git.rs');
+
+      // Excluded current host prevents self-match
+      expect(
+        resolveUniqueCrossHostFileTarget(
+          '/Users/alice/projects/client/src/main.ets',
+          hostEntries,
+          'host-mac'
+        )
+      ).assertNull();
+
+      // Ambiguous root present on multiple hosts must return null
+      expect(
+        resolveUniqueCrossHostFileTarget('/tmp/shared/notes.txt', hostEntries)
+      ).assertNull();
+
+      // Shallow roots, traversal, tilde, and relative paths must return null
+      const shallowEntries: OrbitHostRootEntry[] = [
+        { hostId: 'host-mac', roots: ['/Users', '/home', 'C:/', '/'] }
+      ];
+      expect(
+        resolveUniqueCrossHostFileTarget('/Users/alice/secret.txt', shallowEntries)
+      ).assertNull();
+      expect(
+        resolveUniqueCrossHostFileTarget('/home/ec2-user/Code/orbit/../secret.txt', hostEntries)
+      ).assertNull();
+      expect(
+        resolveUniqueCrossHostFileTarget('~/Code/orbit/README.md', hostEntries)
+      ).assertNull();
+      expect(
+        resolveUniqueCrossHostFileTarget('src/model/OrbitTypes.ets', hostEntries)
+      ).assertNull();
+    });
+
+    it('evaluatePlanShelfState_schemeA_retires_on_next_turn_and_counts_skipped', (): void => {
+      const activeSteps: SessionPlanStepDto[] = [
+        { id: '1', title: 'Step 1', status: 'in_progress', updated_seq: 12 }
+      ];
+      const activeState = evaluatePlanShelfState(activeSteps, 10, true, '', false);
+      expect(activeState.visible).assertTrue();
+      expect(activeState.allSettled).assertFalse();
+      expect(activeState.hasRunning).assertTrue();
+      expect(activeState.canDismiss).assertFalse();
+
+      // Settling with completed + skipped stays visible and immediately dismissible
+      const settledSteps: SessionPlanStepDto[] = [
+        { id: '1', title: 'Step 1', status: 'completed', updated_seq: 15 },
+        { id: '2', title: 'Step 2', status: 'skipped', updated_seq: 15 }
+      ];
+      const settledStreaming = evaluatePlanShelfState(settledSteps, 10, true, '', false);
+      expect(settledStreaming.visible).assertTrue();
+      expect(settledStreaming.done).assertEqual(2);
+      expect(settledStreaming.skipped).assertEqual(1);
+      expect(settledStreaming.allSettled).assertTrue();
+      expect(settledStreaming.canDismiss).assertTrue();
+
+      const settledIdle = evaluatePlanShelfState(settledSteps, 10, false, '', false);
+      expect(settledIdle.visible).assertTrue();
+      expect(settledIdle.allSettled).assertTrue();
+
+      // Manual dismiss keeps hidden while version matches
+      const manuallyDismissed = evaluatePlanShelfState(
+        settledSteps,
+        10,
+        false,
+        settledIdle.versionKey,
+        false
+      );
+      expect(manuallyDismissed.visible).assertFalse();
+
+      // Sending next message (optimistic anchorSeq = 0, then committed anchorSeq = 20) retires immediately
+      expect(evaluatePlanShelfState(settledSteps, 0, true, '', false).visible).assertFalse();
+      expect(evaluatePlanShelfState(settledSteps, 20, true, '', false).visible).assertFalse();
+
+      // Pending decision yields temporarily without losing identity
+      expect(evaluatePlanShelfState(settledSteps, 10, false, '', true).visible).assertFalse();
     });
   });
 }

@@ -19,7 +19,7 @@ import {
   Wrench,
   type LucideIcon,
 } from "lucide-react";
-import { MarkdownBlocksView } from "@/components/markdown-blocks";
+import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
 import { DiffStat } from "@/components/ui/diff-stat";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -585,7 +585,9 @@ export const StepItemRow = memo(function StepItemRow({
         <TraceLine render={<div />} className="items-start">
           <TraceIcon><MessageSquareText /></TraceIcon>
           <TraceTitle render={<div />} className="overflow-visible whitespace-normal">
-            <MarkdownBlocksView blocks={item.blocks} streaming={item.streaming} compact />
+            <MarkdownLinkProvider hostId={hostId} cwd={cwd}>
+              <MarkdownBlocksView blocks={item.blocks} streaming={item.streaming} compact />
+            </MarkdownLinkProvider>
           </TraceTitle>
         </TraceLine>
       );
@@ -598,7 +600,9 @@ export const StepItemRow = memo(function StepItemRow({
       !compact && (() => (
         <StepOutput text={item.text} className="bg-transparent" viewportClassName="pl-0">
           {item.blocks.length ? (
-            <MarkdownBlocksView blocks={item.blocks} streaming={item.streaming} />
+            <MarkdownLinkProvider hostId={hostId} cwd={cwd}>
+              <MarkdownBlocksView blocks={item.blocks} streaming={item.streaming} />
+            </MarkdownLinkProvider>
           ) : (
             <p className="selectable-text whitespace-pre-wrap">{trimmed}</p>
           )}

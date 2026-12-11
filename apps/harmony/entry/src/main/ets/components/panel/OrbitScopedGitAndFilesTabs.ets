@@ -3051,6 +3051,8 @@ export struct OrbitScopedFileViewerTabView {
 
   @Local private fileView: WorkspaceFileViewDto | null = null;
   @Local private loadedTarget: OrbitFileTarget | null = null;
+  @Local private resolvedReadTarget: OrbitFileTarget | null = null;
+  @Local private loadErrorMessage: string = '';
   @Local private loading: boolean = false;
   @Local private totalLoadedLineCount: number = 0;
   @Local private codeMaxLineChars: number = 80;
@@ -3105,7 +3107,8 @@ export struct OrbitScopedFileViewerTabView {
 
   private currentTarget(): OrbitFileTarget {
     const hostId = this.tab.hostId.trim();
-    const cwd = nonBlankPath(this.tab.cwd);
+    const rawCwd = nonBlankPath(this.tab.cwd);
+    const cwd = rawCwd.length > 0 ? rawCwd : '~';
     const path = nonBlankPath(this.tab.path);
     return {
       hostId: hostId,
@@ -3288,6 +3291,8 @@ export struct OrbitScopedFileViewerTabView {
     this.loadSeq += 1;
     this.fileView = null;
     this.loadedTarget = null;
+    this.resolvedReadTarget = null;
+    this.loadErrorMessage = '';
     this.loading = false;
     this.codeDataSource.clear();
     this.totalLoadedLineCount = 0;
@@ -3513,6 +3518,8 @@ export struct OrbitScopedFileViewerTabView {
     const seq = this.loadSeq;
     this.fileView = null;
     this.loadedTarget = null;
+    this.resolvedReadTarget = null;
+    this.loadErrorMessage = '';
     this.chunkBinaryTailLocked = false;
     this.chunkSequenceLocked = false;
     this.loadingChunk = false;
@@ -3525,11 +3532,35 @@ export struct OrbitScopedFileViewerTabView {
 
     this.loading = true;
     this.codeDataSource.clear();
-    const view = await this.store.readScopedWorkspaceFile(target.hostId, target.cwd, target.path);
+    let outcome = await this.store.readScopedWorkspaceFileOutcome(target.hostId, target.cwd, target.path);
+    let effectiveTarget: OrbitFileTarget = target;
+    if (!outcome.ok) {
+      const cross = this.store.resolveUniqueCrossHostFileTargetForPath(target.path, target.hostId);
+      if (cross !== null) {
+        const crossOutcome = await this.store.readScopedWorkspaceFileOutcome(
+          cross.hostId,
+          cross.cwd,
+          cross.path
+        );
+        if (crossOutcome.ok && crossOutcome.data !== null) {
+          outcome = crossOutcome;
+          effectiveTarget = {
+            hostId: cross.hostId,
+            cwd: cross.cwd,
+            path: cross.path
+          };
+        } else if (crossOutcome.errorDetail.length > 0) {
+          outcome = crossOutcome;
+        }
+      }
+    }
     if (!this.disposed && seq === this.loadSeq && this.matchesCurrentTarget(target)) {
-      this.fileView = view;
-      this.loadedTarget = view !== null ? target : null;
-      if (view !== null) {
+      if (outcome.ok && outcome.data !== null) {
+        const view = outcome.data;
+        this.fileView = view;
+        this.loadedTarget = target;
+        this.resolvedReadTarget = effectiveTarget;
+        this.loadErrorMessage = '';
         this.loadedByteOffset = view.next_offset_bytes !== undefined && view.next_offset_bytes > 0
           ? view.next_offset_bytes
           : view.content.length;
@@ -3537,6 +3568,11 @@ export struct OrbitScopedFileViewerTabView {
         if (this.activeFocusStartLine > 0) {
           this.scheduleFocusLineScroll();
         }
+      } else {
+        this.fileView = null;
+        this.loadedTarget = null;
+        this.resolvedReadTarget = null;
+        this.loadErrorMessage = outcome.errorDetail;
       }
       this.loading = false;
     }
@@ -3546,20 +3582,21 @@ export struct OrbitScopedFileViewerTabView {
     if (!this.isTargetReady || !this.canLoadNextChunk || this.fileView === null) {
       return;
     }
-    const target = this.currentTarget();
+    const tabTarget = this.currentTarget();
+    const readTarget = this.resolvedReadTarget !== null ? this.resolvedReadTarget : tabTarget;
     const seq = this.loadSeq;
     const expectedEtag = (this.fileView.etag ?? '').trim();
     const offset = this.loadedByteOffset;
     this.loadingChunk = true;
     const res = await this.store.readScopedWorkspaceFileChunk({
-      host_id: target.hostId,
-      cwd: target.cwd,
-      path: target.path,
+      host_id: readTarget.hostId,
+      cwd: readTarget.cwd,
+      path: readTarget.path,
       offset_bytes: offset,
       max_bytes: 2 * 1024 * 1024,
       expected_etag: expectedEtag
     });
-    if (this.disposed || seq !== this.loadSeq || !this.matchesCurrentTarget(target) || this.fileView === null) {
+    if (this.disposed || seq !== this.loadSeq || !this.matchesCurrentTarget(tabTarget) || this.fileView === null) {
       return;
     }
     this.loadingChunk = false;
@@ -3570,9 +3607,9 @@ export struct OrbitScopedFileViewerTabView {
       this.fileView,
       offset,
       res.data,
-      target.hostId,
-      target.cwd,
-      target.path,
+      readTarget.hostId,
+      readTarget.cwd,
+      readTarget.path,
       expectedEtag
     );
     this.fileView = mergeRes.mergedView;
@@ -3687,10 +3724,19 @@ export struct OrbitScopedFileViewerTabView {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Center)
       } else if (!this.isTargetReady || this.fileView === null) {
-        Column() {
+        Column({ space: OrbitTokens.SPACE_XS }) {
           Blank()
           Text($r('app.string.files_unavailable_scope'))
             .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
+          if (this.loadErrorMessage.length > 0) {
+            Text(this.loadErrorMessage)
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .textAlign(TextAlign.Center)
+              .maxLines(6)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .copyOption(CopyOptions.LocalDevice)
+              .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+          }
           Blank()
         }
         .width('100%')
@@ -3774,8 +3820,8 @@ export struct OrbitScopedFileViewerTabView {
               blocks: this.fileView.markdown_blocks,
               fallbackText: this.fileView.content,
               turnIndex: -1,
-              hostId: this.tab.hostId,
-              cwd: this.tab.cwd ?? '',
+              hostId: this.resolvedReadTarget !== null ? this.resolvedReadTarget.hostId : this.tab.hostId,
+              cwd: this.resolvedReadTarget !== null ? this.resolvedReadTarget.cwd : (this.tab.cwd ?? ''),
               baseFilePath: this.fileView.path,
               inSheet: this.compactSheetMode
             })

@@ -285,9 +285,15 @@ export function formatQuotaWindowLabel(
   return translate(WINDOW_KIND_LABEL_KEY[parsed.kind]);
 }
 
+const QUOTA_GROUP_ORDER: Readonly<Record<string, number>> = {
+  "Gemini Models": 0,
+  "Claude & GPT Models": 1,
+};
+
 /**
- * Cluster parsed quota windows by their optional model group while preserving
- * first-seen group order and original window order within each group.
+ * Cluster parsed quota windows by their optional model group while maintaining deterministic
+ * side-by-side column order (`Gemini Models` left, `Claude & GPT Models` right) and preserving
+ * original order within each group.
  */
 export function groupQuotaWindows(
   provider: string,
@@ -303,5 +309,12 @@ export function groupQuotaWindows(
       grouped.set(parsed.group, [parsed]);
     }
   }
-  return Array.from(grouped.entries(), ([group, items]) => ({ group, windows: items }));
+  const entries = Array.from(grouped.entries(), ([group, items], originalIdx) => ({
+    group,
+    windows: items,
+    rank: group ? (QUOTA_GROUP_ORDER[group] ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER,
+    originalIdx,
+  }));
+  entries.sort((a, b) => a.rank - b.rank || a.originalIdx - b.originalIdx);
+  return entries.map(({ group, windows: items }) => ({ group, windows: items }));
 }

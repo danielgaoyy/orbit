@@ -39,7 +39,11 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { InlineDirectiveToken } from "@/components/composer/composer-directive-token";
-import { MarkdownBlocksView, useClipboardCopy } from "@/components/markdown-blocks";
+import {
+  MarkdownBlocksView,
+  MarkdownLinkProvider,
+  useClipboardCopy,
+} from "@/components/markdown-blocks";
 import type { ImageLightboxItem } from "@/components/viewers/image-lightbox";
 import { resolveSemanticFileIcon } from "@/lib/semantic-file-icon";
 import { resolveSlashCommandIcon } from "@/lib/slash-command-icon";
@@ -1186,7 +1190,15 @@ export const UserPromptBubble = memo(function UserPromptBubble({
                   {cleanText}
                 </p>
               ) : (
-                <MarkdownBlocksView blocks={item.blocks} bubble />
+                <MarkdownLinkProvider
+                  hostId={resolvedSourceHostId ?? hostId}
+                  cwd={
+                    resolvedSourceAgent?.cwd ||
+                    ((resolvedSourceHostId ?? hostId) === hostId ? cwd : "~")
+                  }
+                >
+                  <MarkdownBlocksView blocks={item.blocks} bubble />
+                </MarkdownLinkProvider>
               ))
             )}
           </div>

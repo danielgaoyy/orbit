@@ -872,81 +872,109 @@ struct SessionPlanShelfView: View {
 
     @MainActor
     static func hasContent(store: OrbitIosStore) -> Bool {
-        let steps = store.stageState.agentStage?.insights.planSteps ?? []
-        return !steps.isEmpty && (store.isActiveAgentTurnBusy || steps.contains { $0.status != .completed })
+        store.activePlanShelfEvaluation().visible
     }
 
     var body: some View {
         let steps = planSteps
-        let shouldShow = !steps.isEmpty && (store.isActiveAgentTurnBusy || steps.contains { $0.status != .completed })
-        if viewportCap >= 42, shouldShow {
-            let completed = steps.filter { $0.status == .completed }.count
+        let eval = store.activePlanShelfEvaluation()
+        if viewportCap >= 42, eval.visible {
             let active = steps.first(where: { $0.status == .inProgress })
-            let headerTitle = active?.activeForm ?? active?.title ?? OrbitL10n.tr("Session Plan")
+            let headerTitle = eval.allSettled
+                ? OrbitL10n.tr("Completed")
+                : (active?.activeForm ?? active?.title ?? OrbitL10n.tr("Session Plan"))
             let stepsBudget = min(172, viewportCap - shelfHeaderHeight - OrbitSpacing.xs - 1)
             let canExpandSteps = stepsBudget > 0
 
             VStack(alignment: .leading, spacing: 0) {
-                Button {
-                    guard canExpandSteps else { return }
-                    OrbitHaptics.trigger(.light)
-                    withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
-                        isExpanded.toggle()
-                    }
-                } label: {
-                    HStack(alignment: .center, spacing: OrbitSpacing.sm) {
-                        Group {
-                            if active != nil {
-                                OrbitSpinnerRingView(color: palette.fgPrimary, size: 12)
-                            } else {
-                                Image(systemName: "checklist")
-                                    .font(OrbitTypography.iconMicro)
-                                    .foregroundStyle(palette.fgSecondary)
+                HStack(alignment: .center, spacing: 0) {
+                    Button {
+                        guard canExpandSteps else { return }
+                        OrbitHaptics.trigger(.light)
+                        withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(alignment: .center, spacing: OrbitSpacing.sm) {
+                            Group {
+                                if eval.hasFailed {
+                                    Image(systemName: "exclamationmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(palette.danger)
+                                } else if eval.allSettled {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(palette.direct)
+                                } else if eval.hasRunning && !isExpanded {
+                                    OrbitSpinnerRingView(color: palette.fgPrimary, size: 12)
+                                } else {
+                                    Image(systemName: "checklist")
+                                        .font(OrbitTypography.iconMicro)
+                                        .foregroundStyle(palette.fgSecondary)
+                                }
+                            }
+                            .frame(width: 16, height: 16)
+                            .accessibilityHidden(true)
+
+                            Text(headerTitle)
+                                .font(OrbitTypography.subhead(.medium))
+                                .foregroundStyle(eval.allSettled ? palette.direct : palette.fgPrimary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+
+                            Text("\(eval.done)/\(eval.total)")
+                                .font(OrbitTypography.meta(.medium))
+                                .monospacedDigit()
+                                .foregroundStyle(palette.fgMuted)
+
+                            if canExpandSteps {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                                    .animation(
+                                        OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                                        value: isExpanded
+                                    )
+                                    .accessibilityHidden(true)
                             }
                         }
-                        .frame(width: 16, height: 16)
-                        .accessibilityHidden(true)
-
-                        Text(headerTitle)
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 4)
-
-                        Text("\(completed)/\(steps.count)")
-                            .font(OrbitTypography.meta(.medium))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.fgMuted)
-
-                        if canExpandSteps {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
-                                .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                                .animation(
-                                    OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
-                                    value: isExpanded
-                                )
-                                .accessibilityHidden(true)
-                        }
+                        .padding(.leading, OrbitSpacing.md)
+                        .padding(.trailing, eval.canDismiss ? OrbitSpacing.xs : OrbitSpacing.md)
+                        .padding(.vertical, OrbitSpacing.sm)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, OrbitSpacing.md)
-                    .padding(.vertical, OrbitSpacing.sm)
-                    .frame(minHeight: OrbitSpacing.hitTarget)
-                    .contentShape(Rectangle())
+                    .buttonStyle(OrbitDockPressableButtonStyle(pressedScale: 0.99, pressedOpacity: 0.84))
+                    .disabled(!canExpandSteps)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(headerTitle)
+                    .accessibilityValue(OrbitL10n.fmt("%d of %d completed", eval.done, eval.total))
+                    .accessibilityHint(
+                        canExpandSteps
+                            ? (isExpanded ? OrbitL10n.tr("Collapse Plan") : OrbitL10n.tr("Expand Plan"))
+                            : ""
+                    )
+
+                    if eval.canDismiss {
+                        Button {
+                            OrbitHaptics.trigger(.light)
+                            isExpanded = false
+                            store.dismissActivePlanShelf()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: 28, height: 28)
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(OrbitDockPressableButtonStyle(pressedScale: 0.92, pressedOpacity: 0.65))
+                        .accessibilityLabel(OrbitL10n.tr("Dismiss"))
+                    }
                 }
-                .buttonStyle(OrbitDockPressableButtonStyle(pressedScale: 0.99, pressedOpacity: 0.84))
-                .disabled(!canExpandSteps)
                 .zIndex(1)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(headerTitle)
-                .accessibilityValue(OrbitL10n.fmt("%d of %d completed", completed, steps.count))
-                .accessibilityHint(
-                    canExpandSteps
-                        ? (isExpanded ? OrbitL10n.tr("Collapse Plan") : OrbitL10n.tr("Expand Plan"))
-                        : ""
-                )
                 .background {
                     GeometryReader { geo in
                         Color.clear.preference(key: PlanShelfHeaderHeightKey.self, value: geo.size.height)
@@ -1017,6 +1045,25 @@ struct SessionPlanShelfView: View {
             )
             .padding(.horizontal, OrbitDockMetrics.horizontalInset)
             .padding(.top, OrbitSpacing.xs)
+            .onAppear {
+                store.markActivePlanObservedLiveIfNeeded()
+                if eval.allSettled {
+                    isExpanded = false
+                }
+            }
+            .onChange(of: eval.versionKey) { _ in
+                store.markActivePlanObservedLiveIfNeeded()
+            }
+            .onChange(of: store.isActiveAgentTurnBusy) { _ in
+                store.markActivePlanObservedLiveIfNeeded()
+            }
+            .onChange(of: eval.allSettled) { settled in
+                if settled {
+                    withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
+                        isExpanded = false
+                    }
+                }
+            }
         }
     }
 

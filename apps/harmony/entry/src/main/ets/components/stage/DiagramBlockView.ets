@@ -12,6 +12,10 @@ import {
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import { OrbitCopyIconButton, OrbitSpinner } from '../common/OrbitCommonControls';
+import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe
+} from '../shell/DrawerGestureLogic';
 import { OrbitDiagramSvgCache } from './DiagramSvgCache';
 import { CodeHighlightBox } from './RichMarkdownView';
 
@@ -511,9 +515,11 @@ export struct DiagramBlockView {
         : $r('app.string.a11y_show_line_numbers')
     )
     .onClick((): void => {
-      this.showCodeLineNumbers = !this.showCodeLineNumbers;
-      this.store.triggerHapticPreset('selection');
-    })
+      guardClickAgainstDrawerSwipe((): void => {
+        this.showCodeLineNumbers = !this.showCodeLineNumbers;
+        this.store.triggerHapticPreset('selection');
+      });
+    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 
   build() {
@@ -562,9 +568,11 @@ export struct DiagramBlockView {
               .accessibilityText($r('app.string.diagram_tab_preview'))
               .accessibilitySelected(this.viewMode === 'diagram')
               .onClick((): void => {
-                this.store.triggerHapticPreset('selection');
-                this.viewMode = 'diagram';
-              })
+                guardClickAgainstDrawerSwipe((): void => {
+                  this.store.triggerHapticPreset('selection');
+                  this.viewMode = 'diagram';
+                });
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
               Button({ type: ButtonType.Normal, stateEffect: true }) {
                 SymbolGlyph($r('sys.symbol.code'))
@@ -588,9 +596,11 @@ export struct DiagramBlockView {
               .accessibilityText($r('app.string.diagram_tab_code'))
               .accessibilitySelected(this.viewMode === 'code')
               .onClick((): void => {
-                this.store.triggerHapticPreset('selection');
-                this.viewMode = 'code';
-              })
+                guardClickAgainstDrawerSwipe((): void => {
+                  this.store.triggerHapticPreset('selection');
+                  this.viewMode = 'code';
+                });
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
             } else {
               Button($r('app.string.diagram_tab_preview'), { type: ButtonType.Normal, stateEffect: true })
                 .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
@@ -614,9 +624,11 @@ export struct DiagramBlockView {
                 .accessibilityText($r('app.string.diagram_tab_preview'))
                 .accessibilitySelected(this.viewMode === 'diagram')
                 .onClick((): void => {
-                  this.store.triggerHapticPreset('selection');
-                  this.viewMode = 'diagram';
-                })
+                  guardClickAgainstDrawerSwipe((): void => {
+                    this.store.triggerHapticPreset('selection');
+                    this.viewMode = 'diagram';
+                  });
+                }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
               Button($r('app.string.diagram_tab_code'), { type: ButtonType.Normal, stateEffect: true })
                 .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
@@ -640,9 +652,11 @@ export struct DiagramBlockView {
                 .accessibilityText($r('app.string.diagram_tab_code'))
                 .accessibilitySelected(this.viewMode === 'code')
                 .onClick((): void => {
-                  this.store.triggerHapticPreset('selection');
-                  this.viewMode = 'code';
-                })
+                  guardClickAgainstDrawerSwipe((): void => {
+                    this.store.triggerHapticPreset('selection');
+                    this.viewMode = 'code';
+                  });
+                }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
             }
           }
           .padding(OrbitTokens.SPACE_MICRO)
@@ -664,8 +678,10 @@ export struct DiagramBlockView {
             .backgroundColor(Color.Transparent)
             .accessibilityText($r('app.string.diagram_expand_a11y'))
             .onClick((): void => {
-              this.openLightbox();
-            })
+              guardClickAgainstDrawerSwipe((): void => {
+                this.openLightbox();
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           } else {
             this.renderLineNumberToggleButton()
           }
@@ -684,9 +700,11 @@ export struct DiagramBlockView {
                 bottom: OrbitTokens.SPACE_XS
               })
               .onClick((): void => {
-                this.store.triggerHapticPreset('selection');
-                void this.requestRender(true, true);
-              })
+                guardClickAgainstDrawerSwipe((): void => {
+                  this.store.triggerHapticPreset('selection');
+                  void this.requestRender(true, true);
+                });
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           }
         }
 
@@ -736,8 +754,10 @@ export struct DiagramBlockView {
           )
         )
         .onClick((): void => {
-          this.openLightbox();
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            this.openLightbox();
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       } else if (this.isLoading && this.viewMode === 'diagram') {
         Row({ space: OrbitTokens.SPACE_SM }) {
           OrbitSpinner({
@@ -768,8 +788,10 @@ export struct DiagramBlockView {
                       .maxLines(this.errorCaptionExpanded ? 8 : 1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                       .onClick((): void => {
-                        this.errorCaptionExpanded = !this.errorCaptionExpanded;
-                      })
+                        guardClickAgainstDrawerSwipe((): void => {
+                          this.errorCaptionExpanded = !this.errorCaptionExpanded;
+                        });
+                      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
                   }
                 }
                 .alignItems(HorizontalAlign.Start)
@@ -805,9 +827,11 @@ export struct DiagramBlockView {
                       bottom: OrbitTokens.SPACE_XS
                     })
                     .onClick((): void => {
-                      this.store.triggerHapticPreset('selection');
-                      void this.requestRender(true, true);
-                    })
+                      guardClickAgainstDrawerSwipe((): void => {
+                        this.store.triggerHapticPreset('selection');
+                        void this.requestRender(true, true);
+                      });
+                    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
                 }
               }
               .width('100%')
@@ -830,8 +854,10 @@ export struct DiagramBlockView {
                       bottom: OrbitTokens.SPACE_XS
                     })
                     .onClick((): void => {
-                      this.openLightbox();
-                    })
+                      guardClickAgainstDrawerSwipe((): void => {
+                        this.openLightbox();
+                      });
+                    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
                   if (!this.isRetrying) {
                     Button($r('app.string.common_retry'), { type: ButtonType.Capsule, stateEffect: true })
@@ -846,9 +872,11 @@ export struct DiagramBlockView {
                         bottom: OrbitTokens.SPACE_XS
                       })
                       .onClick((): void => {
-                        this.store.triggerHapticPreset('selection');
-                        void this.requestRender(true, true);
-                      })
+                        guardClickAgainstDrawerSwipe((): void => {
+                          this.store.triggerHapticPreset('selection');
+                          void this.requestRender(true, true);
+                        });
+                      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
                   }
                 }
                 .width('100%')

@@ -164,15 +164,20 @@ import {
   resolveTopBarSubtitleParts
 } from '../../../main/ets/components/shell/TopBarDisplayModel';
 import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  ORBIT_DRAWER_SWIPE_CLICK_SUPPRESS_MS,
   OrbitDrawerCompetingRecognizerSnapshot,
   OrbitDrawerHorizontalScrollArbiter,
   doesPanDirectionConflictWithDrawerSwipe,
+  guardClickAgainstDrawerSwipe,
   isHorizontalOnlyPanDirectionForDrawerSwipe,
   isHorizontalScrollOffsetBlockingDrawerSwipe,
   isHorizontalScrollableBlockingDrawerSwipe,
   isUserHorizontalDragScroll,
+  orbitDrawerHorizontalScrollArbiter,
   shouldRejectDrawerSwipeForRecognizer,
-  shouldRejectDrawerSwipeForRecognizers
+  shouldRejectDrawerSwipeForRecognizers,
+  shouldSuppressDrawerSwipeClick
 } from '../../../main/ets/components/shell/DrawerGestureLogic';
 
 const EXPECTED_DESKTOP_AVATAR_IDS: string[] = [
@@ -3822,6 +3827,72 @@ export default function orbitPr2Test(): void {
       expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
       arbiter.onHostTouchEnd();
       expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+    });
+
+    it('suppresses collapsible and row clicks during drawer swipe and release cooldown', 0, () => {
+      // Threshold stays tight enough to cancel child clicks before compact drawer pans (12vp/16vp) trigger.
+      expect(ORBIT_CLICK_DISTANCE_THRESHOLD_VP > 0).assertTrue();
+      expect(ORBIT_CLICK_DISTANCE_THRESHOLD_VP < 12).assertTrue();
+      expect(ORBIT_DRAWER_SWIPE_CLICK_SUPPRESS_MS).assertEqual(260);
+
+      const arbiter = new OrbitDrawerHorizontalScrollArbiter();
+      expect(arbiter.shouldSuppressDrawerSwipeClick(1000)).assertFalse();
+
+      // Idle false -> false reset must not arm a click-suppression cooldown.
+      arbiter.setDrawerSwipeActive(false, 1000);
+      expect(arbiter.shouldSuppressDrawerSwipeClick(1000)).assertFalse();
+
+      // Active drawer swipe suppresses clicks immediately.
+      arbiter.setDrawerSwipeActive(true, 1050);
+      expect(arbiter.isDrawerSwipeActive()).assertTrue();
+      expect(arbiter.shouldSuppressDrawerSwipeClick(1050)).assertTrue();
+
+      // Releasing swipe arms release cooldown boundaries: 1100 .. 1100+259 suppressed, 1100+260 released.
+      arbiter.setDrawerSwipeActive(false, 1100);
+      expect(arbiter.isDrawerSwipeActive()).assertFalse();
+      expect(arbiter.shouldSuppressDrawerSwipeClick(1100)).assertTrue();
+      expect(arbiter.shouldSuppressDrawerSwipeClick(1100 + 259)).assertTrue();
+      expect(arbiter.shouldSuppressDrawerSwipeClick(1100 + 260)).assertFalse();
+
+      // reset() immediately clears both active swipe flag and pending cooldown.
+      arbiter.setDrawerSwipeActive(true, 2000);
+      arbiter.setDrawerSwipeActive(false, 2010);
+      expect(arbiter.shouldSuppressDrawerSwipeClick(2020)).assertTrue();
+      arbiter.reset();
+      expect(arbiter.isDrawerSwipeActive()).assertFalse();
+      expect(arbiter.shouldSuppressDrawerSwipeClick(2020)).assertFalse();
+
+      let calls: number = 0;
+      try {
+        orbitDrawerHorizontalScrollArbiter.reset();
+        guardClickAgainstDrawerSwipe((): void => {
+          calls += 1;
+        });
+        expect(calls).assertEqual(1);
+
+        orbitDrawerHorizontalScrollArbiter.setDrawerSwipeActive(true);
+        expect(shouldSuppressDrawerSwipeClick()).assertTrue();
+        guardClickAgainstDrawerSwipe((): void => {
+          calls += 1;
+        });
+        expect(calls).assertEqual(1);
+
+        orbitDrawerHorizontalScrollArbiter.setDrawerSwipeActive(false);
+        expect(shouldSuppressDrawerSwipeClick()).assertTrue();
+        guardClickAgainstDrawerSwipe((): void => {
+          calls += 1;
+        });
+        expect(calls).assertEqual(1);
+
+        orbitDrawerHorizontalScrollArbiter.reset();
+        expect(shouldSuppressDrawerSwipeClick()).assertFalse();
+        guardClickAgainstDrawerSwipe((): void => {
+          calls += 1;
+        });
+        expect(calls).assertEqual(2);
+      } finally {
+        orbitDrawerHorizontalScrollArbiter.reset();
+      }
     });
   });
 }

@@ -22,6 +22,8 @@ import {
 } from '../../theme/OrbitTokens';
 import { OrbitCopyIconButton, OrbitIcon } from '../common/OrbitCommonControls';
 import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe,
   handleOrbitHorizontalDidScroll,
   handleOrbitHorizontalScrollTouch,
   handleOrbitHorizontalWillScroll
@@ -532,8 +534,10 @@ struct OrbitPromptImageThumbnail {
       .hoverEffect(HoverEffect.Highlight)
       .accessibilityText($r('app.string.stage_preview_image', this.badge.label))
       .onClick((): void => {
-        this.openGalleryLightbox();
-      })
+        guardClickAgainstDrawerSwipe((): void => {
+          this.openGalleryLightbox();
+        });
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
     } else if (this.thumbStatus === 'too_large') {
       // Steady 56x56vp non-retryable tile when image exceeds daemon read limit (`truncated === true`).
       Column({ space: 2 }) {
@@ -595,8 +599,10 @@ struct OrbitPromptImageThumbnail {
       .accessibilityText(this.badge.label)
       .accessibilityDescription($r('app.string.common_retry'))
       .onClick((): void => {
-        this.retryLoad();
-      })
+        guardClickAgainstDrawerSwipe((): void => {
+          this.retryLoad();
+        });
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
     } else {
       // Steady 56x56vp unavailable tile.
       Column({ space: 2 }) {
@@ -1320,8 +1326,10 @@ export struct StagePromptBubble {
             .backgroundColor(Color.Transparent)
             .accessibilityText($r('app.string.stage_show_more'))
             .onClick((): void => {
-              this.togglePromptExpanded();
-            })
+              guardClickAgainstDrawerSwipe((): void => {
+                this.togglePromptExpanded();
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
       }
       .width('100%')
@@ -1364,8 +1372,10 @@ export struct StagePromptBubble {
       .responseRegion(wrapped ? WRAPPED_PILL_HIT_REGION : COMPACT_PILL_HIT_REGION)
       .alignItems(VerticalAlign.Center)
       .onClick((): void => {
-        this.openAttachmentBadge(badge);
-      })
+        guardClickAgainstDrawerSwipe((): void => {
+          this.openAttachmentBadge(badge);
+        });
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
     } else {
       Row({ space: 5 }) {
         OrbitIcon({
@@ -1515,8 +1525,10 @@ export struct StagePromptBubble {
         .hoverEffect(HoverEffect.Highlight)
         .responseRegion(COMPACT_PILL_HIT_REGION)
         .onClick((): void => {
-          this.togglePromptExpanded();
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            this.togglePromptExpanded();
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
     }
   }
@@ -1549,8 +1561,10 @@ export struct StagePromptBubble {
                 .accessibilityText(this.delegatedSourceLabel)
                 .accessibilityDescription($r('app.string.action_open'))
                 .onClick((): void => {
-                  this.navigateToSourceAgent();
-                })
+                  guardClickAgainstDrawerSwipe((): void => {
+                    this.navigateToSourceAgent();
+                  });
+                }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
               } else {
                 Row({ space: OrbitTokens.SPACE_XS }) {
                   this.renderSourceChipContent()
@@ -1747,12 +1761,14 @@ export struct StagePromptBubble {
               .opacity(this.isUndoDisabled ? 0.45 : 1)
               .accessibilityText($r('app.string.stage_undo_to_here'))
               .onClick((): void => {
-                if (this.isUndoDisabled) {
-                  return;
-                }
-                this.store.triggerHapticPreset('selection');
-                void this.confirmRewindToPrompt();
-              })
+                guardClickAgainstDrawerSwipe((): void => {
+                  if (this.isUndoDisabled) {
+                    return;
+                  }
+                  this.store.triggerHapticPreset('selection');
+                  void this.confirmRewindToPrompt();
+                });
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
             }
           }
           .padding({ top: 6, bottom: 6, right: OrbitTokens.SPACE_SM })

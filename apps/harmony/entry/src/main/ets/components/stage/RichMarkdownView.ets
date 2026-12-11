@@ -27,6 +27,8 @@ import {
 } from '../../theme/OrbitTokens';
 import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
 import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe,
   handleOrbitHorizontalDidScroll,
   handleOrbitHorizontalScrollTouch,
   handleOrbitHorizontalWillScroll
@@ -1544,11 +1546,13 @@ struct MarkdownTableRowView {
                           .fontFamily(OrbitTokens.FAMILY_MONO)
                           .textBackgroundStyle({ color: ORBIT_COLOR.accentPrimarySoft, radius: 4 })
                           .onClick((): void => {
-                            this.store.openMathLightbox(
-                              sp.text,
-                              sp.math_ml ?? '',
-                              this.store.palette.isDark
-                            );
+                            guardClickAgainstDrawerSwipe((): void => {
+                              this.store.openMathLightbox(
+                                sp.text,
+                                sp.math_ml ?? '',
+                                this.store.palette.isDark
+                              );
+                            });
                           })
                       } else if (sp.math_ml !== undefined && sp.math_ml !== null && sp.math_ml.length > 0) {
                         Span(resolveInlineMathDtoDisplayText(sp))
@@ -1562,11 +1566,13 @@ struct MarkdownTableRowView {
                             color: sp.strikethrough ? ORBIT_COLOR.fgMuted : Color.Transparent
                           })
                           .onClick((): void => {
-                            this.store.openMathLightbox(
-                              sp.text,
-                              sp.math_ml ?? '',
-                              this.store.palette.isDark
-                            );
+                            guardClickAgainstDrawerSwipe((): void => {
+                              this.store.openMathLightbox(
+                                sp.text,
+                                sp.math_ml ?? '',
+                                this.store.palette.isDark
+                              );
+                            });
                           })
                       } else {
                         Span(resolveInlineMathDtoDisplayText(sp))
@@ -1598,16 +1604,18 @@ struct MarkdownTableRowView {
                           color: sp.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary
                         })
                         .onClick((): void => {
-                          if (sp.link_url !== null) {
-                            openStageMarkdownLink(
-                              this.store,
-                              this.getUIContext().getHostContext(),
-                              sp.link_url,
-                              this.hostId,
-                              this.cwd,
-                              this.baseFilePath
-                            );
-                          }
+                          guardClickAgainstDrawerSwipe((): void => {
+                            if (sp.link_url !== null) {
+                              openStageMarkdownLink(
+                                this.store,
+                                this.getUIContext().getHostContext(),
+                                sp.link_url,
+                                this.hostId,
+                                this.cwd,
+                                this.baseFilePath
+                              );
+                            }
+                          });
                         })
                     } else {
                       Span(sp.inline_code ? `\u202F${sp.text}\u202F` : sp.text)
@@ -2016,11 +2024,13 @@ export struct MarkdownTableBox {
                                   .fontFamily(OrbitTokens.FAMILY_MONO)
                                   .textBackgroundStyle({ color: ORBIT_COLOR.accentPrimarySoft, radius: 4 })
                                   .onClick((): void => {
-                                    this.store.openMathLightbox(
-                                      hSpan.text,
-                                      hSpan.mathMl,
-                                      this.store.palette.isDark
-                                    );
+                                    guardClickAgainstDrawerSwipe((): void => {
+                                      this.store.openMathLightbox(
+                                        hSpan.text,
+                                        hSpan.mathMl,
+                                        this.store.palette.isDark
+                                      );
+                                    });
                                   })
                               } else if (hSpan.mathMl.length > 0) {
                                 Span(resolveInlineMathModelDisplayText(hSpan))
@@ -2036,11 +2046,13 @@ export struct MarkdownTableBox {
                                     color: hSpan.strikethrough ? ORBIT_COLOR.fgMuted : Color.Transparent
                                   })
                                   .onClick((): void => {
-                                    this.store.openMathLightbox(
-                                      hSpan.text,
-                                      hSpan.mathMl,
-                                      this.store.palette.isDark
-                                    );
+                                    guardClickAgainstDrawerSwipe((): void => {
+                                      this.store.openMathLightbox(
+                                        hSpan.text,
+                                        hSpan.mathMl,
+                                        this.store.palette.isDark
+                                      );
+                                    });
                                   })
                               } else {
                                 Span(resolveInlineMathModelDisplayText(hSpan))
@@ -2074,14 +2086,16 @@ export struct MarkdownTableBox {
                                   color: hSpan.strikethrough ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary
                                 })
                                 .onClick((): void => {
-                                  openStageMarkdownLink(
-                                    this.store,
-                                    this.getUIContext().getHostContext(),
-                                    hSpan.href,
-                                    this.hostId,
-                                    this.cwd,
-                                    this.baseFilePath
-                                  );
+                                  guardClickAgainstDrawerSwipe((): void => {
+                                    openStageMarkdownLink(
+                                      this.store,
+                                      this.getUIContext().getHostContext(),
+                                      hSpan.href,
+                                      this.hostId,
+                                      this.cwd,
+                                      this.baseFilePath
+                                    );
+                                  });
                                 })
                             } else {
                               Span(hSpan.inlineCode ? `\u202F${hSpan.text}\u202F` : hSpan.text)
@@ -2529,9 +2543,11 @@ export struct CodeHighlightBox {
               : $r('app.string.a11y_show_line_numbers')
           )
           .onClick((): void => {
-            this.showLineNumbers = !this.showLineNumbers;
-            this.store.triggerHapticPreset('selection');
-          })
+            guardClickAgainstDrawerSwipe((): void => {
+              this.showLineNumbers = !this.showLineNumbers;
+              this.store.triggerHapticPreset('selection');
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
           OrbitCopyIconButton({
             content: this.rawCode,
@@ -2690,9 +2706,11 @@ export struct CodeHighlightBox {
           color: ORBIT_COLOR.hairline
         })
         .onClick((): void => {
-          this.codeExpanded = !this.codeExpanded;
-          this.store.triggerHapticPreset('selection');
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            this.codeExpanded = !this.codeExpanded;
+            this.store.triggerHapticPreset('selection');
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
     }
     .width('100%')
@@ -2802,8 +2820,10 @@ export struct OrbitMathBlockCard {
           .backgroundColor(ORBIT_COLOR.subtleSurface)
           .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
           .onClick((): void => {
-            this.openFormulaLightbox();
-          })
+            guardClickAgainstDrawerSwipe((): void => {
+              this.openFormulaLightbox();
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
         .width('100%')
         .constraintSize({ minHeight: 44 })
@@ -2891,8 +2911,10 @@ export struct OrbitMathBlockCard {
         .alignItems(VerticalAlign.Center)
         .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
         .onClick((): void => {
-          this.openFormulaLightbox();
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            this.openFormulaLightbox();
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
         if (this.rawLatexSource.length > 0) {
           OrbitCopyIconButton({
@@ -2916,8 +2938,10 @@ export struct OrbitMathBlockCard {
         .backgroundColor(Color.Transparent)
         .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
         .onClick((): void => {
-          this.openFormulaLightbox();
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            this.openFormulaLightbox();
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
       .width('100%')
       .constraintSize({ minHeight: OrbitTokens.HIT_MIN })

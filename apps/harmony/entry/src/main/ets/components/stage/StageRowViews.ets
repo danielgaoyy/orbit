@@ -31,6 +31,11 @@ import {
   isScrollerTrulyAtBottom,
   isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
+import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe,
+  shouldSuppressDrawerSwipeClick
+} from '../shell/DrawerGestureLogic';
 import { DiagramBlockView } from './DiagramBlockView';
 import {
   CodeHighlightBox,
@@ -1363,12 +1368,12 @@ export struct StageTurnMetaRow {
                     .hoverEffect(this.store.isForkingSession ? HoverEffect.None : HoverEffect.Highlight)
                     .accessibilityText($r('app.string.topbar_forkConversation'))
                     .onClick((): void => {
-                      if (this.store.isForkingSession) {
+                      if (this.store.isForkingSession || shouldSuppressDrawerSwipeClick()) {
                         return;
                       }
                       this.store.triggerHapticPreset('selection');
                       void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), false);
-                    })
+                    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
                   }
                 }
               }
@@ -2180,9 +2185,11 @@ export struct StageScopedRowsList {
             .backgroundColor(Color.Transparent)
             .accessibilityText($r('app.string.stage_load_older'))
             .onClick((): void => {
-              this.triggerLoadOlder(true);
-              this.store.triggerHapticPreset('selection');
-            })
+              guardClickAgainstDrawerSwipe((): void => {
+                this.triggerLoadOlder(true);
+                this.store.triggerHapticPreset('selection');
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           }
         }
         .position({

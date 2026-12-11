@@ -10,6 +10,10 @@ import {
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
+import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe
+} from '../shell/DrawerGestureLogic';
 
 // Chrome-scale mono modifiers (1.45x maxFontScale) keep counters and paths aligned with
 // sibling `orbitTextMeta` chrome labels instead of jumping to 2.0x body scale.
@@ -181,8 +185,10 @@ export struct StageChangesBar {
             .accessibilityText(this.turn.turnDiffs[0].path)
             .accessibilityDescription($r('app.string.stage_review_changes'))
             .onClick((): void => {
-              this.openDiffFile(this.turn.turnDiffs[0].path);
-            })
+              guardClickAgainstDrawerSwipe((): void => {
+                this.openDiffFile(this.turn.turnDiffs[0].path);
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           } else {
             Row({ space: OrbitTokens.SPACE_SM }) {
               this.renderHeaderContent()
@@ -212,8 +218,10 @@ export struct StageChangesBar {
                 : $r('app.string.action_expand')
             )
             .onClick((): void => {
-              this.toggleExpanded();
-            })
+              guardClickAgainstDrawerSwipe((): void => {
+                this.toggleExpanded();
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           }
 
           if (this.turn.turnDiffs.length > 1 && this.turn.changesExpanded) {
@@ -264,8 +272,10 @@ export struct StageChangesBar {
                   .accessibilityText(ri.item.path)
                   .accessibilityDescription($r('app.string.stage_review_changes'))
                   .onClick((): void => {
-                    this.openDiffFile(ri.item.path);
-                  })
+                    guardClickAgainstDrawerSwipe((): void => {
+                      this.openDiffFile(ri.item.path);
+                    });
+                  }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
                 }
                 .width('100%')
               })

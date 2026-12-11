@@ -13,6 +13,10 @@ import {
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import { OrbitIcon } from '../common/OrbitCommonControls';
+import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe
+} from '../shell/DrawerGestureLogic';
 import { RichMarkdownView } from './RichMarkdownView';
 import {
   resolveAgentVisibility,
@@ -413,8 +417,10 @@ export struct StageAgentMessageCard {
           .accessibilityText($r('app.string.stage_from_source', this.sourceLabelText))
           .accessibilityDescription($r('app.string.action_open'))
           .onClick((): void => {
-            this.navigateToSourceAgent();
-          })
+            guardClickAgainstDrawerSwipe((): void => {
+              this.navigateToSourceAgent();
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
           Column() {
             this.renderBodyContent()

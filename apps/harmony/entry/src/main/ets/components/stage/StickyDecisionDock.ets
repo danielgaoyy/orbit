@@ -31,6 +31,8 @@ import {
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import { OrbitSpinner, OrbitSpinnerTone, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe,
   handleOrbitHorizontalDidScroll,
   handleOrbitHorizontalScrollTouch,
   handleOrbitHorizontalWillScroll
@@ -288,8 +290,10 @@ struct CustomAnswerInputRow {
         .opacity(this.isSubmitting ? 0.65 : 1)
         .enabled(this.canSend)
         .onClick((): void => {
-          this.onSubmitSingle();
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            this.onSubmitSingle();
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
     }
     .width('100%')
@@ -369,8 +373,10 @@ struct DecisionQuestionOptionRow {
     .accessibilityGroup(true)
     .accessibilitySelected(this.isSelected)
     .onClick((): void => {
-      this.onSelectOption();
-    })
+      guardClickAgainstDrawerSwipe((): void => {
+        this.onSelectOption();
+      });
+    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 }
 
@@ -432,10 +438,12 @@ struct DecisionPermissionButton {
       .opacity(this.isDisabled ? 0.65 : 1)
       .enabled(!this.isDisabled)
       .onClick((): void => {
-        if (!this.isDisabled) {
-          this.onChoose();
-        }
-      })
+        guardClickAgainstDrawerSwipe((): void => {
+          if (!this.isDisabled) {
+            this.onChoose();
+          }
+        });
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 }
 
@@ -1090,14 +1098,16 @@ export struct StickyDecisionDock {
         .backgroundColor(ORBIT_COLOR.subtleSurface)
         .accessibilityText($r('app.string.a11y_prev_decision'))
         .onClick((): void => {
-          const total: number = this.sortedDecisionQueue.length;
-          if (total <= 1) {
-            return;
-          }
-          dismissHarmonyKeyboard(this.getUIContext());
-          this.applyResolvedActiveCard((this.activeIndex - 1 + total) % total);
-          this.store.triggerHapticPreset('selection');
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            const total: number = this.sortedDecisionQueue.length;
+            if (total <= 1) {
+              return;
+            }
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.applyResolvedActiveCard((this.activeIndex - 1 + total) % total);
+            this.store.triggerHapticPreset('selection');
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           SymbolGlyph($r('sys.symbol.chevron_right'))
@@ -1113,14 +1123,16 @@ export struct StickyDecisionDock {
         .backgroundColor(ORBIT_COLOR.subtleSurface)
         .accessibilityText($r('app.string.a11y_next_decision'))
         .onClick((): void => {
-          const total: number = this.sortedDecisionQueue.length;
-          if (total <= 1) {
-            return;
-          }
-          dismissHarmonyKeyboard(this.getUIContext());
-          this.applyResolvedActiveCard((this.activeIndex + 1) % total);
-          this.store.triggerHapticPreset('selection');
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            const total: number = this.sortedDecisionQueue.length;
+            if (total <= 1) {
+              return;
+            }
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.applyResolvedActiveCard((this.activeIndex + 1) % total);
+            this.store.triggerHapticPreset('selection');
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
       .alignItems(VerticalAlign.Center)
     }
@@ -1188,13 +1200,15 @@ export struct StickyDecisionDock {
           .responseRegion(GIT_PILL_HIT_REGION)
           .accessibilityText($r('app.string.approval_viewDiff'))
           .onClick((): void => {
-            this.store.triggerHapticPreset('selection');
-            this.store.openGitInspector(
-              diff.filePath,
-              this.scopedSession !== null ? this.effectiveCwd : undefined,
-              this.scopedSession !== null ? this.effectiveHostId : undefined
-            );
-          })
+            guardClickAgainstDrawerSwipe((): void => {
+              this.store.triggerHapticPreset('selection');
+              this.store.openGitInspector(
+                diff.filePath,
+                this.scopedSession !== null ? this.effectiveCwd : undefined,
+                this.scopedSession !== null ? this.effectiveHostId : undefined
+              );
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -1282,19 +1296,21 @@ export struct StickyDecisionDock {
         .borderRadius(OrbitTokens.RADIUS_XS)
         .attributeModifier(DIFF_TOGGLE_BTN_MOD)
         .onClick((): void => {
-          const nextExpanded: boolean = !this.isDiffExpanded;
-          OrbitTheme.animateDisclosure(
-            this.getUIContext(),
-            this.store.shellStore.reducedMotion,
-            (): void => {
-              this.isDiffExpanded = nextExpanded;
+          guardClickAgainstDrawerSwipe((): void => {
+            const nextExpanded: boolean = !this.isDiffExpanded;
+            OrbitTheme.animateDisclosure(
+              this.getUIContext(),
+              this.store.shellStore.reducedMotion,
+              (): void => {
+                this.isDiffExpanded = nextExpanded;
+              }
+            );
+            if (!nextExpanded) {
+              this.resetDiffHorizontalScroll();
             }
-          );
-          if (!nextExpanded) {
-            this.resetDiffHorizontalScroll();
-          }
-          this.store.triggerHapticPreset('selection');
-        })
+            this.store.triggerHapticPreset('selection');
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
     }
     .width('100%')
@@ -1470,8 +1486,10 @@ export struct StickyDecisionDock {
     .opacity(this.isActiveQuestionSubmitting ? 0.65 : 1)
     .enabled(this.canSubmitActiveQuestion)
     .onClick((): void => {
-      this.submitActiveQuestionForm();
-    })
+      guardClickAgainstDrawerSwipe((): void => {
+        this.submitActiveQuestionForm();
+      });
+    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 
   @Builder
@@ -1555,15 +1573,17 @@ export struct StickyDecisionDock {
               : $r('app.string.a11y_state_collapsed')
           )
           .onClick((): void => {
-            OrbitTheme.animateDisclosure(
-              this.getUIContext(),
-              this.store.shellStore.reducedMotion,
-              (): void => {
-                this.isPreviewExpanded = !this.isPreviewExpanded;
-              }
-            );
-            this.store.triggerHapticPreset('selection');
-          })
+            guardClickAgainstDrawerSwipe((): void => {
+              OrbitTheme.animateDisclosure(
+                this.getUIContext(),
+                this.store.shellStore.reducedMotion,
+                (): void => {
+                  this.isPreviewExpanded = !this.isPreviewExpanded;
+                }
+              );
+              this.store.triggerHapticPreset('selection');
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)

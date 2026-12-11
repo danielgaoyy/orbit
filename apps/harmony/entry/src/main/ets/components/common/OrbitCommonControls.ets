@@ -5,6 +5,10 @@ import { HostCardDto } from '../../model/OrbitTypes';
 import { orbitLogWarn } from '../../model/OrbitLogger';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  shouldSuppressDrawerSwipeClick
+} from '../shell/DrawerGestureLogic';
+import {
   DARK_PALETTE,
   LIGHT_PALETTE,
   ORBIT_COLOR,
@@ -292,14 +296,14 @@ export struct OrbitHeaderIconButton {
         .accessibilitySelected(this.isActive)
         .attributeModifier(resolveHeaderA11yHintModifier(this.accessibilityHint))
         .onClick((): void => {
-          if (!this.isEnabled) {
+          if (!this.isEnabled || shouldSuppressDrawerSwipeClick()) {
             return;
           }
           if (this.triggerHaptic) {
             this.store.triggerHapticPreset('selection');
           }
           this.onAction();
-        })
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       } else {
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           SymbolGlyph(this.symbol)
@@ -343,14 +347,14 @@ export struct OrbitHeaderIconButton {
           }
         })
         .onClick((): void => {
-          if (!this.isEnabled) {
+          if (!this.isEnabled || shouldSuppressDrawerSwipeClick()) {
             return;
           }
           if (this.triggerHaptic) {
             this.store.triggerHapticPreset('selection');
           }
           this.onAction();
-        })
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
 
       if (this.badgeColor !== null) {
@@ -736,11 +740,14 @@ export struct OrbitJumpToBottomButton {
         }
       })
       .onClick((): void => {
+        if (shouldSuppressDrawerSwipeClick()) {
+          return;
+        }
         if (this.triggerHaptic) {
           this.store.triggerHapticPreset('selection');
         }
         this.onAction();
-      })
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
       if (this.isGenerating) {
         OrbitSpinner({
@@ -1417,7 +1424,7 @@ export struct OrbitCopyIconButton {
     .hoverEffect(this.content.length > 0 ? HoverEffect.Highlight : HoverEffect.None)
     .accessibilityText(this.accessibilityLabel)
     .onClick((): void => {
-      if (this.content.length === 0) {
+      if (this.content.length === 0 || shouldSuppressDrawerSwipeClick()) {
         return;
       }
       this.store.copyToClipboard(this.content, this.toastLabel);
@@ -1427,6 +1434,6 @@ export struct OrbitCopyIconButton {
         this.copied = false;
         this.timerId = -1;
       }, 1600);
-    })
+    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 }

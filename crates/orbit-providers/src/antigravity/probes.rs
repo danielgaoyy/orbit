@@ -439,6 +439,18 @@ pub(super) fn agy_model_has_effort_variants(
         .any(|suf| available_ids.contains(&format!("{base_id}-{suf}")))
 }
 
+/// Returns `true` when `model_id` does not support reasoning effort levels.
+///
+/// When `available_ids` is populated from `agy acp`, support is strictly protocol-driven via
+/// [`agy_model_has_effort_variants`] so upstream Orchestrator effort variants unlock automatically.
+/// Falls back to static slug heuristics only when `available_ids` is empty.
+pub(super) fn agy_model_lacks_effort(model_id: &str, available_ids: &HashSet<String>) -> bool {
+    if !available_ids.is_empty() {
+        return !agy_model_has_effort_variants(model_id, available_ids);
+    }
+    is_agy_effortless_model_id(model_id)
+}
+
 pub(super) fn agy_effort_slug(effort: ReasoningEffort) -> &'static str {
     match effort {
         ReasoningEffort::Off | ReasoningEffort::Low => "low",

@@ -14,7 +14,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use orbit_protocol::{
-    GoalStatus, SideQuestionContextStrategy, SideQuestionEntryRecord, SideQuestionEntryStatus,
+    AgentStatus, AgentWaitingSummary, GoalStatus, ProviderSubagentStatus,
+    SideQuestionContextStrategy, SideQuestionEntryRecord, SideQuestionEntryStatus,
     SideQuestionQuote, TimelineEvent, TimelinePayload, ToolCallDetail, ToolCallStatus,
 };
 use orbit_store::OrbitStore;
@@ -25,6 +26,9 @@ const MAX_SINGLE_USER_TURN_CHARS: usize = 3_200;
 const MAX_SINGLE_ASSISTANT_TURN_CHARS: usize = 4_800;
 const MAX_DIFF_SNIPPET_CHARS: usize = 1_200;
 const MAX_SHELL_OUTPUT_CHARS: usize = 900;
+const MAX_LIVE_CHILD_AGENTS: usize = 16;
+const MAX_LIVE_PROVIDER_SUBAGENTS: usize = 16;
+const MAX_LIVE_BOARD_CHARS: usize = 1_200;
 
 /// Lightweight workspace git status snapshot captured asynchronously on the host.
 #[derive(Debug, Clone, Default)]
@@ -79,6 +83,197 @@ pub async fn capture_workspace_git_brief(cwd: &Path) -> WorkspaceGitBrief {
         .unwrap_or_default()
 }
 
+fn format_agent_status_label(status: &AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Initializing => "initializing",
+        AgentStatus::Idle => "idle",
+        AgentStatus::Running { .. } => "running",
+        AgentStatus::AutonomousWakeup { .. } => "autonomous_wakeup",
+        AgentStatus::AwaitingPermission { .. } => "awaiting_permission",
+        AgentStatus::Error { .. } => "error",
+        AgentStatus::Closed => "closed",
+    }
+}
+
+fn format_waiting_summary(waiting: Option<&AgentWaitingSummary>) -> String {
+    let Some(w) = waiting.filter(|w| !w.is_empty()) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if w.subagents > 0 {
+        parts.push(format!("subagents={}", w.subagents));
+    }
+    if w.background_tasks > 0 {
+        parts.push(format!("bg_tasks={}", w.background_tasks));
+    }
+    if w.goals > 0 {
+        parts.push(format!("goals={}", w.goals));
+    }
+    if w.timers > 0 {
+        parts.push(format!("timers={}", w.timers));
+    }
+    parts.join(", ")
+}
+
+fn format_active_goal_line(store: &OrbitStore, agent_id: &str) -> Option<String> {
+    let goals = store.list_goal_runs(Some(agent_id)).ok()?;
+    let goal = goals
+        .into_iter()
+        .find(|g| matches!(g.status, GoalStatus::Running | GoalStatus::Paused))?;
+    let mut gline = format!(
+        "Active /goal ({:?}, iter {}/{}): {}",
+        goal.status,
+        goal.current_iteration,
+        goal.max_iterations,
+        truncate_chars_head(&goal.objective, 500)
+    );
+    if let Some(ref cmd) = goal.verify_command {
+        gline.push_str(&format!("\nVerify command: `{cmd}`"));
+    }
+    Some(gline)
+}
+
+/// Build a concise, bounded snapshot of live multi-agent, goal, and Mission Board progress
+/// belonging to `agent_id`. Returns an empty string when there is nothing active to report.
+pub fn build_live_progress_snapshot(
+    store: &OrbitStore,
+    agent_id: &str,
+    include_parent_status_and_goal: bool,
+) -> String {
+    let aid = agent_id.trim();
+    if aid.is_empty() {
+        return String::new();
+    }
+
+    let agent = store.get_agent(aid).ok().flatten();
+    let mut sections: Vec<String> = Vec::new();
+
+    if include_parent_status_and_goal && let Some(ref ag) = agent {
+        let status_label = format_agent_status_label(&ag.status);
+        let wait_desc = format_waiting_summary(ag.waiting_on.as_ref());
+        let wait_suffix = if wait_desc.is_empty() {
+            String::new()
+        } else {
+            format!(", waiting_on: {wait_desc}")
+        };
+        sections.push(format!(
+            "Parent session: \"{}\" (provider: {}, status: {status_label}, latest_seq: {}{})",
+            ag.title,
+            ag.provider.display_name(),
+            ag.latest_seq,
+            wait_suffix
+        ));
+        if let Some(gline) = format_active_goal_line(store, aid) {
+            sections.push(gline);
+        }
+    }
+
+    if let Ok(mut children) = store.list_child_agents(aid)
+        && !children.is_empty()
+    {
+        children.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        let total = children.len();
+        let mut lines = Vec::new();
+        for child in children.into_iter().take(MAX_LIVE_CHILD_AGENTS) {
+            let name = child
+                .handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(child.title.as_str());
+            let st_label = format_agent_status_label(&child.status);
+            let wait_s = format_waiting_summary(child.waiting_on.as_ref());
+            let wait_part = if wait_s.is_empty() {
+                String::new()
+            } else {
+                format!(", wait: {wait_s}")
+            };
+            let summary_part = child
+                .task_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(": {}", truncate_chars_head(s, 160)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- [{st_label}] `{name}` ({}{wait_part}){summary_part}",
+                child.provider.display_name(),
+            ));
+        }
+        let overflow = if total > MAX_LIVE_CHILD_AGENTS {
+            format!(" (showing newest {MAX_LIVE_CHILD_AGENTS} of {total})")
+        } else {
+            String::new()
+        };
+        sections.push(format!(
+            "Orbit child subagents{overflow}:\n{}",
+            lines.join("\n")
+        ));
+    }
+
+    if let Ok(mut subagents) = store.list_provider_subagents(aid)
+        && !subagents.is_empty()
+    {
+        subagents.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        let total = subagents.len();
+        let mut lines = Vec::new();
+        for ps in subagents.into_iter().take(MAX_LIVE_PROVIDER_SUBAGENTS) {
+            let st_label = match ps.status {
+                ProviderSubagentStatus::Running => "running",
+                ProviderSubagentStatus::Completed => "completed",
+                ProviderSubagentStatus::Failed => "failed",
+                ProviderSubagentStatus::Canceled => "canceled",
+            };
+            let sub = ps
+                .subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" — {}", truncate_chars_head(s, 120)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- [{st_label}] {}{sub}",
+                truncate_chars_head(ps.title.trim(), 120)
+            ));
+        }
+        let overflow = if total > MAX_LIVE_PROVIDER_SUBAGENTS {
+            format!(" (showing newest {MAX_LIVE_PROVIDER_SUBAGENTS} of {total})")
+        } else {
+            String::new()
+        };
+        sections.push(format!(
+            "Provider subagents{overflow}:\n{}",
+            lines.join("\n")
+        ));
+    }
+
+    if let Some(ref ag) = agent {
+        if let Ok(Some(ws)) = store.get_workspace(&ag.workspace_id)
+            && let Some(goal) = ws
+                .mission_goal
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            sections.push(format!(
+                "Workspace mission goal: {}",
+                truncate_chars_head(goal, 300)
+            ));
+        }
+        if let Ok(Some(board)) = store.get_workspace_board(&ag.workspace_id)
+            && !board.content.trim().is_empty()
+        {
+            sections.push(format!(
+                "Workspace Mission Board (rev {}):\n{}",
+                board.revision,
+                truncate_chars_head(board.content.trim(), MAX_LIVE_BOARD_CHARS)
+            ));
+        }
+    }
+
+    sections.join("\n\n")
+}
+
 /// Build an authoritative, recency-first context packet from Daemon SQLite for `agent_id`.
 ///
 /// When `after_seq == 0`, builds a full session context snapshot up to `MAX_SIDE_FULL_CONTEXT_CHARS`.
@@ -117,36 +312,26 @@ pub fn build_daemon_side_context_from_store(
     let agent = store.get_agent(aid).ok().flatten();
     let latest_seq = agent.as_ref().map(|a| a.latest_seq).unwrap_or(0);
 
-    if after_seq == 0
-        && let Some(ref ag) = agent
-    {
-        let status_label = if ag.status.is_foreground_busy() {
-            "currently running / streaming"
-        } else {
-            "idle"
-        };
-        header_lines.push(format!(
-            "Active session: \"{}\" (provider: {}, status: {status_label})",
-            ag.title,
-            ag.provider.display_name()
-        ));
+    if after_seq == 0 {
+        if let Some(ref ag) = agent {
+            let status_label = if ag.status.is_foreground_busy() {
+                "currently running / streaming"
+            } else {
+                "idle"
+            };
+            header_lines.push(format!(
+                "Active session: \"{}\" (provider: {}, status: {status_label})",
+                ag.title,
+                ag.provider.display_name()
+            ));
 
-        if let Ok(goals) = store.list_goal_runs(Some(aid))
-            && let Some(goal) = goals
-                .into_iter()
-                .find(|g| matches!(g.status, GoalStatus::Running | GoalStatus::Paused))
-        {
-            let mut gline = format!(
-                "Active /goal ({:?}, iter {}/{}): {}",
-                goal.status,
-                goal.current_iteration,
-                goal.max_iterations,
-                truncate_chars_head(&goal.objective, 500)
-            );
-            if let Some(ref cmd) = goal.verify_command {
-                gline.push_str(&format!("\nVerify command: `{cmd}`"));
+            if let Some(gline) = format_active_goal_line(store, aid) {
+                header_lines.push(gline);
             }
-            header_lines.push(gline);
+        }
+        let live_progress = build_live_progress_snapshot(store, aid, false);
+        if !live_progress.is_empty() {
+            header_lines.push(live_progress);
         }
     }
 
@@ -393,6 +578,7 @@ pub fn build_warm_side_turn_prompt(
              You are answering a side question (/btw) alongside the user's main coding session.\n\
              - Answer directly, accurately, and concisely in Markdown.\n\
              - If the conversation context already has the answer, reply immediately without calling tools.\n\
+             - Prefer a few focused, targeted checks over exhaustive sweeps so your answer stays fast and direct.\n\
              - When needed, inspect files, search code, or run read/analysis scripts and tests freely to verify facts.\n\
              - Any filesystem writes inside this side session are isolated and discarded when the side session ends, so the user's workspace stays untouched — never claim you edited or saved changes to the repository, and propose diffs or next steps in your reply instead.\n\
              - Do not ask the user to promote this thread to a full session unless they explicitly ask you to modify code.\n\
@@ -663,5 +849,159 @@ mod tests {
         assert!(!delta_ctx.contains("FIRST_QUESTION_MARKER"));
         assert!(delta_ctx.contains("error[E0425]"));
         assert!(delta_ctx.contains("LATEST_ANSWER_MARKER"));
+    }
+
+    #[test]
+    fn live_progress_snapshot_includes_subagents_goal_and_board_and_stays_empty_when_idle() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_live".into(),
+                title: "Live Workspace".into(),
+                cwd: "/tmp/live".into(),
+                git_branch: Some("main".into()),
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+
+        let make_agent = |id: &str, parent: Option<&str>, status: AgentStatus| AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_live".into(),
+            cwd: "/tmp/live".into(),
+            title: format!("Agent {id}"),
+            provider: ProviderKind::ClaudeCode,
+            model: Some("claude-opus-4-6".into()),
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            status,
+            parent_agent_id: parent.map(ToOwned::to_owned),
+            parent_host_id: None,
+            latest_seq: 12,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: Default::default(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: Some(now),
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
+        };
+
+        store
+            .upsert_agent(&make_agent("ag_parent", None, AgentStatus::Idle), None)
+            .expect("parent");
+        // Empty when no children, provider subagents, mission goal, or board exist.
+        assert!(build_live_progress_snapshot(&store, "ag_parent", false).is_empty());
+
+        let mut child = make_agent(
+            "ag_child",
+            Some("ag_parent"),
+            AgentStatus::Running {
+                turn_id: "t_child".into(),
+            },
+        );
+        child.handle = Some("worker-1".into());
+        child.task_summary = Some("Running verification suite".into());
+        store.upsert_agent(&child, None).expect("child");
+
+        store
+            .upsert_provider_subagent(&orbit_protocol::ProviderSubagentDescriptor {
+                subagent_id: "sub_1".into(),
+                parent_agent_id: "ag_parent".into(),
+                parent_subagent_id: None,
+                title: "Explore module graph".into(),
+                subtitle: Some("Reading Cargo.toml".into()),
+                model: Some("claude-sonnet-4-6".into()),
+                status: ProviderSubagentStatus::Running,
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("provider subagent");
+
+        store
+            .upsert_goal_run(
+                &orbit_protocol::GoalRunRecord {
+                    goal_id: "goal_1".into(),
+                    agent_id: "ag_parent".into(),
+                    workspace_id: "ws_live".into(),
+                    objective: "Ship full multi-agent progress fix".into(),
+                    criteria: Vec::new(),
+                    verify_command: Some("cargo test".into()),
+                    max_iterations: 5,
+                    current_iteration: 2,
+                    max_duration_secs: 3600,
+                    status: GoalStatus::Running,
+                    last_verify_exit_code: None,
+                    last_verify_output: None,
+                    consecutive_identical_failures: 0,
+                    pause_reason: None,
+                    paused_by_user: false,
+                    active_duration_secs: 45,
+                    started_at_ms: 1000,
+                    updated_at_ms: 2000,
+                    finished_at_ms: None,
+                },
+                None,
+            )
+            .expect("goal");
+
+        store
+            .upsert_workspace_board(
+                "ws_live",
+                "## Progress\n- Step 1 completed",
+                Some("ag_parent"),
+                None,
+            )
+            .expect("board");
+
+        let git = WorkspaceGitBrief {
+            branch: Some("main".into()),
+            dirty_files: Vec::new(),
+        };
+        let (full_ctx, _) =
+            build_daemon_side_context_from_store(&store, Some("ag_parent"), "/tmp/live", &git, 0);
+        assert!(full_ctx.contains("worker-1"));
+        assert!(full_ctx.contains("Running verification suite"));
+        assert!(full_ctx.contains("Explore module graph"));
+        assert!(full_ctx.contains("Step 1 completed"));
+        assert!(full_ctx.contains("Active /goal"));
+
+        let delta_live = build_live_progress_snapshot(&store, "ag_parent", true);
+        assert!(delta_live.contains("Parent session:"));
+        assert!(delta_live.contains("Active /goal"));
+        assert!(delta_live.contains("worker-1"));
+        assert!(delta_live.contains("Explore module graph"));
+        assert!(delta_live.contains("Step 1 completed"));
     }
 }

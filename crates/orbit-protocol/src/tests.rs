@@ -3476,3 +3476,50 @@ fn wire_message_response_request_id_categorizes_responses_requests_and_streams()
     );
     assert_eq!(WireMessage::ListComposerDrafts.response_request_id(), None);
 }
+
+#[test]
+fn task_routing_policy_boxed_wire_variants_preserve_flat_json_and_tier_overrides() {
+    let req_id = Uuid::new_v4();
+    let mut policy = TaskRoutingPolicy::default_for_10_roles();
+    policy.orchestrator_model = Some(ModelRouteOverride {
+        provider: ProviderKind::Antigravity,
+        model: Some("gemini-4-neon".into()),
+        effort: Some(ReasoningEffort::Xhigh),
+    });
+    policy.executor_model = Some(ModelRouteOverride {
+        provider: ProviderKind::Codex,
+        model: Some("gpt-6.2-sol".into()),
+        effort: Some(ReasoningEffort::Medium),
+    });
+
+    for (expected_op, msg) in [
+        (
+            "update_task_routing_policy",
+            WireMessage::UpdateTaskRoutingPolicy {
+                request_id: req_id,
+                policy: Box::new(policy.clone()),
+            },
+        ),
+        (
+            "task_routing_policy_snapshot",
+            WireMessage::TaskRoutingPolicySnapshot {
+                request_id: req_id,
+                policy: Box::new(policy),
+                effective_routes: Vec::new(),
+                ready_provider_count: 2,
+                distinct_family_count: 2,
+            },
+        ),
+    ] {
+        let json = serde_json::to_value(&msg).expect("serialize boxed routing wire msg");
+        assert_eq!(json["op"], expected_op);
+        assert_eq!(json["request_id"], req_id.to_string());
+        assert_eq!(
+            json["policy"]["orchestrator_model"]["model"],
+            "gemini-4-neon"
+        );
+        assert_eq!(json["policy"]["executor_model"]["effort"], "medium");
+        let decoded: WireMessage = serde_json::from_value(json.clone()).expect("deserialize");
+        assert_eq!(serde_json::to_value(&decoded).expect("reserialize"), json);
+    }
+}

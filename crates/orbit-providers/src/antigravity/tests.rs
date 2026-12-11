@@ -15891,3 +15891,59 @@ async fn agy_subagent_monitors_and_tool_cache_evict_terminal_entries_boundedly()
     assert!(subagent_monitors.contains_key("sub_running_2"));
     assert!(subagent_monitors.contains_key("sub_deferred"));
 }
+
+#[test]
+fn agy_model_lacks_effort_is_protocol_driven_for_orchestrator() {
+    let legacy_available: HashSet<String> = [
+        "gemini-4-neon-high",
+        "gemini-pro-orchestrator-neon",
+        "gpt-oss-120b-medium",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    assert!(agy_model_lacks_effort(
+        "gemini-pro-orchestrator-neon",
+        &legacy_available
+    ));
+    assert!(agy_model_lacks_effort(
+        "gpt-oss-120b-medium",
+        &legacy_available
+    ));
+    assert!(!agy_model_lacks_effort("gemini-4-neon", &legacy_available));
+
+    // Once `agy acp` advertises suffixed Orchestrator variants, effort resolves automatically.
+    let future_available: HashSet<String> = [
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator-neon-medium",
+        "gemini-pro-orchestrator-neon-high",
+        "gemini-pro-orchestrator-neon-xhigh",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    assert!(!agy_model_lacks_effort(
+        "gemini-pro-orchestrator-neon",
+        &future_available
+    ));
+    let canonical: HashSet<String> = ["gemini-pro-orchestrator-neon"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        resolve_agy_wire_model_id(
+            "gemini-pro-orchestrator-neon",
+            Some(ReasoningEffort::Xhigh),
+            &future_available,
+            &canonical,
+        ),
+        "gemini-pro-orchestrator-neon-xhigh"
+    );
+
+    // Pre-probe empty available_ids still falls back safely to static slug heuristics.
+    let empty: HashSet<String> = HashSet::new();
+    assert!(agy_model_lacks_effort(
+        "gemini-pro-orchestrator-neon",
+        &empty
+    ));
+}

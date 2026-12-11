@@ -320,7 +320,7 @@ export function PermissionRulesPanel({
             const providerLabel = formatProviderShortLabel(rule.provider) ?? t("permissionRules.providerAll");
             const projectName = rule.scope_kind === "project" ? basenameFromPath(rule.project_cwd) : null;
             return (
-              <div key={rule.id} className="hover:bg-surface-recessed/35 flex items-start justify-between gap-3 px-4 py-3 transition-colors">
+              <div key={rule.id} className="hover:bg-accent/45 flex items-start justify-between gap-3 px-4 py-3 transition-colors">
                 <div className="flex min-w-0 flex-1 flex-col gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge variant={isDeny ? "destructive" : "success"}>

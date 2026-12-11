@@ -279,6 +279,28 @@ describe("AgentListItem SSR rendering", () => {
     assert.match(cardHtml, /Apply schema change/);
     assertIndependentControls(cardHtml);
 
+    // 5b. Card variant with onClick + trailing puts hover on the shared header container, not the partial button
+    const cardTrailingHtml = renderToStaticMarkup(
+      createElement(AgentListItem, {
+        variant: "card",
+        title: "Card with trailing",
+        status: "running",
+        avatarSeedKey: "ag_card_trailing",
+        provider: "codex",
+        modelLabel: "GPT-5.4",
+        onClick: () => {},
+        trailing: createElement("button", { type: "button" }, "Open"),
+      }),
+    );
+    const cardHeaderMatch = cardTrailingHtml.match(/<div[^>]*data-slot="agent-card-header"[^>]*>/);
+    assert.ok(cardHeaderMatch, "expected agent-card-header container");
+    assert.match(cardHeaderMatch[0], /\bhover:bg-accent\/55\b/);
+    const cardFirstButton = cardTrailingHtml.match(/<button\b[^>]*>/);
+    assert.ok(cardFirstButton, "expected header button");
+    assert.doesNotMatch(cardFirstButton[0], /\bhover:bg-/);
+    assert.equal(cardTrailingHtml.match(/<button\b/g)?.length, 2);
+    assertIndependentControls(cardTrailingHtml);
+
     // 6. Localized Chinese status labels resolve via i18n handle and render in AgentListItem
     // (Note: renderToStaticMarkup invokes React's server snapshot, so we verify the zh-CN
     // i18n handle directly and pass its formatted label to AgentListItem.)

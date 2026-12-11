@@ -1,10 +1,6 @@
-import { Suspense, lazy, memo, useCallback, useState } from "react";
-import { ShieldCheck } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { OrbitSpinner } from "@/components/ui/orbit-spinner";
-import { useI18n } from "@/lib/i18n";
-import { type ProviderKind, orbitIpc } from "@/lib/orbit-ipc";
-import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+import { Suspense, lazy, memo } from "react";
+import { type ProviderKind } from "@/lib/orbit-ipc";
+import { useOrbitSelector } from "@/state/orbit-store";
 
 const QaVerdictCard = lazy(() =>
   import("./qa-verdict-card").then((m) => ({ default: m.QaVerdictCard })),
@@ -18,7 +14,6 @@ export interface StageQaFailoverDockProps {
   agentId: string | null | undefined;
   cwd: string;
   provider?: ProviderKind | null;
-  showVerifyPrompt?: boolean;
   compact?: boolean;
 }
 
@@ -27,10 +22,8 @@ export const StageQaFailoverDock = memo(function StageQaFailoverDock({
   agentId,
   cwd,
   provider,
-  showVerifyPrompt = false,
   compact = false,
 }: StageQaFailoverDockProps) {
-  const { t } = useI18n();
   const qaVerdict = useOrbitSelector((s) =>
     hostId && agentId
       ? (s.hostDetails[hostId]?.qa_verdicts_by_agent?.[agentId] ?? null)
@@ -52,22 +45,8 @@ export const StageQaFailoverDock = memo(function StageQaFailoverDock({
     return count;
   });
 
-  const [runningQa, setRunningQa] = useState(false);
-  const handleRunVerifyChanges = useCallback(async () => {
-    if (runningQa || !hostId || !agentId || !cwd) return;
-    setRunningQa(true);
-    try {
-      await orbitIpc.runQaVerification(hostId, agentId, cwd);
-    } catch (err) {
-      orbitActions.showToast(String(err));
-    } finally {
-      setRunningQa(false);
-    }
-  }, [agentId, cwd, hostId, runningQa]);
-
   if (!hostId || !agentId) return null;
-  const shouldShowButton = Boolean(showVerifyPrompt && cwd && !qaVerdict);
-  if (!activeFailover && !qaVerdict && !shouldShowButton) return null;
+  if (!activeFailover && !qaVerdict) return null;
 
   return (
     <>
@@ -92,24 +71,6 @@ export const StageQaFailoverDock = memo(function StageQaFailoverDock({
             compact={compact}
           />
         </Suspense>
-      )}
-      {shouldShowButton && (
-        <div className={compact ? "flex justify-end px-3 pb-2" : "flex justify-end px-[24px] pb-2"}>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            disabled={runningQa}
-            onClick={() => void handleRunVerifyChanges()}
-          >
-            {runningQa ? (
-              <OrbitSpinner size={11} />
-            ) : (
-              <ShieldCheck data-icon="inline-start" />
-            )}
-            {t("qa.verifyChanges")}
-          </Button>
-        </div>
       )}
     </>
   );

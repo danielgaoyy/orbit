@@ -238,18 +238,38 @@ pub(super) struct PendingSideQuestionStream {
     pub(super) tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>,
     pub(super) accumulated: String,
     pub(super) last_blocks_at: Option<Instant>,
+    pub(super) started_at: Instant,
+    pub(super) last_activity_at: Instant,
 }
 
 impl PendingSideQuestionStream {
     pub(super) fn new(tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>) -> Self {
+        let now = Instant::now();
         Self {
             tx,
             accumulated: String::new(),
             last_blocks_at: None,
+            started_at: now,
+            last_activity_at: now,
+        }
+    }
+
+    pub(super) fn touch(&mut self) {
+        self.last_activity_at = Instant::now();
+    }
+
+    pub(super) fn next_timeout_deadline(&self, idle: Duration, max: Duration) -> (Instant, bool) {
+        let idle_dl = self.last_activity_at + idle;
+        let hard_dl = self.started_at + max;
+        if hard_dl <= idle_dl {
+            (hard_dl, true)
+        } else {
+            (idle_dl, false)
         }
     }
 
     pub(super) fn push_text_delta(&mut self, request_id: &str, text_delta: String) {
+        self.touch();
         self.accumulated.push_str(&text_delta);
         let _ = self.tx.send(SideQuestionStreamEvent::Delta {
             request_id: request_id.to_string(),

@@ -70,6 +70,8 @@ export const SETTING_ENTRIES = [
   ["agents", "settings.agentKeepAwake", "keep awake prevent sleep 保持唤醒 スリープ抑止"],
   ["agents", "settings.agentIdleCleanup", "idle runtime cleanup timeout 空闲清理 アイドルクリーンアップ"],
   ["agents", "settings.agentAutoResume", "auto resume daemon startup 自动恢复 自動再開"],
+  ["agents", "settings.orchestratorModel", "orchestrator planner model architecture review routing 规划模型 编排 模型路由 オーケストレーター モデル"],
+  ["agents", "settings.executorModel", "executor model coding debug verification routing 执行模型 编程 调试 エグゼキューター モデル"],
   ["agents", "settings.agentProfiles", "agent profiles presets 配置档 プロファイル"],
   ["acp", "settings.subTabAcpRegistry", "acp registry custom agents 注册表 レジストリ"],
   ["router", "settings.personalAgentChooseHost", "personal agent router hermes host selection 个人代理 主机选择 ホスト選択"],

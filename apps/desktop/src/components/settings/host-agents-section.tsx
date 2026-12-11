@@ -2,15 +2,25 @@ import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { HostAcpSection } from "./host-acp-section";
 import { HostPersonalRouterSection } from "./host-personal-router-section";
-import { buildTaskRoutingPresetPolicy, buildTaskRoutingRoleOverridePolicy } from "./task-routing-model";
+import {
+  buildTaskRoutingPresetPolicy,
+  buildTaskRoutingResetPolicy,
+  buildTaskRoutingRoleModelOverridePolicy,
+  buildTaskRoutingTierOverridePolicy,
+  countCustomRoleOverrides,
+  hasCustomRoutingOverrides,
+  resolveRoleExplicitOverride,
+} from "./task-routing-model";
 import {
   SettingCard,
+  SettingDisclosureCard,
   SettingDrawer,
   SettingDrawerFooter,
   SettingErrorBanner,
   SettingGroup,
   SettingPageHeader,
   SettingResourceRow,
+  SettingRow,
   SettingSelect,
   SettingSelectField,
   SettingSelectRow,
@@ -22,6 +32,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { ModelEffortPillPicker } from "@/components/ui/model-effort-pill-picker";
 import { ProviderIcon } from "@/components/ui/provider-icons";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -29,8 +40,11 @@ import {
   formatProviderLabel,
   orbitIpc,
   type AgentProfile,
+  type EffectiveTaskRouteView,
+  type ModelRouteOverride,
   type OrchestrationConfig,
   type ProviderKind,
+  type ProviderModelCatalog,
   type TaskRoutingPolicy,
   type TaskRoutingPolicySnapshotView,
   type TaskRoutingPreset,
@@ -40,7 +54,19 @@ import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const EMPTY_PROVIDERS: readonly ProviderKind[] = [];
 const EMPTY_PROFILES: readonly AgentProfile[] = [];
+const EMPTY_CATALOGS: readonly ProviderModelCatalog[] = [];
 const PROVIDER_OPTIONS = PROVIDER_LIST.map((p) => ({ value: p.id, label: p.label }));
+
+function routeToModelOverride(
+  route: EffectiveTaskRouteView | undefined | null,
+): ModelRouteOverride | null {
+  if (!route?.resolved_provider) return null;
+  return {
+    provider: route.resolved_provider,
+    model: route.resolved_model,
+    effort: route.effort,
+  };
+}
 
 function ProfileEditor({
   hostId, profile, initialProvider, close,
@@ -314,89 +340,172 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
         </SettingCard>
       </SettingGroup>
 
-      {routingSnap && (
-        <SettingGroup
-          title={t("settings.taskRoutingTitle")}
-          settingId="settings.taskRouting"
-          action={
-            <div className="flex items-center gap-2">
-              <span className="text-ink-faint font-mono text-[11px] tabular-nums">
-                {t("settings.taskRoutingReadiness", {
-                  providers: String(routingSnap.ready_provider_count),
-                  families: String(routingSnap.distinct_family_count),
-                })}
-              </span>
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={routingBusy}
-                onClick={() => void applyRoutingPolicy({ ...routingSnap.policy, enabled: true, preset: "auto_zero_config", role_rules: [] })}
+      {routingSnap && (() => {
+        const catalogsList = providerCatalogs ?? EMPTY_CATALOGS;
+        const orchestratorFallback = routeToModelOverride(
+          routingSnap.effective_routes.find((r) => r.role === "architecture"),
+        );
+        const executorFallback = routeToModelOverride(
+          routingSnap.effective_routes.find((r) => r.role === "coding"),
+        );
+        const showReset = hasCustomRoutingOverrides(routingSnap.policy);
+        const customOverrideCount = countCustomRoleOverrides(routingSnap.policy);
+        const presetLabel =
+          routingSnap.policy.preset === "quality_first"
+            ? t("settings.routingPresetQuality")
+            : routingSnap.policy.preset === "cost_saver"
+              ? t("settings.routingPresetCost")
+              : routingSnap.policy.preset === "custom"
+                ? t("settings.routingPresetCustom")
+                : t("settings.routingPresetAuto");
+        const advancedMeta = !routingSnap.policy.enabled
+          ? t("settings.taskRoutingOff")
+          : customOverrideCount > 0
+            ? `${presetLabel} · ${t("settings.taskRoutingOverrideCount", { count: String(customOverrideCount) })}`
+            : presetLabel;
+        const roleControlsDisabled = !routingSnap.policy.enabled || routingBusy;
+
+        return (
+          <SettingGroup
+            title={t("settings.orchestratorTitle")}
+            settingId="settings.taskRouting"
+            action={
+              showReset ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={routingBusy}
+                  onClick={() => void applyRoutingPolicy(buildTaskRoutingResetPolicy(routingSnap.policy))}
+                >
+                  <RotateCcw data-icon="inline-start" />
+                  {t("settings.taskRoutingReset")}
+                </Button>
+              ) : undefined
+            }
+          >
+            <SettingCard>
+              <SettingRow
+                settingId="settings.orchestratorModel"
+                title={t("settings.orchestratorModel")}
+                description={t("settings.orchestratorModelDesc")}
+                disabled={roleControlsDisabled}
               >
-                <RotateCcw data-icon="inline-start" />
-                {t("settings.taskRoutingReset")}
-              </Button>
-            </div>
-          }
-        >
-          <SettingCard>
-            <SettingToggleRow
-              settingId="settings.taskRouting.enabled"
-              title={t("settings.taskRoutingEnabled")}
-              description={t("settings.taskRoutingEnabledDesc")}
-              checked={routingSnap.policy.enabled}
-              disabled={routingBusy}
-              onChange={(enabled) => void applyRoutingPolicy({ ...routingSnap.policy, enabled })}
-            />
-            <SettingSelectRow<TaskRoutingPreset>
-              settingId="settings.taskRouting.preset"
-              title={t("settings.taskRoutingPreset")}
-              description={t("settings.taskRoutingPresetDesc")}
-              value={routingSnap.policy.preset}
-              options={[
-                { value: "auto_zero_config", label: t("settings.routingPresetAuto") },
-                { value: "quality_first", label: t("settings.routingPresetQuality") },
-                { value: "cost_saver", label: t("settings.routingPresetCost") },
-                { value: "custom", label: t("settings.routingPresetCustom") },
-              ]}
-              onChange={(preset) => void applyRoutingPolicy(buildTaskRoutingPresetPolicy(routingSnap.policy, preset))}
-            />
-            {routingSnap.effective_routes.map((route) => {
-              const matchingRule = routingSnap.policy.role_rules.find((r) => r.role === route.role);
-              const overrideValue =
-                routingSnap.policy.preset === "custom" && matchingRule?.preferred_providers.length === 1
-                  ? matchingRule.preferred_providers[0]
-                  : "__auto__";
-              return (
-                <div key={route.role} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-ink-primary text-[13px] font-medium">{route.role_label}</span>
-                      {route.fan_out_count > 1 && (
-                        <Badge variant="secondary" className="font-mono text-[10px] tabular-nums">{route.fan_out_count}×</Badge>
-                      )}
-                      {route.prefer_distinct_family && (
-                        <Badge variant="outline" className="text-[10px]">{t("settings.routingDistinctFamily")}</Badge>
-                      )}
+                <ModelEffortPillPicker
+                  value={routingSnap.policy.orchestrator_model ?? null}
+                  resolvedFallback={orchestratorFallback}
+                  showResolvedInAuto
+                  availableProviders={available}
+                  providerCatalogs={catalogsList}
+                  disabled={roleControlsDisabled}
+                  ariaLabel={t("settings.orchestratorModel")}
+                  onChange={(selection) =>
+                    void applyRoutingPolicy(
+                      buildTaskRoutingTierOverridePolicy(routingSnap.policy, "orchestrator", selection),
+                    )
+                  }
+                />
+              </SettingRow>
+              <SettingRow
+                settingId="settings.executorModel"
+                title={t("settings.executorModel")}
+                description={t("settings.executorModelDesc")}
+                disabled={roleControlsDisabled}
+              >
+                <ModelEffortPillPicker
+                  value={routingSnap.policy.executor_model ?? null}
+                  resolvedFallback={executorFallback}
+                  showResolvedInAuto
+                  availableProviders={available}
+                  providerCatalogs={catalogsList}
+                  disabled={roleControlsDisabled}
+                  ariaLabel={t("settings.executorModel")}
+                  onChange={(selection) =>
+                    void applyRoutingPolicy(
+                      buildTaskRoutingTierOverridePolicy(routingSnap.policy, "executor", selection),
+                    )
+                  }
+                />
+              </SettingRow>
+            </SettingCard>
+
+            <SettingDisclosureCard
+              defaultOpen={false}
+              settingId="settings.taskRoutingAdvanced"
+              title={t("settings.taskRoutingAdvanced")}
+              meta={<span className="text-ink-muted text-[11px]">{advancedMeta}</span>}
+              contentClassName="divide-border-subtle divide-y"
+            >
+              <SettingToggleRow
+                settingId="settings.taskRouting.enabled"
+                title={t("settings.taskRoutingEnabled")}
+                description={t("settings.taskRoutingEnabledDesc")}
+                checked={routingSnap.policy.enabled}
+                disabled={routingBusy}
+                onChange={(enabled) => void applyRoutingPolicy({ ...routingSnap.policy, enabled })}
+              />
+              <SettingSelectRow<TaskRoutingPreset>
+                settingId="settings.taskRouting.preset"
+                title={t("settings.taskRoutingPreset")}
+                description={t("settings.taskRoutingPresetDesc")}
+                disabled={roleControlsDisabled}
+                value={routingSnap.policy.preset}
+                options={[
+                  { value: "auto_zero_config", label: t("settings.routingPresetAuto") },
+                  { value: "quality_first", label: t("settings.routingPresetQuality") },
+                  { value: "cost_saver", label: t("settings.routingPresetCost") },
+                  { value: "custom", label: t("settings.routingPresetCustom") },
+                ]}
+                onChange={(preset) => void applyRoutingPolicy(buildTaskRoutingPresetPolicy(routingSnap.policy, preset))}
+              />
+              {routingSnap.effective_routes.map((route) => {
+                const roleOverride = resolveRoleExplicitOverride(routingSnap.policy, route.role);
+                return (
+                  <div
+                    key={route.role}
+                    className={cn(
+                      "flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 transition-opacity",
+                      !routingSnap.policy.enabled && "opacity-55",
+                    )}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-ink-primary text-[13px] font-medium">{route.role_label}</span>
+                        {route.fan_out_count > 1 && (
+                          <Badge variant="secondary" className="font-mono text-[10px] tabular-nums">{route.fan_out_count}×</Badge>
+                        )}
+                        {route.prefer_distinct_family && (
+                          <Badge variant="outline" className="text-[10px]">{t("settings.routingDistinctFamily")}</Badge>
+                        )}
+                      </div>
+                      <div className="text-ink-muted mt-0.5 truncate font-mono text-[11px]">
+                        {route.resolved_provider ? formatProviderLabel(route.resolved_provider) : t("settings.routingParentSelf")}
+                        {route.resolved_model ? ` · ${route.resolved_model}` : ""}
+                        {route.effort ? ` · ${route.effort}` : ""}
+                      </div>
                     </div>
-                    <div className="text-ink-muted mt-0.5 truncate font-mono text-[11px]">
-                      {route.resolved_provider ? formatProviderLabel(route.resolved_provider) : t("settings.routingParentSelf")}
-                      {route.resolved_model ? ` · ${route.resolved_model}` : ""}
-                      {route.effort ? ` · ${route.effort}` : ""}
-                    </div>
+                    <ModelEffortPillPicker
+                      size="sm"
+                      value={roleOverride}
+                      resolvedFallback={routeToModelOverride(route)}
+                      showResolvedInAuto={false}
+                      availableProviders={available}
+                      providerCatalogs={catalogsList}
+                      disabled={roleControlsDisabled}
+                      ariaLabel={route.role_label}
+                      onChange={(selection) =>
+                        void applyRoutingPolicy(
+                          buildTaskRoutingRoleModelOverridePolicy(routingSnap.policy, route, selection),
+                        )
+                      }
+                    />
                   </div>
-                  <SettingSelect<string>
-                    align="end"
-                    value={overrideValue}
-                    options={[{ value: "__auto__", label: t("settings.routingAuto") }, ...PROVIDER_OPTIONS]}
-                    onChange={(choice) => void applyRoutingPolicy(buildTaskRoutingRoleOverridePolicy(routingSnap.policy, route, choice))}
-                  />
-                </div>
-              );
-            })}
-          </SettingCard>
-        </SettingGroup>
-      )}
+                );
+              })}
+            </SettingDisclosureCard>
+          </SettingGroup>
+        );
+      })()}
 
       <HostAcpSection hostId={hostId} />
 

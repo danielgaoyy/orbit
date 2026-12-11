@@ -3541,6 +3541,21 @@ pub fn evaluate_side_tool(
         );
     }
 
+    // Interactive prompt / plan-mode transitions cannot wait for human input inside /btw.
+    if matches!(
+        lower.as_str(),
+        "askuserquestion"
+            | "ask_user_question"
+            | "enterplanmode"
+            | "enter_plan_mode"
+            | "exitplanmode"
+            | "exit_plan_mode"
+    ) {
+        return Err(format!(
+            "Interactive prompts and plan-mode transitions (`{tool_name}`) are unavailable in /btw. Answer directly with the information you have or state any assumptions briefly."
+        ));
+    }
+
     // 3. Orbit built-in MCP tools (shared single source of truth with `mcp.rs` server-side wall).
     if lower.starts_with("mcp__orbit__") || lower.starts_with("orbit/") {
         if crate::tools::is_read_only_mcp_invocation(tool_name, tool_input) {
@@ -5756,6 +5771,29 @@ mod tests {
                 )
                 .is_err(),
                 "expected secret reference `{bad_orbit}` to be blocked"
+            );
+        }
+
+        // Interactive prompt / plan-mode transitions cannot wait for human input in /btw.
+        for interactive_tool in [
+            "AskUserQuestion",
+            "ask_user_question",
+            "EnterPlanMode",
+            "enter_plan_mode",
+            "ExitPlanMode",
+            "exit_plan_mode",
+        ] {
+            let err = evaluate_side_tool(
+                interactive_tool,
+                &serde_json::json!({}),
+                &ws,
+                true,
+                &SessionMode::Default,
+            )
+            .expect_err("expected interactive tool to be blocked in /btw");
+            assert!(
+                err.contains("unavailable in /btw"),
+                "unexpected error for {interactive_tool}: {err}"
             );
         }
 

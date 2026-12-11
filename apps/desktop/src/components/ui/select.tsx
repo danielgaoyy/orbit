@@ -29,47 +29,75 @@ export interface SelectProps<T extends string | number> {
   menuClassName?: string;
 }
 
-function renderSelectOptionItem<T extends string | number>(opt: SelectOption<T>) {
+const SELECT_ITEM_BASE_CLASS =
+  "group/select-item data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground relative flex cursor-pointer rounded-[8px] px-2.5 text-[12.5px] transition-colors duration-100 outline-none select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-45";
+
+export function renderSelectOptionItem<T extends string | number>(opt: SelectOption<T>) {
+  const labelNode = (
+    <BaseSelect.ItemText
+      data-slot="select-item-label"
+      style={opt.style}
+      className={cn(
+        "text-foreground/90 group-data-[selected]/select-item:text-foreground block min-w-0 truncate text-[12.5px] group-data-[selected]/select-item:font-medium",
+        opt.mono && "font-mono text-[12px]",
+      )}
+    >
+      {opt.label}
+    </BaseSelect.ItemText>
+  );
+  const checkIcon = <Check className="size-[13.5px] shrink-0 stroke-[2]" />;
+
+  if (opt.description) {
+    return (
+      <BaseSelect.Item
+        key={String(opt.value)}
+        value={opt.value}
+        disabled={opt.disabled}
+        data-slot="select-item"
+        className={cn(SELECT_ITEM_BASE_CLASS, "flex-col gap-0.5 py-2")}
+      >
+        <div className="flex w-full items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1">
+            {labelNode}
+            {opt.badge && (
+              <span
+                data-slot="select-item-badge"
+                className="text-muted-foreground shrink-0 text-[11px] font-normal"
+              >
+                ({opt.badge})
+              </span>
+            )}
+          </div>
+          <BaseSelect.ItemIndicator className="text-foreground flex shrink-0 items-center justify-center">
+            {checkIcon}
+          </BaseSelect.ItemIndicator>
+        </div>
+        <div
+          data-slot="select-item-description"
+          className="text-muted-foreground text-[11.5px] leading-snug"
+        >
+          {opt.description}
+        </div>
+      </BaseSelect.Item>
+    );
+  }
+
   return (
     <BaseSelect.Item
       key={String(opt.value)}
       value={opt.value}
       disabled={opt.disabled}
       data-slot="select-item"
-      className={cn(
-        "data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground relative flex cursor-pointer items-center justify-between gap-3 rounded-[8px] px-2.5 py-1.5 text-[12.5px] transition-colors duration-100 outline-none select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
-        opt.description && "items-start py-2",
-      )}
+      className={cn(SELECT_ITEM_BASE_CLASS, "items-center justify-between gap-3 py-1.5")}
     >
-      <div className="min-w-0 flex-1">
-        <BaseSelect.ItemText
-          data-slot="select-item-label"
-          style={opt.style}
-          className={cn(
-            "text-foreground/90 data-[selected]:text-foreground block truncate text-[12.5px] data-[selected]:font-medium",
-            opt.mono && "font-mono text-[12px]",
-          )}
-        >
-          {opt.label}
-        </BaseSelect.ItemText>
-        {opt.description && (
-          <div data-slot="select-item-description" className="text-muted-foreground mt-0.5 text-[11.5px] leading-snug">
-            {opt.description}
-          </div>
-        )}
-      </div>
+      <div className="min-w-0 flex-1">{labelNode}</div>
 
       <span className="flex shrink-0 items-center gap-1.5">
         {opt.badge && (
           <span data-slot="select-item-badge" className="text-muted-foreground/65 text-[10.5px]">{opt.badge}</span>
         )}
-        <BaseSelect.ItemIndicator
-          className={cn(
-            "text-foreground flex items-center justify-center",
-            opt.description && "mt-0.5",
-          )}
-        >
-          <Check className="h-[13.5px] w-[13.5px] shrink-0 stroke-[2]" />
+        <BaseSelect.ItemIndicator className="text-foreground flex items-center justify-center">
+          {checkIcon}
         </BaseSelect.ItemIndicator>
       </span>
     </BaseSelect.Item>

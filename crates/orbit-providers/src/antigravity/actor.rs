@@ -772,11 +772,7 @@ impl AgyActorState {
                 next_effort = Some(inf);
             }
             let norm = normalize_agy_base_model_id(m, &self.canonical_base_ids);
-            if effort.is_none()
-                && (is_agy_effortless_model_id(&norm)
-                    || (!self.available_model_ids.is_empty()
-                        && !agy_model_has_effort_variants(&norm, &self.available_model_ids)))
-            {
+            if effort.is_none() && agy_model_lacks_effort(&norm, &self.available_model_ids) {
                 next_effort = None;
             }
             next_base_model = Some(norm);

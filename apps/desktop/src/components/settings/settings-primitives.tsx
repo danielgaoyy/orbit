@@ -605,6 +605,12 @@ export function parseKeyValueLines(
   return { values, invalidLine: null };
 }
 
+export const SETTING_INTERACTIVE_ROW_CLASS =
+  "transition-colors outline-none hover:bg-accent/65 focus-visible:bg-accent/65 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring/40";
+
+export const SETTING_SPLIT_ROW_CONTAINER_CLASS =
+  "transition-colors hover:bg-accent/65 has-[>button:focus-visible]:bg-accent/65 has-[>button:focus-visible]:ring-1 has-[>button:focus-visible]:ring-inset has-[>button:focus-visible]:ring-ring/40";
+
 export const SettingDisclosureCard = memo(function SettingDisclosureCard({
   title,
   description,
@@ -633,7 +639,7 @@ export const SettingDisclosureCard = memo(function SettingDisclosureCard({
       onOpenChange={onOpenChange}
       className="border-border-subtle bg-surface-raised overflow-hidden rounded-[12px] border"
     >
-      <CollapsibleTrigger className="group/disclosure hover:bg-surface-recessed/55 focus-visible:bg-surface-recessed/55 focus-visible:ring-ring/40 flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset">
+      <CollapsibleTrigger className={cn("group/disclosure flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left", SETTING_INTERACTIVE_ROW_CLASS)}>
         <span className="flex min-w-0 flex-1 items-center gap-2">
           <ChevronRight
             aria-hidden
@@ -690,20 +696,29 @@ export const SettingResourceRow = memo(function SettingResourceRow({
       {status && (
         <span className="text-ink-secondary shrink-0 font-mono text-[11px] tabular-nums">{status}</span>
       )}
-      {onClick && <ChevronRight className="text-ink-faint size-[14px] shrink-0" />}
+      {onClick && (
+        <ChevronRight className="text-ink-faint group-hover/resbtn:text-ink-secondary size-[14px] shrink-0 transition-colors" />
+      )}
     </>
   );
-  const layout = "flex min-h-[44px] min-w-0 flex-1 items-center gap-3 px-4 py-2 text-left";
+  const layout = cn(
+    "flex min-h-[44px] min-w-0 flex-1 items-center gap-3 py-2 pl-4 text-left",
+    action ? "pr-3" : "pr-4",
+  );
   return (
-    <div data-setting-id={settingId} className="flex min-w-0 items-center">
+    <div
+      data-slot="setting-resource-row"
+      data-setting-id={settingId}
+      className={cn(
+        "group/resrow flex min-w-0 items-center",
+        onClick && SETTING_SPLIT_ROW_CONTAINER_CLASS,
+      )}
+    >
       {onClick ? (
         <button
           type="button"
           onClick={onClick}
-          className={cn(
-            layout,
-            "cursor-pointer outline-none hover:bg-surface-recessed focus-visible:bg-surface-recessed focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring/40",
-          )}
+          className={cn(layout, "group/resbtn cursor-pointer outline-none")}
         >
           {body}
         </button>

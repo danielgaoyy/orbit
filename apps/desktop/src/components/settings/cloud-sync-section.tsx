@@ -14,6 +14,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import {
+  SETTING_INTERACTIVE_ROW_CLASS,
   SettingCard,
   SettingErrorBanner,
   SettingGroup,
@@ -397,7 +398,7 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
               </div>
 
               <Collapsible open={deviceLinkOpen} onOpenChange={(next) => { setDeviceLinkOpen(next); if (next) setLocalError(null); }}>
-                <CollapsibleTrigger className="group/link text-ink-secondary hover:bg-surface-recessed/50 hover:text-ink-primary focus-visible:bg-surface-recessed/60 flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left text-[13px] transition-colors outline-none">
+                <CollapsibleTrigger className={cn("group/link text-ink-secondary hover:text-ink-primary flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left text-[13px]", SETTING_INTERACTIVE_ROW_CLASS)}>
                   <Link2 className="text-ink-muted size-[14px] shrink-0" />
                   <span className="flex-1 font-medium">{t("settings.importFromSignedInDevice")}</span>
                   <ChevronRight className="text-ink-muted size-[13px] shrink-0 transition-transform group-data-[panel-open]/link:rotate-90" />
@@ -544,8 +545,8 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
             </SettingRow>
           </SettingCard>
 
-          <Collapsible data-setting-id="settings.cloudSyncAdvancedTitle" open={advancedSecOpen} onOpenChange={setAdvancedSecOpen} className="border-border-subtle bg-surface-raised rounded-xl border">
-            <CollapsibleTrigger className="group/sec flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left text-[13px]">
+          <Collapsible data-setting-id="settings.cloudSyncAdvancedTitle" open={advancedSecOpen} onOpenChange={setAdvancedSecOpen} className="border-border-subtle bg-surface-raised overflow-hidden rounded-xl border">
+            <CollapsibleTrigger className={cn("group/sec flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left text-[13px]", SETTING_INTERACTIVE_ROW_CLASS)}>
               <ChevronRight className="text-ink-muted size-[13px] transition-transform group-data-[panel-open]/sec:rotate-90" />
               <span className="flex-1 font-medium">{t("settings.cloudSyncAdvancedTitle")}</span>
               <Badge variant="secondary">

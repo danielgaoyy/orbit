@@ -225,7 +225,7 @@ async fn handle_wire_rpc_fleet_inner(
         TestImChannel { request_id: r, channel_id, target_chat_id, message } [im = Arc::clone(&runtime.im_channels)] => { let (ok, detail) = im.test_channel(&channel_id, &target_chat_id, &message).await; WireMessage::ImChannelTestResponse { request_id: r, ok, detail } };
         TestPushNotification { request_id: r, device_id } [p = Arc::clone(&runtime.push)] => { let res = p.test_push(device_id.as_deref()).await; WireMessage::PushTestResponse { request_id: r, attempted: res.attempted, delivered: res.delivered, detail: res.detail } };
         GetTaskRoutingPolicy { request_id: r } [rt = Arc::clone(runtime)] => rt.build_task_routing_snapshot(r).await;
-        UpdateTaskRoutingPolicy { request_id: r, policy } [rt = Arc::clone(runtime)] => match rt.task_router.update_policy(policy).await { Ok(_) => rt.build_task_routing_snapshot(r).await, Err(e) => rpc_err(r, "update_task_routing_failed", e) };
+        UpdateTaskRoutingPolicy { request_id: r, policy } [rt = Arc::clone(runtime)] => match rt.task_router.update_policy(*policy).await { Ok(_) => rt.build_task_routing_snapshot(r).await, Err(e) => rpc_err(r, "update_task_routing_failed", e) };
         ResolveTaskRoute { request_id: r, prompt, explicit_role, workspace_cwd, parent_provider, parent_model, parent_account_slot_id } [rt = Arc::clone(runtime)] => WireMessage::TaskRouteResolved { request_id: r, decision: Box::new(rt.resolve_task_route_for_runtime(&prompt, explicit_role, workspace_cwd.as_deref(), None, None, None, None, parent_provider, parent_model.as_deref(), parent_account_slot_id.as_deref()).await) };
         ListAccountSlots { request_id: r } [rt = Arc::clone(runtime)] => rt.build_account_slots_snapshot(Some(r)).await;
     );
@@ -948,12 +948,6 @@ async fn handle_wire_rpc_fleet_inner(
                 runtime.keep_awake.clone(),
                 Arc::clone(&runtime.side_sessions),
             );
-            let fallback_scope =
-                orbit_protocol::canonical_side_question_scope_key(r.agent_id.as_deref(), &r.cwd);
-            let fallback_entry_id = r
-                .entry_id
-                .clone()
-                .unwrap_or_else(|| format!("sqe_{}", Uuid::new_v4().simple()));
             let (request_id, rich_events) = (r.request_id, r.rich_events);
             ctx.spawn_wire(async move {
                 let _lease = keep_awake.acquire_lease(format!("side_question:{request_id}"));
@@ -1009,7 +1003,7 @@ async fn handle_wire_rpc_fleet_inner(
                             attachments: r.attachments,
                             quotes: r.quotes,
                             force_fresh_fork: r.force_fresh_fork,
-                            entry_id: Some(fallback_entry_id.clone()),
+                            entry_id: r.entry_id,
                         },
                         ev_tx,
                     )
@@ -1031,14 +1025,14 @@ async fn handle_wire_rpc_fleet_inner(
                                 usage: o.usage,
                             }),
                         },
-                        Err(err) => WireMessage::SideQuestionEvent {
+                        Err(fail) => WireMessage::SideQuestionEvent {
                             request_id,
-                            scope_key: fallback_scope,
-                            side_thread_id: String::new(),
-                            entry_id: fallback_entry_id,
+                            scope_key: fail.scope_key,
+                            side_thread_id: fail.side_thread_id,
+                            entry_id: fail.entry_id,
                             event: Box::new(orbit_protocol::SideQuestionEventPayload::Done {
-                                full_text: String::new(),
-                                error: Some(err),
+                                full_text: fail.partial_text,
+                                error: Some(fail.error),
                                 cancelled: false,
                                 usage: None,
                             }),
@@ -1052,10 +1046,10 @@ async fn handle_wire_rpc_fleet_inner(
                                 .then(|| "Cancelled".to_string()),
                             full_text: o.full_text,
                         },
-                        Err(err) => WireMessage::SideQuestionDone {
+                        Err(fail) => WireMessage::SideQuestionDone {
                             request_id,
-                            full_text: String::new(),
-                            error: Some(err),
+                            full_text: fail.partial_text,
+                            error: Some(fail.error),
                         },
                     }
                 }

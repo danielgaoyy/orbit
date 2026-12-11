@@ -3571,6 +3571,7 @@ impl OrbitAppCore {
                     distinct_family_count,
                 } => {
                     state.background_routing_account_reqs.remove(&request_id);
+                    let policy = *policy;
                     let snap = TaskRoutingPolicySnapshotView {
                         policy: policy.clone(),
                         effective_routes: effective_routes.clone(),
@@ -3809,7 +3810,8 @@ impl OrbitAppCore {
                             }
                         }
                         other => {
-                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                            if let Some(st) = state.pending_side_questions.get_mut(&request_id) {
+                                st.touch();
                                 let ev = match other {
                                     P::SessionMeta {
                                         strategy,

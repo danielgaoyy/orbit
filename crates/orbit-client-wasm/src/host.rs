@@ -332,7 +332,7 @@ impl WasmHost {
                 distinct_family_count,
                 ..
             } => {
-                h.task_routing_policy = Some(policy);
+                h.task_routing_policy = Some(*policy);
                 h.effective_task_routes = effective_routes;
                 h.routing_ready_provider_count = ready_provider_count;
                 h.routing_distinct_family_count = distinct_family_count;

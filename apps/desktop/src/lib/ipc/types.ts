@@ -1585,10 +1585,18 @@ export interface QaBudget {
   chunk_large_diffs: boolean;
 }
 
+export interface ModelRouteOverride {
+  provider: ProviderKind;
+  model: string | null;
+  effort: ReasoningEffort | null;
+}
+
 export interface TaskRoutingPolicy {
   version: number;
   enabled: boolean;
   preset: TaskRoutingPreset;
+  orchestrator_model?: ModelRouteOverride | null;
+  executor_model?: ModelRouteOverride | null;
   role_rules: TaskRoleRule[];
   project_pins: ProjectRoutePin[];
   qa_self_recall_floor: number;

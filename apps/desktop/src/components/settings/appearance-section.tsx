@@ -72,24 +72,6 @@ const ZoomStepper = memo(function ZoomStepper() {
   );
 });
 
-const TypographyPreviewStrip = memo(function TypographyPreviewStrip() {
-  const { t } = useI18n();
-  return (
-    <div data-slot="typography-preview" className="border-border-subtle bg-surface-recessed flex flex-col gap-2.5 rounded-[12px] border px-4 py-3.5">
-      <div className="text-ink-muted text-[11px] font-semibold tracking-[0.05em] uppercase">{t("settings.typographyPreviewLabel")}</div>
-      <div data-typography-preview="ui" className="text-ink-secondary font-(family-name:--orbit-font-ui) text-[13px] leading-[1.45]">
-        {t("settings.typographyPreviewUi")}
-      </div>
-      <div data-typography-preview="conversation" className="text-ink-primary font-(family-name:--orbit-font-content) text-(length:--orbit-read-body) leading-(--orbit-read-leading)">
-        {t("settings.typographyPreviewConversation")}
-      </div>
-      <div data-typography-preview="code" className="border-border-subtle bg-surface-base text-ink-primary overflow-x-auto rounded-[8px] border px-3 py-2 font-(family-name:--orbit-font-code) text-(length:--orbit-code-size) leading-(--orbit-code-line)">
-        {t("settings.typographyPreviewCode")}
-      </div>
-    </div>
-  );
-});
-
 const FontChoiceRow = memo(function FontChoiceRow({
   slot, settingId, title, description, fontId, customValue,
 }: {
@@ -222,7 +204,6 @@ export const AppearanceSection = memo(function AppearanceSection() {
             menuClassName="w-[176px]"
           />
         </SettingCard>
-        <TypographyPreviewStrip />
       </SettingGroup>
 
       <SettingGroup title={t("settings.groupFonts")}>
@@ -263,7 +244,7 @@ export const AppearanceSection = memo(function AppearanceSection() {
               { value: "always_expanded", label: t("settings.stepDisplayExpanded"), description: t("settings.stepDisplayExpandedDesc") },
             ]}
             onChange={(mode) => orbitActions.setStepDisplayMode(mode)}
-            menuClassName="w-[264px]"
+            menuClassName="w-[288px]"
           />
         </SettingCard>
       </SettingGroup>

@@ -15,6 +15,7 @@ export {
   formatEffortLabel,
   formatProviderDisplayName,
   groupAntigravityOrchestratorModels,
+  isAntigravityOrchestratorModel,
   prettifyModelSlug,
   PROVIDER_DISPLAY_LABELS,
   resolveActiveModelSpec,

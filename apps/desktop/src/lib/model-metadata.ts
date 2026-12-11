@@ -151,10 +151,14 @@ export type BrowsedModelEntry =
       children: BrowsedModelLeaf[];
     };
 
-function isAntigravityOrchestratorLeaf(leaf: BrowsedModelLeaf): boolean {
-  const idLower = leaf.id.trim().toLowerCase();
-  const labelLower = leaf.label.trim().toLowerCase();
+export function isAntigravityOrchestratorModel(modelId: string, label?: string): boolean {
+  const idLower = modelId.trim().toLowerCase();
+  const labelLower = (label ?? "").trim().toLowerCase();
   return idLower.includes("orchestrator") || /^orchestrator\s*\(.+\)$/.test(labelLower);
+}
+
+function isAntigravityOrchestratorLeaf(leaf: BrowsedModelLeaf): boolean {
+  return isAntigravityOrchestratorModel(leaf.id, leaf.label);
 }
 
 function resolveOrchestratorSubModelLabel(

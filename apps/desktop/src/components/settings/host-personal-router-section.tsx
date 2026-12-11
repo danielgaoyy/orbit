@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Bot, Check, ChevronRight, Copy, ExternalLink, RefreshCw, Server } from "lucide-react";
 import {
+  SETTING_INTERACTIVE_ROW_CLASS,
   SettingCard,
   SettingErrorBanner,
   SettingGroup,
@@ -321,10 +322,10 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
                 }}
               />
             </SettingCard>
-            <details className="group/router border-border-subtle bg-surface-raised rounded-xl border">
+            <details className="group/router border-border-subtle bg-surface-raised overflow-hidden rounded-xl border">
               <summary
                 data-setting-id="settings.personalAgentAdvancedOptions"
-                className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-[13px] font-medium [&::-webkit-details-marker]:hidden"
+                className={cn("flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-[13px] font-medium [&::-webkit-details-marker]:hidden", SETTING_INTERACTIVE_ROW_CLASS)}
               >
                 {t("settings.personalAgentAdvancedOptions")}
                 <ChevronRight className="text-ink-muted size-[14px] group-open/router:rotate-90" />

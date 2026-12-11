@@ -450,10 +450,36 @@ private fun disclosureStateText(expanded: Boolean): String =
 @Composable
 internal fun StageCompactionDividerRow(
     label: String,
+    isLive: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    if (isLive) {
+        Row(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BreathingDot(color = colors.fgSecondary)
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.FoldVertical,
+                contentDescription = null,
+                tint = colors.fgSecondary,
+                size = 13.dp,
+            )
+            Text(
+                text = stringResource(R.string.context_occupancy_compact_started_toast),
+                style = typography.subheadTabular,
+                color = colors.fgSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        return
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()

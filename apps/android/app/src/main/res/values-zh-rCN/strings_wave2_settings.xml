@@ -69,6 +69,8 @@
     <string name="w2_settings_send_steer_desc">在提供商支持时于回合中途注入指令</string>
     <string name="w2_settings_send_interrupt">中断并发送</string>
     <string name="w2_settings_send_interrupt_desc">立即中止当前输出并发送新消息</string>
+    <string name="w2_settings_enter_to_send">键盘回车键发送</string>
+    <string name="w2_settings_enter_to_send_desc">将软键盘右下角换行键设为发送键</string>
     <string name="w2_settings_general_language_section">语言</string>
     <string name="w2_settings_general_language_row">应用语言</string>
     <string name="w2_settings_general_language_hint">跟随系统语言或 Android 应用专属语言设置。</string>

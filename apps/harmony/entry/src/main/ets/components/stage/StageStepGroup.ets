@@ -223,7 +223,6 @@ export struct StageStepGroup {
   @Param hostId: string = '';
   @Param agentId: string = '';
   @Param cwd: string = '';
-  @Param allowInterrupt: boolean = true;
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
   @Param onToggleStepsExpanded: (nextExpanded: boolean) => void = (_next: boolean) => {};
@@ -943,7 +942,6 @@ export struct StageStepGroup {
                         hostId: this.hostId,
                         agentId: this.agentId,
                         cwd: this.cwd,
-                        allowInterrupt: this.allowInterrupt,
                         crewHostId: this.crewHostId,
                         crewAgentId: this.crewAgentId
                       })

@@ -653,7 +653,7 @@ export const TurnStageSection = memo(function TurnStageSection({
         !lastRawSeg.item.streaming) ||
       lastRawSeg.kind === "notice" ||
       lastRawSeg.kind === "wakeup" ||
-      lastRawSeg.kind === "compaction" ||
+      (lastRawSeg.kind === "compaction" && !isLiveCompactionSegment(lastRawSeg)) ||
       lastRawSeg.kind === "agent_message" ||
       isTrailingSettledDelegation);
 
@@ -885,9 +885,20 @@ export const TurnStageSection = memo(function TurnStageSection({
                 const isLastSeg = idx === displaySegments.length - 1;
 
                 if (seg.kind === "compaction") {
-                  return isTurnActive && isLiveCompactionSegment(seg) ? (
-                    <CompactingStatusRow key={seg.key} startedAtMs={liveStartedAtMs} />
-                  ) : (
+                  if (isLiveCompactionSegment(seg)) {
+                    if (!isTurnActive) return null;
+                    const compactionStartedAtMs =
+                      turn.trailing_activity_started_at_ms ??
+                      turn.latest_activity_ms ??
+                      liveStartedAtMs;
+                    return (
+                      <CompactingStatusRow
+                        key={seg.key}
+                        startedAtMs={compactionStartedAtMs}
+                      />
+                    );
+                  }
+                  return (
                     <CompactionMilestoneRow
                       key={seg.key}
                       label={seg.label}

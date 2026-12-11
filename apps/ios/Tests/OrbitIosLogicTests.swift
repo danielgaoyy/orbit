@@ -2572,6 +2572,23 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             ),
             .thinking
         )
+        try checkEqual(
+            OrbitStageParityLogic.isLiveCompactionSegment(key: "compact-live-5", label: "Compacting context…"),
+            true
+        )
+        try checkEqual(
+            OrbitStageParityLogic.isLiveCompactionSegment(key: "compact-5", label: "Context compacted automatically"),
+            false
+        )
+        try checkEqual(
+            OrbitStageParityLogic.resolveTrailingActivity(
+                isTurnActive: true,
+                hasLiveBackgroundTasks: false,
+                agentStatusLabel: "Running",
+                lastSegment: .liveCompaction
+            ),
+            nil
+        )
     }
 
     func testStageSemanticIconMappingMatchesDesktop() throws {
@@ -3484,6 +3501,44 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             .accent
         )
     }
+
+    func testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState() throws {
+        try checkTrue(
+            OrbitComposerLogic.shouldSubmitOnReturnKey(
+                replacementText: "\n",
+                enterToSend: true,
+                hasMarkedText: false
+            )
+        )
+        try checkFalse(
+            OrbitComposerLogic.shouldSubmitOnReturnKey(
+                replacementText: "\n",
+                enterToSend: false,
+                hasMarkedText: false
+            )
+        )
+        try checkFalse(
+            OrbitComposerLogic.shouldSubmitOnReturnKey(
+                replacementText: "\n",
+                enterToSend: true,
+                hasMarkedText: true
+            )
+        )
+        try checkFalse(
+            OrbitComposerLogic.shouldSubmitOnReturnKey(
+                replacementText: "line1\nline2",
+                enterToSend: true,
+                hasMarkedText: false
+            )
+        )
+        try checkFalse(
+            OrbitComposerLogic.shouldSubmitOnReturnKey(
+                replacementText: "a",
+                enterToSend: true,
+                hasMarkedText: false
+            )
+        )
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -3588,6 +3643,7 @@ enum OrbitLogicCliMain {
             ("testWorkspaceConflictResolutionAndWindowsPathNormalization", suite.testWorkspaceConflictResolutionAndWindowsPathNormalization),
             ("testLiveActivityStabilityAndNoGhostCompletedSubagents", suite.testLiveActivityStabilityAndNoGhostCompletedSubagents),
             ("testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus", suite.testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus),
+            ("testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState", suite.testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState),
         ]
 
         var passed = 0

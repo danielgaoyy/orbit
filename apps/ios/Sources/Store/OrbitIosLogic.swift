@@ -1068,6 +1068,14 @@ public enum OrbitComposerLogic {
         return false
     }
 
+    public static func shouldSubmitOnReturnKey(
+        replacementText: String,
+        enterToSend: Bool,
+        hasMarkedText: Bool
+    ) -> Bool {
+        enterToSend && !hasMarkedText && replacementText == "\n"
+    }
+
     public static func attachmentExceedsLimit(_ byteCount: Int, maxBytes: Int = maxAttachmentBytes) -> Bool {
         byteCount > maxBytes
     }
@@ -4709,8 +4717,17 @@ public enum OrbitStageParityLogic {
         case agentMessage
         case notice
         case wakeup(label: String)
+        case liveCompaction
         case compaction
         case stepGroup
+    }
+
+    public static func isLiveCompactionSegment(key: String, label: String) -> Bool {
+        if key.hasPrefix("compact-live-") {
+            return true
+        }
+        let lower = label.lowercased()
+        return lower.contains("compacting") || lower.contains("compaction requested")
     }
 
     public enum TrailingActivityResolution: Equatable, Sendable {
@@ -4841,7 +4858,7 @@ public enum OrbitStageParityLogic {
             return nil
         }
         switch lastSegment {
-        case .stepGroup:
+        case .stepGroup, .liveCompaction:
             return nil
         case let .assistantMessage(isStreaming):
             if isStreaming { return nil }

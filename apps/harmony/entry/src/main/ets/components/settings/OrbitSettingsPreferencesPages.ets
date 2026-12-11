@@ -39,23 +39,48 @@ interface GeneralOptionBinding {
 @ComponentV2
 struct OrbitSettingsSwitchRow {
   @Param @Require label: Resource;
+  @Param description: ResourceStr = '';
   @Param @Require isOn: boolean;
   @Param isInteractive: boolean = true;
   @Param isMaster: boolean = false;
   @Event onToggle: (nextVal: boolean) => void = (_nextVal: boolean): void => {};
 
+  private get hasDescription(): boolean {
+    return typeof this.description === 'string' ? this.description.length > 0 : true;
+  }
+
   build() {
     Row({ space: OrbitTokens.SPACE_SM }) {
-      Text(this.label)
-        .attributeModifier(
-          orbitTextSubhead(
-            this.isInteractive ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted,
-            this.isMaster ? FontWeight.Medium : FontWeight.Normal
-          )
-        )
-        .opacity(this.isInteractive ? 1 : 0.45)
-        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+      if (this.hasDescription) {
+        Column({ space: 2 }) {
+          Text(this.label)
+            .attributeModifier(
+              orbitTextSubhead(
+                this.isInteractive ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted,
+                this.isMaster ? FontWeight.Medium : FontWeight.Normal
+              )
+            )
+            .opacity(this.isInteractive ? 1 : 0.45)
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          Text(this.description)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .opacity(this.isInteractive ? 1 : 0.45)
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        }
+        .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
+      } else {
+        Text(this.label)
+          .attributeModifier(
+            orbitTextSubhead(
+              this.isInteractive ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted,
+              this.isMaster ? FontWeight.Medium : FontWeight.Normal
+            )
+          )
+          .opacity(this.isInteractive ? 1 : 0.45)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .layoutWeight(1)
+      }
       Toggle({ type: ToggleType.Switch, isOn: this.isOn })
         .selectedColor(ORBIT_COLOR.accentPrimaryFill)
         .switchPointColor(orbitSwitchPointColor(this.isOn))
@@ -68,7 +93,7 @@ struct OrbitSettingsSwitchRow {
         })
     }
     .width('100%')
-    .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+    .constraintSize({ minHeight: this.hasDescription ? OrbitTokens.LIST_ROW_TWO_LINE_MIN : OrbitTokens.HIT_MIN })
     .padding({
       left: OrbitTokens.SPACE_LG,
       right: OrbitTokens.SPACE_LG,
@@ -346,6 +371,16 @@ export struct OrbitSettingsGeneralPage {
               },
               (row: GeneralOptionBinding): string => `send_${row.control.renderKey}_${row.value}`
             )
+            ListItem() {
+              OrbitSettingsSwitchRow({
+                label: $r('app.string.settings_general_enter_to_send'),
+                description: $r('app.string.settings_general_enter_to_send_desc'),
+                isOn: this.store.enterToSend,
+                onToggle: (nextVal: boolean): void => {
+                  this.store.setEnterToSend(nextVal);
+                }
+              })
+            }
           }
           .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)

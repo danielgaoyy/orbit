@@ -248,6 +248,7 @@ struct CustomAnswerInputRow {
           }
           this.onDraftTextChange(val);
         })
+        .enterKeyType((this.showSendButton || this.allowKeyboardSubmit) ? EnterKeyType.Send : EnterKeyType.Done)
         .onSubmit((): void => {
           if ((this.showSendButton || this.allowKeyboardSubmit) && this.canSend) {
             this.onSubmitSingle();

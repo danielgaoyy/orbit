@@ -69,6 +69,8 @@
     <string name="w2_settings_send_steer_desc">Inject mid-turn where the provider supports steering</string>
     <string name="w2_settings_send_interrupt">Interrupt &amp; Send</string>
     <string name="w2_settings_send_interrupt_desc">Stop the active turn and send immediately</string>
+    <string name="w2_settings_enter_to_send">Return Key Sends Message</string>
+    <string name="w2_settings_enter_to_send_desc">Use the keyboard\'s bottom-right key to send prompts</string>
     <string name="w2_settings_general_language_section">Language</string>
     <string name="w2_settings_general_language_row">App Language</string>
     <string name="w2_settings_general_language_hint">Follows system language or per-app Android locale settings.</string>

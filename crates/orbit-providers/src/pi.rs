@@ -2785,6 +2785,59 @@ async fn handle_pi_stdout_line(
                     .await;
             }
         }
+        "auto_compaction_start" | "compaction_start" => {
+            let _ = state
+                .evt_tx
+                .send(DriverEvent::Notice {
+                    level: "compaction_live".into(),
+                    message: "Compacting context…".into(),
+                })
+                .await;
+        }
+        "auto_compaction_end" | "compaction_end" => {
+            let aborted = val.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+            let failed = val.get("success").and_then(Value::as_bool) == Some(false);
+            let has_err = val
+                .get("errorMessage")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !aborted && !failed && !has_err {
+                let tokens_before = val
+                    .get("tokensBefore")
+                    .or_else(|| val.pointer("/result/tokensBefore"))
+                    .and_then(Value::as_u64)
+                    .filter(|&n| n > 0);
+                let base = if ev_type == "auto_compaction_end" {
+                    "Context compacted automatically"
+                } else {
+                    "Context compacted"
+                };
+                let message = match tokens_before {
+                    Some(n) if n >= 1_000_000 => {
+                        format!("{base} (from {:.1}M tokens)", n as f64 / 1_000_000.0)
+                    }
+                    Some(n) if n >= 1_000 => {
+                        format!("{base} (from {}k tokens)", (n + 500) / 1_000)
+                    }
+                    Some(n) => format!("{base} (from {n} tokens)"),
+                    None => base.to_string(),
+                };
+                let _ = state
+                    .evt_tx
+                    .send(DriverEvent::Notice {
+                        level: "compaction".into(),
+                        message,
+                    })
+                    .await;
+                let _ = state
+                    .evt_tx
+                    .send(DriverEvent::ContextTelemetry {
+                        prompt_tokens: 0,
+                        context_window_tokens: None,
+                    })
+                    .await;
+            }
+        }
         "extension_ui_request" => {
             handle_pi_extension_ui_request(
                 &val,
@@ -4291,5 +4344,125 @@ done
         );
         assert!(spec.env.contains_key("PI_CODING_AGENT_DIR"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_auto_compaction_events_emit_live_and_completed_notices() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit_pi_auto_compact_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let sock_path = tmp.join("pi.sock");
+        let mock_script = write_mock_script(
+            &tmp,
+            "mock_pi_compact.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"type":"response","id":"pi_cmd_1","command":"get_state","success":true,"data":{"sessionId":"pi-sess-compact"}}'
+      ;;
+    *'"message":"compact auto"'*'"type":"prompt"'*)
+      printf '%s\n' '{"type":"response","command":"prompt","success":true}'
+      printf '%s\n' '{"type":"agent_start"}'
+      printf '%s\n' '{"type":"auto_compaction_start","reason":"threshold"}'
+      printf '%s\n' '{"type":"auto_compaction_end","aborted":false,"tokensBefore":142000}'
+      printf '%s\n' '{"type":"auto_compaction_start","reason":"threshold"}'
+      printf '%s\n' '{"type":"auto_compaction_end","aborted":true,"tokensBefore":140000}'
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}'
+      printf '%s\n' '{"type":"turn_end"}'
+      printf '%s\n' '{"type":"agent_end"}'
+      ;;
+  esac
+done
+"#,
+        );
+
+        let seq_tracker = Arc::new(AtomicU64::new(0));
+        let cfg = make_test_cfg(
+            "ag_pi_compact",
+            &mock_script,
+            &sock_path,
+            &tmp,
+            Arc::clone(&seq_tracker),
+        );
+        let spec = build_pi_spawn_spec(&cfg, true, None);
+        let (shim_task, shim_client) = start_inprocess_shim(sock_path.clone(), spec).await;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let actor = tokio::spawn(run_pi_actor(cfg, shim_client, false, cmd_rx, evt_tx));
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot timeout")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "turn_compact".into(),
+                prompt: "compact auto".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: vec!["msg_compact".into()],
+                message_id: Some("msg_compact".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send prompt");
+
+        let mut events = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("turn timeout")
+                .expect("ev");
+            let is_idle = matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle));
+            events.push(ev);
+            if is_idle {
+                break;
+            }
+        }
+
+        let live_count = events
+            .iter()
+            .filter(
+                |e| matches!(e, DriverEvent::Notice { level, .. } if level == "compaction_live"),
+            )
+            .count();
+        assert_eq!(live_count, 2);
+
+        let done_msgs: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                DriverEvent::Notice { level, message } if level == "compaction" => {
+                    Some(message.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            done_msgs,
+            vec!["Context compacted automatically (from 142k tokens)"]
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DriverEvent::ContextTelemetry {
+                prompt_tokens: 0,
+                ..
+            }
+        )));
+
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+        shim_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

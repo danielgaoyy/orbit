@@ -1742,7 +1742,7 @@ internal fun StageDisplayRowItem(
         }
 
         is StageDisplayRow.Compaction -> {
-            StageCompactionDividerRow(label = row.label)
+            StageCompactionDividerRow(label = row.label, isLive = row.isLive)
         }
 
         is StageDisplayRow.Wakeup -> {

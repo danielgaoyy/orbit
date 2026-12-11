@@ -3821,6 +3821,14 @@
       "value": "默认权限模式"
     },
     {
+      "name": "settings_general_enter_to_send",
+      "value": "键盘回车键发送"
+    },
+    {
+      "name": "settings_general_enter_to_send_desc",
+      "value": "将软键盘右下角换行键设为发送键"
+    },
+    {
       "name": "settings_general_language_hint",
       "value": "切换后将持久化并在支持的页面即时生效。"
     },
@@ -5325,10 +5333,6 @@
       "value": "图片过大"
     },
     {
-      "name": "stage_interrupt_and_continue",
-      "value": "打断并继续"
-    },
-    {
       "name": "stage_interrupt_and_deliver",
       "value": "打断并投递"
     },
@@ -5455,10 +5459,6 @@
     {
       "name": "stage_show_more",
       "value": "展开全部"
-    },
-    {
-      "name": "stage_stalled_hint",
-      "value": "超过 90 秒无可见进展"
     },
     {
       "name": "stage_table_dimensions",

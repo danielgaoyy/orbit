@@ -33049,6 +33049,28 @@
         }
       }
     },
+    "Return Key Sends Message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Return Key Sends Message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改行キーで送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "键盘回车键发送"
+          }
+        }
+      }
+    },
     "Retry": {
       "localizations": {
         "en": {
@@ -41189,6 +41211,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "代わりに GitHub OAuth デバイスログインを使用"
+          }
+        }
+      }
+    },
+    "Use the keyboard's bottom-right key to send prompts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the keyboard's bottom-right key to send prompts"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーボード右下の改行キーを送信ボタンとして使います"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将软键盘右下角换行键设为发送键"
           }
         }
       }

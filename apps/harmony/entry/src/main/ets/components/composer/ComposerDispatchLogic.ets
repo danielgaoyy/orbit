@@ -557,3 +557,11 @@ export function mergeComposerTextParts(
   }
   return prepend ? `${incomingText}\n${existingText}` : `${existingText}\n${incomingText}`;
 }
+
+/**
+ * Returns true when an ArkUI `TextArea.onSubmit` enter-key event represents an explicit send/action
+ * submission rather than a newline insertion.
+ */
+export function shouldSubmitOnComposerEnterKey(enterKey: EnterKeyType): boolean {
+  return enterKey !== EnterKeyType.NEW_LINE;
+}

@@ -174,6 +174,7 @@ internal fun SettingsGeneralSubpage(
 
     val savedDefaultModeFlow by OrbitDefaultPermissionModeFlow.collectAsStateWithLifecycle()
     val savedSendBehaviorFlow by OrbitSendBehaviorSlugFlow.collectAsStateWithLifecycle()
+    val savedEnterToSendFlow by OrbitEnterToSendFlow.collectAsStateWithLifecycle()
 
     var defaultMode by remember {
         mutableStateOf(
@@ -190,12 +191,18 @@ internal fun SettingsGeneralSubpage(
     var sendBehavior by remember {
         mutableStateOf(savedSendBehaviorFlow ?: loadSavedSendBehaviorSlug(context))
     }
+    var enterToSend by remember {
+        mutableStateOf(savedEnterToSendFlow ?: loadSavedEnterToSend(context))
+    }
 
     LaunchedEffect(savedDefaultModeFlow) {
         savedDefaultModeFlow?.let { defaultMode = OrbitFormatters.normalizeSessionMode(it) }
     }
     LaunchedEffect(savedSendBehaviorFlow) {
         savedSendBehaviorFlow?.let { sendBehavior = normalizeSendBehaviorSlug(it) }
+    }
+    LaunchedEffect(savedEnterToSendFlow) {
+        savedEnterToSendFlow?.let { enterToSend = it }
     }
 
     val permissionOptions = remember {
@@ -327,6 +334,16 @@ internal fun SettingsGeneralSubpage(
                                         OrbitSettingsCardDivider()
                                     }
                                 }
+                                OrbitSettingsCardDivider()
+                                OrbitSettingsToggleRow(
+                                    title = stringResource(R.string.w2_settings_enter_to_send),
+                                    subtitle = stringResource(R.string.w2_settings_enter_to_send_desc),
+                                    checked = enterToSend,
+                                    onCheckedChange = { next ->
+                                        enterToSend = next
+                                        saveEnterToSend(context, next)
+                                    },
+                                )
                             }
                         }
                     }

@@ -31,7 +31,7 @@ import {
   isAgentMessageVisible,
   isCompactionMarkerTurn,
   isHiddenWakeupLabel,
-  isTurnStalled,
+  isLiveCompactionSegment,
   reconcileEarlierStepsRevealOnAnchorChange,
   resolveActiveTurnKeyFromState,
   resolveAgentVisibility,
@@ -107,7 +107,8 @@ import {
   resolveHarmonyComposerRightAction,
   resolvePromptDispatchMode,
   rollbackQueueOrderPreservingNewItems,
-  shouldShowLocalQueueMirrorItem
+  shouldShowLocalQueueMirrorItem,
+  shouldSubmitOnComposerEnterKey
 } from '../../../main/ets/components/composer/ComposerDispatchLogic';
 import { OrbitHarmonyStore } from '../../../main/ets/model/OrbitHarmonyStore';
 import {
@@ -225,9 +226,57 @@ export default function orbitPr3Test(): void {
       expect(reconcileEarlierStepsRevealOnAnchorChange(42, 0, true)).assertFalse();
       expect(reconcileEarlierStepsRevealOnAnchorChange(0, 42, false)).assertFalse();
 
-      expect(isTurnStalled(true, 200_000, 110_000)).assertTrue();
-      expect(isTurnStalled(true, 200_000, 110_001)).assertFalse();
-      expect(isTurnStalled(false, 500_000, 0)).assertFalse();
+      expect(isLiveCompactionSegment('compact-live-5', 'Compacting context…')).assertTrue();
+      expect(isLiveCompactionSegment('compact-6', 'Compacting context...')).assertTrue();
+      expect(isLiveCompactionSegment('compact-7', 'Context compacted automatically')).assertFalse();
+
+      // Long-running active turn without recent visible progress must NOT emit any stall banner row,
+      // and active compact-live-* segments project as 'compacting' (omitted when inactive).
+      const longRunningLiveTurn = new OrbitStageTurnModel({
+        key: 'turn-long-running',
+        turn_index: 0,
+        anchor_seq: 1,
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: emptyWorkCounts(),
+        work_summary_label: '',
+        work_summary_live_label: 'Working…',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        live_segments: [
+          { kind: 'compaction', key: 'compact-live-9', label: 'Compacting context…' }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: true,
+        started_at_ms: 1_000,
+        completed_at_ms: null,
+        latest_activity_ms: 200_000,
+        latest_visible_progress_ms: 10_000
+      });
+      const activeRows = projectTurnToStageRows(longRunningLiveTurn, {
+        turnListIndex: 0,
+        isTurnActive: true,
+        isLastTurn: true,
+        canForkSession: false,
+        loadingOlderAtTop: false
+      });
+      expect(activeRows.filter((r) => r.dividerSubKind === 'compacting').length).assertEqual(1);
+      expect(activeRows.every((r) => r.rowKey !== 'turn-long-running:stall')).assertTrue();
+
+      const settledOrphanRows = projectTurnToStageRows(longRunningLiveTurn, {
+        turnListIndex: 0,
+        isTurnActive: false,
+        isLastTurn: true,
+        canForkSession: false,
+        loadingOlderAtTop: false
+      });
+      expect(settledOrphanRows.filter((r) => r.dividerSubKind === 'compacting').length).assertEqual(0);
+      expect(settledOrphanRows.filter((r) => r.dividerSubKind === 'compaction').length).assertEqual(0);
     });
 
     it('stageTurnModelWireSegmentsAndReactivity', 0, () => {
@@ -953,6 +1002,9 @@ export default function orbitPr3Test(): void {
       expect(resolveHarmonyComposerRightAction(false, true, true)).assertEqual('send_busy');
       expect(resolveHarmonyComposerRightAction(false, false, true)).assertEqual('send_idle');
       expect(resolveHarmonyComposerRightAction(false, false, false)).assertEqual('voice_idle');
+      expect(shouldSubmitOnComposerEnterKey(EnterKeyType.Send)).assertTrue();
+      expect(shouldSubmitOnComposerEnterKey(EnterKeyType.Done)).assertTrue();
+      expect(shouldSubmitOnComposerEnterKey(EnterKeyType.NEW_LINE)).assertFalse();
 
       // P1-9: Same-index table cell mutation updates OrbitTableRowModel cells and bumps version
       const tblBlock = new OrbitRichBlockModel('table#0', {

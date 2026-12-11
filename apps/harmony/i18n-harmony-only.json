@@ -339,11 +339,6 @@
     "zh-CN": "投递失败",
     "ja": "配信失敗"
   },
-  "stage_interrupt_and_continue": {
-    "en": "Interrupt & Continue",
-    "zh-CN": "打断并继续",
-    "ja": "中断して続行"
-  },
   "stage_interrupt_and_deliver": {
     "en": "Interrupt & Deliver",
     "zh-CN": "打断并投递",
@@ -2464,6 +2459,16 @@
     "zh-CN": "默认权限模式",
     "ja": "デフォルト権限モード"
   },
+  "settings_general_enter_to_send": {
+    "en": "Return Key Sends Message",
+    "zh-CN": "键盘回车键发送",
+    "ja": "改行キーで送信"
+  },
+  "settings_general_enter_to_send_desc": {
+    "en": "Use the keyboard's bottom-right key to send prompts",
+    "zh-CN": "将软键盘右下角换行键设为发送键",
+    "ja": "キーボード右下の改行キーを送信ボタンとして使います"
+  },
   "settings_general_language_hint": {
     "en": "Changes apply immediately where supported and persist across restarts.",
     "zh-CN": "切换后将持久化并在支持的页面即时生效。",
@@ -3798,11 +3803,6 @@
     "en": "Needs Attention",
     "zh-CN": "待处理",
     "ja": "要確認"
-  },
-  "stage_stalled_hint": {
-    "en": "No visible progress for over 90 seconds",
-    "zh-CN": "超过 90 秒无可见进展",
-    "ja": "90秒以上進捗がありません"
   },
   "stage_thinking_active": {
     "en": "Thinking…",

@@ -1498,6 +1498,7 @@ export struct OrbitScopedTerminalTabView {
               this.lineInput = '';
             }
           })
+          .enterKeyType(EnterKeyType.Send)
           .onSubmit((): void => {
             this.submitCommand();
           })

@@ -731,6 +731,7 @@ export struct OrbitTerminalView {
                 this.shellInput = '';
               }
             })
+            .enterKeyType(EnterKeyType.Send)
             .onSubmit(() => {
               this.submitShellInput();
             })

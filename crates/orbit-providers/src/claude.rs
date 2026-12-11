@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use orbit_protocol::{
     ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, BackgroundTaskInfo, ProviderKind,
     ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot, ProviderSubagentDescriptor,
-    ProviderSubagentStatus, QuestionItem, QuotaWindow, ReasoningEffort, SessionMode,
-    ThinkingOptionSpec, TimelinePayload, ToolCallDetail, ToolCallStatus,
+    ProviderSubagentStatus, QuestionItem, QuotaProbeStatus, QuotaWindow, ReasoningEffort,
+    SessionMode, ThinkingOptionSpec, TimelinePayload, ToolCallDetail, ToolCallStatus,
 };
 use orbit_shim::{ShimFrame, ShimMode, ShimSpawnSpec, spawn_detached_shim};
 use serde::Deserialize;
@@ -4599,8 +4599,8 @@ pub async fn detect_claude_account_identity(
     out
 }
 
-pub async fn probe_claude_quota() -> ProviderQuotaSnapshot {
-    let cfg_dir = std::env::var("CLAUDE_CONFIG_DIR")
+pub(crate) fn resolve_default_claude_config_dir() -> PathBuf {
+    std::env::var("CLAUDE_CONFIG_DIR")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -4612,7 +4612,11 @@ pub async fn probe_claude_quota() -> ProviderQuotaSnapshot {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".claude")
-        });
+        })
+}
+
+pub async fn probe_claude_quota() -> ProviderQuotaSnapshot {
+    let cfg_dir = resolve_default_claude_config_dir();
     let allow_keychain = cfg!(target_os = "macos")
         && claude_keychain_probe_opt_in_from_value(
             std::env::var(CLAUDE_KEYCHAIN_PROBE_OPT_IN_ENV)
@@ -4669,6 +4673,7 @@ async fn probe_claude_quota_with_options(
     let Some(raw) = raw_creds else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::ClaudeCode,
+            status: Some(QuotaProbeStatus::Unauthenticated),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
@@ -4681,6 +4686,7 @@ async fn probe_claude_quota_with_options(
     let Ok(parsed) = serde_json::from_str::<ClaudeCredentialsFile>(&raw) else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::ClaudeCode,
+            status: Some(QuotaProbeStatus::Error),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
@@ -4693,6 +4699,7 @@ async fn probe_claude_quota_with_options(
     let Some(oauth) = parsed.claude_ai_oauth else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::ClaudeCode,
+            status: Some(QuotaProbeStatus::UnsupportedAuth),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
@@ -4704,6 +4711,7 @@ async fn probe_claude_quota_with_options(
     let Some(token) = oauth.access_token else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::ClaudeCode,
+            status: Some(QuotaProbeStatus::Unauthenticated),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
@@ -4713,21 +4721,12 @@ async fn probe_claude_quota_with_options(
         };
     };
 
-    let account_label = match (
+    let email = crate::auth_fingerprint::read_claude_oauth_email_in_dir(cfg_dir, slot_id.is_none());
+    let account_label = format_claude_account_label(
+        email.as_deref(),
         oauth.subscription_type.as_deref(),
         oauth.rate_limit_tier.as_deref(),
-    ) {
-        (Some(sub), Some(tier)) => {
-            let suffix = tier.split('_').next_back().unwrap_or("");
-            Some(
-                format!("Claude {} {}", sub.to_uppercase(), suffix)
-                    .trim()
-                    .to_string(),
-            )
-        }
-        (Some(sub), None) => Some(format!("Claude {}", sub.to_uppercase())),
-        _ => None,
-    };
+    );
 
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -4735,6 +4734,7 @@ async fn probe_claude_quota_with_options(
     else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::ClaudeCode,
+            status: Some(QuotaProbeStatus::Error),
             account_slot_id: slot_opt,
             account_label,
             windows: Vec::new(),
@@ -4779,6 +4779,7 @@ async fn probe_claude_quota_with_options(
                 }
                 ProviderQuotaSnapshot {
                     provider: ProviderKind::ClaudeCode,
+                    status: Some(QuotaProbeStatus::Ready),
                     account_slot_id: slot_opt,
                     account_label,
                     windows,
@@ -4789,6 +4790,7 @@ async fn probe_claude_quota_with_options(
             } else {
                 ProviderQuotaSnapshot {
                     provider: ProviderKind::ClaudeCode,
+                    status: Some(QuotaProbeStatus::Error),
                     account_slot_id: slot_opt,
                     account_label,
                     windows: Vec::new(),
@@ -4800,6 +4802,7 @@ async fn probe_claude_quota_with_options(
         }
         Ok(r) => ProviderQuotaSnapshot {
             provider: ProviderKind::ClaudeCode,
+            status: Some(QuotaProbeStatus::Error),
             account_slot_id: slot_opt,
             account_label,
             windows: Vec::new(),
@@ -4809,6 +4812,7 @@ async fn probe_claude_quota_with_options(
         },
         Err(e) => ProviderQuotaSnapshot {
             provider: ProviderKind::ClaudeCode,
+            status: Some(QuotaProbeStatus::Error),
             account_slot_id: slot_opt,
             account_label,
             windows: Vec::new(),
@@ -5043,6 +5047,45 @@ fn claude_keychain_probe_opt_in_from_value(value: Option<&str>) -> bool {
             "1" | "true" | "yes" | "on"
         )
     })
+}
+
+fn format_claude_account_label(
+    email: Option<&str>,
+    sub: Option<&str>,
+    tier: Option<&str>,
+) -> Option<String> {
+    let clean_email = email.map(str::trim).filter(|s| !s.is_empty());
+    let plan_label = match (
+        sub.map(str::trim).filter(|s| !s.is_empty()),
+        tier.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(s), Some(t)) => {
+            let suffix = t.split('_').next_back().unwrap_or("");
+            Some(
+                format!("Claude {} {}", s.to_uppercase(), suffix)
+                    .trim()
+                    .to_string(),
+            )
+        }
+        (Some(s), None) => Some(format!("Claude {}", s.to_uppercase())),
+        _ => None,
+    };
+    match (clean_email, plan_label) {
+        (Some(e), Some(p)) => Some(format!("{e} ({p})")),
+        (Some(e), None) => Some(e.to_string()),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    }
+}
+
+/// Clear the process-local Claude Keychain negative backoff cache so a newly signed-in account
+/// (e.g. via external SSH login) is probed immediately without waiting 10 minutes.
+pub fn invalidate_claude_keychain_negative_cache() {
+    let mut guard = match claude_keychain_negative_cache().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = None;
 }
 
 fn claude_keychain_negative_cache() -> &'static std::sync::Mutex<Option<std::time::Instant>> {
@@ -8471,6 +8514,39 @@ mod tests {
             probe_calls.load(Ordering::SeqCst),
             2,
             "local .credentials.json must bypass keychain probe"
+        );
+
+        // 5. Explicit invalidation clears negative backoff cache & formats email labels cleanly.
+        *neg_cache.lock().expect("lock") = Some(after_backoff);
+        {
+            let mut global_guard = claude_keychain_negative_cache()
+                .lock()
+                .expect("global cache");
+            *global_guard = Some(after_backoff);
+        }
+        invalidate_claude_keychain_negative_cache();
+        assert!(
+            claude_keychain_negative_cache()
+                .lock()
+                .expect("global cache")
+                .is_none()
+        );
+        assert_eq!(
+            format_claude_account_label(
+                Some("dev@example.com"),
+                Some("max"),
+                Some("default_claude_max_5x")
+            )
+            .as_deref(),
+            Some("dev@example.com (Claude MAX 5x)")
+        );
+        assert_eq!(
+            format_claude_account_label(None, Some("pro"), None).as_deref(),
+            Some("Claude PRO")
+        );
+        assert_eq!(
+            format_claude_account_label(Some("dev@example.com"), None, None).as_deref(),
+            Some("dev@example.com")
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

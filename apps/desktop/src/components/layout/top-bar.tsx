@@ -54,6 +54,7 @@ import {
   selectIsSelectedAgentPersonalAgent,
 } from "@/state/selectors/personal-agent-selectors";
 import { IconButton } from "@/components/ui/icon-button";
+import { InlineRenameInput } from "@/components/ui/inline-rename-input";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -228,10 +229,12 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
             }}
             className={cn(
               "flex h-full items-center",
-              isActive && editingTitle
-                ? "w-[220px] min-w-[168px] max-w-[260px] flex-[0_1_220px]"
-                : isSingleTab
-                  ? "w-[228px] min-w-[128px] max-w-[260px] flex-[0_1_228px]"
+              isSingleTab
+                ? isActive && editingTitle
+                  ? "w-[228px] min-w-[168px] max-w-[260px] flex-[0_1_228px]"
+                  : "w-[228px] min-w-[128px] max-w-[260px] flex-[0_1_228px]"
+                : isActive && editingTitle
+                  ? "w-[220px] min-w-[168px] max-w-[260px] flex-[0_1_220px]"
                   : "w-[196px] min-w-[112px] max-w-[196px] flex-[0_1_196px]",
             )}
           >
@@ -248,7 +251,7 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
             {isActive && editingTitle ? (
               <div
                 data-slot="topbar-session-tab"
-                className="bg-accent flex h-[28px] min-w-0 flex-1 items-center gap-1 rounded-[7px] px-1.5"
+                className="bg-accent flex h-[28px] min-w-0 flex-1 items-center rounded-[7px] pr-1 pl-2"
               >
                 <span className="inline-flex size-[14px] shrink-0 items-center justify-center">
                   <DirectorySignalGlyph
@@ -257,7 +260,7 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
                     isSelected={true}
                   />
                 </span>
-                <input
+                <InlineRenameInput
                   ref={renameInputRef}
                   value={titleDraft}
                   onChange={(e) => onTitleDraftChange(e.target.value)}
@@ -274,7 +277,9 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
                       onCancelRename();
                     }
                   }}
-                  className="bg-surface-base text-ink-primary ring-border-strong h-[21px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[12.5px] font-medium ring-1 outline-none"
+                  size="tab"
+                  surface="base"
+                  className="ml-[1px]"
                 />
                 {hasCustomTitle && (
                   <SimpleTooltip label={t("nav.resetAutoTitle")} side="bottom">
@@ -283,7 +288,7 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
                       aria-label={t("nav.resetAutoTitle")}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={onResetAutoTitle}
-                      className="text-ink-muted hover:text-ink-primary hover:bg-accent inline-flex size-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px]"
+                      className="text-ink-muted hover:text-ink-primary hover:bg-accent ml-1 inline-flex size-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px]"
                     >
                       <RotateCcw className="size-[11.5px]" />
                     </button>
@@ -822,7 +827,11 @@ export const TopBar = memo(function TopBar() {
       className={cn(
         "@container bg-surface-base flex h-(--orbit-titlebar-h) min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden select-none @[460px]:gap-3",
         showBottomBorder && "border-border-subtle border-b",
-        topbarUseOpenLeftPad ? "pl-[16px]" : isMac ? "pl-(--orbit-traffic-pad)" : "pl-[48px]",
+        topbarUseOpenLeftPad
+          ? "pl-[8px]"
+          : isMac
+            ? "pl-[calc(var(--orbit-traffic-pad)-8px)]"
+            : "pl-[40px]",
         topbarReserveRightToggle ? "pr-[42px]" : "pr-[12px]",
       )}
     >
@@ -839,7 +848,7 @@ export const TopBar = memo(function TopBar() {
       >
         {editingTitle && !showWorkspaceTabs ? (
           <div className="flex min-w-0 max-w-[360px] flex-1 items-center gap-1">
-            <input
+            <InlineRenameInput
               ref={renameInputRef}
               value={titleDraft}
               onChange={(e) => setTitleDraft(e.target.value)}
@@ -856,7 +865,8 @@ export const TopBar = memo(function TopBar() {
                   setEditingTitle(false);
                 }
               }}
-              className="bg-surface-recessed text-ink-primary ring-border-strong h-[24px] min-w-0 flex-1 rounded-[6px] px-2 text-[13px] font-medium ring-1 outline-none"
+              size="header"
+              surface="recessed"
             />
             {hasCustomTitle && (
               <SimpleTooltip label={t("nav.resetAutoTitle")} side="bottom">
@@ -875,7 +885,7 @@ export const TopBar = memo(function TopBar() {
         ) : showWorkspaceTabs && directoryModel ? (
           <div
             data-slot="topbar-session-switcher"
-            className="flex h-full min-w-0 max-w-full flex-1 items-center gap-1 overflow-hidden"
+            className="flex h-full min-w-0 max-w-full flex-1 items-center gap-1 overflow-hidden pl-[8px]"
           >
             <Popover open={directoryOpen} onOpenChange={setDirectoryOpen}>
               <SimpleTooltip
@@ -974,6 +984,7 @@ export const TopBar = memo(function TopBar() {
           </div>
         ) : (
           <span
+            data-slot="topbar-title"
             data-tauri-drag-region
             title={
               hasActiveSession && !isPersonalAgentSession
@@ -982,14 +993,16 @@ export const TopBar = memo(function TopBar() {
             }
             onDoubleClick={hasActiveSession && !isPersonalAgentSession ? startInlineRename : undefined}
             className={cn(
-              "block min-w-0 truncate text-[13px] leading-[20px] font-medium",
+              "inline-flex h-[24px] min-w-0 max-w-full items-center rounded-[6px] border border-transparent px-[7px] text-[13px] leading-[22px] font-medium",
               workspacePanel === "conversation" && isDraft
                 ? "text-ink-tertiary"
                 : "text-ink-primary",
               hasActiveSession && !isPersonalAgentSession && "cursor-text",
             )}
           >
-            {headerTitle}
+            <span data-tauri-drag-region className="min-w-0 truncate">
+              {headerTitle}
+            </span>
           </span>
         )}
 

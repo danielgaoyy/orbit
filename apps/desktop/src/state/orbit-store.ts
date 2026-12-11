@@ -1,5 +1,6 @@
 import { preferenceDefaults } from "./preference-defaults";
 import { useCallback, useRef, useSyncExternalStore } from "react";
+import { subscribeAppResume } from "@/lib/auto-revalidate";
 import {
   DRAFTS_STORAGE_KEY,
   createDraftPersistenceController,
@@ -1142,19 +1143,10 @@ const handleAppFocusGitRefresh = () => {
   });
 };
 
-const handleVisibilityGitRefresh = () => {
-  if (typeof document !== "undefined" && document.visibilityState === "visible") {
-    handleAppFocusGitRefresh();
-  }
-};
-
 if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", beforeUnloadListener);
-  window.addEventListener("focus", handleAppFocusGitRefresh);
 }
-if (typeof document !== "undefined") {
-  document.addEventListener("visibilitychange", handleVisibilityGitRefresh);
-}
+const unsubAppResumeGitRefresh = subscribeAppResume(handleAppFocusGitRefresh);
 
 let themeMediaQuery: MediaQueryList | null = null;
 let themeMediaListener: (() => void) | null = null;
@@ -1222,12 +1214,9 @@ if (viteHot) {
       themeMediaQuery = null;
       themeMediaListener = null;
     }
+    unsubAppResumeGitRefresh();
     if (typeof window !== "undefined") {
       window.removeEventListener("beforeunload", beforeUnloadListener);
-      window.removeEventListener("focus", handleAppFocusGitRefresh);
-    }
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", handleVisibilityGitRefresh);
     }
     if (savePrefsTimer !== null) {
       clearTimeout(savePrefsTimer);

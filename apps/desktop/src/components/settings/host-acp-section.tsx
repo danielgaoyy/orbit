@@ -23,6 +23,7 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FieldGroup } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/segmented";
+import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
 import { type AcpAgentAvailability, type AcpAgentSpec, type AcpProbeResult, orbitIpc } from "@/lib/orbit-ipc";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
@@ -30,6 +31,8 @@ import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 type AcpFilter = "installed" | "all" | "custom";
 const EMPTY_ACP_AGENTS: readonly AcpAgentAvailability[] = [];
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ACP_REGISTRY_REFRESH_TTL_MS = 30 * 60_000;
+const lastAcpRegistryRefreshByHost = new Map<string, number>();
 
 function isHttpsUrl(raw: string | null | undefined): raw is string {
   if (!raw) return false;
@@ -137,7 +140,6 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [initialLoading, setInitialLoading] = useState(() => acpAgents.length === 0);
-  const [refreshing, setRefreshing] = useState(false);
   const [probingIds, setProbingIds] = useState<Record<string, boolean>>({});
   const [probeResults, setProbeResults] = useState<Record<string, AcpProbeResult>>({});
   const { copiedKey: copiedHintId, copy: copyInstallHint } = useCopyFeedback<string>(1400);
@@ -147,7 +149,6 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
 
   const activeHostRef = useRef(hostId);
   const mountedRef = useRef(true);
-  const refreshSeqRef = useRef(0);
   const probeSeqRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
@@ -163,8 +164,19 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
       .refreshAcpAgents(hostId)
       .catch((err) => { if (!cancelled && mountedRef.current) orbitActions.showToast(String(err)); })
       .finally(() => { if (!cancelled && mountedRef.current && activeHostRef.current === hostId) setInitialLoading(false); });
+    if (shouldRunWithTtl(lastAcpRegistryRefreshByHost, hostId, ACP_REGISTRY_REFRESH_TTL_MS)) {
+      void orbitIpc.refreshAcpRegistry(hostId).catch(() => undefined);
+    }
     return () => { cancelled = true; mountedRef.current = false; };
   }, [hostId]);
+
+  useAutoRevalidate({
+    scopeKey: hostId,
+    enabled: true,
+    focusCooldownMs: 30_000,
+    shouldSkip: () => modalState.open || detailsOpen,
+    onRevalidate: () => orbitIpc.refreshAcpAgents(hostId),
+  });
 
   const installedCount = useMemo(() => acpAgents.filter((a) => a.installed).length, [acpAgents]);
   const customCount = useMemo(() => acpAgents.filter((a) => a.spec.source === "custom").length, [acpAgents]);
@@ -184,26 +196,6 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
       (!q || [spec.name, spec.id, spec.command, spec.description].some((v) => v.toLowerCase().includes(q))),
     );
   }, [acpAgents, filter, query]);
-
-  const handleRefreshRegistry = async () => {
-    const reqHost = hostId;
-    const seq = ++refreshSeqRef.current;
-    const isCurrent = () => mountedRef.current && activeHostRef.current === reqHost && refreshSeqRef.current === seq;
-    setRefreshing(true);
-    try {
-      const result = await orbitIpc.refreshAcpRegistry(reqHost);
-      if (!isCurrent()) return;
-      const summary = t("settings.acpRefreshResult", {
-        ready: result.agents.filter((a) => a.installed).length,
-        total: result.agents.length,
-      });
-      orbitActions.showToast([summary, result.warning].filter(Boolean).join(" · "));
-    } catch (err) {
-      if (isCurrent()) orbitActions.showToast(errorMessage(err));
-    } finally {
-      if (isCurrent()) setRefreshing(false);
-    }
-  };
 
   const handleProbe = async (agentId: string) => {
     const reqHost = hostId;
@@ -236,8 +228,6 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
       settingId="settings.subTabAcpRegistry"
       action={
         <HostResourceActions
-          loading={refreshing}
-          onRefresh={() => void handleRefreshRegistry()}
           addLabel={t("settings.acpAdd")}
           onAdd={() => setModalState({ open: true, editing: null })}
         />

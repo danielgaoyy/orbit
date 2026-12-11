@@ -16,7 +16,6 @@ import {
   Lightbulb,
   Loader2,
   MessageSquare,
-  RefreshCw,
   RotateCcw,
   Save,
   ShieldCheck,
@@ -24,6 +23,7 @@ import {
   Users,
 } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useImeCompositionGuard } from "@/lib/ime";
 import {
   type AgentCardView,
@@ -47,7 +47,7 @@ import {
   normalizeConflictFilePath,
 } from "@/lib/workspace-navigation";
 import { MarkdownBlocksView } from "@/components/markdown-blocks";
-import { SidePanelIconBtn, createScopeLruCache } from "@/components/side-panel/side-panel-primitives";
+import { createScopeLruCache } from "@/components/side-panel/side-panel-primitives";
 import { AgentListItem } from "@/components/ui/agent-list-item";
 import { Button } from "@/components/ui/button";
 import {
@@ -60,6 +60,7 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { IconButton } from "@/components/ui/icon-button";
+import { InlineRenameInput } from "@/components/ui/inline-rename-input";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
@@ -630,6 +631,14 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
     void orbitActions.fetchWorkspaceBoardAndEvents(hostId, workspaceId);
   }, [hostId, workspaceId]);
 
+  useAutoRevalidate({
+    scopeKey,
+    enabled: visible && Boolean(hostId && workspaceId),
+    focusCooldownMs: 15_000,
+    shouldSkip: () => editingBoard || editingGoal || editingTitle || resetDialogOpen,
+    onRevalidate: () => orbitActions.fetchWorkspaceBoardAndEvents(hostId, workspaceId),
+  });
+
   useEffect(() => {
     const prev = lastSyncedBoardRef.current;
     if (prev.scopeKey === scopeKey && prev.serverContent === serverContent) {
@@ -794,10 +803,10 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
       )}
     >
       {/* Header */}
-      <div className="border-border/70 flex items-center justify-between gap-2 border-b px-4 py-2.5">
+      <div className="border-border/70 flex items-center justify-between gap-2 border-b py-2.5 pr-4 pl-2">
         <div className="min-w-0 flex-1">
           {editingTitle ? (
-            <input
+            <InlineRenameInput
               autoFocus
               value={titleDraft}
               onChange={(e) => setTitleDraft(e.target.value)}
@@ -811,20 +820,22 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
                   setEditingTitle(false);
                 }
               }}
-              className="border-border bg-canvas text-foreground h-[24px] w-full max-w-64 rounded-md border px-2 text-[13.5px] font-semibold outline-none"
+              size="header"
+              surface="recessed"
+              className="w-full max-w-64 text-[14px] font-semibold"
             />
           ) : (
             <button
               type="button"
               title="Click to rename group"
               onClick={() => setEditingTitle(true)}
-              className="text-foreground hover:text-foreground/80 flex max-w-full cursor-pointer items-center gap-1.5 truncate text-left text-[14px] font-semibold transition-colors"
+              className="text-foreground hover:text-foreground/80 inline-flex h-[24px] max-w-full cursor-pointer items-center gap-1.5 truncate rounded-[6px] border border-transparent px-[7px] text-left text-[14px] leading-[22px] font-semibold transition-colors"
             >
               <span className="truncate">{workspace?.title || "Group Overview"}</span>
               <Edit3 className="text-muted-foreground/65 h-[11.5px] w-[11.5px] shrink-0" />
             </button>
           )}
-          <div className="text-muted-foreground mt-0.5 flex items-center gap-2 text-[11.5px]">
+          <div className="text-muted-foreground mt-0.5 flex items-center gap-2 px-[8px] text-[11.5px]">
             <span>{peers.length === 1 ? "1 thread" : `${peers.length} threads`}</span>
             {runningPeersCount > 0 && (
               <>
@@ -844,13 +855,6 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          <SidePanelIconBtn
-            size="md"
-            title="Refresh"
-            onClick={() => void orbitActions.fetchWorkspaceBoardAndEvents(hostId, workspaceId)}
-          >
-            <RefreshCw className="size-[13px]" />
-          </SidePanelIconBtn>
           <button
             type="button"
             title={t("board.resetBoardTitle")}

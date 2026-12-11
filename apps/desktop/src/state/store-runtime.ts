@@ -117,7 +117,12 @@ export interface OrbitCrossSliceActions {
     scopeKey: string,
     draft: import("../lib/orbit-ipc").ComposerDraftState | null,
   ): void;
-  ensureWorkspaceFiles(hostId: string, cwd: string, force?: boolean): Promise<void>;
+  ensureWorkspaceFiles(
+    hostId: string,
+    cwd: string,
+    force?: boolean,
+    maxAgeMs?: number,
+  ): Promise<void>;
   addContextMention(item: ContextMentionItem): void;
   captureActiveTerminalTail(): { label: string; lineCount: number; content: string } | null;
   submitComposer(steerImmediately?: boolean): Promise<void>;
@@ -198,6 +203,11 @@ export interface OrbitCrossSliceActions {
     cwd: string,
     path: string,
     forceReload?: boolean,
+  ): Promise<void>;
+  revalidateWorkspaceFileSilent(
+    hostId: string,
+    cwd: string,
+    path: string,
   ): Promise<void>;
   enterFileEditMode(hostId: string, cwd: string, path: string): void;
   discardFileEditorDraft(hostId: string, cwd: string, path: string): void;

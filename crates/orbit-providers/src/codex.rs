@@ -10,8 +10,8 @@ use chrono::{TimeZone, Utc};
 use orbit_protocol::{
     ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, ProviderKind,
     ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot, ProviderSubagentDescriptor,
-    ProviderSubagentStatus, QuestionItem, QuotaWindow, ReasoningEffort, SessionMode,
-    ThinkingOptionSpec, TimelinePayload, ToolCallDetail, ToolCallStatus,
+    ProviderSubagentStatus, QuestionItem, QuotaProbeStatus, QuotaWindow, ReasoningEffort,
+    SessionMode, ThinkingOptionSpec, TimelinePayload, ToolCallDetail, ToolCallStatus,
 };
 use orbit_shim::{ShimFrame, ShimMode, ShimSpawnSpec, spawn_detached_shim};
 use serde::Deserialize;
@@ -30,7 +30,7 @@ use crate::driver::{
 };
 
 /// Resolve effective `CODEX_HOME` directory from process environment or `$HOME/.codex`.
-fn resolve_default_codex_home() -> PathBuf {
+pub(crate) fn resolve_default_codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -4564,6 +4564,7 @@ pub async fn probe_codex_quota_in_dir(
     let Ok(raw) = tokio::fs::read_to_string(auth_path).await else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            status: Some(QuotaProbeStatus::Unauthenticated),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
@@ -4576,6 +4577,7 @@ pub async fn probe_codex_quota_in_dir(
     let Ok(parsed) = serde_json::from_str::<CodexAuthFile>(&raw) else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            status: Some(QuotaProbeStatus::Error),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
@@ -4588,6 +4590,7 @@ pub async fn probe_codex_quota_in_dir(
     let Some(tokens) = parsed.tokens else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            status: Some(QuotaProbeStatus::UnsupportedAuth),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
@@ -4599,6 +4602,7 @@ pub async fn probe_codex_quota_in_dir(
     let Some(access_token) = tokens.access_token else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            status: Some(QuotaProbeStatus::Unauthenticated),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
@@ -4616,6 +4620,7 @@ pub async fn probe_codex_quota_in_dir(
         Err(e) => {
             return ProviderQuotaSnapshot {
                 provider: ProviderKind::Codex,
+                status: Some(QuotaProbeStatus::Error),
                 account_slot_id: slot_opt,
                 account_label: None,
                 windows: Vec::new(),
@@ -4680,6 +4685,7 @@ pub async fn probe_codex_quota_in_dir(
                     coerce_f64(val.pointer("/credits/balance")).filter(|c| *c > 0.0);
                 ProviderQuotaSnapshot {
                     provider: ProviderKind::Codex,
+                    status: Some(QuotaProbeStatus::Ready),
                     account_slot_id: slot_opt,
                     account_label,
                     windows,
@@ -4690,6 +4696,7 @@ pub async fn probe_codex_quota_in_dir(
             } else {
                 ProviderQuotaSnapshot {
                     provider: ProviderKind::Codex,
+                    status: Some(QuotaProbeStatus::Error),
                     account_slot_id: slot_opt,
                     account_label: None,
                     windows: Vec::new(),
@@ -4701,6 +4708,7 @@ pub async fn probe_codex_quota_in_dir(
         }
         Ok(resp) => ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            status: Some(QuotaProbeStatus::Error),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
@@ -4710,6 +4718,7 @@ pub async fn probe_codex_quota_in_dir(
         },
         Err(e) => ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            status: Some(QuotaProbeStatus::Error),
             account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),

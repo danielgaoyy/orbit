@@ -30,10 +30,11 @@ struct ModelCatalogCacheFile {
     daemon_version: String,
     cached_at_unix_secs: u64,
     binaries: Vec<ProviderBinaryFingerprint>,
+    auth_fingerprints: orbit_providers::ProviderAuthFingerprints,
     catalogs: Vec<ProviderModelCatalog>,
 }
 
-const MODEL_CATALOG_CACHE_SCHEMA_VERSION: u32 = 1;
+const MODEL_CATALOG_CACHE_SCHEMA_VERSION: u32 = 2;
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -82,6 +83,7 @@ pub(crate) fn load_fresh_model_catalog_cache(home_dir: &Path) -> Option<Vec<Prov
         now_unix_secs(),
         MODEL_CATALOG_CACHE_TTL,
         compute_installed_provider_fingerprints(),
+        &orbit_providers::resolve_default_provider_auth_fingerprints(),
     )
 }
 
@@ -91,6 +93,7 @@ fn load_fresh_model_catalog_cache_with(
     now_secs: u64,
     ttl: Duration,
     current_binaries: Vec<ProviderBinaryFingerprint>,
+    current_auth_fp: &orbit_providers::ProviderAuthFingerprints,
 ) -> Option<Vec<ProviderModelCatalog>> {
     let path = home_dir.join(MODEL_CATALOG_CACHE_FILENAME);
     let raw = std::fs::read_to_string(&path).ok()?;
@@ -108,6 +111,9 @@ fn load_fresh_model_catalog_cache_with(
         return None;
     }
     if parsed.binaries != current_binaries {
+        return None;
+    }
+    if &parsed.auth_fingerprints != current_auth_fp {
         return None;
     }
     debug!(
@@ -128,6 +134,7 @@ pub(crate) fn save_model_catalog_cache(home_dir: &Path, catalogs: &[ProviderMode
         daemon_version: env!("CARGO_PKG_VERSION").to_string(),
         cached_at_unix_secs: now_unix_secs(),
         binaries: compute_installed_provider_fingerprints(),
+        auth_fingerprints: orbit_providers::resolve_default_provider_auth_fingerprints(),
         catalogs: catalogs.to_vec(),
     };
     let Ok(bytes) = serde_json::to_vec(&payload) else {
@@ -161,6 +168,12 @@ pub(crate) fn save_model_catalog_cache(home_dir: &Path, catalogs: &[ProviderMode
     }
 }
 
+/// Delete `$ORBIT_HOME/model-catalog-cache.json` on external credential changes so subsequent
+/// probes never hydrate a stale account's model catalog.
+pub(crate) fn remove_model_catalog_cache(home_dir: &Path) {
+    let _ = std::fs::remove_file(home_dir.join(MODEL_CATALOG_CACHE_FILENAME));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,11 +205,17 @@ mod tests {
             }],
         }];
 
+        let auth_fp = orbit_providers::ProviderAuthFingerprints {
+            antigravity: Some("sha256:agy_a".into()),
+            codex: Some("sha256:codex_a".into()),
+            claude_code: None,
+        };
         let cache_file = ModelCatalogCacheFile {
             schema_version: MODEL_CATALOG_CACHE_SCHEMA_VERSION,
             daemon_version: "0.14.9".into(),
             cached_at_unix_secs: 1_800_000_000,
             binaries: fp.clone(),
+            auth_fingerprints: auth_fp.clone(),
             catalogs: catalogs.clone(),
         };
         std::fs::write(
@@ -205,13 +224,14 @@ mod tests {
         )
         .expect("write cache");
 
-        // 1. Fresh hit within TTL and matching fingerprint
+        // 1. Fresh hit within TTL and matching binary + auth fingerprints
         let hit = load_fresh_model_catalog_cache_with(
             &home,
             "0.14.9",
             1_800_000_100,
             MODEL_CATALOG_CACHE_TTL,
             fp.clone(),
+            &auth_fp,
         );
         assert_eq!(hit.as_deref(), Some(catalogs.as_slice()));
 
@@ -222,6 +242,7 @@ mod tests {
             1_800_000_000 + MODEL_CATALOG_CACHE_TTL.as_secs(),
             MODEL_CATALOG_CACHE_TTL,
             fp.clone(),
+            &auth_fp,
         );
         assert!(expired.is_none());
 
@@ -232,11 +253,12 @@ mod tests {
             1_800_000_100,
             MODEL_CATALOG_CACHE_TTL,
             fp.clone(),
+            &auth_fp,
         );
         assert!(version_mismatch.is_none());
 
         // 4. Provider binary mtime changed -> miss
-        let mut changed_fp = fp;
+        let mut changed_fp = fp.clone();
         changed_fp[0].mtime_secs += 1;
         let binary_changed = load_fresh_model_catalog_cache_with(
             &home,
@@ -244,8 +266,25 @@ mod tests {
             1_800_000_100,
             MODEL_CATALOG_CACHE_TTL,
             changed_fp,
+            &auth_fp,
         );
         assert!(binary_changed.is_none());
+
+        // 5. Account credential switch -> miss
+        let mut switched_auth = auth_fp;
+        switched_auth.antigravity = Some("sha256:agy_b".into());
+        let auth_changed = load_fresh_model_catalog_cache_with(
+            &home,
+            "0.14.9",
+            1_800_000_100,
+            MODEL_CATALOG_CACHE_TTL,
+            fp,
+            &switched_auth,
+        );
+        assert!(auth_changed.is_none());
+
+        remove_model_catalog_cache(&home);
+        assert!(!home.join(MODEL_CATALOG_CACHE_FILENAME).exists());
 
         let _ = std::fs::remove_dir_all(&home);
     }

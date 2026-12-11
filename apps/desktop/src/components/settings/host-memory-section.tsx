@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useState } from "react";
-import { AlertTriangle, Brain, Check, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { AlertTriangle, Brain, Check, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import {
   HostSectionGuard,
   SettingCard,
@@ -156,6 +156,7 @@ export const HostMemorySection = memo(function HostMemorySection({
       initialData: [],
       resetOnScopeChange: !activeCwd,
       debounceMs: searchQuery.trim() ? 180 : 0,
+      shouldSkip: () => editorState.open || Boolean(deleteTarget),
       fetcher: async () => {
         const q = searchQuery.trim();
         if (q) {
@@ -230,20 +231,18 @@ export const HostMemorySection = memo(function HostMemorySection({
           ) : undefined
         }
         action={
-          <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" disabled={loading || !isOnline || !activeCwd} onClick={() => void loadMemories()}>
-              <RefreshCw data-icon="inline-start" className={loading ? "animate-spin" : undefined} />
-              {t("common.refresh")}
-            </Button>
-            <Button size="sm" disabled={!isOnline || !activeCwd} onClick={() => openEditor(null)}>
-              <Plus data-icon="inline-start" />
-              {t("memory.addMemory")}
-            </Button>
-          </div>
+          <Button size="sm" disabled={!isOnline || !activeCwd} onClick={() => openEditor(null)}>
+            <Plus data-icon="inline-start" />
+            {t("memory.addMemory")}
+          </Button>
         }
       />
 
-      <SettingErrorBanner message={error} className="rounded-[10px] px-4" />
+      <SettingErrorBanner
+        message={error}
+        onRetry={isOnline && activeCwd ? () => void loadMemories() : undefined}
+        className="rounded-[10px] px-4"
+      />
 
       <SettingCard>
         <div className="flex flex-col gap-3 px-4 py-3">

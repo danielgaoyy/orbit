@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -43,6 +43,7 @@ import type {
   LifecycleHookRule,
 } from "@/lib/orbit-ipc";
 import { cn, formatRelativeTime } from "@/lib/utils";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const EMPTY_HOOKS: readonly LifecycleHookRule[] = [];
@@ -307,7 +308,6 @@ export const HostHooksSection = memo(function HostHooksSection({
   const projectTrusted = entry?.projectHooksTrusted ?? false;
   const isInitialLoading = isOnline && (!entry || entry.status === "idle" || entry.status === "loading");
 
-  const [refreshing, setRefreshing] = useState(false);
   const [editor, setEditor] = useState<{ open: boolean; rule: LifecycleHookRule | null } | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -321,12 +321,13 @@ export const HostHooksSection = memo(function HostHooksSection({
     void orbitActions.loadLifecycleHooks(hostId, effectiveCwd);
   }, [isOnline, hostId, effectiveCwd]);
 
-  const refresh = useCallback(async () => {
-    if (!isOnline) return;
-    setActionError(null);
-    setRefreshing(true);
-    try { await orbitActions.loadLifecycleHooks(hostId, effectiveCwd); } finally { setRefreshing(false); }
-  }, [isOnline, hostId, effectiveCwd]);
+  useAutoRevalidate({
+    scopeKey,
+    enabled: isOnline,
+    focusCooldownMs: 15_000,
+    shouldSkip: () => Boolean(editor?.open),
+    onRevalidate: () => orbitActions.loadLifecycleHooks(hostId, effectiveCwd),
+  });
 
   const projectHooks = useMemo(() => hooks.filter((h) => h.scope === "project_orbit"), [hooks]);
   const hasProjectHooks = Boolean(effectiveCwd) && projectHooks.length > 0;
@@ -375,9 +376,6 @@ export const HostHooksSection = memo(function HostHooksSection({
         action={
           <HostResourceActions
             online={isOnline}
-            loading={refreshing || isInitialLoading}
-            refreshLabel={t("hooks.refreshAria")}
-            onRefresh={() => void refresh()}
             addLabel={t("hooks.addHook")}
             addSettingId="hooks.addHook"
             onAdd={() => setEditor({ open: true, rule: null })}
@@ -420,6 +418,10 @@ export const HostHooksSection = memo(function HostHooksSection({
           loading={isInitialLoading && hooks.length === 0}
           loadingLabel={t("hooks.loading")}
           error={actionError ?? (entry?.status === "error" ? entry.error : null)}
+          onRetry={() => {
+            setActionError(null);
+            void orbitActions.loadLifecycleHooks(hostId, effectiveCwd);
+          }}
           empty={groupedByEvent.length === 0}
           emptyMessage={t("hooks.empty")}
           cardClassName="py-8"

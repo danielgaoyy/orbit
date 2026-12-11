@@ -19,6 +19,7 @@ import type { PinnedDragSource, ThreadDragSource } from "@/components/sidebar/us
 import { DropIndicatorLine } from "@/components/ui/drag-feedback";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { IconButton } from "@/components/ui/icon-button";
+import { InlineRenameInput } from "@/components/ui/inline-rename-input";
 import { orbitActions, useHasThreadDraft } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
 
@@ -424,7 +425,13 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
       <div
         className={cn(
           "flex min-w-0 flex-1 items-center",
-          inGroupRail || isChild ? "gap-1.5" : "gap-2.5",
+          isRenaming
+            ? inGroupRail || isChild
+              ? "gap-[1px]"
+              : "gap-[4px]"
+            : inGroupRail || isChild
+              ? "gap-1.5"
+              : "gap-2.5",
           isDragPlaceholder && "opacity-0",
         )}
       >
@@ -433,9 +440,8 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
         </span>
 
         {isRenaming ? (
-          <input
+          <InlineRenameInput
             ref={renameInputRef}
-            type="text"
             value={renameDraft}
             onClick={(e) => e.stopPropagation()}
             onChange={(e) => setRenameDraft(e.target.value)}
@@ -453,7 +459,12 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
                 onFinishRename();
               }
             }}
-            className="bg-surface-base text-ink-primary ring-border-strong -mx-1.5 h-[22px] w-full min-w-0 rounded-[5px] px-1.5 text-[13px] font-normal ring-1 outline-none"
+            size={inGroupRail || isChild ? "tab" : "row"}
+            surface="base"
+            className={cn(
+              "w-full text-[13px]",
+              selected || isUnread ? "font-medium" : "font-normal",
+            )}
           />
         ) : (
           <span

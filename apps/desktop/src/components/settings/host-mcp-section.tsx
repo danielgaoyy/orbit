@@ -386,6 +386,7 @@ export function HostMcpSection({
       scopeKey: `${hostId}::${workspaceCwd ?? ""}`,
       enabled: online,
       initialData: EMPTY_SERVERS,
+      shouldSkip: () => Boolean(editor?.open || removing),
       fetcher: () => orbitActions.refreshExternalMcpServers(hostId, workspaceCwd),
       onSuccess: () => setLocalProbes({}),
     });
@@ -469,8 +470,6 @@ export function HostMcpSection({
         action={
           <HostResourceActions
             online={online}
-            loading={loading}
-            onRefresh={() => void refreshServers()}
             addLabel={t("devTools.addServer")}
             addSettingId="devTools.addServer"
             addVariant="default"
@@ -486,6 +485,7 @@ export function HostMcpSection({
         offlineMessage={t("devTools.offline")}
         loading={loading && filteredServers.length === 0}
         error={loadError}
+        onRetry={() => void refreshServers()}
         empty={filteredServers.length === 0}
         emptyMessage={t("devTools.emptyServers")}
         cardClassName="py-8"

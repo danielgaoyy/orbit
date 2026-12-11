@@ -676,6 +676,41 @@ impl AccountSlotsManager {
         Some(snap)
     }
 
+    /// Resolve per-slot credential fingerprints for multi-account quota series partitioning.
+    pub async fn slot_auth_fingerprints(&self) -> HashMap<(ProviderKind, String), String> {
+        let slots = self.list_slots().await;
+        let items: Vec<(ProviderKind, String, PathBuf)> = slots
+            .into_iter()
+            .map(|s| {
+                let dir = self.slot_dir(s.provider, &s.slot_id);
+                (s.provider, s.slot_id, dir)
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let mut out = HashMap::with_capacity(items.len());
+            for (provider, slot_id, dir) in items {
+                let fp = match provider {
+                    ProviderKind::Codex => {
+                        orbit_providers::auth_fingerprint::codex_auth_fingerprint_in_dir(&dir)
+                    }
+                    ProviderKind::ClaudeCode => {
+                        orbit_providers::auth_fingerprint::claude_auth_fingerprint_in_dir(&dir)
+                    }
+                    ProviderKind::Antigravity => {
+                        orbit_providers::auth_fingerprint::antigravity_auth_fingerprint_in_dir(&dir)
+                    }
+                    _ => None,
+                };
+                if let Some(fp) = fp {
+                    out.insert((provider, slot_id.clone()), format!("slot:{slot_id}:{fp}"));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     pub async fn get_policy(&self) -> AccountFailoverPolicy {
         self.store_data.read().await.policy.clone()
     }
@@ -1908,6 +1943,7 @@ mod tests {
         let quotas = vec![
             ProviderQuotaSnapshot {
                 provider: ProviderKind::Codex,
+                status: None,
                 account_slot_id: Some("slot_2".into()),
                 account_label: None,
                 windows: vec![QuotaWindow {
@@ -1922,6 +1958,7 @@ mod tests {
             },
             ProviderQuotaSnapshot {
                 provider: ProviderKind::Codex,
+                status: None,
                 account_slot_id: Some("slot_3".into()),
                 account_label: None,
                 windows: vec![QuotaWindow {
@@ -2162,6 +2199,47 @@ mod tests {
         );
         assert_eq!(st_relogin.candidates.len(), 1);
         assert_eq!(st_relogin.candidates[0].slot_id, DEFAULT_ACCOUNT_SLOT_ID);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn slot_auth_fingerprints_detect_same_slot_credential_switch() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_slot_fp_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mgr = AccountSlotsManager::open(&dir);
+        let (slot, _, _) = mgr
+            .create_slot(ProviderKind::Codex, "Work".into(), None)
+            .await
+            .expect("create slot");
+        let slot_dir = mgr.slot_dir(ProviderKind::Codex, &slot.slot_id);
+
+        std::fs::write(
+            slot_dir.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"t1","refresh_token":"r1","account_id":"acct_1"}}"#,
+        )
+        .expect("write auth 1");
+        let fp1 = mgr.slot_auth_fingerprints().await;
+        let v1 = fp1
+            .get(&(ProviderKind::Codex, slot.slot_id.clone()))
+            .cloned()
+            .expect("slot fp 1");
+        assert!(v1.starts_with(&format!("slot:{}:sha256:", slot.slot_id)));
+
+        std::fs::write(
+            slot_dir.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"t2","refresh_token":"r2","account_id":"acct_2"}}"#,
+        )
+        .expect("write auth 2");
+        let fp2 = mgr.slot_auth_fingerprints().await;
+        let v2 = fp2
+            .get(&(ProviderKind::Codex, slot.slot_id))
+            .cloned()
+            .expect("slot fp 2");
+        assert_ne!(v1, v2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

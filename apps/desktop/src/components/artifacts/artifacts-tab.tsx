@@ -15,7 +15,6 @@ import {
   Image as ImageIcon,
   Loader2,
   MessageSquarePlus,
-  RefreshCw,
   RotateCcw,
   Trash2,
   Workflow,
@@ -38,6 +37,7 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
 import { resolveTokenColor } from "@/lib/code-highlight";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import {
@@ -400,6 +400,13 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
     void handleRefreshList();
   }, [handleRefreshList]);
 
+  useAutoRevalidate({
+    scopeKey: hostId ?? "",
+    enabled: Boolean(hostId),
+    focusCooldownMs: 15_000,
+    onRevalidate: handleRefreshList,
+  });
+
   // Immediately clear stale content & UI state whenever host or selected artifact changes
   useEffect(() => {
     setDetail(null);
@@ -643,16 +650,6 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
         icon={<Blocks className="text-muted-foreground/45 size-7 stroke-[1.5]" />}
         title={t("sidePanel.noArtifacts")}
         description={t("sidePanel.noArtifactsDesc")}
-        action={
-          <button
-            type="button"
-            onClick={() => void handleRefreshList()}
-            className="border-border hover:bg-accent text-muted-foreground hover:text-foreground mt-1 inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[12px] transition-colors"
-          >
-            <RefreshCw className="size-3" />
-            <span>{t("common.refresh")}</span>
-          </button>
-        }
       />
     );
   }

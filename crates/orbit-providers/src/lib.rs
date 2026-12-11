@@ -10,6 +10,7 @@ pub mod acp_registry;
 mod agy_watcher;
 pub mod antigravity;
 pub mod attachments;
+pub mod auth_fingerprint;
 pub mod claude;
 pub mod codex;
 pub mod driver;
@@ -385,9 +386,14 @@ pub use antigravity::{
     AntigravityLoginStatus, parse_agy_login_status_output, probe_antigravity_login_status,
     probe_antigravity_quota_in_dir,
 };
+pub use auth_fingerprint::{
+    ProviderAuthFingerprints, ProviderAuthWatchTarget, default_provider_auth_watch_targets,
+    resolve_default_provider_auth_fingerprints,
+};
 pub use claude::{
     ClaudeAccountIdentity, ClaudeTransferReport, detect_claude_account_identity,
-    encode_claude_project_dir_name, probe_claude_quota_in_dir, transfer_claude_session,
+    encode_claude_project_dir_name, invalidate_claude_keychain_negative_cache,
+    probe_claude_quota_in_dir, transfer_claude_session,
 };
 pub use claude::{reap_snapshotted_claude_mcp_configs, snapshot_claude_mcp_config_files};
 pub use codex::{

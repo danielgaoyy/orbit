@@ -3,7 +3,6 @@ import {
   Check,
   ChevronDown,
   Plus,
-  RefreshCw,
   RotateCw,
   Settings2,
   UserRound,
@@ -37,6 +36,7 @@ import {
   isSlotExhausted,
   resolveActiveSlotForAgent,
 } from "@/lib/accounts";
+import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
 import {
   type AccountFailoverPolicy,
@@ -51,6 +51,8 @@ import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const EMPTY_SLOTS: readonly ProviderAccountSlot[] = [];
 const EMPTY_QUOTAS: readonly ProviderQuotaSnapshot[] = [];
+const PICKER_QUOTA_TTL_MS = 6_000;
+const lastPickerQuotaProbeByHost = new Map<string, number>();
 
 const DEFAULT_POLICY: AccountFailoverPolicy = {
   mode: "manual",
@@ -76,7 +78,6 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
   const [open, setOpen] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginSlotId, setLoginSlotId] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const [busySlotId, setBusySlotId] = useState<string | null>(null);
   const [policyBusy, setPolicyBusy] = useState(false);
 
@@ -131,27 +132,30 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
     [t],
   );
 
-  const handleRefresh = useCallback(async () => {
-    if (refreshing || !hostId) return;
-    setRefreshing(true);
-    try {
-      await Promise.all([
-        orbitIpc.refreshQuotas(hostId).catch(() => null),
-        orbitIpc.listAccountSlots(hostId).catch(() => null),
-      ]);
-    } finally {
-      setRefreshing(false);
+  const revalidatePickerData = useCallback(async () => {
+    if (!hostId) return;
+    const tasks: Promise<unknown>[] = [orbitIpc.listAccountSlots(hostId).catch(() => null)];
+    if (shouldRunWithTtl(lastPickerQuotaProbeByHost, hostId, PICKER_QUOTA_TTL_MS)) {
+      tasks.push(orbitIpc.refreshQuotas(hostId).catch(() => null));
     }
-  }, [hostId, refreshing]);
+    await Promise.all(tasks);
+  }, [hostId]);
+
+  useAutoRevalidate({
+    scopeKey: hostId,
+    enabled: open && Boolean(hostId),
+    focusCooldownMs: PICKER_QUOTA_TTL_MS,
+    onRevalidate: revalidatePickerData,
+  });
 
   const handleOpenChange = useCallback(
     (next: boolean) => {
       setOpen(next);
       if (next && hostId) {
-        void orbitIpc.listAccountSlots(hostId).catch(() => null);
+        void revalidatePickerData();
       }
     },
-    [hostId],
+    [hostId, revalidatePickerData],
   );
 
   const handleSelectSlot = useCallback(
@@ -278,14 +282,6 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
                 {t("accounts.signedInCount", { count: signedInCount })}
               </Badge>
             </div>
-            <IconButton
-              size="sm"
-              tooltip={t("usage.refresh")}
-              disabled={refreshing}
-              onClick={() => void handleRefresh()}
-            >
-              <RefreshCw className={cn("size-[13px]", refreshing && "animate-spin")} />
-            </IconButton>
           </div>
 
           <Separator />

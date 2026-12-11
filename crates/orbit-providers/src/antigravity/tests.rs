@@ -14700,6 +14700,7 @@ finally:
             Duration::from_secs(5),
             Duration::from_secs(5),
             Duration::from_secs(10),
+            None,
         ),
         probe_antigravity_quota_with_config(
             &mock_agy,
@@ -14708,6 +14709,7 @@ finally:
             Duration::from_secs(5),
             Duration::from_secs(5),
             Duration::from_secs(10),
+            None,
         ),
         probe_antigravity_quota_with_config(
             &mock_agy,
@@ -14716,6 +14718,7 @@ finally:
             Duration::from_secs(5),
             Duration::from_secs(5),
             Duration::from_secs(10),
+            None,
         ),
         probe_antigravity_models_with_config(
             Some(&mock_agy),
@@ -14778,6 +14781,7 @@ finally:
         Duration::from_secs(5),
         Duration::from_secs(5),
         Duration::from_secs(10),
+        None,
     )
     .await;
     assert_eq!(q_inline.error, None);
@@ -14797,6 +14801,7 @@ finally:
         Duration::from_secs(5),
         Duration::from_secs(5),
         Duration::from_secs(10),
+        None,
     )
     .await;
     assert!(
@@ -14843,6 +14848,7 @@ async fn probe_antigravity_quota_kills_and_reaps_child_on_timeout() {
         Duration::from_millis(1200),
         Duration::from_millis(1200),
         Duration::from_secs(5),
+        None,
     )
     .await;
 
@@ -15035,6 +15041,7 @@ sys.exit(1)
         Duration::from_secs(5),
         Duration::from_secs(5),
         Duration::from_secs(5),
+        None,
     )
     .await;
     assert_eq!(snap.error, None);
@@ -15045,6 +15052,125 @@ sys.exit(1)
     );
     assert!(!snap.windows[1].unknown);
     assert!((snap.windows[1].used_percent - 60.0).abs() < 0.01);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_antigravity_quota_labels_signed_in_email_and_surfaces_exit0_errors() {
+    let root = std::env::temp_dir().join(format!(
+        "orbit_agy_email_label_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let data_dir = root.join("agy_data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir");
+    std::fs::write(
+        data_dir.join("antigravity-oauth-token"),
+        r#"{"auth_method":"google_oauth","id_token_email":"user2@example.com"}"#,
+    )
+    .expect("write oauth token");
+
+    let mode_path = root.join("mode");
+    std::fs::write(&mode_path, "no_tier").expect("write mode");
+    let mock_agy = root.join("mock_agy");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+mode = open({mode_path:?}).read().strip()
+args = sys.argv[1:]
+if args[:2] == ["-p", "/usage"]:
+    if mode == "no_tier":
+        print(json.dumps({{
+            "status": "SUCCESS",
+            "command": {{"data": {{
+                "remaining_credits": 15.0,
+                "groups": [{{"name": "Gemini", "buckets": [{{"name": "5h", "remaining_fraction": 0.9}}]}}]
+            }}}}
+        }}))
+        sys.exit(0)
+    if mode == "with_tier":
+        print(json.dumps({{
+            "status": "SUCCESS",
+            "command": {{"data": {{
+                "tier": "Pro",
+                "remaining_credits": 15.0,
+                "groups": [{{"name": "Gemini", "buckets": [{{"name": "5h", "remaining_fraction": 0.8}}]}}]
+            }}}}
+        }}))
+        sys.exit(0)
+    if mode == "exit0_err":
+        print(json.dumps({{"status": "ERROR", "response": "Not signed in to Antigravity"}}))
+        sys.exit(0)
+    if mode == "http503":
+        print(json.dumps({{"status": "ERROR", "response": "HTTP 503 service unavailable"}}))
+        sys.exit(0)
+sys.exit(1)
+"#,
+        mode_path = mode_path.to_string_lossy()
+    );
+    write_executable_mock_agy_script(&mock_agy, &script);
+    let probe_mutex = tokio::sync::Mutex::new(());
+
+    let q1 = probe_antigravity_quota_with_config(
+        &mock_agy,
+        &probe_mutex,
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Some(&data_dir),
+    )
+    .await;
+    assert_eq!(q1.error, None);
+    assert_eq!(q1.status, Some(orbit_protocol::QuotaProbeStatus::Ready));
+    assert_eq!(q1.account_label.as_deref(), Some("user2@example.com"));
+
+    std::fs::write(&mode_path, "with_tier").expect("write with_tier");
+    let q2 = probe_antigravity_quota_with_config(
+        &mock_agy,
+        &probe_mutex,
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Some(&data_dir),
+    )
+    .await;
+    assert_eq!(q2.error, None);
+    assert_eq!(q2.status, Some(orbit_protocol::QuotaProbeStatus::Ready));
+    assert_eq!(q2.account_label.as_deref(), Some("user2@example.com (Pro)"));
+
+    std::fs::write(&mode_path, "exit0_err").expect("write exit0_err");
+    let q3 = probe_antigravity_quota_with_config(
+        &mock_agy,
+        &probe_mutex,
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Some(&data_dir),
+    )
+    .await;
+    assert_eq!(q3.error.as_deref(), Some("Not signed in to Antigravity"));
+    assert_eq!(
+        q3.status,
+        Some(orbit_protocol::QuotaProbeStatus::Unauthenticated)
+    );
+
+    std::fs::write(&mode_path, "http503").expect("write http503");
+    let q4 = probe_antigravity_quota_with_config(
+        &mock_agy,
+        &probe_mutex,
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Some(&data_dir),
+    )
+    .await;
+    assert_eq!(q4.error.as_deref(), Some("HTTP 503 service unavailable"));
+    assert_eq!(q4.status, Some(orbit_protocol::QuotaProbeStatus::Error));
+
     let _ = std::fs::remove_dir_all(&root);
 }
 

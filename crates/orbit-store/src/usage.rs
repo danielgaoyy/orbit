@@ -20,6 +20,7 @@ pub const QUOTA_SAMPLES_RETENTION_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
 pub struct QuotaSampleRecord {
     pub provider: String,
     pub account_slot_id: Option<String>,
+    pub account_fingerprint: Option<String>,
     pub window_label: String,
     pub used_percent: f64,
     pub resets_at_ms: Option<i64>,
@@ -66,13 +67,14 @@ pub(crate) fn migrate_usage_schema(conn: &Connection) -> Result<(), StoreError> 
             ON usage_ledger(provider, model);
 
         CREATE TABLE IF NOT EXISTS quota_samples (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
-            provider        TEXT NOT NULL,
-            account_slot_id TEXT,
-            window_label    TEXT NOT NULL,
-            used_percent    REAL NOT NULL,
-            resets_at_ms    INTEGER,
-            sampled_at_ms   INTEGER NOT NULL
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider            TEXT NOT NULL,
+            account_slot_id     TEXT,
+            account_fingerprint TEXT,
+            window_label        TEXT NOT NULL,
+            used_percent        REAL NOT NULL,
+            resets_at_ms        INTEGER,
+            sampled_at_ms       INTEGER NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_quota_samples_series
@@ -91,6 +93,7 @@ pub(crate) fn migrate_usage_schema(conn: &Connection) -> Result<(), StoreError> 
     )?;
     ensure_column_exists(conn, "usage_ledger", "account_slot_id", "TEXT")?;
     ensure_column_exists(conn, "quota_samples", "account_slot_id", "TEXT")?;
+    ensure_column_exists(conn, "quota_samples", "account_fingerprint", "TEXT")?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_quota_samples_slot_series
             ON quota_samples(provider, account_slot_id, window_label, sampled_at_ms DESC);",
@@ -148,10 +151,11 @@ fn map_quota_sample_row(row: &Row<'_>) -> rusqlite::Result<QuotaSampleRecord> {
     Ok(QuotaSampleRecord {
         provider: row.get(0)?,
         account_slot_id: row.get(1)?,
-        window_label: row.get(2)?,
-        used_percent: row.get(3)?,
-        resets_at_ms: row.get(4)?,
-        sampled_at_ms: row.get(5)?,
+        account_fingerprint: row.get(2)?,
+        window_label: row.get(3)?,
+        used_percent: row.get(4)?,
+        resets_at_ms: row.get(5)?,
+        sampled_at_ms: row.get(6)?,
     })
 }
 
@@ -279,11 +283,12 @@ impl OrbitStore {
             max_ts = max_ts.max(sample.sampled_at_ms);
             tx.execute(
                 "INSERT INTO quota_samples (
-                    provider, account_slot_id, window_label, used_percent, resets_at_ms, sampled_at_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    provider, account_slot_id, account_fingerprint, window_label, used_percent, resets_at_ms, sampled_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     sample.provider,
                     sample.account_slot_id,
+                    sample.account_fingerprint,
                     sample.window_label,
                     sample.used_percent.clamp(0.0, 100.0),
                     sample.resets_at_ms,
@@ -309,13 +314,24 @@ impl OrbitStore {
     ) -> Result<Vec<QuotaSampleRecord>, StoreError> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT provider, account_slot_id, window_label, used_percent, resets_at_ms, sampled_at_ms
+            "SELECT provider, account_slot_id, account_fingerprint, window_label, used_percent, resets_at_ms, sampled_at_ms
              FROM quota_samples
              WHERE sampled_at_ms >= ?1
              ORDER BY sampled_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![since_ms], map_quota_sample_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Delete default-slot (`account_slot_id IS NULL`) quota samples for `provider` while
+    /// preserving any explicitly configured multi-account slot series.
+    pub fn clear_default_slot_quota_samples(&self, provider: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let deleted = conn.execute(
+            "DELETE FROM quota_samples WHERE provider = ?1 AND account_slot_id IS NULL",
+            params![provider],
+        )?;
+        Ok(deleted)
     }
 
     /// Persist latest single-call provider context telemetry for `agent_id` so context occupancy
@@ -459,6 +475,7 @@ mod tests {
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
                     account_slot_id: Some("slot_1".into()),
+                    account_fingerprint: Some("fp_slot_1".into()),
                     window_label: "5h window".into(),
                     used_percent: 10.0,
                     resets_at_ms: Some(stale_ms + 3_600_000),
@@ -467,6 +484,7 @@ mod tests {
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
                     account_slot_id: Some("slot_2".into()),
+                    account_fingerprint: Some("fp_slot_2".into()),
                     window_label: "5h window".into(),
                     used_percent: 32.5,
                     resets_at_ms: Some(now_ms + 3 * 3_600_000),
@@ -475,6 +493,7 @@ mod tests {
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
                     account_slot_id: Some("slot_2".into()),
+                    account_fingerprint: Some("fp_slot_2".into()),
                     window_label: "5h window".into(),
                     used_percent: 45.0,
                     resets_at_ms: Some(now_ms + 3 * 3_600_000),
@@ -488,7 +507,45 @@ mod tests {
             .expect("list quota samples");
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].used_percent, 32.5);
+        assert_eq!(samples[0].account_fingerprint.as_deref(), Some("fp_slot_2"));
         assert_eq!(samples[1].used_percent, 45.0);
+    }
+
+    #[test]
+    fn clear_default_slot_quota_samples_preserves_named_slots() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now_ms: i64 = 1_760_000_000_000;
+        store
+            .record_quota_samples(&[
+                QuotaSampleRecord {
+                    provider: "antigravity".into(),
+                    account_slot_id: None,
+                    account_fingerprint: Some("fp_old".into()),
+                    window_label: "5h".into(),
+                    used_percent: 80.0,
+                    resets_at_ms: Some(now_ms + 3_600_000),
+                    sampled_at_ms: now_ms - 60_000,
+                },
+                QuotaSampleRecord {
+                    provider: "antigravity".into(),
+                    account_slot_id: Some("slot_1".into()),
+                    account_fingerprint: Some("fp_slot".into()),
+                    window_label: "5h".into(),
+                    used_percent: 25.0,
+                    resets_at_ms: Some(now_ms + 3_600_000),
+                    sampled_at_ms: now_ms,
+                },
+            ])
+            .expect("seed samples");
+
+        let removed = store
+            .clear_default_slot_quota_samples("antigravity")
+            .expect("clear default slot");
+        assert_eq!(removed, 1);
+
+        let remaining = store.list_recent_quota_samples(0).expect("list remaining");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].account_slot_id.as_deref(), Some("slot_1"));
     }
 
     #[test]

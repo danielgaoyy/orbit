@@ -753,18 +753,9 @@ async fn handle_wire_rpc_fleet_inner(
         WireMessage::RefreshQuotas { request_id } => {
             let rt = Arc::clone(runtime);
             ctx.spawn_wire(async move {
-                let (snapshots, freshly_probed) =
-                    rt.refresh_provider_quotas_with_spares(true).await;
-                if freshly_probed {
-                    let samples = crate::usage::quota_snapshots_to_samples(&snapshots);
-                    if !samples.is_empty() {
-                        let store = Arc::clone(&rt.store);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            store.record_quota_samples(&samples)
-                        })
-                        .await;
-                    }
-                }
+                let (snapshots, _) = rt
+                    .refresh_and_record_provider_quotas(true, Some(session_id))
+                    .await;
                 WireMessage::QuotaReport {
                     request_id: Some(request_id),
                     snapshots,

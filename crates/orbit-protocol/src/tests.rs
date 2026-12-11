@@ -3397,6 +3397,54 @@ fn wire_message_response_request_id_categorizes_responses_requests_and_streams()
         .response_request_id(),
         Some(req_id)
     );
+    let legacy_unauth: ProviderQuotaSnapshot = serde_json::from_str(
+        r#"{
+            "provider": "claude_code",
+            "account_label": null,
+            "windows": [],
+            "credits_remaining": null,
+            "error": "Claude OAuth credentials not found",
+            "updated_at": "2026-12-11T00:00:00Z"
+        }"#,
+    )
+    .expect("deserialize legacy quota snapshot");
+    assert_eq!(legacy_unauth.status, None);
+    assert_eq!(
+        legacy_unauth.effective_status(),
+        QuotaProbeStatus::Unauthenticated
+    );
+    let legacy_json = serde_json::to_string(&legacy_unauth).expect("serialize legacy");
+    assert!(!legacy_json.contains("\"status\""));
+
+    let legacy_api_key: ProviderQuotaSnapshot = serde_json::from_str(
+        r#"{
+            "provider": "codex",
+            "account_label": null,
+            "windows": [],
+            "credits_remaining": null,
+            "error": "Codex using API key (no subscription quota)",
+            "updated_at": "2026-12-11T00:00:00Z"
+        }"#,
+    )
+    .expect("deserialize legacy api key");
+    assert_eq!(
+        legacy_api_key.effective_status(),
+        QuotaProbeStatus::UnsupportedAuth
+    );
+
+    let explicit = ProviderQuotaSnapshot {
+        provider: ProviderKind::Antigravity,
+        status: Some(QuotaProbeStatus::Error),
+        account_slot_id: None,
+        account_label: Some("user@example.com".into()),
+        windows: Vec::new(),
+        credits_remaining: None,
+        error: Some("HTTP 429 rate limited".into()),
+        updated_at: chrono::Utc::now(),
+    };
+    let explicit_json = serde_json::to_string(&explicit).expect("serialize explicit");
+    assert!(explicit_json.contains(r#""status":"error""#));
+    assert_eq!(explicit.effective_status(), QuotaProbeStatus::Error);
 
     // SideQuestion streaming: intermediate events/deltas return None; terminal Done returns Some
     assert_eq!(

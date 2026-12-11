@@ -8,7 +8,6 @@ import {
   FolderPlus,
   Loader2,
   Pencil,
-  RefreshCw,
   Search,
   Trash2,
   X,
@@ -21,6 +20,7 @@ import {
 } from "@/components/side-panel/side-panel-primitives";
 import { resolveSemanticFileIcon } from "@/components/composer/mention-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { useI18n } from "@/lib/i18n";
 import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit-store";
@@ -202,11 +202,19 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
 
   useEffect(() => {
     if (hostId && cwd && cwd !== "~") {
-      void orbitActions.ensureWorkspaceFiles(hostId, cwd);
+      void orbitActions.ensureWorkspaceFiles(hostId, cwd, false, 10_000);
     }
   }, [hostId, cwd]);
 
   const canMutate = Boolean(hostId && cwd && cwd !== "~");
+
+  useAutoRevalidate({
+    scopeKey: `${hostId ?? ""}::${cwd ?? ""}`,
+    enabled: canMutate,
+    focusCooldownMs: 8_000,
+    shouldSkip: () => Boolean(createMode || renamingPath || confirmDeleteTarget),
+    onRevalidate: () => orbitActions.ensureWorkspaceFiles(hostId!, cwd!, true),
+  });
 
   const confirmDeleteHasUnsavedEdits = useOrbitSelector((s) => {
     if (!confirmDeleteTarget) return false;
@@ -677,15 +685,6 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
               <FolderPlus className="size-[13.5px]" />
             </SidePanelIconBtn>
           </>
-        )}
-        {hostId && cwd && (
-          <SidePanelIconBtn
-            title="Refresh file index"
-            aria-label="Refresh file index"
-            onClick={() => void orbitActions.ensureWorkspaceFiles(hostId, cwd, true)}
-          >
-            <RefreshCw className="size-[13px]" />
-          </SidePanelIconBtn>
         )}
       </SidePanelHeader>
 

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Mic, RefreshCw } from "lucide-react";
+import { Mic } from "lucide-react";
 import {
   SettingCard,
   SettingErrorBanner,
@@ -14,6 +14,7 @@ import {
 } from "@/components/settings/settings-primitives";
 import { Button } from "@/components/ui/button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
 import { type SystemAudioInputDevice, type VoiceConfig, type VoiceConfigState, orbitIpc, parseVoiceRpcError } from "@/lib/orbit-ipc";
 import {
@@ -94,19 +95,20 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
   useEffect(() => {
     void refreshMicrophones();
     const onRefresh = () => void refreshMicrophones();
-    const onVisible = () => { if (document.visibilityState === "visible") void refreshMicrophones(); };
     const mediaDevices = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
     mediaDevices?.addEventListener?.("devicechange", onRefresh);
-    window.addEventListener("focus", onRefresh);
-    document.addEventListener("visibilitychange", onVisible);
-    const pollId = window.setInterval(onVisible, MIC_POLL_INTERVAL_MS);
     return () => {
       mediaDevices?.removeEventListener?.("devicechange", onRefresh);
-      window.removeEventListener("focus", onRefresh);
-      document.removeEventListener("visibilitychange", onVisible);
-      window.clearInterval(pollId);
     };
   }, [refreshMicrophones]);
+
+  useAutoRevalidate({
+    scopeKey: "voice-mics",
+    enabled: true,
+    focusCooldownMs: 2_000,
+    pollIntervalMs: MIC_POLL_INTERVAL_MS,
+    onRevalidate: () => refreshMicrophones(),
+  });
 
   const patchConfig = useCallback((patch: Partial<VoiceConfig>) => {
     const prevConfig = latestConfigRef.current;
@@ -200,16 +202,14 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
       <SettingPageHeader
         title={t("voice.title")}
         description={t("voice.subtitle")}
-        action={
-          <Button variant="outline" size="sm" disabled={loading || !isOnline} onClick={() => { void refreshMicrophones(); void loadConfig(); }}>
-            <RefreshCw data-icon="inline-start" className={loading ? "animate-spin" : undefined} />
-            {t("common.refresh")}
-          </Button>
-        }
       />
 
       {!isOnline && <p className="text-ink-muted text-[13px]">{t("voice.offline")}</p>}
-      <SettingErrorBanner message={isOnline ? error : null} className="rounded-[10px] px-3.5 py-2.5" />
+      <SettingErrorBanner
+        message={isOnline ? error : null}
+        onRetry={() => { void refreshMicrophones(); void loadConfig(); }}
+        className="rounded-[10px] px-3.5 py-2.5"
+      />
 
       <SettingGroup title={t("voice.sectionControl")}>
         <SettingCard>

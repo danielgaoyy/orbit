@@ -426,6 +426,7 @@ function ManagedSkills({
       enabled: online,
       initialData: storeSkills,
       resetOnScopeChange: false,
+      shouldSkip: () => activeDrawer !== "none" || detailOpen || Boolean(selectedSkillId),
       fetcher: () => orbitIpc.listManagedSkills(hostId, activeCwd),
       onSuccess: () => { hasLoadedScopedRef.current = true; toggleMutation.reset(); },
       onError: (err) => orbitActions.showToast(String(err)),
@@ -651,9 +652,6 @@ function ManagedSkills({
           action={
             <HostResourceActions
               online={online}
-              loading={loading}
-              refreshStyle="ghost-icon"
-              onRefresh={() => void refreshSkills()}
               addLabel={t("managedSkills.create")}
               addSettingId="managedSkills.create"
               onAdd={() => setActiveDrawer("create")}

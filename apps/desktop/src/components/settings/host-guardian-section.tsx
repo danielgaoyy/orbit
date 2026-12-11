@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { RefreshCw, ShieldCheck } from "lucide-react";
+import { ShieldCheck } from "lucide-react";
 import {
   HostSectionGuard,
   SettingCard,
@@ -20,9 +20,8 @@ import { PermissionRulesPanel } from "@/components/settings/permission-rules-pan
 import { createHostPermissionRulesSelector } from "@/components/settings/permission-rules-model";
 import { HostAuditChainSection, HostSandboxSection } from "@/components/settings/host-security-ops-panels";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { OrbitSpinner } from "@/components/ui/orbit-spinner";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import type {
   GuardianAuditEntry,
@@ -85,42 +84,12 @@ function PatternListEditor({
 
 export const HostGuardianSection = memo(function HostGuardianSection({ hostId }: { hostId: string | null }) {
   const { t } = useI18n();
-  const isOnline = useHostIsOnline(hostId);
-  const [refreshing, setRefreshing] = useState(false);
-  const loadingGuardian = useOrbitSelector((s) => {
-    if (!hostId) return false;
-    const status = s.guardianByHost[hostId]?.status;
-    return !status || status === "idle" || status === "loading";
-  });
-  const isRefreshing = refreshing || (isOnline && loadingGuardian);
 
   return (
     <div className="flex flex-col gap-6">
       <SettingSectionHeader
         title={t("settings.nav4Safety")}
         description={t("settings.agentSafetyDesc")}
-        action={
-          hostId && isOnline ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={isRefreshing}
-              onClick={async () => {
-                setRefreshing(true);
-                try {
-                  await Promise.all([orbitActions.loadGuardianConfig(hostId), orbitActions.loadPermissionRules(hostId)]);
-                } finally {
-                  setRefreshing(false);
-                }
-              }}
-              className="text-[13px]"
-            >
-              {isRefreshing ? <OrbitSpinner size={13} /> : <RefreshCw className="size-[13px]" />}
-              <span>{t("guardian.refresh")}</span>
-            </Button>
-          ) : undefined
-        }
       />
       {hostId ? (
         <GuardianPolicies key={hostId} hostId={hostId} />
@@ -144,6 +113,14 @@ const GuardianPolicies = memo(function GuardianPolicies({ hostId }: { hostId: st
       void orbitActions.loadPermissionRules(hostId);
     }
   }, [isOnline, hostId]);
+
+  useAutoRevalidate({
+    scopeKey: hostId,
+    enabled: isOnline,
+    focusCooldownMs: 15_000,
+    onRevalidate: () =>
+      Promise.all([orbitActions.loadGuardianConfig(hostId), orbitActions.loadPermissionRules(hostId)]),
+  });
 
   const config = entry?.config ?? null;
   const audits = entry?.recentAudits ?? EMPTY_AUDITS;
@@ -213,13 +190,25 @@ const GuardianPolicies = memo(function GuardianPolicies({ hostId }: { hostId: st
             offlineMessage={t("guardian.offline")}
             loading={isLoading}
             loadingLabel={t("guardian.loading")}
-            empty={!config}
-            emptyMessage={entry?.error || t("guardian.loadError")}
+            error={!config ? entry?.error : null}
+            onRetry={() => {
+              void orbitActions.loadGuardianConfig(hostId);
+              void orbitActions.loadPermissionRules(hostId);
+            }}
+            empty={!config && !entry?.error}
+            emptyMessage={t("guardian.loadError")}
             fallback
           >
             {config && (
               <>
-                <SettingErrorBanner message={entry?.error} className="rounded-[10px] px-4" />
+                <SettingErrorBanner
+                  message={entry?.error}
+                  onRetry={() => {
+                    void orbitActions.loadGuardianConfig(hostId);
+                    void orbitActions.loadPermissionRules(hostId);
+                  }}
+                  className="rounded-[10px] px-4"
+                />
                 <SettingCard>
                   <SettingToggleRow
                     settingId="guardian.enableTitle"

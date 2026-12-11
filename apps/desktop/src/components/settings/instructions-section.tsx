@@ -10,9 +10,10 @@ import {
   useRef,
   useState,
 } from "react";
-import { AlertTriangle, Check, Copy, ExternalLink, FileCode2, Link2, Loader2, Plus, RefreshCw, RotateCcw, Save } from "lucide-react";
+import { AlertTriangle, Check, Copy, ExternalLink, FileCode2, Link2, Loader2, Plus, RotateCcw, Save } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useCopyFeedback } from "@/components/settings/settings-primitives";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ShortcutKbd } from "@/components/ui/kbd";
@@ -157,6 +158,14 @@ export const InstructionsSection = memo(function InstructionsSection({
 
   const dirty = draftContent !== loadedContent || (!loadedExists && draftContent.length > 0);
   const workspaceKey = JSON.stringify([activeHostId, activeCwd]);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const selectedPathRef = useRef(selectedPath);
+  selectedPathRef.current = selectedPath;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const loadedMetaRef = useRef({ exists: loadedExists, etag: loadedEtag, content: loadedContent });
+  loadedMetaRef.current = { exists: loadedExists, etag: loadedEtag, content: loadedContent };
 
   useLayoutEffect(() => {
     if (!fileReady || !selectedPath) return;
@@ -187,60 +196,98 @@ export const InstructionsSection = memo(function InstructionsSection({
 
   const loadFile = useCallback(async (
     hostId: string, cwd: string, entry: InstructionFileEntry,
-    opts?: { prefillTemplate?: boolean; restore?: InstructionDraft },
+    opts?: { prefillTemplate?: boolean; restore?: InstructionDraft; silent?: boolean },
   ) => {
     const seq = ++readSeqRef.current;
-    setSelectedPath(entry.path);
-    setSaving(false); setJustSaved(false); setFileLoading(true);
-    resetFileState();
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      setSelectedPath(entry.path);
+      setSaving(false); setJustSaved(false); setFileLoading(true);
+      resetFileState();
+    }
     try {
       const res = await orbitIpc.readInstructionFile(hostId, cwd, entry.path);
       if (readSeqRef.current !== seq) return;
       const rawContent = res.content ?? "";
       const normalized = rawContent.replace(/\r\n/g, "\n");
+      const nextEtag = res.etag ?? null;
+      const nextExists = Boolean(res.exists);
+      if (silent) {
+        if (dirtyRef.current) return;
+        const cur = loadedMetaRef.current;
+        if (cur.exists === nextExists && cur.etag === nextEtag && cur.content === normalized) {
+          return;
+        }
+      }
       setLoadedLineEnding(rawContent.includes("\r\n") ? "crlf" : "lf");
-      setLoadedExists(Boolean(res.exists));
-      setLoadedEtag(res.etag ?? null);
+      setLoadedExists(nextExists);
+      setLoadedEtag(nextEtag);
       setLoadedContent(normalized);
       setFileReady(true);
       if (opts?.restore) {
         const prev = opts.restore;
         setDraftContent(prev.text);
-        setEtagConflict(prev.text !== normalized && (prev.etag !== (res.etag ?? null) || prev.exists !== res.exists || prev.original !== normalized));
+        setEtagConflict(prev.text !== normalized && (prev.etag !== nextEtag || prev.exists !== res.exists || prev.original !== normalized));
       } else {
         setDraftContent(!res.exists && opts?.prefillTemplate ? starterTemplateForFilename(entry.filename) : normalized);
       }
     } catch (err) {
-      if (readSeqRef.current === seq) setSaveError(String(err));
+      if (readSeqRef.current === seq && !silent) setSaveError(String(err));
     } finally {
-      if (readSeqRef.current === seq) setFileLoading(false);
+      if (readSeqRef.current === seq && !silent) setFileLoading(false);
     }
   }, [resetFileState]);
 
-  const loadHierarchy = useCallback(async (hostId: string, cwd: string, preferredPath?: string | null) => {
+  const loadHierarchy = useCallback(async (
+    hostId: string,
+    cwd: string,
+    preferredPath?: string | null,
+    opts?: { silent?: boolean },
+  ) => {
     const seq = ++listSeqRef.current;
-    setListLoading(true); setListError(null);
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      setListLoading(true);
+      setListError(null);
+    }
     try {
       const snap = normalizeSnapshot(await orbitIpc.listInstructionFiles(hostId, cwd));
       if (listSeqRef.current !== seq) return;
       setSnapshot(snap);
+      setListError(null);
       const cached = draftsByWorkspace.get(workspaceKey);
       const nextPath = preferredPath ?? cached?.path;
       const nextSelection = (nextPath && snap.files.find((f) => f.path === nextPath)) || snap.files.find((f) => f.exists) || snap.files[0] || null;
       if (nextSelection) {
-        void loadFile(hostId, cwd, nextSelection, { restore: cached?.path === nextSelection.path ? cached : undefined });
+        const preserveSilent = silent && nextSelection.path === selectedPathRef.current;
+        void loadFile(hostId, cwd, nextSelection, {
+          restore: cached?.path === nextSelection.path ? cached : undefined,
+          silent: preserveSilent,
+        });
       } else {
         readSeqRef.current += 1;
         setSelectedPath(null); setFileLoading(false); resetFileState();
       }
     } catch (err) {
       if (listSeqRef.current !== seq) return;
+      if (silent && snapshotRef.current) return;
       readSeqRef.current += 1;
       setSnapshot(null); setSelectedPath(null); setFileLoading(false); setListError(String(err));
     } finally {
-      if (listSeqRef.current === seq) setListLoading(false);
+      if (listSeqRef.current === seq && !silent) setListLoading(false);
     }
   }, [loadFile, resetFileState, workspaceKey]);
+
+  useAutoRevalidate({
+    scopeKey: workspaceKey,
+    enabled: Boolean(activeHostId && activeCwd),
+    focusCooldownMs: 10_000,
+    shouldSkip: () => dirty || saving || discardDialogOpen,
+    onRevalidate: () => {
+      if (!activeHostId || !activeCwd) return;
+      return loadHierarchy(activeHostId, activeCwd, selectedPathRef.current, { silent: true });
+    },
+  });
 
   useEffect(() => {
     if (!activeHostId || !activeCwd) {
@@ -342,13 +389,6 @@ export const InstructionsSection = memo(function InstructionsSection({
             {copiedMerged ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
             <span className="@max-[640px]:hidden">{t(copiedMerged ? "common.copied" : "context.copyMerged")}</span>
           </Button>
-          <Button
-            variant="ghost" size="icon" aria-label={t("common.refresh")}
-            disabled={!activeHostId || !activeCwd || listLoading}
-            onClick={() => { if (activeHostId && activeCwd) runWithDiscardGuard(() => void loadHierarchy(activeHostId, activeCwd, selectedPath)); }}
-          >
-            <RefreshCw className={cn("size-[15px]", listLoading && "animate-spin")} />
-          </Button>
         </div>,
         headerActions,
       )}
@@ -360,9 +400,19 @@ export const InstructionsSection = memo(function InstructionsSection({
           <p className="max-w-[320px] text-[13px]">{t("context.noProjectHint")}</p>
         </div>
       ) : listError ? (
-        <div className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex items-start gap-2 rounded-xl border px-4 py-3 text-[13px]">
-          <AlertTriangle className="mt-1 size-4 shrink-0" />
-          <div className="min-w-0 flex-1 break-words">{listError}</div>
+        <div className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-[13px]">
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle className="mt-1 size-4 shrink-0" />
+            <div className="min-w-0 flex-1 break-words">{listError}</div>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => void loadHierarchy(activeHostId, activeCwd, selectedPath)}
+          >
+            {t("common.retry")}
+          </Button>
         </div>
       ) : (
         <div className="border-border-subtle bg-surface-base flex min-h-0 flex-1 overflow-hidden rounded-xl border">

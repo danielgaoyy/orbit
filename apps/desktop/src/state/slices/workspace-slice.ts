@@ -395,23 +395,38 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
 
     markOpenFilesStaleForWorkspace(hostId: string, cwd: string): void {
       const prefix = `${hostId}::${cwd}::`;
-      const matchingKeys = Object.keys(getState().fileViewCache).filter((k) => k.startsWith(prefix));
+      const snap = getState();
+      const matchingKeys = Object.keys(snap.fileViewCache).filter((k) => k.startsWith(prefix));
       if (matchingKeys.length === 0) return;
 
-      const activeTab = getState().sidePanelTabs.find((t) => t.id === getState().activeSidePanelTabId);
-      const activeFileKey =
-        getState().sidePanelOpen &&
-        activeTab?.kind === "file" &&
-        activeTab.hostId &&
-        activeTab.cwd &&
-        activeTab.filePath
-          ? `${activeTab.hostId}::${activeTab.cwd}::${activeTab.filePath}`
-          : null;
+      const visibleFileTabs: Array<{ hostId: string; cwd: string; filePath: string; key: string }> = [];
+      if (snap.sidePanelOpen) {
+        const candidateIds = new Set<string>();
+        if (snap.activeSidePanelTabId) candidateIds.add(snap.activeSidePanelTabId);
+        if (snap.sidePanelSplit?.secondaryTabId) candidateIds.add(snap.sidePanelSplit.secondaryTabId);
+        for (const tab of snap.sidePanelTabs) {
+          if (
+            candidateIds.has(tab.id) &&
+            tab.kind === "file" &&
+            tab.hostId &&
+            tab.cwd &&
+            tab.filePath
+          ) {
+            visibleFileTabs.push({
+              hostId: tab.hostId,
+              cwd: tab.cwd,
+              filePath: tab.filePath,
+              key: `${tab.hostId}::${tab.cwd}::${tab.filePath}`,
+            });
+          }
+        }
+      }
+      const visibleFileKeys = new Set(visibleFileTabs.map((t) => t.key));
 
       setState((s) => {
         const nextCache = { ...s.fileViewCache };
         for (const k of matchingKeys) {
-          if (k !== activeFileKey && !s.fileEditorDrafts[k]?.dirty) {
+          if (!visibleFileKeys.has(k) && !s.fileEditorDrafts[k]?.dirty) {
             bumpFileLoadSeq(k);
             inFlightFileReads.delete(k);
             const cur = nextCache[k];
@@ -426,17 +441,15 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         return { ...s, fileViewCache: nextCache };
       });
 
-      if (
-        activeFileKey &&
-        activeTab?.kind === "file" &&
-        activeTab.hostId &&
-        activeTab.cwd &&
-        activeTab.filePath &&
-        activeFileKey.startsWith(prefix) &&
-        getState().fileViewCache[activeFileKey]?.status !== "error" &&
-        !getState().fileEditorDrafts[activeFileKey]?.dirty
-      ) {
-        void ctx.actions.loadWorkspaceFile(activeTab.hostId, activeTab.cwd, activeTab.filePath, true);
+      const latest = getState();
+      for (const tab of visibleFileTabs) {
+        if (
+          tab.key.startsWith(prefix) &&
+          latest.fileViewCache[tab.key]?.status !== "error" &&
+          !latest.fileEditorDrafts[tab.key]?.dirty
+        ) {
+          void ctx.actions.revalidateWorkspaceFileSilent(tab.hostId, tab.cwd, tab.filePath);
+        }
       }
     },
 
@@ -1096,6 +1109,32 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
             [cKey]: { status: "error", error: String(err) },
           },
         }));
+      }
+    },
+
+
+    async revalidateWorkspaceFileSilent(
+      hostId: string,
+      cwd: string,
+      path: string,
+    ): Promise<void> {
+      if (!hostId || !path) return;
+      const cKey = fileCacheKey(hostId, cwd, path);
+      if (getState().fileEditorDrafts[cKey]?.dirty || inFlightFileReads.has(cKey)) {
+        return;
+      }
+      const baseSeq = fileLoadSeqByKey.get(cKey) ?? 0;
+      try {
+        const data = await startOrJoinFileRead(cKey, hostId, cwd, path, true);
+        if ((fileLoadSeqByKey.get(cKey) ?? 0) !== baseSeq) {
+          return;
+        }
+        if (getState().fileEditorDrafts[cKey]?.dirty) {
+          return;
+        }
+        setState((s) => commitReadyFileView(s, cKey, data));
+      } catch {
+        // Silent SWR preserves existing cached content when a background check fails
       }
     },
 

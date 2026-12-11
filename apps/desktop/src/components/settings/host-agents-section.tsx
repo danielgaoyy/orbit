@@ -1,5 +1,5 @@
-import { memo, useCallback, useMemo, useRef, useState } from "react";
-import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { HostAcpSection } from "./host-acp-section";
 import { HostPersonalRouterSection } from "./host-personal-router-section";
 import {
@@ -34,6 +34,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ModelEffortPillPicker } from "@/components/ui/model-effort-pill-picker";
 import { ProviderIcon } from "@/components/ui/provider-icons";
+import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
 import {
   PROVIDER_LIST,
@@ -54,6 +55,8 @@ import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const EMPTY_PROVIDERS: readonly ProviderKind[] = [];
 const EMPTY_PROFILES: readonly AgentProfile[] = [];
+const MODEL_PROBE_TTL_MS = 5 * 60_000;
+const lastModelProbeByHost = new Map<string, number>();
 const EMPTY_CATALOGS: readonly ProviderModelCatalog[] = [];
 const PROVIDER_OPTIONS = PROVIDER_LIST.map((p) => ({ value: p.id, label: p.label }));
 
@@ -206,12 +209,28 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
   const profiles = useOrbitSelector((s) => s.hostDetails[hostId]?.profiles ?? EMPTY_PROFILES);
   const providerCatalogs = useOrbitSelector((s) => s.hostDetails[hostId]?.provider_catalogs);
   const [showAll, setShowAll] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
   const [pendingConfig, setPendingConfig] = useState<OrchestrationConfig | null>(null);
   const updateSeqRef = useRef(0);
   const [editor, setEditor] = useState<AgentProfile | "new" | null>(null);
   const [deleting, setDeleting] = useState<AgentProfile | null>(null);
   const [routingBusy, setRoutingBusy] = useState(false);
+
+  const maybeProbeModels = useCallback(() => {
+    if (shouldRunWithTtl(lastModelProbeByHost, hostId, MODEL_PROBE_TTL_MS)) {
+      void orbitIpc.refreshProviderModels(hostId, true);
+    }
+  }, [hostId]);
+
+  useEffect(() => {
+    maybeProbeModels();
+  }, [maybeProbeModels]);
+
+  useAutoRevalidate({
+    scopeKey: hostId,
+    enabled: true,
+    focusCooldownMs: 60_000,
+    onRevalidate: maybeProbeModels,
+  });
 
   const { data: routingSnap, setData: setRoutingSnap } = useHostScopedResource<TaskRoutingPolicySnapshotView | null>({
     scopeKey: hostId,
@@ -229,13 +248,6 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
 
   const installed = useMemo(() => PROVIDER_LIST.filter((p) => available.includes(p.id)), [available]);
   const effectiveConfig = pendingConfig ?? config;
-
-  async function refresh() {
-    setRefreshing(true);
-    try { await orbitIpc.refreshProviderModels(hostId, true); }
-    catch (err) { orbitActions.showToast(String(err)); }
-    finally { setRefreshing(false); }
-  }
 
   async function update(patch: Partial<OrchestrationConfig>) {
     if (!effectiveConfig) return;
@@ -261,12 +273,6 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
       <SettingGroup
         title={t("settings.agentInstalledClis")}
         settingId="settings.agentInstalledClis"
-        action={
-          <Button size="sm" variant="outline" disabled={refreshing} onClick={() => void refresh()}>
-            <RefreshCw className={cn(refreshing && "animate-spin")} />
-            {t("settings.agentRefreshModels")}
-          </Button>
-        }
       >
         <SettingCard>
           {(showAll || !installed.length ? PROVIDER_LIST : installed).map((provider) => {

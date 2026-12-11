@@ -41,6 +41,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ContextBanner } from "@/components/ui/context-banner";
 import { IconButton } from "@/components/ui/icon-button";
+import { InlineRenameInput } from "@/components/ui/inline-rename-input";
 import { Input } from "@/components/ui/input";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { SimpleTooltip } from "@/components/ui/overlays";
@@ -1019,7 +1020,8 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
                       aria-selected={isSelected}
                       onMouseEnter={() => setFocusedIdx(idx)}
                       className={cn(
-                        "group/dirrow relative flex min-h-[44px] items-center gap-2 rounded-[8px] px-2 py-1.5 transition-colors",
+                        "group/dirrow relative flex min-h-[44px] items-center rounded-[8px] px-2 py-1.5 transition-colors",
+                        isEditingTitle ? "gap-[2px]" : "gap-2",
                         member.signal === "awaiting_permission"
                           ? "bg-signal-warning-bg/65 hover:bg-signal-warning-bg"
                           : isSelected
@@ -1039,7 +1041,7 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
 
                       {isEditingTitle ? (
                         <div className="flex min-w-0 flex-1 items-center gap-1">
-                          <input
+                          <InlineRenameInput
                             ref={renameInputRef}
                             value={titleDraft}
                             onChange={(e) => setTitleDraft(e.target.value)}
@@ -1056,7 +1058,12 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
                                 setEditingTitleId(null);
                               }
                             }}
-                            className="bg-surface-base text-ink-primary ring-border-strong h-[24px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[13px] ring-1 outline-none"
+                            size="row"
+                            surface="base"
+                            className={cn(
+                              "h-[24px] leading-[22px]",
+                              isSelected || member.isUnread ? "font-medium" : "font-normal",
+                            )}
                           />
                           {member.isCustomTitle && (
                             <SimpleTooltip label={t("nav.resetAutoTitle")}>
@@ -1080,7 +1087,7 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
                       ) : isEditingHandle ? (
                         <div className="flex min-w-0 flex-1 items-center gap-1">
                           <span className="text-ink-faint text-[12px]">@</span>
-                          <input
+                          <InlineRenameInput
                             ref={handleInputRef}
                             value={handleDraft}
                             onChange={(e) => setHandleDraft(e.target.value)}
@@ -1098,7 +1105,9 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
                                 setEditingHandleId(null);
                               }
                             }}
-                            className="bg-surface-base text-ink-primary ring-border-strong h-[24px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[13px] ring-1 outline-none"
+                            size="row"
+                            surface="base"
+                            className="h-[24px] leading-[22px]"
                           />
                         </div>
                       ) : (

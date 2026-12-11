@@ -22,6 +22,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { t, type MessageKey } from "@/lib/i18n";
 import type { PathScopedRule, RuleScope, RuleTriggerMode, UpsertPathRuleParams } from "@/lib/orbit-ipc";
 import { cn, estimateTokensApprox } from "@/lib/utils";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const WARN_TOKEN_BUDGET = 8_000;
@@ -330,6 +331,14 @@ export const HostRulesSection = memo(function HostRulesSection({
 
   useEffect(() => { void refresh({ silent: Boolean(snapshotRef.current) }); }, [refresh]);
 
+  useAutoRevalidate({
+    scopeKey,
+    enabled: true,
+    focusCooldownMs: 15_000,
+    shouldSkip: () => modalState.open,
+    onRevalidate: () => refresh({ silent: true }),
+  });
+
   const rules = snapshot?.rules ?? [];
   const totalAlwaysTokens = snapshot?.total_always_tokens ?? 0;
   const budgetWarning = snapshot?.token_budget_warning ?? false;
@@ -361,9 +370,6 @@ export const HostRulesSection = memo(function HostRulesSection({
         description={t("context.pathRulesDescription")}
         action={
           <HostResourceActions
-            loading={loading}
-            refreshStyle="outline-icon"
-            onRefresh={() => void refresh()}
             addLabel={t("context.newRule")}
             addVariant="default"
             onAdd={() => setModalState({ open: true, editing: null })}

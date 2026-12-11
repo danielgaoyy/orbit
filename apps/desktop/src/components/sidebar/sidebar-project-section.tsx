@@ -53,6 +53,7 @@ import {
   getInlineSortNeighborOffset,
 } from "@/components/sidebar/use-sidebar-drag";
 import { IconButton } from "@/components/ui/icon-button";
+import { InlineRenameInput } from "@/components/ui/inline-rename-input";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Popover, PopoverContent, PopoverTrigger, SimpleTooltip } from "@/components/ui/overlays";
 import { HostStatusIndicator } from "@/components/ui/status-indicator";
@@ -455,11 +456,15 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
         )}
       >
         {isRenamingThisWs ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <Layers className="text-ink-muted size-[13.5px] shrink-0 stroke-[1.7]" />
-            <input
+          <div className="flex min-w-0 flex-1 items-center gap-[2px]">
+            <span className="text-ink-muted inline-flex size-[16px] shrink-0 items-center justify-center">
+              <Layers className="size-[13.5px] stroke-[1.7]" />
+            </span>
+            <InlineRenameInput
               {...wsRenameField.inputProps}
-              className="bg-surface-base text-ink-primary ring-border-strong h-[22px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[12.5px] ring-1 outline-none"
+              size="row"
+              surface="base"
+              className="text-[12.5px] font-medium"
             />
           </div>
         ) : (
@@ -1040,7 +1045,7 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
         )}
       >
         {isRenamingProject ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-[4px]">
             <span className="text-ink-muted inline-flex h-[16px] w-[16px] shrink-0 items-center justify-center">
               {collapsed ? (
                 <Folder className="size-[15px] stroke-[1.75]" />
@@ -1048,10 +1053,12 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
                 <FolderOpen className="size-[15px] stroke-[1.75]" />
               )}
             </span>
-            <input
+            <InlineRenameInput
               {...projRenameField.inputProps}
               data-proj-action="true"
-              className="bg-surface-base text-ink-primary ring-border-strong -mx-1 h-[22px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[13px] font-medium ring-1 outline-none"
+              size="row"
+              surface="base"
+              className="font-medium"
             />
           </div>
         ) : (
@@ -1236,10 +1243,12 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
               {isCreatingGroupHere && (
                 <div className="flex h-[28px] items-center gap-2 rounded-[8px] pr-2 pl-[20px]">
                   <Layers className="text-ink-muted size-[13.5px] shrink-0 stroke-[1.7]" />
-                  <input
+                  <InlineRenameInput
                     {...newGroupField.inputProps}
+                    size="row"
+                    surface="base"
                     placeholder={t("sidebar.newGroupPlaceholder")}
-                    className="bg-surface-base text-ink-primary placeholder:text-ink-faint ring-border-strong h-[22px] min-w-0 flex-1 rounded-[5px] px-1.5 text-[12.5px] ring-1 outline-none"
+                    className="text-[12.5px]"
                   />
                 </div>
               )}

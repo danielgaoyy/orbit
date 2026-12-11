@@ -15,7 +15,6 @@ permissions:
 
 env:
   ORBIT_GITHUB_CLIENT_ID: ${{ vars.ORBIT_GITHUB_CLIENT_ID }}
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -112,11 +111,11 @@ jobs:
       - name: Check WASM ViewModel crate (wasm32-unknown-unknown)
         if: needs.detect-changes.outputs.rust_core == 'true'
         run: cargo check -p orbit-client-wasm --target wasm32-unknown-unknown
-      - name: Unit tests & HarmonyOS daemon path tests (--test-threads=12)
+      - name: Unit tests & HarmonyOS daemon path tests (--test-threads=4)
         if: needs.detect-changes.outputs.rust_core == 'true'
         run: |
           start_ts=$(date +%s)
-          TMPDIR=/tmp cargo test --workspace --lib --bins -- --test-threads=12
+          TMPDIR=/tmp cargo test --workspace --lib --bins -- --test-threads=4
           TMPDIR=/tmp cargo test -p orbit-ffi-ohos --test pr6_real_daemon_paths -- --test-threads=4
           end_ts=$(date +%s)
           echo "Rust unit + pr6_real_daemon_paths finished in $((end_ts - start_ts))s" >> "$GITHUB_STEP_SUMMARY"
@@ -242,7 +241,6 @@ jobs:
         with:
           shared-key: "orbit-rust-macos-desktop"
           workspaces: |
-            . -> target
             apps/desktop/src-tauri -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format, Clippy & Test Tauri Desktop Rust crate
@@ -293,7 +291,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           cargo clippy --workspace --lib --bins -- -D warnings
-          cargo test --workspace --lib --bins -- --test-threads=12 --skip live_devbox_ssh_one_click_e2e
+          cargo test --workspace --lib --bins -- --test-threads=4 --skip live_devbox_ssh_one_click_e2e
           cargo test -p orbit-cli --test e2e_pitfall_regressions
       - name: Check Tauri Windows crate
         shell: bash
@@ -380,7 +378,19 @@ jobs:
           sys.exit(1)
           ')"
           echo "Selected Simulator UDID: $SIM_UDID"
+          # Kick off Simulator boot in background while Xcode compiles Swift sources.
           xcrun simctl boot "$SIM_UDID" || true
+
+          xcodebuild \
+            -project apps/ios/OrbitMobile.xcodeproj \
+            -scheme OrbitMobile \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath apps/ios/build/SimDerivedData \
+            -only-testing:OrbitMobileLogicTests \
+            CODE_SIGNING_ALLOWED=NO \
+            build-for-testing
+
           xcrun simctl bootstatus "$SIM_UDID" -b
 
           xcodebuild \
@@ -391,7 +401,7 @@ jobs:
             -derivedDataPath apps/ios/build/SimDerivedData \
             -only-testing:OrbitMobileLogicTests \
             CODE_SIGNING_ALLOWED=NO \
-            test
+            test-without-building
 
           APP_PATH="apps/ios/build/SimDerivedData/Build/Products/Debug-iphonesimulator/OrbitMobile.app"
           BUNDLE_ID="dev.orbit.app"

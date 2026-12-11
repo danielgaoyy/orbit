@@ -1037,8 +1037,6 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func getPrimaryRouterSelection()  -> FfiPrimaryRouterSelection?
     
-    func getQaVerificationJson(hostId: String, agentId: String) throws  -> String
-    
     func getSideQuestionThreadJson(hostId: String, agentId: String?, cwd: String) throws  -> String?
     
     func getTaskRoutingPolicyJson(hostId: String) throws  -> String
@@ -1188,8 +1186,6 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func rewindAgent(hostId: String, agentId: String, toBeforeSeq: UInt64, restoreFiles: Bool) throws  -> FfiRewindAgentResult
     
     func rewindAgentRequest(req: FfiRewindAgentRequest) throws  -> FfiRewindAgentResult
-    
-    func runQaVerificationJson(hostId: String, agentId: String, workspaceCwd: String, criteriaJson: String?, budgetJson: String?, deterministicOnly: Bool) throws  -> String
     
     func runScheduleOnce(hostId: String, scheduleId: String) 
     
@@ -2376,17 +2372,6 @@ open func getPrimaryRouterSelection() -> FfiPrimaryRouterSelection?  {
 })
 }
     
-open func getQaVerificationJson(hostId: String, agentId: String)throws  -> String  {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
-        uniffiCallStatus in
-    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_qa_verification_json(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(hostId),
-        FfiConverterString.lower(agentId),uniffiCallStatus
-    )
-})
-}
-    
 open func getSideQuestionThreadJson(hostId: String, agentId: String?, cwd: String)throws  -> String?  {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -3187,21 +3172,6 @@ open func rewindAgentRequest(req: FfiRewindAgentRequest)throws  -> FfiRewindAgen
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rewind_agent_request(
             self.uniffiCloneHandle(),
         FfiConverterTypeFfiRewindAgentRequest_lower(req),uniffiCallStatus
-    )
-})
-}
-    
-open func runQaVerificationJson(hostId: String, agentId: String, workspaceCwd: String, criteriaJson: String?, budgetJson: String?, deterministicOnly: Bool)throws  -> String  {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
-        uniffiCallStatus in
-    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_run_qa_verification_json(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(hostId),
-        FfiConverterString.lower(agentId),
-        FfiConverterString.lower(workspaceCwd),
-        FfiConverterOptionString.lower(criteriaJson),
-        FfiConverterOptionString.lower(budgetJson),
-        FfiConverterBool.lower(deterministicOnly),uniffiCallStatus
     )
 })
 }
@@ -28304,7 +28274,6 @@ public enum FfiSlashDirective: Equatable, Hashable {
     case plan
     case goal
     case review
-    case verify
     case compact
     case orbit
     case orbitHandoff
@@ -28337,17 +28306,15 @@ public struct FfiConverterTypeFfiSlashDirective: FfiConverterRustBuffer {
         
         case 3: return .review
         
-        case 4: return .verify
+        case 4: return .compact
         
-        case 5: return .compact
+        case 5: return .orbit
         
-        case 6: return .orbit
+        case 6: return .orbitHandoff
         
-        case 7: return .orbitHandoff
+        case 7: return .orbitCommittee
         
-        case 8: return .orbitCommittee
-        
-        case 9: return .orbitAdvisor
+        case 8: return .orbitAdvisor
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -28369,28 +28336,24 @@ public struct FfiConverterTypeFfiSlashDirective: FfiConverterRustBuffer {
             writeInt(&buf, Int32(3))
         
         
-        case .verify:
+        case .compact:
             writeInt(&buf, Int32(4))
         
         
-        case .compact:
+        case .orbit:
             writeInt(&buf, Int32(5))
         
         
-        case .orbit:
+        case .orbitHandoff:
             writeInt(&buf, Int32(6))
         
         
-        case .orbitHandoff:
+        case .orbitCommittee:
             writeInt(&buf, Int32(7))
         
         
-        case .orbitCommittee:
-            writeInt(&buf, Int32(8))
-        
-        
         case .orbitAdvisor:
-            writeInt(&buf, Int32(9))
+            writeInt(&buf, Int32(8))
         
         }
     }
@@ -37303,9 +37266,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_primary_router_selection() != 6566) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_qa_verification_json() != 51535) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_side_question_thread_json() != 35420) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -37529,9 +37489,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rewind_agent_request() != 56124) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_run_qa_verification_json() != 14295) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_run_schedule_once() != 9369) {

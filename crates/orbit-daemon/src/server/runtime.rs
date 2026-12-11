@@ -49,7 +49,7 @@ use crate::server::auth::{
 use crate::server::catalog_cache::{load_fresh_model_catalog_cache, save_model_catalog_cache};
 use crate::server::relay::outbound_relay_loop;
 use crate::server::session::{SessionContext, SessionFrame, rpc_err};
-use crate::server::upgrade::{authorize_workspace_mutation_cwd, expand_host_path, hostname_string};
+use crate::server::upgrade::{authorize_workspace_mutation_cwd, hostname_string};
 use crate::server::{write_live_addr_files, write_live_relay_file};
 use crate::symbols::WorkspaceSymbolIndex;
 use crate::telemetry;
@@ -57,7 +57,6 @@ use crate::timers::ConditionalTimerEngine;
 use crate::triggers::EventTriggerEngine;
 use crate::voice;
 use crate::workflows::WorkflowEngine;
-use crate::workspace_files::canonicalize_workspace_root;
 use crate::workspace_runtime::WorkspaceScriptRegistry;
 
 // ==================== PERSISTED CONFIG & LAN DISCOVERY ====================
@@ -328,7 +327,6 @@ pub struct DaemonRuntime {
     pub account_slots: Arc<crate::account_slots::AccountSlotsManager>,
     pub account_login: Arc<crate::account_login::AccountLoginManager>,
     pub task_router: Arc<crate::task_router::TaskRouterManager>,
-    pub qa_verifier: Arc<crate::qa_verifier::QaVerifierManager>,
     pub push: Arc<PushManager>,
     pub(crate) voice: voice::VoiceService,
     provider_catalogs: Arc<RwLock<Option<Vec<ProviderModelCatalog>>>>,
@@ -682,10 +680,6 @@ impl DaemonRuntime {
         let account_slots = crate::account_slots::AccountSlotsManager::open(home_dir);
         let account_login = crate::account_login::AccountLoginManager::new(home_dir);
         let task_router = crate::task_router::TaskRouterManager::open(home_dir);
-        let qa_verifier = crate::qa_verifier::QaVerifierManager::with_orbit_home(
-            orchestrator.broadcast_tx.clone(),
-            home_dir.to_path_buf(),
-        );
         orchestrator
             .set_personal_router(personal_router.clone())
             .await;
@@ -800,7 +794,6 @@ impl DaemonRuntime {
             account_slots,
             account_login,
             task_router,
-            qa_verifier,
             push,
             voice: voice::VoiceService::new(home_dir),
             provider_catalogs,
@@ -1133,107 +1126,6 @@ impl DaemonRuntime {
             });
         }
         snapshot
-    }
-
-    pub async fn run_qa_verification_for_agent(
-        &self,
-        agent_id: &str,
-        workspace_cwd: &str,
-        criteria_override: Option<Vec<orbit_protocol::QaCheckCriterion>>,
-        budget_override: Option<orbit_protocol::QaBudget>,
-        deterministic_only: bool,
-    ) -> Result<orbit_protocol::QaVerdictRecord, String> {
-        let resolved_cwd = expand_host_path(workspace_cwd);
-        let authorized_cwd = authorize_workspace_mutation_cwd(&self.store, &resolved_cwd)
-            .await
-            .map_err(|e| format!("unauthorized QA workspace: {e}"))?;
-
-        let policy = self.task_router.get_policy().await;
-        let aid_lookup = agent_id.to_string();
-        let store = self.store.clone();
-        let agent = tokio::task::spawn_blocking(move || store.get_agent(&aid_lookup))
-            .await
-            .map_err(|e| format!("agent lookup failed: {e}"))?
-            .map_err(|e| format!("agent lookup error: {e}"))?;
-        if let Some(ref ag) = agent {
-            let ag_cwd = expand_host_path(&ag.cwd);
-            if let Ok(canon_ag) = canonicalize_workspace_root(&ag_cwd)
-                && authorized_cwd != canon_ag
-                && !authorized_cwd.starts_with(&canon_ag)
-            {
-                return Err(format!(
-                    "QA workspace `{}` is outside agent `{agent_id}` workspace `{}`",
-                    authorized_cwd.display(),
-                    canon_ag.display()
-                ));
-            }
-        }
-        let implementer_provider = agent.as_ref().map(|a| a.provider);
-        let implementer_model = agent.as_ref().and_then(|a| a.model.clone());
-        let authorized_cwd_str = authorized_cwd.to_string_lossy().to_string();
-        let decision = self
-            .resolve_task_route_for_runtime(
-                "verify changes",
-                Some(orbit_protocol::TaskRole::QaVerify),
-                Some(&authorized_cwd_str),
-                None,
-                None,
-                None,
-                None,
-                implementer_provider,
-                implementer_model.as_deref(),
-                None,
-            )
-            .await;
-
-        let authoritative_mode = if deterministic_only {
-            orbit_protocol::QaVerificationMode::DeterministicOnly
-        } else {
-            decision
-                .verification_mode
-                .unwrap_or(orbit_protocol::QaVerificationMode::SelfCheck)
-        };
-        let aid_tail = agent_id.to_string();
-        let store_tail = self.store.clone();
-        let last_user_prompt = tokio::task::spawn_blocking(move || {
-            store_tail
-                .fetch_timeline_tail(&aid_tail, 40)
-                .ok()
-                .and_then(|(events, _)| {
-                    events.into_iter().rev().find_map(|ev| match ev.payload {
-                        orbit_protocol::TimelinePayload::UserPrompt { text, .. } => Some(text),
-                        _ => None,
-                    })
-                })
-        })
-        .await
-        .ok()
-        .flatten();
-        let budget = budget_override.unwrap_or_else(|| policy.qa_budget.clone());
-        let observed_recall = self
-            .qa_verifier
-            .observed_self_recall_score(
-                decision.resolved_provider,
-                decision.resolved_model.as_deref(),
-            )
-            .await;
-        Ok(self
-            .qa_verifier
-            .run_verification(
-                agent_id,
-                &authorized_cwd,
-                criteria_override,
-                budget,
-                authoritative_mode,
-                implementer_provider,
-                decision.resolved_provider,
-                decision.resolved_model,
-                decision.resolved_account_slot_id,
-                last_user_prompt.as_deref(),
-                observed_recall,
-                policy.qa_self_recall_floor,
-            )
-            .await)
     }
 
     /// Return the currently active persisted pairing secret using stat-validated in-memory cache.

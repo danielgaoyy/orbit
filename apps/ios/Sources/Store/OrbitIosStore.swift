@@ -195,7 +195,6 @@ public enum OrbitSlashDirective: String, CaseIterable, Identifiable, Equatable, 
     case plan
     case goal
     case review
-    case verify
     case compact
     case orbit
     case orbitHandoff = "orbit-handoff"
@@ -211,7 +210,6 @@ public enum OrbitSlashDirective: String, CaseIterable, Identifiable, Equatable, 
         case .plan: return "Plan Architecture"
         case .goal: return "Autonomous Goal"
         case .review: return "Review Changes"
-        case .verify: return "Verify & QA"
         case .compact: return "Compact Context"
         case .orbit: return "Orbit Multi-Agent"
         case .orbitHandoff: return "Task Handoff"
@@ -225,7 +223,6 @@ public enum OrbitSlashDirective: String, CaseIterable, Identifiable, Equatable, 
         case .plan: return "Draft step-by-step plan first"
         case .goal: return "Work autonomously until the goal is achieved"
         case .review: return "Audit working tree changes"
-        case .verify: return "Run independent QA verification"
         case .compact: return "Compress session context"
         case .orbit: return "Coordinate specialist agents across profiles"
         case .orbitHandoff: return "Hand off cleanly to a specialist worktree"
@@ -239,7 +236,6 @@ public enum OrbitSlashDirective: String, CaseIterable, Identifiable, Equatable, 
         case .plan: return "checklist"
         case .goal: return "target"
         case .review: return "doc.text.magnifyingglass"
-        case .verify: return "checkmark.seal"
         case .compact: return "rectangle.compress.vertical"
         case .orbit: return "square.3.layers.3d"
         case .orbitHandoff: return "paperplane"
@@ -253,7 +249,6 @@ public enum OrbitSlashDirective: String, CaseIterable, Identifiable, Equatable, 
         case .plan: return .plan
         case .goal: return .goal
         case .review: return .review
-        case .verify: return .verify
         case .compact: return .compact
         case .orbit: return .orbit
         case .orbitHandoff: return .orbitHandoff
@@ -268,7 +263,6 @@ public enum OrbitSlashDirective: String, CaseIterable, Identifiable, Equatable, 
         case .plan: self = .plan
         case .goal: self = .goal
         case .review: self = .review
-        case .verify: self = .verify
         case .compact: self = .compact
         case .orbit: self = .orbit
         case .orbitHandoff: self = .orbitHandoff
@@ -284,7 +278,6 @@ public extension OrbitSlashDirective {
         case "plan": return "checklist"
         case "goal": return "target"
         case "review": return "doc.text.magnifyingglass"
-        case "verify": return "checkmark.seal"
         case "diff": return "arrow.left.arrow.right"
         case "btw": return "bubble.left.and.bubble.right"
         case "files": return "folder"
@@ -2462,7 +2455,7 @@ public final class OrbitIosStore: ObservableObject {
         guard selectedHostId != nil, canSubmitComposerWithAttachments else { return false }
         let hasText = !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasAttachments = !attachedContexts.isEmpty || !quotedDiffSnippets.isEmpty
-        if slashDirective == .review || slashDirective == .verify || slashDirective == .compact {
+        if slashDirective == .review || slashDirective == .compact {
             return true
         }
         return hasText || hasAttachments
@@ -6989,9 +6982,7 @@ public final class OrbitIosStore: ObservableObject {
         let shouldRefreshGitDiff = gitReview == nil || !OrbitPathLogic.areCanonicalPathsEqual(gitReview?.cwd ?? "", cwdSnap)
         let inputs = buildFfiComposerInputs(contexts: contexts, quotes: quotes)
         let needsGitDiff = explicitDirective == .review
-            || explicitDirective == .verify
             || OrbitComposerLogic.matchesLeadingSlashCommand(rawInput, command: "/review")
-            || OrbitComposerLogic.matchesLeadingSlashCommand(rawInput, command: "/verify")
             || contexts.contains {
                 if case .gitDiff = $0 { return true }
                 return false

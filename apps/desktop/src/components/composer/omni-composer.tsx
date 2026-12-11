@@ -929,7 +929,6 @@ export const OmniComposer = memo(function OmniComposer({
     localSubmission ||
     hasSubstantiveInput ||
     slashDirective === "review" ||
-    slashDirective === "verify" ||
     slashDirective === "compact";
 
   const triggerSubmit = useCallback(
@@ -942,26 +941,6 @@ export const OmniComposer = memo(function OmniComposer({
           trimmed ? `${t("common.actionFailed")} (${trimmed})` : t("common.actionFailed"),
         );
       };
-      if (
-        slashDirective === "verify" &&
-        !isDraft &&
-        hasCurrentAgent &&
-        selectedHostId &&
-        selectedAgentId &&
-        !draftText.trim()
-      ) {
-        if (isSubmitting) return;
-        orbitActions.setSlashDirective(null);
-        setIsSubmitting(true);
-        setHistoryCursor(null);
-        void orbitIpc
-          .runQaVerification(selectedHostId, selectedAgentId, selectedCwd || "~")
-          .catch(reportSubmitRejection)
-          .finally(() => {
-            setIsSubmitting(false);
-          });
-        return;
-      }
       if (localSubmission) {
         setHistoryCursor(null);
         void orbitActions.submitComposer().catch(reportSubmitRejection);
@@ -978,16 +957,9 @@ export const OmniComposer = memo(function OmniComposer({
         });
     },
     [
-      draftText,
-      hasCurrentAgent,
       hasPayload,
-      isDraft,
       isSubmitting,
       localSubmission,
-      selectedAgentId,
-      selectedCwd,
-      selectedHostId,
-      slashDirective,
       t,
     ],
   );
@@ -2093,7 +2065,6 @@ export const OmniComposer = memo(function OmniComposer({
     goal: "composer.placeholderGoal",
     plan: "composer.placeholderPlan",
     review: "composer.placeholderReview",
-    verify: "composer.placeholderVerify",
     compact: "composer.placeholderCompact",
     orbit: "composer.placeholderOrbit",
     "orbit-handoff": "composer.placeholderOrbitHandoff",

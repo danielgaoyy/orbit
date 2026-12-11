@@ -1656,7 +1656,6 @@ impl OrbitAppCore {
                     | WireMessage::RefreshQuotas { .. }
                     | WireMessage::GetTaskRoutingPolicy { .. }
                     | WireMessage::ResolveTaskRoute { .. }
-                    | WireMessage::GetQaVerification { .. }
                     | WireMessage::ListAccountSlots { .. }
             ) {
                 if let Some(handle) = h.session.clone() {

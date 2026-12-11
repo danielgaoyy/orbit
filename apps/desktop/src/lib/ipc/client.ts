@@ -758,20 +758,12 @@ export const orbitIpc = {
   getTaskRoutingPolicy: (hostId: string): Promise<T.TaskRoutingPolicySnapshotView> =>
     invokeOrFallback("get_task_routing_policy", () => ({
       policy: {
-        version: 1, enabled: true, preset: "auto_zero_config", role_rules: [], project_pins: [], qa_self_recall_floor: 0.6,
-        qa_budget: { max_tool_calls: 20, wall_clock_secs: 90, max_verdict_tokens: 2000, small_diff_budget_tokens: 12000, large_diff_budget_tokens: 40000, chunk_large_diffs: true },
+        version: 2, enabled: true, preset: "auto_zero_config", role_rules: [], project_pins: [],
       },
       effective_routes: [], ready_provider_count: 0, distinct_family_count: 0,
     }), { hostId }),
   updateTaskRoutingPolicy: (hostId: string, policy: T.TaskRoutingPolicy): Promise<T.TaskRoutingPolicySnapshotView> =>
     invokeOrFallback("update_task_routing_policy", () => ({ policy, effective_routes: [], ready_provider_count: 0, distinct_family_count: 0 }), { hostId, policy }),
-  runQaVerification: (hostId: string, agentId: string, workspaceCwd: string, options?: {
-    criteriaOverride?: T.QaCheckCriterion[] | null; budgetOverride?: T.QaBudget | null; deterministicOnly?: boolean;
-  }): Promise<T.QaVerdictRecord | null> =>
-    invokeNullable("run_qa_verification", {
-      hostId, agentId, workspaceCwd,
-      criteriaOverride: options?.criteriaOverride ?? null, budgetOverride: options?.budgetOverride ?? null, deterministicOnly: options?.deterministicOnly ?? false,
-    }),
   listAccountSlots: (hostId: string): Promise<T.AccountSlotsSnapshotView> =>
     invokeOrFallback("list_account_slots", () => ({
       slots: [], capabilities: [],

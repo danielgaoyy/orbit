@@ -3585,23 +3585,6 @@ impl OrbitAppCore {
                     notify_host = true;
                     state.pending_rpcs.resolve_with(request_id, || snap);
                 }
-                WireMessage::QaVerificationSnapshot {
-                    request_id,
-                    agent_id,
-                    verdict,
-                } => {
-                    if let Some(ref v) = verdict {
-                        state.qa_verdicts_by_agent.insert(agent_id, *v.clone());
-                    } else {
-                        state.qa_verdicts_by_agent.remove(&agent_id);
-                    }
-                    notify_host = true;
-                    if let Some(req_id) = request_id {
-                        state
-                            .pending_rpcs
-                            .resolve_with(req_id, || verdict.map(|v| *v));
-                    }
-                }
                 WireMessage::AccountSlotsSnapshot {
                     request_id,
                     slots,

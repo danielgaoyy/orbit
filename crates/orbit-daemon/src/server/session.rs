@@ -1170,15 +1170,6 @@ async fn run_client_session_loop(
                         request_id: Uuid::nil(),
                         config,
                     }),
-                    DaemonBroadcast::QaVerificationUpdated(verdict) => {
-                        is_agent_id_visible_to_session_async(&runtime, &auth, session_scope.as_ref(), &verdict.agent_id)
-                            .await
-                            .then(|| WireMessage::QaVerificationSnapshot {
-                                request_id: None,
-                                agent_id: verdict.agent_id.clone(),
-                                verdict: Some(Box::new(verdict)),
-                            })
-                    }
                     DaemonBroadcast::AccountSlotsUpdated => {
                         if !is_mesh {
                             Some(runtime.build_account_slots_snapshot_cached(None).await)

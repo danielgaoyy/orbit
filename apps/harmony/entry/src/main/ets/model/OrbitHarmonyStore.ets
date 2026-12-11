@@ -6750,10 +6750,6 @@ export class OrbitHarmonyStore {
       this.setSlashDirective('/review');
       return;
     }
-    if (cmd.id === 'verify') {
-      this.setSlashDirective('/verify');
-      return;
-    }
     if (
       cmd.id === 'orbit' ||
       cmd.id === 'orbit-handoff' ||

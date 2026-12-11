@@ -3944,7 +3944,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             "plan" -> setSlashCommand("/plan")
             "goal" -> setSlashCommand("/goal")
             "review" -> setSlashCommand("/review")
-            "verify" -> setSlashCommand("/verify")
             "diff" -> toggleDiffInspector()
             "compact" -> submitSlashCompact("")
             "btw" -> onOpenSideQuestion()
@@ -4188,7 +4187,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             "plan" -> FfiSlashDirective.PLAN
             "goal" -> FfiSlashDirective.GOAL
             "review" -> FfiSlashDirective.REVIEW
-            "verify" -> FfiSlashDirective.VERIFY
             "compact" -> FfiSlashDirective.COMPACT
             "orbit" -> FfiSlashDirective.ORBIT
             "orbit-handoff" -> FfiSlashDirective.ORBIT_HANDOFF

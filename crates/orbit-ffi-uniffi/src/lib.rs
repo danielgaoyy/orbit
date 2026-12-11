@@ -36,8 +36,8 @@ use orbit_client_core::render::{
 use orbit_client_core::stage::describe_tool_detail;
 use orbit_protocol::{
     AccountFailoverPolicy, AccountIsolationKind, FailoverReconcileAction, ProviderKind,
-    ProviderModelCatalog, ProviderModelSpec, QaBudget, QaCheckCriterion, ScheduleNewAgentConfig,
-    ScheduleTarget, TaskRole, TaskRoutingPolicy, ToolCallDetail, WorkspaceIsolation,
+    ProviderModelCatalog, ProviderModelSpec, ScheduleNewAgentConfig, ScheduleTarget, TaskRole,
+    TaskRoutingPolicy, ToolCallDetail, WorkspaceIsolation,
 };
 
 use conversions::{

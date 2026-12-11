@@ -209,7 +209,6 @@ async fn handle_wire_rpc_fleet_inner(
         PromoteSideQuestionToSession { request_id: r, agent_id, cwd, target, title, initial_prompt } [ss = Arc::clone(&runtime.side_sessions)] => "promote_side_question_failed" => ss.promote_to_session(agent_id.as_deref(), &cwd, *target, title, initial_prompt).await => |(agent, workspace)| WireMessage::AgentForked { request_id: r, agent: Box::new(agent), workspace: workspace.map(Box::new) };
         ListImChannels { request_id: r } [im = Arc::clone(&runtime.im_channels)] => "list_im_channels_failed" => im.list_snapshot().await => |s| im_snap(r, s);
         DeleteImChannel { request_id: r, channel_id } [im = Arc::clone(&runtime.im_channels)] => "delete_im_channel_failed" => im.delete_channel(&channel_id).await => |s| im_snap(r, s);
-        RunQaVerification { request_id: r, agent_id, workspace_cwd, criteria_override, budget_override, deterministic_only } [rt = Arc::clone(runtime), aid = agent_id.clone()] => "qa_unauthorized" => rt.run_qa_verification_for_agent(&agent_id, &workspace_cwd, criteria_override, budget_override, deterministic_only).await => |verdict| WireMessage::QaVerificationSnapshot { request_id: Some(r), agent_id: aid, verdict: Some(Box::new(verdict)) };
         SwitchConversationAccount { request_id: r, agent_id, target_slot_id, resume_partial_turn } [rt = Arc::clone(runtime), aid = agent_id.clone()] => "switch_conversation_account_failed" => rt.orchestrator.switch_conversation_account(&agent_id, target_slot_id, resume_partial_turn).await => |(from_slot_id, to_slot_id, generation, transfer_tier, state)| WireMessage::ConversationAccountSwitched { request_id: r, agent_id: aid, from_slot_id, to_slot_id, generation, transfer_tier, state: Box::new(state) };
     );
 
@@ -1101,18 +1100,6 @@ async fn handle_wire_rpc_fleet_inner(
                 });
             Some(WireMessage::Ack { request_id })
         }
-        WireMessage::GetQaVerification {
-            request_id,
-            agent_id,
-        } => Some(WireMessage::QaVerificationSnapshot {
-            request_id: Some(request_id),
-            verdict: runtime
-                .qa_verifier
-                .get_verdict(&agent_id)
-                .await
-                .map(Box::new),
-            agent_id,
-        }),
         WireMessage::CreateAccountSlot {
             request_id,
             provider,

@@ -268,8 +268,6 @@ impl OrbitAppCore {
             [host_id, 15, "resolve task route"] => |request_id| WireMessage::ResolveTaskRoute {
                 request_id, prompt, explicit_role, workspace_cwd, parent_provider, parent_model, parent_account_slot_id,
             };
-        pub async fn get_qa_verification_on_host(self: &Arc<Self>, host_id: &str, agent_id: &str) -> Option<QaVerdictRecord>
-            [host_id, 15, "fetch QA verdict"] own(agent_id) => |request_id| WireMessage::GetQaVerification { request_id, agent_id };
         pub async fn list_account_slots_on_host(self: &Arc<Self>, host_id: &str) -> AccountSlotsSnapshotView
             [host_id, 15, "list account slots"] => |request_id| WireMessage::ListAccountSlots { request_id };
         pub async fn create_account_slot_on_host(self: &Arc<Self>, host_id: &str, provider: ProviderKind, label: &str, isolation_kind: Option<AccountIsolationKind>) -> AccountSlotCreatedView
@@ -561,31 +559,6 @@ impl OrbitAppCore {
             "send usage insights request",
             |request_id| { WireMessage::GetUsageInsights { request_id, days } }
         )
-    }
-
-    pub async fn run_qa_verification_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        agent_id: &str,
-        workspace_cwd: &str,
-        criteria_override: Option<Vec<QaCheckCriterion>>,
-        budget_override: Option<QaBudget>,
-        deterministic_only: bool,
-    ) -> Result<QaVerdictRecord, String> {
-        let agent_id = agent_id.to_string();
-        let workspace_cwd = workspace_cwd.to_string();
-        let verdict: Option<QaVerdictRecord> =
-            host_rpc!(self, host_id, 120, "run QA verification", |request_id| {
-                WireMessage::RunQaVerification {
-                    request_id,
-                    agent_id,
-                    workspace_cwd,
-                    criteria_override,
-                    budget_override,
-                    deterministic_only,
-                }
-            })?;
-        verdict.ok_or_else(|| "QA verification completed with empty verdict".to_string())
     }
 
     pub async fn get_context_occupancy_on_host(

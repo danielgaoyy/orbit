@@ -807,8 +807,6 @@ struct OmniComposerView: View {
             }
         case "review":
             store.applyQuickWorkflow(.review)
-        case "verify":
-            store.applyQuickWorkflow(.verify)
         case "compact":
             if !store.isDraftNewSession && store.selectedAgentId != nil {
                 store.applyQuickWorkflow(.compact)

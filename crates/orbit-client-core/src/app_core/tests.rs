@@ -25138,30 +25138,6 @@ fn host_memory_state_enforce_memory_cache_bounds_trims_all_twelve_maps() {
         h.schedule_runs.insert(format!("sch_{i}"), runs);
     }
 
-    let make_verdict = |ver_id: String, ag_id: String| QaVerdictRecord {
-        verification_id: ver_id,
-        agent_id: ag_id,
-        workspace_cwd: "/repo".into(),
-        revision: "rev1".into(),
-        status: orbit_protocol::QaVerdictStatus::Pass,
-        phase: orbit_protocol::QaStagePhase::Completed,
-        authoritative_mode: orbit_protocol::QaVerificationMode::SameFamily,
-        implementer_provider: None,
-        verifier_provider: None,
-        verifier_model: None,
-        verifier_account_slot_id: None,
-        criteria: Vec::new(),
-        checks: Vec::new(),
-        artifacts: Vec::new(),
-        findings: Vec::new(),
-        budget: QaBudget::default(),
-        tool_calls_used: 0,
-        elapsed_ms: 0,
-        inconclusive_reason: None,
-        created_at: now,
-        updated_at: now,
-    };
-
     for i in 0..300usize {
         h.full_outline_prompts.insert(format!("ag_{i}"), Vec::new());
         h.replaced_optimistic_agents
@@ -25178,17 +25154,9 @@ fn host_memory_state_enforce_memory_cache_bounds_trims_all_twelve_maps() {
                 origin_client_id: None,
             },
         );
-        h.qa_verdicts_by_agent.insert(
-            format!("ag_{i}"),
-            make_verdict(format!("v_{i}"), format!("ag_{i}")),
-        );
     }
     // Protect `keep_ag`
     h.full_outline_prompts.insert("keep_ag".into(), Vec::new());
-    h.qa_verdicts_by_agent.insert(
-        "keep_ag".into(),
-        make_verdict("v_keep".into(), "keep_ag".into()),
-    );
 
     h.enforce_memory_cache_bounds("keep_ag");
 
@@ -25215,8 +25183,6 @@ fn host_memory_state_enforce_memory_cache_bounds_trims_all_twelve_maps() {
     assert!(h.replaced_optimistic_agents.len() <= 256);
     assert!(h.cancelled_optimistic_req_ids.len() <= 256);
     assert!(h.synced_composer_drafts.len() <= 128);
-    assert!(h.qa_verdicts_by_agent.len() <= 128);
-    assert!(h.qa_verdicts_by_agent.contains_key("keep_ag"));
 }
 
 #[test]

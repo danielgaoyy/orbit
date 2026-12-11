@@ -35,12 +35,11 @@ use orbit_protocol::{
     PendingPermissionSummary, PermissionRuleRecord, PlanApprovalAction, PrPatrolReport,
     PromptBadge, ProviderAccountSlot, ProviderKind, ProviderModelCatalog,
     ProviderMultiAccountCapability, ProviderQuotaSnapshot, ProviderSubagentDescriptor,
-    ProviderSubagentEvent, PushDeviceRecord, PushPreferences, QaBudget, QaCheckCriterion,
-    QaVerdictRecord, QueuedPromptView, ReasoningEffort, RemoteMessageSearchHit,
-    ResolvePermissionsBatchResult, RuleTriggerMode, ScheduleRunRecord, ScheduleSpec,
-    ScheduleTarget, SessionMode, SkillWriteScope, TaskRole, TaskRouteDecision, TaskRoutingPolicy,
-    TerminalBinaryFrame, TerminalSummary, TimelineEvent, TimelineOutlinePrompt, TimelinePayload,
-    TimerCondition, ToolCallDetail, ToolCallStatus, UpsertPermissionRuleInput,
+    ProviderSubagentEvent, PushDeviceRecord, PushPreferences, QueuedPromptView, ReasoningEffort,
+    RemoteMessageSearchHit, ResolvePermissionsBatchResult, RuleTriggerMode, ScheduleRunRecord,
+    ScheduleSpec, ScheduleTarget, SessionMode, SkillWriteScope, TaskRole, TaskRouteDecision,
+    TaskRoutingPolicy, TerminalBinaryFrame, TerminalSummary, TimelineEvent, TimelineOutlinePrompt,
+    TimelinePayload, TimerCondition, ToolCallDetail, ToolCallStatus, UpsertPermissionRuleInput,
     UsageInsightsSnapshot, WireMessage, WorkflowRunRecord, WorkspaceBoardSnapshot,
     WorkspaceEventKind, WorkspaceEventRecord, WorkspaceIsolation, WorkspaceOrganizeEvent,
     WorkspaceScriptInfo, WorkspaceSummary, WorktreeCreateMode, WorktreeHandoffOutcome,
@@ -1290,7 +1289,6 @@ impl OrbitAppCore {
             account_failover_policy: state.account_failover_policy.clone(),
             active_failovers: state.active_failovers.clone(),
             active_account_logins: state.active_account_logins.clone(),
-            qa_verdicts_by_agent: state.qa_verdicts_by_agent.clone(),
         })
     }
 

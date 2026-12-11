@@ -18,7 +18,7 @@ use crate::*;
 ffi_from_struct!(BridgeInfoView => FfiBridgeInfo { protocol_version, core_version, capabilities });
 ffi_from_enum!(FfiClientPlatform => ClientPlatform { Desktop, Ios, Android, Harmony });
 ffi_bi_enum!(SlashDirective <=> FfiSlashDirective {
-    Plan, Goal, Review, Verify, Compact, Orbit, OrbitHandoff, OrbitCommittee, OrbitAdvisor
+    Plan, Goal, Review, Compact, Orbit, OrbitHandoff, OrbitCommittee, OrbitAdvisor
 });
 ffi_from_struct!(SlashCommandView => FfiSlashCommand {
     id, command, label, description, shortcut_key, icon_key, keywords, desktop_only

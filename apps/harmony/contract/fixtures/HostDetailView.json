@@ -81,7 +81,6 @@
   "profiles": [],
   "provider_catalogs": [],
   "provider_subagents": {},
-  "qa_verdicts_by_agent": {},
   "quotas": [],
   "replaced_optimistic_agents": {},
   "revision": 0,

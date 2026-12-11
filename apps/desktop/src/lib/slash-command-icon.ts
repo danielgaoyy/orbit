@@ -44,8 +44,6 @@ export function resolveSlashCommandIcon(id: string, iconKey = ""): LucideIcon {
       return Target;
     case "review":
       return FileSearch;
-    case "verify":
-      return ShieldCheck;
     case "diff":
       return GitCompareArrows;
     case "files":

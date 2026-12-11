@@ -45,7 +45,6 @@ pub mod platform;
 pub mod plugins;
 pub mod pr_patrol;
 pub mod push;
-pub mod qa_verifier;
 pub mod rules;
 pub mod sandbox;
 pub mod scheduler;

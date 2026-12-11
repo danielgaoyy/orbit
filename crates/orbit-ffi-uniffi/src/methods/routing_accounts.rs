@@ -1,6 +1,6 @@
 #[uniffi::export]
 impl OrbitMobileCore {
-    // --- 10-Role Task Routing, QA Verification & Multi-Account Failover ---
+    // --- 10-Role Task Routing & Multi-Account Failover ---
 
     pub fn get_task_routing_policy_json(&self, host_id: String) -> Result<String, FfiOrbitError> {
         let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
@@ -45,41 +45,6 @@ impl OrbitMobileCore {
             parent_model.filter(|s| !s.trim().is_empty()),
             parent_account_slot_id.filter(|s| !s.trim().is_empty()),
         ))?)
-    }
-
-    pub fn run_qa_verification_json(
-        &self,
-        host_id: String,
-        agent_id: String,
-        workspace_cwd: String,
-        criteria_json: Option<String>,
-        budget_json: Option<String>,
-        deterministic_only: bool,
-    ) -> Result<String, FfiOrbitError> {
-        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
-        let agent_id = harmony_parity::normalize_required_id(&agent_id, "agent_id")?;
-        let workspace_cwd =
-            harmony_parity::validate_required_path(&workspace_cwd, "workspace_cwd")?;
-        let criteria = ffi_from_opt_json!(criteria_json, Vec<QaCheckCriterion>, "criteria JSON");
-        let budget = ffi_from_opt_json!(budget_json, QaBudget, "budget JSON");
-        ffi_to_json!(self.rpc_raw(self.inner.run_qa_verification_on_host(
-            &host_id,
-            &agent_id,
-            &workspace_cwd,
-            criteria,
-            budget,
-            deterministic_only,
-        ))?)
-    }
-
-    pub fn get_qa_verification_json(
-        &self,
-        host_id: String,
-        agent_id: String,
-    ) -> Result<String, FfiOrbitError> {
-        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
-        let agent_id = harmony_parity::normalize_required_id(&agent_id, "agent_id")?;
-        ffi_to_json!(self.rpc_raw(self.inner.get_qa_verification_on_host(&host_id, &agent_id))?)
     }
 
     pub fn list_account_slots_json(&self, host_id: String) -> Result<String, FfiOrbitError> {

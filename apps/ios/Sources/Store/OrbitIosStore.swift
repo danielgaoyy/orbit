@@ -4162,7 +4162,7 @@ public final class OrbitIosStore: ObservableObject {
             draftWorktreeRepoPath = nil
             gitReview = nil
             terminalScreen = nil
-            if let saved = draftSelectionsByHostProvider[draftModelKey(for: selectedProvider, hostId: hostId)] {
+            if let saved = draftSelectionsByHostProvider[draftModelKey(hostId: hostId, for: selectedProvider)] {
                 selectedModel = saved.model
                 selectedEffort = saved.effort
                 hasSyncedLiveCatalogDefault = true
@@ -5113,7 +5113,7 @@ public final class OrbitIosStore: ObservableObject {
         currentHostDetail = hostDetailsByHostId[clean]
         gitReview = nil
         terminalScreen = nil
-        if let saved = draftSelectionsByHostProvider[draftModelKey(for: selectedProvider, hostId: clean)] {
+        if let saved = draftSelectionsByHostProvider[draftModelKey(hostId: clean, for: selectedProvider)] {
             selectedModel = saved.model
             selectedEffort = saved.effort
             hasSyncedLiveCatalogDefault = true
@@ -5943,7 +5943,7 @@ public final class OrbitIosStore: ObservableObject {
             desired: effort,
             catalogDefault: hostCatalog.configuredDefaultEffort
         )
-        draftSelectionsByHostProvider[draftModelKey(for: provider, hostId: hostId)] = (resolvedModel, resolvedEffort)
+        draftSelectionsByHostProvider[draftModelKey(hostId: hostId, for: provider)] = (resolvedModel, resolvedEffort)
         if hostId == selectedHostId && isDraftNewSession {
             hasUserCustomizedDraftModel = true
             selectedProvider = provider

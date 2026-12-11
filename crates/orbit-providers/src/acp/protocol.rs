@@ -1061,22 +1061,25 @@ pub(crate) async fn open_acp_session(
 
     let config_options = parse_config_options(&sess_val);
 
-    let mut current_model = sess_val
+    let server_current_model = sess_val
         .pointer("/models/currentModelId")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned)
+        .map(ToOwned::to_owned);
+    let mut current_model = server_current_model
+        .clone()
         .or_else(|| requested_model.map(ToOwned::to_owned));
 
     let available_models = parse_available_models(&sess_val, current_model.as_deref());
 
     // Apply requested model if supplied (R35-02: MUST reserve + persist `shim_rpc_bindings` BEFORE
     // writing to shim stdin; propagate persistence/transport failures immediately!)
-    // Always skip redundant `session/set_model` when the session is already on `requested_model`
-    // (critical for Hermes ACP where `session/set_model` runs synchronous cold network validation).
+    // Skip redundant `session/set_model` ONLY when the server explicitly reported `currentModelId`
+    // matching `requested_model` (avoids Hermes cold network re-validation while preserving startup
+    // `session/set_model` for ACP peers that omit `models.currentModelId` from `session/new`).
     let boot_req_model = requested_model.map(str::trim).filter(|s| {
         !s.is_empty()
-            && current_model.as_deref() != Some(*s)
+            && server_current_model.as_deref() != Some(*s)
             && (!dialect.skip_default_auto_model()
                 || (!s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto")))
     });

@@ -1316,7 +1316,7 @@ struct QuestionDecisionCard: View {
 
         let payload: [[String]] = questions.map { q in
             let selected = selectedByQuestion[q.id] ?? []
-            var list = q.options.map(\.label).filter { selected.contains($0) }
+            var list = q.options.filter { selected.contains($0) }
             let orderedSet = Set(list)
             let extras = selected.filter { !orderedSet.contains($0) }.sorted()
             list.append(contentsOf: extras)

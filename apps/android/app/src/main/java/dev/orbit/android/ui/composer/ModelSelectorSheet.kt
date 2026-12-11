@@ -170,14 +170,14 @@ fun ModelSelectorSheet(
     }
 
     var selectedProvider by remember(currentProvider) { mutableStateOf(currentProvider) }
-    val catalog = remember(hostDetail, selectedProvider, resolvedStore) {
+    val catalog = remember(hostDetail, selectedProvider, resolvedStore, isNewSession) {
         if (selectedProvider == FfiProviderKind.ACP) {
-            val activeAcpId = resolvedStore?.state?.value?.let { st ->
-                if (!st.isNewSessionDraft) {
+            val activeAcpId = if (!isNewSession) {
+                resolvedStore?.state?.value?.let { st ->
                     hostDetail?.agents?.firstOrNull { it.agentId == st.selectedAgentId }?.acpAgentId
-                } else {
-                    null
                 }
+            } else {
+                null
             }
             val acpAgents = hostDetail?.acpAgents.orEmpty()
             val matchedModels = activeAcpId?.takeIf { it.isNotBlank() }?.let { id ->

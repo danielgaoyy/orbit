@@ -843,6 +843,7 @@ export interface HostDetailDto {
   account_capabilities?: ProviderMultiAccountCapabilityDto[];
   account_failover_policy?: AccountFailoverPolicyDto;
   active_failovers?: ConversationFailoverStateDto[];
+  active_account_logins?: AccountLoginSessionDto[];
   qa_verdicts_by_agent?: Record<string, QaVerdictRecordDto>;
 }
 
@@ -4731,6 +4732,8 @@ export interface ProviderAccountSlotDto {
   label: string;
   isolation_kind: string;
   principal_hash?: string | null;
+  account_email?: string | null;
+  is_system_default?: boolean;
   is_default: boolean;
   auth_state: string;
   cooldown_until?: string | null;
@@ -4774,6 +4777,24 @@ export interface ConversationFailoverStateDto {
   candidates: FailoverCandidateSummaryDto[];
   earliest_reset_at?: string | null;
   partial_turn_summary?: string | null;
+  detail?: string | null;
+  default_credential_changed?: boolean;
+  detected_default_account?: string | null;
+  updated_at: string;
+}
+
+export interface AccountLoginSessionDto {
+  session_id: string;
+  provider: string;
+  slot_id: string;
+  label: string;
+  isolation_kind: string;
+  status: string;
+  auth_url?: string | null;
+  device_code?: string | null;
+  expects_code_input?: boolean;
+  account_email?: string | null;
+  duplicate_of_slot_id?: string | null;
   detail?: string | null;
   updated_at: string;
 }

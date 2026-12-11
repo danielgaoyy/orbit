@@ -40,7 +40,7 @@ export const StageQaFailoverDock = memo(function StageQaFailoverDock({
     if (!slots) return 0;
     let count = 0;
     for (const sl of slots) {
-      if (sl.provider === provider) count += 1;
+      if (sl.provider === provider && sl.auth_state !== "unauthenticated") count += 1;
     }
     return count;
   });

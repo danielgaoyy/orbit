@@ -370,6 +370,15 @@ impl WasmHost {
                     h.active_failovers.push(*fstate);
                 }
             }
+            AccountLoginSessionUpdated { session, .. } => {
+                h.active_account_logins
+                    .retain(|s| s.session_id != session.session_id);
+                h.active_account_logins.push(*session);
+                if h.active_account_logins.len() > 8 {
+                    let excess = h.active_account_logins.len() - 8;
+                    h.active_account_logins.drain(0..excess);
+                }
+            }
             DirectoryEntriesResponse {
                 current_path,
                 parent_path,

@@ -4466,7 +4466,86 @@ struct CodexAuthFile {
 #[derive(Deserialize)]
 struct CodexAuthTokens {
     access_token: Option<String>,
+    id_token: Option<String>,
     account_id: Option<String>,
+}
+
+/// Non-secret account identity extracted strictly read-only from `$CODEX_HOME/auth.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexAccountIdentity {
+    pub logged_in: bool,
+    pub email: Option<String>,
+    pub account_id: Option<String>,
+}
+
+/// Read-only inspection of `$CODEX_HOME/auth.json` returning login status, non-secret JWT email,
+/// and opaque ChatGPT account_id without ever triggering token refreshes.
+pub fn detect_codex_account_identity(codex_home: &Path) -> CodexAccountIdentity {
+    let auth_path = codex_home.join("auth.json");
+    let Ok(raw) = std::fs::read_to_string(&auth_path) else {
+        return CodexAccountIdentity::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return CodexAccountIdentity::default();
+    };
+    let has_api_key = val
+        .get("OPENAI_API_KEY")
+        .or_else(|| val.get("api_key"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let parsed_tokens = serde_json::from_value::<CodexAuthFile>(val)
+        .ok()
+        .and_then(|f| f.tokens);
+    let Some(tokens) = parsed_tokens else {
+        return CodexAccountIdentity {
+            logged_in: has_api_key,
+            email: None,
+            account_id: None,
+        };
+    };
+    let has_any_token = tokens
+        .access_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || tokens
+            .id_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if !has_any_token && !has_api_key {
+        return CodexAccountIdentity::default();
+    }
+    let email = tokens
+        .id_token
+        .as_deref()
+        .and_then(extract_email_from_jwt_payload);
+    CodexAccountIdentity {
+        logged_in: true,
+        email,
+        account_id: tokens.account_id.filter(|s| !s.trim().is_empty()),
+    }
+}
+
+fn extract_email_from_jwt_payload(jwt: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let json: Value = serde_json::from_slice(&decoded).ok()?;
+    json.get("email")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            json.get("https://api.openai.com/profile")
+                .and_then(|p| p.get("email"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub fn resolve_default_codex_home_dir() -> PathBuf {
+    resolve_default_codex_home()
 }
 
 pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {

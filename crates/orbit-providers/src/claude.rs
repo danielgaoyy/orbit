@@ -4512,6 +4512,93 @@ struct ClaudeOAuthEntry {
     rate_limit_tier: Option<String>,
 }
 
+/// Non-secret account identity probed read-only from Claude Code credentials or `claude auth status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeAccountIdentity {
+    pub logged_in: bool,
+    pub email: Option<String>,
+    pub subscription_label: Option<String>,
+}
+
+/// Strictly read-only inspection of a Claude config directory (and optionally `claude auth status`).
+pub async fn detect_claude_account_identity(
+    executable: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> ClaudeAccountIdentity {
+    let resolved_dir = config_dir.map(PathBuf::from).unwrap_or_else(|| {
+        std::env::var("CLAUDE_CONFIG_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|h| !h.is_empty())
+                    .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".claude")
+            })
+    });
+
+    let mut out = ClaudeAccountIdentity::default();
+    let creds_path = resolved_dir.join(".credentials.json");
+    if let Ok(raw) = tokio::fs::read_to_string(&creds_path).await
+        && let Ok(parsed) = serde_json::from_str::<ClaudeCredentialsFile>(&raw)
+        && let Some(oauth) = parsed.claude_ai_oauth
+        && oauth
+            .access_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        out.logged_in = true;
+        out.subscription_label = oauth.subscription_type.or(oauth.rate_limit_tier);
+    }
+
+    if let Some(exe) = executable {
+        let mut cmd = crate::headless_tokio_command(exe);
+        cmd.args(["auth", "status"])
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+        if let Some(dir) = config_dir {
+            cmd.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await
+            && output.status.success()
+            && let Ok(val) = serde_json::from_slice::<Value>(&output.stdout)
+        {
+            if val.get("loggedIn").and_then(Value::as_bool) == Some(true) {
+                out.logged_in = true;
+            }
+            if let Some(email) = val
+                .get("email")
+                .or_else(|| val.get("accountEmail"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.email = Some(email.to_string());
+            }
+            if out.subscription_label.is_none()
+                && let Some(sub) = val
+                    .get("subscriptionType")
+                    .or_else(|| val.get("authMethod"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                out.subscription_label = Some(sub.to_string());
+            }
+        }
+    }
+
+    out
+}
+
 pub async fn probe_claude_quota() -> ProviderQuotaSnapshot {
     let cfg_dir = std::env::var("CLAUDE_CONFIG_DIR")
         .ok()

@@ -790,6 +790,28 @@ export const orbitIpc = {
     invokeNullable("switch_conversation_account", { hostId, agentId, targetSlotId: targetSlotId ?? null, resumePartialTurn }),
   reconcileConversationFailover: (hostId: string, agentId: string, action: T.FailoverReconcileAction): Promise<T.ConversationFailoverState | null> =>
     invokeNullable("reconcile_conversation_failover", { hostId, agentId, action }),
+  startAccountSlotLogin: (
+    hostId: string,
+    provider: T.ProviderKind,
+    options?: {
+      slotId?: string | null;
+      label?: string | null;
+      isolationKind?: T.AccountIsolationKind | null;
+      remoteMode?: boolean;
+    },
+  ): Promise<T.AccountLoginSession | null> =>
+    invokeNullable("start_account_slot_login", {
+      hostId,
+      provider,
+      slotId: options?.slotId ?? null,
+      label: options?.label ?? null,
+      isolationKind: options?.isolationKind ?? null,
+      remoteMode: options?.remoteMode ?? false,
+    }),
+  submitAccountSlotLoginCode: (hostId: string, sessionId: string, code: string): Promise<T.AccountLoginSession | null> =>
+    invokeNullable("submit_account_slot_login_code", { hostId, sessionId, code }),
+  cancelAccountSlotLogin: (hostId: string, sessionId: string): Promise<T.AccountLoginSession | null> =>
+    invokeNullable("cancel_account_slot_login", { hostId, sessionId }),
   getContextOccupancy: (hostId: string, agentId: string): Promise<T.ContextOccupancyBreakdown> =>
     invokeOrFallback("get_context_occupancy", () => ({
       agent_id: agentId, model: "default", context_window_tokens: 200_000, total_used_tokens: 0, occupancy_percent: 0,

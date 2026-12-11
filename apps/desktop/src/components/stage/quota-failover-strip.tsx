@@ -1,7 +1,15 @@
-import { memo, useCallback, useState } from "react";
-import { AlertTriangle, ArrowRightLeft } from "lucide-react";
+import { memo, useCallback, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRightLeft,
+  Plus,
+  RefreshCw,
+  RotateCw,
+} from "lucide-react";
+import { AccountLoginDialog } from "@/components/accounts/account-login-dialog";
 import { Button } from "@/components/ui/button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
+import { DEFAULT_ACCOUNT_SLOT_ID, formatResetRemaining } from "@/lib/accounts";
 import { useI18n } from "@/lib/i18n";
 import {
   type ConversationFailoverState,
@@ -20,13 +28,6 @@ export interface QuotaFailoverStripProps {
   compact?: boolean;
 }
 
-function formatResetClock(iso: string | null): string | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
 export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
   hostId,
   agentId,
@@ -36,26 +37,46 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
 }: QuotaFailoverStripProps) {
   const { t } = useI18n();
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [loginOpen, setLoginOpen] = useState(false);
+
+  const resetFormatters = useMemo(
+    () => ({
+      now: () => t("usage.now"),
+      mins: (mins: number) => t("usage.durationMins", { mins }),
+      hours: (hours: number) => t("usage.durationHours", { hours }),
+      hoursMins: (hours: number, mins: number) => t("usage.durationHoursMins", { hours, mins }),
+      days: (days: number) => t("usage.durationDays", { days }),
+      daysHours: (days: number, hours: number) => t("usage.durationDaysHours", { days, hours }),
+    }),
+    [t],
+  );
 
   const handleSwitch = useCallback(
-    async (targetSlotId: string | null, resumePartialTurn: boolean) => {
+    async (targetSlotId: string | null, resumePartialTurn: boolean, successLabel?: string) => {
       if (busyKey || !hostId || !agentId) return;
       const key = `switch:${targetSlotId ?? "auto"}`;
       setBusyKey(key);
       try {
-        await orbitIpc.switchConversationAccount(
+        const res = await orbitIpc.switchConversationAccount(
           hostId,
           agentId,
           targetSlotId,
           resumePartialTurn,
         );
+        if (res && successLabel) {
+          orbitActions.showToast(
+            res.transfer_tier === "tier2_credential_reload"
+              ? t("accounts.reloadedToast", { label: successLabel })
+              : t("accounts.switchedToast", { label: successLabel }),
+          );
+        }
       } catch (err) {
         orbitActions.showToast(String(err));
       } finally {
         setBusyKey(null);
       }
     },
-    [agentId, busyKey, hostId],
+    [agentId, busyKey, hostId, t],
   );
 
   const handleReconcile = useCallback(
@@ -74,124 +95,277 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
     [agentId, busyKey, hostId],
   );
 
+  const handleRefreshLogin = useCallback(async () => {
+    if (busyKey || !hostId) return;
+    setBusyKey("refresh");
+    try {
+      await Promise.all([
+        orbitIpc.refreshQuotas(hostId).catch(() => null),
+        orbitIpc.listAccountSlots(hostId).catch(() => null),
+      ]);
+      // Reload the session's default credentials immediately if user just re-logged in via CLI.
+      if (failover?.current_slot_id === DEFAULT_ACCOUNT_SLOT_ID || !failover?.current_slot_id) {
+        await orbitIpc.switchConversationAccount(
+          hostId,
+          agentId,
+          DEFAULT_ACCOUNT_SLOT_ID,
+          failover?.status === "paused_partial_turn",
+        );
+      }
+    } catch (err) {
+      orbitActions.showToast(String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  }, [agentId, busyKey, failover?.current_slot_id, failover?.status, hostId]);
+
   if (!failover || failover.status === "idle") {
-    return null;
-  }
-  if (slotCountForProvider <= 1 && failover.status === "offer_available") {
     return null;
   }
 
   const providerLabel = formatProviderLabel(failover.provider);
-  const resetClock = formatResetClock(failover.earliest_reset_at);
+  const resetDuration = formatResetRemaining(failover.earliest_reset_at, resetFormatters);
   const isDanger = failover.status === "all_exhausted" || failover.status === "delivery_uncertain";
+  const isReloginDetected = Boolean(failover.default_credential_changed);
+  const detectedAccount = failover.detected_default_account ?? failover.candidates[0]?.label ?? providerLabel;
+  const effectiveSignedInCount = Math.max(1, slotCountForProvider);
+  const isPausedPartial = failover.status === "paused_partial_turn";
+
+  const headline = (() => {
+    if (isReloginDetected) {
+      return t("failover.reloginDetected", {
+        provider: providerLabel,
+        account: detectedAccount,
+      });
+    }
+    switch (failover.status) {
+      case "burst_backoff":
+        return t("failover.burstBackoff", { count: String(failover.burst_retries) });
+      case "offer_available":
+        return resetDuration
+          ? t("failover.offerAvailableReset", { provider: providerLabel, duration: resetDuration })
+          : t("failover.offerAvailable", { provider: providerLabel });
+      case "switching":
+        return t("failover.switching");
+      case "paused_partial_turn":
+        return failover.partial_turn_summary || t("failover.pausedPartialTurn");
+      case "delivery_uncertain":
+        return t("failover.deliveryUncertain");
+      case "all_exhausted":
+        if (resetDuration) {
+          return t("failover.allExhaustedAt", { provider: providerLabel, time: resetDuration });
+        }
+        return effectiveSignedInCount > 1
+          ? t("failover.allExhaustedPlural", {
+              provider: providerLabel,
+              count: String(effectiveSignedInCount),
+            })
+          : t("failover.allExhausted", {
+              provider: providerLabel,
+              count: String(effectiveSignedInCount),
+            });
+      default:
+        return t("failover.offerAvailable", { provider: providerLabel });
+    }
+  })();
+
+  const subline = (() => {
+    if (failover.status === "all_exhausted" && resetDuration) {
+      return effectiveSignedInCount > 1
+        ? t("failover.allExhaustedPlural", {
+            provider: providerLabel,
+            count: String(effectiveSignedInCount),
+          })
+        : t("failover.allExhausted", {
+            provider: providerLabel,
+            count: String(effectiveSignedInCount),
+          });
+    }
+    if (
+      failover.detail &&
+      failover.status !== "paused_partial_turn" &&
+      failover.status !== "offer_available" &&
+      failover.status !== "all_exhausted" &&
+      !isReloginDetected
+    ) {
+      return failover.detail;
+    }
+    return null;
+  })();
 
   return (
-    <div className={cn("pb-2", compact ? "px-3" : "px-[24px]")}>
-      <div className="border-border-default bg-surface-raised mx-auto flex w-full max-w-[var(--orbit-stage-max-w,740px)] flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5">
-        <div className="flex min-w-0 flex-1 items-center gap-2 text-[13px]">
-          {failover.status === "switching" ? (
-            <OrbitSpinner size={13} className="shrink-0" />
-          ) : (
-            <AlertTriangle
-              className={cn(
-                "size-3.5 shrink-0",
-                isDanger ? "text-signal-danger" : "text-signal-warning",
+    <>
+      <div className={cn("pb-2", compact ? "px-3" : "px-[24px]")}>
+        <div
+          data-slot="quota-failover-strip"
+          className="composer-queue-surface border-border-default bg-surface-raised mx-auto flex w-full max-w-[var(--orbit-stage-max-w,740px)] flex-wrap items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5 text-[13px]">
+            <span className="flex h-[1lh] shrink-0 items-center">
+              {failover.status === "switching" ? (
+                <OrbitSpinner size={13} />
+              ) : (
+                <AlertTriangle
+                  className={cn(
+                    "size-[14px]",
+                    isDanger ? "text-signal-danger" : "text-signal-warning",
+                  )}
+                  aria-hidden="true"
+                />
               )}
-              aria-hidden="true"
-            />
-          )}
-          <div className="min-w-0 flex-1">
-            <span className="text-ink-primary font-medium">
-              {failover.status === "burst_backoff" &&
-                t("failover.burstBackoff", { count: String(failover.burst_retries) })}
-              {failover.status === "offer_available" &&
-                t("failover.offerAvailable", { provider: providerLabel })}
-              {failover.status === "switching" && t("failover.switching")}
-              {failover.status === "paused_partial_turn" &&
-                (failover.partial_turn_summary || t("failover.pausedPartialTurn"))}
-              {failover.status === "delivery_uncertain" && t("failover.deliveryUncertain")}
-              {failover.status === "all_exhausted" &&
-                (resetClock
-                  ? t("failover.allExhaustedAt", { provider: providerLabel, time: resetClock })
-                  : t("failover.allExhausted", { provider: providerLabel }))}
             </span>
-            {failover.detail &&
-              failover.status !== "paused_partial_turn" &&
-              failover.status !== "offer_available" && (
-                <p className="text-ink-muted truncate text-[11px]">{failover.detail}</p>
+            <div className="min-w-0 flex-1">
+              <div className="text-ink-primary font-medium leading-[1.45] text-pretty">
+                {headline}
+              </div>
+              {subline && (
+                <p className="text-ink-muted mt-0.5 text-[11px] leading-[1.35] text-pretty">
+                  {subline}
+                </p>
               )}
+            </div>
           </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {failover.status === "offer_available" &&
-            failover.candidates.map((cand) => (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {isReloginDetected && (
               <Button
-                key={cand.slot_id}
                 type="button"
                 size="xs"
-                variant="outline"
+                variant="default"
                 disabled={busyKey !== null}
-                onClick={() => void handleSwitch(cand.slot_id, false)}
+                onClick={() =>
+                  void handleSwitch(DEFAULT_ACCOUNT_SLOT_ID, isPausedPartial, detectedAccount)
+                }
               >
-                <ArrowRightLeft data-icon="inline-start" />
-                <span>{cand.label}</span>
-                {cand.remaining_percent !== null && (
-                  <span className="text-ink-muted font-mono text-[11px] tabular-nums">
-                    {Math.round(cand.remaining_percent)}%
-                  </span>
+                {busyKey === `switch:${DEFAULT_ACCOUNT_SLOT_ID}` ? (
+                  <OrbitSpinner size={11} />
+                ) : (
+                  <RotateCw data-icon="inline-start" />
                 )}
+                <span>{t("failover.applyNewLogin", { account: detectedAccount })}</span>
               </Button>
-            ))}
+            )}
 
-          {failover.status === "paused_partial_turn" && failover.candidates.length > 0 && (
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={busyKey !== null}
-              onClick={() => void handleSwitch(failover.candidates[0]?.slot_id ?? null, true)}
-            >
-              <ArrowRightLeft data-icon="inline-start" />
-              {t("failover.switchAndResume", {
-                label: failover.candidates[0]?.label ?? "",
-              })}
-            </Button>
-          )}
+            {!isReloginDetected &&
+              (failover.status === "offer_available" || failover.status === "paused_partial_turn") &&
+              failover.candidates.map((cand, idx) => (
+                <Button
+                  key={cand.slot_id}
+                  type="button"
+                  size="xs"
+                  variant={idx === 0 ? "default" : "outline"}
+                  disabled={busyKey !== null}
+                  onClick={() => void handleSwitch(cand.slot_id, isPausedPartial, cand.label)}
+                >
+                  {busyKey === `switch:${cand.slot_id}` ? (
+                    <OrbitSpinner size={11} />
+                  ) : (
+                    <ArrowRightLeft data-icon="inline-start" />
+                  )}
+                  <span>
+                    {isPausedPartial
+                      ? t("failover.switchAndResume", { label: cand.label })
+                      : t("failover.switchToAccount", { label: cand.label })}
+                  </span>
+                  {cand.remaining_percent !== null && (
+                    <span
+                      className={cn(
+                        "font-mono text-[11px] tabular-nums",
+                        idx === 0 ? "opacity-80" : "text-ink-muted",
+                      )}
+                    >
+                      {Math.round(cand.remaining_percent)}%
+                    </span>
+                  )}
+                </Button>
+              ))}
 
-          {failover.status === "delivery_uncertain" && (
-            <>
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={busyKey !== null}
-                onClick={() => void handleReconcile("check_if_delivered")}
-              >
-                {t("failover.reconcileCheck")}
-              </Button>
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={busyKey !== null}
-                onClick={() => void handleReconcile("manual_resend")}
-              >
-                {t("failover.reconcileResend")}
-              </Button>
+            {(failover.status === "all_exhausted" ||
+              (failover.status === "paused_partial_turn" && failover.candidates.length === 0)) && (
+              <>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="default"
+                  disabled={busyKey !== null}
+                  onClick={() => setLoginOpen(true)}
+                >
+                  <Plus data-icon="inline-start" />
+                  <span>{t("failover.signInAnotherAndContinue")}</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleRefreshLogin()}
+                >
+                  {busyKey === "refresh" ? (
+                    <OrbitSpinner size={11} />
+                  ) : (
+                    <RefreshCw data-icon="inline-start" />
+                  )}
+                  <span>{t("failover.refreshLogin")}</span>
+                </Button>
+              </>
+            )}
+
+            {failover.status === "offer_available" && !isReloginDetected && (
               <Button
                 type="button"
                 size="xs"
                 variant="ghost"
                 disabled={busyKey !== null}
-                onClick={() => void handleReconcile("cancel_pending")}
+                onClick={() => setLoginOpen(true)}
               >
-                {t("failover.reconcileCancel")}
+                <Plus data-icon="inline-start" />
+                <span>{t("failover.addAccount")}</span>
               </Button>
-            </>
-          )}
+            )}
+
+            {failover.status === "delivery_uncertain" && (
+              <>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleReconcile("check_if_delivered")}
+                >
+                  {t("failover.reconcileCheck")}
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleReconcile("manual_resend")}
+                >
+                  {t("failover.reconcileResend")}
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleReconcile("cancel_pending")}
+                >
+                  {t("failover.reconcileCancel")}
+                </Button>
+              </>
+            )}
+          </div>
         </div>
       </div>
-    </div>
+
+      <AccountLoginDialog
+        open={loginOpen}
+        onOpenChange={setLoginOpen}
+        hostId={hostId}
+        provider={failover.provider}
+        autoSwitchAgentId={agentId}
+        resumePartialTurn={isPausedPartial}
+      />
+    </>
   );
 });

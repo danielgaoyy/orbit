@@ -4329,6 +4329,10 @@ impl AgentOrchestrator {
             .await;
         let committed_msg_id = prepared.msg_id.clone();
         let committed_turn_id = prepared.turn_id.clone();
+        self.slots.with_state_mut(agent_id, |st| {
+            st.turn_hit_quota = false;
+            st.turn_last_assistant_text = None;
+        });
         if record_human_prompt && let Some(mgr) = self.account_slots().await {
             mgr.record_blocked_prompt(agent_id, committed_msg_id.clone(), prompt_for_blocked)
                 .await;

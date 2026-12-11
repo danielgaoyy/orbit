@@ -204,7 +204,32 @@ impl AgentOrchestrator {
                 item_id,
                 text,
                 streaming,
-            } => self.handle_assistant_text(agent_id, item_id, text, streaming),
+            } => {
+                let already_hit = self.slots.with_state_mut(agent_id, |st| {
+                    st.turn_last_assistant_text = if text.len() <= 600 {
+                        Some(text.clone())
+                    } else {
+                        None
+                    };
+                    st.turn_hit_quota
+                });
+                if !streaming && !already_hit {
+                    let aid_q = agent_id.to_string();
+                    if let Ok(Some(ag)) = self.try_store(move |s| s.get_agent(&aid_q)).await
+                        && let Some(signal) = orbit_providers::is_assistant_quota_exhaustion_message(
+                            ag.provider,
+                            &text,
+                        )
+                    {
+                        self.slots.with_state_mut(agent_id, |st| {
+                            st.turn_hit_quota = true;
+                        });
+                        self.handle_provider_quota_signal(agent_id, &ag, &signal)
+                            .await;
+                    }
+                }
+                self.handle_assistant_text(agent_id, item_id, text, streaming)
+            }
             DriverEvent::ToolCall {
                 call_id,
                 status,
@@ -264,6 +289,23 @@ impl AgentOrchestrator {
                         notice = %message,
                         "Agent emitted runtime notice"
                     );
+                    let aid_q = agent_id.to_string();
+                    if let Ok(Some(ag)) = self.try_store(move |s| s.get_agent(&aid_q)).await {
+                        let signal = orbit_providers::classify_provider_quota_signal(
+                            ag.provider,
+                            None,
+                            &message,
+                            None,
+                            None,
+                        );
+                        if signal.kind == orbit_protocol::QuotaSignalKind::EntitlementExhausted {
+                            self.slots.with_state_mut(agent_id, |st| {
+                                st.turn_hit_quota = true;
+                            });
+                            self.handle_provider_quota_signal(agent_id, &ag, &signal)
+                                .await;
+                        }
+                    }
                 }
                 if (level == "compaction" || level == "compaction_live")
                     && let Some(router) = self.personal_router().await
@@ -1547,10 +1589,8 @@ impl AgentOrchestrator {
                 }
                 if was_running_turn {
                     effects.completed_running_turn = true;
-                    if let Some(mgr) = self.account_slots().await {
-                        mgr.take_blocked_prompt(agent_id).await;
-                        mgr.record_turn_succeeded(agent_id).await;
-                    }
+                    self.settle_turn_quota_or_success(agent_id, prev.as_ref())
+                        .await;
                 }
                 if was_foreground_busy && !was_initializing {
                     should_touch_activity = true;
@@ -1588,10 +1628,8 @@ impl AgentOrchestrator {
                 }
                 if was_running_turn {
                     effects.completed_running_turn = true;
-                    if let Some(mgr) = self.account_slots().await {
-                        mgr.take_blocked_prompt(agent_id).await;
-                        mgr.record_turn_succeeded(agent_id).await;
-                    }
+                    self.settle_turn_quota_or_success(agent_id, prev.as_ref())
+                        .await;
                 }
                 self.subagent_scheduler.release_slot(agent_id);
                 if was_foreground_busy {
@@ -1650,62 +1688,12 @@ impl AgentOrchestrator {
                         signal.kind,
                         orbit_protocol::QuotaSignalKind::BurstBackoff
                             | orbit_protocol::QuotaSignalKind::EntitlementExhausted
-                    ) && let Some(mgr) = self.account_slots().await
-                        && mgr
-                            .list_slots()
-                            .await
-                            .iter()
-                            .any(|s| s.provider == ag.provider)
-                    {
-                        let aid_partial = agent_id.to_string();
-                        let has_partial = self
-                            .with_store(move |s| {
-                                has_turn_partial_output_or_mutating_tool(s, &aid_partial)
-                            })
-                            .await
-                            .unwrap_or(false);
-                        let quotas = mgr.cached_quotas().await;
-                        let curr_slot = ag
-                            .account_slot_id()
-                            .map(ToOwned::to_owned)
-                            .or(mgr.default_slot_for(ag.provider).await);
-                        let (directive, fstate) = mgr
-                            .on_quota_signal(
-                                agent_id,
-                                ag.provider,
-                                curr_slot.as_deref(),
-                                &signal,
-                                has_partial,
-                                None,
-                                &quotas,
-                            )
+                    ) {
+                        self.slots.with_state_mut(agent_id, |st| {
+                            st.turn_hit_quota = true;
+                        });
+                        self.handle_provider_quota_signal(agent_id, ag, &signal)
                             .await;
-                        let _ = self
-                            .broadcast_tx
-                            .send(DaemonBroadcast::ConversationFailoverUpdated(fstate));
-                        if let crate::account_slots::FailoverDirective::AutoSwitch {
-                            target_slot_id,
-                        } = directive
-                        {
-                            let orch_sw = Arc::clone(self);
-                            let aid_sw = agent_id.to_string();
-                            tokio::spawn(async move {
-                                if let Err(err) = orch_sw
-                                    .switch_conversation_account(
-                                        &aid_sw,
-                                        Some(target_slot_id),
-                                        false,
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!(
-                                        agent_id = %aid_sw,
-                                        error = %err,
-                                        "auto account failover switch failed"
-                                    );
-                                }
-                            });
-                        }
                     }
                     if !ag.background {
                         next_attention = Some(AttentionState::Error);
@@ -1850,6 +1838,138 @@ impl AgentOrchestrator {
                 .await;
         }
         Ok(Some((TimelinePayload::StatusChanged { status }, effects)))
+    }
+
+    async fn settle_turn_quota_or_success(
+        self: &Arc<Self>,
+        agent_id: &str,
+        prev: Option<&AgentSummary>,
+    ) {
+        let (mut hit_quota, last_text) = self
+            .slots
+            .with_existing_state_mut(agent_id, |st| {
+                (
+                    std::mem::replace(&mut st.turn_hit_quota, false),
+                    st.turn_last_assistant_text.take(),
+                )
+            })
+            .unwrap_or((false, None));
+        if !hit_quota
+            && let (Some(ag), Some(text)) = (prev, last_text.as_deref())
+            && let Some(signal) =
+                orbit_providers::is_assistant_quota_exhaustion_message(ag.provider, text)
+        {
+            hit_quota = true;
+            self.handle_provider_quota_signal(agent_id, ag, &signal)
+                .await;
+        }
+        if !hit_quota && let Some(mgr) = self.account_slots().await {
+            mgr.take_blocked_prompt(agent_id).await;
+            mgr.record_turn_succeeded(agent_id).await;
+        }
+    }
+
+    async fn handle_provider_quota_signal(
+        self: &Arc<Self>,
+        agent_id: &str,
+        ag: &AgentSummary,
+        signal: &orbit_protocol::QuotaSignal,
+    ) {
+        let Some(mgr) = self.account_slots().await else {
+            return;
+        };
+        let aid_partial = agent_id.to_string();
+        let has_partial = self
+            .with_store(move |s| has_turn_partial_output_or_mutating_tool(s, &aid_partial))
+            .await
+            .unwrap_or(false);
+        let curr_slot = ag
+            .account_slot_id()
+            .map(ToOwned::to_owned)
+            .or(mgr.default_slot_for(ag.provider).await);
+        let is_running_default = curr_slot
+            .as_deref()
+            .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
+
+        // If this session is running on the host's default CLI login and just hit entitlement
+        // exhaustion, probe whether the user already re-logged into a DIFFERENT account externally
+        // (e.g. `agy login` in a terminal while this long-lived `agy acp` process still cached the
+        // old OAuth token in memory).
+        let mut external_relogin_account: Option<String> = None;
+        if signal.kind == orbit_protocol::QuotaSignalKind::EntitlementExhausted
+            && is_running_default
+        {
+            let started_hash = self
+                .slots
+                .with_existing_state(agent_id, |st| st.started_account_principal_hash.clone())
+                .flatten();
+            if let Some((fresh_email, fresh_hash)) =
+                mgr.refresh_default_identity_for(ag.provider).await
+            {
+                let principal_changed =
+                    started_hash.is_some() && fresh_hash.is_some() && started_hash != fresh_hash;
+                let fresh_quota_has_headroom =
+                    if !principal_changed && ag.provider == ProviderKind::Antigravity {
+                        // Even if the shim predated this daemon restart (started_hash unknown), a
+                        // fresh `/usage` probe returning > 5% remaining on the host default login
+                        // proves this live `agy acp` shim is pinned to a stale exhausted account.
+                        mgr.probe_single_slot_quota(
+                            ag.provider,
+                            orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID,
+                        )
+                        .await
+                        .is_some_and(|snap| {
+                            snap.error.is_none()
+                                && !snap.windows.is_empty()
+                                && snap
+                                    .windows
+                                    .iter()
+                                    .filter(|w| !w.unknown)
+                                    .all(|w| (100.0 - w.used_percent) > 5.0)
+                        })
+                    } else {
+                        false
+                    };
+                if principal_changed || fresh_quota_has_headroom {
+                    external_relogin_account = Some(fresh_email.unwrap_or_else(|| {
+                        format!("{} (New Sign-in)", ag.provider.display_name())
+                    }));
+                }
+            }
+        }
+
+        let quotas = mgr.cached_quotas().await;
+        let (directive, fstate) = mgr
+            .on_quota_signal_with_relogin(
+                agent_id,
+                ag.provider,
+                curr_slot.as_deref(),
+                signal,
+                has_partial,
+                None,
+                &quotas,
+                external_relogin_account,
+            )
+            .await;
+        let _ = self
+            .broadcast_tx
+            .send(DaemonBroadcast::ConversationFailoverUpdated(fstate));
+        if let crate::account_slots::FailoverDirective::AutoSwitch { target_slot_id } = directive {
+            let orch_sw = Arc::clone(self);
+            let aid_sw = agent_id.to_string();
+            tokio::spawn(async move {
+                if let Err(err) = orch_sw
+                    .switch_conversation_account(&aid_sw, Some(target_slot_id), false)
+                    .await
+                {
+                    tracing::warn!(
+                        agent_id = %aid_sw,
+                        error = %err,
+                        "auto account failover switch failed"
+                    );
+                }
+            });
+        }
     }
 
     fn handle_assistant_text(

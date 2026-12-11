@@ -15,6 +15,9 @@ use crate::ProviderKind;
 /// Hard upper bound per `(HostId, ProviderKind)` slot pool.
 pub const MAX_ACCOUNT_SLOTS_PER_PROVIDER: usize = 3;
 
+/// Reserved virtual slot ID representing the host's default CLI login (e.g., OS keyring / `~/.codex` / `~/.claude`).
+pub const DEFAULT_ACCOUNT_SLOT_ID: &str = "default";
+
 /// Label key persisted inside `AgentSummary.labels` binding a running session to an account slot.
 pub const LABEL_ACCOUNT_SLOT_ID: &str = "orbit.account_slot_id";
 /// Label key persisted inside `AgentSummary.labels` counting seamless in-place switches.
@@ -70,6 +73,10 @@ pub struct ProviderAccountSlot {
     pub label: String,
     #[serde(default)]
     pub isolation_kind: AccountIsolationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    #[serde(default)]
+    pub is_system_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal_hash: Option<String>,
     #[serde(default)]
@@ -174,6 +181,50 @@ pub struct ConversationFailoverState {
     pub partial_turn_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// True when the host's default CLI login changed externally since this conversation's shim started.
+    #[serde(default)]
+    pub default_credential_changed: bool,
+    /// Non-secret display email/label of the newly detected default CLI login when external re-login occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_default_account: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Lifecycle status of an interactive one-click account login flow managed by the daemon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountLoginSessionStatus {
+    #[default]
+    Starting,
+    WaitingForBrowser,
+    Completed,
+    DuplicateAccount,
+    Failed,
+    Cancelled,
+}
+
+/// Safe public projection of an interactive guided account login session (zero tokens/paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountLoginSession {
+    pub session_id: String,
+    pub provider: ProviderKind,
+    pub slot_id: String,
+    #[serde(default)]
+    pub status: AccountLoginSessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_code: Option<String>,
+    #[serde(default)]
+    pub needs_code_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of_slot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -197,6 +248,8 @@ mod tests {
             provider: ProviderKind::Codex,
             label: "Work".into(),
             isolation_kind: AccountIsolationKind::EnvDir,
+            account_email: Some("work@example.com".into()),
+            is_system_default: false,
             principal_hash: Some("sha256:abcd".into()),
             is_default: true,
             auth_state: AccountSlotAuthState::Ready,
@@ -210,5 +263,26 @@ mod tests {
         assert!(!raw.contains("auth.json"));
         let decoded: ProviderAccountSlot = serde_json::from_str(&raw).expect("roundtrip");
         assert_eq!(decoded, slot);
+
+        let login = AccountLoginSession {
+            session_id: "login_1".into(),
+            provider: ProviderKind::Antigravity,
+            slot_id: "slot_2".into(),
+            status: AccountLoginSessionStatus::WaitingForBrowser,
+            auth_url: Some("https://accounts.google.com/o/oauth2/auth".into()),
+            device_code: None,
+            needs_code_input: false,
+            account_email: None,
+            duplicate_of_slot_id: None,
+            detail: Some("Waiting for browser authorization".into()),
+            error: None,
+            updated_at: Utc::now(),
+        };
+        let login_raw = serde_json::to_string(&login).expect("serialize login");
+        assert!(!login_raw.contains("refresh_token"));
+        assert!(!login_raw.contains("access_token"));
+        let login_dec: AccountLoginSession =
+            serde_json::from_str(&login_raw).expect("roundtrip login");
+        assert_eq!(login_dec, login);
     }
 }

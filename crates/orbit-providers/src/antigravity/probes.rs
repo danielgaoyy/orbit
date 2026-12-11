@@ -218,6 +218,15 @@ pub(super) async fn run_agy_print_json_cmd(
     slash_cmd: &str,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
+    run_agy_print_json_cmd_with_home(executable, slash_cmd, timeout, None).await
+}
+
+pub(super) async fn run_agy_print_json_cmd_with_home(
+    executable: &Path,
+    slash_cmd: &str,
+    timeout: Duration,
+    isolated_home: Option<&Path>,
+) -> std::io::Result<std::process::Output> {
     let mut cmd = crate::headless_tokio_command(executable);
     cmd.args(["-p", slash_cmd, "--output-format", "json"])
         .env("NO_COLOR", "1")
@@ -226,6 +235,10 @@ pub(super) async fn run_agy_print_json_cmd(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    if let Some(home) = isolated_home {
+        cmd.env("HOME", home);
+        cmd.env("USERPROFILE", home);
+    }
 
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take();
@@ -399,6 +412,259 @@ pub async fn probe_antigravity_quota(executable: &Path) -> ProviderQuotaSnapshot
         AGY_PROBE_LOCK_WAIT_TIMEOUT,
     )
     .await
+}
+
+/// Read-only per-slot Antigravity quota probe running `agy -p /usage` inside an isolated
+/// slot home directory (`<slot_dir>/.gemini/antigravity-cli/antigravity-oauth-token`).
+pub async fn probe_antigravity_quota_in_dir(
+    executable: &Path,
+    isolated_home: &Path,
+    slot_id: &str,
+) -> ProviderQuotaSnapshot {
+    let token_file = isolated_home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    if !token_file.is_file() {
+        return ProviderQuotaSnapshot {
+            provider: ProviderKind::Antigravity,
+            account_slot_id: Some(slot_id.to_string()),
+            account_label: None,
+            windows: Vec::new(),
+            credits_remaining: None,
+            error: Some("Antigravity account slot is not signed in".to_string()),
+            updated_at: Utc::now(),
+        };
+    }
+
+    let mut account_label = None;
+    let mut windows = Vec::new();
+    let mut credits_remaining = None;
+    let mut error = None;
+    let mut usage_succeeded = false;
+
+    match run_agy_print_json_cmd_with_home(
+        executable,
+        "/usage",
+        AGY_USAGE_PROBE_TIMEOUT,
+        Some(isolated_home),
+    )
+    .await
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Ok(env) = serde_json::from_str::<AgyUsageEnvelope>(&stdout)
+                && env.status.as_deref() == Some("SUCCESS")
+                && let Some(data) = env.command.and_then(|c| c.data)
+            {
+                usage_succeeded = true;
+                account_label = data.tier.or(data.plan);
+                credits_remaining = data.remaining_credits.filter(|c| *c > 0.0);
+                for grp in data.groups.unwrap_or_default() {
+                    for b in grp.buckets.unwrap_or_default() {
+                        let (used_pct, unknown) = match b.remaining_fraction {
+                            Some(raw) if raw.is_finite() => {
+                                let rem = raw.clamp(0.0, 1.0);
+                                (((1.0 - rem) * 1000.0).round() / 10.0, false)
+                            }
+                            _ => (0.0, true),
+                        };
+                        let resets_at = b
+                            .reset_time
+                            .as_deref()
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|d| d.with_timezone(&Utc));
+                        windows.push(QuotaWindow {
+                            label: format!("{} · {}", grp.name, b.name),
+                            used_percent: used_pct,
+                            resets_at,
+                            unknown,
+                        });
+                    }
+                }
+            } else if !out.status.success() {
+                let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout_msg = stdout.trim().to_string();
+                error = Some(if !stderr_msg.is_empty() {
+                    stderr_msg
+                } else if !stdout_msg.is_empty() {
+                    stdout_msg
+                } else {
+                    format!("agy /usage exited with {}", out.status)
+                });
+            }
+        }
+        Err(e) => error = Some(e.to_string()),
+    }
+
+    if usage_succeeded
+        && credits_remaining.is_none()
+        && let Ok(out) = run_agy_print_json_cmd_with_home(
+            executable,
+            "/credits",
+            AGY_CREDITS_PROBE_TIMEOUT,
+            Some(isolated_home),
+        )
+        .await
+        && let Ok(env) = serde_json::from_slice::<AgyUsageEnvelope>(&out.stdout)
+        && let Some(c) = env
+            .command
+            .and_then(|cmd| cmd.data)
+            .and_then(|d| d.remaining_credits)
+        && c > 0.0
+    {
+        credits_remaining = Some(c);
+    }
+
+    ProviderQuotaSnapshot {
+        provider: ProviderKind::Antigravity,
+        account_slot_id: Some(slot_id.to_string()),
+        account_label,
+        windows,
+        credits_remaining,
+        error,
+        updated_at: Utc::now(),
+    }
+}
+
+/// Non-secret authentication status parsed from `agy login --status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AntigravityLoginStatus {
+    pub logged_in: bool,
+    pub email: Option<String>,
+    pub auth_method: Option<String>,
+}
+
+/// Parse stdout/stderr of `agy login --status` (e.g. `Signed in as user@gmail.com (Google OAuth).`).
+pub fn parse_agy_login_status_output(output: &str) -> AntigravityLoginStatus {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("Signed in as ")
+            .or_else(|| trimmed.strip_prefix("Logged in as "))
+        else {
+            continue;
+        };
+        let rest = rest.trim().trim_end_matches('.');
+        if rest.is_empty() {
+            continue;
+        }
+        if let Some(open) = rest.find(" (") {
+            let email = rest[..open].trim().to_string();
+            let method = rest[open + 2..]
+                .trim()
+                .trim_end_matches(')')
+                .trim()
+                .to_string();
+            return AntigravityLoginStatus {
+                logged_in: true,
+                email: (!email.is_empty()).then_some(email),
+                auth_method: (!method.is_empty()).then_some(method),
+            };
+        }
+        return AntigravityLoginStatus {
+            logged_in: true,
+            email: Some(rest.to_string()),
+            auth_method: None,
+        };
+    }
+    AntigravityLoginStatus::default()
+}
+
+/// Probe `agy login --status` for either the host default keyring (`isolated_home = None`,
+/// serialized through `AgyProbeGuard`) or an isolated OAuth slot home directory.
+pub async fn probe_antigravity_login_status(
+    executable: &Path,
+    isolated_home: Option<&Path>,
+) -> AntigravityLoginStatus {
+    if let Some(home) = isolated_home {
+        let token_file = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token");
+        if !token_file.is_file() {
+            return AntigravityLoginStatus::default();
+        }
+    }
+
+    let _guard = if isolated_home.is_none() {
+        match acquire_agy_probe_guard(
+            agy_probe_mutex(),
+            default_agy_probe_lock_path().as_deref(),
+            Duration::from_secs(6),
+        )
+        .await
+        {
+            Ok(g) => Some(g),
+            Err(_) => return AntigravityLoginStatus::default(),
+        }
+    } else {
+        None
+    };
+
+    let mut cmd = crate::headless_tokio_command(executable);
+    cmd.args(["login", "--status"])
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    if let Some(home) = isolated_home {
+        cmd.env("HOME", home);
+        cmd.env("USERPROFILE", home);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return AntigravityLoginStatus::default();
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let mut err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(Duration::from_secs(8), child.wait()).await {
+        Ok(Ok(status)) if status.success() => {
+            let out_bytes = tokio::time::timeout(Duration::from_millis(400), &mut out_task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            let err_bytes = tokio::time::timeout(Duration::from_millis(400), &mut err_task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out_bytes),
+                String::from_utf8_lossy(&err_bytes)
+            );
+            let mut parsed = parse_agy_login_status_output(&combined);
+            if !parsed.logged_in {
+                parsed.logged_in = true;
+            }
+            parsed
+        }
+        _ => {
+            out_task.abort();
+            err_task.abort();
+            let _ = child.kill().await;
+            AntigravityLoginStatus::default()
+        }
+    }
 }
 
 pub(super) fn truncate_preview(s: &str, max_chars: usize) -> String {

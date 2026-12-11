@@ -15,9 +15,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use orbit_crypto::PairingOffer;
 use orbit_protocol::{
-    AccountFailoverPolicy, AccountIsolationKind, AcpAgentAvailability, AcpAgentSpec,
-    AcpProbeResult, ActiveTurnBehavior, AgentProfile, AgentStatus, AgentSummary, ArtifactDetail,
-    ArtifactSummary, AttentionState, BrowserPolicyConfig, BrowserSessionSummary,
+    AccountFailoverPolicy, AccountIsolationKind, AccountLoginSession, AcpAgentAvailability,
+    AcpAgentSpec, AcpProbeResult, ActiveTurnBehavior, AgentProfile, AgentStatus, AgentSummary,
+    ArtifactDetail, ArtifactSummary, AttentionState, BrowserPolicyConfig, BrowserSessionSummary,
     ConditionalTimerRecord, ConditionalTimerState, ConnectedHostSummary, ContextOccupancyBreakdown,
     ConversationFailoverState, ConversationFailoverStatus, DiscoveredProject,
     EffectiveTaskRouteView, EventTriggerDelivery, ExternalMcpServerRecord, FailoverReconcileAction,
@@ -1289,6 +1289,7 @@ impl OrbitAppCore {
             account_capabilities: state.account_capabilities.clone(),
             account_failover_policy: state.account_failover_policy.clone(),
             active_failovers: state.active_failovers.clone(),
+            active_account_logins: state.active_account_logins.clone(),
             qa_verdicts_by_agent: state.qa_verdicts_by_agent.clone(),
         })
     }

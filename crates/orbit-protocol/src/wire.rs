@@ -3247,6 +3247,31 @@ pub enum WireMessage {
         request_id: Option<Uuid>,
         state: Box<ConversationFailoverState>,
     },
+    StartAccountSlotLogin {
+        request_id: Uuid,
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation_kind: Option<AccountIsolationKind>,
+        #[serde(default)]
+        remote_mode: bool,
+    },
+    SubmitAccountSlotLoginCode {
+        request_id: Uuid,
+        session_id: String,
+        code: String,
+    },
+    CancelAccountSlotLogin {
+        request_id: Uuid,
+        session_id: String,
+    },
+    AccountLoginSessionUpdated {
+        request_id: Option<Uuid>,
+        session: Box<AccountLoginSession>,
+    },
 
     RpcError {
         request_id: Option<Uuid>,
@@ -3457,6 +3482,7 @@ impl WireMessage {
             | Self::QaVerificationSnapshot { request_id, .. }
             | Self::AccountSlotsSnapshot { request_id, .. }
             | Self::ConversationFailoverUpdated { request_id, .. }
+            | Self::AccountLoginSessionUpdated { request_id, .. }
             | Self::RpcError { request_id, .. } => *request_id,
 
             Self::Hello { .. }
@@ -3776,7 +3802,10 @@ impl WireMessage {
             | Self::SetDefaultAccountSlot { .. }
             | Self::SetAccountFailoverPolicy { .. }
             | Self::SwitchConversationAccount { .. }
-            | Self::ReconcileConversationFailover { .. } => None,
+            | Self::ReconcileConversationFailover { .. }
+            | Self::StartAccountSlotLogin { .. }
+            | Self::SubmitAccountSlotLoginCode { .. }
+            | Self::CancelAccountSlotLogin { .. } => None,
         }
     }
 

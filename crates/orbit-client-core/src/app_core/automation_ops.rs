@@ -284,6 +284,44 @@ impl OrbitAppCore {
             [host_id, 45, "switch conversation account"] own(agent_id) => |request_id| WireMessage::SwitchConversationAccount { request_id, agent_id, target_slot_id, resume_partial_turn };
         pub async fn reconcile_conversation_failover_on_host(self: &Arc<Self>, host_id: &str, agent_id: &str, action: FailoverReconcileAction) -> ConversationFailoverState
             [host_id, 15, "reconcile failover"] own(agent_id) => |request_id| WireMessage::ReconcileConversationFailover { request_id, agent_id, action };
+        #[allow(clippy::too_many_arguments)]
+        pub async fn start_account_slot_login_on_host(
+            self: &Arc<Self>,
+            host_id: &str,
+            provider: ProviderKind,
+            slot_id: Option<String>,
+            label: Option<String>,
+            isolation_kind: Option<AccountIsolationKind>,
+            remote_mode: bool,
+        ) -> AccountLoginSession
+            [host_id, 20, "start account login"] => |request_id| WireMessage::StartAccountSlotLogin {
+                request_id,
+                provider,
+                slot_id,
+                label,
+                isolation_kind,
+                remote_mode,
+            };
+        pub async fn submit_account_slot_login_code_on_host(
+            self: &Arc<Self>,
+            host_id: &str,
+            session_id: &str,
+            code: &str,
+        ) -> AccountLoginSession
+            [host_id, 15, "submit account login code"] own(session_id, code) => |request_id| WireMessage::SubmitAccountSlotLoginCode {
+                request_id,
+                session_id,
+                code,
+            };
+        pub async fn cancel_account_slot_login_on_host(
+            self: &Arc<Self>,
+            host_id: &str,
+            session_id: &str,
+        ) -> AccountLoginSession
+            [host_id, 15, "cancel account login"] own(session_id) => |request_id| WireMessage::CancelAccountSlotLogin {
+                request_id,
+                session_id,
+            };
         pub async fn start_goal_run_on_host(self: &Arc<Self>, req: StartGoalRunRequest) -> GoalRunRecord
             [&req.host_id, 20, "start goal run"] => |request_id| WireMessage::StartGoalRun {
                 request_id, agent_id: req.agent_id, objective: req.objective, criteria: req.criteria,

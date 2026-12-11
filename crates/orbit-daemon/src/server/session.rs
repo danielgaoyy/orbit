@@ -1181,7 +1181,7 @@ async fn run_client_session_loop(
                     }
                     DaemonBroadcast::AccountSlotsUpdated => {
                         if !is_mesh {
-                            Some(runtime.build_account_slots_snapshot(None).await)
+                            Some(runtime.build_account_slots_snapshot_cached(None).await)
                         } else {
                             None
                         }
@@ -1193,6 +1193,12 @@ async fn run_client_session_loop(
                                 request_id: None,
                                 state: Box::new(state),
                             })
+                    }
+                    DaemonBroadcast::AccountLoginSessionUpdated(session) => {
+                        (!is_mesh).then_some(WireMessage::AccountLoginSessionUpdated {
+                            request_id: None,
+                            session: Box::new(session),
+                        })
                     }
                 };
                 if let Some(msg) = maybe_msg

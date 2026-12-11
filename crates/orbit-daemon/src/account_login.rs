@@ -1,0 +1,881 @@
+//! Guided One-Click Interactive Account Login Runner for `AccountSlotsManager`.
+//!
+//! Spawns isolated provider CLI login flows (`agy login`, `codex login`, `claude auth login`,
+//! `gcloud auth application-default login`) without polluting the host's primary credentials or
+//! launching a browser with an overridden `HOME` directory.
+//!
+//! Security & Privacy Invariants:
+//! - Temporary browser-interceptor shims live under `$ORBIT_HOME/runtime/login-shim-<id>` (`0o700`)
+//!   and are deleted immediately on completion, cancellation, or error.
+//! - `AccountLoginSession` NEVER carries OAuth access/refresh tokens, API keys, or local paths.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use orbit_protocol::{
+    AccountIsolationKind, AccountLoginSession, AccountLoginSessionStatus, AccountSlotAuthState,
+    DEFAULT_ACCOUNT_SLOT_ID, ProviderKind,
+};
+use orbit_providers::find_provider_executable;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{RwLock, broadcast, mpsc};
+use uuid::Uuid;
+
+use crate::account_slots::{AccountSlotsManager, principal_hash_for_identity};
+use crate::manager::DaemonBroadcast;
+
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const INITIAL_URL_WAIT: Duration = Duration::from_millis(2500);
+
+struct ActiveLoginHandle {
+    session: AccountLoginSession,
+    stdin_tx: Option<mpsc::Sender<String>>,
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    cleanup_slot_on_abort: bool,
+    provider: ProviderKind,
+    slot_id: String,
+}
+
+pub struct AccountLoginManager {
+    home_dir: PathBuf,
+    active: Arc<RwLock<HashMap<String, ActiveLoginHandle>>>,
+}
+
+impl AccountLoginManager {
+    pub fn new(home_dir: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            home_dir: home_dir.to_path_buf(),
+            active: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    pub async fn get_session(&self, session_id: &str) -> Option<AccountLoginSession> {
+        self.active
+            .read()
+            .await
+            .get(session_id)
+            .map(|h| h.session.clone())
+    }
+
+    /// Start a guided one-click interactive login flow for `provider`.
+    ///
+    /// - `slot_id = None`: auto-creates a new isolated slot (cleaned up automatically if the user
+    ///   cancels before signing in).
+    /// - `slot_id = Some("default")`: signs into (or switches) the host's default CLI login.
+    /// - `slot_id = Some("slot_N")`: signs into / re-authenticates that existing isolated slot.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_login(
+        self: &Arc<Self>,
+        slots_mgr: Arc<AccountSlotsManager>,
+        broadcast_tx: broadcast::Sender<DaemonBroadcast>,
+        provider: ProviderKind,
+        slot_id: Option<String>,
+        label: Option<String>,
+        isolation_kind: Option<AccountIsolationKind>,
+        remote_mode: bool,
+    ) -> anyhow::Result<AccountLoginSession> {
+        let mut created_fresh_slot = false;
+        let (target_slot_id, target_isolation) = match slot_id.as_deref().map(str::trim) {
+            Some(DEFAULT_ACCOUNT_SLOT_ID) => (
+                DEFAULT_ACCOUNT_SLOT_ID.to_string(),
+                AccountIsolationKind::EnvDir,
+            ),
+            Some(existing_id) if !existing_id.is_empty() => {
+                let slot = slots_mgr
+                    .get_slot(provider, existing_id)
+                    .await
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "account slot `{existing_id}` not found for {}",
+                            provider.display_name()
+                        )
+                    })?;
+                (slot.slot_id, slot.isolation_kind)
+            }
+            _ => {
+                let existing_count = slots_mgr
+                    .list_effective_slots()
+                    .await
+                    .into_iter()
+                    .filter(|s| s.provider == provider)
+                    .count();
+                let auto_label = label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        format!("{} #{}", provider.display_name(), existing_count + 1)
+                    });
+                let (slot, _, _) = slots_mgr
+                    .create_slot(provider, auto_label, isolation_kind)
+                    .await?;
+                created_fresh_slot = true;
+                let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                (slot.slot_id, slot.isolation_kind)
+            }
+        };
+
+        let (program, args, env_overrides, initial_needs_code) = match build_login_command(
+            &slots_mgr,
+            provider,
+            &target_slot_id,
+            target_isolation,
+            remote_mode,
+        ) {
+            Ok(spec) => spec,
+            Err(err) => {
+                if created_fresh_slot {
+                    let _ = slots_mgr.delete_slot(provider, &target_slot_id).await;
+                    let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                }
+                return Err(err);
+            }
+        };
+
+        let session_id = format!("alogin_{}", Uuid::new_v4().simple());
+        let shim_dir = create_browser_interceptor_dir(&self.home_dir, &session_id)?;
+
+        let mut cmd = tokio::process::Command::new(&program);
+        cmd.args(&args)
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        orbit_providers::apply_cached_shell_env(&mut cmd);
+
+        // Prepend browser-interceptor shim directory to PATH and set BROWSER so CLIs never open
+        // a broken browser under an isolated HOME; instead they emit `ORBIT_AUTH_URL=<url>`.
+        if let Some(ref dir) = shim_dir {
+            let helper = dir.join("orbit-open-url");
+            cmd.env("BROWSER", &helper);
+            let existing_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![dir.clone()];
+            paths.extend(std::env::split_paths(&existing_path));
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+        for (k, v) in env_overrides {
+            cmd.env(k, v);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                cleanup_shim_dir(shim_dir.as_deref());
+                if created_fresh_slot {
+                    let _ = slots_mgr.delete_slot(provider, &target_slot_id).await;
+                    let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                }
+                anyhow::bail!("failed to launch {} login: {err}", provider.display_name());
+            }
+        };
+
+        let mut child_stdin = child.stdin.take();
+        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr.take();
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(8);
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready_notify = Arc::new(tokio::sync::Notify::new());
+
+        let initial_session = AccountLoginSession {
+            session_id: session_id.clone(),
+            provider,
+            slot_id: target_slot_id.clone(),
+            status: AccountLoginSessionStatus::Starting,
+            auth_url: None,
+            device_code: None,
+            needs_code_input: initial_needs_code,
+            account_email: None,
+            duplicate_of_slot_id: None,
+            detail: Some(format!("Starting {} sign-in…", provider.display_name())),
+            error: None,
+            updated_at: Utc::now(),
+        };
+
+        {
+            let mut map = self.active.write().await;
+            map.insert(
+                session_id.clone(),
+                ActiveLoginHandle {
+                    session: initial_session.clone(),
+                    stdin_tx: Some(stdin_tx),
+                    cancel_tx: Some(cancel_tx),
+                    cleanup_slot_on_abort: created_fresh_slot,
+                    provider,
+                    slot_id: target_slot_id.clone(),
+                },
+            );
+        }
+
+        // Forward submitted authorization codes to child stdin.
+        tokio::spawn(async move {
+            while let Some(code) = stdin_rx.recv().await {
+                if let Some(ref mut sin) = child_stdin {
+                    let line = format!("{}\n", code.trim());
+                    let _ = sin.write_all(line.as_bytes()).await;
+                    let _ = sin.flush().await;
+                }
+            }
+        });
+
+        let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
+        if let Some(out) = child_stdout {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(out).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if tx.send(line).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        if let Some(err) = child_stderr {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(err).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if tx.send(line).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(line_tx);
+
+        let active_bg = Arc::clone(&self.active);
+        let ready_bg = Arc::clone(&ready_notify);
+        let sid_bg = session_id.clone();
+        let slot_bg = target_slot_id.clone();
+
+        tokio::spawn(async move {
+            let mut last_error_line: Option<String> = None;
+            let timeout = tokio::time::sleep(LOGIN_TIMEOUT);
+            tokio::pin!(timeout);
+
+            let exit_outcome: Result<std::process::ExitStatus, String> = loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        let _ = child.kill().await;
+                        break Err("__cancelled__".to_string());
+                    }
+                    maybe_line = line_rx.recv() => {
+                        if let Some(line) = maybe_line {
+                            let changed = apply_login_output_line(
+                                &active_bg,
+                                &sid_bg,
+                                &line,
+                                &mut last_error_line,
+                            )
+                            .await;
+                            if let Some(updated) = changed {
+                                ready_bg.notify_waiters();
+                                let _ = broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(updated));
+                            }
+                        } else {
+                            match child.wait().await {
+                                Ok(st) => break Ok(st),
+                                Err(e) => break Err(e.to_string()),
+                            }
+                        }
+                    }
+                    status_res = child.wait() => {
+                        // Drain remaining buffered lines briefly before finalizing.
+                        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                        while let Ok(Some(line)) = tokio::time::timeout_at(drain_deadline, line_rx.recv()).await {
+                            let _ = apply_login_output_line(
+                                &active_bg,
+                                &sid_bg,
+                                &line,
+                                &mut last_error_line,
+                            )
+                            .await;
+                        }
+                        match status_res {
+                            Ok(st) => break Ok(st),
+                            Err(e) => break Err(e.to_string()),
+                        }
+                    }
+                    _ = &mut timeout => {
+                        let _ = child.kill().await;
+                        break Err("Sign-in timed out after 5 minutes. Please try again.".to_string());
+                    }
+                }
+            };
+
+            cleanup_shim_dir(shim_dir.as_deref());
+
+            match exit_outcome {
+                Ok(status) if status.success() => {
+                    let final_session = finalize_successful_login(
+                        &active_bg,
+                        &slots_mgr,
+                        &broadcast_tx,
+                        &sid_bg,
+                        provider,
+                        &slot_bg,
+                        created_fresh_slot,
+                    )
+                    .await;
+                    ready_bg.notify_waiters();
+                    if let Some(sess) = final_session {
+                        let _ =
+                            broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(sess));
+                    }
+                }
+                Err(ref e) if e == "__cancelled__" => {
+                    if created_fresh_slot {
+                        let _ = slots_mgr.delete_slot(provider, &slot_bg).await;
+                        let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                    }
+                    let sess = update_session(&active_bg, &sid_bg, |s| {
+                        s.status = AccountLoginSessionStatus::Cancelled;
+                        s.detail = Some("Sign-in cancelled".to_string());
+                    })
+                    .await;
+                    ready_bg.notify_waiters();
+                    if let Some(s) = sess {
+                        let _ = broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(s));
+                    }
+                }
+                other => {
+                    if created_fresh_slot {
+                        let _ = slots_mgr.delete_slot(provider, &slot_bg).await;
+                        let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                    }
+                    let err_msg = match other {
+                        Err(e) => e,
+                        Ok(st) => last_error_line.unwrap_or_else(|| {
+                            format!(
+                                "{} sign-in exited without completing (status {st})",
+                                provider.display_name()
+                            )
+                        }),
+                    };
+                    let sess = update_session(&active_bg, &sid_bg, |s| {
+                        s.status = AccountLoginSessionStatus::Failed;
+                        s.error = Some(err_msg.clone());
+                        s.detail = Some(err_msg);
+                    })
+                    .await;
+                    ready_bg.notify_waiters();
+                    if let Some(s) = sess {
+                        let _ = broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(s));
+                    }
+                }
+            }
+        });
+
+        // Wait briefly for the CLI to print its OAuth URL or device code so the client gets it on
+        // the very first RPC response and can open the browser instantaneously.
+        let deadline = tokio::time::Instant::now() + INITIAL_URL_WAIT;
+        loop {
+            if let Some(curr) = self.get_session(&session_id).await
+                && (curr.auth_url.is_some()
+                    || curr.device_code.is_some()
+                    || matches!(
+                        curr.status,
+                        AccountLoginSessionStatus::Completed
+                            | AccountLoginSessionStatus::DuplicateAccount
+                            | AccountLoginSessionStatus::Failed
+                            | AccountLoginSessionStatus::Cancelled
+                    ))
+            {
+                return Ok(curr);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(remaining, ready_notify.notified()).await;
+        }
+
+        Ok(self
+            .get_session(&session_id)
+            .await
+            .unwrap_or(initial_session))
+    }
+
+    pub async fn submit_code(
+        &self,
+        session_id: &str,
+        code: &str,
+    ) -> anyhow::Result<AccountLoginSession> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("authorization code cannot be empty");
+        }
+        let (tx, sess) = {
+            let map = self.active.read().await;
+            let handle = map
+                .get(session_id)
+                .ok_or_else(|| anyhow::anyhow!("login session `{session_id}` not found"))?;
+            (handle.stdin_tx.clone(), handle.session.clone())
+        };
+        let tx = tx.ok_or_else(|| anyhow::anyhow!("login session does not accept code input"))?;
+        tx.send(trimmed.to_string())
+            .await
+            .map_err(|_| anyhow::anyhow!("login process already closed"))?;
+        Ok(sess)
+    }
+
+    pub async fn cancel_login(
+        &self,
+        slots_mgr: &Arc<AccountSlotsManager>,
+        broadcast_tx: &broadcast::Sender<DaemonBroadcast>,
+        session_id: &str,
+    ) -> anyhow::Result<AccountLoginSession> {
+        let (cancel_tx, cleanup_info, mut sess) = {
+            let mut map = self.active.write().await;
+            let handle = map
+                .get_mut(session_id)
+                .ok_or_else(|| anyhow::anyhow!("login session `{session_id}` not found"))?;
+            let cancel_tx = handle.cancel_tx.take();
+            handle.stdin_tx = None;
+            handle.session.status = AccountLoginSessionStatus::Cancelled;
+            handle.session.detail = Some("Sign-in cancelled".to_string());
+            handle.session.updated_at = Utc::now();
+            let cleanup = if handle.cleanup_slot_on_abort {
+                handle.cleanup_slot_on_abort = false;
+                Some((handle.provider, handle.slot_id.clone()))
+            } else {
+                None
+            };
+            (cancel_tx, cleanup, handle.session.clone())
+        };
+
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(());
+        } else if let Some((provider, slot_id)) = cleanup_info {
+            let _ = slots_mgr.delete_slot(provider, &slot_id).await;
+            let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+        }
+        sess.status = AccountLoginSessionStatus::Cancelled;
+        let _ = broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(sess.clone()));
+        Ok(sess)
+    }
+}
+
+async fn finalize_successful_login(
+    active: &Arc<RwLock<HashMap<String, ActiveLoginHandle>>>,
+    slots_mgr: &Arc<AccountSlotsManager>,
+    broadcast_tx: &broadcast::Sender<DaemonBroadcast>,
+    session_id: &str,
+    provider: ProviderKind,
+    slot_id: &str,
+    created_fresh_slot: bool,
+) -> Option<AccountLoginSession> {
+    let is_default = slot_id == DEFAULT_ACCOUNT_SLOT_ID;
+    let slot_dir = if is_default {
+        None
+    } else {
+        Some(slots_mgr.slot_dir(provider, slot_id))
+    };
+
+    let (logged_in, email, principal_key) =
+        probe_slot_identity_after_login(provider, slot_dir.as_deref()).await;
+
+    if !logged_in {
+        if created_fresh_slot {
+            let _ = slots_mgr.delete_slot(provider, slot_id).await;
+            let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+        }
+        return update_session(active, session_id, |s| {
+            s.status = AccountLoginSessionStatus::Failed;
+            s.error = Some("Sign-in process exited but no active credentials were found.".into());
+            s.detail = s.error.clone();
+        })
+        .await;
+    }
+
+    let p_hash = principal_key
+        .as_deref()
+        .or(email.as_deref())
+        .map(principal_hash_for_identity);
+
+    // Refresh detected defaults first so duplicate detection includes the default CLI login.
+    slots_mgr.refresh_detected_accounts(true).await;
+
+    // Duplicate account safeguard: if the user signed into the exact same Google/OpenAI/Claude
+    // account as an existing slot, warn clearly and clean up the freshly created duplicate slot.
+    if !is_default
+        && let Some(ref hash) = p_hash
+        && let Some(dup_slot_id) = slots_mgr
+            .find_duplicate_slot_by_principal(provider, hash, Some(slot_id))
+            .await
+    {
+        if created_fresh_slot {
+            let _ = slots_mgr.delete_slot(provider, slot_id).await;
+            let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+        }
+        return update_session(active, session_id, |s| {
+            s.status = AccountLoginSessionStatus::DuplicateAccount;
+            s.account_email = email.clone();
+            s.duplicate_of_slot_id = Some(dup_slot_id);
+            s.detail = Some(match &email {
+                Some(e) => {
+                    format!("Already signed in as {e}. Pick a different account to add a spare.")
+                }
+                None => "This account is already configured in another slot.".to_string(),
+            });
+        })
+        .await;
+    }
+
+    if !is_default {
+        slots_mgr
+            .update_slot_identity(
+                provider,
+                slot_id,
+                email.clone(),
+                p_hash,
+                AccountSlotAuthState::Ready,
+                created_fresh_slot,
+            )
+            .await;
+    }
+
+    // Trigger an immediate background quota refresh for this newly signed-in slot.
+    let _ = slots_mgr.probe_single_slot_quota(provider, slot_id).await;
+    let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+
+    {
+        let mut map = active.write().await;
+        if let Some(h) = map.get_mut(session_id) {
+            h.cleanup_slot_on_abort = false;
+            h.stdin_tx = None;
+            h.cancel_tx = None;
+        }
+    }
+
+    update_session(active, session_id, |s| {
+        s.status = AccountLoginSessionStatus::Completed;
+        s.account_email = email.clone();
+        s.error = None;
+        s.detail = Some(match &email {
+            Some(e) => format!("Signed in as {e}"),
+            None => format!("{} account signed in", provider.display_name()),
+        });
+    })
+    .await
+}
+
+async fn probe_slot_identity_after_login(
+    provider: ProviderKind,
+    slot_dir: Option<&Path>,
+) -> (bool, Option<String>, Option<String>) {
+    match provider {
+        ProviderKind::Antigravity => {
+            if let Some(exe) = find_provider_executable(ProviderKind::Antigravity) {
+                let st = orbit_providers::probe_antigravity_login_status(&exe, slot_dir).await;
+                let key = st.email.clone();
+                return (st.logged_in, st.email, key);
+            }
+            (false, None, None)
+        }
+        ProviderKind::Codex => {
+            let dir = slot_dir
+                .map(PathBuf::from)
+                .unwrap_or_else(orbit_providers::resolve_default_codex_home_dir);
+            let id = orbit_providers::detect_codex_account_identity(&dir);
+            let key = id.email.clone().or(id.account_id);
+            (id.logged_in, id.email, key)
+        }
+        ProviderKind::ClaudeCode => {
+            let exe = find_provider_executable(ProviderKind::ClaudeCode);
+            let id =
+                orbit_providers::detect_claude_account_identity(exe.as_deref(), slot_dir).await;
+            let key = id.email.clone().or(id.subscription_label.clone());
+            (id.logged_in, id.email.or(id.subscription_label), key)
+        }
+        _ => (true, None, None),
+    }
+}
+
+async fn update_session(
+    active: &Arc<RwLock<HashMap<String, ActiveLoginHandle>>>,
+    session_id: &str,
+    f: impl FnOnce(&mut AccountLoginSession),
+) -> Option<AccountLoginSession> {
+    let mut map = active.write().await;
+    let handle = map.get_mut(session_id)?;
+    f(&mut handle.session);
+    handle.session.updated_at = Utc::now();
+    Some(handle.session.clone())
+}
+
+async fn apply_login_output_line(
+    active: &Arc<RwLock<HashMap<String, ActiveLoginHandle>>>,
+    session_id: &str,
+    raw_line: &str,
+    last_error_line: &mut Option<String>,
+) -> Option<AccountLoginSession> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let url = parse_auth_url_from_line(trimmed);
+    let device_code = parse_device_code_from_line(trimmed);
+    let lower = trimmed.to_ascii_lowercase();
+    let asks_code = lower.contains("paste the authorization code")
+        || lower.contains("enter the code")
+        || lower.contains("authorization code");
+    if lower.starts_with("error:") || lower.contains("failed to") {
+        *last_error_line = Some(trimmed.to_string());
+    }
+
+    if url.is_none() && device_code.is_none() && !asks_code {
+        return None;
+    }
+
+    let mut map = active.write().await;
+    let handle = map.get_mut(session_id)?;
+    let mut changed = false;
+    if let Some(u) = url
+        && handle.session.auth_url.as_deref() != Some(u.as_str())
+    {
+        handle.session.auth_url = Some(u);
+        handle.session.status = AccountLoginSessionStatus::WaitingForBrowser;
+        handle.session.detail =
+            Some("Browser sign-in page ready. Complete authorization in your browser.".to_string());
+        changed = true;
+    }
+    if let Some(dc) = device_code
+        && handle.session.device_code.as_deref() != Some(dc.as_str())
+    {
+        handle.session.device_code = Some(dc);
+        handle.session.status = AccountLoginSessionStatus::WaitingForBrowser;
+        changed = true;
+    }
+    if asks_code && !handle.session.needs_code_input {
+        handle.session.needs_code_input = true;
+        handle.session.status = AccountLoginSessionStatus::WaitingForBrowser;
+        changed = true;
+    }
+    if changed {
+        handle.session.updated_at = Utc::now();
+        Some(handle.session.clone())
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn build_login_command(
+    slots_mgr: &AccountSlotsManager,
+    provider: ProviderKind,
+    slot_id: &str,
+    isolation: AccountIsolationKind,
+    remote_mode: bool,
+) -> anyhow::Result<(PathBuf, Vec<String>, Vec<(String, String)>, bool)> {
+    let is_default = slot_id == DEFAULT_ACCOUNT_SLOT_ID;
+    let slot_dir = slots_mgr.slot_dir(provider, slot_id);
+
+    match (provider, isolation) {
+        (ProviderKind::Antigravity, AccountIsolationKind::GcpAdc) => {
+            let gcloud = which_binary("gcloud")
+                .ok_or_else(|| anyhow::anyhow!("`gcloud` CLI not found in PATH"))?;
+            let mut args = vec![
+                "auth".to_string(),
+                "application-default".to_string(),
+                "login".to_string(),
+            ];
+            if remote_mode {
+                args.push("--no-launch-browser".to_string());
+            }
+            let gcloud_dir = slot_dir.join("gcloud");
+            let _ = std::fs::create_dir_all(&gcloud_dir);
+            let env = vec![(
+                "CLOUDSDK_CONFIG".to_string(),
+                gcloud_dir.to_string_lossy().to_string(),
+            )];
+            Ok((gcloud, args, env, remote_mode))
+        }
+        (ProviderKind::Antigravity, AccountIsolationKind::ApiKey) => {
+            anyhow::bail!(
+                "API Key slots use `GEMINI_API_KEY` directly instead of browser OAuth sign-in"
+            );
+        }
+        (ProviderKind::Antigravity, _) => {
+            let exe = find_provider_executable(ProviderKind::Antigravity)
+                .ok_or_else(|| anyhow::anyhow!("`agy` CLI not found in PATH"))?;
+            let mut args = vec!["login".to_string()];
+            if remote_mode {
+                args.push("--no-browser".to_string());
+            }
+            let mut env = Vec::new();
+            if !is_default {
+                crate::account_slots::prepare_antigravity_oauth_slot_dir(&slot_dir)?;
+                env.push(("HOME".to_string(), slot_dir.to_string_lossy().to_string()));
+                env.push((
+                    "USERPROFILE".to_string(),
+                    slot_dir.to_string_lossy().to_string(),
+                ));
+            }
+            Ok((exe, args, env, remote_mode))
+        }
+        (ProviderKind::Codex, _) => {
+            let exe = find_provider_executable(ProviderKind::Codex)
+                .ok_or_else(|| anyhow::anyhow!("`codex` CLI not found in PATH"))?;
+            let mut args = vec!["login".to_string()];
+            if remote_mode {
+                args.push("--device-auth".to_string());
+            }
+            let mut env = Vec::new();
+            if !is_default {
+                let _ = std::fs::create_dir_all(&slot_dir);
+                env.push((
+                    "CODEX_HOME".to_string(),
+                    slot_dir.to_string_lossy().to_string(),
+                ));
+            }
+            Ok((exe, args, env, false))
+        }
+        (ProviderKind::ClaudeCode, _) => {
+            let exe = find_provider_executable(ProviderKind::ClaudeCode)
+                .ok_or_else(|| anyhow::anyhow!("`claude` CLI not found in PATH"))?;
+            let args = vec!["auth".to_string(), "login".to_string()];
+            let mut env = Vec::new();
+            if !is_default {
+                let _ = std::fs::create_dir_all(&slot_dir);
+                env.push((
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    slot_dir.to_string_lossy().to_string(),
+                ));
+            }
+            Ok((exe, args, env, false))
+        }
+        _ => anyhow::bail!(
+            "Interactive browser login is not supported for {}",
+            provider.display_name()
+        ),
+    }
+}
+
+fn which_binary(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn create_browser_interceptor_dir(
+    home_dir: &Path,
+    session_id: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = home_dir
+            .join("runtime")
+            .join(format!("login-shim-{session_id}"));
+        std::fs::create_dir_all(&dir)?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let script = "#!/bin/sh\nprintf 'ORBIT_AUTH_URL=%s\\n' \"$1\" >&2\nexit 0\n";
+        for name in ["orbit-open-url", "xdg-open", "open"] {
+            let path = dir.join(name);
+            std::fs::write(&path, script)?;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(Some(dir))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (home_dir, session_id);
+        Ok(None)
+    }
+}
+
+fn cleanup_shim_dir(dir: Option<&Path>) {
+    if let Some(d) = dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Extract an external HTTPS OAuth URL from a CLI login stdout/stderr line.
+pub fn parse_auth_url_from_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("ORBIT_AUTH_URL=") {
+        let clean = rest
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+        if clean.starts_with("https://") {
+            return Some(clean.to_string());
+        }
+    }
+    let idx = trimmed.find("https://")?;
+    let tail = &trimmed[idx..];
+    let token = tail.split_whitespace().next()?;
+    let clean = token.trim_end_matches(['.', ',', ')', ']', '>', '\'', '"']);
+    if clean.len() > "https://a.b".len() {
+        Some(clean.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract a one-time device code (e.g. `V74I-OQZMY`) printed by `codex login --device-auth`.
+pub fn parse_device_code_from_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.len() < 7 || trimmed.len() > 15 || trimmed.contains(' ') {
+        return None;
+    }
+    let (left, right) = trimmed.split_once('-')?;
+    if left.len() < 3 || left.len() > 6 || right.len() < 3 || right.len() > 6 {
+        return None;
+    }
+    let valid_part = |p: &str| {
+        p.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    };
+    if valid_part(left) && valid_part(right) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_agy_and_codex_oauth_urls_and_device_codes() {
+        assert_eq!(
+            parse_auth_url_from_line(
+                "ORBIT_AUTH_URL=https://accounts.google.com/o/oauth2/auth?client_id=abc"
+            )
+            .as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?client_id=abc")
+        );
+        assert_eq!(
+            parse_auth_url_from_line(
+                "  https://auth.openai.com/oauth/authorize?response_type=code&state=123  "
+            )
+            .as_deref(),
+            Some("https://auth.openai.com/oauth/authorize?response_type=code&state=123")
+        );
+        assert_eq!(
+            parse_auth_url_from_line("Starting local login server on http://localhost:1455."),
+            None
+        );
+        assert_eq!(
+            parse_device_code_from_line("   V74I-OQZMY   ").as_deref(),
+            Some("V74I-OQZMY")
+        );
+        assert_eq!(parse_device_code_from_line("not-a-code"), None);
+    }
+}

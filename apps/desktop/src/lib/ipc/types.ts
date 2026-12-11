@@ -1404,6 +1404,7 @@ export interface QuotaWindow {
   label: string;
   used_percent: number;
   resets_at: string | null;
+  unknown?: boolean;
 }
 
 export interface ProviderQuotaSnapshot {
@@ -1530,6 +1531,7 @@ export interface HostDetailView {
   account_capabilities?: ProviderMultiAccountCapability[];
   account_failover_policy?: AccountFailoverPolicy;
   active_failovers?: ConversationFailoverState[];
+  active_account_logins?: AccountLoginSession[];
   qa_verdicts_by_agent?: Record<string, QaVerdictRecord>;
 }
 
@@ -1728,6 +1730,8 @@ export interface ProviderAccountSlot {
   provider: ProviderKind;
   label: string;
   isolation_kind: AccountIsolationKind;
+  account_email?: string | null;
+  is_system_default?: boolean;
   principal_hash: string | null;
   is_default: boolean;
   auth_state: AccountSlotAuthState;
@@ -1784,6 +1788,31 @@ export interface ConversationFailoverState {
   earliest_reset_at: string | null;
   partial_turn_summary: string | null;
   detail: string | null;
+  default_credential_changed?: boolean;
+  detected_default_account?: string | null;
+  updated_at: string;
+}
+
+export type AccountLoginSessionStatus =
+  | "starting"
+  | "waiting_for_browser"
+  | "completed"
+  | "duplicate_account"
+  | "failed"
+  | "cancelled";
+
+export interface AccountLoginSession {
+  session_id: string;
+  provider: ProviderKind;
+  slot_id: string;
+  status: AccountLoginSessionStatus;
+  auth_url: string | null;
+  device_code: string | null;
+  needs_code_input: boolean;
+  account_email: string | null;
+  duplicate_of_slot_id: string | null;
+  detail: string | null;
+  error: string | null;
   updated_at: string;
 }
 

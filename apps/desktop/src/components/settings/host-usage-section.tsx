@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Folder, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
+import { ChevronDown, Folder, LogIn, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
+import { AccountLoginDialog } from "@/components/accounts/account-login-dialog";
 import {
   SettingCard,
   SettingGroup,
@@ -10,12 +11,22 @@ import {
 } from "@/components/settings/settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Progress } from "@/components/ui/progress";
 import { ProviderIcon } from "@/components/ui/provider-icons";
 import { Segmented, type SegmentedOption } from "@/components/ui/segmented";
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  authStateI18nKey,
+  countExtraManagedSlots,
+  countSignedInAccounts,
+  formatAccountDisplayName,
+  getSlotRemainingPercent,
+  isSlotExhausted,
+} from "@/lib/accounts";
 import { t, useI18n } from "@/lib/i18n";
 import {
   PROVIDER_LIST,
@@ -39,12 +50,10 @@ type BreakdownView = "provider" | "model" | "project";
 
 const EMPTY_QUOTAS: readonly ProviderQuotaSnapshot[] = [];
 const DEFAULT_VISIBLE_ROWS = 5;
-const ADD_PROVIDER_OPTIONS: { value: ProviderKind; label: string }[] = [
+const ONE_CLICK_LOGIN_PROVIDERS: { value: ProviderKind; label: string }[] = [
+  { value: "antigravity", label: "Antigravity" },
   { value: "codex", label: "Codex" },
   { value: "claude_code", label: "Claude Code" },
-  { value: "gemini_cli", label: "Gemini CLI" },
-  { value: "pi", label: "Pi" },
-  { value: "antigravity", label: "Antigravity (GCP ADC / API Key)" },
 ];
 
 const toProviderKind = (provider: string): ProviderKind =>
@@ -152,9 +161,15 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
   const [rangeDays, setRangeDays] = useState<RangeDays>(7);
   const [breakdownView, setBreakdownView] = useState<BreakdownView>("provider");
   const [breakdownExpanded, setBreakdownExpanded] = useState(false);
-  const [newProvider, setNewProvider] = useState<ProviderKind>("codex");
+  const [newProvider, setNewProvider] = useState<ProviderKind>("antigravity");
   const [newLabel, setNewLabel] = useState("");
   const [newIsolation, setNewIsolation] = useState<AccountIsolationKind>("gcp_adc");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [loginDialog, setLoginDialog] = useState<{
+    open: boolean;
+    provider: ProviderKind;
+    slotId: string | null;
+  }>({ open: false, provider: "antigravity", slotId: null });
   const [slotBusy, setSlotBusy] = useState(false);
   const [loginPrompt, setLoginPrompt] = useState<{ command: string | null; hint: string } | null>(null);
   const [refreshing, setRefreshing] = useState(() => quotas.length === 0);
@@ -200,16 +215,6 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
       setSlotBusy(false);
     }
   }, [setSlotsView, slotBusy]);
-
-  const handleAddAccountSlot = useCallback(() => {
-    const trimmed = newLabel.trim();
-    if (!trimmed) return;
-    void runSlotMutation(async () => {
-      const created = await orbitIpc.createAccountSlot(hostId, newProvider, trimmed, newProvider === "antigravity" ? newIsolation : null);
-      if (created) { setLoginPrompt({ command: created.login_command, hint: created.login_hint }); setNewLabel(""); }
-      await reloadSlots();
-    });
-  }, [hostId, newIsolation, newLabel, newProvider, reloadSlots, runSlotMutation]);
 
   useEffect(() => {
     if (quotas.length > 0 || autoFetchedHostRef.current === hostId) return;
@@ -273,7 +278,17 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
     { value: "model", label: t("usage.byModel") },
     { value: "project", label: t("usage.byProject") },
   ];
-  const atAccountCap = Boolean(slotsView && slotsView.slots.filter((s) => s.provider === newProvider).length >= 3);
+  const atAccountCap = Boolean(
+    slotsView && countExtraManagedSlots(slotsView.slots, newProvider) >= 3,
+  );
+  const selectedProviderCapability = useMemo(
+    () => slotsView?.capabilities.find((c) => c.provider === newProvider) ?? null,
+    [newProvider, slotsView?.capabilities],
+  );
+  const oneClickDisabled =
+    slotBusy ||
+    atAccountCap ||
+    (selectedProviderCapability !== null && !selectedProviderCapability.supported);
 
   const insightsEmptyOrLoading = insightsError ? (
     <div className="text-ink-muted px-4 py-6 text-center text-[13px]">{insightsError}</div>
@@ -397,74 +412,252 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                 ...slotsView.policy, mode: enabled ? "auto_after_opt_in" : "manual", opt_in_confirmed: enabled,
               }))}
             />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <SettingSelect<ProviderKind>
+                  align="start"
+                  value={newProvider}
+                  options={ONE_CLICK_LOGIN_PROVIDERS}
+                  onChange={setNewProvider}
+                />
+                <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
+                  {t("accounts.signedInCount", {
+                    count: countSignedInAccounts(slotsView.slots, newProvider),
+                  })}
+                </Badge>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                disabled={oneClickDisabled}
+                onClick={() =>
+                  setLoginDialog({ open: true, provider: newProvider, slotId: null })
+                }
+              >
+                <Plus data-icon="inline-start" />
+                {t(atAccountCap ? "usage.accountCapReached" : "accounts.addNewOneClick")}
+              </Button>
+            </div>
+
             {slotsView.slots.length === 0 ? (
               <div className="text-ink-muted px-4 py-4 text-[13px]">{t("usage.noAccountSlots")}</div>
             ) : (
-              slotsView.slots.map((slot) => (
-                <div key={`${slot.provider}::${slot.slot_id}`} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <ProviderIcon provider={slot.provider} className="size-4 shrink-0" />
-                    <span className="text-ink-primary truncate text-[13px] font-medium">{slot.label}</span>
-                    <span className="text-ink-faint font-mono text-[11px]">{slot.slot_id}</span>
-                    {slot.is_default && <Badge variant="outline">{t("usage.defaultSlotBadge")}</Badge>}
-                    <Badge variant={slot.auth_state === "ready" ? "success" : slot.auth_state === "exhausted" || slot.auth_state === "auth_required" ? "warning" : "secondary"}>
-                      {slot.auth_state}
-                    </Badge>
+              slotsView.slots.map((slot) => {
+                const isSystemDefault =
+                  Boolean(slot.is_system_default) || slot.slot_id === DEFAULT_ACCOUNT_SLOT_ID;
+                const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
+                const rem = getSlotRemainingPercent(slot, quotas);
+                const exhausted = isSlotExhausted(slot, quotas);
+                const needsAuth =
+                  slot.auth_state === "unauthenticated" || slot.auth_state === "auth_required";
+                const effectiveState = exhausted ? "exhausted" : slot.auth_state;
+                return (
+                  <div
+                    key={`${slot.provider}::${slot.slot_id}`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <ProviderIcon provider={slot.provider} className="size-4 shrink-0" />
+                      <span className="text-ink-primary truncate text-[13px] font-medium">
+                        {displayName}
+                      </span>
+                      {isSystemDefault && (
+                        <Badge variant="outline" className="shrink-0 text-[10px]">
+                          {t("accounts.systemDefaultBadge")}
+                        </Badge>
+                      )}
+                      {slot.is_default && !isSystemDefault && (
+                        <Badge variant="outline" className="shrink-0 text-[10px]">
+                          {t("usage.defaultSlotBadge")}
+                        </Badge>
+                      )}
+                      <Badge
+                        variant={
+                          effectiveState === "ready"
+                            ? "success"
+                            : effectiveState === "exhausted" || effectiveState === "auth_required"
+                              ? "warning"
+                              : "secondary"
+                        }
+                      >
+                        {rem !== null && !needsAuth
+                          ? t("accounts.remainingPct", { pct: rem })
+                          : t(authStateI18nKey(effectiveState))}
+                      </Badge>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {needsAuth && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="default"
+                          disabled={slotBusy}
+                          onClick={() =>
+                            setLoginDialog({
+                              open: true,
+                              provider: slot.provider,
+                              slotId: slot.slot_id,
+                            })
+                          }
+                        >
+                          <LogIn data-icon="inline-start" />
+                          {t("accounts.signInAction")}
+                        </Button>
+                      )}
+                      {!slot.is_default && !needsAuth && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={slotBusy}
+                          onClick={() =>
+                            void runSlotMutation(() =>
+                              orbitIpc.setDefaultAccountSlot(hostId, slot.provider, slot.slot_id),
+                            )
+                          }
+                        >
+                          {t("usage.setDefaultSlot")}
+                        </Button>
+                      )}
+                      {!isSystemDefault && (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          disabled={slotBusy}
+                          aria-label={t("common.delete")}
+                          onClick={() =>
+                            void runSlotMutation(() =>
+                              orbitIpc.deleteAccountSlot(hostId, slot.provider, slot.slot_id),
+                            )
+                          }
+                        >
+                          <Trash2 />
+                        </Button>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {!slot.is_default && (
-                      <Button type="button" size="xs" variant="outline" disabled={slotBusy} onClick={() => void runSlotMutation(() => orbitIpc.setDefaultAccountSlot(hostId, slot.provider, slot.slot_id))}>
-                        {t("usage.setDefaultSlot")}
-                      </Button>
-                    )}
-                    <Button type="button" size="icon-xs" variant="ghost" disabled={slotBusy} aria-label={t("common.delete")} onClick={() => void runSlotMutation(() => orbitIpc.deleteAccountSlot(hostId, slot.provider, slot.slot_id))}>
-                      <Trash2 />
-                    </Button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
 
-            <div className="flex flex-col gap-2 px-4 py-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <SettingSelect<ProviderKind> align="start" value={newProvider} options={ADD_PROVIDER_OPTIONS} onChange={setNewProvider} />
-                {newProvider === "antigravity" && (
+            <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+              <CollapsibleTrigger
+                render={
+                  <button
+                    type="button"
+                    className="text-ink-muted hover:text-ink-primary flex w-full cursor-pointer items-center justify-between px-4 py-2.5 text-[12px] transition-colors"
+                  />
+                }
+              >
+                <span>{t("accounts.advancedTitle")}</span>
+                <ChevronDown
+                  className={cn(
+                    "size-3.5 transition-transform duration-150",
+                    advancedOpen && "rotate-180",
+                  )}
+                />
+              </CollapsibleTrigger>
+              <CollapsibleContent className="flex flex-col gap-2 px-4 pb-3">
+                <div className="flex flex-wrap items-center gap-2">
                   <SettingSelect<AccountIsolationKind>
                     align="start"
                     value={newIsolation}
-                    options={[{ value: "gcp_adc", label: "GCP ADC" }, { value: "api_key", label: "GEMINI_API_KEY" }]}
+                    options={[
+                      { value: "gcp_adc", label: "Antigravity · GCP ADC" },
+                      { value: "api_key", label: "Antigravity · GEMINI_API_KEY" },
+                    ]}
                     onChange={setNewIsolation}
                   />
-                )}
-                <Input value={newLabel} onChange={(e) => setNewLabel(e.target.value)} placeholder={t("usage.accountLabelPlaceholder")} className="min-w-[160px] flex-1" />
-                <Button type="button" size="sm" variant="outline" disabled={slotBusy || atAccountCap || !newLabel.trim()} onClick={handleAddAccountSlot}>
-                  <Plus data-icon="inline-start" />
-                  {t(atAccountCap ? "usage.accountCapReached" : "usage.addAccount")}
-                </Button>
-              </div>
-              {loginPrompt && (
-                <div className="bg-surface-recessed border-border-subtle rounded-lg border px-3 py-2 text-[12px]">
-                  <div className="text-ink-secondary">{loginPrompt.hint}</div>
-                  {loginPrompt.command && <code className="text-ink-primary mt-1 block font-mono text-[11px] select-all">{loginPrompt.command}</code>}
+                  <Input
+                    value={newLabel}
+                    onChange={(e) => setNewLabel(e.target.value)}
+                    placeholder={t("usage.accountLabelPlaceholder")}
+                    className="min-w-[160px] flex-1"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={
+                      slotBusy ||
+                      countExtraManagedSlots(slotsView.slots, "antigravity") >= 3 ||
+                      !newLabel.trim()
+                    }
+                    onClick={() => {
+                      const trimmed = newLabel.trim();
+                      if (!trimmed) return;
+                      void runSlotMutation(async () => {
+                        const created = await orbitIpc.createAccountSlot(
+                          hostId,
+                          "antigravity",
+                          trimmed,
+                          newIsolation,
+                        );
+                        if (created) {
+                          setLoginPrompt({
+                            command: created.login_command,
+                            hint: created.login_hint,
+                          });
+                          setNewLabel("");
+                        }
+                        await reloadSlots();
+                      });
+                    }}
+                  >
+                    <Plus data-icon="inline-start" />
+                    {t("usage.addAccount")}
+                  </Button>
                 </div>
-              )}
-            </div>
+                {loginPrompt && (
+                  <div className="bg-surface-recessed border-border-subtle rounded-lg border px-3 py-2 text-[12px]">
+                    <div className="text-ink-secondary">{loginPrompt.hint}</div>
+                    {loginPrompt.command && (
+                      <code className="text-ink-primary mt-1 block font-mono text-[11px] select-all">
+                        {loginPrompt.command}
+                      </code>
+                    )}
+                  </div>
+                )}
+              </CollapsibleContent>
+            </Collapsible>
 
             {slotsView.capabilities.filter((cap) => !cap.supported).map((cap) => (
-              <div key={`${cap.provider}-${cap.isolation_kind}`} className="bg-surface-recessed/50 flex items-start gap-2.5 px-4 py-3 text-[12px]">
+              <div
+                key={`${cap.provider}-${cap.isolation_kind}`}
+                className="bg-surface-recessed/50 flex items-start gap-2.5 px-4 py-3 text-[12px]"
+              >
                 <ShieldAlert className="text-ink-muted mt-0.5 size-4 shrink-0" />
                 <div className="min-w-0 flex-1">
-                  <div className="text-ink-primary font-medium">{formatProviderLabel(cap.provider)} · {t("usage.capabilityBoundaryBadge")}</div>
+                  <div className="text-ink-primary font-medium">
+                    {formatProviderLabel(cap.provider)} · {t("usage.capabilityBoundaryBadge")}
+                  </div>
                   {cap.reason && <p className="text-ink-secondary mt-0.5">{cap.reason}</p>}
                   {cap.alternatives.length > 0 && (
                     <ul className="text-ink-muted mt-1 list-disc space-y-0.5 pl-4 text-[11px]">
-                      {cap.alternatives.map((alt) => <li key={alt}>{alt}</li>)}
+                      {cap.alternatives.map((alt) => (
+                        <li key={alt}>{alt}</li>
+                      ))}
                     </ul>
                   )}
                 </div>
               </div>
             ))}
           </SettingCard>
+
+          <AccountLoginDialog
+            open={loginDialog.open}
+            onOpenChange={(next) => setLoginDialog((prev) => ({ ...prev, open: next }))}
+            hostId={hostId}
+            provider={loginDialog.provider}
+            slotId={loginDialog.slotId}
+            onCompleted={() => {
+              void reloadSlots();
+              void handleRefresh();
+            }}
+          />
         </SettingGroup>
       )}
 

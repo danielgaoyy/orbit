@@ -569,6 +569,7 @@ impl OrbitStore {
                 AgentStatus::Running { .. }
                 | AgentStatus::Initializing
                 | AgentStatus::AutonomousWakeup { .. }
+                | AgentStatus::Waiting { .. }
                 | AgentStatus::AwaitingPermission { .. },
             ) => closed_json,
             _ => current_status.unwrap_or(closed_json),
@@ -3095,6 +3096,7 @@ mod tests {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                 },
                 None,
             )
@@ -3536,6 +3538,7 @@ mod tests {
                         has_pending_async_work: false,
                         waiting_on: None,
                         foreground_started_at_ms: None,
+                        foreground_phase: None,
                     },
                     None,
                 )

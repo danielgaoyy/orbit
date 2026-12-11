@@ -370,6 +370,7 @@ export function formatRelativeTimestampParts(
 export interface ActiveTurnAgentStatusInput {
   isRunning: boolean;
   statusState: string;
+  activityState?: string;
   statusLabel?: string;
   hasBackgroundTasks?: boolean | null;
   isAwaitingPermission?: boolean;
@@ -577,12 +578,24 @@ export function resolveActiveTurnKeyFromState(
     return '';
   }
   if (agent !== null) {
-    const foregroundRunning = isAgentForegroundRunning(
-      agent.isRunning,
-      agent.hasBackgroundTasks,
-      agent.statusLabel
-    );
+    const isPassiveWaiting =
+      agent.statusState === 'waiting' ||
+      agent.activityState === 'waiting_for_subagent' ||
+      agent.activityState === 'waiting_for_background_task' ||
+      agent.activityState === 'waiting_for_timer' ||
+      agent.activityState === 'waiting_for_goal';
+    const foregroundRunning =
+      !isPassiveWaiting &&
+      (agent.activityState === 'initializing' ||
+        agent.activityState === 'thinking' ||
+        agent.activityState === 'working' ||
+        isAgentForegroundRunning(
+          agent.isRunning,
+          agent.hasBackgroundTasks,
+          agent.statusLabel
+        ));
     const awaitingGate =
+      agent.activityState === 'awaiting_permission' ||
       agent.isAwaitingPermission === true ||
       agent.statusState === 'awaiting_permission' ||
       agent.hasPendingPermissions === true ||
@@ -591,10 +604,12 @@ export function resolveActiveTurnKeyFromState(
     if (foregroundRunning || awaitingGate || initializing) {
       return lastTurnKey;
     }
-    const backgroundWaiting = isAgentBackgroundWaiting(
-      agent.hasBackgroundTasks,
-      agent.statusLabel
-    );
+    const backgroundWaiting =
+      isPassiveWaiting ||
+      isAgentBackgroundWaiting(
+        agent.hasBackgroundTasks,
+        agent.statusLabel
+      );
     if (
       !backgroundWaiting &&
       agent.statusState !== 'closed' &&

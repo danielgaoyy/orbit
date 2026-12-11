@@ -578,6 +578,8 @@ public final class OrbitStageStreamState: ObservableObject {
             let unchanged = !force && sameSession
                 && lhs.revision == rhs.revision
                 && lhs.agent?.statusLabel == rhs.agent?.statusLabel
+                && lhs.agent?.activityState == rhs.agent?.activityState
+                && lhs.agent?.foregroundPhase == rhs.agent?.foregroundPhase
                 && lhs.agent?.isRunning == rhs.agent?.isRunning
                 && lhs.agent?.isForegroundRunning == rhs.agent?.isForegroundRunning
                 && lhs.agent?.isBackgroundWaiting == rhs.agent?.isBackgroundWaiting

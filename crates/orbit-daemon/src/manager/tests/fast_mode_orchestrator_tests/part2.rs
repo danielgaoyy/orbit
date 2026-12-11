@@ -273,6 +273,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -1665,6 +1666,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -2773,6 +2775,7 @@ async fn plan_approval_approve_switches_mode_forwards_edits_and_request_changes_
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -3183,6 +3186,7 @@ async fn production_pre_tool_use_post_tool_use_and_notification_hooks_end_to_end
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -3724,6 +3728,7 @@ async fn evaluating_permission_blocks_premature_resolve_and_provider_updated_inp
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -4017,6 +4022,7 @@ async fn multi_file_diff_triggers_pre_tool_block_and_post_tool_modified_files() 
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -4302,6 +4308,7 @@ async fn fail_closed_guardian_verdict_marks_human_only_and_rejects_router_and_ag
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -4491,6 +4498,7 @@ async fn permission_rules_capture_allow_always_across_providers_and_block_compou
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                 },
                 None,
             )
@@ -4893,6 +4901,7 @@ async fn resolve_permissions_batch_enforces_server_side_safety_invariants() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -5212,6 +5221,7 @@ async fn resolve_permissions_batch_audit_hardening_guardian_policy_atomic_claim_
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -5557,6 +5567,7 @@ async fn interrupt_initializing_agent_bumps_generation_and_settles_to_idle() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -5675,6 +5686,7 @@ async fn session_initialized_broadcasts_agent_updated_only_when_model_changes() 
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     store
@@ -5832,6 +5844,7 @@ async fn set_agent_model_clamps_incompatible_effort_against_catalog() {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }
     };
 
@@ -6063,6 +6076,7 @@ async fn pending_questions_gate_enqueue_flush_error_cleanup_and_active_wakeup_bl
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -6311,6 +6325,7 @@ async fn auto_drain_runs_pre_prompt_hook_and_requeues_front_on_transient_dispatc
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -6491,6 +6506,7 @@ async fn kill_question_interrupt_and_status_transitions_clear_permission_attenti
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -7266,6 +7282,7 @@ for raw in sys.stdin:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -8591,6 +8608,7 @@ for raw in sys.stdin:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -9798,6 +9816,7 @@ for raw in sys.stdin:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -11150,6 +11169,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -12130,6 +12150,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -13205,6 +13226,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -14865,6 +14887,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,

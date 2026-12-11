@@ -1303,6 +1303,7 @@ export struct StreamStage {
       agentInput = {
         isRunning: agent.is_running,
         statusState: agent.status.state,
+        activityState: agent.activity_state,
         statusLabel: agent.status_label,
         hasBackgroundTasks: agent.has_background_tasks,
         isAwaitingPermission: agent.is_awaiting_permission,

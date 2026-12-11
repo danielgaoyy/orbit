@@ -722,7 +722,9 @@ pub async fn cmd_wait(
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         let mut saw_running = matches!(
             current.status,
-            AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. }
+            AgentStatus::Running { .. }
+                | AgentStatus::AutonomousWakeup { .. }
+                | AgentStatus::Waiting { .. }
         );
         loop {
             let now = tokio::time::Instant::now();
@@ -737,7 +739,9 @@ pub async fn cmd_wait(
                     current = *agent;
                     if matches!(
                         current.status,
-                        AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. }
+                        AgentStatus::Running { .. }
+                            | AgentStatus::AutonomousWakeup { .. }
+                            | AgentStatus::Waiting { .. }
                     ) {
                         saw_running = true;
                     } else if is_terminal(&current.status) {
@@ -2772,6 +2776,7 @@ mod fork_rpc_tests {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             }),
             workspace: None,
         };

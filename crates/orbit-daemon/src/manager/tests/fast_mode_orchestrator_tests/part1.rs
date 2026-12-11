@@ -159,6 +159,7 @@ async fn model_and_provider_switches_enforce_fast_mode_capability() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store.upsert_agent(&ag, None).expect("seed agent");
 
@@ -708,6 +709,7 @@ async fn guardian_auto_resolve_suppresses_stale_awaiting_permission_and_mirrors_
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -910,6 +912,7 @@ async fn startup_mcp_reaper_protects_live_transient_and_archived_uncertain_agent
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
 
     // 1. Live shim whose reattach fails transiently (nonexistent ACP agent executable).
@@ -1090,6 +1093,7 @@ async fn peer_worktree_handoff_resolves_agent_worktree_and_serializes_concurrent
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                 },
                 None,
             )
@@ -1254,6 +1258,7 @@ async fn conflict_radar_warns_cross_worktree_and_never_wakes_idle_peers() {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                 },
                 None,
             )
@@ -1370,6 +1375,7 @@ async fn flush_queued_user_prompt_now_dispatches_single_interrupt_send_prompt_wi
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -1655,6 +1661,7 @@ async fn protective_flush_serializes_with_concurrent_gate_and_preserves_order_on
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -1943,6 +1950,7 @@ async fn r3_03_r3_04_bounded_channel_real_permission_and_post_persist_close_no_d
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -2225,6 +2233,7 @@ async fn r4_03_r4_04_retired_driver_never_receives_post_shutdown_steer_or_expose
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -2491,6 +2500,7 @@ async fn r5_03_r5_06_r5_07_two_phase_commit_fault_idle_enqueue_id_and_closed_sen
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     // --- Subtest A (R5-03): Deferred FK fault fails Phase C `tx.commit()` -> retry delivers
@@ -3072,6 +3082,7 @@ async fn r7_01_r7_02_r7_03_buffered_coalesce_delete_turn_isolation_and_restart_d
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     // Install shared deferred-FK infrastructure for Phase C commit fault injection.
@@ -3775,6 +3786,7 @@ async fn r8_01_r8_02_r8_03_n8_01_strict_delivery_evidence_turn_id_and_spill_over
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     {
@@ -4579,6 +4591,7 @@ async fn r9_01_r9_03_r9_04_delivery_receipt_spill_backpressure_and_durable_repla
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     {
@@ -5415,6 +5428,7 @@ async fn r10_01_r10_02_r10_03_r10_04_turn_isolation_manifest_integrity_restart_r
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     {
@@ -6512,6 +6526,7 @@ async fn r11_01_r11_02_r11_03_r11_04_fifo_turn_barrier_durable_replay_tombstone_
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     {
@@ -7680,6 +7695,7 @@ async fn r12_01_and_r12_02_real_generic_acp_turn_attribution_natural_exit_and_cl
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -8171,6 +8187,7 @@ async fn r12_03_sqlite_tail_fallback_shim_cursor_freeze_and_completeness_gate() 
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -8891,6 +8908,7 @@ async fn r13_01_and_r13_02_natural_exit_drain_and_consumer_shim_cursor_watermark
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -9540,6 +9558,7 @@ async fn r13_03_dispatch_stop_and_flush_shim_cursors_no_three_way_deadlock() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -9761,6 +9780,7 @@ async fn r13_04_late_sqlite_tail_fallback_never_recreates_cleared_checkpoint() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -10076,6 +10096,7 @@ async fn r14_01_natural_exit_backlogged_slow_drain_completes_without_abort() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -10498,6 +10519,7 @@ async fn r14_02_r14_03_and_r14_04_cold_reattach_generation_cursor_and_c3_boundar
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -11700,6 +11722,7 @@ async fn r15_01_through_r15_05_busy_steer_persistence_turn_scoping_reattach_and_
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -13060,6 +13083,7 @@ for raw in sys.stdin:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -14333,6 +14357,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,

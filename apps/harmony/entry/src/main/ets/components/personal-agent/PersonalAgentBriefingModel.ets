@@ -630,9 +630,10 @@ export function resolveEffectiveBriefingWorkerStatus(
     return 'failed';
   }
   const isWakeupWaiting =
-    liveState === 'autonomous_wakeup' &&
-    typeof liveAgent.status?.source === 'string' &&
-    liveAgent.status.source.trim().startsWith('waiting:');
+    liveState === 'waiting' ||
+    (liveState === 'autonomous_wakeup' &&
+      typeof liveAgent.status?.source === 'string' &&
+      liveAgent.status.source.trim().startsWith('waiting:'));
 
   const isTimerOrBgWaiting = isAgentTimerOrBackgroundWaiting(liveAgent);
   const isBgWaiting =

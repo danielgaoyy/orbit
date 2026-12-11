@@ -44,16 +44,15 @@ const RAPID_EXIT_FAILURE_WINDOW: Duration = Duration::from_secs(1);
 const STDIN_EOF_REAP_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Returns `true` if the given agent lifecycle state requires keeping the host OS awake.
-/// Passive background-waiting states (`waiting:*`, such as waiting on a timer) do not hold
-/// an OS sleep inhibitor indefinitely; only actively executing states do.
+/// Passive `AgentStatus::Waiting` states (waiting on a timer, background task, or subagent) do not
+/// hold an OS sleep inhibitor indefinitely; only actively executing states do.
 pub fn status_requires_keep_awake(status: &AgentStatus) -> bool {
-    !status.is_background_waiting()
-        && matches!(
-            status,
-            AgentStatus::Initializing
-                | AgentStatus::Running { .. }
-                | AgentStatus::AutonomousWakeup { .. }
-        )
+    matches!(
+        status,
+        AgentStatus::Initializing
+            | AgentStatus::Running { .. }
+            | AgentStatus::AutonomousWakeup { .. }
+    )
 }
 
 /// Liveness outcome of an underlying OS sleep inhibitor handle.
@@ -1445,24 +1444,27 @@ mod tests {
 
     #[tokio::test]
     async fn passive_background_waiting_does_not_hold_keep_awake() {
-        assert!(!status_requires_keep_awake(
-            &AgentStatus::AutonomousWakeup {
-                turn_id: "bgwait_1".into(),
-                source: "waiting:1 timer".into(),
-            }
-        ));
-        assert!(!status_requires_keep_awake(
-            &AgentStatus::AutonomousWakeup {
-                turn_id: "bgwait_2".into(),
-                source: "waiting:1 background task".into(),
-            }
-        ));
-        assert!(!status_requires_keep_awake(
-            &AgentStatus::AutonomousWakeup {
-                turn_id: "bgwait_3".into(),
-                source: "  waiting:2 timers".into(),
-            }
-        ));
+        assert!(!status_requires_keep_awake(&AgentStatus::Waiting {
+            turn_id: Some("bgwait_1".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                timers: 1,
+                ..Default::default()
+            },
+        }));
+        assert!(!status_requires_keep_awake(&AgentStatus::Waiting {
+            turn_id: Some("bgwait_2".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                background_tasks: 1,
+                ..Default::default()
+            },
+        }));
+        assert!(!status_requires_keep_awake(&AgentStatus::Waiting {
+            turn_id: Some("bgwait_3".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                subagents: 2,
+                ..Default::default()
+            },
+        }));
         assert!(status_requires_keep_awake(&AgentStatus::AutonomousWakeup {
             turn_id: "wakeup_1".into(),
             source: "background_task".into(),
@@ -1484,12 +1486,15 @@ mod tests {
         assert!(mgr.status().active);
         assert_eq!(mgr.status().active_agents, 1);
 
-        // Transitioning to passive `waiting:1 timer` must release the OS sleep inhibitor.
+        // Transitioning to passive Waiting(timers=1) must release the OS sleep inhibitor.
         mgr.notify_agent_status(
             "ag_bg",
-            &AgentStatus::AutonomousWakeup {
-                turn_id: "bgwait_1".into(),
-                source: "waiting:1 timer".into(),
+            &AgentStatus::Waiting {
+                turn_id: Some("bgwait_1".into()),
+                waiting_on: orbit_protocol::AgentWaitingSummary {
+                    timers: 1,
+                    ..Default::default()
+                },
             },
         );
         assert!(!mgr.status().active);

@@ -1948,6 +1948,7 @@ mod tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }
     }
 
@@ -2282,6 +2283,7 @@ mod tests {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                 },
                 None,
             )
@@ -2555,6 +2557,7 @@ mod tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
 
         let mut router_labels = HashMap::new();
@@ -2736,6 +2739,7 @@ mod tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
         store
             .upsert_agent(&mk_pinned("ag_1", 10), None)

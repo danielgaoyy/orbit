@@ -188,8 +188,40 @@ ffi_from_struct!(orbit_protocol::AgentWaitingSummary => FfiAgentWaitingSummary {
     timers, subagents, background_tasks, goals
 });
 
+impl From<orbit_protocol::ForegroundTurnPhase> for FfiForegroundTurnPhase {
+    fn from(v: orbit_protocol::ForegroundTurnPhase) -> Self {
+        match v {
+            orbit_protocol::ForegroundTurnPhase::Thinking => Self::Thinking,
+            orbit_protocol::ForegroundTurnPhase::Working => Self::Working,
+            orbit_protocol::ForegroundTurnPhase::Responding => Self::Responding,
+            orbit_protocol::ForegroundTurnPhase::Compacting => Self::Compacting,
+        }
+    }
+}
+
+impl From<orbit_protocol::AgentActivityState> for FfiAgentActivityState {
+    fn from(v: orbit_protocol::AgentActivityState) -> Self {
+        match v {
+            orbit_protocol::AgentActivityState::Idle => Self::Idle,
+            orbit_protocol::AgentActivityState::Initializing => Self::Initializing,
+            orbit_protocol::AgentActivityState::Thinking => Self::Thinking,
+            orbit_protocol::AgentActivityState::Working => Self::Working,
+            orbit_protocol::AgentActivityState::AwaitingPermission => Self::AwaitingPermission,
+            orbit_protocol::AgentActivityState::WaitingForSubagent => Self::WaitingForSubagent,
+            orbit_protocol::AgentActivityState::WaitingForBackgroundTask => {
+                Self::WaitingForBackgroundTask
+            }
+            orbit_protocol::AgentActivityState::WaitingForTimer => Self::WaitingForTimer,
+            orbit_protocol::AgentActivityState::WaitingForGoal => Self::WaitingForGoal,
+            orbit_protocol::AgentActivityState::Error => Self::Error,
+            orbit_protocol::AgentActivityState::Closed => Self::Closed,
+        }
+    }
+}
+
 impl From<AgentCardView> for FfiAgentCard {
     fn from(v: AgentCardView) -> Self {
+        let activity_state = v.effective_activity_state();
         let attention_label = match v.attention {
             AttentionState::None => None,
             AttentionState::Finished => Some("finished".into()),
@@ -242,6 +274,8 @@ impl From<AgentCardView> for FfiAgentCard {
             supports_fast_mode: v.supports_fast_mode,
             waiting_on: v.waiting_on.map(Into::into),
             foreground_started_at_ms: v.foreground_started_at_ms,
+            activity_state: Some(activity_state.into()),
+            foreground_phase: v.foreground_phase.map(Into::into),
         }
     }
 }

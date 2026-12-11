@@ -1062,7 +1062,8 @@ where
                                 }
                                 match status {
                                     AgentStatus::Running { .. }
-                                    | AgentStatus::AutonomousWakeup { .. } => {
+                                    | AgentStatus::AutonomousWakeup { .. }
+                                    | AgentStatus::Waiting { .. } => {
                                         saw_running = true;
                                     }
                                     AgentStatus::Idle if saw_running => {

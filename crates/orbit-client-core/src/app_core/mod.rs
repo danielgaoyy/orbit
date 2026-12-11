@@ -822,8 +822,10 @@ impl OrbitAppCore {
                             AgentStatus::Running { .. }
                                 | AgentStatus::Initializing
                                 | AgentStatus::AutonomousWakeup { .. }
+                                | AgentStatus::Waiting { .. }
                         ) {
                             ag.status = AgentStatus::Idle;
+                            ag.foreground_phase = None;
                         }
                         initial_prefs
                             .entry((h.host_id.clone(), ag.agent_id.clone()))
@@ -3067,15 +3069,11 @@ fn record_agent_rpc_error(
 }
 
 fn agent_status_is_active_for_subagent(status: &AgentStatus) -> bool {
-    matches!(
-        status,
-        AgentStatus::Initializing
-            | AgentStatus::Running { .. }
-            | AgentStatus::AwaitingPermission { .. }
-    ) || matches!(
-        status,
-        AgentStatus::AutonomousWakeup { source, .. } if !source.trim().starts_with("waiting:")
-    )
+    status.is_foreground_busy()
+        || matches!(
+            status,
+            AgentStatus::Initializing | AgentStatus::AwaitingPermission { .. }
+        )
 }
 
 fn mark_and_collect_ancestor_chain(
@@ -3144,7 +3142,7 @@ fn managed_subagent_is_in_flight(
         return false;
     }
     agent_status_is_active_for_subagent(&ag.status)
-        || ag.status.is_background_waiting()
+        || ag.status.is_waiting()
         || ag.has_pending_async_work
         || armed_timers.contains(&ag.agent_id)
         || active_goals.contains(&ag.agent_id)

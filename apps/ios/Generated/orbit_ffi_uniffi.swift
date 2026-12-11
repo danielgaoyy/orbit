@@ -5054,10 +5054,11 @@ public struct AgentSummary: Equatable, Hashable {
     public var hasPendingAsyncWork: Bool
     public var waitingOn: AgentWaitingSummary?
     public var foregroundStartedAtMs: Int64?
+    public var foregroundPhase: ForegroundTurnPhase?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, lastHumanPromptAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, hasPendingAsyncWork: Bool, waitingOn: AgentWaitingSummary?, foregroundStartedAtMs: Int64?) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, lastHumanPromptAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, hasPendingAsyncWork: Bool, waitingOn: AgentWaitingSummary?, foregroundStartedAtMs: Int64?, foregroundPhase: ForegroundTurnPhase?) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -5095,6 +5096,7 @@ public struct AgentSummary: Equatable, Hashable {
         self.hasPendingAsyncWork = hasPendingAsyncWork
         self.waitingOn = waitingOn
         self.foregroundStartedAtMs = foregroundStartedAtMs
+        self.foregroundPhase = foregroundPhase
     }
 
     
@@ -5149,7 +5151,8 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
                 acpAgentId: FfiConverterOptionString.read(from: &buf), 
                 hasPendingAsyncWork: FfiConverterBool.read(from: &buf), 
                 waitingOn: FfiConverterOptionTypeAgentWaitingSummary.read(from: &buf), 
-                foregroundStartedAtMs: FfiConverterOptionInt64.read(from: &buf)
+                foregroundStartedAtMs: FfiConverterOptionInt64.read(from: &buf), 
+                foregroundPhase: FfiConverterOptionTypeForegroundTurnPhase.read(from: &buf)
         )
     }
 
@@ -5191,6 +5194,7 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
         FfiConverterBool.write(value.hasPendingAsyncWork, into: &buf)
         FfiConverterOptionTypeAgentWaitingSummary.write(value.waitingOn, into: &buf)
         FfiConverterOptionInt64.write(value.foregroundStartedAtMs, into: &buf)
+        FfiConverterOptionTypeForegroundTurnPhase.write(value.foregroundPhase, into: &buf)
     }
 }
 
@@ -5932,10 +5936,12 @@ public struct FfiAgentCard: Equatable, Hashable {
     public var supportsFastMode: Bool
     public var waitingOn: FfiAgentWaitingSummary?
     public var foregroundStartedAtMs: Int64?
+    public var activityState: FfiAgentActivityState?
+    public var foregroundPhase: FfiForegroundTurnPhase?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, hasRunningSubagents: Bool, hasPendingAsyncWork: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, lastHumanPromptAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt], labels: [String: String], isPersonalRouter: Bool, isForegroundRunning: Bool = false, isBackgroundWaiting: Bool = false, supportsFastMode: Bool = false, waitingOn: FfiAgentWaitingSummary? = nil, foregroundStartedAtMs: Int64? = nil) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, hasRunningSubagents: Bool, hasPendingAsyncWork: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, lastHumanPromptAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt], labels: [String: String], isPersonalRouter: Bool, isForegroundRunning: Bool = false, isBackgroundWaiting: Bool = false, supportsFastMode: Bool = false, waitingOn: FfiAgentWaitingSummary? = nil, foregroundStartedAtMs: Int64? = nil, activityState: FfiAgentActivityState? = nil, foregroundPhase: FfiForegroundTurnPhase? = nil) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -5979,6 +5985,8 @@ public struct FfiAgentCard: Equatable, Hashable {
         self.supportsFastMode = supportsFastMode
         self.waitingOn = waitingOn
         self.foregroundStartedAtMs = foregroundStartedAtMs
+        self.activityState = activityState
+        self.foregroundPhase = foregroundPhase
     }
 
     
@@ -6039,7 +6047,9 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
                 isBackgroundWaiting: FfiConverterBool.read(from: &buf), 
                 supportsFastMode: FfiConverterBool.read(from: &buf), 
                 waitingOn: FfiConverterOptionTypeFfiAgentWaitingSummary.read(from: &buf), 
-                foregroundStartedAtMs: FfiConverterOptionInt64.read(from: &buf)
+                foregroundStartedAtMs: FfiConverterOptionInt64.read(from: &buf), 
+                activityState: FfiConverterOptionTypeFfiAgentActivityState.read(from: &buf), 
+                foregroundPhase: FfiConverterOptionTypeFfiForegroundTurnPhase.read(from: &buf)
         )
     }
 
@@ -6087,6 +6097,8 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
         FfiConverterBool.write(value.supportsFastMode, into: &buf)
         FfiConverterOptionTypeFfiAgentWaitingSummary.write(value.waitingOn, into: &buf)
         FfiConverterOptionInt64.write(value.foregroundStartedAtMs, into: &buf)
+        FfiConverterOptionTypeFfiAgentActivityState.write(value.activityState, into: &buf)
+        FfiConverterOptionTypeFfiForegroundTurnPhase.write(value.foregroundPhase, into: &buf)
     }
 }
 
@@ -23297,6 +23309,135 @@ public func FfiConverterTypeWorkspaceClusterSuggestion_lower(_ value: WorkspaceC
 
 
 
+public enum AgentActivityState: Equatable, Hashable {
+    
+    case idle
+    case initializing
+    case thinking
+    case working
+    case awaitingPermission
+    case waitingForSubagent
+    case waitingForBackgroundTask
+    case waitingForTimer
+    case waitingForGoal
+    case error
+    case closed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AgentActivityState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAgentActivityState: FfiConverterRustBuffer {
+    typealias SwiftType = AgentActivityState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AgentActivityState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .idle
+        
+        case 2: return .initializing
+        
+        case 3: return .thinking
+        
+        case 4: return .working
+        
+        case 5: return .awaitingPermission
+        
+        case 6: return .waitingForSubagent
+        
+        case 7: return .waitingForBackgroundTask
+        
+        case 8: return .waitingForTimer
+        
+        case 9: return .waitingForGoal
+        
+        case 10: return .error
+        
+        case 11: return .closed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AgentActivityState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .idle:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .initializing:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .thinking:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .working:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .awaitingPermission:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .waitingForSubagent:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .waitingForBackgroundTask:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .waitingForTimer:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .waitingForGoal:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .error:
+            writeInt(&buf, Int32(10))
+        
+        
+        case .closed:
+            writeInt(&buf, Int32(11))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAgentActivityState_lift(_ buf: RustBuffer) throws -> AgentActivityState {
+    return try FfiConverterTypeAgentActivityState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAgentActivityState_lower(_ value: AgentActivityState) -> RustBuffer {
+    return FfiConverterTypeAgentActivityState.lower(value)
+}
+
+
+
+
 public enum AgentStatus: Equatable, Hashable {
     
     case initializing
@@ -23304,6 +23445,8 @@ public enum AgentStatus: Equatable, Hashable {
     case running(turnId: String
     )
     case autonomousWakeup(turnId: String, source: String
+    )
+    case waiting(turnId: String?, waitingOn: AgentWaitingSummary
     )
     case awaitingPermission(turnId: String, requestId: String
     )
@@ -23341,13 +23484,16 @@ public struct FfiConverterTypeAgentStatus: FfiConverterRustBuffer {
         case 4: return .autonomousWakeup(turnId: try FfiConverterString.read(from: &buf), source: try FfiConverterString.read(from: &buf)
         )
         
-        case 5: return .awaitingPermission(turnId: try FfiConverterString.read(from: &buf), requestId: try FfiConverterString.read(from: &buf)
+        case 5: return .waiting(turnId: try FfiConverterOptionString.read(from: &buf), waitingOn: try FfiConverterTypeAgentWaitingSummary.read(from: &buf)
         )
         
-        case 6: return .error(message: try FfiConverterString.read(from: &buf), recoverable: try FfiConverterBool.read(from: &buf)
+        case 6: return .awaitingPermission(turnId: try FfiConverterString.read(from: &buf), requestId: try FfiConverterString.read(from: &buf)
         )
         
-        case 7: return .closed
+        case 7: return .error(message: try FfiConverterString.read(from: &buf), recoverable: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 8: return .closed
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -23376,20 +23522,26 @@ public struct FfiConverterTypeAgentStatus: FfiConverterRustBuffer {
             FfiConverterString.write(source, into: &buf)
             
         
-        case let .awaitingPermission(turnId,requestId):
+        case let .waiting(turnId,waitingOn):
             writeInt(&buf, Int32(5))
+            FfiConverterOptionString.write(turnId, into: &buf)
+            FfiConverterTypeAgentWaitingSummary.write(waitingOn, into: &buf)
+            
+        
+        case let .awaitingPermission(turnId,requestId):
+            writeInt(&buf, Int32(6))
             FfiConverterString.write(turnId, into: &buf)
             FfiConverterString.write(requestId, into: &buf)
             
         
         case let .error(message,recoverable):
-            writeInt(&buf, Int32(6))
+            writeInt(&buf, Int32(7))
             FfiConverterString.write(message, into: &buf)
             FfiConverterBool.write(recoverable, into: &buf)
             
         
         case .closed:
-            writeInt(&buf, Int32(7))
+            writeInt(&buf, Int32(8))
         
         }
     }
@@ -23787,6 +23939,135 @@ public func FfiConverterTypeFfiActiveTurnSendBehavior_lift(_ buf: RustBuffer) th
 #endif
 public func FfiConverterTypeFfiActiveTurnSendBehavior_lower(_ value: FfiActiveTurnSendBehavior) -> RustBuffer {
     return FfiConverterTypeFfiActiveTurnSendBehavior.lower(value)
+}
+
+
+
+
+public enum FfiAgentActivityState: Equatable, Hashable {
+    
+    case idle
+    case initializing
+    case thinking
+    case working
+    case awaitingPermission
+    case waitingForSubagent
+    case waitingForBackgroundTask
+    case waitingForTimer
+    case waitingForGoal
+    case error
+    case closed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentActivityState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentActivityState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentActivityState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentActivityState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .idle
+        
+        case 2: return .initializing
+        
+        case 3: return .thinking
+        
+        case 4: return .working
+        
+        case 5: return .awaitingPermission
+        
+        case 6: return .waitingForSubagent
+        
+        case 7: return .waitingForBackgroundTask
+        
+        case 8: return .waitingForTimer
+        
+        case 9: return .waitingForGoal
+        
+        case 10: return .error
+        
+        case 11: return .closed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentActivityState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .idle:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .initializing:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .thinking:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .working:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .awaitingPermission:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .waitingForSubagent:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .waitingForBackgroundTask:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .waitingForTimer:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .waitingForGoal:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .error:
+            writeInt(&buf, Int32(10))
+        
+        
+        case .closed:
+            writeInt(&buf, Int32(11))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentActivityState_lift(_ buf: RustBuffer) throws -> FfiAgentActivityState {
+    return try FfiConverterTypeFfiAgentActivityState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentActivityState_lower(_ value: FfiAgentActivityState) -> RustBuffer {
+    return FfiConverterTypeFfiAgentActivityState.lower(value)
 }
 
 
@@ -25659,6 +25940,86 @@ public func FfiConverterTypeFfiFastModeSlashAction_lift(_ buf: RustBuffer) throw
 #endif
 public func FfiConverterTypeFfiFastModeSlashAction_lower(_ value: FfiFastModeSlashAction) -> RustBuffer {
     return FfiConverterTypeFfiFastModeSlashAction.lower(value)
+}
+
+
+
+
+public enum FfiForegroundTurnPhase: Equatable, Hashable {
+    
+    case thinking
+    case working
+    case responding
+    case compacting
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiForegroundTurnPhase: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiForegroundTurnPhase: FfiConverterRustBuffer {
+    typealias SwiftType = FfiForegroundTurnPhase
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiForegroundTurnPhase {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .thinking
+        
+        case 2: return .working
+        
+        case 3: return .responding
+        
+        case 4: return .compacting
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiForegroundTurnPhase, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .thinking:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .working:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .responding:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .compacting:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiForegroundTurnPhase_lift(_ buf: RustBuffer) throws -> FfiForegroundTurnPhase {
+    return try FfiConverterTypeFfiForegroundTurnPhase.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiForegroundTurnPhase_lower(_ value: FfiForegroundTurnPhase) -> RustBuffer {
+    return FfiConverterTypeFfiForegroundTurnPhase.lower(value)
 }
 
 
@@ -30260,6 +30621,86 @@ public func FfiConverterTypeFfiWorktreeHandoffMode_lower(_ value: FfiWorktreeHan
 
 
 
+public enum ForegroundTurnPhase: Equatable, Hashable {
+    
+    case thinking
+    case working
+    case responding
+    case compacting
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ForegroundTurnPhase: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeForegroundTurnPhase: FfiConverterRustBuffer {
+    typealias SwiftType = ForegroundTurnPhase
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ForegroundTurnPhase {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .thinking
+        
+        case 2: return .working
+        
+        case 3: return .responding
+        
+        case 4: return .compacting
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ForegroundTurnPhase, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .thinking:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .working:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .responding:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .compacting:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeForegroundTurnPhase_lift(_ buf: RustBuffer) throws -> ForegroundTurnPhase {
+    return try FfiConverterTypeForegroundTurnPhase.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeForegroundTurnPhase_lower(_ value: ForegroundTurnPhase) -> RustBuffer {
+    return FfiConverterTypeForegroundTurnPhase.lower(value)
+}
+
+
+
+
 public enum GitCiCheckState: Equatable, Hashable {
     
     case passing
@@ -33093,6 +33534,30 @@ fileprivate struct FfiConverterOptionTypeFfiActiveTurnSendBehavior: FfiConverter
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiAgentActivityState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentActivityState?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiAgentActivityState.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiAgentActivityState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiAgentMessageDeliveryStatus: FfiConverterRustBuffer {
     typealias SwiftType = FfiAgentMessageDeliveryStatus?
 
@@ -33157,6 +33622,30 @@ fileprivate struct FfiConverterOptionTypeFfiFastModeSlashAction: FfiConverterRus
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiFastModeSlashAction.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiForegroundTurnPhase: FfiConverterRustBuffer {
+    typealias SwiftType = FfiForegroundTurnPhase?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiForegroundTurnPhase.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiForegroundTurnPhase.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -33421,6 +33910,30 @@ fileprivate struct FfiConverterOptionTypeFfiTimelineItem: FfiConverterRustBuffer
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiTimelineItem.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeForegroundTurnPhase: FfiConverterRustBuffer {
+    typealias SwiftType = ForegroundTurnPhase?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeForegroundTurnPhase.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeForegroundTurnPhase.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

@@ -1920,6 +1920,8 @@ mod tests {
             fast_mode: false,
             mode: SessionMode::AcceptEdits,
             status: AgentStatus::Idle,
+            activity_state: orbit_protocol::AgentActivityState::Idle,
+            foreground_phase: None,
             status_label: if is_running {
                 "Working".to_string()
             } else if is_awaiting_permission {

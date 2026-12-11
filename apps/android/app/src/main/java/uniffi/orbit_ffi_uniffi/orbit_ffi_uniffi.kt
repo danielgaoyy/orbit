@@ -9606,6 +9606,8 @@ data class AgentSummary (
     var `waitingOn`: AgentWaitingSummary?
     , 
     var `foregroundStartedAtMs`: kotlin.Long?
+    , 
+    var `foregroundPhase`: ForegroundTurnPhase?
     
 ){
     
@@ -9659,6 +9661,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalTypeAgentWaitingSummary.read(buf),
             FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalTypeForegroundTurnPhase.read(buf),
         )
     }
 
@@ -9699,7 +9702,8 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterOptionalString.allocationSize(value.`acpAgentId`) +
             FfiConverterBoolean.allocationSize(value.`hasPendingAsyncWork`) +
             FfiConverterOptionalTypeAgentWaitingSummary.allocationSize(value.`waitingOn`) +
-            FfiConverterOptionalLong.allocationSize(value.`foregroundStartedAtMs`)
+            FfiConverterOptionalLong.allocationSize(value.`foregroundStartedAtMs`) +
+            FfiConverterOptionalTypeForegroundTurnPhase.allocationSize(value.`foregroundPhase`)
     )
 
     override fun write(value: AgentSummary, buf: ByteBuffer) {
@@ -9740,6 +9744,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterBoolean.write(value.`hasPendingAsyncWork`, buf)
             FfiConverterOptionalTypeAgentWaitingSummary.write(value.`waitingOn`, buf)
             FfiConverterOptionalLong.write(value.`foregroundStartedAtMs`, buf)
+            FfiConverterOptionalTypeForegroundTurnPhase.write(value.`foregroundPhase`, buf)
     }
 }
 
@@ -10413,6 +10418,10 @@ data class FfiAgentCard (
     var `waitingOn`: FfiAgentWaitingSummary? = null 
     , 
     var `foregroundStartedAtMs`: kotlin.Long? = null 
+    , 
+    var `activityState`: FfiAgentActivityState? = null 
+    , 
+    var `foregroundPhase`: FfiForegroundTurnPhase? = null 
     
 ){
     
@@ -10472,6 +10481,8 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalTypeFfiAgentWaitingSummary.read(buf),
             FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalTypeFfiAgentActivityState.read(buf),
+            FfiConverterOptionalTypeFfiForegroundTurnPhase.read(buf),
         )
     }
 
@@ -10518,7 +10529,9 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterBoolean.allocationSize(value.`isBackgroundWaiting`) +
             FfiConverterBoolean.allocationSize(value.`supportsFastMode`) +
             FfiConverterOptionalTypeFfiAgentWaitingSummary.allocationSize(value.`waitingOn`) +
-            FfiConverterOptionalLong.allocationSize(value.`foregroundStartedAtMs`)
+            FfiConverterOptionalLong.allocationSize(value.`foregroundStartedAtMs`) +
+            FfiConverterOptionalTypeFfiAgentActivityState.allocationSize(value.`activityState`) +
+            FfiConverterOptionalTypeFfiForegroundTurnPhase.allocationSize(value.`foregroundPhase`)
     )
 
     override fun write(value: FfiAgentCard, buf: ByteBuffer) {
@@ -10565,6 +10578,8 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterBoolean.write(value.`supportsFastMode`, buf)
             FfiConverterOptionalTypeFfiAgentWaitingSummary.write(value.`waitingOn`, buf)
             FfiConverterOptionalLong.write(value.`foregroundStartedAtMs`, buf)
+            FfiConverterOptionalTypeFfiAgentActivityState.write(value.`activityState`, buf)
+            FfiConverterOptionalTypeFfiForegroundTurnPhase.write(value.`foregroundPhase`, buf)
     }
 }
 
@@ -25420,6 +25435,49 @@ public object FfiConverterTypeWorkspaceClusterSuggestion: FfiConverterRustBuffer
 
 
 
+
+enum class AgentActivityState {
+    
+    IDLE,
+    INITIALIZING,
+    THINKING,
+    WORKING,
+    AWAITING_PERMISSION,
+    WAITING_FOR_SUBAGENT,
+    WAITING_FOR_BACKGROUND_TASK,
+    WAITING_FOR_TIMER,
+    WAITING_FOR_GOAL,
+    ERROR,
+    CLOSED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAgentActivityState: FfiConverterRustBuffer<AgentActivityState> {
+    override fun read(buf: ByteBuffer) = try {
+        AgentActivityState.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: AgentActivityState) = 4UL
+
+    override fun write(value: AgentActivityState, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
 sealed class AgentStatus {
     
     object Initializing : AgentStatus()
@@ -25440,6 +25498,16 @@ sealed class AgentStatus {
     data class AutonomousWakeup(
         val `turnId`: kotlin.String, 
         val `source`: kotlin.String) : AgentStatus()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class Waiting(
+        val `turnId`: kotlin.String?, 
+        val `waitingOn`: uniffi.orbit_ffi_uniffi.AgentWaitingSummary) : AgentStatus()
         
     {
         
@@ -25495,15 +25563,19 @@ public object FfiConverterTypeAgentStatus : FfiConverterRustBuffer<AgentStatus>{
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            5 -> AgentStatus.AwaitingPermission(
+            5 -> AgentStatus.Waiting(
+                FfiConverterOptionalString.read(buf),
+                FfiConverterTypeAgentWaitingSummary.read(buf),
+                )
+            6 -> AgentStatus.AwaitingPermission(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            6 -> AgentStatus.Error(
+            7 -> AgentStatus.Error(
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            7 -> AgentStatus.Closed
+            8 -> AgentStatus.Closed
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
     }
@@ -25534,6 +25606,14 @@ public object FfiConverterTypeAgentStatus : FfiConverterRustBuffer<AgentStatus>{
                 4UL
                 + FfiConverterString.allocationSize(value.`turnId`)
                 + FfiConverterString.allocationSize(value.`source`)
+            )
+        }
+        is AgentStatus.Waiting -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterOptionalString.allocationSize(value.`turnId`)
+                + FfiConverterTypeAgentWaitingSummary.allocationSize(value.`waitingOn`)
             )
         }
         is AgentStatus.AwaitingPermission -> {
@@ -25581,20 +25661,26 @@ public object FfiConverterTypeAgentStatus : FfiConverterRustBuffer<AgentStatus>{
                 FfiConverterString.write(value.`source`, buf)
                 Unit
             }
-            is AgentStatus.AwaitingPermission -> {
+            is AgentStatus.Waiting -> {
                 buf.putInt(5)
+                FfiConverterOptionalString.write(value.`turnId`, buf)
+                FfiConverterTypeAgentWaitingSummary.write(value.`waitingOn`, buf)
+                Unit
+            }
+            is AgentStatus.AwaitingPermission -> {
+                buf.putInt(6)
                 FfiConverterString.write(value.`turnId`, buf)
                 FfiConverterString.write(value.`requestId`, buf)
                 Unit
             }
             is AgentStatus.Error -> {
-                buf.putInt(6)
+                buf.putInt(7)
                 FfiConverterString.write(value.`message`, buf)
                 FfiConverterBoolean.write(value.`recoverable`, buf)
                 Unit
             }
             is AgentStatus.Closed -> {
-                buf.putInt(7)
+                buf.putInt(8)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -25774,6 +25860,49 @@ public object FfiConverterTypeFfiActiveTurnSendBehavior: FfiConverterRustBuffer<
     override fun allocationSize(value: FfiActiveTurnSendBehavior) = 4UL
 
     override fun write(value: FfiActiveTurnSendBehavior, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiAgentActivityState {
+    
+    IDLE,
+    INITIALIZING,
+    THINKING,
+    WORKING,
+    AWAITING_PERMISSION,
+    WAITING_FOR_SUBAGENT,
+    WAITING_FOR_BACKGROUND_TASK,
+    WAITING_FOR_TIMER,
+    WAITING_FOR_GOAL,
+    ERROR,
+    CLOSED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAgentActivityState: FfiConverterRustBuffer<FfiAgentActivityState> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiAgentActivityState.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiAgentActivityState) = 4UL
+
+    override fun write(value: FfiAgentActivityState, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -27222,6 +27351,42 @@ public object FfiConverterTypeFfiFastModeSlashAction: FfiConverterRustBuffer<Ffi
     override fun allocationSize(value: FfiFastModeSlashAction) = 4UL
 
     override fun write(value: FfiFastModeSlashAction, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiForegroundTurnPhase {
+    
+    THINKING,
+    WORKING,
+    RESPONDING,
+    COMPACTING;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiForegroundTurnPhase: FfiConverterRustBuffer<FfiForegroundTurnPhase> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiForegroundTurnPhase.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiForegroundTurnPhase) = 4UL
+
+    override fun write(value: FfiForegroundTurnPhase, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -30658,6 +30823,42 @@ public object FfiConverterTypeFfiWorktreeHandoffMode: FfiConverterRustBuffer<Ffi
 
 
 
+enum class ForegroundTurnPhase {
+    
+    THINKING,
+    WORKING,
+    RESPONDING,
+    COMPACTING;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeForegroundTurnPhase: FfiConverterRustBuffer<ForegroundTurnPhase> {
+    override fun read(buf: ByteBuffer) = try {
+        ForegroundTurnPhase.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: ForegroundTurnPhase) = 4UL
+
+    override fun write(value: ForegroundTurnPhase, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class GitCiCheckState {
     
     PASSING,
@@ -33371,6 +33572,38 @@ public object FfiConverterOptionalTypeFfiActiveTurnSendBehavior: FfiConverterRus
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiAgentActivityState: FfiConverterRustBuffer<FfiAgentActivityState?> {
+    override fun read(buf: ByteBuffer): FfiAgentActivityState? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiAgentActivityState.read(buf)
+    }
+
+    override fun allocationSize(value: FfiAgentActivityState?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiAgentActivityState.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiAgentActivityState?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiAgentActivityState.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiAgentMessageDeliveryStatus: FfiConverterRustBuffer<FfiAgentMessageDeliveryStatus?> {
     override fun read(buf: ByteBuffer): FfiAgentMessageDeliveryStatus? {
         if (buf.get().toInt() == 0) {
@@ -33457,6 +33690,38 @@ public object FfiConverterOptionalTypeFfiFastModeSlashAction: FfiConverterRustBu
         } else {
             buf.put(1)
             FfiConverterTypeFfiFastModeSlashAction.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiForegroundTurnPhase: FfiConverterRustBuffer<FfiForegroundTurnPhase?> {
+    override fun read(buf: ByteBuffer): FfiForegroundTurnPhase? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiForegroundTurnPhase.read(buf)
+    }
+
+    override fun allocationSize(value: FfiForegroundTurnPhase?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiForegroundTurnPhase.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiForegroundTurnPhase?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiForegroundTurnPhase.write(value, buf)
         }
     }
 }
@@ -33809,6 +34074,38 @@ public object FfiConverterOptionalTypeFfiTimelineItem: FfiConverterRustBuffer<Ff
         } else {
             buf.put(1)
             FfiConverterTypeFfiTimelineItem.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeForegroundTurnPhase: FfiConverterRustBuffer<ForegroundTurnPhase?> {
+    override fun read(buf: ByteBuffer): ForegroundTurnPhase? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeForegroundTurnPhase.read(buf)
+    }
+
+    override fun allocationSize(value: ForegroundTurnPhase?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeForegroundTurnPhase.allocationSize(value)
+        }
+    }
+
+    override fun write(value: ForegroundTurnPhase?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeForegroundTurnPhase.write(value, buf)
         }
     }
 }

@@ -31,6 +31,7 @@ pub fn format_status(s: &AgentStatus) -> &'static str {
         AgentStatus::Idle => "idle",
         AgentStatus::Running { .. } => "running",
         AgentStatus::AutonomousWakeup { .. } => "wakeup",
+        AgentStatus::Waiting { .. } => "waiting",
         AgentStatus::AwaitingPermission { .. } => "awaiting_perm",
         AgentStatus::Error { .. } => "error",
         AgentStatus::Closed => "closed",

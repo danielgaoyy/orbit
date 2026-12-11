@@ -1947,6 +1947,7 @@ mod self_upgrade_tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
 
         runtime
@@ -2385,6 +2386,7 @@ mod self_upgrade_tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
             model: None,
             effort: None,
             fast_mode: false,
@@ -3588,6 +3590,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,

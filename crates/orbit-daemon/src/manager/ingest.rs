@@ -1543,9 +1543,7 @@ impl AgentOrchestrator {
         let was_awaiting_permission = prev
             .as_ref()
             .is_some_and(|a| matches!(a.status, AgentStatus::AwaitingPermission { .. }));
-        let was_background_waiting = prev
-            .as_ref()
-            .is_some_and(|a| a.status.is_background_waiting());
+        let was_background_waiting = prev.as_ref().is_some_and(|a| a.status.is_waiting());
         effects.status_was_background_waiting = was_background_waiting;
         effects.status_was_active_before =
             was_foreground_busy || was_awaiting_permission || was_background_waiting;
@@ -1609,7 +1607,7 @@ impl AgentOrchestrator {
                     self.subagent_scheduler.release_slot(agent_id);
                 }
             }
-            AgentStatus::AutonomousWakeup { .. } if status.is_background_waiting() => {
+            AgentStatus::Waiting { .. } => {
                 self.clear_pending_requests(agent_id).await;
                 if prev_was_permission {
                     next_attention = Some(AttentionState::None);
@@ -2296,10 +2294,8 @@ impl AgentOrchestrator {
         let settles_streaming_turn = matches!(
             &payload,
             TimelinePayload::StatusChanged {
-                status: AgentStatus::Idle | AgentStatus::Closed
-            } | TimelinePayload::StatusChanged {
-                status: AgentStatus::AutonomousWakeup { .. }
-            } if !matches!(&payload, TimelinePayload::StatusChanged { status } if status.is_foreground_busy())
+                status: AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Waiting { .. }
+            }
         );
         let mut payload = payload;
         sanitize_timeline_payload(&mut payload);
@@ -2428,6 +2424,31 @@ impl AgentOrchestrator {
         } else {
             false
         };
+        let derived_live_phase = match &payload {
+            TimelinePayload::AssistantThinking { .. } => {
+                Some(orbit_protocol::ForegroundTurnPhase::Thinking)
+            }
+            TimelinePayload::ToolCall {
+                status: orbit_protocol::ToolCallStatus::Running,
+                background_task: None,
+                ..
+            } => Some(orbit_protocol::ForegroundTurnPhase::Working),
+            TimelinePayload::AssistantMessage {
+                streaming: true, ..
+            } => Some(orbit_protocol::ForegroundTurnPhase::Responding),
+            TimelinePayload::AssistantMessage {
+                streaming: false, ..
+            } => Some(orbit_protocol::ForegroundTurnPhase::Working),
+            TimelinePayload::Notice { level, .. } if level == "compaction_live" => {
+                Some(orbit_protocol::ForegroundTurnPhase::Compacting)
+            }
+            TimelinePayload::Notice { level, .. } if level == "compaction" => {
+                Some(orbit_protocol::ForegroundTurnPhase::Working)
+            }
+            _ => None,
+        };
+        let phase_might_change = derived_live_phase
+            .is_some_and(|p| self.cached_raw_foreground_phase(agent_id) != Some(p));
         let aid_save = agent_id.to_string();
         let tid_for_err = resolved_turn_id.clone();
         let tid_save = resolved_turn_id;
@@ -2473,7 +2494,10 @@ impl AgentOrchestrator {
                         saved_ev_opt = Some(saved_ev);
                         if !is_status_change
                             && let Ok(Some(ag)) = s.get_agent(&aid_save)
-                            && saved_seq < ag.latest_seq
+                            && (saved_seq < ag.latest_seq
+                                || (phase_might_change
+                                    && ag.archived_at.is_none()
+                                    && ag.status.is_foreground_busy()))
                         {
                             seq_bump_ag = Some(ag);
                         }
@@ -2573,9 +2597,16 @@ impl AgentOrchestrator {
                 .send(DaemonBroadcast::TimelineLive(saved_ev));
         }
         if let Some(mut ag) = seq_bump_ag {
+            if let Some(phase) = derived_live_phase
+                && ag.archived_at.is_none()
+                && ag.status.is_foreground_busy()
+            {
+                self.sync_foreground_phase(agent_id, Some(phase));
+            }
             let (pending, waiting_on) = self.cached_async_work_snapshot(&ag);
             ag.has_pending_async_work = pending;
             ag.waiting_on = waiting_on;
+            ag.foreground_phase = self.cached_foreground_phase(&ag);
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
         }
         let drained_prompt = status_meta_opt
@@ -2615,6 +2646,13 @@ impl AgentOrchestrator {
             if is_terminal_or_archived {
                 ag.waiting_on = None;
             }
+            let next_phase = if !is_terminal_or_archived && ag.status.is_foreground_busy() {
+                Some(orbit_protocol::ForegroundTurnPhase::Working)
+            } else {
+                None
+            };
+            self.sync_foreground_phase(agent_id, next_phase);
+            ag.foreground_phase = next_phase;
             self.sync_async_work_cache(agent_id, ag.has_pending_async_work, ag.waiting_on);
 
             let auto_arch = ag.auto_archive && ag.archived_at.is_none() && drained_prompt.is_none();
@@ -2630,7 +2668,7 @@ impl AgentOrchestrator {
             let ag_is_now_active = ag.archived_at.is_none()
                 && (ag.status.is_foreground_busy()
                     || matches!(ag.status, AgentStatus::AwaitingPermission { .. })
-                    || ag.status.is_background_waiting());
+                    || ag.status.is_waiting());
             let ag_is_subagent = ag_parent_id.is_some();
             let is_top_level_session = !ag_bg && !ag_is_subagent;
             let ag_needs_auto_naming = effects.completed_running_turn

@@ -1759,6 +1759,9 @@ public final class OrbitIosStore: ObservableObject {
     /// True when no foreground turn is active, yet the agent still has running background tasks.
     public var isActiveAgentBackgroundWaiting: Bool {
         guard let agent = activeAgent else { return false }
+        if let state = agent.activityState {
+            return state == .waitingForBackgroundTask || state == .waitingForTimer
+        }
         if agent.isBackgroundWaiting { return true }
         let hasBgTasks = agent.hasBackgroundTasks || !(agentStage?.insights.backgroundTasks.isEmpty ?? true)
         return hasBgTasks && !agent.isForegroundRunning

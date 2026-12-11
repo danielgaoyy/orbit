@@ -365,6 +365,8 @@ function agentCardsEquivalent(a: AgentCardDto | null, b: AgentCardDto | null): b
     a.mode === b.mode &&
     a.status.state === b.status.state &&
     (a.status.source ?? '') === (b.status.source ?? '') &&
+    (a.activity_state ?? '') === (b.activity_state ?? '') &&
+    (a.foreground_phase ?? '') === (b.foreground_phase ?? '') &&
     a.status_label === b.status_label &&
     a.latest_seq === b.latest_seq &&
     a.is_running === b.is_running &&
@@ -8214,9 +8216,10 @@ export class OrbitHarmonyStore {
         return false;
       }
       const isWakeupWaiting =
-        agent.status.state === 'autonomous_wakeup' &&
-        typeof agent.status.source === 'string' &&
-        agent.status.source.trim().startsWith('waiting:');
+        agent.status.state === 'waiting' ||
+        (agent.status.state === 'autonomous_wakeup' &&
+          typeof agent.status.source === 'string' &&
+          agent.status.source.trim().startsWith('waiting:'));
       if (isWakeupWaiting || agent.is_background_waiting === true) {
         return false;
       }
@@ -18151,9 +18154,10 @@ export class OrbitHarmonyStore {
       return 'canceled';
     }
     const wakeupWaiting =
-      cardState === 'autonomous_wakeup' &&
-      typeof card.status?.source === 'string' &&
-      card.status.source.trim().startsWith('waiting:');
+      cardState === 'waiting' ||
+      (cardState === 'autonomous_wakeup' &&
+        typeof card.status?.source === 'string' &&
+        card.status.source.trim().startsWith('waiting:'));
     const fgRunning =
       !wakeupWaiting &&
       (typeof card.is_foreground_running === 'boolean'
@@ -18235,9 +18239,10 @@ export class OrbitHarmonyStore {
     const rootHasActiveTurn = sess !== null && sess.activeTurnKey.length > 0;
     const rootWakeupWaiting =
       rootCard !== null &&
-      rootCard.status.state === 'autonomous_wakeup' &&
-      typeof rootCard.status.source === 'string' &&
-      rootCard.status.source.trim().startsWith('waiting:');
+      (rootCard.status.state === 'waiting' ||
+        (rootCard.status.state === 'autonomous_wakeup' &&
+          typeof rootCard.status.source === 'string' &&
+          rootCard.status.source.trim().startsWith('waiting:')));
     const rootIsActive =
       rootHasActiveTurn ||
       (rootCard !== null &&

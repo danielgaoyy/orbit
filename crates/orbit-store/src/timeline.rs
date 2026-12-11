@@ -2034,6 +2034,7 @@ impl OrbitStore {
                         | AgentStatus::Initializing
                         | AgentStatus::AwaitingPermission { .. }
                         | AgentStatus::AutonomousWakeup { .. }
+                        | AgentStatus::Waiting { .. }
                 }
             );
             if is_transient_status {

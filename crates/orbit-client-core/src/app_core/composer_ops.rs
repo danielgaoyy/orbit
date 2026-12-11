@@ -479,6 +479,7 @@ impl OrbitAppCore {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 0,
                 created_at: now,
                 updated_at: now,
@@ -2238,6 +2239,7 @@ impl OrbitAppCore {
                         AgentStatus::Running { .. }
                             | AgentStatus::Initializing
                             | AgentStatus::AutonomousWakeup { .. }
+                            | AgentStatus::Waiting { .. }
                             | AgentStatus::AwaitingPermission { .. }
                     ) {
                         ag.status = AgentStatus::Closed;
@@ -2273,6 +2275,7 @@ impl OrbitAppCore {
                             AgentStatus::Running { .. }
                                 | AgentStatus::Initializing
                                 | AgentStatus::AutonomousWakeup { .. }
+                                | AgentStatus::Waiting { .. }
                                 | AgentStatus::AwaitingPermission { .. }
                         ) {
                             ag.status = AgentStatus::Closed;

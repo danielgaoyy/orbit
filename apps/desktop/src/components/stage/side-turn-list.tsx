@@ -148,6 +148,8 @@ export const SidePanelTurnList = memo(function SidePanelTurnList({
               isTurnActive={isTurnActive}
               isLastTurn={isLastTurn}
               agentStatusLabel={isTurnActive ? liveStatusLabel : null}
+              agentActivityState={isTurnActive ? agentMeta.activityState : null}
+              agentForegroundPhase={isTurnActive ? agentMeta.foregroundPhase : null}
               agentForegroundStartedAtMs={isTurnActive ? agentMeta.foregroundStartedAtMs : null}
               agentParentSource={turn.turn_index === 0 ? agentMeta.parentSource : null}
               hasLiveBackgroundTasks={isTurnActive && hasLiveBackgroundTasks}

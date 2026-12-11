@@ -176,6 +176,7 @@ async fn delete_agent_purges_agent_slots_and_all_per_agent_orchestrator_state() 
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,

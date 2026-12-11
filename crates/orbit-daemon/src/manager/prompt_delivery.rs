@@ -3604,7 +3604,7 @@ impl AgentOrchestrator {
             } => Some(tid.clone()),
             AgentStatus::AutonomousWakeup {
                 turn_id: ref tid, ..
-            } if !ag.status.is_background_waiting() => Some(tid.clone()),
+            } => Some(tid.clone()),
             _ => None,
         };
         let queued_at_ms = Utc::now().timestamp_millis();

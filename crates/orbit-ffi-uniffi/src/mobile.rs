@@ -5,17 +5,56 @@ pub struct FfiPermissionRequestId {
     pub agent_id: String,
     pub permission_request_id: String,
 }
+use orbit_protocol::ForegroundTurnPhase;
+#[uniffi::remote(Enum)]
+pub enum ForegroundTurnPhase {
+    Thinking,
+    Working,
+    Responding,
+    Compacting,
+}
+use orbit_protocol::AgentActivityState;
+#[uniffi::remote(Enum)]
+pub enum AgentActivityState {
+    Idle,
+    Initializing,
+    Thinking,
+    Working,
+    AwaitingPermission,
+    WaitingForSubagent,
+    WaitingForBackgroundTask,
+    WaitingForTimer,
+    WaitingForGoal,
+    Error,
+    Closed,
+}
 use orbit_protocol::AgentStatus;
 #[uniffi::remote(Enum)]
 pub enum AgentStatus {
     Initializing,
     Idle,
-    Running { turn_id: String },
+    Running {
+        turn_id: String,
+    },
 
-    AutonomousWakeup { turn_id: String, source: String },
+    AutonomousWakeup {
+        turn_id: String,
+        source: String,
+    },
 
-    AwaitingPermission { turn_id: String, request_id: String },
-    Error { message: String, recoverable: bool },
+    Waiting {
+        turn_id: Option<String>,
+        waiting_on: AgentWaitingSummary,
+    },
+
+    AwaitingPermission {
+        turn_id: String,
+        request_id: String,
+    },
+    Error {
+        message: String,
+        recoverable: bool,
+    },
     Closed,
 }
 use orbit_client_core::contract::ConversationSearchHit;
@@ -613,6 +652,7 @@ pub struct AgentSummary {
     pub has_pending_async_work: bool,
     pub waiting_on: Option<AgentWaitingSummary>,
     pub foreground_started_at_ms: Option<i64>,
+    pub foreground_phase: Option<ForegroundTurnPhase>,
 }
 use orbit_protocol::AttentionState;
 #[uniffi::remote(Enum)]

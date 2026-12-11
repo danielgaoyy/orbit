@@ -535,6 +535,7 @@ fn status_short_slug(status: &AgentStatus) -> &'static str {
         AgentStatus::Idle => "idle",
         AgentStatus::Running { .. } => "running",
         AgentStatus::AutonomousWakeup { .. } => "waking",
+        AgentStatus::Waiting { .. } => "waiting",
         AgentStatus::AwaitingPermission { .. } => "awaiting_permission",
         AgentStatus::Error { .. } => "error",
         AgentStatus::Closed => "closed",
@@ -642,6 +643,7 @@ mod tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
 
         let peers_t1 = vec![
@@ -806,6 +808,7 @@ mod tests {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             }
         };
 

@@ -966,12 +966,17 @@ async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
     core.connect_host_async(sa_id.clone());
 
     assert_wait_sync(
-        Duration::from_secs(10),
+        Duration::from_secs(15),
         || {
-            core.host_detail(&dev_card.host_id)
-                .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
+            [dev_card.host_id.as_str(), ma_id.as_str(), sa_id.as_str()]
+                .into_iter()
+                .all(|hid| {
+                    core.host_detail(hid).is_some_and(|d| {
+                        d.host.connection_state == HostConnectionState::OnlineDirect
+                    })
+                })
         },
-        "OrbitAppCore must connect to shared Devbox",
+        "OrbitAppCore must connect to shared Devbox and Alice's mesh peers (Mac-A, Spark-A)",
     )
     .await;
 

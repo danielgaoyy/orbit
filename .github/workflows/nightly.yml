@@ -161,26 +161,59 @@ jobs:
           now = datetime.now(timezone.utc)
           deleted = 0
           freed = 0
+          deleted_ids = set()
+
+          def delete_cache(c):
+              nonlocal deleted, freed
+              cid = c["id"]
+              if cid in deleted_ids:
+                  return
+              subprocess.run(
+                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{cid}"],
+                  check=False,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              deleted_ids.add(cid)
+              deleted += 1
+              freed += c.get("size_in_bytes", 0)
+
           for c in caches:
               ref = c.get("ref", "")
               key = c.get("key", "")
               accessed = datetime.fromisoformat(c["last_accessed_at"].replace("Z", "+00:00"))
               age = now - accessed
-              # Delete all caches scoped to PR refs older than 12h, or legacy node-cache/gradle duplicates
+              # Delete tag-scoped caches (unreadable across tags), stale PR caches, legacy node-cache/gradle duplicates
               should_delete = (
-                  (ref.startswith("refs/pull/") and age > timedelta(hours=12))
+                  "refs/tags/" in ref
+                  or (ref.startswith("refs/pull/") and age > timedelta(hours=12))
                   or (key.startswith("node-cache-") and age > timedelta(hours=12))
                   or (key.startswith("gradle-transforms-") and ref != "refs/heads/main")
                   or (age > timedelta(days=7))
               )
               if should_delete:
-                  subprocess.run(
-                      ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{c['id']}"],
-                      check=False,
-                      stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL,
-                  )
-                  deleted += 1
-                  freed += c.get("size_in_bytes", 0)
+                  delete_cache(c)
+
+          # Keep only the newest cache per prefix on `refs/heads/main` (e.g. npm-Linux-*, v0-rust-orbit-*)
+          groups = {}
+          for c in caches:
+              if c["id"] in deleted_ids or c.get("ref") != "refs/heads/main":
+                  continue
+              key = c.get("key", "")
+              if key.startswith("npm-"):
+                  prefix = "-".join(key.split("-")[:2])
+              elif key.startswith("v0-rust-"):
+                  parts = key.split("-")
+                  prefix = "-".join(parts[:-2]) if len(parts) > 3 else key
+              else:
+                  continue
+              groups.setdefault(prefix, []).append(c)
+
+          for prefix, items in groups.items():
+              if len(items) > 1:
+                  items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+                  for old in items[1:]:
+                      delete_cache(old)
+
           print(f"Pruned {deleted} stale cache(s), freed {freed / (1024*1024):.1f} MiB (scanned {len(caches)} total).")
           PY

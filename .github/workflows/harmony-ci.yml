@@ -35,10 +35,10 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 env:
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
 
@@ -48,7 +48,31 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Classify change scope (fast-path pure version bumps)
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: python3 scripts/ci-detect-changes.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Fast HarmonyOS static & contract guards
+        run: |
+          bash scripts/check-ohos-dts-sync.sh --print-count
+          node scripts/check-mobile-guards.mjs
+          node scripts/check-harmony-dto-contract.mjs
+          node scripts/gen-harmony-strings.mjs --check
+          bash scripts/check-harmony-i18n.sh
+          node scripts/gen-harmony-avatars.mjs --check
+      - name: Short-circuit note for pure version bump
+        if: steps.classify.outputs.version_bump_only == 'true' || steps.classify.outputs.release_bump_push == 'true'
+        run: echo "Pure release version bump detected; fast HarmonyOS contract guards passed (full dual-ABI .so + HAP build runs on release tag)." >> "$GITHUB_STEP_SUMMARY"
       - name: Install HarmonyOS Headless Graphics Dependencies
+        if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -57,47 +81,46 @@ jobs:
             libxcomposite1 libxdamage1 libxtst6 libxkbcommon0 \
             libgbm1 libdrm2 fontconfig fonts-dejavu-core jq
       - uses: actions/setup-java@v4
+        if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         with:
           distribution: temurin
           java-version: "17"
       - name: Setup HarmonyOS Command Line Tools (API 26)
+        if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         uses: ErBWs/setup-ohos@v2
         with:
           version: "26.0.0.821"
           cache: false
       - name: Configure HarmonyOS SDK & Package Registries
+        if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         run: |
           echo "DEVECO_SDK_HOME=$HOS_SDK_HOME" >> "$GITHUB_ENV"
           echo "OHOS_NDK_HOME=$HOS_SDK_HOME/default/openharmony" >> "$GITHUB_ENV"
           echo "@ohos:registry=https://repo.harmonyos.com/npm/" >> "$HOME/.npmrc"
           ohpm config set registry https://repo.harmonyos.com/ohpm/
           hvigorw --version || true
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         with:
           targets: x86_64-unknown-linux-ohos
       - uses: Swatinem/rust-cache@v2
+        if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         with:
           shared-key: "orbit-rust-ohos-ci"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Contract gates & host replay/daemon path tests
+      - name: Host DTO fixture check, stage replay & real daemon path tests
+        if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         run: |
-          bash scripts/check-ohos-dts-sync.sh --print-count
-          node scripts/check-mobile-guards.mjs
           cargo run -p orbit-ffi-ohos --bin export_dto_fixtures -- --check
-          node scripts/check-harmony-dto-contract.mjs
-          node scripts/gen-harmony-strings.mjs --check
-          bash scripts/check-harmony-i18n.sh
-          node scripts/gen-harmony-avatars.mjs --check
           cargo test -p orbit-ffi-ohos --features perf-hooks --test stage_replay
           cargo test -p orbit-ffi-ohos --test pr6_real_daemon_paths
       - name: Build .so (x86_64 only) & verify 16KB ELF alignment
+        if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         run: |
           ./apps/harmony/scripts/build-rust-ohos.sh --arch x86_64
           bash scripts/verify-release-artifacts.sh elf-16k apps/harmony/entry/libs/x86_64/liborbit_ohos.so
       - name: Build HAP (debug)
+        if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         working-directory: apps/harmony
         run: |
           ohpm install

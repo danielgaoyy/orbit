@@ -1780,12 +1780,6 @@ export function StreamStage() {
               agentId={selectedAgentId}
               cwd={effectiveCwd}
               provider={currentAgent?.provider}
-              showVerifyPrompt={
-                !isPersonalAgentSession &&
-                sessionTurnDiffs.length > 0 &&
-                !pendingPlanApproval &&
-                !hasPendingDecisions
-              }
             />
             {pendingPlanApproval && (
               <Suspense fallback={null}>

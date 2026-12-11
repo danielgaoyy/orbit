@@ -51,6 +51,38 @@ const MAX_STDERR_BYTES: usize = 24 * 1024;
 const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_SIDE_TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_SIDE_TURN_MAX_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Activity-aware timeout configuration for a `/btw` side turn.
+///
+/// Each streaming delta, tool lifecycle event, control request, or keepalive frame
+/// resets the `idle` timer, while `max_total` bounds overall turn duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideTurnTimeouts {
+    pub idle: Duration,
+    pub max_total: Duration,
+}
+
+impl SideTurnTimeouts {
+    pub fn new(idle: Duration, max_total: Duration) -> Self {
+        let clamped_idle = idle.max(Duration::from_millis(1));
+        let clamped_max = max_total.max(clamped_idle);
+        Self {
+            idle: clamped_idle,
+            max_total: clamped_max,
+        }
+    }
+}
+
+impl Default for SideTurnTimeouts {
+    fn default() -> Self {
+        Self {
+            idle: DEFAULT_SIDE_TURN_IDLE_TIMEOUT,
+            max_total: DEFAULT_SIDE_TURN_MAX_TIMEOUT,
+        }
+    }
+}
 
 static AGY_SIDE_STARTUP_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
@@ -190,7 +222,7 @@ pub struct WarmSideTurnRequest {
     pub attachment_paths: Vec<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<ReasoningEffort>,
-    pub timeout: Duration,
+    pub timeouts: SideTurnTimeouts,
 }
 
 /// Structured live event emitted during a `/btw` side turn.
@@ -636,14 +668,111 @@ fn fallback_side_strategy(has_parent_agent: bool) -> SideQuestionContextStrategy
     }
 }
 
-fn effective_turn_deadline(
-    turn_deadline: tokio::time::Instant,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SideTurnDeadlineReason {
+    CancelGrace,
+    Idle,
+    MaxTotal,
+}
+
+struct SideTurnClock {
+    idle_duration: Duration,
+    max_duration: Duration,
+    idle_deadline: tokio::time::Instant,
+    hard_deadline: tokio::time::Instant,
     cancel_deadline: Option<tokio::time::Instant>,
-) -> tokio::time::Instant {
-    match cancel_deadline {
-        Some(cd) => cd.min(turn_deadline),
-        None => turn_deadline,
+}
+
+impl SideTurnClock {
+    fn start(timeouts: SideTurnTimeouts) -> Self {
+        Self::start_at(timeouts, tokio::time::Instant::now())
     }
+
+    fn start_at(timeouts: SideTurnTimeouts, now: tokio::time::Instant) -> Self {
+        let normalized = SideTurnTimeouts::new(timeouts.idle, timeouts.max_total);
+        Self {
+            idle_duration: normalized.idle,
+            max_duration: normalized.max_total,
+            idle_deadline: now + normalized.idle,
+            hard_deadline: now + normalized.max_total,
+            cancel_deadline: None,
+        }
+    }
+
+    fn note_activity(&mut self) {
+        self.note_activity_at(tokio::time::Instant::now());
+    }
+
+    fn note_activity_at(&mut self, now: tokio::time::Instant) {
+        if self.cancel_deadline.is_none() {
+            self.idle_deadline = now + self.idle_duration;
+        }
+    }
+
+    fn start_cancel_grace(&mut self, grace: Duration) {
+        self.cancel_deadline = Some(tokio::time::Instant::now() + grace);
+    }
+
+    fn next_deadline(&self) -> (tokio::time::Instant, SideTurnDeadlineReason) {
+        let (turn_dl, turn_reason) = if self.idle_deadline <= self.hard_deadline {
+            (self.idle_deadline, SideTurnDeadlineReason::Idle)
+        } else {
+            (self.hard_deadline, SideTurnDeadlineReason::MaxTotal)
+        };
+        match self.cancel_deadline {
+            Some(cd) if cd <= turn_dl => (cd, SideTurnDeadlineReason::CancelGrace),
+            _ => (turn_dl, turn_reason),
+        }
+    }
+
+    fn format_timeout_error(
+        &self,
+        provider_prefix: &str,
+        reason: SideTurnDeadlineReason,
+        steps: usize,
+    ) -> String {
+        let step_suffix = match steps {
+            0 => String::new(),
+            1 => " (after 1 step)".to_string(),
+            n => format!(" (after {n} steps)"),
+        };
+        match reason {
+            SideTurnDeadlineReason::MaxTotal => format!(
+                "{provider_prefix} reached the {}s maximum duration{step_suffix}",
+                self.max_duration.as_secs()
+            ),
+            SideTurnDeadlineReason::Idle | SideTurnDeadlineReason::CancelGrace => format!(
+                "{provider_prefix} timed out after {}s without activity{step_suffix}",
+                self.idle_duration.as_secs()
+            ),
+        }
+    }
+}
+
+/// Build an error `control_response` for non-`can_use_tool` Claude `control_request` subtypes
+/// so Claude Code CLI never blocks waiting for an unanswered control RPC.
+pub fn build_claude_side_unsupported_control_response(req_id: &str, subtype: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "error",
+            "request_id": req_id,
+            "error": format!("Control request `{subtype}` is not supported in /btw side session")
+        }
+    })
+}
+
+/// Build a JSON-RPC `-32601` error reply for unknown agent->client requests on ACP side workers
+/// so the ACP agent never stalls awaiting a reply.
+pub fn build_acp_side_unsupported_request_reply(req_id: &Value, method: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {
+            "code": -32601,
+            "message": format!("Method `{method}` is not supported in /btw side session")
+        }
+    })
 }
 
 enum SideStdoutLineAction {
@@ -1053,10 +1182,13 @@ async fn spawn_claude_warm_side_session(
                         &policy_bg,
                         &cancel_bg,
                         &event_tx,
-                        req.timeout,
+                        req.timeouts,
                     )
                     .await;
                     let fatal = outcome.is_err();
+                    if fatal {
+                        alive_bg.store(false, Ordering::Release);
+                    }
                     let _ = reply_tx.send(outcome);
                     if fatal {
                         break;
@@ -1079,6 +1211,17 @@ async fn spawn_claude_warm_side_session(
     })
 }
 
+async fn send_claude_interrupt(stdin: &mut ChildStdin, ctrl_seq: &mut u64) {
+    *ctrl_seq = ctrl_seq.saturating_add(1);
+    let interrupt_req = json!({
+        "request_id": format!("side_int_{ctrl_seq}"),
+        "type": "control_request",
+        "request": { "subtype": "interrupt", "cancel_queued": false }
+    })
+    .to_string();
+    let _ = write_ndjson_line(stdin, &interrupt_req).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_claude_single_turn(
     stdin: &mut ChildStdin,
@@ -1089,7 +1232,7 @@ async fn run_claude_single_turn(
     policy: &Arc<dyn SideReadOnlyPolicy>,
     cancel_notify: &Arc<Notify>,
     event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
-    timeout: Duration,
+    timeouts: SideTurnTimeouts,
 ) -> Result<SideTurnOutcome, String> {
     let mut accumulated = String::new();
     let mut streamed_any = false;
@@ -1097,32 +1240,26 @@ async fn run_claude_single_turn(
     let mut usage: Option<SideQuestionUsage> = None;
     let mut active_steps: HashMap<String, SideQuestionStepRecord> = HashMap::new();
     let mut cancelled = false;
-    let mut cancel_deadline: Option<tokio::time::Instant> = None;
-    let turn_deadline = tokio::time::Instant::now() + timeout;
+    let mut clock = SideTurnClock::start(timeouts);
 
     loop {
-        let sleep_fut =
-            tokio::time::sleep_until(effective_turn_deadline(turn_deadline, cancel_deadline));
+        let (dl, deadline_reason) = clock.next_deadline();
+        let sleep_fut = tokio::time::sleep_until(dl);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
             biased;
             _ = cancel_notify.notified(), if !cancelled => {
                 cancelled = true;
-                *ctrl_seq = ctrl_seq.saturating_add(1);
-                let interrupt_req = json!({
-                    "request_id": format!("side_int_{ctrl_seq}"),
-                    "type": "control_request",
-                    "request": { "subtype": "interrupt", "cancel_queued": false }
-                }).to_string();
-                let _ = write_ndjson_line(stdin, &interrupt_req).await;
-                cancel_deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE_TIMEOUT);
+                send_claude_interrupt(stdin, ctrl_seq).await;
+                clock.start_cancel_grace(INTERRUPT_GRACE_TIMEOUT);
             }
             _ = &mut sleep_fut => {
                 if cancelled {
                     return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage });
                 }
-                return Err(format!("Side question timed out after {}s", timeout.as_secs()));
+                send_claude_interrupt(stdin, ctrl_seq).await;
+                return Err(clock.format_timeout_error("Side question", deadline_reason, active_steps.len()));
             }
             next = stdout_lines.next_line() => {
                 let v = match parse_side_stdout_next(next, cancelled, &accumulated, usage.clone(), "Claude") {
@@ -1142,6 +1279,9 @@ async fn run_claude_single_turn(
                     "stream_event" => {
                         if let Some(ev) = v.get("event") {
                             let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                            if ev_type != "ping" {
+                                clock.note_activity();
+                            }
                             if ev_type == "content_block_delta"
                                 && let Some(delta) = ev.get("delta")
                             {
@@ -1189,6 +1329,7 @@ async fn run_claude_single_turn(
                         }
                     }
                     "assistant" => {
+                        clock.note_activity();
                         if let Some(blocks) = v
                             .pointer("/message/content")
                             .and_then(Value::as_array)
@@ -1226,6 +1367,7 @@ async fn run_claude_single_turn(
                         }
                     }
                     "user" => {
+                        clock.note_activity();
                         if let Some(blocks) = v
                             .pointer("/message/content")
                             .and_then(Value::as_array)
@@ -1251,13 +1393,28 @@ async fn run_claude_single_turn(
                             }
                         }
                     }
+                    "system" => {
+                        let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
+                        if matches!(
+                            subtype,
+                            "task_started"
+                                | "task_progress"
+                                | "task_notification"
+                                | "api_retry"
+                                | "compact_boundary"
+                                | "status"
+                        ) {
+                            clock.note_activity();
+                        }
+                    }
                     "control_request" => {
+                        clock.note_activity();
                         let req_id = v.get("request_id").and_then(Value::as_str).unwrap_or("");
                         let subtype = v
                             .pointer("/request/subtype")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if subtype == "can_use_tool" && !req_id.is_empty() {
+                        if !req_id.is_empty() && subtype == "can_use_tool" {
                             let tool_name = v
                                 .pointer("/request/tool_name")
                                 .and_then(Value::as_str)
@@ -1321,6 +1478,11 @@ async fn run_claude_single_turn(
                                     }
                                 }
                             }
+                        } else if !req_id.is_empty() {
+                            let err_resp =
+                                build_claude_side_unsupported_control_response(req_id, subtype)
+                                    .to_string();
+                            let _ = write_ndjson_line(stdin, &err_resp).await;
                         }
                     }
                     "result" => {
@@ -1383,6 +1545,7 @@ fn parse_claude_usage(v: &Value) -> Option<SideQuestionUsage> {
 
 struct ActiveCodexTurnState {
     event_tx: mpsc::UnboundedSender<SideTurnEvent>,
+    activity_notify: Arc<Notify>,
     done_tx: Option<oneshot::Sender<Result<SideTurnOutcome, String>>>,
     turn_id: Option<String>,
     accumulated: String,
@@ -1574,18 +1737,20 @@ impl SharedCodexSideServer {
                         build_codex_side_server_request_reply(req_id, method);
                     let reply_line = reply.to_string();
                     let _ = write_ndjson_line(&mut *stdin_bg.lock().await, &reply_line).await;
-                    if emit_write_blocked
-                        && !tid.is_empty()
+                    if !tid.is_empty()
                         && let Some(turn) = turns_bg.lock().await.get(tid)
                     {
-                        let _ = turn.event_tx.send(SideTurnEvent::WriteBlocked(
-                            SideQuestionWriteBlockNotice {
-                                tool_name: method.to_string(),
-                                reason:
-                                    "Workspace files are kept untouched in /btw so your main session isn't modified."
-                                        .to_string(),
-                            },
-                        ));
+                        turn.activity_notify.notify_one();
+                        if emit_write_blocked {
+                            let _ = turn.event_tx.send(SideTurnEvent::WriteBlocked(
+                                SideQuestionWriteBlockNotice {
+                                    tool_name: method.to_string(),
+                                    reason:
+                                        "Workspace files are kept untouched in /btw so your main session isn't modified."
+                                            .to_string(),
+                                },
+                            ));
+                        }
                     }
                     continue;
                 }
@@ -1719,10 +1884,14 @@ impl SharedCodexSideServer {
     }
 
     async fn interrupt_turn(&self, thread_id: &str) {
+        self.interrupt_turn_with_id(thread_id, None).await;
+    }
+
+    async fn interrupt_turn_with_id(&self, thread_id: &str, explicit_turn_id: Option<String>) {
         if !self.is_alive() {
             return;
         }
-        let turn_id = {
+        let tracked_turn_id = {
             let mut guard = self.active_turns.lock().await;
             guard.get_mut(thread_id).and_then(|st| {
                 st.cancelled = true;
@@ -1730,7 +1899,7 @@ impl SharedCodexSideServer {
             })
         };
         let mut params = json!({ "threadId": thread_id });
-        if let Some(tid) = turn_id {
+        if let Some(tid) = explicit_turn_id.or(tracked_turn_id) {
             params["turnId"] = Value::String(tid);
         }
         let _ = self.rpc_call("turn/interrupt", params).await;
@@ -1756,11 +1925,13 @@ async fn dispatch_codex_side_notification(
 
     match method {
         "turn/started" => {
+            st.activity_notify.notify_one();
             if let Some(tid) = params.pointer("/turn/id").and_then(Value::as_str) {
                 st.turn_id = Some(tid.to_string());
             }
         }
         "item/agentMessage/delta" => {
+            st.activity_notify.notify_one();
             if let Some(delta) = params.get("delta").and_then(Value::as_str)
                 && !delta.is_empty()
             {
@@ -1772,6 +1943,7 @@ async fn dispatch_codex_side_notification(
             }
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            st.activity_notify.notify_one();
             if let Some(delta) = params.get("delta").and_then(Value::as_str)
                 && !delta.is_empty()
             {
@@ -1781,6 +1953,7 @@ async fn dispatch_codex_side_notification(
             }
         }
         "item/started" | "item/completed" => {
+            st.activity_notify.notify_one();
             if let Some(item) = params.get("item") {
                 let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
                 let item_id = item
@@ -1821,6 +1994,7 @@ async fn dispatch_codex_side_notification(
             }
         }
         "thread/tokenUsage/updated" => {
+            st.activity_notify.notify_one();
             if let Some(last) = params.pointer("/tokenUsage/last") {
                 st.usage = Some(SideQuestionUsage {
                     input_tokens: last.get("inputTokens").and_then(Value::as_u64),
@@ -1865,7 +2039,9 @@ async fn dispatch_codex_side_notification(
                 .get("willRetry")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if !will_retry {
+            if will_retry {
+                st.activity_notify.notify_one();
+            } else {
                 let done_tx = st.done_tx.take();
                 guard.remove(thread_id);
                 if let Some(tx) = done_tx {
@@ -1978,10 +2154,12 @@ async fn spawn_codex_warm_side_session(
                         break;
                     }
                     let (done_tx, mut done_rx) = oneshot::channel();
+                    let activity_notify = Arc::new(Notify::new());
                     srv_bg.active_turns.lock().await.insert(
                         tid_bg.clone(),
                         ActiveCodexTurnState {
                             event_tx,
+                            activity_notify: Arc::clone(&activity_notify),
                             done_tx: Some(done_tx),
                             turn_id: None,
                             accumulated: String::new(),
@@ -2027,20 +2205,17 @@ async fn spawn_codex_warm_side_session(
                         }
                         Err(err) => {
                             srv_bg.active_turns.lock().await.remove(&tid_bg);
+                            alive_bg.store(false, Ordering::Release);
                             let _ = reply_tx.send(Err(err));
-                            continue;
+                            break;
                         }
                     }
 
-                    let turn_deadline = tokio::time::Instant::now() + req.timeout;
+                    let mut clock = SideTurnClock::start(req.timeouts);
                     let mut cancel_sent = false;
-                    let mut cancel_deadline: Option<tokio::time::Instant> = None;
 
                     let outcome = loop {
-                        let dl = match cancel_deadline {
-                            Some(cd) => cd.min(turn_deadline),
-                            None => turn_deadline,
-                        };
+                        let (dl, deadline_reason) = clock.next_deadline();
                         let timer = tokio::time::sleep_until(dl);
                         tokio::pin!(timer);
 
@@ -2049,9 +2224,10 @@ async fn spawn_codex_warm_side_session(
                             _ = cancel_bg.notified(), if !cancel_sent => {
                                 cancel_sent = true;
                                 srv_bg.interrupt_turn(&tid_bg).await;
-                                cancel_deadline = Some(
-                                    tokio::time::Instant::now() + INTERRUPT_GRACE_TIMEOUT,
-                                );
+                                clock.start_cancel_grace(INTERRUPT_GRACE_TIMEOUT);
+                            }
+                            _ = activity_notify.notified() => {
+                                clock.note_activity();
                             }
                             res = &mut done_rx => {
                                 break match res {
@@ -2070,15 +2246,25 @@ async fn spawn_codex_warm_side_session(
                                         usage: None,
                                     });
                                 }
-                                srv_bg.interrupt_turn(&tid_bg).await;
-                                break Err(format!(
-                                    "Codex side question timed out after {}s",
-                                    req.timeout.as_secs()
+                                let turn_id = removed.as_ref().and_then(|s| s.turn_id.clone());
+                                let steps = removed.as_ref().map_or(0, |s| s.steps.len());
+                                srv_bg.interrupt_turn_with_id(&tid_bg, turn_id).await;
+                                break Err(clock.format_timeout_error(
+                                    "Codex side question",
+                                    deadline_reason,
+                                    steps,
                                 ));
                             }
                         }
                     };
+                    let fatal = outcome.is_err();
+                    if fatal {
+                        alive_bg.store(false, Ordering::Release);
+                    }
                     let _ = reply_tx.send(outcome);
+                    if fatal {
+                        break;
+                    }
                 }
             }
         }
@@ -2377,10 +2563,13 @@ async fn spawn_acp_warm_side_session(
                         &policy_bg,
                         &cancel_bg,
                         &event_tx,
-                        req.timeout,
+                        req.timeouts,
                     )
                     .await;
                     let fatal = outcome.is_err();
+                    if fatal {
+                        alive_bg.store(false, Ordering::Release);
+                    }
                     let _ = reply_tx.send(outcome);
                     if fatal {
                         break;
@@ -2488,6 +2677,16 @@ async fn send_acp_side_permission_denied(
     }));
 }
 
+async fn send_acp_cancel(stdin: &mut ChildStdin, session_id: &str) {
+    let cancel_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": { "sessionId": session_id }
+    })
+    .to_string();
+    let _ = write_ndjson_line(stdin, &cancel_notif).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_acp_single_turn(
     stdin: &mut ChildStdin,
@@ -2500,39 +2699,35 @@ async fn run_acp_single_turn(
     policy: &Arc<dyn SideReadOnlyPolicy>,
     cancel_notify: &Arc<Notify>,
     event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
-    timeout: Duration,
+    timeouts: SideTurnTimeouts,
 ) -> Result<SideTurnOutcome, String> {
     let mut accumulated = String::new();
     let mut active_steps: HashMap<String, SideQuestionStepRecord> = HashMap::new();
     let mut cancelled = false;
-    let mut cancel_deadline: Option<tokio::time::Instant> = None;
-    let turn_deadline = tokio::time::Instant::now() + timeout;
+    let mut clock = SideTurnClock::start(timeouts);
 
     loop {
-        let sleep_fut =
-            tokio::time::sleep_until(effective_turn_deadline(turn_deadline, cancel_deadline));
+        let (dl, deadline_reason) = clock.next_deadline();
+        let sleep_fut = tokio::time::sleep_until(dl);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
             biased;
             _ = cancel_notify.notified(), if !cancelled => {
                 cancelled = true;
-                let cancel_notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": { "sessionId": session_id }
-                }).to_string();
-                let _ = write_ndjson_line(stdin, &cancel_notif).await;
-                cancel_deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE_TIMEOUT);
+                send_acp_cancel(stdin, session_id).await;
+                clock.start_cancel_grace(INTERRUPT_GRACE_TIMEOUT);
             }
             Some(cb_reply) = cb_rx.recv() => {
+                clock.note_activity();
                 let _ = write_ndjson_line(stdin, &cb_reply).await;
             }
             _ = &mut sleep_fut => {
                 if cancelled {
                     return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage: None });
                 }
-                return Err(format!("ACP side question timed out after {}s", timeout.as_secs()));
+                send_acp_cancel(stdin, session_id).await;
+                return Err(clock.format_timeout_error("ACP side question", deadline_reason, active_steps.len()));
             }
             next = stdout_lines.next_line() => {
                 let v = match parse_side_stdout_next(next, cancelled, &accumulated, None, "ACP") {
@@ -2562,6 +2757,7 @@ async fn run_acp_single_turn(
                 if let Some(req_id) = v.get("id")
                     && let Some(method) = v.get("method").and_then(Value::as_str)
                 {
+                    clock.note_activity();
                     let params = v.get("params").unwrap_or(&Value::Null);
                     match method {
                         "fs/write_text_file" => {
@@ -2611,7 +2807,12 @@ async fn run_acp_single_turn(
                                 let _ = write_ndjson_line(stdin, &reply).await;
                             }
                         }
-                        _ => {}
+                        _ => {
+                            let err_reply =
+                                build_acp_side_unsupported_request_reply(req_id, method)
+                                    .to_string();
+                            let _ = write_ndjson_line(stdin, &err_reply).await;
+                        }
                     }
                     continue;
                 }
@@ -2625,6 +2826,7 @@ async fn run_acp_single_turn(
                         .unwrap_or("");
                     match utype {
                         "agent_message_chunk" => {
+                            clock.note_activity();
                             if let Some(txt) = update
                                 .pointer("/content/text")
                                 .and_then(Value::as_str)
@@ -2635,6 +2837,7 @@ async fn run_acp_single_turn(
                             }
                         }
                         "agent_thought_chunk" => {
+                            clock.note_activity();
                             if let Some(txt) = update
                                 .pointer("/content/text")
                                 .and_then(Value::as_str)
@@ -2645,6 +2848,7 @@ async fn run_acp_single_turn(
                             }
                         }
                         "tool_call" | "tool_call_update" => {
+                            clock.note_activity();
                             let step_id = update
                                 .get("toolCallId")
                                 .and_then(Value::as_str)
@@ -2668,6 +2872,9 @@ async fn run_acp_single_turn(
                             let step =
                                 classify_side_step(title, raw_input, step_id.clone(), status);
                             upsert_side_step(&mut active_steps, step_id, step, false, event_tx);
+                        }
+                        "plan" | "current_mode_update" => {
+                            clock.note_activity();
                         }
                         _ => {}
                     }
@@ -2935,10 +3142,13 @@ async fn spawn_pi_warm_side_session(
                         &mut proc.stdout_lines,
                         &cancel_bg,
                         &event_tx,
-                        req.timeout,
+                        req.timeouts,
                     )
                     .await;
                     let fatal = outcome.is_err();
+                    if fatal {
+                        alive_bg.store(false, Ordering::Release);
+                    }
                     let _ = reply_tx.send(outcome);
                     if fatal {
                         break;
@@ -2962,36 +3172,41 @@ async fn spawn_pi_warm_side_session(
     })
 }
 
+async fn send_pi_abort(stdin: &mut ChildStdin) {
+    let abort_frame = json!({ "type": "abort" }).to_string();
+    let _ = write_ndjson_line(stdin, &abort_frame).await;
+}
+
 async fn run_pi_single_turn(
     stdin: &mut ChildStdin,
     stdout_lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     cancel_notify: &Arc<Notify>,
     event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
-    timeout: Duration,
+    timeouts: SideTurnTimeouts,
 ) -> Result<SideTurnOutcome, String> {
     let mut accumulated = String::new();
+    let mut step_count = 0usize;
     let mut cancelled = false;
-    let mut cancel_deadline: Option<tokio::time::Instant> = None;
-    let turn_deadline = tokio::time::Instant::now() + timeout;
+    let mut clock = SideTurnClock::start(timeouts);
 
     loop {
-        let sleep_fut =
-            tokio::time::sleep_until(effective_turn_deadline(turn_deadline, cancel_deadline));
+        let (dl, deadline_reason) = clock.next_deadline();
+        let sleep_fut = tokio::time::sleep_until(dl);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
             biased;
             _ = cancel_notify.notified(), if !cancelled => {
                 cancelled = true;
-                let abort_frame = json!({ "type": "abort" }).to_string();
-                let _ = write_ndjson_line(stdin, &abort_frame).await;
-                cancel_deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE_TIMEOUT);
+                send_pi_abort(stdin).await;
+                clock.start_cancel_grace(INTERRUPT_GRACE_TIMEOUT);
             }
             _ = &mut sleep_fut => {
                 if cancelled {
                     return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage: None });
                 }
-                return Err(format!("Pi side question timed out after {}s", timeout.as_secs()));
+                send_pi_abort(stdin).await;
+                return Err(clock.format_timeout_error("Pi side question", deadline_reason, step_count));
             }
             next = stdout_lines.next_line() => {
                 let v = match parse_side_stdout_next(next, cancelled, &accumulated, None, "Pi") {
@@ -3002,6 +3217,7 @@ async fn run_pi_single_turn(
                 let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "message_update" => {
+                        clock.note_activity();
                         let ev_type = v
                             .pointer("/assistantMessageEvent/type")
                             .and_then(Value::as_str)
@@ -3024,6 +3240,8 @@ async fn run_pi_single_turn(
                         }
                     }
                     "tool_execution_start" => {
+                        clock.note_activity();
+                        step_count = step_count.saturating_add(1);
                         let step_id = v
                             .get("toolCallId")
                             .and_then(Value::as_str)
@@ -3040,6 +3258,7 @@ async fn run_pi_single_turn(
                         let _ = event_tx.send(SideTurnEvent::StepStarted(step));
                     }
                     "tool_execution_end" => {
+                        clock.note_activity();
                         let step_id = v
                             .get("toolCallId")
                             .and_then(Value::as_str)
@@ -3054,6 +3273,13 @@ async fn run_pi_single_turn(
                         };
                         let step = classify_side_step(name, &Value::Null, step_id, status);
                         let _ = event_tx.send(SideTurnEvent::StepUpdated(step));
+                    }
+                    "tool_execution_update"
+                    | "turn_start"
+                    | "turn_end"
+                    | "auto_retry_start"
+                    | "auto_retry_end" => {
+                        clock.note_activity();
                     }
                     "agent_end" => {
                         return Ok(SideTurnOutcome {
@@ -3336,5 +3562,369 @@ mod tests {
             saw_unsubscribe,
             "Drop for WarmSideSessionHandle must invoke codex_cleanup thread/unsubscribe"
         );
+    }
+
+    #[test]
+    fn side_turn_clock_extends_idle_on_activity_and_enforces_hard_cap() {
+        let start = tokio::time::Instant::now();
+        let mut clock = SideTurnClock::start_at(
+            SideTurnTimeouts::new(Duration::from_secs(120), Duration::from_secs(300)),
+            start,
+        );
+
+        let (dl0, reason0) = clock.next_deadline();
+        assert_eq!(reason0, SideTurnDeadlineReason::Idle);
+        assert_eq!(dl0, start + Duration::from_secs(120));
+
+        // Simulate active tool/delta progress at t=80s (pushes idle to t=200s < 300s cap).
+        clock.note_activity_at(start + Duration::from_secs(80));
+        let (dl1, reason1) = clock.next_deadline();
+        assert_eq!(reason1, SideTurnDeadlineReason::Idle);
+        assert_eq!(dl1, start + Duration::from_secs(200));
+
+        // Simulate more progress at t=160s (> original 120s window! idle pushes to t=280s <= 300s).
+        clock.note_activity_at(start + Duration::from_secs(160));
+        let (dl2, reason2) = clock.next_deadline();
+        assert_eq!(reason2, SideTurnDeadlineReason::Idle);
+        assert_eq!(dl2, start + Duration::from_secs(280));
+
+        // Progress at t=210s would push idle to 330s -> must clamp to hard 300s ceiling!
+        clock.note_activity_at(start + Duration::from_secs(210));
+        let (dl3, reason3) = clock.next_deadline();
+        assert_eq!(reason3, SideTurnDeadlineReason::MaxTotal);
+        assert_eq!(dl3, start + Duration::from_secs(300));
+
+        assert_eq!(
+            clock.format_timeout_error("Side question", SideTurnDeadlineReason::Idle, 0),
+            "Side question timed out after 120s without activity"
+        );
+        assert_eq!(
+            clock.format_timeout_error("Side question", SideTurnDeadlineReason::Idle, 1),
+            "Side question timed out after 120s without activity (after 1 step)"
+        );
+        assert_eq!(
+            clock.format_timeout_error("Side question", SideTurnDeadlineReason::Idle, 9),
+            "Side question timed out after 120s without activity (after 9 steps)"
+        );
+        assert_eq!(
+            clock.format_timeout_error("Side question", SideTurnDeadlineReason::MaxTotal, 3),
+            "Side question reached the 300s maximum duration (after 3 steps)"
+        );
+    }
+
+    #[test]
+    fn unsupported_protocol_reply_helpers_return_valid_error_frames() {
+        let claude = build_claude_side_unsupported_control_response("req_9", "hook_callback");
+        assert_eq!(claude["type"], "control_response");
+        assert_eq!(claude["response"]["subtype"], "error");
+        assert_eq!(claude["response"]["request_id"], "req_9");
+        assert!(
+            claude["response"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("hook_callback")
+        );
+
+        let acp = build_acp_side_unsupported_request_reply(&json!(42), "workspace/applyEdit");
+        assert_eq!(acp["jsonrpc"], "2.0");
+        assert_eq!(acp["id"], 42);
+        assert_eq!(acp["error"]["code"], -32601);
+        assert!(
+            acp["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workspace/applyEdit")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_side_unsupported_control_request_and_active_progress_do_not_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_side_claude_progress_{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let log_path = dir.join("stdin.log");
+        let script_path = dir.join("mock_claude_side.sh");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "log=\"{}\"\n",
+                "while IFS= read -r line; do\n",
+                "  printf '%s\\n' \"$line\" >> \"$log\"\n",
+                "  case \"$line\" in\n",
+                "    *'\"side_init_1\"'*)\n",
+                "      echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess_fork_99\",\"model\":\"claude-opus-4-6\"}}'\n",
+                "      break\n",
+                "      ;;\n",
+                "  esac\n",
+                "done\n",
+                "while IFS= read -r line; do\n",
+                "  printf '%s\\n' \"$line\" >> \"$log\"\n",
+                "  case \"$line\" in\n",
+                "    *'\"type\":\"user\"'*)\n",
+                "      echo '{{\"type\":\"control_request\",\"request_id\":\"hook_req_1\",\"request\":{{\"subtype\":\"hook_callback\",\"callback_id\":\"cb_1\"}}}}'\n",
+                "      while IFS= read -r reply; do\n",
+                "        printf '%s\\n' \"$reply\" >> \"$log\"\n",
+                "        case \"$reply\" in\n",
+                "          *'\"hook_req_1\"'*) break ;;\n",
+                "        esac\n",
+                "      done\n",
+                "      sleep 0.06\n",
+                "      echo '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Read\",\"input\":{{\"file_path\":\"src/lib.rs\"}}}}}}}}'\n",
+                "      sleep 0.06\n",
+                "      echo '{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"is_error\":false}}]}}}}'\n",
+                "      sleep 0.06\n",
+                "      echo '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Done after multi-step check\"}}}}}}'\n",
+                "      echo '{{\"type\":\"result\",\"is_error\":false,\"result\":\"Done after multi-step check\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}'\n",
+                "      ;;\n",
+                "  esac\n",
+                "done\n",
+            ),
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write mock");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let mut cfg = sample_cfg(Some("sess_parent_1"));
+        cfg.executable = script_path;
+        cfg.cwd = dir.clone();
+        cfg.extra_dirs = Vec::new();
+        cfg.claude_mcp_config_path = None;
+
+        let handle = spawn_warm_side_session(cfg, None)
+            .await
+            .expect("spawn mock claude side");
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let res = handle
+            .run_turn(
+                WarmSideTurnRequest {
+                    prompt: "check progress".into(),
+                    attachment_paths: Vec::new(),
+                    model: None,
+                    effort: None,
+                    timeouts: SideTurnTimeouts::new(
+                        Duration::from_millis(120),
+                        Duration::from_secs(5),
+                    ),
+                },
+                ev_tx,
+            )
+            .await
+            .expect("active multi-step turn must succeed across idle boundaries");
+
+        assert_eq!(res.full_text, "Done after multi-step check");
+        assert!(handle.is_alive());
+        let logged = std::fs::read_to_string(&log_path).expect("read log");
+        assert!(logged.contains("\"request_id\":\"hook_req_1\""));
+        assert!(logged.contains("\"subtype\":\"error\""));
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_side_idle_stall_interrupts_and_marks_handle_dead_before_returning_err() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_side_claude_stall_{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let log_path = dir.join("stdin.log");
+        let script_path = dir.join("mock_claude_stall.sh");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "log=\"{}\"\n",
+                "while IFS= read -r line; do\n",
+                "  printf '%s\\n' \"$line\" >> \"$log\"\n",
+                "  case \"$line\" in\n",
+                "    *'\"side_init_1\"'*)\n",
+                "      echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess_fork_stall\",\"model\":\"claude-opus-4-6\"}}'\n",
+                "      break\n",
+                "      ;;\n",
+                "  esac\n",
+                "done\n",
+                "while IFS= read -r line; do\n",
+                "  printf '%s\\n' \"$line\" >> \"$log\"\n",
+                "  case \"$line\" in\n",
+                "    *'\"type\":\"user\"'*)\n",
+                "      echo '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_stall\",\"name\":\"Read\",\"input\":{{\"file_path\":\"src/lib.rs\"}}}}}}}}'\n",
+                "      ;;\n",
+                "  esac\n",
+                "done\n",
+            ),
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write mock");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let mut cfg = sample_cfg(Some("sess_parent_2"));
+        cfg.executable = script_path;
+        cfg.cwd = dir.clone();
+        cfg.extra_dirs = Vec::new();
+        cfg.claude_mcp_config_path = None;
+
+        let handle = spawn_warm_side_session(cfg, None)
+            .await
+            .expect("spawn mock claude stall");
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let err = handle
+            .run_turn(
+                WarmSideTurnRequest {
+                    prompt: "stall".into(),
+                    attachment_paths: Vec::new(),
+                    model: None,
+                    effort: None,
+                    timeouts: SideTurnTimeouts::new(
+                        Duration::from_millis(120),
+                        Duration::from_secs(5),
+                    ),
+                },
+                ev_tx,
+            )
+            .await
+            .expect_err("silent stall must time out");
+
+        assert!(err.contains("without activity"), "err={err}");
+        assert!(err.contains("(after 1 step)"), "err={err}");
+        assert!(
+            !handle.is_alive(),
+            "handle must be marked dead synchronously before Err is returned"
+        );
+
+        let mut saw_interrupt = false;
+        for _ in 0..40 {
+            if let Ok(raw) = std::fs::read_to_string(&log_path)
+                && raw.contains("\"subtype\":\"interrupt\"")
+            {
+                saw_interrupt = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_interrupt,
+            "expected interrupt control_request on timeout"
+        );
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_side_timeout_sends_turn_interrupt_with_turn_id_and_retires_handle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_side_codex_timeout_{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let log_path = dir.join("rpc.log");
+        let script_path = dir.join("mock_codex_timeout.sh");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "log=\"{}\"\n",
+                "while IFS= read -r line; do\n",
+                "  printf '%s\\n' \"$line\" >> \"$log\"\n",
+                "  rid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n",
+                "  case \"$line\" in\n",
+                "    *'\"method\":\"initialize\"'*)\n",
+                "      echo \"{{\\\"id\\\":$rid,\\\"result\\\":{{}}}}\"\n",
+                "      ;;\n",
+                "    *'\"method\":\"thread/start\"'*)\n",
+                "      echo \"{{\\\"id\\\":$rid,\\\"result\\\":{{\\\"thread\\\":{{\\\"id\\\":\\\"thr_mock_timeout\\\"}}}}}}\"\n",
+                "      ;;\n",
+                "    *'\"method\":\"turn/start\"'*)\n",
+                "      echo \"{{\\\"id\\\":$rid,\\\"result\\\":{{\\\"turn\\\":{{\\\"id\\\":\\\"turn_abc\\\"}}}}}}\"\n",
+                "      echo '{{\"method\":\"turn/started\",\"params\":{{\"threadId\":\"thr_mock_timeout\",\"turn\":{{\"id\":\"turn_abc\"}}}}}}'\n",
+                "      ;;\n",
+                "    *'\"method\":\"turn/interrupt\"'* | *'\"method\":\"thread/unsubscribe\"'*)\n",
+                "      echo \"{{\\\"id\\\":$rid,\\\"result\\\":{{}}}}\"\n",
+                "      ;;\n",
+                "  esac\n",
+                "done\n",
+            ),
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write mock");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let server = Arc::new(
+            SharedCodexSideServer::spawn(&script_path, &dir)
+                .await
+                .expect("spawn mock codex server"),
+        );
+        let mut cfg = sample_cfg(None);
+        cfg.provider = ProviderKind::Codex;
+        cfg.executable = script_path;
+        cfg.cwd = dir.clone();
+        cfg.extra_dirs = Vec::new();
+        cfg.claude_mcp_config_path = None;
+        cfg.model = None;
+
+        let handle = spawn_warm_side_session(cfg, Some(Arc::clone(&server)))
+            .await
+            .expect("spawn codex side worker");
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let err = handle
+            .run_turn(
+                WarmSideTurnRequest {
+                    prompt: "timeout codex".into(),
+                    attachment_paths: Vec::new(),
+                    model: None,
+                    effort: None,
+                    timeouts: SideTurnTimeouts::new(
+                        Duration::from_millis(120),
+                        Duration::from_secs(5),
+                    ),
+                },
+                ev_tx,
+            )
+            .await
+            .expect_err("silent codex turn must time out");
+
+        assert!(err.contains("without activity"), "err={err}");
+        assert!(
+            !handle.is_alive(),
+            "timed-out codex handle must retire synchronously"
+        );
+        assert!(
+            server.is_alive(),
+            "shared codex server multiplexer must remain alive for other scopes"
+        );
+
+        let mut saw_interrupt = false;
+        for _ in 0..40 {
+            if let Ok(raw) = std::fs::read_to_string(&log_path)
+                && raw.contains("\"method\":\"turn/interrupt\"")
+                && raw.contains("\"turnId\":\"turn_abc\"")
+                && raw.contains("\"threadId\":\"thr_mock_timeout\"")
+            {
+                saw_interrupt = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_interrupt,
+            "expected turn/interrupt with threadId + turnId"
+        );
+
+        handle.shutdown().await;
+        server.shutdown_now();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

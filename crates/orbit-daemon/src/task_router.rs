@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use orbit_protocol::{
-    CURRENT_TASK_ROUTING_POLICY_VERSION, EffectiveTaskRouteView, PinStrictness, ProjectRoutePin,
-    ProviderKind, ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot,
+    CURRENT_TASK_ROUTING_POLICY_VERSION, EffectiveTaskRouteView, ModelRouteOverride, PinStrictness,
+    ProjectRoutePin, ProviderKind, ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot,
     QaVerificationMode, ReasoningEffort, SessionMode, TaskRole, TaskRoleRule, TaskRouteDecision,
-    TaskRouteReason, TaskRouteTarget, TaskRoutingPolicy, TaskRoutingPreset,
+    TaskRouteReason, TaskRouteTarget, TaskRoutingPolicy, TaskRoutingPreset, TaskRoutingTier,
 };
 use orbit_providers::{ProviderAuthStatus, ProviderReadinessInfo};
 use serde::{Deserialize, Serialize};
@@ -123,7 +123,20 @@ impl TaskRouterManager {
     }
 }
 
+fn sanitize_model_route_override(ov: &mut Option<ModelRouteOverride>) {
+    if let Some(inner) = ov {
+        inner.model = inner
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+    }
+}
+
 fn normalize_policy(mut policy: TaskRoutingPolicy) -> TaskRoutingPolicy {
+    sanitize_model_route_override(&mut policy.orchestrator_model);
+    sanitize_model_route_override(&mut policy.executor_model);
     let needs_v2_defaults_migration = policy.version < CURRENT_TASK_ROUTING_POLICY_VERSION
         && policy.preset != TaskRoutingPreset::Custom;
     if policy.version < CURRENT_TASK_ROUTING_POLICY_VERSION {
@@ -886,6 +899,44 @@ fn find_matching_project_pin<'a>(
         })
 }
 
+fn has_explicit_per_role_override(policy: &TaskRoutingPolicy, rule: &TaskRoleRule) -> bool {
+    policy.preset == TaskRoutingPreset::Custom
+        && (!rule.preferred_models.is_empty() || rule.preferred_providers.len() == 1)
+}
+
+fn preferred_model_applies_to_candidate(
+    rule: &TaskRoleRule,
+    candidate_provider: ProviderKind,
+    catalogs: &[ProviderModelCatalog],
+) -> Option<String> {
+    let preferred = rule
+        .preferred_models
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())?;
+    if !rule.preferred_providers.is_empty() {
+        return rule
+            .preferred_providers
+            .contains(&candidate_provider)
+            .then(|| preferred.to_string());
+    }
+    if let Some(cat) = catalogs.iter().find(|c| c.provider == candidate_provider)
+        && !cat.models.is_empty()
+    {
+        let lower = preferred.to_ascii_lowercase();
+        if cat.models.iter().any(|m| {
+            let ml = m.id.to_ascii_lowercase();
+            ml == lower || lower.starts_with(&format!("{ml}-"))
+        }) {
+            return Some(preferred.to_string());
+        }
+        return None;
+    }
+    let cand_family = provider_model_family(candidate_provider, None);
+    let model_family = provider_model_family(candidate_provider, Some(preferred));
+    (cand_family == model_family).then(|| preferred.to_string())
+}
+
 fn apply_preset_override(
     preset: TaskRoutingPreset,
     role: &TaskRole,
@@ -1191,33 +1242,77 @@ pub fn resolve_task_route_with_policy(
     let resolve_candidate_model_and_family = |cand: &ReadyProviderCandidate,
                                               allow_preferred_model: bool|
      -> (Option<String>, &'static str) {
-        let model = if allow_preferred_model && !rule.preferred_models.is_empty() {
-            rule.preferred_models.first().cloned()
+        let model = if allow_preferred_model {
+            preferred_model_applies_to_candidate(&rule, cand.provider, input.catalogs)
         } else {
+            None
+        }
+        .or_else(|| {
             pick_intra_provider_model_for_preset(
                 &role,
                 cand.provider,
                 input.catalogs,
                 policy.preset,
             )
-        };
+        });
         let family = provider_model_family(cand.provider, model.as_deref());
         (model, family)
     };
 
-    // Enforce distinct-family selection on QA / Proofread when another resolved model family is ready.
-    let (selected, selected_model, selected_family) = if rule.prefer_distinct_family
-        && let Some(pf) = parent_family
-        && let Some((cand, model, family)) = ordered.iter().copied().find_map(|c| {
-            let (model, family) = resolve_candidate_model_and_family(c, true);
-            (family != pf).then_some((c, model, family))
-        }) {
-        (cand, model, family)
-    } else {
-        let cand = ordered[0];
-        let (model, family) = resolve_candidate_model_and_family(cand, true);
-        (cand, model, family)
+    let tier_override = match role.tier() {
+        TaskRoutingTier::Orchestrator => policy.orchestrator_model.as_ref(),
+        TaskRoutingTier::Executor => policy.executor_model.as_ref(),
     };
+    let tier_override_candidate = if !has_explicit_per_role_override(policy, &rule) {
+        tier_override.and_then(|ov| {
+            ready_candidates
+                .iter()
+                .find(|c| c.provider == ov.provider)
+                .map(|cand| (ov, cand))
+        })
+    } else {
+        None
+    };
+
+    // Priority order when resolving the active target:
+    // 1) Explicit per-role custom override (`preferred_providers`/`preferred_models`)
+    // 2) Tier-level Orchestrator / Executor override when its provider is ready
+    // 3) Distinct-family selection on QA / Proofread, or top ordered candidate.
+    let (selected, selected_model, selected_family, effective_effort) =
+        if let Some((ov, cand)) = tier_override_candidate {
+            let model = ov
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    pick_intra_provider_model_for_preset(
+                        &role,
+                        cand.provider,
+                        input.catalogs,
+                        policy.preset,
+                    )
+                });
+            let family = provider_model_family(cand.provider, model.as_deref());
+            let effort = input
+                .explicit_effort
+                .or(ov.effort)
+                .unwrap_or(resolved_effort);
+            (cand, model, family, effort)
+        } else if rule.prefer_distinct_family
+            && let Some(pf) = parent_family
+            && let Some((cand, model, family)) = ordered.iter().copied().find_map(|c| {
+                let (model, family) = resolve_candidate_model_and_family(c, true);
+                (family != pf).then_some((c, model, family))
+            })
+        {
+            (cand, model, family, resolved_effort)
+        } else {
+            let cand = ordered[0];
+            let (model, family) = resolve_candidate_model_and_family(cand, true);
+            (cand, model, family, resolved_effort)
+        };
 
     // Build fan-out targets (`frontier` defaults to 2 distinct resolved model families when available).
     let mut fan_out_targets = Vec::new();
@@ -1228,7 +1323,7 @@ pub fn resolve_task_route_with_policy(
         fan_out_targets.push(TaskRouteTarget {
             provider: selected.provider,
             model: selected_model.clone(),
-            effort: resolved_effort,
+            effort: effective_effort,
             mode: resolved_mode.clone(),
             account_slot_id: selected.best_slot_id.clone(),
             model_family: selected_family.to_string(),
@@ -1257,7 +1352,7 @@ pub fn resolve_task_route_with_policy(
         fan_out_targets.push(TaskRouteTarget {
             provider: selected.provider,
             model: selected_model.clone(),
-            effort: resolved_effort,
+            effort: effective_effort,
             mode: resolved_mode.clone(),
             account_slot_id: selected.best_slot_id.clone(),
             model_family: selected_family.to_string(),
@@ -1276,6 +1371,8 @@ pub fn resolve_task_route_with_policy(
 
     let reason = if soft_pin_degraded {
         TaskRouteReason::SoftPinDegraded
+    } else if tier_override_candidate.is_some() {
+        TaskRouteReason::ExplicitOverride
     } else if rule.prefer_distinct_family && parent_family.is_some_and(|pf| pf != selected_family) {
         TaskRouteReason::DistinctFamilySelected
     } else if rule.prefer_distinct_family && distinct_families.len() <= 1 {
@@ -1287,6 +1384,12 @@ pub fn resolve_task_route_with_policy(
     };
 
     let reason_detail = match reason {
+        TaskRouteReason::ExplicitOverride => format!(
+            "Applied tier override for {} to `{}` ({})",
+            role.slug(),
+            selected.provider.slug(),
+            selected_model.as_deref().unwrap_or("default")
+        ),
         TaskRouteReason::DistinctFamilySelected => format!(
             "Selected distinct model family `{selected_family}` ({}) for independent {}",
             selected.provider.slug(),
@@ -1319,7 +1422,7 @@ pub fn resolve_task_route_with_policy(
         role,
         resolved_provider: Some(selected.provider),
         resolved_model: selected_model,
-        resolved_effort: Some(resolved_effort),
+        resolved_effort: Some(effective_effort),
         resolved_mode: Some(resolved_mode),
         resolved_account_slot_id: selected.best_slot_id.clone(),
         fan_out_targets,
@@ -2374,5 +2477,199 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier_overrides_route_orchestrator_and_executor_with_role_precedence_and_safe_fallback() {
+        let ready = vec![
+            make_ready(ProviderKind::ClaudeCode, true),
+            make_ready(ProviderKind::Codex, true),
+            make_ready(ProviderKind::Antigravity, true),
+        ];
+        let catalogs = vec![
+            make_catalog(
+                ProviderKind::ClaudeCode,
+                &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"],
+            ),
+            make_catalog(
+                ProviderKind::Codex,
+                &["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"],
+            ),
+            make_catalog(
+                ProviderKind::Antigravity,
+                &["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"],
+            ),
+        ];
+
+        // Legacy JSON without tier overrides deserializes cleanly with None.
+        let legacy: TaskRoutingPolicy =
+            serde_json::from_str("{}").expect("legacy TaskRoutingPolicy JSON");
+        assert_eq!(legacy.orchestrator_model, None);
+        assert_eq!(legacy.executor_model, None);
+
+        let mut policy = TaskRoutingPolicy::default_for_10_roles();
+        policy.orchestrator_model = Some(ModelRouteOverride {
+            provider: ProviderKind::Antigravity,
+            model: Some("gemini-4-neon".into()),
+            effort: Some(ReasoningEffort::Xhigh),
+        });
+        policy.executor_model = Some(ModelRouteOverride {
+            provider: ProviderKind::Codex,
+            model: Some("gpt-6.2-sol".into()),
+            effort: Some(ReasoningEffort::Medium),
+        });
+
+        let resolve =
+            |pol: &TaskRoutingPolicy, role: TaskRole, quotas: &[ProviderQuotaSnapshot]| {
+                resolve_task_route_with_policy(
+                    pol,
+                    &RoutingResolutionInput {
+                        prompt: "",
+                        explicit_role: Some(role),
+                        workspace_cwd: None,
+                        explicit_provider: None,
+                        explicit_model: None,
+                        explicit_effort: None,
+                        explicit_mode: None,
+                        parent_provider: Some(ProviderKind::ClaudeCode),
+                        parent_model: Some("claude-opus-5-5"),
+                        parent_slot_id: None,
+                        readiness: &ready,
+                        catalogs: &catalogs,
+                        quotas,
+                        account_slots: &[],
+                    },
+                )
+            };
+
+        // All 5 Orchestrator-tier roles inherit `orchestrator_model`.
+        for orch_role in [
+            TaskRole::Architecture,
+            TaskRole::Research,
+            TaskRole::QaVerify,
+            TaskRole::Proofread,
+            TaskRole::Frontier,
+        ] {
+            let d = resolve(&policy, orch_role.clone(), &[]);
+            assert_eq!(
+                d.resolved_provider,
+                Some(ProviderKind::Antigravity),
+                "role {} should use orchestrator_model provider",
+                orch_role.slug()
+            );
+            assert_eq!(d.resolved_model.as_deref(), Some("gemini-4-neon"));
+            assert_eq!(d.resolved_effort, Some(ReasoningEffort::Xhigh));
+            assert_eq!(d.reason, TaskRouteReason::ExplicitOverride);
+        }
+        // Frontier still keeps 2 distinct families in fan-out with orchestrator_model first.
+        let frontier = resolve(&policy, TaskRole::Frontier, &[]);
+        assert_eq!(frontier.fan_out_targets.len(), 2);
+        assert_eq!(
+            frontier.fan_out_targets[0].provider,
+            ProviderKind::Antigravity
+        );
+        assert_ne!(
+            frontier.fan_out_targets[0].model_family,
+            frontier.fan_out_targets[1].model_family
+        );
+
+        // All 5 Executor-tier roles inherit `executor_model`.
+        for exec_role in [
+            TaskRole::Coding,
+            TaskRole::Debug,
+            TaskRole::UiDesign,
+            TaskRole::Writing,
+            TaskRole::Quick,
+        ] {
+            let d = resolve(&policy, exec_role.clone(), &[]);
+            assert_eq!(
+                d.resolved_provider,
+                Some(ProviderKind::Codex),
+                "role {} should use executor_model provider",
+                exec_role.slug()
+            );
+            assert_eq!(d.resolved_model.as_deref(), Some("gpt-6.2-sol"));
+            assert_eq!(d.resolved_effort, Some(ReasoningEffort::Medium));
+        }
+
+        // Per-role override takes precedence for Quick only; Coding keeps executor_model.
+        let mut custom_policy = policy.clone();
+        custom_policy.preset = TaskRoutingPreset::Custom;
+        if let Some(q) = custom_policy
+            .role_rules
+            .iter_mut()
+            .find(|r| r.role == TaskRole::Quick)
+        {
+            q.preferred_providers = vec![ProviderKind::ClaudeCode];
+            q.preferred_models = vec!["claude-haiku-4-5".into()];
+            q.effort = Some(ReasoningEffort::Low);
+        }
+        let quick_pin = resolve(&custom_policy, TaskRole::Quick, &[]);
+        assert_eq!(quick_pin.resolved_provider, Some(ProviderKind::ClaudeCode));
+        assert_eq!(
+            quick_pin.resolved_model.as_deref(),
+            Some("claude-haiku-4-5")
+        );
+        assert_eq!(quick_pin.resolved_effort, Some(ReasoningEffort::Low));
+        let coding_still_tier = resolve(&custom_policy, TaskRole::Coding, &[]);
+        assert_eq!(
+            coding_still_tier.resolved_provider,
+            Some(ProviderKind::Codex)
+        );
+        assert_eq!(
+            coding_still_tier.resolved_model.as_deref(),
+            Some("gpt-6.2-sol")
+        );
+
+        // Exhausted tier override degrades cleanly without leaking `gemini-4-neon` onto fallback provider.
+        let exhausted_agy = vec![ProviderQuotaSnapshot {
+            provider: ProviderKind::Antigravity,
+            account_slot_id: None,
+            account_label: None,
+            windows: vec![QuotaWindow {
+                label: "5h".into(),
+                used_percent: 100.0,
+                resets_at: None,
+                unknown: false,
+            }],
+            credits_remaining: None,
+            error: None,
+            updated_at: Utc::now(),
+        }];
+        let arch_degraded = resolve(&policy, TaskRole::Architecture, &exhausted_agy);
+        assert_eq!(
+            arch_degraded.resolved_provider,
+            Some(ProviderKind::ClaudeCode)
+        );
+        assert_eq!(
+            arch_degraded.resolved_model.as_deref(),
+            Some("claude-opus-5-5")
+        );
+
+        // Regression: per-role `preferred_models` must NOT leak across providers when pinned provider is exhausted!
+        let exhausted_claude = vec![ProviderQuotaSnapshot {
+            provider: ProviderKind::ClaudeCode,
+            account_slot_id: None,
+            account_label: None,
+            windows: vec![QuotaWindow {
+                label: "5h".into(),
+                used_percent: 100.0,
+                resets_at: None,
+                unknown: false,
+            }],
+            credits_remaining: None,
+            error: None,
+            updated_at: Utc::now(),
+        }];
+        let quick_degraded = resolve(&custom_policy, TaskRole::Quick, &exhausted_claude);
+        assert_ne!(
+            quick_degraded.resolved_provider,
+            Some(ProviderKind::ClaudeCode)
+        );
+        assert_ne!(
+            quick_degraded.resolved_model.as_deref(),
+            Some("claude-haiku-4-5"),
+            "cross-provider degradation must never leak Claude's preferred model onto Antigravity/Codex"
+        );
     }
 }

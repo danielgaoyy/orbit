@@ -6,6 +6,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{ProviderKind, ReasoningEffort, SessionMode};
 
+/// High-level routing tier separating strategic planning/review from fast execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRoutingTier {
+    Orchestrator,
+    Executor,
+}
+
 /// Canonical 10-role task taxonomy plus extensible user-defined custom role slugs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TaskRole {
@@ -151,6 +159,23 @@ impl TaskRole {
         match self {
             Self::Frontier => 2,
             _ => 1,
+        }
+    }
+
+    /// Maps each canonical or custom role onto the top-level Orchestrator vs Executor tier.
+    pub fn tier(&self) -> TaskRoutingTier {
+        match self {
+            Self::Architecture
+            | Self::Research
+            | Self::QaVerify
+            | Self::Proofread
+            | Self::Frontier => TaskRoutingTier::Orchestrator,
+            Self::Coding
+            | Self::Debug
+            | Self::UiDesign
+            | Self::Writing
+            | Self::Quick
+            | Self::Custom(_) => TaskRoutingTier::Executor,
         }
     }
 }
@@ -401,6 +426,16 @@ impl QaBudget {
     }
 }
 
+/// Explicit `(provider, model, effort)` pin applied to a routing tier (Orchestrator or Executor).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRouteOverride {
+    pub provider: ProviderKind,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
+}
+
 /// Host-wide persistent policy for Task Auto-Routing & QA Verification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskRoutingPolicy {
@@ -410,6 +445,10 @@ pub struct TaskRoutingPolicy {
     pub enabled: bool,
     #[serde(default)]
     pub preset: TaskRoutingPreset,
+    #[serde(default)]
+    pub orchestrator_model: Option<ModelRouteOverride>,
+    #[serde(default)]
+    pub executor_model: Option<ModelRouteOverride>,
     #[serde(default)]
     pub role_rules: Vec<TaskRoleRule>,
     #[serde(default)]
@@ -432,6 +471,8 @@ impl TaskRoutingPolicy {
             version: CURRENT_TASK_ROUTING_POLICY_VERSION,
             enabled: true,
             preset: TaskRoutingPreset::AutoZeroConfig,
+            orchestrator_model: None,
+            executor_model: None,
             role_rules: TaskRole::canonical_all()
                 .iter()
                 .cloned()

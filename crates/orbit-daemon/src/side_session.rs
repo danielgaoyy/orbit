@@ -11,12 +11,13 @@ use chrono::Utc;
 use orbit_protocol::{
     AgentSummary, ForkTarget, ProviderKind, ReasoningEffort, SessionMode, SideQuestionAttachment,
     SideQuestionContextStrategy, SideQuestionEntryRecord, SideQuestionEntryStatus,
-    SideQuestionEventPayload, SideQuestionQuote, SideQuestionStepRecord,
+    SideQuestionEventPayload, SideQuestionQuote, SideQuestionStepRecord, SideQuestionStepStatus,
     SideQuestionThreadSnapshot, SideQuestionUsage, SideQuestionWriteBlockNotice, WorkspaceSummary,
     WorktreeCreateMode, canonical_side_question_scope_key,
 };
 use orbit_providers::side_session::{
-    SharedCodexSideServer, SideReadOnlyPolicy, SideTurnEvent, WarmSideLaunchConfig,
+    DEFAULT_SIDE_TURN_IDLE_TIMEOUT, DEFAULT_SIDE_TURN_MAX_TIMEOUT, SharedCodexSideServer,
+    SideReadOnlyPolicy, SideTurnEvent, SideTurnTimeouts, WarmSideLaunchConfig,
     WarmSideSessionHandle, WarmSideTurnRequest, spawn_warm_side_session,
 };
 use orbit_store::{OrbitStore, SIDE_QUESTION_RETENTION_MS, UpsertSideQuestionThreadInput};
@@ -27,14 +28,15 @@ use uuid::Uuid;
 
 use crate::manager::{AgentOrchestrator, CreateAgentSpec, ForkAgentSpec};
 use crate::side_context::{
-    build_daemon_side_context_from_store, build_promotion_initial_prompt,
-    build_warm_side_turn_prompt, capture_workspace_git_brief,
+    build_daemon_side_context_from_store, build_live_progress_snapshot,
+    build_promotion_initial_prompt, build_warm_side_turn_prompt, capture_workspace_git_brief,
 };
 
 const MAX_WARM_SIDE_SESSIONS: usize = 3;
 const IDLE_PREWARMED_TTL: Duration = Duration::from_secs(120);
 const IDLE_ACTIVE_TTL: Duration = Duration::from_secs(600);
-const SIDE_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+const SIDE_TURN_IDLE_TIMEOUT: Duration = DEFAULT_SIDE_TURN_IDLE_TIMEOUT;
+const SIDE_TURN_MAX_TIMEOUT: Duration = DEFAULT_SIDE_TURN_MAX_TIMEOUT;
 
 /// Guardian-backed `/btw` policy injected into all daemon-spawned side workers.
 ///
@@ -116,6 +118,61 @@ pub struct SideAskOutcome {
     pub usage: Option<SideQuestionUsage>,
 }
 
+/// Structured error returned by [`SideSessionManager::ask_side_question`] preserving entry
+/// identifiers and any partial answer streamed prior to failure.
+#[derive(Debug, Clone)]
+pub struct SideAskFailure {
+    pub scope_key: String,
+    pub side_thread_id: String,
+    pub entry_id: String,
+    pub partial_text: String,
+    pub error: String,
+}
+
+fn should_evict_idle_pool_entry(entry: &WarmPoolEntry) -> bool {
+    should_evict_pool_slot(
+        entry.handle.is_alive(),
+        &entry.turn_lock,
+        entry.turns_completed,
+        entry.last_used,
+    )
+}
+
+fn should_evict_pool_slot(
+    is_alive: bool,
+    turn_lock: &AsyncMutex<()>,
+    turns_completed: u64,
+    last_used: Instant,
+) -> bool {
+    if !is_alive {
+        return true;
+    }
+    // Never evict an entry while a `/btw` turn is actively executing inside it.
+    if turn_lock.try_lock().is_err() {
+        return false;
+    }
+    let ttl = if turns_completed == 0 {
+        IDLE_PREWARMED_TTL
+    } else {
+        IDLE_ACTIVE_TTL
+    };
+    last_used.elapsed() > ttl
+}
+
+fn settle_unfinished_side_steps(
+    steps: &mut [SideQuestionStepRecord],
+    target_status: SideQuestionStepStatus,
+) -> Vec<SideQuestionStepRecord> {
+    let mut updated = Vec::new();
+    for step in steps.iter_mut() {
+        if step.status == SideQuestionStepStatus::Running {
+            step.status = target_status;
+            updated.push(step.clone());
+        }
+    }
+    updated
+}
+
 /// Result returned when pre-warming a `/btw` side session (0 LLM tokens consumed).
 #[derive(Debug, Clone)]
 pub struct WarmSideResult {
@@ -191,17 +248,8 @@ impl SideSessionManager {
             let mut pool = self.sessions.lock().await;
             let keys: Vec<String> = pool
                 .iter()
-                .filter_map(|(k, entry)| {
-                    if !entry.handle.is_alive() {
-                        return Some(k.clone());
-                    }
-                    let ttl = if entry.turns_completed == 0 {
-                        IDLE_PREWARMED_TTL
-                    } else {
-                        IDLE_ACTIVE_TTL
-                    };
-                    (entry.last_used.elapsed() > ttl).then(|| k.clone())
-                })
+                .filter(|&(_, entry)| should_evict_idle_pool_entry(entry))
+                .map(|(k, _)| k.clone())
                 .collect();
             for k in keys {
                 if let Some(entry) = pool.remove(&k) {
@@ -951,10 +999,24 @@ impl SideSessionManager {
         &self,
         params: DaemonAskSideQuestionParams,
         event_tx: mpsc::Sender<(String, String, String, SideQuestionEventPayload)>,
-    ) -> Result<SideAskOutcome, String> {
+    ) -> Result<SideAskOutcome, SideAskFailure> {
+        let initial_scope =
+            canonical_side_question_scope_key(params.agent_id.as_deref(), &params.cwd);
+        let initial_entry_id = params
+            .entry_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("sqe_{}", Uuid::new_v4().simple()));
+
         let question = params.question.trim().to_string();
         if question.is_empty() {
-            return Err("Side question cannot be empty".to_string());
+            return Err(SideAskFailure {
+                scope_key: initial_scope,
+                side_thread_id: String::new(),
+                entry_id: initial_entry_id,
+                partial_text: String::new(),
+                error: "Side question cannot be empty".to_string(),
+            });
         }
 
         let target = self
@@ -971,7 +1033,14 @@ impl SideSessionManager {
 
         let (handle, turn_lock, prev_synced_seq, warm_reused, is_first_turn_on_worker) = self
             .get_or_spawn_worker(&target, params.force_fresh_fork)
-            .await?;
+            .await
+            .map_err(|err| SideAskFailure {
+                scope_key: target.scope_key.clone(),
+                side_thread_id: String::new(),
+                entry_id: initial_entry_id.clone(),
+                partial_text: String::new(),
+                error: err,
+            })?;
 
         // Serialize turns within the same scope so multi-turn stdin frames never interleave.
         let _turn_guard = turn_lock.lock().await;
@@ -1000,10 +1069,7 @@ impl SideSessionManager {
             .as_ref()
             .map(|t| t.entries.clone())
             .unwrap_or_default();
-        let entry_id = params
-            .entry_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("sqe_{}", Uuid::new_v4().simple()));
+        let entry_id = initial_entry_id;
 
         // Capture host git status & authoritative SQLite context / delta in parallel.
         let git_brief = capture_workspace_git_brief(&target.cwd_path).await;
@@ -1016,34 +1082,48 @@ impl SideSessionManager {
         let (full_context_block, delta_block, new_synced_seq) =
             tokio::task::spawn_blocking(move || {
                 if strategy == SideQuestionContextStrategy::NativeFork {
-                    // On native fork: only pack live delta if parent moved past fork point or is busy!
-                    if prev_synced_seq > 0 && parent_latest_seq > prev_synced_seq {
-                        let (delta, max_s) = build_daemon_side_context_from_store(
+                    // On native fork: pack live delta when parent moved past fork point or is busy,
+                    // plus live subagent/goal/board progress whenever present.
+                    let has_parent_delta =
+                        prev_synced_seq > 0 && parent_latest_seq > prev_synced_seq;
+                    let include_busy_window = parent_busy && is_first_turn_on_worker;
+                    let (mut delta, max_s) = if has_parent_delta {
+                        build_daemon_side_context_from_store(
                             &store_ctx,
                             aid_ctx.as_deref(),
                             &cwd_ctx,
                             &git_for_ctx,
                             prev_synced_seq,
-                        );
-                        (String::new(), delta, max_s)
-                    } else if parent_busy && is_first_turn_on_worker {
-                        // Include the latest few live streaming events when parent is mid-turn.
-                        let after = parent_latest_seq.saturating_sub(6);
-                        let (delta, max_s) = build_daemon_side_context_from_store(
+                        )
+                    } else if include_busy_window {
+                        let after = parent_latest_seq.saturating_sub(24);
+                        build_daemon_side_context_from_store(
                             &store_ctx,
                             aid_ctx.as_deref(),
                             &cwd_ctx,
                             &git_for_ctx,
                             after,
-                        );
-                        (String::new(), delta, max_s)
-                    } else {
-                        (
-                            String::new(),
-                            String::new(),
-                            parent_latest_seq.max(prev_synced_seq),
                         )
+                    } else {
+                        (String::new(), parent_latest_seq.max(prev_synced_seq))
+                    };
+
+                    if let Some(ref aid) = aid_ctx {
+                        let include_parent_meta = has_parent_delta || include_busy_window;
+                        if include_parent_meta || is_first_turn_on_worker {
+                            let live =
+                                build_live_progress_snapshot(&store_ctx, aid, include_parent_meta);
+                            if !live.is_empty() {
+                                delta = if delta.trim().is_empty() {
+                                    live
+                                } else {
+                                    format!("{live}\n\n{delta}")
+                                };
+                            }
+                        }
                     }
+
+                    (String::new(), delta, max_s)
                 } else if is_first_turn_on_worker {
                     let (full, max_s) = build_daemon_side_context_from_store(
                         &store_ctx,
@@ -1192,9 +1272,10 @@ impl SideSessionManager {
         let forward_eid = entry_id.clone();
         let forward_out = event_tx.clone();
 
-        // Forward events over the bounded channel while accumulating steps/thinking/write_blocks
-        // for SQLite persistence. Aborted automatically if the turn future is dropped/cancelled.
+        // Forward events over the bounded channel while accumulating text/thinking/steps/write_blocks
+        // for SQLite persistence and partial-output recovery. Aborted automatically if dropped.
         let collect_task = tokio::spawn(async move {
+            let mut answer = String::new();
             let mut thinking = String::new();
             let mut steps: Vec<SideQuestionStepRecord> = Vec::new();
             let mut write_blocks: Vec<SideQuestionWriteBlockNotice> = Vec::new();
@@ -1218,6 +1299,7 @@ impl SideSessionManager {
                         SideQuestionEventPayload::StepUpdated { step }
                     }
                     SideTurnEvent::TextDelta(d) => {
+                        answer.push_str(&d);
                         SideQuestionEventPayload::TextDelta { text_delta: d }
                     }
                     SideTurnEvent::WriteBlocked(notice) => {
@@ -1238,7 +1320,7 @@ impl SideSessionManager {
                     // Downstream session closed; continue accumulating for persistence without blocking.
                 }
             }
-            (thinking, steps, write_blocks)
+            (answer, thinking, steps, write_blocks)
         });
         let mut collect_abort = AbortOnDrop(Some(collect_task.abort_handle()));
 
@@ -1249,7 +1331,7 @@ impl SideSessionManager {
                     attachment_paths,
                     model: target.model.clone(),
                     effort: target.effort,
-                    timeout: SIDE_TURN_TIMEOUT,
+                    timeouts: SideTurnTimeouts::new(SIDE_TURN_IDLE_TIMEOUT, SIDE_TURN_MAX_TIMEOUT),
                 },
                 turn_ev_tx,
             )
@@ -1257,14 +1339,31 @@ impl SideSessionManager {
 
         self.in_flight.lock().await.remove(&params.request_id);
         collect_abort.0.take();
-        let (thinking_acc, steps_acc, write_blocks_acc) = collect_task
+        let (answer_acc, thinking_acc, mut steps_acc, write_blocks_acc) = collect_task
             .await
-            .unwrap_or_else(|_| (String::new(), Vec::new(), Vec::new()));
+            .unwrap_or_else(|_| (String::new(), String::new(), Vec::new(), Vec::new()));
+
+        if turn_res.is_err() {
+            let settled_steps =
+                settle_unfinished_side_steps(&mut steps_acc, SideQuestionStepStatus::Failed);
+            for step in settled_steps {
+                let _ = event_tx
+                    .send((
+                        target.scope_key.clone(),
+                        side_thread_id.clone(),
+                        entry_id.clone(),
+                        SideQuestionEventPayload::StepUpdated { step },
+                    ))
+                    .await;
+            }
+        }
 
         // Update warm pool watermark on success; drop dead worker on error.
         {
             let mut pool = self.sessions.lock().await;
-            if let Some(entry) = pool.get_mut(&target.scope_key) {
+            if let Some(entry) = pool.get_mut(&target.scope_key)
+                && Arc::ptr_eq(&entry.handle, &handle)
+            {
                 if turn_res.is_ok() && entry.handle.is_alive() {
                     entry.synced_parent_seq = entry.synced_parent_seq.max(new_synced_seq);
                     entry.turns_completed = entry.turns_completed.saturating_add(1);
@@ -1278,7 +1377,11 @@ impl SideSessionManager {
         let finished_ms = Utc::now().timestamp_millis();
         let (final_text, final_status, final_err, cancelled, usage) = match &turn_res {
             Ok(outcome) => (
-                outcome.full_text.clone(),
+                if outcome.full_text.is_empty() {
+                    answer_acc.clone()
+                } else {
+                    outcome.full_text.clone()
+                },
                 if outcome.cancelled {
                     SideQuestionEntryStatus::Cancelled
                 } else {
@@ -1289,7 +1392,7 @@ impl SideSessionManager {
                 outcome.usage.clone(),
             ),
             Err(err) => (
-                String::new(),
+                answer_acc.clone(),
                 SideQuestionEntryStatus::Error,
                 Some(err.clone()),
                 false,
@@ -1340,7 +1443,13 @@ impl SideSessionManager {
             }),
             Err(err) => {
                 debug!(error = %err, "warm /btw side turn finished with error");
-                Err(err)
+                Err(SideAskFailure {
+                    scope_key: target.scope_key,
+                    side_thread_id,
+                    entry_id,
+                    partial_text: final_text,
+                    error: err,
+                })
             }
         }
     }
@@ -1373,4 +1482,56 @@ struct ResolvedSideTarget {
     effort: Option<ReasoningEffort>,
     fast_mode: bool,
     fork_from_session_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbit_protocol::SideQuestionStepKind;
+
+    #[test]
+    fn should_evict_pool_slot_skips_in_flight_turns_even_past_idle_ttl() {
+        let turn_lock = AsyncMutex::new(());
+        let stale_last_used = Instant::now() - Duration::from_secs(300);
+
+        // Held turn_lock must prevent eviction even past IDLE_PREWARMED_TTL (120s).
+        let guard = turn_lock.try_lock().expect("acquire turn lock");
+        assert!(
+            !should_evict_pool_slot(true, &turn_lock, 0, stale_last_used),
+            "in-flight first-turn worker must not be evicted while turn_lock is held"
+        );
+        drop(guard);
+
+        // Once turn finishes and releases turn_lock, stale pre-warmed worker is evicted.
+        assert!(should_evict_pool_slot(true, &turn_lock, 0, stale_last_used));
+
+        // Dead workers are always evicted regardless of lock/TTL.
+        assert!(should_evict_pool_slot(false, &turn_lock, 5, Instant::now()));
+    }
+
+    #[test]
+    fn settle_unfinished_side_steps_marks_only_running_steps_failed() {
+        let make_step = |id: &str, status: SideQuestionStepStatus| SideQuestionStepRecord {
+            step_id: id.into(),
+            kind: SideQuestionStepKind::Read,
+            label: format!("Read {id}"),
+            path: None,
+            command: None,
+            detail: None,
+            status,
+        };
+        let mut steps = vec![
+            make_step("s1", SideQuestionStepStatus::Completed),
+            make_step("s2", SideQuestionStepStatus::Blocked),
+            make_step("s3", SideQuestionStepStatus::Running),
+        ];
+
+        let updated = settle_unfinished_side_steps(&mut steps, SideQuestionStepStatus::Failed);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].step_id, "s3");
+        assert_eq!(updated[0].status, SideQuestionStepStatus::Failed);
+        assert_eq!(steps[0].status, SideQuestionStepStatus::Completed);
+        assert_eq!(steps[1].status, SideQuestionStepStatus::Blocked);
+        assert_eq!(steps[2].status, SideQuestionStepStatus::Failed);
+    }
 }

@@ -3404,25 +3404,60 @@ impl OrbitAppCore {
 
             let _ = res_tx.send(Ok(req_id_str));
 
-            // Reap orphaned pending side-question channels if an older remote daemon never replies.
+            // Activity-aware orphan watchdog: extends idle timer whenever streamed side events
+            // arrive while bounding total client wait below the 630s ceiling.
+            const CLIENT_SIDE_QUESTION_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
+            const CLIENT_SIDE_QUESTION_MAX_TIMEOUT: Duration = Duration::from_secs(630);
             let host_for_timeout = req.host_id;
             let core_for_timeout = Arc::clone(&core);
             core.runtime.spawn(async move {
-                tokio::time::sleep(Duration::from_secs(135)).await;
-                if let Ok(mut guard) = core_for_timeout.hosts.write()
-                    && let Some(h) = guard.get_mut(&host_for_timeout)
-                    && let Some(st) = h.pending_side_questions.remove(&req_id)
-                {
-                    st.finish(
-                        &req_id.to_string(),
-                        String::new(),
-                        Some(
-                            "Timed out waiting for side question response (ensure remote orbit daemon is up to date)"
-                                .to_string(),
-                        ),
-                        false,
-                        None,
-                    );
+                loop {
+                    let next_check = {
+                        let Ok(guard) = core_for_timeout.hosts.read() else {
+                            break;
+                        };
+                        let Some(h) = guard.get(&host_for_timeout) else {
+                            break;
+                        };
+                        let Some(st) = h.pending_side_questions.get(&req_id) else {
+                            break;
+                        };
+                        st.next_timeout_deadline(
+                            CLIENT_SIDE_QUESTION_IDLE_TIMEOUT,
+                            CLIENT_SIDE_QUESTION_MAX_TIMEOUT,
+                        )
+                    };
+                    let (dl, _) = next_check;
+                    let now = Instant::now();
+                    if now < dl {
+                        tokio::time::sleep(dl.saturating_duration_since(now)).await;
+                        continue;
+                    }
+                    if let Ok(mut guard) = core_for_timeout.hosts.write() {
+                        let Some(h) = guard.get_mut(&host_for_timeout) else {
+                            break;
+                        };
+                        let Some(st) = h.pending_side_questions.get(&req_id) else {
+                            break;
+                        };
+                        let (cur_dl, cur_max) = st.next_timeout_deadline(
+                            CLIENT_SIDE_QUESTION_IDLE_TIMEOUT,
+                            CLIENT_SIDE_QUESTION_MAX_TIMEOUT,
+                        );
+                        if Instant::now() < cur_dl {
+                            continue;
+                        }
+                        if let Some(st) = h.pending_side_questions.remove(&req_id) {
+                            let msg = if cur_max {
+                                "Side question exceeded the 630s client watchdog limit".to_string()
+                            } else {
+                                "Timed out waiting for side question activity (ensure remote orbit daemon is up to date)"
+                                    .to_string()
+                            };
+                            st.finish(&req_id.to_string(), String::new(), Some(msg), false, None);
+                        }
+                    }
+                    break;
                 }
             });
         });

@@ -205,12 +205,13 @@ export const AgentListItem = memo(function AgentListItem({
   );
 
   if (variant === "card") {
-    const headerRowClass = cn(
-      "flex w-full min-w-0 items-center gap-2.5 text-left outline-none",
+    const headerContainerClass = cn(
+      "flex min-w-0 items-center gap-1.5 rounded-[8px] -mx-1 -mt-1 px-1 py-1 transition-colors",
       onClick &&
-        "cursor-pointer rounded-[8px] -mx-1 -mt-1 px-1 py-1 transition-colors hover:bg-accent/55 focus-visible:ring-2 focus-visible:ring-ring/50",
+        "hover:bg-accent/55 has-[>button:focus-visible]:bg-accent/55 has-[>button:focus-visible]:ring-2 has-[>button:focus-visible]:ring-ring/50",
       rowClassName,
     );
+    const headerContentClass = "flex min-w-0 flex-1 items-center gap-2.5 text-left outline-none";
 
     return (
       <div
@@ -223,19 +224,19 @@ export const AgentListItem = memo(function AgentListItem({
           className,
         )}
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div data-slot="agent-card-header" className={headerContainerClass}>
           {onClick ? (
             <button
               type="button"
               title={tooltip}
               aria-label={ariaLabel}
               onClick={onClick}
-              className={headerRowClass}
+              className={cn(headerContentClass, "cursor-pointer")}
             >
               {coreContent}
             </button>
           ) : (
-            <div title={tooltip} className={headerRowClass}>
+            <div title={tooltip} className={headerContentClass}>
               {coreContent}
             </div>
           )}

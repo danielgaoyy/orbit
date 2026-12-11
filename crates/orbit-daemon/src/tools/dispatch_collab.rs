@@ -290,7 +290,7 @@ pub(super) async fn execute_tool_inner_collab(
                 anyhow::bail!("unexpected task routing snapshot variant");
             };
             Ok(json!({
-                "policy": policy, "effective_routes": effective_routes,
+                "policy": *policy, "effective_routes": effective_routes,
                 "ready_provider_count": ready_provider_count, "distinct_family_count": distinct_family_count,
             }))
         }

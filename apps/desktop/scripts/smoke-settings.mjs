@@ -542,7 +542,7 @@ export async function exerciseLocalSettings(cdp) {
     !document.querySelector('[data-slot="settings-view"]') &&
     document.querySelector("[data-composer-action]")?.getAttribute("data-composer-action") === "send_disabled");
 
-  // Q4-②: Change Conversation text size to 18px and Code text size to 16px, verify live preview strip & Stage computed styles
+  // Q4-②: Change Conversation text size to 18px and Code text size to 16px, verify root CSS vars, absence of preview strip, & Stage computed styles
   await open();
   await go("appearance");
   const readSizeTrigger = '[data-setting-id="settings.conversationTextSize"] [data-slot="select-trigger"]';
@@ -559,20 +559,21 @@ export async function exerciseLocalSettings(cdp) {
     document.querySelector(sel)?.innerText.includes("16 px") &&
     !document.querySelector('[data-slot="select-content"][data-open]'), codeSizeTrigger);
 
-  const previewStyles = await evaluate(() => {
-    const uiEl = document.querySelector('[data-typography-preview="ui"]');
-    const convEl = document.querySelector('[data-typography-preview="conversation"]');
-    const codeEl = document.querySelector('[data-typography-preview="code"]');
+  const typographyState = await evaluate(() => {
+    const rootStyle = getComputedStyle(document.documentElement);
     return {
-      uiFontSize: uiEl ? getComputedStyle(uiEl).fontSize : null,
-      convFontSize: convEl ? getComputedStyle(convEl).fontSize : null,
-      codeFontSize: codeEl ? getComputedStyle(codeEl).fontSize : null,
+      hasPreview: Boolean(
+        document.querySelector('[data-slot="typography-preview"], [data-typography-preview]'),
+      ),
+      rootFontSize: rootStyle.fontSize,
+      readBodyVar: rootStyle.getPropertyValue("--orbit-read-body").trim(),
+      codeSizeVar: rootStyle.getPropertyValue("--orbit-code-size").trim(),
     };
   });
   assert.deepEqual(
-    previewStyles,
-    { uiFontSize: "13px", convFontSize: "18px", codeFontSize: "16px" },
-    `Expected Appearance typography preview to reflect 13px UI / 18px conversation / 16px code, got ${JSON.stringify(previewStyles)}`,
+    typographyState,
+    { hasPreview: false, rootFontSize: "13px", readBodyVar: "18px", codeSizeVar: "16px" },
+    `Expected Appearance typography preview to be absent and root CSS vars to reflect 13px UI / 18px conversation / 16px code, got ${JSON.stringify(typographyState)}`,
   );
 
   await key("Escape", "Escape");

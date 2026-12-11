@@ -47,7 +47,7 @@ use maintenance::*;
 use probes::{
     AGY_CREDITS_PROBE_TIMEOUT, AGY_PROBE_LOCK_FILENAME, AGY_PROBE_LOCK_WAIT_TIMEOUT,
     AGY_USAGE_PROBE_TIMEOUT, AgyProbeGuard, acquire_agy_probe_file_lock, acquire_agy_probe_guard,
-    agy_effort_slug, agy_model_has_effort_variants, agy_probe_mutex,
+    agy_effort_slug, agy_model_has_effort_variants, agy_model_lacks_effort, agy_probe_mutex,
     build_agy_model_config_requests, default_agy_probe_lock_path, is_agy_effortless_model_id,
     normalize_agy_base_model_id, parse_agy_config_option_value,
     probe_antigravity_models_with_config, probe_antigravity_quota_with_config,
@@ -763,7 +763,7 @@ fn open_agy_session<'a>(
 
         let mut effective_effort = if current_base_model
             .as_deref()
-            .is_some_and(is_agy_effortless_model_id)
+            .is_some_and(|m| agy_model_lacks_effort(m, &available_model_ids))
         {
             None
         } else {
@@ -824,10 +824,7 @@ fn open_agy_session<'a>(
                     } else {
                         None
                     };
-                    effective_effort = if is_agy_effortless_model_id(&norm)
-                        || (!available_model_ids.is_empty()
-                            && !agy_model_has_effort_variants(&norm, &available_model_ids))
-                    {
+                    effective_effort = if agy_model_lacks_effort(&norm, &available_model_ids) {
                         None
                     } else {
                         inferred_eff.or(effective_requested_effort)
@@ -849,10 +846,7 @@ fn open_agy_session<'a>(
                     } else {
                         None
                     };
-                    effective_effort = if is_agy_effortless_model_id(&norm)
-                        || (!available_model_ids.is_empty()
-                            && !agy_model_has_effort_variants(&norm, &available_model_ids))
-                    {
+                    effective_effort = if agy_model_lacks_effort(&norm, &available_model_ids) {
                         None
                     } else {
                         inferred_eff.or(effective_requested_effort)

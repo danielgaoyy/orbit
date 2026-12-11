@@ -25578,3 +25578,27 @@ fn archive_workspace_confirmed_updates_local_workspace_and_agent_cache_immediate
         );
     });
 }
+
+#[test]
+fn pending_side_question_stream_extends_idle_deadline_and_respects_max_cap() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut st = super::state::PendingSideQuestionStream::new(tx);
+    let now = Instant::now();
+    let idle = Duration::from_secs(150);
+    let max = Duration::from_secs(630);
+
+    // Recent activity pushes idle deadline past initial started_at + idle when still below max.
+    st.started_at = now - Duration::from_secs(100);
+    st.last_activity_at = now;
+    let (dl1, hit_max1) = st.next_timeout_deadline(idle, max);
+    assert!(!hit_max1);
+    assert_eq!(dl1, now + idle);
+    assert!(dl1 > st.started_at + idle);
+
+    // Once last_activity_at + idle exceeds started_at + max, clamp to hard cap.
+    st.started_at = now - Duration::from_secs(550);
+    st.last_activity_at = now;
+    let (dl2, hit_max2) = st.next_timeout_deadline(idle, max);
+    assert!(hit_max2);
+    assert_eq!(dl2, st.started_at + max);
+}

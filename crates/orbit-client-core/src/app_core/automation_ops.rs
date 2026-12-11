@@ -262,7 +262,7 @@ impl OrbitAppCore {
         pub async fn get_task_routing_policy_on_host(self: &Arc<Self>, host_id: &str) -> TaskRoutingPolicySnapshotView
             [host_id, 15, "inspect task routing policy"] => |request_id| WireMessage::GetTaskRoutingPolicy { request_id };
         pub async fn update_task_routing_policy_on_host(self: &Arc<Self>, host_id: &str, policy: TaskRoutingPolicy) -> TaskRoutingPolicySnapshotView
-            [host_id, 15, "update task routing policy"] => |request_id| WireMessage::UpdateTaskRoutingPolicy { request_id, policy };
+            [host_id, 15, "update task routing policy"] => |request_id| WireMessage::UpdateTaskRoutingPolicy { request_id, policy: Box::new(policy) };
         #[allow(clippy::too_many_arguments)]
         pub async fn resolve_task_route_on_host(self: &Arc<Self>, host_id: &str, prompt: String, explicit_role: Option<TaskRole>, workspace_cwd: Option<String>, parent_provider: Option<ProviderKind>, parent_model: Option<String>, parent_account_slot_id: Option<String>) -> TaskRouteDecision
             [host_id, 15, "resolve task route"] => |request_id| WireMessage::ResolveTaskRoute {

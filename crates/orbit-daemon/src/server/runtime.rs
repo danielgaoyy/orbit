@@ -1030,7 +1030,7 @@ impl DaemonRuntime {
             .await;
         WireMessage::TaskRoutingPolicySnapshot {
             request_id,
-            policy,
+            policy: Box::new(policy),
             effective_routes,
             ready_provider_count,
             distinct_family_count,

@@ -3133,7 +3133,7 @@ pub enum WireMessage {
     },
     UpdateTaskRoutingPolicy {
         request_id: Uuid,
-        policy: TaskRoutingPolicy,
+        policy: Box<TaskRoutingPolicy>,
     },
     ResolveTaskRoute {
         request_id: Uuid,
@@ -3151,7 +3151,7 @@ pub enum WireMessage {
     },
     TaskRoutingPolicySnapshot {
         request_id: Uuid,
-        policy: TaskRoutingPolicy,
+        policy: Box<TaskRoutingPolicy>,
         effective_routes: Vec<EffectiveTaskRouteView>,
         ready_provider_count: usize,
         distinct_family_count: usize,

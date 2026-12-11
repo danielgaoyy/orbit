@@ -4636,10 +4636,18 @@ export interface QaBudgetDto {
   chunk_large_diffs: boolean;
 }
 
+export interface ModelRouteOverrideDto {
+  provider: string;
+  model?: string | null;
+  effort?: string | null;
+}
+
 export interface TaskRoutingPolicyDto {
   version: number;
   enabled: boolean;
   preset: string;
+  orchestrator_model?: ModelRouteOverrideDto | null;
+  executor_model?: ModelRouteOverrideDto | null;
   role_rules: TaskRoleRuleDto[];
   project_pins: ProjectRoutePinDto[];
   qa_self_recall_floor: number;

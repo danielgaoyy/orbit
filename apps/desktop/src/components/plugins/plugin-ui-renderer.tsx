@@ -1,10 +1,11 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, ExternalLink, RefreshCw } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, ExternalLink } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
 import {
   type OrbitPluginTone,
@@ -339,23 +340,29 @@ export function PluginSlotCard({
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastOpOutput, setLastOpOutput] = useState<string | null>(null);
+  const specRef = useRef(spec);
+  specRef.current = spec;
 
   const loadSlot = useCallback(
-    async (actionId?: string | null, payload?: unknown) => {
+    async (actionId?: string | null, payload?: unknown, opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent) && !actionId;
       if (actionId) setBusyActionId(actionId);
-      else setLoading(true);
-      setError(null);
+      else if (!silent) setLoading(true);
+      if (!silent) setError(null);
       try {
         const nextSpec = await orbitIpc.renderPluginUi(hostId, pluginId, slot, {
           cwd,
           actionId: actionId ?? null,
           payload: payload ?? null,
         });
-        setSpec(nextSpec);
+        setSpec((prev) => (JSON.stringify(prev) === JSON.stringify(nextSpec) ? prev : nextSpec));
+        setError(null);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (!silent || !specRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
         setBusyActionId(null);
       }
     },
@@ -365,6 +372,14 @@ export function PluginSlotCard({
   useEffect(() => {
     void loadSlot();
   }, [loadSlot]);
+
+  useAutoRevalidate({
+    scopeKey: `${hostId}::${pluginId}::${slot}::${cwd ?? ""}`,
+    enabled: true,
+    focusCooldownMs: 15_000,
+    shouldSkip: () => Boolean(busyActionId),
+    onRevalidate: () => loadSlot(null, null, { silent: true }),
+  });
 
   const handleAction = useCallback(
     async (actionId: string, payload: unknown, formValues: Record<string, string>) => {
@@ -403,21 +418,24 @@ export function PluginSlotCard({
         <span className="text-ink-primary truncate text-[12.5px] font-medium">
           {title || pluginId}
         </span>
-        <button
-          type="button"
-          aria-label={t("common.refresh")}
-          disabled={loading || Boolean(busyActionId)}
-          onClick={() => void loadSlot()}
-          className="text-ink-muted hover:text-ink-primary hover:bg-accent inline-flex size-6 cursor-pointer items-center justify-center rounded-md transition-colors disabled:opacity-50"
-        >
-          <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
-        </button>
       </div>
 
       {error && (
-        <div className="border-signal-danger/30 bg-signal-danger/8 text-signal-danger flex items-start gap-2 rounded-[8px] border px-2.5 py-2 text-[12px]">
-          <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-          <span className="min-w-0 break-words">{error}</span>
+        <div className="border-signal-danger/30 bg-signal-danger/8 text-signal-danger flex items-center justify-between gap-2 rounded-[8px] border px-2.5 py-2 text-[12px]">
+          <div className="flex min-w-0 items-start gap-2">
+            <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+            <span className="min-w-0 break-words">{error}</span>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={loading || Boolean(busyActionId)}
+            onClick={() => void loadSlot()}
+            className="shrink-0"
+          >
+            {t("common.retry")}
+          </Button>
         </div>
       )}
 

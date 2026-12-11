@@ -16,7 +16,6 @@ import {
   MessageCircleQuestion,
   MessageSquarePlus,
   Pencil,
-  RefreshCw,
   Save,
   Search,
   WrapText,
@@ -41,6 +40,7 @@ import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { MediaPlayer } from "@/components/viewers/media-player";
 import { PdfViewer } from "@/components/viewers/pdf-viewer";
 import { formatLineRangeLabel, normalizeLineRange } from "@/lib/file-links";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import {
   isFocusInsideFileViewerPane,
   isFocusInsideModalDialog,
@@ -161,18 +161,7 @@ export const FileViewerTab = memo(function FileViewerTab({
     }
   }, [hostId, cwd, path, cacheEntry]);
 
-  // Gently auto-refresh live background task logs while Follow mode is active
   const isCacheError = cacheEntry?.status === "error";
-  useEffect(() => {
-    if (!isLogFile || !logFollow || !hostId || !path || isCacheError) return;
-    const id = window.setInterval(() => {
-      const snap = orbitActions.getSnapshot();
-      if (!snap.sidePanelOpen || snap.activeSidePanelTabId !== tab.id) return;
-      if (typeof document !== "undefined" && document.hidden) return;
-      void orbitActions.loadWorkspaceFile(hostId, cwd, path, true);
-    }, 2000);
-    return () => window.clearInterval(id);
-  }, [isLogFile, logFollow, hostId, cwd, path, tab.id, isCacheError]);
 
   const data = cacheEntry?.data ?? null;
   const isInitialLoading = Boolean((!cacheEntry || cacheEntry.status === "loading") && !data);
@@ -194,6 +183,23 @@ export const FileViewerTab = memo(function FileViewerTab({
   );
   const isEditMode = Boolean(isEditable && draft?.mode === "edit");
   const isDirty = Boolean(draft?.dirty);
+
+  useAutoRevalidate({
+    scopeKey: cKey,
+    enabled: Boolean(hostId && path && !isCacheError),
+    focusCooldownMs: 5_000,
+    pollIntervalMs: isLogFile && logFollow ? 2_000 : 0,
+    shouldSkip: () => {
+      if (isDirty || Boolean(pendingUnsaved)) return true;
+      const snap = orbitActions.getSnapshot();
+      if (!snap.sidePanelOpen) return true;
+      return (
+        snap.activeSidePanelTabId !== tab.id &&
+        snap.sidePanelSplit?.secondaryTabId !== tab.id
+      );
+    },
+    onRevalidate: () => orbitActions.revalidateWorkspaceFileSilent(hostId, cwd, path),
+  });
   const isLspEligible = Boolean(
     data &&
       data.content_kind === "text" &&
@@ -927,10 +933,6 @@ export const FileViewerTab = memo(function FileViewerTab({
               </SidePanelIconBtn>
             </>
           )}
-
-          <SidePanelIconBtn title="Reload file" onClick={() => orbitActions.requestFileReload(hostId, cwd, path)}>
-            <RefreshCw className={cn("size-[13px]", cacheEntry?.status === "loading" && "animate-spin")} />
-          </SidePanelIconBtn>
         </div>
       </SidePanelHeader>
 

@@ -469,13 +469,51 @@ pub(crate) fn record_cost(
     Ok(())
 }
 
-/// Convert live `ProviderQuotaSnapshot`s into persistable `QuotaSampleRecord`s.
-pub fn quota_snapshots_to_samples(snapshots: &[ProviderQuotaSnapshot]) -> Vec<QuotaSampleRecord> {
+fn label_fingerprint(label: &str) -> String {
+    use sha2::Digest as _;
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"quota-label:v1:");
+    digest.update(label.trim().to_ascii_lowercase().as_bytes());
+    let bytes = digest.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::from("label:");
+    for &b in bytes.iter().take(16) {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Convert live `ProviderQuotaSnapshot`s into persistable `QuotaSampleRecord`s using
+/// host credential fingerprints and optional per-slot credential fingerprints so account
+/// switches never pollute depletion forecasts.
+pub fn quota_snapshots_to_samples_with_slot_fingerprints(
+    snapshots: &[ProviderQuotaSnapshot],
+    auth_fp: &orbit_providers::ProviderAuthFingerprints,
+    slot_fps: &HashMap<(orbit_protocol::ProviderKind, String), String>,
+) -> Vec<QuotaSampleRecord> {
     let mut out = Vec::new();
     for snap in snapshots {
         if snap.error.is_some() {
             continue;
         }
+        let account_fingerprint = if let Some(ref slot_id) = snap.account_slot_id {
+            slot_fps
+                .get(&(snap.provider, slot_id.clone()))
+                .cloned()
+                .or_else(|| Some(format!("slot:{slot_id}")))
+        } else {
+            auth_fp
+                .for_provider(snap.provider)
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    snap.account_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(label_fingerprint)
+                })
+        };
         let sampled_at_ms = snap.updated_at.timestamp_millis();
         for w in &snap.windows {
             if w.unknown || w.label.trim().is_empty() || !w.used_percent.is_finite() {
@@ -484,6 +522,7 @@ pub fn quota_snapshots_to_samples(snapshots: &[ProviderQuotaSnapshot]) -> Vec<Qu
             out.push(QuotaSampleRecord {
                 provider: snap.provider.slug().to_string(),
                 account_slot_id: snap.account_slot_id.clone(),
+                account_fingerprint: account_fingerprint.clone(),
                 window_label: w.label.clone(),
                 used_percent: f64::from(w.used_percent).clamp(0.0, 100.0),
                 resets_at_ms: w.resets_at.map(|t| t.timestamp_millis()),
@@ -492,6 +531,24 @@ pub fn quota_snapshots_to_samples(snapshots: &[ProviderQuotaSnapshot]) -> Vec<Qu
         }
     }
     out
+}
+
+/// Convert live `ProviderQuotaSnapshot`s into persistable `QuotaSampleRecord`s using
+/// host credential fingerprints so default-slot account switches never pollute forecasts.
+pub fn quota_snapshots_to_samples_with_fingerprints(
+    snapshots: &[ProviderQuotaSnapshot],
+    auth_fp: &orbit_providers::ProviderAuthFingerprints,
+) -> Vec<QuotaSampleRecord> {
+    let empty_slots = HashMap::new();
+    quota_snapshots_to_samples_with_slot_fingerprints(snapshots, auth_fp, &empty_slots)
+}
+
+/// Convert live `ProviderQuotaSnapshot`s into persistable `QuotaSampleRecord`s.
+pub fn quota_snapshots_to_samples(snapshots: &[ProviderQuotaSnapshot]) -> Vec<QuotaSampleRecord> {
+    quota_snapshots_to_samples_with_fingerprints(
+        snapshots,
+        &orbit_providers::ProviderAuthFingerprints::default(),
+    )
 }
 
 fn sanitize_non_negative_f64(value: f64) -> f64 {
@@ -535,17 +592,19 @@ pub fn compute_quota_depletion_forecasts(
             continue;
         };
 
-        // Slice strictly to the current quota window by finding the last reset boundary.
+        // Slice strictly to the current quota window & credential identity by finding the last boundary.
         let mut window_start_idx = 0usize;
         for i in 1..series.len() {
             let prev = series[i - 1];
             let curr = series[i];
+            let account_switched = prev.account_fingerprint != curr.account_fingerprint;
             let used_dropped = curr.used_percent + 2.0 < prev.used_percent;
             let reset_shifted = match (prev.resets_at_ms, curr.resets_at_ms) {
-                (Some(prev_r), Some(curr_r)) => curr_r > prev_r + 60_000,
-                _ => false,
+                (Some(prev_r), Some(curr_r)) => (curr_r - prev_r).abs() > 60_000,
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
             };
-            if used_dropped || reset_shifted {
+            if account_switched || used_dropped || reset_shifted {
                 window_start_idx = i;
             }
         }
@@ -1467,6 +1526,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "claude_code".into(),
                 account_slot_id: Some("slot_1".into()),
+                account_fingerprint: None,
                 window_label: "5h window".into(),
                 used_percent: 70.0,
                 resets_at_ms: Some(now_ms - 2 * hour_ms),
@@ -1475,6 +1535,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "claude_code".into(),
                 account_slot_id: Some("slot_1".into()),
+                account_fingerprint: None,
                 window_label: "5h window".into(),
                 used_percent: 92.0,
                 resets_at_ms: Some(now_ms - 2 * hour_ms),
@@ -1485,6 +1546,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "claude_code".into(),
                 account_slot_id: Some("slot_1".into()),
+                account_fingerprint: None,
                 window_label: "5h window".into(),
                 used_percent: 20.0,
                 resets_at_ms: Some(now_ms + 3 * hour_ms),
@@ -1493,6 +1555,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "claude_code".into(),
                 account_slot_id: Some("slot_1".into()),
+                account_fingerprint: None,
                 window_label: "5h window".into(),
                 used_percent: 50.0,
                 resets_at_ms: Some(now_ms + 3 * hour_ms),
@@ -1502,6 +1565,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "codex".into(),
                 account_slot_id: Some("slot_2".into()),
+                account_fingerprint: None,
                 window_label: "Weekly".into(),
                 used_percent: 10.0,
                 resets_at_ms: Some(now_ms + 4 * hour_ms),
@@ -1510,6 +1574,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "codex".into(),
                 account_slot_id: Some("slot_2".into()),
+                account_fingerprint: None,
                 window_label: "Weekly".into(),
                 used_percent: 14.0,
                 resets_at_ms: Some(now_ms + 4 * hour_ms),
@@ -1543,6 +1608,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "codex".into(),
                 account_slot_id: Some("slot_1".into()),
+                account_fingerprint: None,
                 window_label: "5h".into(),
                 used_percent: 40.0,
                 resets_at_ms: Some(now_ms + hour_ms),
@@ -1551,6 +1617,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "codex".into(),
                 account_slot_id: Some("slot_1".into()),
+                account_fingerprint: None,
                 window_label: "5h".into(),
                 used_percent: 80.0,
                 resets_at_ms: Some(now_ms + hour_ms),
@@ -1559,6 +1626,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "codex".into(),
                 account_slot_id: Some("slot_2".into()),
+                account_fingerprint: None,
                 window_label: "5h".into(),
                 used_percent: 10.0,
                 resets_at_ms: Some(now_ms + hour_ms),
@@ -1567,6 +1635,7 @@ mod tests {
             QuotaSampleRecord {
                 provider: "codex".into(),
                 account_slot_id: Some("slot_2".into()),
+                account_fingerprint: None,
                 window_label: "5h".into(),
                 used_percent: 12.0,
                 resets_at_ms: Some(now_ms + hour_ms),
@@ -1585,6 +1654,33 @@ mod tests {
             .expect("s2");
         assert!((s1.remaining_percent - 20.0).abs() < 1e-6);
         assert!((s2.remaining_percent - 88.0).abs() < 1e-6);
+
+        // Switching default-slot account_fingerprint resets burn-rate forecasting cleanly.
+        let switched_samples = vec![
+            QuotaSampleRecord {
+                provider: "antigravity".into(),
+                account_slot_id: None,
+                account_fingerprint: Some("sha256:acct_a".into()),
+                window_label: "Gemini · 5h".into(),
+                used_percent: 15.0,
+                resets_at_ms: Some(now_ms + 3 * hour_ms),
+                sampled_at_ms: now_ms - hour_ms,
+            },
+            QuotaSampleRecord {
+                provider: "antigravity".into(),
+                account_slot_id: None,
+                account_fingerprint: Some("sha256:acct_b".into()),
+                window_label: "Gemini · 5h".into(),
+                used_percent: 65.0,
+                resets_at_ms: Some(now_ms + 2 * hour_ms),
+                sampled_at_ms: now_ms,
+            },
+        ];
+        let switched_forecasts = compute_quota_depletion_forecasts(&switched_samples, now);
+        assert_eq!(switched_forecasts.len(), 1);
+        assert_eq!(switched_forecasts[0].burn_rate_pct_per_hour, 0.0);
+        assert!((switched_forecasts[0].remaining_percent - 35.0).abs() < 1e-6);
+        assert_eq!(switched_forecasts[0].estimated_depletion_secs, None);
     }
 
     #[test]
@@ -1989,6 +2085,7 @@ mod tests {
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
                     account_slot_id: None,
+                    account_fingerprint: None,
                     window_label: "5h".into(),
                     used_percent: f64::NAN,
                     resets_at_ms: None,
@@ -1997,6 +2094,7 @@ mod tests {
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
                     account_slot_id: None,
+                    account_fingerprint: None,
                     window_label: "5h".into(),
                     used_percent: f64::INFINITY,
                     resets_at_ms: None,

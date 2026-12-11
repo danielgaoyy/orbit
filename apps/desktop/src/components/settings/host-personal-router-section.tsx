@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { Bot, Check, ChevronRight, Copy, ExternalLink, RefreshCw, Server } from "lucide-react";
+import { Bot, Check, ChevronRight, Copy, ExternalLink, Server } from "lucide-react";
 import {
   SETTING_INTERACTIVE_ROW_CLASS,
   SettingCard,
@@ -28,7 +28,8 @@ import {
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { cn } from "@/lib/utils";
-import { orbitActions } from "@/state/orbit-store";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
+import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const INITIAL_DRAFT: PersonalRouterConfig = {
   enabled: false,
@@ -138,6 +139,24 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
     void loadStatus(effectiveHostId);
     return () => { requestRef.current++; };
   }, [effectiveHostId, loadStatus]);
+
+  const fleetStatusKey = useOrbitSelector((s) =>
+    s.fleet.hosts.map((h) => `${h.host_id}:${h.connection_state}`).join("|"),
+  );
+  const prevFleetStatusKeyRef = useRef(fleetStatusKey);
+  useEffect(() => {
+    if (prevFleetStatusKeyRef.current === fleetStatusKey) return;
+    prevFleetStatusKeyRef.current = fleetStatusKey;
+    void scanFleetHosts({ silent: true });
+  }, [fleetStatusKey, scanFleetHosts]);
+
+  useAutoRevalidate({
+    scopeKey: effectiveHostId ?? "__fleet__",
+    enabled: true,
+    focusCooldownMs: 15_000,
+    shouldSkip: () => saving || Boolean(activatingHostId),
+    onRevalidate: () => scanFleetHosts({ silent: true }),
+  });
 
   const commitPrimarySelection = async (targetHostId: string, agentId: string | null, openAfter = false) => {
     const nextPrimary = await orbitIpc.setPrimaryRouterSelection({
@@ -249,33 +268,27 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
     <SettingGroup
       title={t("settings.navPersonalRouter")}
       action={
-        <div className="flex items-center gap-2">
-          <Button size="sm" variant="outline" disabled={discovering || pending} onClick={() => void scanFleetHosts()}>
-            <RefreshCw className={cn(discovering && "animate-spin")} />
-            {t(discovering ? "settings.personalAgentScanning" : "settings.personalAgentScanFleet")}
+        effectiveHostId && status?.router_agent?.agent_id ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={pending}
+            onClick={() => {
+              if (status.router_agent?.agent_id) {
+                orbitActions.selectAgent(effectiveHostId, status.router_agent.agent_id);
+                orbitActions.closeSettings();
+              }
+            }}
+          >
+            <Bot />
+            {t("settings.personalAgentOpenSession")}
           </Button>
-          {effectiveHostId && status?.router_agent?.agent_id && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={pending}
-              onClick={() => {
-                if (status.router_agent?.agent_id) {
-                  orbitActions.selectAgent(effectiveHostId, status.router_agent.agent_id);
-                  orbitActions.closeSettings();
-                }
-              }}
-            >
-              <Bot />
-              {t("settings.personalAgentOpenSession")}
-            </Button>
-          )}
-        </div>
+        ) : undefined
       }
     >
       <div className="flex flex-col gap-3">
         <p className="text-ink-secondary text-[13px]">{t("settings.personalAgentDesc")}</p>
-        <SettingErrorBanner message={error} className="p-3" />
+        <SettingErrorBanner message={error} onRetry={() => void scanFleetHosts()} className="p-3" />
         <SettingCard settingId="settings.personalAgentChooseHost">
           {!fleetHosts.length && (
             <p className="text-ink-muted px-4 py-3 text-[13px]">{t(discovering ? "common.loading" : "settings.personalAgentNoHosts")}</p>

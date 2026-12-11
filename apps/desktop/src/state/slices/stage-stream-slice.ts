@@ -150,6 +150,8 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
   } = ctx;
 
   const inflightAttachmentUploads = new Map<string, Promise<void>>();
+  const inFlightWorkspaceFiles = new Map<string, { promise: Promise<void>; force: boolean }>();
+  const lastWorkspaceFilesFetchedAt = new Map<string, number>();
   const submittingComposerScopes = new Set<string>();
   const loadingEarlierStageKeys = new Set<string>();
   const inflightQueueOps = new Set<string>();
@@ -1348,19 +1350,57 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     },
 
 
-    async ensureWorkspaceFiles(hostId: string, cwd: string, force = false): Promise<void> {
+    async ensureWorkspaceFiles(
+      hostId: string,
+      cwd: string,
+      force = false,
+      maxAgeMs?: number,
+    ): Promise<void> {
       if (!hostId || !cwd || cwd === "~") return;
       const cacheKey = `${hostId}::${cwd}`;
-      if (!force && (getState().workspaceFilesCache[cacheKey]?.length ?? 0) > 0) return;
-      const files = await orbitIpc.getWorkspaceFiles(hostId, cwd, force);
-      if (files.length > 0 || force) {
-        setState((s) => ({
-          ...s,
-          workspaceFilesCache: {
-            ...s.workspaceFilesCache,
-            [cacheKey]: files,
-          },
-        }));
+      const hasCached = (getState().workspaceFilesCache[cacheKey]?.length ?? 0) > 0;
+      if (!force && hasCached) {
+        if (maxAgeMs === undefined) return;
+        const lastFetchedAt = lastWorkspaceFilesFetchedAt.get(cacheKey) ?? 0;
+        if (Date.now() - lastFetchedAt < maxAgeMs) return;
+      }
+
+      const existingFlight = inFlightWorkspaceFiles.get(cacheKey);
+      if (existingFlight) {
+        if (!force || existingFlight.force) {
+          await existingFlight.promise;
+          return;
+        }
+        await existingFlight.promise.catch(() => undefined);
+      }
+
+      const promise = (async () => {
+        const files = await orbitIpc.getWorkspaceFiles(hostId, cwd, force);
+        lastWorkspaceFilesFetchedAt.set(cacheKey, Date.now());
+        if (files.length === 0 && !force) return;
+        setState((s) => {
+          const prev = s.workspaceFilesCache[cacheKey];
+          if (prev && prev.length === files.length && prev.every((v, i) => v === files[i])) {
+            return s;
+          }
+          return {
+            ...s,
+            workspaceFilesCache: {
+              ...s.workspaceFilesCache,
+              [cacheKey]: files,
+            },
+          };
+        });
+      })();
+
+      const entry = { promise, force };
+      inFlightWorkspaceFiles.set(cacheKey, entry);
+      try {
+        await promise;
+      } finally {
+        if (inFlightWorkspaceFiles.get(cacheKey) === entry) {
+          inFlightWorkspaceFiles.delete(cacheKey);
+        }
       }
     },
 

@@ -1191,6 +1191,21 @@ async fn run_client_session_loop(
                             session: Box::new(session),
                         })
                     }
+                    DaemonBroadcast::QuotasUpdated {
+                        origin_session_id,
+                        snapshots,
+                    } => (!is_mesh && origin_session_id != Some(session_id)).then_some(
+                        WireMessage::QuotaReport {
+                            request_id: None,
+                            snapshots,
+                        },
+                    ),
+                    DaemonBroadcast::ProviderModelsUpdated(catalogs) => {
+                        (!is_mesh).then_some(WireMessage::ProviderModelsSnapshot {
+                            request_id: Uuid::nil(),
+                            catalogs,
+                        })
+                    }
                 };
                 if let Some(msg) = maybe_msg
                     && out_tx

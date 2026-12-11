@@ -110,6 +110,7 @@ export const HostPluginsSection = memo(function HostPluginsSection({ hostId }: {
       scopeKey: hostId,
       enabled: isOnline,
       initialData: [],
+      shouldSkip: () => installOpen || detailOpen,
       fetcher: () => orbitIpc.listPlugins(hostId),
     });
 
@@ -164,9 +165,6 @@ export const HostPluginsSection = memo(function HostPluginsSection({ hostId }: {
         action={
           <HostResourceActions
             online={isOnline}
-            loading={loading}
-            refreshStyle="ghost-icon"
-            onRefresh={() => void loadPlugins()}
             addLabel={t("plugins.installSection")}
             addSettingId="plugins.installSection"
             onAdd={() => setInstallOpen(true)}
@@ -176,7 +174,7 @@ export const HostPluginsSection = memo(function HostPluginsSection({ hostId }: {
         {t("plugins.title")} · {plugins.length}
       </SettingGroupLabel>
 
-      <SettingErrorBanner message={error} />
+      <SettingErrorBanner message={error} onRetry={() => void loadPlugins()} />
 
       <HostSectionGuard
         loading={loading && plugins.length === 0}

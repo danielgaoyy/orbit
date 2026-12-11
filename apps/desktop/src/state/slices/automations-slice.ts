@@ -488,7 +488,7 @@ export function createAutomationsSlice(ctx: OrbitStoreContext) {
     loadEventTriggers: (hostId: string): Promise<T.EventTriggersSnapshotView | null> =>
       !hostId ? Promise.resolve(null) : loadSeqRecord<"eventTriggersByHost", EventTriggersHostState, T.EventTriggersSnapshotView | null>({
         field: "eventTriggersByHost", seqMap: seqs.triggers, key: hostId, fallback: null,
-        onStart: (prev) => ({ ...(prev ?? DEF_TRIGGERS), status: "loading", error: null }),
+        onStart: (prev) => (prev?.status === "ready" ? null : { ...(prev ?? DEF_TRIGGERS), status: "loading", error: null }),
         fetch: () => orbitIpc.listEventTriggers(hostId),
         onReady: (snap) => toTriggersReady(snap!),
         onError: (err, prev) => ({ ...(prev ?? DEF_TRIGGERS), status: "error", error: String(err) }),

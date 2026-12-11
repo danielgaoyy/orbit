@@ -6,7 +6,6 @@ import {
   Layers,
   Play,
   Plus,
-  RefreshCw,
   Square,
   Trash2,
   Trophy,
@@ -50,6 +49,7 @@ import { Input } from "@/components/ui/input";
 import { SimpleTooltip } from "@/components/ui/overlays";
 import { Textarea } from "@/components/ui/textarea";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { cn, splitCommaList } from "@/lib/utils";
 
 type LauncherMode = "best_of_n" | "batch_csv" | "dag";
@@ -159,6 +159,19 @@ export const WorkflowsPanel = memo(function WorkflowsPanel({
     if (cwd && allowed.has(cwd)) return;
     setCwd(defaultCwd && allowed.has(defaultCwd) ? defaultCwd : (projectChoices[0]?.path ?? ""));
   }, [hostId, cwd, defaultCwd, projectChoices]);
+
+  const hasActiveWorkflowRun = useMemo(
+    () => runs.some((r) => r.status === "pending" || r.status === "running"),
+    [runs],
+  );
+
+  useAutoRevalidate({
+    scopeKey: hostId ?? "",
+    enabled: Boolean(hostId),
+    focusCooldownMs: 15_000,
+    pollIntervalMs: hasActiveWorkflowRun ? 5_000 : 0,
+    onRevalidate: () => orbitActions.refreshWorkflowRuns(hostId!),
+  });
 
   const projectOptions = useMemo(() => buildProjectOptions(projectChoices), [projectChoices]);
 
@@ -510,18 +523,6 @@ export const WorkflowsPanel = memo(function WorkflowsPanel({
         count={runs.length}
         empty={runs.length === 0}
         emptyMessage="No workflow runs yet. Launch a Best-of-N Arena, Batch CSV, or DAG Pipeline above."
-        actions={
-          hostId ? (
-            <button
-              type="button"
-              onClick={() => void orbitActions.refreshWorkflowRuns(hostId)}
-              className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 text-[11.5px]"
-            >
-              <RefreshCw className="size-3" />
-              <span>Refresh</span>
-            </button>
-          ) : undefined
-        }
       >
         <div className="flex flex-col gap-3">
           {runs.map((run) => {

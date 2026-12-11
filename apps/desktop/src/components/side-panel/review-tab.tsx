@@ -15,7 +15,6 @@ import {
   MessageCircleQuestion,
   Minus,
   Plus,
-  RefreshCw,
   RotateCcw,
   Rows3,
   Send,
@@ -45,6 +44,7 @@ import { SimpleTooltip } from "@/components/ui/overlays";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
 import { formatReviewCommentsPrompt } from "@/lib/git-collab";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import {
   buildSingleHunkPatch,
   deriveDefaultPrTitle,
@@ -195,7 +195,6 @@ export const ReviewTab = memo(function ReviewTab({
   );
   const [wrapLines, setWrapLines] = useState(() => cachedReviewState?.wrapLines ?? false);
   const [fileQuery, setFileQuery] = useState(() => cachedReviewState?.fileQuery ?? "");
-  const [isRefreshing, setIsRefreshing] = useState(false);
   const [collapsedPaths, setCollapsedPaths] = useState<Set<string>>(
     () => new Set(cachedReviewState?.collapsedPaths ?? []),
   );
@@ -228,7 +227,6 @@ export const ReviewTab = memo(function ReviewTab({
   const [rebaseStatus, setRebaseStatus] = useState<GitRebaseStatus | null>(null);
   const [conflictFiles, setConflictFiles] = useState<GitConflictFile[]>([]);
   const [prStatus, setPrStatus] = useState<GitPrStatus | null>(null);
-  const [isLoadingPrStatus, setIsLoadingPrStatus] = useState(false);
 
   // Orbit Patrol two-stage PR review state (M8.2)
   const [patrolReport, setPatrolReport] = useState<PrPatrolReport | null>(null);
@@ -300,7 +298,6 @@ export const ReviewTab = memo(function ReviewTab({
     setRebaseStatus(null);
     setConflictFiles([]);
     setPrStatus(null);
-    setIsLoadingPrStatus(false);
     setPatrolReport(null);
     setIsRunningPatrol(false);
     setPatrolError(null);
@@ -532,22 +529,19 @@ export const ReviewTab = memo(function ReviewTab({
     const reqHostId = selectedHostId;
     const reqCwd = selectedCwd;
     const gen = ++prGenRef.current;
-    setIsLoadingPrStatus(true);
     try {
       const status = await orbitIpc.gitPrStatus({
         hostId: reqHostId,
         cwd: reqCwd,
       });
       if (prGenRef.current === gen && isSameActiveScope(reqHostId, reqCwd)) {
-        setPrStatus(status);
+        setPrStatus((prev) =>
+          JSON.stringify(prev) === JSON.stringify(status) ? prev : status,
+        );
       }
     } catch {
       if (prGenRef.current === gen && isSameActiveScope(reqHostId, reqCwd)) {
-        setPrStatus(null);
-      }
-    } finally {
-      if (prGenRef.current === gen && isSameActiveScope(reqHostId, reqCwd)) {
-        setIsLoadingPrStatus(false);
+        setPrStatus((prev) => (prev === null ? prev : null));
       }
     }
   }, [isWorkingTreeWritable, selectedHostId, selectedCwd, isSameActiveScope]);
@@ -564,6 +558,21 @@ export const ReviewTab = memo(function ReviewTab({
     if (!visible || !isWorkingTreeWritable || !selectedCwd) return;
     void refreshPrStatus();
   }, [visible, isWorkingTreeWritable, selectedCwd, gitBranchForPr, refreshPrStatus]);
+
+  useAutoRevalidate({
+    scopeKey: `review-collab::${selectedHostId}::${selectedCwd}`,
+    enabled: visible && isWorkingTreeWritable && Boolean(selectedCwd),
+    focusCooldownMs: 10_000,
+    onRevalidate: () => refreshCollabState(),
+  });
+
+  useAutoRevalidate({
+    scopeKey: `review-pr::${selectedHostId}::${selectedCwd}::${gitBranchForPr ?? ""}`,
+    enabled: visible && isWorkingTreeWritable && Boolean(selectedCwd),
+    focusCooldownMs: 20_000,
+    pollIntervalMs: prStatus && prStatus.pending_checks > 0 ? 30_000 : 0,
+    onRevalidate: () => refreshPrStatus(),
+  });
 
   const handleCollabStateChanged = useCallback(async () => {
     if (!selectedCwd) return;
@@ -613,36 +622,6 @@ export const ReviewTab = memo(function ReviewTab({
     isCommitting,
     isSameActiveScope,
     t,
-  ]);
-
-  const handleRefresh = useCallback(async () => {
-    if (isRefreshing || !selectedCwd) return;
-    const reqHostId = selectedHostId;
-    const reqCwd = selectedCwd;
-    setIsRefreshing(true);
-    try {
-      await orbitActions.refreshGitReview(reqHostId, reqCwd, {
-        path: selectedDiffPath,
-        staged: diffStaged,
-      });
-      if (isWorkingTreeWritable && isSameActiveScope(reqHostId, reqCwd)) {
-        await Promise.allSettled([refreshCollabState(), refreshPrStatus()]);
-      }
-    } finally {
-      if (isSameActiveScope(reqHostId, reqCwd)) {
-        setIsRefreshing(false);
-      }
-    }
-  }, [
-    isRefreshing,
-    selectedHostId,
-    selectedCwd,
-    selectedDiffPath,
-    diffStaged,
-    isWorkingTreeWritable,
-    isSameActiveScope,
-    refreshCollabState,
-    refreshPrStatus,
   ]);
 
   const resolveRefreshPath = useCallback(
@@ -1112,12 +1091,6 @@ export const ReviewTab = memo(function ReviewTab({
               onRefreshAll={handleCollabStateChanged}
             />
           )}
-
-          {reviewScope === "working_tree" && (
-            <SidePanelIconBtn size="md" title={t("review.refreshGitTitle")} onClick={() => void handleRefresh()}>
-              <RefreshCw className={cn("size-[13.5px]", isRefreshing && "animate-spin")} />
-            </SidePanelIconBtn>
-          )}
         </div>
       </SidePanelHeader>
 
@@ -1364,8 +1337,6 @@ export const ReviewTab = memo(function ReviewTab({
       {isWorkingTreeWritable && (
         <GitPrStatusBar
           prStatus={prStatus}
-          isLoading={isLoadingPrStatus}
-          onRefresh={() => void refreshPrStatus()}
           onOpenFile={handleOpenFile}
         />
       )}

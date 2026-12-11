@@ -5,7 +5,6 @@ import {
   ExternalLink,
   Loader2,
   Play,
-  RefreshCw,
   Server,
   Square,
 } from "lucide-react";
@@ -17,6 +16,7 @@ import {
   SimpleTooltip,
 } from "@/components/ui/overlays";
 import { useI18n } from "@/lib/i18n";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { type HostDetailView, type WorkspaceScriptInfo, orbitIpc } from "@/lib/orbit-ipc";
 import { normalizeProjectPath } from "@/lib/projects";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
@@ -125,6 +125,13 @@ export function useWorkspaceScripts(hostId: string | null) {
     if (!hostId || !workspaceId || !isHostOnline) return;
     refresh(false);
   }, [hostId, workspaceId, isHostOnline, refresh]);
+
+  useAutoRevalidate({
+    scopeKey: `${hostId ?? ""}::${workspaceId ?? ""}`,
+    enabled: Boolean(hostId && workspaceId && isHostOnline),
+    focusCooldownMs: 15_000,
+    onRevalidate: () => refresh(false),
+  });
 
   return { workspaceId, scripts, refresh };
 }
@@ -375,7 +382,7 @@ export const WorkspaceScriptsSection = memo(function WorkspaceScriptsSection({
   hostId: string | null;
 }) {
   const { t } = useI18n();
-  const { workspaceId, scripts, refresh } = useWorkspaceScripts(hostId);
+  const { workspaceId, scripts } = useWorkspaceScripts(hostId);
 
   if (!hostId || !workspaceId || scripts.length === 0) return null;
 
@@ -390,16 +397,6 @@ export const WorkspaceScriptsSection = memo(function WorkspaceScriptsSection({
             {runningCount > 0 ? `${runningCount}/${scripts.length}` : scripts.length}
           </span>
         </div>
-        <SimpleTooltip label={t("sidePanel.scriptRefresh")}>
-          <button
-            type="button"
-            aria-label={t("sidePanel.scriptRefresh")}
-            onClick={() => refresh(true)}
-            className="text-muted-foreground/55 hover:text-foreground inline-flex h-[20px] w-[20px] cursor-pointer items-center justify-center rounded-[5px] transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-          >
-            <RefreshCw className="h-[11.5px] w-[11.5px]" />
-          </button>
-        </SimpleTooltip>
       </div>
       <div className="flex flex-col gap-0.5">
         {scripts.map((script) => (
@@ -468,16 +465,6 @@ export const WorkspaceScriptsPopover = memo(function WorkspaceScriptsPopover({
           <span className="text-muted-foreground text-[11.5px] font-medium">
             {t("sidePanel.scriptsTitle")}
           </span>
-          <SimpleTooltip label={t("sidePanel.scriptRefresh")}>
-            <button
-              type="button"
-              aria-label={t("sidePanel.scriptRefresh")}
-              onClick={() => refresh(true)}
-              className="text-muted-foreground/65 hover:text-foreground inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[5px] transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
-            >
-              <RefreshCw className="h-[12px] w-[12px]" />
-            </button>
-          </SimpleTooltip>
         </div>
         <div className="orbit-native-scroll flex max-h-[280px] flex-col gap-0.5 overflow-y-auto overscroll-contain px-2 pb-2">
           {scripts.map((script) => (

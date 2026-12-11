@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, Folder, LogIn, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
+import { ChevronDown, Folder, LogIn, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { AccountLoginDialog } from "@/components/accounts/account-login-dialog";
 import {
   SettingCard,
@@ -12,8 +12,14 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
+import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
+import {
+  formatQuotaErrorSummary,
+  formatQuotaWindowLabel,
+  groupQuotaWindows,
+  partitionAndSortQuotas,
+} from "@/lib/usage-quotas";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Progress } from "@/components/ui/progress";
 import { ProviderIcon } from "@/components/ui/provider-icons";
@@ -50,6 +56,8 @@ type BreakdownView = "provider" | "model" | "project";
 
 const EMPTY_QUOTAS: readonly ProviderQuotaSnapshot[] = [];
 const DEFAULT_VISIBLE_ROWS = 5;
+const QUOTA_PROBE_TTL_MS = 6_000;
+const lastQuotaProbeByHost = new Map<string, number>();
 const ONE_CLICK_LOGIN_PROVIDERS: { value: ProviderKind; label: string }[] = [
   { value: "antigravity", label: "Antigravity" },
   { value: "codex", label: "Codex" },
@@ -172,15 +180,17 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
   }>({ open: false, provider: "antigravity", slotId: null });
   const [slotBusy, setSlotBusy] = useState(false);
   const [loginPrompt, setLoginPrompt] = useState<{ command: string | null; hint: string } | null>(null);
-  const [refreshing, setRefreshing] = useState(() => quotas.length === 0);
-  const autoFetchedHostRef = useRef<string | null>(null);
+  const [probingQuotas, setProbingQuotas] = useState(false);
   const activeHostRef = useRef(hostId);
   activeHostRef.current = hostId;
+  const quotasLenRef = useRef(quotas.length);
+  quotasLenRef.current = quotas.length;
 
   const { data: insights, loading: loadingInsights, error: insightsError, reload: reloadInsights } =
     useHostScopedResource<UsageInsightsSnapshot | null>({
       scopeKey: `${hostId}::${rangeDays}`,
       initialData: null,
+      revalidateOnFocus: false,
       fetcher: () => orbitActions.getUsageInsights(hostId, rangeDays),
       formatError: String,
     });
@@ -189,19 +199,58 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
     useHostScopedResource<AccountSlotsSnapshotView | null>({
       scopeKey: hostId,
       initialData: null,
+      revalidateOnFocus: false,
       fetcher: () => orbitIpc.listAccountSlots(hostId).catch(() => null),
     });
 
-  useEffect(() => { setRefreshing(false); setLoginPrompt(null); }, [hostId]);
+  useEffect(() => { setProbingQuotas(false); setLoginPrompt(null); }, [hostId]);
 
-  const handleRefresh = useCallback(async () => {
-    setRefreshing(true);
-    try { await orbitIpc.refreshQuotas(hostId); } catch { /* fallback to ledger */ }
-    if (activeHostRef.current === hostId) {
-      await Promise.all([reloadInsights(), reloadSlots()]);
-      if (activeHostRef.current === hostId) setRefreshing(false);
+  const revalidateUsageAndQuotas = useCallback(async (opts?: { showProbingWhenEmpty?: boolean }) => {
+    const showEmptySpinner = Boolean(opts?.showProbingWhenEmpty && quotasLenRef.current === 0);
+    if (showEmptySpinner) setProbingQuotas(true);
+    try {
+      if (shouldRunWithTtl(lastQuotaProbeByHost, hostId, QUOTA_PROBE_TTL_MS)) {
+        try { await orbitIpc.refreshQuotas(hostId); } catch { /* fallback to ledger */ }
+      }
+      if (activeHostRef.current === hostId) {
+        await Promise.all([reloadInsights({ silent: true }), reloadSlots({ silent: true })]);
+      }
+    } finally {
+      if (activeHostRef.current === hostId) setProbingQuotas(false);
     }
   }, [hostId, reloadInsights, reloadSlots]);
+
+  const forceRevalidateQuotas = useCallback(() => {
+    lastQuotaProbeByHost.delete(hostId);
+    void revalidateUsageAndQuotas({ showProbingWhenEmpty: false });
+  }, [hostId, revalidateUsageAndQuotas]);
+
+  useEffect(() => {
+    void revalidateUsageAndQuotas({ showProbingWhenEmpty: true });
+  }, [hostId, revalidateUsageAndQuotas]);
+
+  useAutoRevalidate({
+    scopeKey: `${hostId}::${rangeDays}`,
+    enabled: true,
+    focusCooldownMs: 6_000,
+    onRevalidate: () => revalidateUsageAndQuotas({ showProbingWhenEmpty: false }),
+  });
+
+  const quotasSignature = quotas
+    .map(
+      (q) =>
+        `${q.provider}:${q.account_slot_id ?? ""}:${q.account_label ?? ""}:${q.updated_at}:${q.error ?? ""}`,
+    )
+    .join("|");
+  const prevQuotasSigRef = useRef<{ hostId: string; sig: string } | null>(null);
+
+  useEffect(() => {
+    const prev = prevQuotasSigRef.current;
+    prevQuotasSigRef.current = { hostId, sig: quotasSignature };
+    if (prev && prev.hostId === hostId && prev.sig !== quotasSignature) {
+      void reloadInsights({ silent: true });
+    }
+  }, [hostId, quotasSignature, reloadInsights]);
 
   const runSlotMutation = useCallback(async (op: () => Promise<AccountSlotsSnapshotView | null | void>) => {
     if (slotBusy) return;
@@ -215,12 +264,6 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
       setSlotBusy(false);
     }
   }, [setSlotsView, slotBusy]);
-
-  useEffect(() => {
-    if (quotas.length > 0 || autoFetchedHostRef.current === hostId) return;
-    autoFetchedHostRef.current = hostId;
-    void handleRefresh();
-  }, [handleRefresh, hostId, quotas.length]);
 
   const forecastByKey = useMemo(() => {
     const map = new Map<string, QuotaDepletionForecast>();
@@ -291,12 +334,24 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
     (selectedProviderCapability !== null && !selectedProviderCapability.supported);
 
   const insightsEmptyOrLoading = insightsError ? (
-    <div className="text-ink-muted px-4 py-6 text-center text-[13px]">{insightsError}</div>
+    <div className="text-ink-muted flex flex-col items-center gap-2 px-4 py-6 text-center text-[13px]">
+      <span>{insightsError}</span>
+      <Button type="button" variant="outline" size="xs" onClick={() => void reloadInsights()}>
+        {t("common.retry")}
+      </Button>
+    </div>
   ) : loadingInsights && !insights ? (
     <div className="text-ink-muted flex items-center justify-center gap-2 px-4 py-6 text-[13px]">
       <OrbitSpinner size={14} /><span>{t("common.loading")}</span>
     </div>
   ) : null;
+
+  const { active: activeQuotas, errors: errorQuotas } = useMemo(
+    () => partitionAndSortQuotas(quotas),
+    [quotas],
+  );
+  const hasQuotaContent = activeQuotas.length > 0 || errorQuotas.length > 0;
+  const showQuotasSection = hasQuotaContent || (probingQuotas && quotas.length === 0);
 
   return (
     <div className="@container flex min-w-0 flex-col gap-6">
@@ -304,101 +359,232 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
         title={t("settings.navUsage")}
         description={t("palette.settingsUsageSub")}
         action={
-          <div className="flex items-center gap-2">
-            <Segmented<RangeDaysKey> size="sm" ariaLabel={t("usage.dailyUsage")} value={String(rangeDays) as RangeDaysKey} options={rangeOptions} onValueChange={(next) => setRangeDays(next === "30" ? 30 : 7)} />
-            <IconButton size="md" tooltip={t("usage.refresh")} disabled={refreshing} onClick={() => void handleRefresh()} className="border-border-subtle border">
-              <RefreshCw className={cn("size-[14px]", refreshing && "animate-spin")} />
-            </IconButton>
-          </div>
+          <Segmented<RangeDaysKey> size="sm" ariaLabel={t("usage.dailyUsage")} value={String(rangeDays) as RangeDaysKey} options={rangeOptions} onValueChange={(next) => setRangeDays(next === "30" ? 30 : 7)} />
         }
       />
 
-      <SettingGroup settingId="usage.quotas" title={t("usage.quotas")}>
-        {quotas.length === 0 ? (
-          <SettingCard>
-            <div className="text-ink-muted flex flex-col items-center gap-2 px-4 py-8 text-center text-[13px]">
-              {refreshing ? (
-                <span className="inline-flex items-center gap-2"><OrbitSpinner size={14} /><span>{t("usage.probing")}</span></span>
-              ) : (
-                <>
-                  <span>{t("usage.noQuotas")}</span>
-                  <Button type="button" variant="outline" size="xs" onClick={() => void handleRefresh()} className="gap-2">
-                    <RefreshCw className="size-[12px]" /><span>{t("usage.check")}</span>
-                  </Button>
-                </>
-              )}
-            </div>
-          </SettingCard>
-        ) : (
-          <div className={cn("grid grid-cols-1 gap-3", quotas.length > 1 && "@2xl:grid-cols-2")}>
-            {quotas.map((q) => (
-              <SettingCard key={`${q.provider}::${q.account_slot_id ?? "default"}`} className="divide-y-0">
-                <div className="flex flex-col gap-3 p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <ProviderIcon provider={q.provider} className="size-[15px] shrink-0" />
-                      <span className="text-ink-primary shrink-0 text-[13px] font-semibold">{formatProviderLabel(q.provider)}</span>
-                      {q.account_slot_id && <Badge variant="outline" className="font-mono text-[10px]">{q.account_slot_id}</Badge>}
-                      {q.account_label && <span title={q.account_label} className="text-ink-faint min-w-0 truncate text-[11px]">{q.account_label}</span>}
+      {showQuotasSection && (
+        <SettingGroup settingId="usage.quotas" title={t("usage.quotas")}>
+          {!hasQuotaContent ? (
+            <SettingCard className="divide-y-0">
+              <div className="text-ink-muted flex items-center justify-center gap-2 px-4 py-6 text-[13px]">
+                <OrbitSpinner size={14} />
+                <span>{t("usage.probing")}</span>
+              </div>
+            </SettingCard>
+          ) : (
+            <SettingCard>
+              {activeQuotas.map((q) => {
+                const windowGroups = groupQuotaWindows(q.provider, q.windows);
+                return (
+                  <div
+                    key={`${q.provider}::${q.account_slot_id ?? "default"}`}
+                    className="flex flex-col gap-4 p-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <ProviderIcon provider={q.provider} className="size-[15px] shrink-0" />
+                        <span className="text-ink-primary shrink-0 text-[13px] font-semibold">
+                          {formatProviderLabel(q.provider)}
+                        </span>
+                        {q.account_slot_id && (
+                          <Badge variant="outline" className="font-mono text-[10px]">
+                            {q.account_slot_id}
+                          </Badge>
+                        )}
+                        {q.account_label && (
+                          <span
+                            title={q.account_label}
+                            className="text-ink-faint min-w-0 truncate text-[11px] leading-[1.35]"
+                          >
+                            {q.account_label}
+                          </span>
+                        )}
+                      </div>
+                      {q.credits_remaining !== null && (
+                        <span className="text-ink-secondary shrink-0 font-mono text-[11px] font-medium leading-[1.35] tabular-nums">
+                          {t("usage.credits", { count: q.credits_remaining.toFixed(2) })}
+                        </span>
+                      )}
                     </div>
-                    {q.credits_remaining !== null && (
-                      <span className="text-ink-secondary shrink-0 font-mono text-[11px] font-medium tabular-nums">
-                        {t("usage.credits", { count: q.credits_remaining.toFixed(2) })}
-                      </span>
-                    )}
-                  </div>
-                  {q.error ? (
-                    <div className="selectable-text text-ink-muted text-[13px]">{q.error}</div>
-                  ) : (
-                    <div className="flex flex-col gap-3">
-                      {q.windows.map((w) => {
-                        const resetLabel = formatResetTime(w.resets_at);
-                        const forecast = forecastByKey.get(`${q.provider}::${q.account_slot_id ?? ""}::${w.label}`) ?? forecastByKey.get(`${q.provider}::::${w.label}`) ?? null;
-                        const depletionLabel = forecast?.estimated_depletion_secs != null && forecast.burn_rate_pct_per_hour > 0.01
-                          ? t("usage.pace", { duration: formatDurationShort(forecast.estimated_depletion_secs) })
-                          : null;
-                        const isDanger = w.used_percent >= 90;
-                        const isWarning = !isDanger && w.used_percent >= 75;
-                        return (
-                          <div key={w.label} className="flex flex-col gap-1">
-                            <div className="flex items-center gap-3">
-                              <span title={w.label} className="text-ink-secondary w-[100px] shrink-0 truncate text-[13px]">{w.label}</span>
-                              <div className="min-w-0 flex-1">
-                                <Progress
-                                  value={Math.min(100, Math.max(0, w.used_percent))}
-                                  max={100}
-                                  aria-label={`${formatProviderLabel(q.provider)} ${w.label}`}
-                                  className="h-[4px]"
-                                  indicatorClassName={isDanger ? "bg-signal-danger" : isWarning ? "bg-signal-warning" : "bg-ink-secondary"}
-                                />
-                              </div>
-                              <span className={cn("w-[36px] shrink-0 text-right font-mono text-[13px] font-medium tabular-nums", isDanger ? "text-signal-danger" : isWarning ? "text-signal-warning" : "text-ink-primary")}>
-                                {Math.round(w.used_percent)}%
-                              </span>
-                            </div>
-                            {(resetLabel || depletionLabel) && (
-                              <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
-                                {resetLabel && <span className="text-ink-muted">{resetLabel}</span>}
-                                {resetLabel && depletionLabel && <span aria-hidden className="text-ink-faint">·</span>}
-                                {depletionLabel && (
-                                  <span className={cn("inline-flex items-center gap-1", forecast?.likely_to_exhaust_before_reset ? "text-signal-warning font-medium" : "text-ink-muted")}>
-                                    {forecast?.likely_to_exhaust_before_reset && <span className="bg-signal-warning size-[6px] shrink-0 rounded-full" />}
-                                    <span>{depletionLabel}</span>
-                                  </span>
-                                )}
+                    {windowGroups.length > 0 && (
+                      <div className="flex flex-col gap-4">
+                        {windowGroups.map((groupItem, groupIdx) => (
+                          <div
+                            key={groupItem.group ?? "__default__"}
+                            className={cn(
+                              "flex flex-col gap-2",
+                              groupIdx > 0 && "border-border-subtle/70 border-t pt-4",
+                            )}
+                          >
+                            {groupItem.group && (
+                              <div
+                                data-slot="quota-group-heading"
+                                className="text-ink-muted text-[11px] font-medium leading-[1.35]"
+                              >
+                                {groupItem.group}
                               </div>
                             )}
+                            <div className="flex flex-col gap-3">
+                              {groupItem.windows.map((parsed, windowIdx) => {
+                                const w = parsed.window;
+                                const displayLabel = formatQuotaWindowLabel(parsed, t);
+                                const isUnknown =
+                                  Boolean(w.unknown) || !Number.isFinite(w.used_percent);
+                                const resetLabel = formatResetTime(w.resets_at);
+                                const forecast =
+                                  forecastByKey.get(
+                                    `${q.provider}::${q.account_slot_id ?? ""}::${parsed.rawLabel}`,
+                                  ) ??
+                                  forecastByKey.get(`${q.provider}::::${parsed.rawLabel}`) ??
+                                  null;
+                                const depletionLabel =
+                                  !isUnknown &&
+                                  forecast?.estimated_depletion_secs != null &&
+                                  forecast.burn_rate_pct_per_hour > 0.01
+                                    ? t("usage.pace", {
+                                        duration: formatDurationShort(
+                                          forecast.estimated_depletion_secs,
+                                        ),
+                                      })
+                                    : null;
+                                const isDanger = !isUnknown && w.used_percent >= 90;
+                                const isWarning = !isUnknown && !isDanger && w.used_percent >= 75;
+                                const progressAriaLabel = groupItem.group
+                                  ? `${formatProviderLabel(q.provider)} ${groupItem.group} ${displayLabel}`
+                                  : `${formatProviderLabel(q.provider)} ${displayLabel}`;
+                                return (
+                                  <div
+                                    key={`${parsed.rawLabel}::${windowIdx}`}
+                                    data-slot="quota-window-row"
+                                    className="flex flex-col gap-1"
+                                  >
+                                    <div className="flex items-baseline justify-between gap-3">
+                                      <span
+                                        data-slot="quota-window-label"
+                                        className="text-ink-primary min-w-0 flex-1 break-words text-[13px] leading-[1.45]"
+                                      >
+                                        {displayLabel}
+                                      </span>
+                                      <span
+                                        data-slot="quota-window-value"
+                                        className={cn(
+                                          "shrink-0 text-right font-mono text-[13px] font-medium leading-[1.45] tabular-nums",
+                                          isUnknown
+                                            ? "text-ink-muted"
+                                            : isDanger
+                                              ? "text-signal-danger"
+                                              : isWarning
+                                                ? "text-signal-warning"
+                                                : "text-ink-primary",
+                                        )}
+                                      >
+                                        {isUnknown ? "—" : `${Math.round(w.used_percent)}%`}
+                                      </span>
+                                    </div>
+                                    <Progress
+                                      value={
+                                        isUnknown
+                                          ? 0
+                                          : Math.min(100, Math.max(0, w.used_percent))
+                                      }
+                                      max={100}
+                                      aria-label={progressAriaLabel}
+                                      className="h-[4px]"
+                                      indicatorClassName={
+                                        isDanger
+                                          ? "bg-signal-danger"
+                                          : isWarning
+                                            ? "bg-signal-warning"
+                                            : "bg-ink-secondary"
+                                      }
+                                    />
+                                    {(resetLabel || depletionLabel) && (
+                                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-[1.35] tabular-nums">
+                                        {resetLabel && (
+                                          <span className="text-ink-muted">{resetLabel}</span>
+                                        )}
+                                        {resetLabel && depletionLabel && (
+                                          <span aria-hidden className="text-ink-faint">
+                                            ·
+                                          </span>
+                                        )}
+                                        {depletionLabel && (
+                                          <span
+                                            className={cn(
+                                              "inline-flex items-center gap-1",
+                                              forecast?.likely_to_exhaust_before_reset
+                                                ? "text-signal-warning font-medium"
+                                                : "text-ink-muted",
+                                            )}
+                                          >
+                                            {forecast?.likely_to_exhaust_before_reset && (
+                                              <span className="bg-signal-warning size-[6px] shrink-0 rounded-full" />
+                                            )}
+                                            <span>{depletionLabel}</span>
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
-                        );
-                      })}
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {errorQuotas.map((q) => (
+                <div
+                  key={`err::${q.provider}::${q.account_slot_id ?? "default"}`}
+                  className="flex items-center justify-between gap-3 px-4 py-3"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <ProviderIcon provider={q.provider} className="size-[15px] shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="text-ink-primary shrink-0 text-[13px] font-medium">
+                          {formatProviderLabel(q.provider)}
+                        </span>
+                        {q.account_slot_id && (
+                          <Badge variant="outline" className="font-mono text-[10px]">
+                            {q.account_slot_id}
+                          </Badge>
+                        )}
+                        {q.account_label && (
+                          <span
+                            title={q.account_label}
+                            className="text-ink-faint min-w-0 truncate text-[11px]"
+                          >
+                            {q.account_label}
+                          </span>
+                        )}
+                      </div>
+                      <p
+                        title={q.error ?? undefined}
+                        className="text-signal-warning mt-0.5 break-words text-[11px] leading-[1.35]"
+                      >
+                        {formatQuotaErrorSummary(q, t)}
+                      </p>
                     </div>
-                  )}
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={forceRevalidateQuotas}
+                  >
+                    {t("common.retry")}
+                  </Button>
                 </div>
-              </SettingCard>
-            ))}
-          </div>
-        )}
-      </SettingGroup>
+              ))}
+            </SettingCard>
+          )}
+        </SettingGroup>
+      )}
 
       {slotsView && (
         <SettingGroup settingId="usage.accounts" title={t("usage.accountsTitle")}>
@@ -655,7 +841,7 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
             slotId={loginDialog.slotId}
             onCompleted={() => {
               void reloadSlots();
-              void handleRefresh();
+              forceRevalidateQuotas();
             }}
           />
         </SettingGroup>
@@ -733,6 +919,12 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
           )}
         </SettingCard>
       </SettingGroup>
+
+      {!showQuotasSection && (
+        <p data-setting-id="usage.quotas" className="text-ink-faint px-1 text-[11px] leading-[1.35]">
+          {t("usage.noQuotas")}
+        </p>
+      )}
     </div>
   );
 }

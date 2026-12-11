@@ -777,9 +777,21 @@ pub struct QuotaWindow {
     pub unknown: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaProbeStatus {
+    #[default]
+    Ready,
+    Unauthenticated,
+    UnsupportedAuth,
+    Error,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderQuotaSnapshot {
     pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<QuotaProbeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_slot_id: Option<String>,
     pub account_label: Option<String>,
@@ -787,6 +799,39 @@ pub struct ProviderQuotaSnapshot {
     pub credits_remaining: Option<f64>,
     pub error: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl ProviderQuotaSnapshot {
+    /// Resolve normalized probe status, falling back cleanly when receiving payloads from
+    /// older daemons or fixtures that omit `status`.
+    pub fn effective_status(&self) -> QuotaProbeStatus {
+        if let Some(status) = self.status {
+            return status;
+        }
+        if self.error.is_none() && (!self.windows.is_empty() || self.credits_remaining.is_some()) {
+            return QuotaProbeStatus::Ready;
+        }
+        if let Some(ref err) = self.error {
+            let lower = err.trim().to_ascii_lowercase();
+            if lower.contains("api key")
+                || lower.contains("no subscription")
+                || lower.contains("adc")
+            {
+                return QuotaProbeStatus::UnsupportedAuth;
+            }
+            if lower.contains("not found")
+                || lower.contains("not signed in")
+                || lower.contains("not logged in")
+                || lower.contains("unauthenticated")
+                || lower.contains("missing")
+                || lower.contains("no stored token")
+            {
+                return QuotaProbeStatus::Unauthenticated;
+            }
+            return QuotaProbeStatus::Error;
+        }
+        QuotaProbeStatus::Ready
+    }
 }
 
 /// Single persisted sub-operation inside a runtime control batch (`R38-03` / `R38-05`).

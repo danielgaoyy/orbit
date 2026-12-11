@@ -2802,6 +2802,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
         let make_snap =
             |provider: ProviderKind, used: f32, err: Option<&str>| ProviderQuotaSnapshot {
                 provider,
+                status: None,
                 account_slot_id: None,
                 account_label: Some("Pro".into()),
                 windows: if err.is_some() {
@@ -2827,6 +2828,20 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
         let live_agy = Arc::new(AtomicBool::new(false));
         let observed_skips = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
         let codex_pct = Arc::new(std::sync::Mutex::new(10.0f32));
+        let auth_fp = Arc::new(std::sync::Mutex::new(
+            orbit_providers::ProviderAuthFingerprints {
+                antigravity: Some("sha256:agy_acct_a".into()),
+                codex: Some("sha256:codex_acct_a".into()),
+                claude_code: None,
+            },
+        ));
+        let read_fp = |fp: &Arc<std::sync::Mutex<orbit_providers::ProviderAuthFingerprints>>| {
+            let fp = Arc::clone(fp);
+            move || {
+                let fp = Arc::clone(&fp);
+                async move { fp.lock().expect("fp").clone() }
+            }
+        };
 
         // 1. 8 concurrent callers coalesce into a single probe.
         let mut handles = Vec::new();
@@ -2838,6 +2853,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             let live = Arc::clone(&live_agy);
             let skips = Arc::clone(&observed_skips);
             let cp = Arc::clone(&codex_pct);
+            let fp = Arc::clone(&auth_fp);
             handles.push(tokio::spawn(async move {
                 get_or_probe_provider_quotas_with(
                     &c,
@@ -2846,6 +2862,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
                         let flag = live.load(Ordering::SeqCst);
                         async move { flag }
                     },
+                    read_fp(&fp),
                     || *clk.lock().expect("clock"),
                     |skip_agy| {
                         let calls = Arc::clone(&calls);
@@ -2888,6 +2905,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &cache,
             &lock,
             || async { false },
+            read_fp(&auth_fp),
             || *clock.lock().expect("clock"),
             |_| async { panic!("must hit 60s cache") },
         )
@@ -2901,6 +2919,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &cache,
             &lock,
             || async { false },
+            read_fp(&auth_fp),
             || *clock.lock().expect("clock"),
             |skip_agy| {
                 probe_calls.fetch_add(1, Ordering::SeqCst);
@@ -2919,6 +2938,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &cache,
             &lock,
             || async { false },
+            read_fp(&auth_fp),
             || *clock.lock().expect("clock"),
             |_| async { panic!("must hit 15s error backoff") },
         )
@@ -2933,6 +2953,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &cache,
             &lock,
             || async { false },
+            read_fp(&auth_fp),
             || *clock.lock().expect("clock"),
             |skip_agy| {
                 probe_calls.fetch_add(1, Ordering::SeqCst);
@@ -2957,6 +2978,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &cache,
             &lock,
             || async { true },
+            read_fp(&auth_fp),
             || *clock.lock().expect("clock"),
             |skip_agy| {
                 probe_calls.fetch_add(1, Ordering::SeqCst);
@@ -2984,6 +3006,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &cache,
             &lock,
             || async { true },
+            read_fp(&auth_fp),
             || *clock.lock().expect("clock"),
             |skip_agy| {
                 probe_calls.fetch_add(1, Ordering::SeqCst);
@@ -3008,6 +3031,129 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             *observed_skips.lock().expect("skips"),
             vec![false, false, false, true, false]
         );
+
+        // 5. External Antigravity account switch & logout bypass BOTH 60s cache AND 300s active-session protection.
+        *clock.lock().expect("clock") = t2 + Duration::from_secs(305);
+        auth_fp.lock().expect("fp").antigravity = Some("sha256:agy_acct_b".into());
+        let (switched_agy, fresh_switch) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { true },
+            read_fp(&auth_fp),
+            || *clock.lock().expect("clock"),
+            |skip_agy| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert!(
+                        !skip_agy,
+                        "account switch MUST bypass 300s active-session Antigravity guard"
+                    );
+                    vec![
+                        make_snap(ProviderKind::Antigravity, 88.0, None),
+                        make_snap(ProviderKind::Codex, 60.0, None),
+                    ]
+                }
+            },
+        )
+        .await;
+        assert!(fresh_switch);
+        assert_eq!(switched_agy[0].windows[0].used_percent, 88.0);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 6);
+
+        // Logout sets fingerprint to None -> bypasses 60s/300s cache immediately too.
+        *clock.lock().expect("clock") = t2 + Duration::from_secs(306);
+        auth_fp.lock().expect("fp").antigravity = None;
+        let (logged_out_snaps, fresh_logout) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { true },
+            read_fp(&auth_fp),
+            || *clock.lock().expect("clock"),
+            |skip_agy| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert!(!skip_agy, "logout MUST bypass active-session guard");
+                    vec![
+                        make_snap(ProviderKind::Antigravity, 0.0, Some("Not signed in")),
+                        make_snap(ProviderKind::Codex, 60.0, None),
+                    ]
+                }
+            },
+        )
+        .await;
+        assert!(fresh_logout);
+        assert_eq!(logged_out_snaps[0].error.as_deref(), Some("Not signed in"));
+
+        // 6. Codex account switch immediately bypasses 60s cache while unchanged remains cached.
+        *clock.lock().expect("clock") = t2 + Duration::from_secs(325);
+        auth_fp.lock().expect("fp").codex = Some("sha256:codex_acct_b".into());
+        let (switched_codex, fresh_codex) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { false },
+            read_fp(&auth_fp),
+            || *clock.lock().expect("clock"),
+            |_| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                async move { vec![make_snap(ProviderKind::Codex, 7.0, None)] }
+            },
+        )
+        .await;
+        assert!(fresh_codex);
+        assert_eq!(switched_codex[0].windows[0].used_percent, 7.0);
+
+        *clock.lock().expect("clock") = t2 + Duration::from_secs(330);
+        let (_, still_cached) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { false },
+            read_fp(&auth_fp),
+            || *clock.lock().expect("clock"),
+            |_| async { panic!("unchanged fingerprint must hit 60s cache") },
+        )
+        .await;
+        assert!(!still_cached);
+
+        // 7. Unauthenticated sibling CLI keeps 60s cache (does NOT trigger 15s error backoff).
+        let t_unauth = t2 + Duration::from_secs(400);
+        *clock.lock().expect("clock") = t_unauth;
+        let (unauth_snaps, fresh_unauth) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { false },
+            read_fp(&auth_fp),
+            || *clock.lock().expect("clock"),
+            |_| async {
+                vec![
+                    make_snap(ProviderKind::Codex, 7.0, None),
+                    ProviderQuotaSnapshot {
+                        provider: ProviderKind::ClaudeCode,
+                        status: Some(orbit_protocol::QuotaProbeStatus::Unauthenticated),
+                        account_slot_id: None,
+                        account_label: None,
+                        windows: Vec::new(),
+                        credits_remaining: None,
+                        error: Some("Claude OAuth credentials not found".into()),
+                        updated_at: chrono::Utc::now(),
+                    },
+                ]
+            },
+        )
+        .await;
+        assert!(fresh_unauth);
+        assert_eq!(unauth_snaps.len(), 2);
+
+        *clock.lock().expect("clock") = t_unauth + Duration::from_secs(30);
+        let (_, hit_60s_despite_unauth) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { false },
+            read_fp(&auth_fp),
+            || *clock.lock().expect("clock"),
+            |_| async { panic!("Unauthenticated sibling must preserve full 60s TTL") },
+        )
+        .await;
+        assert!(!hit_60s_despite_unauth);
     }
 
     #[tokio::test]

@@ -225,6 +225,11 @@ pub enum DaemonBroadcast {
     AccountSlotsUpdated,
     ConversationFailoverUpdated(orbit_protocol::ConversationFailoverState),
     AccountLoginSessionUpdated(orbit_protocol::AccountLoginSession),
+    QuotasUpdated {
+        origin_session_id: Option<Uuid>,
+        snapshots: Vec<orbit_protocol::ProviderQuotaSnapshot>,
+    },
+    ProviderModelsUpdated(Vec<orbit_protocol::ProviderModelCatalog>),
     /// Emitted authoritatively when a top-level foreground session genuinely settles
     /// (turn ended cleanly, not manually interrupted, no queued follow-up, and zero pending
     /// async subagents, finish subscriptions, background waits, timers, or active goals).

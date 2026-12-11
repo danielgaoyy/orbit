@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Copy, Pencil, Play, Plus, RefreshCw, Trash2, Webhook } from "lucide-react";
+import { Check, ChevronRight, Copy, Pencil, Play, Plus, Trash2, Webhook } from "lucide-react";
 import {
   formatProviderLabel,
   type EventTriggerDelivery,
@@ -38,6 +38,7 @@ import {
   type SimpleSessionMode,
 } from "@/components/automations/automation-primitives";
 import { useI18n } from "@/lib/i18n";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { cn, formatRelativeTime, splitCommaList } from "@/lib/utils";
 
@@ -222,7 +223,6 @@ export const EventTriggersSection = memo(function EventTriggersSection({
   const triggers = entry?.triggers ?? [];
   const recentDeliveries = entry?.recentDeliveries ?? [];
   const baseWebhookUrl = entry?.baseWebhookUrl || "http://127.0.0.1:6868";
-  const loading = entry?.status === "loading";
 
   const hostIdRef = useRef<string | null>(hostId);
   hostIdRef.current = hostId;
@@ -251,6 +251,14 @@ export const EventTriggersSection = memo(function EventTriggersSection({
     setSaving(false);
     if (hostId) void orbitActions.loadEventTriggers(hostId);
   }, [hostId]);
+
+  useAutoRevalidate({
+    scopeKey: hostId ?? "",
+    enabled: Boolean(hostId),
+    focusCooldownMs: 15_000,
+    shouldSkip: () => dialogOpen || Boolean(confirmDeleteId),
+    onRevalidate: () => orbitActions.loadEventTriggers(hostId!),
+  });
 
   const providerOptions = useMemo(
     () => buildProviderOptions(availableProviders, form.targetProvider),
@@ -484,15 +492,6 @@ export const EventTriggersSection = memo(function EventTriggersSection({
         emptyMessage="No external event triggers yet. Connect GitHub, Slack, Linear, or generic webhooks to dispatch agents automatically."
         actions={
           <div className="flex items-center gap-1.5">
-            {hostId && (
-              <RowIconAction
-                label="Refresh triggers"
-                disabled={loading}
-                onClick={() => void orbitActions.loadEventTriggers(hostId)}
-              >
-                <RefreshCw className={cn("size-3.5 stroke-[1.75]", loading && "animate-spin")} />
-              </RowIconAction>
-            )}
             <button
               type="button"
               disabled={!hostId}

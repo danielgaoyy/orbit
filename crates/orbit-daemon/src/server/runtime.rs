@@ -46,7 +46,9 @@ use crate::server::auth::{
     MeshTokenRevocationEvent, PairingSecretCache, load_or_create_pairing_secret,
     read_pairing_secret_strict, rotate_pairing_secret, spawn_pairing_secret_watcher,
 };
-use crate::server::catalog_cache::{load_fresh_model_catalog_cache, save_model_catalog_cache};
+use crate::server::catalog_cache::{
+    load_fresh_model_catalog_cache, remove_model_catalog_cache, save_model_catalog_cache,
+};
 use crate::server::relay::outbound_relay_loop;
 use crate::server::session::{SessionContext, SessionFrame, rpc_err};
 use crate::server::upgrade::{authorize_workspace_mutation_cwd, hostname_string};
@@ -280,6 +282,7 @@ pub(crate) struct CachedQuotaSnapshots {
     pub(crate) fetched_at: std::time::Instant,
     pub(crate) antigravity_fetched_at: Option<std::time::Instant>,
     pub(crate) has_error: bool,
+    pub(crate) auth_fingerprints: orbit_providers::ProviderAuthFingerprints,
 }
 
 // ==================== DAEMON RUNTIME ====================
@@ -298,6 +301,9 @@ pub struct DaemonRuntime {
     pub pairing_secret: String,
     pub(crate) pairing_secret_cache: PairingSecretCache,
     pairing_secret_watcher: AsyncMutex<Option<notify::RecommendedWatcher>>,
+    provider_auth_watcher: AsyncMutex<Option<notify::RecommendedWatcher>>,
+    provider_auth_watch_gen: Arc<std::sync::atomic::AtomicU64>,
+    last_observed_auth_fingerprints: Arc<RwLock<orbit_providers::ProviderAuthFingerprints>>,
     pub pairing_secret_rotated_tx: broadcast::Sender<()>,
     pub(crate) mesh_token_revoked_tx: broadcast::Sender<MeshTokenRevocationEvent>,
     pub(crate) mesh_token_revocation_gen: std::sync::atomic::AtomicU64,
@@ -330,6 +336,8 @@ pub struct DaemonRuntime {
     pub push: Arc<PushManager>,
     pub(crate) voice: voice::VoiceService,
     provider_catalogs: Arc<RwLock<Option<Vec<ProviderModelCatalog>>>>,
+    provider_catalogs_auth_fingerprints:
+        Arc<RwLock<Option<orbit_providers::ProviderAuthFingerprints>>>,
     quota_cache: Arc<RwLock<Option<CachedQuotaSnapshots>>>,
     pub mcp_probe_cache: Arc<RwLock<HashMap<String, orbit_protocol::McpProbeResult>>>,
     pub mcp_config_lock: Arc<AsyncMutex<()>>,
@@ -747,6 +755,11 @@ impl DaemonRuntime {
             .set_workspace_watcher(Arc::clone(&workspace_watcher))
             .await;
 
+        let initial_auth_fingerprints = tokio::task::spawn_blocking(
+            orbit_providers::resolve_default_provider_auth_fingerprints,
+        )
+        .await
+        .unwrap_or_default();
         let plugin_home = home_dir.to_owned();
         let plugins =
             tokio::task::spawn_blocking(move || plugins::PluginRuntime::open(&plugin_home))
@@ -765,6 +778,9 @@ impl DaemonRuntime {
             pairing_secret,
             pairing_secret_cache,
             pairing_secret_watcher: AsyncMutex::new(None),
+            provider_auth_watcher: AsyncMutex::new(None),
+            provider_auth_watch_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_observed_auth_fingerprints: Arc::new(RwLock::new(initial_auth_fingerprints)),
             pairing_secret_rotated_tx,
             mesh_token_revoked_tx,
             mesh_token_revocation_gen: std::sync::atomic::AtomicU64::new(0),
@@ -797,6 +813,7 @@ impl DaemonRuntime {
             push,
             voice: voice::VoiceService::new(home_dir),
             provider_catalogs,
+            provider_catalogs_auth_fingerprints: Arc::new(RwLock::new(None)),
             quota_cache: Arc::new(RwLock::new(None)),
             mcp_probe_cache: Arc::new(RwLock::new(HashMap::new())),
             mcp_config_lock: Arc::new(AsyncMutex::new(())),
@@ -819,6 +836,14 @@ impl DaemonRuntime {
             let mut slot = self.pairing_secret_watcher.lock().await;
             if slot.is_none() {
                 *slot = spawn_pairing_secret_watcher(Arc::clone(self));
+            }
+        }
+        // 0b. Watch host CLI credential files (`agy`/`codex`/`claude`) non-recursively so external
+        // SSH logins/logouts immediately invalidate stale quota caches and notify open clients.
+        {
+            let mut slot = self.provider_auth_watcher.lock().await;
+            if slot.is_none() {
+                *slot = spawn_provider_auth_watcher(Arc::clone(self));
             }
         }
 
@@ -940,11 +965,37 @@ impl DaemonRuntime {
         &self,
         force_refresh: bool,
     ) -> Vec<ProviderModelCatalog> {
-        if !force_refresh && let Some(cached) = self.provider_catalogs.read().await.clone() {
+        let current_fp = tokio::task::spawn_blocking(
+            orbit_providers::resolve_default_provider_auth_fingerprints,
+        )
+        .await
+        .unwrap_or_default();
+        if !force_refresh
+            && self
+                .provider_catalogs_auth_fingerprints
+                .read()
+                .await
+                .as_ref()
+                == Some(&current_fp)
+            && let Some(cached) = self.provider_catalogs.read().await.clone()
+        {
             return cached;
         }
         let _guard = self.catalog_refresh_lock.lock().await;
-        if !force_refresh && let Some(cached) = self.provider_catalogs.read().await.clone() {
+        let current_fp = tokio::task::spawn_blocking(
+            orbit_providers::resolve_default_provider_auth_fingerprints,
+        )
+        .await
+        .unwrap_or_default();
+        if !force_refresh
+            && self
+                .provider_catalogs_auth_fingerprints
+                .read()
+                .await
+                .as_ref()
+                == Some(&current_fp)
+            && let Some(cached) = self.provider_catalogs.read().await.clone()
+        {
             return cached;
         }
         if !force_refresh {
@@ -954,11 +1005,13 @@ impl DaemonRuntime {
                     .await
             {
                 *self.provider_catalogs.write().await = Some(disk_cached.clone());
+                *self.provider_catalogs_auth_fingerprints.write().await = Some(current_fp);
                 return disk_cached;
             }
         }
         let probed = probe_all_provider_models().await;
         *self.provider_catalogs.write().await = Some(probed.clone());
+        *self.provider_catalogs_auth_fingerprints.write().await = Some(current_fp);
         let home_for_save = self.home_dir.clone();
         let probed_for_save = probed.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -966,6 +1019,31 @@ impl DaemonRuntime {
         })
         .await;
         probed
+    }
+
+    pub(crate) async fn invalidate_account_caches_for_changed_providers(
+        &self,
+        changed: &[ProviderKind],
+    ) {
+        if changed.is_empty() {
+            return;
+        }
+        if changed.contains(&ProviderKind::ClaudeCode) {
+            orbit_providers::invalidate_claude_keychain_negative_cache();
+        }
+        *self.quota_cache.write().await = None;
+        *self.provider_catalogs.write().await = None;
+        *self.provider_catalogs_auth_fingerprints.write().await = None;
+        let store = Arc::clone(&self.store);
+        let home = self.home_dir.clone();
+        let changed_owned = changed.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            remove_model_catalog_cache(&home);
+            for prov in changed_owned {
+                let _ = store.clear_default_slot_quota_samples(prov.slug());
+            }
+        })
+        .await;
     }
 
     pub async fn get_or_probe_provider_quotas(&self) -> (Vec<ProviderQuotaSnapshot>, bool) {
@@ -982,6 +1060,13 @@ impl DaemonRuntime {
             || {
                 self.orchestrator
                     .has_live_provider_session(ProviderKind::Antigravity)
+            },
+            || async {
+                tokio::task::spawn_blocking(
+                    orbit_providers::resolve_default_provider_auth_fingerprints,
+                )
+                .await
+                .unwrap_or_default()
             },
             std::time::Instant::now,
             probe_provider_quotas_with_options,
@@ -1010,6 +1095,63 @@ impl DaemonRuntime {
                 .orchestrator
                 .broadcast_tx
                 .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
+        }
+        (snapshots, freshly_probed)
+    }
+
+    /// Reconcile host credential switches, refresh quotas (respecting singleflight + TTLs),
+    /// persist account-partitioned `quota_samples`, and broadcast updates to open clients.
+    pub async fn refresh_and_record_provider_quotas(
+        &self,
+        force_spares: bool,
+        origin_session_id: Option<Uuid>,
+    ) -> (Vec<ProviderQuotaSnapshot>, bool) {
+        let pre_fp = tokio::task::spawn_blocking(
+            orbit_providers::resolve_default_provider_auth_fingerprints,
+        )
+        .await
+        .unwrap_or_default();
+        let changed = {
+            let mut guard = self.last_observed_auth_fingerprints.write().await;
+            let diff = guard.changed_providers(&pre_fp);
+            if !diff.is_empty() {
+                *guard = pre_fp.clone();
+            }
+            diff
+        };
+        if !changed.is_empty() {
+            self.invalidate_account_caches_for_changed_providers(&changed)
+                .await;
+        }
+
+        let (snapshots, freshly_probed) =
+            self.refresh_provider_quotas_with_spares(force_spares).await;
+        if freshly_probed {
+            let effective_fp = self
+                .quota_cache
+                .read()
+                .await
+                .as_ref()
+                .map(|c| c.auth_fingerprints.clone())
+                .unwrap_or(pre_fp);
+            let slot_fps = self.account_slots.slot_auth_fingerprints().await;
+            let samples = crate::usage::quota_snapshots_to_samples_with_slot_fingerprints(
+                &snapshots,
+                &effective_fp,
+                &slot_fps,
+            );
+            if !samples.is_empty() {
+                let store = Arc::clone(&self.store);
+                let _ =
+                    tokio::task::spawn_blocking(move || store.record_quota_samples(&samples)).await;
+            }
+            let _ = self
+                .orchestrator
+                .broadcast_tx
+                .send(DaemonBroadcast::QuotasUpdated {
+                    origin_session_id,
+                    snapshots: snapshots.clone(),
+                });
         }
         (snapshots, freshly_probed)
     }
@@ -1260,7 +1402,110 @@ impl DaemonRuntime {
     }
 }
 
-pub(crate) fn is_quota_cache_fresh(entry: &CachedQuotaSnapshots, now: std::time::Instant) -> bool {
+fn spawn_provider_auth_watcher(runtime: Arc<DaemonRuntime>) -> Option<notify::RecommendedWatcher> {
+    use std::collections::HashSet;
+
+    use notify::{Event, EventKind, RecursiveMode, Watcher};
+
+    let targets = orbit_providers::default_provider_auth_watch_targets();
+    let watched_names: HashSet<&'static str> = targets.iter().map(|t| t.file_name).collect();
+    let watched_dirs: HashSet<PathBuf> = targets
+        .into_iter()
+        .map(|t| t.dir)
+        .filter(|d| d.is_dir())
+        .collect();
+    if watched_dirs.is_empty() {
+        return None;
+    }
+
+    let tokio_handle = tokio::runtime::Handle::current();
+    let rt_weak = Arc::downgrade(&runtime);
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        let Ok(ev) = res else {
+            return;
+        };
+        if matches!(ev.kind, EventKind::Access(_)) {
+            return;
+        }
+        let touches_cred = ev.paths.is_empty()
+            || ev.paths.iter().any(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| watched_names.contains(name))
+            });
+        if !touches_cred {
+            return;
+        }
+        let Some(rt) = rt_weak.upgrade() else {
+            return;
+        };
+        let seq = rt
+            .provider_auth_watch_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        tokio_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            if rt.provider_auth_watch_gen.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let current_fp = tokio::task::spawn_blocking(
+                orbit_providers::resolve_default_provider_auth_fingerprints,
+            )
+            .await
+            .unwrap_or_default();
+            let changed = {
+                let mut guard = rt.last_observed_auth_fingerprints.write().await;
+                let diff = guard.changed_providers(&current_fp);
+                if !diff.is_empty() {
+                    *guard = current_fp.clone();
+                }
+                diff
+            };
+            if changed.is_empty() {
+                return;
+            }
+            tracing::info!(
+                providers = ?changed.iter().map(|p| p.slug()).collect::<Vec<_>>(),
+                "Detected external provider credential change; invalidating quota & catalog caches"
+            );
+            rt.invalidate_account_caches_for_changed_providers(&changed)
+                .await;
+            if rt.orchestrator.broadcast_tx.receiver_count() > 0 {
+                let _ = rt.refresh_and_record_provider_quotas(true, None).await;
+                let catalogs = rt.get_or_probe_provider_catalogs(true).await;
+                let _ = rt
+                    .orchestrator
+                    .broadcast_tx
+                    .send(DaemonBroadcast::ProviderModelsUpdated(catalogs));
+            }
+        });
+    })
+    .ok()?;
+
+    let mut attached_any = false;
+    for dir in watched_dirs {
+        match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+            Ok(()) => attached_any = true,
+            Err(err) => {
+                tracing::debug!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "Failed to attach non-recursive watcher for provider credentials"
+                );
+            }
+        }
+    }
+    attached_any.then_some(watcher)
+}
+
+pub(crate) fn is_quota_cache_fresh(
+    entry: &CachedQuotaSnapshots,
+    now: std::time::Instant,
+    current_auth_fp: &orbit_providers::ProviderAuthFingerprints,
+) -> bool {
+    if &entry.auth_fingerprints != current_auth_fp {
+        return false;
+    }
     let ttl = if entry.has_error {
         QUOTA_ERROR_CACHE_TTL
     } else {
@@ -1269,27 +1514,32 @@ pub(crate) fn is_quota_cache_fresh(entry: &CachedQuotaSnapshots, now: std::time:
     now.saturating_duration_since(entry.fetched_at) < ttl
 }
 
-pub(crate) async fn get_or_probe_provider_quotas_with<F, Fut, L, LFut>(
+pub(crate) async fn get_or_probe_provider_quotas_with<F, Fut, L, LFut, A, AFut>(
     cache: &RwLock<Option<CachedQuotaSnapshots>>,
     refresh_lock: &AsyncMutex<()>,
     has_live_agy_fn: L,
+    auth_fp_fn: A,
     now: impl Fn() -> std::time::Instant,
     probe_fn: F,
 ) -> (Vec<ProviderQuotaSnapshot>, bool)
 where
     L: FnOnce() -> LFut,
     LFut: Future<Output = bool>,
+    A: Fn() -> AFut,
+    AFut: Future<Output = orbit_providers::ProviderAuthFingerprints>,
     F: FnOnce(bool) -> Fut,
     Fut: Future<Output = Vec<ProviderQuotaSnapshot>>,
 {
+    let initial_auth_fp = auth_fp_fn().await;
     if let Some(cached) = cache.read().await.as_ref()
-        && is_quota_cache_fresh(cached, now())
+        && is_quota_cache_fresh(cached, now(), &initial_auth_fp)
     {
         return (cached.snapshots.clone(), false);
     }
     let _guard = refresh_lock.lock().await;
+    let current_auth_fp = auth_fp_fn().await;
     if let Some(cached) = cache.read().await.as_ref()
-        && is_quota_cache_fresh(cached, now())
+        && is_quota_cache_fresh(cached, now(), &current_auth_fp)
     {
         return (cached.snapshots.clone(), false);
     }
@@ -1298,6 +1548,9 @@ where
     let live_agy = has_live_agy_fn().await;
     let preserved_agy = if live_agy {
         cache.read().await.as_ref().and_then(|cached| {
+            if cached.auth_fingerprints.antigravity != current_auth_fp.antigravity {
+                return None;
+            }
             let agy_fetched_at = cached.antigravity_fetched_at?;
             if current_now.saturating_duration_since(agy_fetched_at)
                 >= ANTIGRAVITY_ACTIVE_AGENT_QUOTA_TTL
@@ -1330,12 +1583,15 @@ where
     } else {
         None
     };
-    let has_error = snapshots.iter().any(|s| s.error.is_some());
+    let has_error = snapshots
+        .iter()
+        .any(|s| s.effective_status() == orbit_protocol::QuotaProbeStatus::Error);
     *cache.write().await = Some(CachedQuotaSnapshots {
         snapshots: snapshots.clone(),
         fetched_at: finish_now,
         antigravity_fetched_at,
         has_error,
+        auth_fingerprints: current_auth_fp,
     });
     (snapshots, true)
 }

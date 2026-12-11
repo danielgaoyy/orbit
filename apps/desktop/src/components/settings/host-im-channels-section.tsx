@@ -40,6 +40,7 @@ import {
   type UpsertImChannelRequest,
 } from "@/lib/orbit-ipc";
 import { cn } from "@/lib/utils";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const EMPTY_CHANNELS: readonly ImChannelRecord[] = [];
@@ -644,7 +645,6 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({ hostI
   const saving = Boolean(imState?.saving);
   const error = imState?.error ?? null;
 
-  const [refreshing, setRefreshing] = useState(false);
   const [drawerInitial, setDrawerInitial] = useState<ChannelFormState | null>(null);
   const [formServerError, setFormServerError] = useState<string | null>(null);
   const { copiedKey: copiedId, copy: copyFeedback } = useCopyFeedback<string>(1800);
@@ -660,11 +660,14 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({ hostI
     [channels],
   );
 
-  useEffect(() => {
-    if (!hostId || !isOnline || !hasTransitioningChannel || saving || drawerInitial || confirmDeleteId) return;
-    const timer = window.setInterval(() => void orbitActions.loadImChannels(hostId), 3_000);
-    return () => window.clearInterval(timer);
-  }, [hostId, isOnline, hasTransitioningChannel, saving, drawerInitial, confirmDeleteId]);
+  useAutoRevalidate({
+    scopeKey: hostId,
+    enabled: Boolean(hostId && isOnline),
+    focusCooldownMs: 15_000,
+    pollIntervalMs: hasTransitioningChannel ? 3_000 : 0,
+    shouldSkip: () => saving || Boolean(drawerInitial) || Boolean(confirmDeleteId),
+    onRevalidate: () => orbitActions.loadImChannels(hostId),
+  });
 
   const workspaceOptions = useMemo(() => {
     const dirs = new Set<string>();
@@ -743,14 +746,6 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({ hostI
         action={
           <HostResourceActions
             online={isOnline}
-            loading={refreshing || loading}
-            refreshLabel={t("im.refreshChannels")}
-            refreshStyle="outline-icon"
-            onRefresh={async () => {
-              if (!isOnline) return;
-              setRefreshing(true);
-              try { await orbitActions.loadImChannels(hostId); } finally { setRefreshing(false); }
-            }}
             addLabel={t("im.addChannel")}
             addSettingId="im.addChannel"
             addVariant="default"
@@ -765,7 +760,11 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({ hostI
         </div>
       )}
 
-      <SettingErrorBanner message={!drawerInitial ? error : null} className="rounded-xl px-4 py-3" />
+      <SettingErrorBanner
+        message={!drawerInitial ? error : null}
+        onRetry={isOnline ? () => void orbitActions.loadImChannels(hostId) : undefined}
+        className="rounded-xl px-4 py-3"
+      />
 
       <div data-setting-id="im.configuredChannels" className="flex flex-col gap-3">
         <SettingGroupLabel>

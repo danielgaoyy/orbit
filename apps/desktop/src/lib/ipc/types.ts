@@ -1407,8 +1407,11 @@ export interface QuotaWindow {
   unknown?: boolean;
 }
 
+export type QuotaProbeStatus = "ready" | "unauthenticated" | "unsupported_auth" | "error";
+
 export interface ProviderQuotaSnapshot {
   provider: ProviderKind;
+  status?: QuotaProbeStatus | null;
   account_slot_id?: string | null;
   account_label: string | null;
   windows: QuotaWindow[];

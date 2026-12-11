@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -33,6 +33,7 @@ import {
 } from "@/components/ui/dialog-tabs";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
 import { type LocalMachineInfo, type ProviderReadinessInfo, orbitIpc } from "@/lib/orbit-ipc";
 import { isLocalHostCard } from "@/lib/projects";
@@ -76,6 +77,8 @@ function OnboardingGuideBody() {
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [copiedCmdKey, setCopiedCmdKey] = useState<string | null>(null);
+  const providersRef = useRef(providers);
+  providersRef.current = providers;
 
   // Step 3: Optional expandable mobile pairing QR
   const [showMobileQr, setShowMobileQr] = useState(false);
@@ -104,22 +107,37 @@ function OnboardingGuideBody() {
     );
   }, [orderedHosts, selectedHostId]);
 
-  const runProbe = useCallback(async () => {
-    setProbing(true);
-    setProbeError(null);
+  const runProbe = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      setProbing(true);
+      setProbeError(null);
+    }
     try {
       const items = await orbitIpc.probeLocalProviderReadiness();
-      setProviders(items);
+      setProviders((prev) =>
+        JSON.stringify(prev) === JSON.stringify(items) ? prev : items,
+      );
+      setProbeError(null);
     } catch (err) {
-      setProbeError(err instanceof Error ? err.message : String(err));
+      if (!silent || providersRef.current.length === 0) {
+        setProbeError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setProbing(false);
+      if (!silent) setProbing(false);
     }
   }, []);
 
   useEffect(() => {
     void runProbe();
   }, [runProbe]);
+
+  useAutoRevalidate({
+    scopeKey: `onboarding-cli-${step}`,
+    enabled: step === 1,
+    focusCooldownMs: 3_000,
+    onRevalidate: () => runProbe({ silent: true }),
+  });
 
   useEffect(() => {
     let active = true;
@@ -428,26 +446,13 @@ function OnboardingGuideBody() {
 
         {step === 1 && (
           <div className="space-y-3.5">
-            <div className="flex items-start justify-between gap-3">
-              <div className="space-y-1">
-                <h3 className="text-foreground text-[14px] font-semibold">
-                  {t("onboarding.step2Title")}
-                </h3>
-                <p className="text-muted-foreground text-[12.5px] leading-relaxed">
-                  {t("onboarding.step2Desc")}
-                </p>
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={probing}
-                onClick={() => void runProbe()}
-                className="h-[28px] shrink-0 gap-1.5 rounded-lg"
-              >
-                <RefreshCw className={cn("size-[12.5px]", probing && "animate-spin")} />
-                <span>{t("common.refresh")}</span>
-              </Button>
+            <div className="space-y-1">
+              <h3 className="text-foreground text-[14px] font-semibold">
+                {t("onboarding.step2Title")}
+              </h3>
+              <p className="text-muted-foreground text-[12.5px] leading-relaxed">
+                {t("onboarding.step2Desc")}
+              </p>
             </div>
 
             {providers.length > 0 && !probeError && (

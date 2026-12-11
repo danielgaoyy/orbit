@@ -1,12 +1,14 @@
 import { type ReactNode, useEffect, useState } from "react";
-import { Loader2, RefreshCw, RotateCw } from "lucide-react";
+import { Loader2, RotateCw } from "lucide-react";
 import {
   SettingCard,
   SettingGroupLabel,
   SettingResourceRow,
   useHostIsOnline,
 } from "./settings-primitives";
+import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import type { LspServerState } from "@/lib/orbit-ipc";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
@@ -35,27 +37,24 @@ export function HostLspSection({
     effectiveCwd ? s.lspServersByWorkspace[`${hostId}::${effectiveCwd}`] : null,
   );
   const [restarting, setRestarting] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const loading =
     online &&
     Boolean(effectiveCwd) &&
     (!entry || entry.status === "idle" || entry.status === "loading");
-  const isRefreshing = refreshing || loading;
+  const hasStartingServer = Boolean(entry?.servers.some((s) => s.state === "starting"));
 
   useEffect(() => {
     if (online && effectiveCwd)
       void orbitActions.loadLspServers(hostId, effectiveCwd);
   }, [online, hostId, effectiveCwd]);
 
-  const handleRefresh = async () => {
-    if (!online || !effectiveCwd) return;
-    setRefreshing(true);
-    try {
-      await orbitActions.loadLspServers(hostId, effectiveCwd);
-    } finally {
-      setRefreshing(false);
-    }
-  };
+  useAutoRevalidate({
+    scopeKey: `${hostId}::${effectiveCwd ?? ""}`,
+    enabled: Boolean(online && effectiveCwd),
+    focusCooldownMs: 15_000,
+    pollIntervalMs: hasStartingServer ? 3_000 : 0,
+    onRevalidate: () => orbitActions.loadLspServers(hostId, effectiveCwd!),
+  });
 
   const restart = async (id: string) => {
     if (!effectiveCwd || restarting) return;
@@ -74,29 +73,25 @@ export function HostLspSection({
   return (
     <section data-setting-id="settings.subTabLsp" className="space-y-3">
       <SettingGroupLabel
-        action={
-          online &&
-          effectiveCwd && (
-            <div className="flex items-center gap-2">
-              {workspacePicker}
-              <IconButton
-                tooltip={t("common.refresh")}
-                disabled={isRefreshing}
-                onClick={() => void handleRefresh()}
-              >
-                <RefreshCw className={isRefreshing ? "animate-spin" : undefined} />
-              </IconButton>
-            </div>
-          )
-        }
+        action={online && effectiveCwd ? workspacePicker : undefined}
       >
         {t("devTools.lsp")}
       </SettingGroupLabel>
       <SettingCard>
         {online && effectiveCwd && entry?.status === "error" && (
-          <p role="alert" className="text-signal-danger px-4 py-3 text-[13px]">
-            {entry.error}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+            <p role="alert" className="text-signal-danger min-w-0 flex-1 break-words text-[13px]">
+              {entry.error}
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => void orbitActions.loadLspServers(hostId, effectiveCwd)}
+            >
+              {t("common.retry")}
+            </Button>
+          </div>
         )}
         {online && effectiveCwd && Boolean(entry?.servers.length) ? (
           entry?.servers.map((server) => (

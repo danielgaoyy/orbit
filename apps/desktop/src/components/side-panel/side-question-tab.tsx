@@ -10,7 +10,6 @@ import {
   Globe,
   Paperclip,
   Plus,
-  RefreshCw,
   Search,
   ShieldAlert,
   Sparkles,
@@ -506,6 +505,32 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
     });
   }, [hostId, scope, tabAgentId, cwd]);
 
+  const lastAutoSyncedSeqRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      entries.length !== 0 ||
+      behindEvents <= 0 ||
+      isStreaming ||
+      !hostId ||
+      !hostCard?.supports_rich_side_sessions
+    ) {
+      return;
+    }
+    const marker = `${scope}:${parentLatestSeq}`;
+    if (lastAutoSyncedSeqRef.current === marker) return;
+    lastAutoSyncedSeqRef.current = marker;
+    handleRefreshSnapshot();
+  }, [
+    entries.length,
+    behindEvents,
+    isStreaming,
+    hostId,
+    hostCard?.supports_rich_side_sessions,
+    scope,
+    parentLatestSeq,
+    handleRefreshSnapshot,
+  ]);
+
   const handleClear = useCallback(() => {
     if (!hostId) {
       orbitActions.clearSideQuestions(scope);
@@ -615,7 +640,7 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
             {effectiveModelLabel}
           </span>
 
-          {behindEvents > 0 ? (
+          {entries.length > 0 && behindEvents > 0 ? (
             <SimpleTooltip label={syncTooltip} side="bottom">
               <button
                 type="button"
@@ -693,16 +718,6 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
-          )}
-
-          {hostId && hostCard?.supports_rich_side_sessions && (
-            <IconButton
-              size="xs"
-              tooltip={t("sideQuestion.refreshSnapshotTooltip")}
-              onClick={handleRefreshSnapshot}
-            >
-              <RefreshCw className="size-[12.5px]" />
-            </IconButton>
           )}
 
           {entries.length > 0 && (

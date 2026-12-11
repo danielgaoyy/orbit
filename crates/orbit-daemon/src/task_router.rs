@@ -1765,6 +1765,7 @@ mod tests {
         });
         let exhausted_codex_quota = vec![ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            status: None,
             account_slot_id: None,
             account_label: None,
             windows: vec![QuotaWindow {
@@ -1956,6 +1957,7 @@ mod tests {
 
         let exhausted_claude = vec![ProviderQuotaSnapshot {
             provider: ProviderKind::ClaudeCode,
+            status: None,
             account_slot_id: None,
             account_label: None,
             windows: vec![QuotaWindow {
@@ -2531,6 +2533,7 @@ mod tests {
         // Exhausted tier override degrades cleanly without leaking `gemini-4-neon` onto fallback provider.
         let exhausted_agy = vec![ProviderQuotaSnapshot {
             provider: ProviderKind::Antigravity,
+            status: None,
             account_slot_id: None,
             account_label: None,
             windows: vec![QuotaWindow {
@@ -2556,6 +2559,7 @@ mod tests {
         // Regression: per-role `preferred_models` must NOT leak across providers when pinned provider is exhausted!
         let exhausted_claude = vec![ProviderQuotaSnapshot {
             provider: ProviderKind::ClaudeCode,
+            status: None,
             account_slot_id: None,
             account_label: None,
             windows: vec![QuotaWindow {

@@ -8,7 +8,6 @@ import {
   GitPullRequest,
   MessageSquareText,
   MinusCircle,
-  RefreshCw,
   Wrench,
   XCircle,
 } from "lucide-react";
@@ -25,8 +24,6 @@ import { orbitActions } from "@/state/orbit-store";
 
 interface GitPrStatusBarProps {
   prStatus: GitPrStatus | null;
-  isLoading: boolean;
-  onRefresh: () => void;
   onOpenFile?: (path: string, focusLine?: number | null) => void;
 }
 
@@ -45,8 +42,6 @@ function CheckStateIcon({ state }: { state: GitCiCheckState }) {
 
 export const GitPrStatusBar = memo(function GitPrStatusBar({
   prStatus,
-  isLoading,
-  onRefresh,
   onOpenFile,
 }: GitPrStatusBarProps) {
   const { t } = useI18n();
@@ -178,15 +173,6 @@ export const GitPrStatusBar = memo(function GitPrStatusBar({
               <span className="tabular-nums font-mono">{unresolvedComments.length}</span>
             </button>
           )}
-
-          <button
-            type="button"
-            title={t("review.refreshPrStatusTitle")}
-            onClick={onRefresh}
-            className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-[22px] cursor-pointer items-center justify-center rounded-md transition-colors"
-          >
-            <RefreshCw className={cn("size-[11.5px]", isLoading && "animate-spin")} />
-          </button>
         </div>
       </div>
 

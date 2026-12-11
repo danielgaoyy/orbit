@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
-    ProviderKind, ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot, QuotaWindow,
-    ReasoningEffort, ThinkingOptionSpec,
+    ProviderKind, ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot, QuotaProbeStatus,
+    QuotaWindow, ReasoningEffort, ThinkingOptionSpec,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -66,6 +66,8 @@ pub fn resolve_agy_data_dir() -> PathBuf {
 #[derive(Deserialize)]
 pub(super) struct AgyUsageEnvelope {
     pub(super) status: Option<String>,
+    pub(super) error: Option<String>,
+    pub(super) response: Option<String>,
     pub(super) command: Option<AgyUsageCmd>,
 }
 
@@ -76,6 +78,8 @@ pub(super) struct AgyUsageCmd {
 
 #[derive(Deserialize)]
 pub(super) struct AgyUsageData {
+    pub(super) email: Option<String>,
+    pub(super) account: Option<String>,
     pub(super) tier: Option<String>,
     pub(super) plan: Option<String>,
     pub(super) remaining_credits: Option<f64>,
@@ -310,12 +314,14 @@ pub(super) async fn probe_antigravity_quota_with_config(
     usage_timeout: Duration,
     credits_timeout: Duration,
     lock_wait_timeout: Duration,
+    agy_data_dir: Option<&Path>,
 ) -> ProviderQuotaSnapshot {
     let _probe_guard = match acquire_agy_probe_guard(mutex, lock_path, lock_wait_timeout).await {
         Ok(guard) => guard,
         Err(err) => {
             return ProviderQuotaSnapshot {
                 provider: ProviderKind::Antigravity,
+                status: Some(QuotaProbeStatus::Error),
                 account_slot_id: None,
                 account_label: None,
                 windows: Vec::new(),
@@ -335,42 +341,102 @@ pub(super) async fn probe_antigravity_quota_with_config(
     match run_agy_print_json_cmd(executable, "/usage", usage_timeout).await {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Ok(env) = serde_json::from_str::<AgyUsageEnvelope>(&stdout)
-                && env.status.as_deref() == Some("SUCCESS")
-                && let Some(data) = env.command.and_then(|c| c.data)
-            {
-                usage_succeeded = true;
-                account_label = data.tier.or(data.plan);
-                credits_remaining = data.remaining_credits.filter(|c| *c > 0.0);
-                for grp in data.groups.unwrap_or_default() {
-                    for b in grp.buckets.unwrap_or_default() {
-                        let (used_pct, unknown) = match b.remaining_fraction {
-                            Some(raw) if raw.is_finite() => {
-                                let rem = raw.clamp(0.0, 1.0);
-                                (((1.0 - rem) * 1000.0).round() / 10.0, false)
-                            }
-                            _ => (0.0, true),
+            match serde_json::from_str::<AgyUsageEnvelope>(&stdout) {
+                Ok(env) if env.status.as_deref() == Some("SUCCESS") => {
+                    if let Some(data) = env.command.and_then(|c| c.data) {
+                        usage_succeeded = true;
+                        let email = data
+                            .email
+                            .or(data.account)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                agy_data_dir.and_then(
+                                    crate::auth_fingerprint::read_antigravity_oauth_email_in_dir,
+                                )
+                            });
+                        let tier = data
+                            .tier
+                            .or(data.plan)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        account_label = match (email, tier) {
+                            (Some(e), Some(t)) => Some(format!("{e} ({t})")),
+                            (Some(e), None) => Some(e),
+                            (None, Some(t)) => Some(t),
+                            (None, None) => None,
                         };
-                        let resets_at = b
-                            .reset_time
-                            .as_deref()
-                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                            .map(|d| d.with_timezone(&Utc));
-                        windows.push(QuotaWindow {
-                            label: format!("{} · {}", grp.name, b.name),
-                            used_percent: used_pct,
-                            resets_at,
-                            unknown,
-                        });
+                        credits_remaining = data.remaining_credits.filter(|c| *c > 0.0);
+                        for grp in data.groups.unwrap_or_default() {
+                            for b in grp.buckets.unwrap_or_default() {
+                                let (used_pct, unknown) = match b.remaining_fraction {
+                                    Some(raw) if raw.is_finite() => {
+                                        let rem = raw.clamp(0.0, 1.0);
+                                        (((1.0 - rem) * 1000.0).round() / 10.0, false)
+                                    }
+                                    _ => (0.0, true),
+                                };
+                                let resets_at = b
+                                    .reset_time
+                                    .as_deref()
+                                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|d| d.with_timezone(&Utc));
+                                windows.push(QuotaWindow {
+                                    label: format!("{} · {}", grp.name, b.name),
+                                    used_percent: used_pct,
+                                    resets_at,
+                                    unknown,
+                                });
+                            }
+                        }
+                    } else {
+                        let detail = env
+                            .error
+                            .or(env.response)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        error = Some(detail.unwrap_or_else(|| {
+                            "agy /usage returned empty command data".to_string()
+                        }));
                     }
                 }
-            } else if !out.status.success() {
-                let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                error = Some(if stderr_msg.is_empty() {
-                    format!("agy /usage exited with {}", out.status)
-                } else {
-                    stderr_msg
-                });
+                Ok(env) => {
+                    let detail = env
+                        .error
+                        .or(env.response)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    error = Some(if let Some(d) = detail {
+                        d
+                    } else if !stderr_msg.is_empty() {
+                        stderr_msg
+                    } else {
+                        format!(
+                            "agy /usage returned status {}",
+                            env.status.as_deref().unwrap_or("unknown")
+                        )
+                    });
+                }
+                Err(_) if !out.status.success() => {
+                    let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    error = Some(if stderr_msg.is_empty() {
+                        format!("agy /usage exited with {}", out.status)
+                    } else {
+                        stderr_msg
+                    });
+                }
+                Err(_) => {
+                    let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout_trim = stdout.trim();
+                    error = Some(if !stderr_msg.is_empty() {
+                        stderr_msg
+                    } else if !stdout_trim.is_empty() {
+                        truncate_preview(stdout_trim, 240)
+                    } else {
+                        "agy /usage returned empty output".to_string()
+                    });
+                }
             }
         }
         Err(e) => error = Some(e.to_string()),
@@ -391,8 +457,11 @@ pub(super) async fn probe_antigravity_quota_with_config(
         credits_remaining = Some(c);
     }
 
+    let status = classify_antigravity_quota_status(usage_succeeded, error.as_deref());
+
     ProviderQuotaSnapshot {
         provider: ProviderKind::Antigravity,
+        status: Some(status),
         account_slot_id: None,
         account_label,
         windows,
@@ -402,7 +471,41 @@ pub(super) async fn probe_antigravity_quota_with_config(
     }
 }
 
+fn classify_antigravity_quota_status(
+    usage_succeeded: bool,
+    error: Option<&str>,
+) -> QuotaProbeStatus {
+    if usage_succeeded {
+        return QuotaProbeStatus::Ready;
+    }
+    let Some(err) = error else {
+        return QuotaProbeStatus::Error;
+    };
+    let lower = err.trim().to_ascii_lowercase();
+    if lower.contains("api key") || lower.contains("no subscription") || lower.contains("adc") {
+        QuotaProbeStatus::UnsupportedAuth
+    } else if lower.contains("not signed in")
+        || lower.contains("not logged in")
+        || lower.contains("unauthenticated")
+        || lower.contains("not found")
+        || lower.contains("missing")
+        || lower.contains("login required")
+        || lower.contains("please sign in")
+    {
+        QuotaProbeStatus::Unauthenticated
+    } else {
+        QuotaProbeStatus::Error
+    }
+}
+
 pub async fn probe_antigravity_quota(executable: &Path) -> ProviderQuotaSnapshot {
+    let uses_explicit_non_oauth = std::env::var("AGY_ADC_AUTH")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        || std::env::var("GEMINI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    let agy_data_dir = (!uses_explicit_non_oauth).then(resolve_agy_data_dir);
     probe_antigravity_quota_with_config(
         executable,
         agy_probe_mutex(),
@@ -410,6 +513,7 @@ pub async fn probe_antigravity_quota(executable: &Path) -> ProviderQuotaSnapshot
         AGY_USAGE_PROBE_TIMEOUT,
         AGY_CREDITS_PROBE_TIMEOUT,
         AGY_PROBE_LOCK_WAIT_TIMEOUT,
+        agy_data_dir.as_deref(),
     )
     .await
 }
@@ -428,6 +532,7 @@ pub async fn probe_antigravity_quota_in_dir(
     if !token_file.is_file() {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Antigravity,
+            status: Some(QuotaProbeStatus::Unauthenticated),
             account_slot_id: Some(slot_id.to_string()),
             account_label: None,
             windows: Vec::new(),
@@ -516,8 +621,11 @@ pub async fn probe_antigravity_quota_in_dir(
         credits_remaining = Some(c);
     }
 
+    let status = classify_antigravity_quota_status(usage_succeeded, error.as_deref());
+
     ProviderQuotaSnapshot {
         provider: ProviderKind::Antigravity,
+        status: Some(status),
         account_slot_id: Some(slot_id.to_string()),
         account_label,
         windows,

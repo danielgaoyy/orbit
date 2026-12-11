@@ -13,12 +13,11 @@ import {
   type SetStateAction,
 } from "react";
 import { Dialog } from "@base-ui/react/dialog";
-import { ChevronRight, Loader2, Plus, RefreshCw, X } from "lucide-react";
+import { ChevronRight, Loader2, Plus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
-import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Select, type SelectOption, type SelectProps } from "@/components/ui/select";
@@ -29,6 +28,7 @@ import { t } from "@/lib/i18n";
 import { isLocalHostCard } from "@/lib/projects";
 import type { HostCardView, HostConnectionState } from "@/lib/orbit-ipc";
 import { cn, errorMessage } from "@/lib/utils";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useOrbitSelector } from "@/state/orbit-store";
 
 export { HostStatusIndicator, errorMessage };
@@ -444,10 +444,6 @@ export function SettingSelectField<T extends string | number>({
 
 export const HostResourceActions = memo(function HostResourceActions({
   online = true,
-  loading = false,
-  onRefresh,
-  refreshLabel,
-  refreshStyle = "icon-button",
   addLabel,
   addSettingId,
   addVariant = "outline",
@@ -455,37 +451,15 @@ export const HostResourceActions = memo(function HostResourceActions({
   extra,
 }: {
   online?: boolean;
-  loading?: boolean;
-  onRefresh?: () => void;
-  refreshLabel?: string;
-  refreshStyle?: "icon-button" | "ghost-icon" | "outline-icon";
   addLabel?: ReactNode;
   addSettingId?: string;
   addVariant?: "default" | "outline";
   onAdd?: () => void;
   extra?: ReactNode;
 }) {
-  const label = refreshLabel ?? t("common.refresh");
+  if (!extra && !(addLabel && onAdd)) return null;
   return (
     <div className="flex items-center gap-2">
-      {onRefresh &&
-        (refreshStyle === "icon-button" ? (
-          <IconButton disabled={loading || !online} tooltip={label} onClick={onRefresh}>
-            <RefreshCw className={cn(loading && "animate-spin")} />
-          </IconButton>
-        ) : (
-          <Button
-            type="button"
-            variant={refreshStyle === "outline-icon" ? "outline" : "ghost"}
-            size="icon-sm"
-            aria-label={label}
-            title={label}
-            disabled={loading || !online}
-            onClick={onRefresh}
-          >
-            <RefreshCw className={cn(loading && "animate-spin")} />
-          </Button>
-        ))}
       {extra}
       {addLabel && onAdd && (
         <Button
@@ -511,6 +485,7 @@ export function HostSectionGuard({
   loading = false,
   loadingLabel,
   error,
+  onRetry,
   empty = false,
   emptyMessage,
   emptyContent,
@@ -524,6 +499,7 @@ export function HostSectionGuard({
   loading?: boolean;
   loadingLabel?: ReactNode;
   error?: string | null;
+  onRetry?: () => void;
   empty?: boolean;
   emptyMessage?: ReactNode;
   emptyContent?: ReactNode;
@@ -545,7 +521,7 @@ export function HostSectionGuard({
   if (loading) {
     return (
       <>
-        <SettingErrorBanner message={error} />
+        <SettingErrorBanner message={error} onRetry={onRetry} />
         <SettingStatusCard loading loadingLabel={loadingLabel} className={cardClassName} />
       </>
     );
@@ -553,7 +529,7 @@ export function HostSectionGuard({
   if (empty) {
     return (
       <>
-        <SettingErrorBanner message={error} />
+        <SettingErrorBanner message={error} onRetry={onRetry} />
         {emptyContent ?? (
           <SettingStatusCard
             settingId={settingId}
@@ -567,7 +543,7 @@ export function HostSectionGuard({
   }
   return (
     <>
-      <SettingErrorBanner message={error} />
+      <SettingErrorBanner message={error} onRetry={onRetry} />
       {children}
     </>
   );
@@ -894,6 +870,10 @@ export function useHostScopedResource<T>(opts: {
   initialData: T;
   resetOnScopeChange?: boolean;
   debounceMs?: number;
+  revalidateOnFocus?: boolean;
+  focusCooldownMs?: number;
+  pollIntervalMs?: number;
+  shouldSkip?: () => boolean;
   fetcher: () => Promise<T>;
   onSuccess?: (value: T) => void;
   onError?: (err: unknown, formatted: string) => void;
@@ -906,58 +886,116 @@ export function useHostScopedResource<T>(opts: {
   setError: Dispatch<SetStateAction<string | null>>;
   reload: (opts?: { silent?: boolean }) => Promise<T | undefined>;
 } {
-  const { scopeKey, enabled = true, initialData, resetOnScopeChange = true, debounceMs = 0 } = opts;
+  const {
+    scopeKey,
+    enabled = true,
+    initialData,
+    resetOnScopeChange = true,
+    debounceMs = 0,
+    revalidateOnFocus = true,
+    focusCooldownMs = 15_000,
+    pollIntervalMs = 0,
+    shouldSkip,
+  } = opts;
   const [data, setData] = useState<T>(initialData);
   const [loading, setLoading] = useState(() => enabled);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const seqRef = useRef(0);
+  const inFlightTokenRef = useRef<number | null>(null);
+  const hasLoadedRef = useRef(false);
   const prevScopeRef = useRef(scopeKey);
+  const markFreshRef = useRef<() => void>(() => {});
   const optsRef = useRef(opts);
   optsRef.current = opts;
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; seqRef.current += 1; };
+    return () => {
+      mountedRef.current = false;
+      seqRef.current += 1;
+      inFlightTokenRef.current = null;
+    };
   }, []);
 
   const reload = useCallback(async (runOpts?: { silent?: boolean }): Promise<T | undefined> => {
+    const isSilent = Boolean(runOpts?.silent);
+    if (isSilent && inFlightTokenRef.current !== null) return undefined;
+    markFreshRef.current();
     const reqScope = optsRef.current.scopeKey;
     const seq = ++seqRef.current;
-    if (!enabled) { setLoading(false); return undefined; }
-    const isCurrent = () => mountedRef.current && optsRef.current.scopeKey === reqScope && seqRef.current === seq;
-    if (!runOpts?.silent) setLoading(true);
-    setError(null);
+    if (!enabled) {
+      setLoading(false);
+      return undefined;
+    }
+    const isCurrent = () =>
+      mountedRef.current && optsRef.current.scopeKey === reqScope && seqRef.current === seq;
+    inFlightTokenRef.current = seq;
+    if (!isSilent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const result = await optsRef.current.fetcher();
-      if (isCurrent()) { setData(result); optsRef.current.onSuccess?.(result); }
+      if (isCurrent()) {
+        hasLoadedRef.current = true;
+        setData(result);
+        setError(null);
+        optsRef.current.onSuccess?.(result);
+      }
       return result;
     } catch (err) {
-      if (isCurrent()) {
+      if (isCurrent() && !(isSilent && hasLoadedRef.current)) {
         const msg = (optsRef.current.formatError ?? errorMessage)(err);
         setError(msg);
         optsRef.current.onError?.(err, msg);
       }
       return undefined;
     } finally {
-      if (isCurrent()) setLoading(false);
+      if (inFlightTokenRef.current === seq) {
+        inFlightTokenRef.current = null;
+      }
+      if (isCurrent() && !isSilent) {
+        setLoading(false);
+      }
     }
   }, [enabled]);
+
+  const { markFresh } = useAutoRevalidate({
+    scopeKey,
+    enabled,
+    revalidateOnFocus,
+    focusCooldownMs,
+    pollIntervalMs,
+    shouldSkip,
+    onRevalidate: () => reload({ silent: true }),
+  });
+  markFreshRef.current = markFresh;
 
   useEffect(() => {
     if (prevScopeRef.current !== scopeKey) {
       prevScopeRef.current = scopeKey;
       seqRef.current += 1;
+      inFlightTokenRef.current = null;
+      hasLoadedRef.current = false;
       setError(null);
       if (resetOnScopeChange) setData(optsRef.current.initialData);
     }
-    if (!enabled) { setLoading(false); return; }
+    if (!enabled) {
+      setLoading(false);
+      return;
+    }
     if (debounceMs > 0) {
       const timer = window.setTimeout(() => void reload(), debounceMs);
-      return () => { seqRef.current += 1; window.clearTimeout(timer); };
+      return () => {
+        seqRef.current += 1;
+        window.clearTimeout(timer);
+      };
     }
     void reload();
-    return () => { seqRef.current += 1; };
+    return () => {
+      seqRef.current += 1;
+    };
   }, [scopeKey, enabled, debounceMs, resetOnScopeChange, reload]);
 
   return { data, setData, loading, error, setError, reload };
@@ -966,24 +1004,33 @@ export function useHostScopedResource<T>(opts: {
 export const SettingErrorBanner = memo(function SettingErrorBanner({
   message,
   action,
+  onRetry,
   className,
 }: {
   message: string | null | undefined;
   action?: ReactNode;
+  onRetry?: () => void;
   className?: string;
 }) {
   if (!message) return null;
+  const effectiveAction =
+    action ??
+    (onRetry ? (
+      <Button type="button" variant="outline" size="xs" onClick={onRetry}>
+        {t("common.retry")}
+      </Button>
+    ) : undefined);
   return (
     <div
       role="alert"
       className={cn(
         "border-signal-danger-border bg-signal-danger-bg text-signal-danger rounded-lg border px-3 py-2 text-[13px]",
-        action && "flex flex-wrap items-center justify-between gap-2",
+        effectiveAction && "flex flex-wrap items-center justify-between gap-2",
         className,
       )}
     >
-      <span className={action ? "min-w-0 flex-1 break-words" : undefined}>{message}</span>
-      {action}
+      <span className={effectiveAction ? "min-w-0 flex-1 break-words" : undefined}>{message}</span>
+      {effectiveAction}
     </div>
   );
 });

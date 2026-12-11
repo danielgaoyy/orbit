@@ -38,6 +38,7 @@ import {
   mapAgentCardToItemStatus,
 } from "@/lib/agent-list-item";
 import { cn } from "@/lib/utils";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import {
   type AgentCardView,
   type HostCardView,
@@ -687,16 +688,34 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
     status === "awaiting_permission" && !hasManagedDecisions && !showParentFallbackDock;
   const showInlineContextBar = showApprovalFallbackBanner;
 
-  const handleFallbackApprovalAction = useCallback(() => {
-    if (isManaged && hostId && tab.childAgentId) {
-      void orbitActions.hydrateSubagentStage(hostId, tab.childAgentId).catch(() => undefined);
-      void orbitIpc.refreshPendingPermissions(hostId).catch(() => undefined);
-      return;
+  const hydrateApprovalFallback = useCallback(() => {
+    if (!isManaged || !hostId || !tab.childAgentId) return;
+    return Promise.all([
+      orbitActions.hydrateSubagentStage(hostId, tab.childAgentId).catch(() => undefined),
+      orbitIpc.refreshPendingPermissions(hostId).catch(() => undefined),
+    ]);
+  }, [isManaged, hostId, tab.childAgentId]);
+
+  useEffect(() => {
+    if (isManaged && showApprovalFallbackBanner && hostId && tab.childAgentId) {
+      void hydrateApprovalFallback();
     }
+  }, [isManaged, showApprovalFallbackBanner, hostId, tab.childAgentId, hydrateApprovalFallback]);
+
+  useAutoRevalidate({
+    scopeKey: `subagent-approval::${hostId ?? ""}::${tab.childAgentId ?? ""}`,
+    enabled: Boolean(isManaged && showApprovalFallbackBanner && hostId && tab.childAgentId),
+    focusCooldownMs: 2_500,
+    pollIntervalMs: 2_500,
+    maxPollTicks: 6,
+    onRevalidate: hydrateApprovalFallback,
+  });
+
+  const handleFallbackApprovalAction = useCallback(() => {
     if (parentHostId && parentAgentId) {
       orbitActions.selectAgent(parentHostId, parentAgentId);
     }
-  }, [isManaged, hostId, tab.childAgentId, parentHostId, parentAgentId]);
+  }, [parentHostId, parentAgentId]);
 
   const runtimeSummaryContent = (
     <>
@@ -1009,14 +1028,18 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
             />
           }
           actions={
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={handleFallbackApprovalAction}
-            >
-              {isManaged ? t("common.refresh") : t("approval.inspectSubagent")}
-            </Button>
+            isManaged ? (
+              <OrbitSpinner size={12} className="text-signal-warning shrink-0" />
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={handleFallbackApprovalAction}
+              >
+                {t("approval.inspectSubagent")}
+              </Button>
+            )
           }
         >
           <span className="font-medium">{t("overview.subagentApprovalRequired")}</span>

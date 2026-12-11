@@ -15,7 +15,6 @@ import {
   Pencil,
   Play,
   Plus,
-  RefreshCw,
   ShieldCheck,
   Square,
   Target,
@@ -41,6 +40,7 @@ import {
 } from "@/lib/orbit-ipc";
 import { isBareHomeDir, isLocalHostCard, normalizeProjectPath } from "@/lib/projects";
 import { computeGoalElapsedSecs, countGoalCriteria, formatGoalDuration } from "@/lib/goal-format";
+import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useLiveSecondClock } from "@/lib/live-clock";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -542,11 +542,12 @@ export function AutomationsView() {
   }, []);
 
   const loadRunsForSchedule = useCallback(
-    async (scheduleId: string, prevRuns?: ScheduleRunRecord[]) => {
+    async (scheduleId: string, prevRuns?: ScheduleRunRecord[], opts?: { silent?: boolean }) => {
       if (!selectedHostId) return;
       const token = ++runsPollTokenRef.current;
       const prevSig = prevRuns ? runsSignature(prevRuns) : "";
-      setLoadingRunsId(scheduleId);
+      const silent = Boolean(opts?.silent);
+      if (!silent) setLoadingRunsId(scheduleId);
       try {
         await orbitIpc.fetchScheduleRuns(selectedHostId, scheduleId, 20);
         let latest: ScheduleRunRecord[] = prevRuns ?? [];
@@ -555,14 +556,24 @@ export function AutomationsView() {
           if (runsPollTokenRef.current !== token) return;
           const fetched = await orbitIpc.getScheduleRuns(selectedHostId, scheduleId);
           latest = fetched;
-          setRunsBySchedule((prev) => ({ ...prev, [scheduleId]: fetched }));
+          setRunsBySchedule((prev) => {
+            const existing = prev[scheduleId];
+            if (existing && runsSignature(existing) === runsSignature(fetched)) return prev;
+            return { ...prev, [scheduleId]: fetched };
+          });
           if (fetched.length > 0 && (runsSignature(fetched) !== prevSig || prevSig === "")) break;
         }
         if (runsPollTokenRef.current === token) {
-          setRunsBySchedule((prev) => ({ ...prev, [scheduleId]: latest }));
+          setRunsBySchedule((prev) => {
+            const existing = prev[scheduleId];
+            if (existing && runsSignature(existing) === runsSignature(latest)) return prev;
+            return { ...prev, [scheduleId]: latest };
+          });
         }
       } finally {
-        if (runsPollTokenRef.current === token) setLoadingRunsId((cur) => (cur === scheduleId ? null : cur));
+        if (runsPollTokenRef.current === token && !silent) {
+          setLoadingRunsId((cur) => (cur === scheduleId ? null : cur));
+        }
       }
     },
     [selectedHostId],
@@ -574,11 +585,26 @@ export function AutomationsView() {
     return sched ? `${sched.run_count}:${sched.last_run_at ?? ""}` : null;
   }, [cronSchedules, expandedId]);
 
+  const hasRunningExpandedScheduleRun = Boolean(
+    expandedId && runsBySchedule[expandedId]?.some((r) => r.status === "running"),
+  );
+
   useEffect(() => {
     if (!expandedId || !expandedScheduleMeta) return;
     void loadRunsForSchedule(expandedId, runsBySchedule[expandedId]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [expandedId, expandedScheduleMeta]);
+
+  useAutoRevalidate({
+    scopeKey: `${selectedHostId ?? ""}::${expandedId ?? ""}`,
+    enabled: Boolean(selectedHostId && expandedId),
+    focusCooldownMs: 10_000,
+    pollIntervalMs: hasRunningExpandedScheduleRun ? 4_000 : 0,
+    onRevalidate: () => {
+      if (!expandedId) return;
+      return loadRunsForSchedule(expandedId, runsBySchedule[expandedId], { silent: true });
+    },
+  });
 
   const openCreateDialog = useCallback(
     (tpl?: AutomationTemplate) => {
@@ -937,7 +963,6 @@ export function AutomationsView() {
                     runs={runsBySchedule[sched.schedule_id]}
                     isConfirmingDelete={confirmDeleteId === sched.schedule_id}
                     onToggleExpand={() => setExpandedId((cur) => (cur === sched.schedule_id ? null : sched.schedule_id))}
-                    onRefreshRuns={() => void loadRunsForSchedule(sched.schedule_id, runsBySchedule[sched.schedule_id])}
                     onRunNow={() => {
                       if (!selectedHostId) return;
                       void orbitIpc.runScheduleOnce(selectedHostId, sched.schedule_id);
@@ -1572,7 +1597,6 @@ const ScheduleListRow = memo(function ScheduleListRow({
   runs,
   isConfirmingDelete,
   onToggleExpand,
-  onRefreshRuns,
   onRunNow,
   onTogglePause,
   onEdit,
@@ -1587,7 +1611,6 @@ const ScheduleListRow = memo(function ScheduleListRow({
   runs: ScheduleRunRecord[] | undefined;
   isConfirmingDelete: boolean;
   onToggleExpand: () => void;
-  onRefreshRuns: () => void;
   onRunNow: () => void;
   onTogglePause: () => void;
   onEdit: () => void;
@@ -1718,15 +1741,6 @@ const ScheduleListRow = memo(function ScheduleListRow({
           <div className="border-border/60 flex flex-col gap-1.5 border-t pt-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-muted-foreground/75 text-[11px] font-medium tracking-[0.02em] uppercase">Recent runs</span>
-              <button
-                type="button"
-                disabled={isLoadingRuns}
-                onClick={onRefreshRuns}
-                className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors disabled:opacity-50"
-              >
-                <RefreshCw className={cn("size-3", isLoadingRuns && "animate-spin")} />
-                <span>Refresh</span>
-              </button>
             </div>
 
             {isLoadingRuns && (!runs || runs.length === 0) ? (

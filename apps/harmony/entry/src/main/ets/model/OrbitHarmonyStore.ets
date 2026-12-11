@@ -8113,6 +8113,27 @@ export class OrbitHarmonyStore {
   }
 
   public modelsForProvider(provider: string): ProviderModelSpecDto[] {
+    if (provider === 'acp') {
+      const detail = this.currentHostDetail;
+      const acpAgents = detail?.acp_agents ?? [];
+      const activeAcpId = (
+        (!this.isNewSessionDraft && this.currentAgent !== null ? this.currentAgent.acp_agent_id : null) ??
+        ''
+      ).trim();
+      if (activeAcpId.length > 0) {
+        for (let i = 0; i < acpAgents.length; i++) {
+          if (acpAgents[i].spec.id === activeAcpId && (acpAgents[i].available_models?.length ?? 0) > 0) {
+            return acpAgents[i].available_models ?? [];
+          }
+        }
+      }
+      for (let i = 0; i < acpAgents.length; i++) {
+        if (acpAgents[i].installed && (acpAgents[i].available_models?.length ?? 0) > 0) {
+          return acpAgents[i].available_models ?? [];
+        }
+      }
+      return [];
+    }
     const cat = this.catalogForProvider(provider);
     if (cat !== null && cat.models.length > 0) {
       return cat.models;
@@ -14156,9 +14177,11 @@ export class OrbitHarmonyStore {
     }
     this.navigationSeq += 1;
     const navSeq = this.navigationSeq;
-    const label = (peer.handle !== undefined && peer.handle !== null && peer.handle.trim().length > 0)
-      ? `@${peer.handle.trim()}`
-      : (peer.title.trim().length > 0 ? peer.title.trim() : peer.provider_label);
+    const label = peer.title.trim().length > 0
+      ? peer.title.trim()
+      : ((peer.handle !== undefined && peer.handle !== null && peer.handle.trim().length > 0)
+        ? `@${peer.handle.trim().replace(/^@+/, '')}`
+        : peer.provider_label);
 
     if (peer.parent_agent_id !== null && peer.parent_agent_id.trim().length > 0) {
       const directParentHost = (

@@ -96,6 +96,7 @@ pub struct FfiAcpAgentAvailability {
     pub spec: FfiAcpAgentSpec,
     pub installed: bool,
     pub resolved_path: Option<String>,
+    pub available_models: Vec<FfiProviderModelSpec>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

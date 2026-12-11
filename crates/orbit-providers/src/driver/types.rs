@@ -745,6 +745,10 @@ pub enum DriverEvent {
         persistence_ref: String,
         model: Option<String>,
     },
+    /// Live session-discovered model catalog (e.g., ACP `models.availableModels` from Hermes).
+    SessionModelsUpdated {
+        models: Vec<orbit_protocol::ProviderModelSpec>,
+    },
     /// Provider-advertised session title update (e.g. ACP `session_info_update`).
     SessionTitleUpdated {
         title: String,

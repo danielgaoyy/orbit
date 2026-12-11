@@ -792,7 +792,7 @@ impl OrbitStore {
         let conn = self.read_conn()?;
         let mut snippet = AgentContextSnippet::default();
 
-        // First user prompt
+        // First user prompt (or incoming direct agent_message for agent-spawned workspace peers)
         if let Ok(Some(raw)) = conn
             .query_row(
                 "SELECT payload_json FROM timeline_events
@@ -807,8 +807,31 @@ impl OrbitStore {
         {
             snippet.first_user_prompt = Some(text);
         }
+        if snippet.first_user_prompt.is_none()
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT payload_json FROM timeline_events
+                 WHERE agent_id = ?1 AND event_type = 'agent_message'
+                 ORDER BY seq ASC LIMIT 8",
+            )
+            && let Ok(rows) = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))
+        {
+            for raw in rows.flatten() {
+                if let Ok(orbit_protocol::TimelinePayload::AgentMessage { text, .. }) =
+                    serde_json::from_str::<orbit_protocol::TimelinePayload>(&raw)
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with("<orbit-fleet-state")
+                        && !trimmed.starts_with("<orbit-fleet-delta")
+                    {
+                        snippet.first_user_prompt = Some(text);
+                        break;
+                    }
+                }
+            }
+        }
 
-        // Latest user prompt
+        // Latest user prompt (falling back to latest direct agent_message if no user_prompt exists)
         if let Ok(Some(raw)) = conn
             .query_row(
                 "SELECT payload_json FROM timeline_events
@@ -822,6 +845,29 @@ impl OrbitStore {
                 serde_json::from_str::<orbit_protocol::TimelinePayload>(&raw)
         {
             snippet.latest_user_prompt = Some(text);
+        }
+        if snippet.latest_user_prompt.is_none()
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT payload_json FROM timeline_events
+                 WHERE agent_id = ?1 AND event_type = 'agent_message'
+                 ORDER BY seq DESC LIMIT 8",
+            )
+            && let Ok(rows) = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))
+        {
+            for raw in rows.flatten() {
+                if let Ok(orbit_protocol::TimelinePayload::AgentMessage { text, .. }) =
+                    serde_json::from_str::<orbit_protocol::TimelinePayload>(&raw)
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with("<orbit-fleet-state")
+                        && !trimmed.starts_with("<orbit-fleet-delta")
+                    {
+                        snippet.latest_user_prompt = Some(text);
+                        break;
+                    }
+                }
+            }
         }
 
         // Latest assistant reply

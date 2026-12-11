@@ -23,6 +23,21 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         let initialRowY: CGFloat
     }
 
+    private static let nonContentRowIds: Set<String> = [
+        "bottom_anchor",
+        "stage_activity_wave",
+        "top_anchor",
+    ]
+
+    private struct ActiveBottomSeek {
+        let materialiseTail: () -> Void
+        let startUptime: TimeInterval
+        var deadlineUptime: TimeInterval
+        var quietFrameCount: Int = 0
+        var lastMaterialiseUptime: TimeInterval = 0
+        var lastContentHeight: CGFloat
+    }
+
     private struct ActivePrependRestore {
         let anchors: [ReadingAnchor]
         var resolvedAnchor: ReadingAnchor?
@@ -56,11 +71,11 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    owner.handlePrependDisplayLinkTick()
+                    owner.handleDisplayLinkTick()
                 }
             } else {
                 Task { @MainActor [weak owner] in
-                    owner?.handlePrependDisplayLinkTick()
+                    owner?.handleDisplayLinkTick()
                 }
             }
         }
@@ -124,10 +139,14 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     private var lastObservedOffsetY: CGFloat = 0
     private var isRestoringAnchor = false
     private var activePrependRestore: ActivePrependRestore?
+    private var activeBottomSeek: ActiveBottomSeek?
     private var prependDisplayLink: CADisplayLink?
     private var bottomFollowTask: Task<Void, Never>?
+    private var bottomFollowRetryTask: Task<Void, Never>?
     private var pendingBottomFollow: ((Bool) -> Void)?
     private var animateBottomFollow = false
+    private var lastOffsetChangeWasDownward = false
+    private var lastBoundsHeight: CGFloat = 0
     private var isViewportCheckScheduled = false
     private var viewportCheckGeneration: UInt64 = 0
     private var prefetchCheckQueued = false
@@ -153,8 +172,20 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         )
     }
 
+    var isBottomSeekActive: Bool {
+        activeBottomSeek != nil
+    }
+
+    var hasPendingBottomFollow: Bool {
+        bottomFollowTask != nil || bottomFollowRetryTask != nil
+    }
+
+    var shouldAutoRepinAtBottom: Bool {
+        lastOffsetChangeWasDownward || isBottomSeekActive
+    }
+
     var isUserJumpToBottomInFlight: Bool {
-        OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
+        activeBottomSeek != nil || OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
             nowUptime: ProcessInfo.processInfo.systemUptime,
             suppressUntilUptime: userJumpToBottomUntilUptime
         )
@@ -166,6 +197,75 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
             userJumpToBottomUntilUptime = deadline
         }
         cancelBottomFollow()
+    }
+
+    func scheduleBottomFollowRetry(delayNanoseconds: UInt64 = 120_000_000, action: @escaping @MainActor () -> Void) {
+        bottomFollowRetryTask?.cancel()
+        bottomFollowRetryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: delayNanoseconds) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.bottomFollowRetryTask = nil
+            action()
+        }
+    }
+
+    func startJumpToBottom(animated: Bool, materialiseTail: @escaping () -> Void) {
+        cancelPrependRestore()
+        cancelBottomFollow()
+        suppressBottomFollowUntilUptime = 0
+        suppressBottomFollowIsExpansion = false
+        userJumpToBottomUntilUptime = 0
+        lastReportedNearBottom = true
+        lastReportedPinnedReleased = false
+        lastOffsetChangeWasDownward = true
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if let sv = scrollView {
+            // Immediately halt any residual upward deceleration so it cannot fight or cancel the jump.
+            if sv.isDecelerating {
+                isRestoringAnchor = true
+                sv.setContentOffset(sv.contentOffset, animated: false)
+                lastObservedOffsetY = sv.contentOffset.y
+                isRestoringAnchor = false
+            }
+            activeBottomSeek = ActiveBottomSeek(
+                materialiseTail: materialiseTail,
+                startUptime: now,
+                deadlineUptime: now + 1.25,
+                quietFrameCount: 0,
+                lastMaterialiseUptime: now,
+                lastContentHeight: sv.contentSize.height
+            )
+            materialiseTail()
+            let maxY = maxBottomOffsetY(in: sv)
+            let remaining = maxY - sv.contentOffset.y
+            // Only animate directly when already within ~1.5 screens where LazyVStack heights are near-real;
+            // for longer jumps, drive convergence frame-by-frame as tail rows materialize so we never undershoot.
+            if animated && remaining > 0 && remaining <= max(sv.bounds.height * 1.5, 900) && hasVisibleMountedRow {
+                isRestoringAnchor = true
+                lastObservedOffsetY = maxY
+                sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: maxY), animated: true)
+                isRestoringAnchor = false
+            } else {
+                applyAnchorOffset(maxY, in: sv)
+            }
+            ensureDisplayLink()
+        } else {
+            materialiseTail()
+        }
+    }
+
+    func cancelBottomSeek() {
+        activeBottomSeek = nil
+        if activePrependRestore == nil {
+            prependDisplayLink?.invalidate()
+            prependDisplayLink = nil
+        }
+    }
+
+    private func maxBottomOffsetY(in sv: UIScrollView) -> CGFloat {
+        let minY = -sv.adjustedContentInset.top
+        return max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
     }
 
     var isPullToRefreshActive: Bool = false
@@ -192,6 +292,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         contentSizeObservation?.invalidate()
         prependDisplayLink?.invalidate()
         bottomFollowTask?.cancel()
+        bottomFollowRetryTask?.cancel()
         deferredPrefetchWorkItem?.cancel()
     }
 
@@ -246,7 +347,11 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         interactionActive = false
         phaseActivelyDragging = false
         cancelPrependRestore()
+        cancelBottomSeek()
+        cancelBottomFollow()
         scrollView = nil
+        lastBoundsHeight = 0
+        lastOffsetChangeWasDownward = false
         lastReportedScrolledFromTop = false
         lastReportedNearBottom = true
         lastReportedInteracting = nil
@@ -267,6 +372,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
 
     func resetForSessionSwitch() {
         cancelBottomFollow()
+        cancelBottomSeek()
         cancelPrependRestore()
         if let sv = scrollView {
             rowViews = rowViews.filter { _, ref in
@@ -428,20 +534,22 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
             existing.quietFrameCount = 0
             existing.deadlineUptime = now + Self.prependSettleTimeout
             activePrependRestore = existing
-            ensurePrependDisplayLink()
+            ensureDisplayLink()
             return
         }
 
         let top = sv.contentOffset.y + sv.adjustedContentInset.top
         let bottom = sv.contentOffset.y + sv.bounds.height - sv.adjustedContentInset.bottom
         let anchors = rowViews.compactMap { id, reference -> ReadingAnchor? in
-            guard let view = reference.view, let frame = rowFrame(view, in: sv),
+            guard !Self.nonContentRowIds.contains(id),
+                  let view = reference.view, let frame = rowFrame(view, in: sv),
                   frame.maxY > top, frame.minY < bottom else { return nil }
             return ReadingAnchor(rowId: id, intraRowOffset: top - frame.minY, initialRowY: frame.minY)
         }.sorted { $0.intraRowOffset > $1.intraRowOffset }
         guard !anchors.isEmpty else { return }
 
         cancelBottomFollow()
+        cancelBottomSeek()
         needsFreshUpwardScrollToPrefetch = true
         activePrependRestore = ActivePrependRestore(
             anchors: anchors,
@@ -455,16 +563,68 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
             deadlineUptime: now + Self.prependSettleTimeout,
             quietFrameCount: 0
         )
-        ensurePrependDisplayLink()
+        ensureDisplayLink()
     }
 
-    private func ensurePrependDisplayLink() {
+    private func ensureDisplayLink() {
         guard prependDisplayLink == nil else { return }
         let proxy = DisplayLinkProxy(owner: self)
         let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleTick))
         proxy.displayLink = link
         link.add(to: .main, forMode: .common)
         prependDisplayLink = link
+    }
+
+    private func handleDisplayLinkTick() {
+        if activePrependRestore != nil {
+            handlePrependDisplayLinkTick()
+        }
+        if activeBottomSeek != nil {
+            handleBottomSeekDisplayLinkTick()
+        }
+        if activePrependRestore == nil && activeBottomSeek == nil {
+            prependDisplayLink?.invalidate()
+            prependDisplayLink = nil
+        }
+    }
+
+    private func handleBottomSeekDisplayLinkTick() {
+        guard let sv = scrollView, var state = activeBottomSeek else {
+            cancelBottomSeek()
+            return
+        }
+        // Abort immediately if the user grabs the scroll view to scroll elsewhere.
+        if sv.isDragging || sv.isTracking || phaseActivelyDragging {
+            cancelBottomSeek()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let targetY = maxBottomOffsetY(in: sv)
+        let contentGrew = abs(sv.contentSize.height - state.lastContentHeight) > 0.5
+        state.lastContentHeight = sv.contentSize.height
+
+        let needsMaterialise = !hasVisibleMountedRow || contentGrew
+        if needsMaterialise && (now - state.lastMaterialiseUptime >= 0.05 || !hasVisibleMountedRow) {
+            state.materialiseTail()
+            state.lastMaterialiseUptime = now
+        }
+
+        let moved = applyAnchorOffset(targetY, in: sv)
+        if moved || contentGrew || !hasVisibleMountedRow || !isAlreadyFlushAtBottom {
+            state.quietFrameCount = 0
+        } else {
+            state.quietFrameCount += 1
+        }
+        activeBottomSeek = state
+
+        if (state.quietFrameCount >= 3 && hasVisibleMountedRow && isAlreadyFlushAtBottom) || now >= state.deadlineUptime {
+            let finalY = maxBottomOffsetY(in: sv)
+            applyAnchorOffset(finalY, in: sv)
+            cancelBottomSeek()
+            lastReportedNearBottom = true
+            lastReportedPinnedReleased = false
+            checkViewportAfterLayout()
+        }
     }
 
     private func handlePrependDisplayLinkTick() {
@@ -602,9 +762,11 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     }
 
     func cancelPrependRestore() {
-        prependDisplayLink?.invalidate()
-        prependDisplayLink = nil
         activePrependRestore = nil
+        if activeBottomSeek == nil {
+            prependDisplayLink?.invalidate()
+            prependDisplayLink = nil
+        }
     }
 
     /// Coalesce sequence, row identity, and layout changes into one trailing follow.
@@ -631,6 +793,8 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     func cancelBottomFollow() {
         bottomFollowTask?.cancel()
         bottomFollowTask = nil
+        bottomFollowRetryTask?.cancel()
+        bottomFollowRetryTask = nil
         pendingBottomFollow = nil
         animateBottomFollow = false
     }
@@ -662,13 +826,14 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         checkViewportAfterLayout()
     }
 
-    /// True when at least one row view is currently materialized inside the visible viewport bounds.
+    /// True when at least one real transcript row view is currently materialized inside the visible viewport bounds.
     var hasVisibleMountedRow: Bool {
         guard let sv = scrollView, sv.bounds.height > 0 else { return false }
         let top = sv.contentOffset.y + sv.adjustedContentInset.top
         let bottom = sv.contentOffset.y + sv.bounds.height - sv.adjustedContentInset.bottom
-        for ref in rowViews.values {
-            guard let view = ref.view, let frame = rowFrame(view, in: sv) else { continue }
+        for (rowId, ref) in rowViews {
+            guard !Self.nonContentRowIds.contains(rowId),
+                  let view = ref.view, let frame = rowFrame(view, in: sv) else { continue }
             if frame.maxY > top + 0.5 && frame.minY < bottom - 0.5 {
                 return true
             }
@@ -701,6 +866,15 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
             checkViewportAfterLayout()
             return
         }
+        if var seek = activeBottomSeek {
+            let targetY = maxBottomOffsetY(in: sv)
+            seek.lastContentHeight = sv.contentSize.height
+            seek.quietFrameCount = 0
+            activeBottomSeek = seek
+            applyAnchorOffset(targetY, in: sv)
+            checkViewportAfterLayout()
+            return
+        }
         if !isBottomFollowSuppressedForDisclosure {
             onContentHeightChanged?()
         }
@@ -714,6 +888,12 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         let movedUp = deltaY < -0.5
         let movedDown = deltaY > 0.5
         lastObservedOffsetY = currentY
+
+        if movedDown {
+            lastOffsetChangeWasDownward = true
+        } else if movedUp {
+            lastOffsetChangeWasDownward = false
+        }
 
         let now = ProcessInfo.processInfo.systemUptime
         if lastOffsetSampleUptime > 0 {
@@ -734,6 +914,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
             }
         }
         if movedUp && interacting {
+            cancelBottomSeek()
             cancelBottomFollow()
             if (sv.isDragging || sv.isTracking || interactionActive) && activePrependRestore == nil {
                 needsFreshUpwardScrollToPrefetch = false
@@ -762,13 +943,19 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                 if !isSuppressed {
                     self.suppressBottomFollowIsExpansion = false
                 }
+                // Detect viewport expansion (e.g., keyboard dismiss) so we don't accidentally re-pin.
+                let boundsGrew = self.lastBoundsHeight > 0 && sv.bounds.height > self.lastBoundsHeight + 20
+                self.lastBoundsHeight = sv.bounds.height
+                if boundsGrew && !interacting && self.activeBottomSeek == nil {
+                    self.lastOffsetChangeWasDownward = false
+                }
                 let remaining = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.contentOffset.y - sv.bounds.height
                 let rawNearBottom = self.lastReportedNearBottom
                     ? remaining <= Self.nearBottomExitThreshold
                     : remaining <= Self.nearBottomEnterThreshold
                 // Do not falsely flip `nearBottom = false` (which pops Jump-to-Bottom + veil over the bottom
-                // status wave) when programmatic streaming content growth already has an auto-follow task pending.
-                let nearBottom = (!rawNearBottom && self.lastReportedNearBottom && self.bottomFollowTask != nil && !interacting && !movedUp)
+                // status wave) when programmatic streaming content growth or bottom seek is actively running.
+                let nearBottom = (!rawNearBottom && (self.activeBottomSeek != nil || (self.lastReportedNearBottom && self.bottomFollowTask != nil)) && !interacting && !movedUp)
                     ? true
                     : rawNearBottom
                 let shouldReleasePin = movedUp || OrbitStageDisclosureScrollLogic.shouldReleaseBottomPin(
@@ -797,11 +984,12 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                     }
                 }
                 let offsetFromTop = sv.contentOffset.y + sv.adjustedContentInset.top
+                let isShortTimeline = sv.contentSize.height <= sv.bounds.height
                 if movedUp,
                    !self.isPullToRefreshActive,
                    sv.refreshControl?.isRefreshing != true,
                    !self.needsFreshUpwardScrollToPrefetch,
-                   offsetFromTop >= -2,
+                   (offsetFromTop >= -2 || (isShortTimeline && offsetFromTop >= -48)),
                    offsetFromTop <= sv.bounds.height,
                    self.canCheckPrefetch?() == true {
                     let scrubbing = self.isIndicatorScrubbing(in: sv)
@@ -2822,13 +3010,15 @@ private struct StageTurnStreamView: View {
     }
 
     private func showScrollToBottomPill(totalHeight: CGFloat) -> Bool {
-        guard !wasPinnedToBottom else { return false }
+        let effectivelyUnpinned = !wasPinnedToBottom
+            || (!isBottomAnchorMounted && !scrollController.isBottomSeekActive && !scrollController.hasPendingBottomFollow)
+        guard effectivelyUnpinned else { return false }
         return OrbitDockLayoutLogic.computeScrollToBottomPillVisibility(
             hasRows: !stageState.cachedFlattenedRows.isEmpty,
             isBottomAnchorMounted: isBottomAnchorMounted,
             unobscuredViewportHeight: OrbitDockLayoutLogic.computeUnobscuredStageViewportHeight(
                 totalHeight: max(0, totalHeight - topInset),
-                dockHeight: trailingDockClearance
+                dockHeight: bottomDockHeight
             ),
             minimumViewportHeight: 60
         )
@@ -2887,7 +3077,6 @@ private struct StageTurnStreamView: View {
                     .equatable()
                 }
                 .environment(\.orbitManualDisclosureHandler, disclosureHandler)
-                .id(sessionKey)
                 .modifier(StageScrollInsetsModifier(top: topInset, bottom: trailingDockClearance))
                 .modifier(
                     StageScrollObserverModifier(
@@ -2961,6 +3150,18 @@ private struct StageTurnStreamView: View {
                 }
                 .onChange(of: stageState.agentStage?.latestSeq) { _ in
                     scheduleBottomFollow(proxy: proxy)
+                }
+                .onReceive(stageState.$userPromptSubmittedVersion.dropFirst()) { _ in
+                    onClearKeepStageScrolledToTop()
+                    onCancelOlderPrefetch()
+                    wasPinnedToBottom = true
+                    isBottomAnchorMounted = true
+                    scrollController.startJumpToBottom(animated: !reduceMotion) {
+                        if let lastRowId = stageState.cachedFlattenedRows.last?.id {
+                            proxy.scrollTo(lastRowId, anchor: .bottom)
+                        }
+                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    }
                 }
                 .onChange(of: rowsVersion) { _ in
                     scheduleBottomFollow(proxy: proxy)
@@ -3063,15 +3264,13 @@ private struct StageTurnStreamView: View {
                             ) {
                                 onHapticLight()
                                 onClearKeepStageScrolledToTop()
+                                onCancelOlderPrefetch()
                                 wasPinnedToBottom = true
                                 isBottomAnchorMounted = true
-                                scrollController.markPinnedToBottom()
-                                scrollController.cancelPrependRestore()
-                                if !reduceMotion {
-                                    scrollController.markUserJumpToBottomInFlight(duration: 0.34)
-                                }
-                                let anim: Animation? = reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)
-                                withAnimation(anim) {
+                                scrollController.startJumpToBottom(animated: !reduceMotion) {
+                                    if let lastRowId = stageState.cachedFlattenedRows.last?.id {
+                                        proxy.scrollTo(lastRowId, anchor: .bottom)
+                                    }
                                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                                 }
                             }
@@ -3094,6 +3293,7 @@ private struct StageTurnStreamView: View {
                     )
                 }
             }
+            .id(sessionKey)
         }
     }
 
@@ -3117,7 +3317,8 @@ private struct StageTurnStreamView: View {
                 wasPinnedToBottom.wrappedValue = false
             }
         }
-        scrollController.onNearBottomChanged = { [isBottomAnchorMounted = $isBottomAnchorMounted,
+        scrollController.onNearBottomChanged = { [weak scrollController,
+                                                  isBottomAnchorMounted = $isBottomAnchorMounted,
                                                   wasPinnedToBottom = $wasPinnedToBottom,
                                                   getKeepStageScrolledToTop] nearBottom, interacting in
             if isBottomAnchorMounted.wrappedValue != nearBottom {
@@ -3126,7 +3327,15 @@ private struct StageTurnStreamView: View {
             if getKeepStageScrolledToTop() {
                 if wasPinnedToBottom.wrappedValue { wasPinnedToBottom.wrappedValue = false }
             } else if nearBottom && !interacting && !wasPinnedToBottom.wrappedValue {
-                wasPinnedToBottom.wrappedValue = true
+                if scrollController?.shouldAutoRepinAtBottom ?? true {
+                    wasPinnedToBottom.wrappedValue = true
+                }
+            } else if !nearBottom && !interacting && wasPinnedToBottom.wrappedValue {
+                let activelySeeking = (scrollController?.isBottomSeekActive ?? false)
+                    || (scrollController?.hasPendingBottomFollow ?? false)
+                if !activelySeeking {
+                    wasPinnedToBottom.wrappedValue = false
+                }
             }
         }
         scrollController.onContentHeightChanged = bottomFollowCallback(proxy: proxy, animated: false, initial: false)
@@ -3158,12 +3367,14 @@ private struct StageTurnStreamView: View {
     private func scrollToInitialPosition(proxy: ScrollViewProxy) {
         let shouldPin = !getKeepStageScrolledToTop()
         wasPinnedToBottom = shouldPin
+        isBottomAnchorMounted = shouldPin
         if shouldPin {
-            scrollController.markPinnedToBottom()
-            // Even on iOS 18+ with `.defaultScrollAnchor(.bottom, for: .initialOffset)`, tall LazyVStacks
-            // or large Dynamic Type can land at an unmaterialized bottom estimate (`hasVisibleMountedRow == false`).
-            // When already materialized & flush, `isAlreadyFlushAtBottom` short-circuits with zero extra work.
-            scheduleBottomFollow(proxy: proxy, initial: true)
+            scrollController.startJumpToBottom(animated: false) {
+                if let lastRowId = stageState.cachedFlattenedRows.last?.id {
+                    proxy.scrollTo(lastRowId, anchor: .bottom)
+                }
+                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            }
         } else {
             proxy.scrollTo("top_anchor", anchor: .top)
         }
@@ -3199,12 +3410,16 @@ private struct StageTurnStreamView: View {
                 // Secondary safety check when initial LazyVStack layout lands in estimated space
                 // OR when a tall streaming tail grows after the first scroll pass.
                 if (initial && !scrollController.hasVisibleMountedRow) || !scrollController.isAlreadyFlushAtBottom {
-                    Task { @MainActor [weak scrollController] in
-                        try? await Task.sleep(nanoseconds: 120_000_000)
-                        guard let scrollController, !Task.isCancelled,
+                    scrollController.scheduleBottomFollowRetry(delayNanoseconds: 120_000_000) { [weak scrollController] in
+                        guard let scrollController,
                               getCurrentSession() == scope,
                               wasPinnedToBottom.wrappedValue,
                               !getKeepStageScrolledToTop(),
+                              !isAutoPrefetchInFlight.wrappedValue,
+                              !stageState.isLoadingOlderTurns,
+                              !getIsShowingGlobalOverview(),
+                              !isModalActiveCheck(),
+                              !scrollController.isBottomSeekActive,
                               !scrollController.isUserScrollInteracting,
                               !scrollController.isBottomFollowSuppressedForDisclosure,
                               !scrollController.hasVisibleMountedRow || !scrollController.isAlreadyFlushAtBottom else { return }

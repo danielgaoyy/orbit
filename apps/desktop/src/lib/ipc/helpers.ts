@@ -146,9 +146,21 @@ export function isGenericHarnessHandle(handle: string | null | undefined): boole
   return Boolean(match && GENERIC_HARNESS_HANDLES.has(match[1]));
 }
 
+const GENERIC_SESSION_TITLES = new Set([
+  "new thread",
+  "new session",
+  "new conversation",
+  "conversation",
+  "新会话",
+  "新对话",
+  "新しい会話",
+  "新しいセッション",
+]);
+
 /**
- * Derive a clean, human-meaningful top-bar tab label for an agent.
- * Never falls back to bare harness names (`agy`/`claude`/`codex`/`peer`) when a thread title exists.
+ * Derive a clean, human-meaningful tab/pane label for an agent.
+ * Prefers custom title, then concise `agent.title` (aligned with TopBar `resolveEffectiveSessionTitle`),
+ * falling back to non-generic `agent.handle` only when title is blank or a placeholder.
  */
 export function semanticAgentTabLabel(
   agent: Pick<AgentCardView, "handle" | "title" | "provider">,
@@ -158,11 +170,18 @@ export function semanticAgentTabLabel(
   if (custom) {
     return custom;
   }
+  const titleSource = (agent.title?.trim() || "").replace(/\s+/g, " ");
+  if (
+    titleSource &&
+    !GENERIC_SESSION_TITLES.has(titleSource.toLowerCase()) &&
+    !isGenericHarnessHandle(titleSource)
+  ) {
+    return titleSource;
+  }
   const rawHandle = agent.handle?.trim().replace(/^@+/, "") ?? "";
   if (rawHandle && !isGenericHarnessHandle(rawHandle)) {
     return rawHandle;
   }
-  const titleSource = (agent.title?.trim() || "").replace(/\s+/g, " ");
   if (titleSource && !isGenericHarnessHandle(titleSource)) {
     return titleSource;
   }

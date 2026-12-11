@@ -152,11 +152,19 @@ fn build_full_workspace_xml(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let self_title = self_agent.map(|a| a.title.trim()).filter(|s| !s.is_empty());
+
     xml.push_str(&format!(
         "  <self agent-id=\"{}\" handle=\"@{}\"",
         escape_xml(current_agent_id),
         escape_xml(self_handle)
     ));
+    if let Some(title) = self_title {
+        xml.push_str(&format!(
+            " title=\"{}\"",
+            escape_xml(&single_line_excerpt(title, 80))
+        ));
+    }
     if !self_cwd.is_empty() {
         xml.push_str(&format!(" cwd=\"{}\"", escape_xml(self_cwd)));
     }
@@ -203,6 +211,12 @@ fn build_full_workspace_xml(
             escape_xml(status_slug),
             escape_xml(&peer.cwd),
         ));
+        if !peer.title.trim().is_empty() {
+            xml.push_str(&format!(
+                " title=\"{}\"",
+                escape_xml(&single_line_excerpt(peer.title.trim(), 80))
+            ));
+        }
         if let Some(br) = peer_branch {
             xml.push_str(&format!(" worktree-branch=\"{}\"", escape_xml(br)));
         }
@@ -377,9 +391,10 @@ pub fn build_workspace_roster_context_incremental(
     );
     for p in &sibling_peers {
         struct_seed.push_str(&format!(
-            "|{}:{}:{}:{}:{}",
+            "|{}:{}:{}:{}:{}:{}",
             p.agent_id,
             p.handle.as_deref().unwrap_or("peer"),
+            p.title.trim(),
             p.provider.slug(),
             p.cwd,
             p.labels
@@ -480,6 +495,23 @@ pub fn build_workspace_roster_context_incremental(
                 escape_xml(peer.provider.display_name()),
                 escape_xml(&peer.cwd),
             ));
+            if !peer.title.trim().is_empty() {
+                delta.push_str(&format!(
+                    " title=\"{}\"",
+                    escape_xml(&single_line_excerpt(peer.title.trim(), 80))
+                ));
+            }
+            if let Some(summary) = peer
+                .task_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                delta.push_str(&format!(
+                    " summary=\"{}\"",
+                    escape_xml(&single_line_excerpt(summary, 120))
+                ));
+            }
             if let Some(br) = peer
                 .labels
                 .get("orbit.worktree_branch")

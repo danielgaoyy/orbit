@@ -513,6 +513,8 @@ extension OrbitIosStore {
         isShowingGlobalOverview = false
         isShowingPersonalAgentSetup = false
         isDrawerOpen = false
+        activeSheet = nil
+        subagentInspectorTarget = nil
         if let agentId, !agentId.isEmpty {
             selectAgent(hostId: hostId, agentId: agentId)
         } else {
@@ -1563,8 +1565,18 @@ extension OrbitIosStore {
 
         if let ref = resolvedPersonalAgentRef {
             openPersonalAgent(hostId: ref.hostId, agentId: ref.agentId)
-            composerText = prompt
-            submitComposer()
+            // Dispatch cleanly without clobbering any unsent Personal Agent draft or accidentally
+            // attaching leftover files/quotes/directives from that saved draft.
+            dispatchPromptInputs(
+                hostId: ref.hostId,
+                agentId: ref.agentId,
+                rawInput: prompt,
+                explicitDirective: nil,
+                contexts: [],
+                quotes: [],
+                replaceExistingGoal: false
+            )
+            stageState.userPromptSubmittedVersion &+= 1
             hapticSuccess()
             return
         }

@@ -3659,7 +3659,7 @@ struct StageScopedConversationView: View {
                         }
 
                         Color.clear
-                            .frame(height: max(60, bottomInset))
+                            .frame(height: max(12, bottomInset))
                             .id(bottomAnchorId)
                             .onAppear {
                                 isBottomAnchorVisible = true
@@ -3691,7 +3691,11 @@ struct StageScopedConversationView: View {
                 }
                 .environment(\.orbitManualDisclosureHandler, disclosureHandler)
                 .modifier(ScopedScrollPhaseObserverModifier(isInteracting: $isScrollPhaseInteracting))
-                .id(scopeKey)
+                .onChange(of: isScrollPhaseInteracting) { interacting in
+                    if !interacting && isBottomAnchorVisible {
+                        wasPinnedToBottom = true
+                    }
+                }
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 6)
                         .updating($isUserDragging) { _, state, _ in
@@ -3777,7 +3781,19 @@ struct StageScopedConversationView: View {
                                 suppressAutoFollowUntilUptime = 0
                                 suppressAutoFollowIsExpansion = false
                                 wasPinnedToBottom = true
+                                initialScrollTask?.cancel()
+                                if let lastRowId = rows.last?.id {
+                                    proxy.scrollTo(lastRowId, anchor: .bottom)
+                                }
                                 OrbitMotion.withResolvedAnimation(OrbitMotion.overlay, reduceMotion: reduceMotion) {
+                                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                                }
+                                initialScrollTask = Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 120_000_000)
+                                    guard !Task.isCancelled, wasPinnedToBottom, !isUserDragging, !isScrollPhaseInteracting else { return }
+                                    if let lastRowId = rows.last?.id {
+                                        proxy.scrollTo(lastRowId, anchor: .bottom)
+                                    }
                                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                                 }
                             }
@@ -3796,6 +3812,7 @@ struct StageScopedConversationView: View {
                     )
                 }
             }
+            .id(scopeKey)
         }
         .sheet(item: $filePreviewRequest) { req in
             let storeRef = store

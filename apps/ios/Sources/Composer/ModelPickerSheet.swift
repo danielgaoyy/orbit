@@ -215,6 +215,26 @@ private struct ModelPickerSnapshot: Equatable {
         }()
 
         let catalog: FfiProviderModelCatalog = {
+            if effectiveProvider == .acp {
+                let acpAgents = store.currentHostDetail?.acpAgents ?? []
+                let activeAcpId = store.activeAgent?.acpAgentId
+                let acpModels: [FfiProviderModelSpec] = {
+                    if let id = activeAcpId, !id.isEmpty,
+                       let matched = acpAgents.first(where: { $0.spec.id == id && !$0.availableModels.isEmpty }) {
+                        return matched.availableModels
+                    }
+                    if let firstInstalled = acpAgents.first(where: { $0.installed && !$0.availableModels.isEmpty }) {
+                        return firstInstalled.availableModels
+                    }
+                    return []
+                }()
+                return FfiProviderModelCatalog(
+                    provider: .acp,
+                    models: acpModels,
+                    configuredDefaultModel: nil,
+                    configuredDefaultEffort: nil
+                )
+            }
             if let live = hostCatalogs.first(where: { $0.provider == effectiveProvider && !$0.models.isEmpty }) {
                 return live
             }
@@ -304,7 +324,8 @@ private struct ModelPickerSnapshot: Equatable {
         let rows: [ModelPickerRowData] = rawRows.map { raw in
             let isActive = isBrowsingSelectedProvider
                 && (resolvedSelectedId?.caseInsensitiveCompare(raw.id) == .orderedSame)
-            let desired = isActive ? store.selectedEffort : raw.defaultEffort
+            // Preserve the user's chosen effort across model switches when supported by the target model.
+            let desired = (isBrowsingSelectedProvider ? store.selectedEffort : nil) ?? raw.defaultEffort
             let effort = OrbitLocalEffortCatalog.resolveSupportedEffort(
                 spec: raw.spec,
                 thinkingOptions: raw.thinkingOptions,
@@ -334,11 +355,12 @@ private struct ModelPickerSnapshot: Equatable {
         let resolvedSelection: FfiResolvedModelSelection? = isBrowsingSelectedProvider
             ? store.cachedResolvedModelSelection
             : nil
-        let supportsFastMode = OrbitComposerFastModePolicy.supportsFastMode(
-            provider: effectiveProvider,
-            spec: activeSpec,
-            resolved: resolvedSelection
-        )
+        let supportsFastMode = !store.isActiveAgentPersonalAgent
+            && OrbitComposerFastModePolicy.supportsFastMode(
+                provider: effectiveProvider,
+                spec: activeSpec,
+                resolved: resolvedSelection
+            )
 
         return ModelPickerSnapshot(
             detectedProviders: ordered,
@@ -425,6 +447,16 @@ struct ModelPickerPopoverView: View {
                     modelId: rowId,
                     effort: nextEffort
                 )
+            },
+            onSubmitCustomModel: { rawId in
+                let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                store.applyModelSelection(
+                    provider: snapshot.effectiveBrowsedProvider,
+                    modelId: trimmed,
+                    effort: nil
+                )
+                dismiss()
             }
         )
         .equatable()
@@ -432,6 +464,12 @@ struct ModelPickerPopoverView: View {
             browsedProvider = store.selectedProvider
             cacheFallbackCatalogIfNeeded(for: store.selectedProvider)
             store.refreshProviderModels(force: false)
+        }
+        .onChange(of: store.selectedProvider) { nextProvider in
+            if browsedProvider != nextProvider {
+                browsedProvider = nextProvider
+                cacheFallbackCatalogIfNeeded(for: nextProvider)
+            }
         }
     }
 
@@ -457,6 +495,10 @@ private struct ModelPickerContentView: View, Equatable {
     let onSelectModel: (ModelPickerRowData) -> Void
     let onToggleFastMode: (Bool) -> Void
     let onSelectEffort: (String, FfiReasoningEffort) -> Void
+    let onSubmitCustomModel: (String) -> Void
+
+    @State private var searchQuery: String = ""
+    @State private var customModelId: String = ""
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -489,12 +531,25 @@ private struct ModelPickerContentView: View, Equatable {
     var body: some View {
         let isCompactWidth = horizontalSizeClass == .compact
         let isCompactHeight = verticalSizeClass == .compact
-        let maxListHeight: CGFloat = isCompactHeight ? 148 : (isCompactWidth ? 280 : 244)
-        let rowCount = max(1, snapshot.rows.count)
+        let hasThinkingSection = (snapshot.activeRowForThinking?.thinkingOptions.isEmpty == false)
+        let hasFastSection = snapshot.browsedModelSupportsFastMode
+        let isAcpProvider = snapshot.effectiveBrowsedProvider == .acp
+        let extraSectionHeight: CGFloat = (hasFastSection ? 56 : 0) + (hasThinkingSection ? 80 : 0) + (isAcpProvider ? 52 : 0)
+        // Keep Fast Mode & Thinking Effort visible inside `.medium` sheet detents on iPhone.
+        let compactMaxListHeight = max(132, 268 - extraSectionHeight * 0.65)
+        let maxListHeight: CGFloat = isCompactHeight ? 132 : (isCompactWidth ? compactMaxListHeight : 244)
+        let filteredRows: [ModelPickerRowData] = {
+            let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !q.isEmpty else { return snapshot.rows }
+            return snapshot.rows.filter {
+                $0.label.lowercased().contains(q) || $0.id.lowercased().contains(q)
+            }
+        }()
+        let rowCount = max(1, filteredRows.count)
         let contentHeight = CGFloat(rowCount) * rowHeight + CGFloat(max(0, rowCount - 1)) * Self.rowSpacing
         let listHeight = min(contentHeight, maxListHeight)
 
-        return VStack(alignment: .leading, spacing: isCompactHeight ? 6 : 8) {
+        let bodyContent = VStack(alignment: .leading, spacing: isCompactHeight ? 6 : 8) {
             if snapshot.showAgentSwitcher {
                 providerSwitcher
             }
@@ -502,12 +557,86 @@ private struct ModelPickerContentView: View, Equatable {
             providerHeaderRow
                 .padding(.horizontal, Self.outerHorizontalPadding)
 
-            ScrollView(.vertical, showsIndicators: true) {
-                modelRowsStack
+            if snapshot.rows.count > 8 {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                    TextField(OrbitL10n.tr("Filter models…"), text: $searchQuery)
+                        .font(.system(size: min(modelLabelSize - 0.5, 17)))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 34)
+                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.horizontal, Self.outerHorizontalPadding)
             }
-            .scrollDisabled(contentHeight <= maxListHeight)
-            .orbitSoftScrollEdgeEffect()
-            .frame(height: listHeight)
+
+            if !filteredRows.isEmpty {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: Self.rowSpacing) {
+                        ForEach(filteredRows) { row in
+                            Button {
+                                onSelectModel(row)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(row.label)
+                                        .font(.system(size: min(modelLabelSize, 20), weight: row.isModelActive ? .semibold : .regular))
+                                        .foregroundStyle(row.isModelActive ? palette.fgPrimary : palette.fgSecondary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    if row.isModelActive {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(palette.fgPrimary)
+                                    }
+                                }
+                                .padding(.horizontal, Self.innerHorizontalPadding)
+                                .frame(minHeight: rowHeight)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(row.isModelActive ? palette.subtleFill : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, Self.outerHorizontalPadding)
+                }
+                .scrollDisabled(contentHeight <= maxListHeight)
+                .orbitSoftScrollEdgeEffect()
+                .frame(height: listHeight)
+            } else {
+                Text(OrbitL10n.tr(isAcpProvider ? "Enter a model ID below or send a message to load models" : "No matching models"))
+                    .font(.system(size: min(headerLabelSize, 15)))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, Self.contentRailPadding)
+                    .padding(.vertical, 8)
+            }
+
+            if isAcpProvider {
+                HStack(spacing: 6) {
+                    TextField(OrbitL10n.tr("Custom model ID (e.g. provider:model)"), text: $customModelId)
+                        .font(.system(size: min(effortLabelSize, 15), design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit {
+                            onSubmitCustomModel(customModelId)
+                        }
+                    Button(OrbitL10n.tr("Apply")) {
+                        onSubmitCustomModel(customModelId)
+                    }
+                    .font(.system(size: min(effortLabelSize, 15), weight: .semibold))
+                    .disabled(customModelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 36)
+                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.horizontal, Self.outerHorizontalPadding)
+            }
 
             if snapshot.browsedModelSupportsFastMode {
                 OrbitHairline()
@@ -540,20 +669,23 @@ private struct ModelPickerContentView: View, Equatable {
                 thinkingSection(for: row)
                     .padding(.horizontal, Self.outerHorizontalPadding)
             }
-
-            if isCompactWidth {
-                Spacer(minLength: 0)
-            }
         }
         .padding(.top, isCompactWidth ? 18 : 12)
         .padding(.bottom, 12)
         .padding(.horizontal, isCompactWidth ? 4 : 0)
-        .frame(
-            minWidth: isCompactWidth ? nil : 304,
-            maxWidth: isCompactWidth ? .infinity : 304,
-            alignment: .topLeading
-        )
-        .fixedSize(horizontal: false, vertical: !isCompactWidth)
+
+        return Group {
+            if isCompactWidth {
+                ScrollView(.vertical, showsIndicators: false) {
+                    bodyContent
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            } else {
+                bodyContent
+                    .frame(minWidth: 304, maxWidth: 304, alignment: .topLeading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     // MARK: - Provider Switcher

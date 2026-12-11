@@ -309,7 +309,7 @@ function computeHostSidebarSignature(detail: HostDetailView | undefined): string
   }
   for (const ag of detail.agents) {
     parts.push(
-      `a:${ag.agent_id}:${ag.title}:${ag.handle ?? ""}:${ag.workspace_id ?? ""}:${ag.parent_agent_id ?? ""}:${ag.background ? 1 : 0}:${ag.cwd}:${ag.provider}:${ag.status_label}:${ag.is_running ? 1 : 0}:${ag.is_awaiting_permission ? 1 : 0}:${ag.is_unread ? 1 : 0}:${ag.attention ?? ""}:${ag.has_background_tasks ? 1 : 0}:${ag.has_armed_timers ? 1 : 0}:${ag.has_running_subagents ? 1 : 0}:${ag.has_pending_async_work ? 1 : 0}:${ag.archived_at_rfc3339 ?? ""}:${ag.worktree_branch ?? ""}`,
+      `a:${ag.agent_id}:${ag.title}:${ag.handle ?? ""}:${ag.task_summary ?? ""}:${ag.workspace_id ?? ""}:${ag.parent_agent_id ?? ""}:${ag.background ? 1 : 0}:${ag.cwd}:${ag.provider}:${ag.status_label}:${ag.is_running ? 1 : 0}:${ag.is_awaiting_permission ? 1 : 0}:${ag.is_unread ? 1 : 0}:${ag.attention ?? ""}:${ag.has_background_tasks ? 1 : 0}:${ag.has_armed_timers ? 1 : 0}:${ag.has_running_subagents ? 1 : 0}:${ag.has_pending_async_work ? 1 : 0}:${ag.archived_at_rfc3339 ?? ""}:${ag.worktree_branch ?? ""}`,
     );
   }
   return parts.join("|");

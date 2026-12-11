@@ -152,8 +152,8 @@ internal fun StageLineageStrip(
             ) {
                 null
             } else {
-                val explicitLabel = candidate.handle?.takeIf { it.isNotBlank() }?.let { "@$it" }
-                    ?: candidate.title.takeIf { it.isNotBlank() }
+                val explicitLabel = candidate.title.trim().takeIf { it.isNotBlank() }
+                    ?: candidate.handle?.trim()?.trimStart('@')?.takeIf { it.isNotBlank() }?.let { "@$it" }
                 StageLineagePeerItem(
                     agentId = candidate.agentId,
                     label = explicitLabel,

@@ -398,10 +398,13 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                 }
                 .padding(.leading, 8)
                 .padding(.trailing, tab.isActive ? 2 : 8)
-                .frame(height: 26)
+                .frame(height: 30)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(tab.effectiveTitle)
+            .accessibilityValue(tab.statusAccessibilityValue)
+            .accessibilityAddTraits(tab.isActive ? .isSelected : [])
 
             if tab.isActive, let hid = snapshot.hostId, let wsId = snapshot.activeWorkspaceId {
                 Button {
@@ -413,23 +416,19 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                     )
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 20, height: 26)
+                        .frame(width: 28, height: 32)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, 3)
+                .padding(.trailing, 2)
                 .accessibilityLabel(OrbitL10n.fmt("Archive %@", tab.effectiveTitle))
             }
         }
         .frame(maxWidth: maxTabWidth, alignment: .leading)
         .background(bgFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         .frame(minHeight: 36)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(tab.effectiveTitle)
-        .accessibilityValue(tab.statusAccessibilityValue)
-        .accessibilityAddTraits(tab.isActive ? .isSelected : [])
         .contextMenu {
             if let hid = snapshot.hostId {
                 Button {

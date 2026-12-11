@@ -101,6 +101,7 @@ export interface AcpAgentAvailability {
   spec: AcpAgentSpec;
   installed: boolean;
   resolved_path?: string | null;
+  available_models?: ProviderModelSpec[];
 }
 
 export interface AcpRegistryRefreshView {

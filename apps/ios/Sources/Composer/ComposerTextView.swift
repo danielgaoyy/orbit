@@ -45,6 +45,16 @@ final class OrbitComposerUITextView: UITextView {
         return command
     }
 
+    private static let shiftReturnNewlineCommand: UIKeyCommand = {
+        let command = UIKeyCommand(
+            input: "\r",
+            modifierFlags: .shift,
+            action: #selector(OrbitComposerUITextView.handleShiftReturnNewline)
+        )
+        command.wantsPriorityOverSystemBehavior = true
+        return command
+    }()
+
     override var keyCommands: [UIKeyCommand]? {
         let base = super.keyCommands ?? []
         guard markedTextRange == nil else {
@@ -53,7 +63,11 @@ final class OrbitComposerUITextView: UITextView {
         if isAutocompleteActive {
             return Self.autocompleteKeyCommands + base
         }
-        return Self.submitKeyCommands + base
+        return [Self.shiftReturnNewlineCommand] + Self.submitKeyCommands + base
+    }
+
+    @objc private func handleShiftReturnNewline() {
+        insertText("\n")
     }
 
     @objc private func handleKeyboardSubmit() {
@@ -470,16 +484,19 @@ struct ComposerTextView: UIViewRepresentable {
             shouldChangeTextIn range: NSRange,
             replacementText text: String
         ) -> Bool {
+            if text == "\n",
+               textView.markedTextRange == nil,
+               parent.isAutocompleteActive,
+               let confirm = parent.onAutocompleteConfirm {
+                confirm()
+                return false
+            }
             guard OrbitComposerLogic.shouldSubmitOnReturnKey(
                 replacementText: text,
                 enterToSend: parent.enterToSend,
                 hasMarkedText: textView.markedTextRange != nil
             ) else {
                 return true
-            }
-            if parent.isAutocompleteActive, let confirm = parent.onAutocompleteConfirm {
-                confirm()
-                return false
             }
             parent.onSubmit?()
             return false

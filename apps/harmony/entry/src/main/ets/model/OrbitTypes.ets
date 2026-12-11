@@ -784,6 +784,7 @@ export interface AcpAgentAvailabilityDto {
   spec: AcpAgentSpecDto;
   installed: boolean;
   resolved_path?: string | null;
+  available_models?: ProviderModelSpecDto[];
 }
 
 export interface ArtifactSummaryDto {

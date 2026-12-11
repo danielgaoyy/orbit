@@ -50,6 +50,9 @@ pub struct AcpAgentAvailability {
     pub installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_path: Option<String>,
+    /// Live or cached model catalog discovered from this ACP agent (`models.availableModels` / `configOptions`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<crate::ProviderModelSpec>,
 }
 
 /// Result of spawning an ACP agent briefly to perform a live JSON-RPC 2.0 `initialize` handshake.

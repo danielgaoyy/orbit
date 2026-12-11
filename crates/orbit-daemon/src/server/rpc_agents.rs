@@ -574,7 +574,16 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
         } => {
             let rt = Arc::clone(runtime);
             ctx.spawn_ack(request_id, "upgrade_daemon_failed", async move {
-                rt.self_upgrade_and_restart(target_version).await
+                let target_for_log = target_version.clone();
+                if let Err(err) = rt.self_upgrade_and_restart(target_version).await {
+                    tracing::warn!(
+                        target_version = ?target_for_log,
+                        error = %err,
+                        "Daemon self-upgrade RPC failed"
+                    );
+                    return Err(err);
+                }
+                Ok(())
             })
         }
         WireMessage::InterruptTurn {

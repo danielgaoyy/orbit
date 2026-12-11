@@ -95,6 +95,11 @@ pub(crate) use server::runtime::{
 #[cfg(test)]
 pub(crate) use server::session::SessionFrame;
 pub(crate) use server::session::rpc_err;
+pub use server::upgrade::{
+    RELEASE_DOWNLOAD_CONNECT_TIMEOUT, RELEASE_DOWNLOAD_READ_TIMEOUT,
+    RELEASE_DOWNLOAD_TOTAL_TIMEOUT, RELEASE_MANIFEST_TIMEOUT, build_release_download_client,
+    download_and_verify_release_binary,
+};
 pub(crate) use server::upgrade::{
     authorize_optional_mcp_cwd, authorize_workspace_mutation_cwd, expand_host_path,
 };

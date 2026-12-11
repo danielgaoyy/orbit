@@ -1164,7 +1164,7 @@ impl OrbitAppCore {
                         target_version,
                     },
                     "self-upgrade remote daemon",
-                    Duration::from_secs(95),
+                    Duration::from_secs(600),
                 )
                 .await;
             let msg = match res {

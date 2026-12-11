@@ -748,24 +748,28 @@ pub fn bootstrap_ssh_host_and_pair(
         .ok_or_else(|| format!("No valid pairing URI returned from {alias}"))
 }
 
+fn build_ssh_remote_upgrade_script(repo: &str, explicit_port: Option<u16>) -> String {
+    let port_flag = explicit_port
+        .map(|p| format!(" --port {p}"))
+        .unwrap_or_default();
+    format!(
+        "set -eu; \
+         export PATH=\"$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\"; \
+         curl -fsSL --connect-timeout 15 --max-time 30 https://raw.githubusercontent.com/{repo}/main/deploy/install.sh | ORBIT_GITHUB_REPO='{repo}' sh >/dev/null; \
+         orbit daemon up{port_flag} >/dev/null; \
+         if [ -f \"$HOME/.orbit/relay.json\" ] && orbit relay status 2>/dev/null | grep -q 'RUNNING'; then orbit relay up >/dev/null || true; fi; \
+         orbit --version; \
+         orbit pair"
+    )
+}
+
 /// One-click remote Orbit Daemon upgrade & restart over SSH (preserving per-user port isolation).
 pub fn upgrade_remote_daemon_over_ssh(
     alias: &str,
     explicit_port: Option<u16>,
 ) -> Result<(String, Option<String>), String> {
     let repo = orbit_protocol::configured_github_repo();
-    let port_flag = explicit_port
-        .map(|p| format!(" --port {p}"))
-        .unwrap_or_default();
-    let remote_script = format!(
-        "set -eu; \
-         export PATH=\"$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\"; \
-         curl -fsSL https://raw.githubusercontent.com/{repo}/main/deploy/install.sh | ORBIT_GITHUB_REPO='{repo}' sh >/dev/null 2>&1; \
-         orbit daemon up{port_flag} >/dev/null 2>&1; \
-         if [ -f \"$HOME/.orbit/relay.json\" ] && orbit relay status 2>/dev/null | grep -q 'RUNNING'; then orbit relay up >/dev/null 2>&1 || true; fi; \
-         orbit --version; \
-         orbit pair"
-    );
+    let remote_script = build_ssh_remote_upgrade_script(&repo, explicit_port);
 
     let out = build_ssh_command()
         .args([
@@ -3860,5 +3864,19 @@ mod tests {
         )
         .expect_err("half-specified named tunnel must be rejected");
         assert!(err.contains("Named Cloudflare Tunnel requires both"));
+    }
+
+    #[test]
+    fn ssh_remote_upgrade_script_preserves_stderr_and_respects_optional_port() {
+        let without_port = build_ssh_remote_upgrade_script("danielgaoyy/orbit", None);
+        assert!(without_port.contains("--connect-timeout 15"));
+        assert!(without_port.contains("sh >/dev/null;"));
+        assert!(without_port.contains("orbit daemon up >/dev/null;"));
+        assert!(!without_port.contains("--port "));
+        assert!(!without_port.contains("sh >/dev/null 2>&1"));
+        assert!(!without_port.contains("orbit daemon up >/dev/null 2>&1"));
+
+        let with_port = build_ssh_remote_upgrade_script("danielgaoyy/orbit", Some(6870));
+        assert!(with_port.contains("orbit daemon up --port 6870 >/dev/null;"));
     }
 }

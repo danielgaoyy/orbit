@@ -1063,6 +1063,11 @@ jobs:
           rm -f _internal-*
           ls -la
           chmod +x orbit-cli-*
+          for cli_asset in orbit-cli-macos-arm64 orbit-cli-linux-arm64 orbit-cli-linux-x64 orbit-windows-x86_64.exe; do
+            if [ -f "$cli_asset" ]; then
+              gzip -n -6 -k -f "$cli_asset"
+            fi
+          done
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Prepare Release Notes
@@ -1108,9 +1113,13 @@ jobs:
             release-dist/Orbit-Windows-x64.msi
             release-dist/Orbit-Windows-x64-setup.exe
             release-dist/orbit-cli-macos-arm64
+            release-dist/orbit-cli-macos-arm64.gz
             release-dist/orbit-cli-linux-arm64
+            release-dist/orbit-cli-linux-arm64.gz
             release-dist/orbit-cli-linux-x64
+            release-dist/orbit-cli-linux-x64.gz
             release-dist/orbit-windows-x86_64.exe
+            release-dist/orbit-windows-x86_64.exe.gz
             release-dist/Orbit-Android-*.apk
             release-dist/Orbit-iOS-sideload.ipa
             release-dist/Orbit-HarmonyOS.hap

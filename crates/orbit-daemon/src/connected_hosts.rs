@@ -1841,21 +1841,24 @@ async fn upgrade_single_saved_peer(
         return RemotePeerUpgradeOutcome::Failed(format!("failed to send UpgradeDaemon: {e}"));
     }
 
-    let wait_res = tokio::time::timeout(Duration::from_secs(95), async {
-        while let Some(incoming) = rx.recv().await {
-            match incoming {
-                WireMessage::Ack { request_id } if request_id == req_id => return Ok(()),
-                WireMessage::RpcError {
-                    request_id: Some(r),
-                    message,
-                    ..
-                } if r == req_id => return Err(message),
-                _ => {}
+    let wait_res = tokio::time::timeout(
+        crate::server::upgrade::RELEASE_DOWNLOAD_TOTAL_TIMEOUT,
+        async {
+            while let Some(incoming) = rx.recv().await {
+                match incoming {
+                    WireMessage::Ack { request_id } if request_id == req_id => return Ok(()),
+                    WireMessage::RpcError {
+                        request_id: Some(r),
+                        message,
+                        ..
+                    } if r == req_id => return Err(message),
+                    _ => {}
+                }
             }
-        }
-        // Connection drop right after daemon spawns hot-restart is expected & healthy.
-        Ok(())
-    })
+            // Connection drop right after daemon spawns hot-restart is expected & healthy.
+            Ok(())
+        },
+    )
     .await;
 
     match wait_res {

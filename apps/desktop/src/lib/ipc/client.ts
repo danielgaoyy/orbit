@@ -257,6 +257,7 @@ export const orbitIpc = {
   flushQueuedPromptNow: (hostId: string, agentId: string, queueId: string): Promise<void> => invokeVoid("flush_queued_prompt_now", { hostId, agentId, queueId }),
   reorderQueuedPrompts: (hostId: string, agentId: string, queueIds: string[]): Promise<void> => invokeVoid("reorder_queued_prompts", { hostId, agentId, queueIds }),
   interruptAgent: agentVoid("interrupt_agent"),
+  interruptAgentAndContinue: agentVoid("interrupt_agent_and_continue"),
   setSessionMode: (hostId: string, agentId: string, mode: T.SessionMode): Promise<void> => invokeVoid("set_session_mode", { hostId, agentId, mode }),
   setAgentConfig: (hostId: string, agentId: string, model: string | null, effort: T.ReasoningEffort | null, fastMode?: boolean | null): Promise<void> =>
     invokeVoid("set_agent_config", { hostId, agentId, model, effort, ...(fastMode !== undefined ? { fastMode } : {}) }),

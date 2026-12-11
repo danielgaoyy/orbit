@@ -420,5 +420,6 @@ pub fn make_seed_agent(agent_id: &str, ws_id: &str, cwd: &str, title: &str) -> A
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     }
 }

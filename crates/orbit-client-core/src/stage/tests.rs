@@ -718,6 +718,8 @@ fn wakeup_live_detail_work_duration_compactions_and_insights_match_desktop() {
             source: "cron".into(),
             turn_id: "wk_cron".into(),
         },
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: "Waking (cron)".into(),
         is_running: true,
         is_foreground_running: true,
@@ -905,6 +907,8 @@ fn derive_session_insights_separates_background_tasks_from_foreground_shells_and
         } else {
             AgentStatus::Idle
         },
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: status_label.into(),
         is_running: running,
         is_foreground_running: running,
@@ -1168,6 +1172,8 @@ fn derive_session_insights_filters_legacy_manage_subagents_and_syncs_provider_su
         } else {
             AgentStatus::Idle
         },
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: status_label.into(),
         is_running: running,
         is_foreground_running: running,
@@ -1439,10 +1445,15 @@ fn background_waiting_keeps_tasks_visible_when_foreground_is_idle() {
         effort: None,
         fast_mode: false,
         mode: SessionMode::FullAccess,
-        status: AgentStatus::AutonomousWakeup {
-            turn_id: "bgwait_1".into(),
-            source: "waiting:1 background task".into(),
+        status: AgentStatus::Waiting {
+            turn_id: Some("bgwait_1".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                background_tasks: 1,
+                ..Default::default()
+            },
         },
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: "1 background task".into(),
         is_running: false,
         is_foreground_running: false,
@@ -3621,13 +3632,18 @@ fn derive_session_insights_classifies_schedule_timer_background_task_as_timer_ki
         fast_mode: false,
         mode: orbit_protocol::SessionMode::Default,
         status: if is_bg_waiting {
-            orbit_protocol::AgentStatus::AutonomousWakeup {
-                turn_id: "bgwait_timer".into(),
-                source: "waiting:1 timer".into(),
+            orbit_protocol::AgentStatus::Waiting {
+                turn_id: Some("bgwait_timer".into()),
+                waiting_on: orbit_protocol::AgentWaitingSummary {
+                    timers: 1,
+                    ..Default::default()
+                },
             }
         } else {
             orbit_protocol::AgentStatus::Idle
         },
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: status_label.into(),
         is_running: false,
         is_foreground_running: false,
@@ -3766,6 +3782,8 @@ fn closed_or_archived_agent_suppresses_stale_unresolved_permission_and_question_
         fast_mode: false,
         mode: orbit_protocol::SessionMode::Default,
         status: orbit_protocol::AgentStatus::Closed,
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: "Closed".into(),
         is_running: false,
         is_foreground_running: false,
@@ -3957,6 +3975,8 @@ fn derive_session_insights_ignores_running_provider_subagents_when_parent_archiv
         fast_mode: false,
         mode: SessionMode::FullAccess,
         status,
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: "Idle".into(),
         is_running: false,
         is_foreground_running: false,
@@ -4307,6 +4327,8 @@ fn managed_subagents_with_pending_async_work_stay_running_in_session_insights() 
         fast_mode: false,
         mode: orbit_protocol::SessionMode::AcceptEdits,
         status,
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: status_label.into(),
         is_running: false,
         is_foreground_running: false,
@@ -4353,9 +4375,12 @@ fn managed_subagents_with_pending_async_work_stay_running_in_session_insights() 
     let mut bg_child = mk_card(
         "ag_child_bg",
         Some("ag_parent"),
-        AgentStatus::AutonomousWakeup {
-            turn_id: "t_bg".into(),
-            source: "waiting:cargo test fail_fast".into(),
+        AgentStatus::Waiting {
+            turn_id: Some("t_bg".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                background_tasks: 1,
+                ..Default::default()
+            },
         },
         "Waiting (cargo test fail_fast)",
     );
@@ -4449,10 +4474,15 @@ fn duplicate_call_id_upgrade_and_timer_waiting_parent_settle_unbound_subagents()
         effort: None,
         fast_mode: false,
         mode: orbit_protocol::SessionMode::Default,
-        status: orbit_protocol::AgentStatus::AutonomousWakeup {
-            turn_id: "bgwait_timer".into(),
-            source: "waiting:1 timer".into(),
+        status: orbit_protocol::AgentStatus::Waiting {
+            turn_id: Some("bgwait_timer".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                timers: 1,
+                ..Default::default()
+            },
         },
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: "Waiting".into(),
         is_running: true,
         is_foreground_running: false,
@@ -4494,6 +4524,8 @@ fn duplicate_call_id_upgrade_and_timer_waiting_parent_settle_unbound_subagents()
     let child_archived = AgentCardView {
         agent_id: "ag_r2".into(),
         status: orbit_protocol::AgentStatus::Idle,
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: None,
         status_label: "Idle".into(),
         is_running: false,
         is_background_waiting: false,

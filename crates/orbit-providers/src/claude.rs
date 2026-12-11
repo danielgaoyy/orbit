@@ -1029,27 +1029,37 @@ async fn handle_claude_task_notification(
     }
 }
 
-fn claude_bg_waiting_source_label(
+fn claude_waiting_summary(
     bg_bash_tasks: &HashMap<String, (String, ToolCallDetail, BackgroundTaskInfo)>,
-) -> String {
-    let count = bg_bash_tasks.len();
-    let all_timers = count > 0
-        && bg_bash_tasks.values().all(|(_, detail, _)| {
-            matches!(
-                detail,
-                ToolCallDetail::Generic { tool_name, .. } if tool_name == "schedule"
-            )
+    declared_tasks: &HashMap<String, ProviderSubagentDescriptor>,
+) -> orbit_protocol::AgentWaitingSummary {
+    let mut timers: u32 = 0;
+    let mut background_tasks: u32 = 0;
+    for (_, detail, bg_info) in bg_bash_tasks.values() {
+        let is_timer = matches!(
+            detail,
+            ToolCallDetail::Generic { tool_name, .. }
+                if tool_name.eq_ignore_ascii_case("schedule")
+                    || tool_name.eq_ignore_ascii_case("croncreate")
+        ) || bg_info.label.as_deref().is_some_and(|l| {
+            let lower = l.trim().to_ascii_lowercase();
+            lower.starts_with("timer:") || lower.starts_with("cron:")
         });
-    if all_timers {
-        if count <= 1 {
-            "waiting:1 timer".to_string()
+        if is_timer {
+            timers = timers.saturating_add(1);
         } else {
-            format!("waiting:{count} timers")
+            background_tasks = background_tasks.saturating_add(1);
         }
-    } else if count <= 1 {
-        "waiting:1 background task".to_string()
-    } else {
-        format!("waiting:{count} background tasks")
+    }
+    let subagents = declared_tasks
+        .values()
+        .filter(|d| d.status == ProviderSubagentStatus::Running)
+        .count() as u32;
+    orbit_protocol::AgentWaitingSummary {
+        timers,
+        subagents,
+        background_tasks,
+        goals: 0,
     }
 }
 
@@ -2601,7 +2611,9 @@ impl ClaudeActorState {
                     && self.autonomous_wakeup_turn_id.is_none()
                     && self.bg_wait_turn_id.is_some()
                 {
-                    if self.bg_bash_tasks.is_empty() {
+                    let waiting_on =
+                        claude_waiting_summary(&self.bg_bash_tasks, &self.declared_tasks);
+                    if waiting_on.is_empty() {
                         self.bg_wait_turn_id = None;
                         let _ = self
                             .evt_tx
@@ -2610,9 +2622,9 @@ impl ClaudeActorState {
                     } else if let Some(ref wait_tid) = self.bg_wait_turn_id {
                         let _ = self
                             .evt_tx
-                            .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                                turn_id: wait_tid.clone(),
-                                source: claude_bg_waiting_source_label(&self.bg_bash_tasks),
+                            .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                                turn_id: Some(wait_tid.clone()),
+                                waiting_on,
                             }))
                             .await;
                     }
@@ -3410,14 +3422,17 @@ impl ClaudeActorState {
                     recoverable: true,
                 }))
                 .await;
-        } else if !self.user_interrupted && !self.bg_bash_tasks.is_empty() {
+        } else if !self.user_interrupted
+            && !claude_waiting_summary(&self.bg_bash_tasks, &self.declared_tasks).is_empty()
+        {
             let wait_tid = format!("bgwait_{}", Uuid::new_v4().simple());
+            let waiting_on = claude_waiting_summary(&self.bg_bash_tasks, &self.declared_tasks);
             self.bg_wait_turn_id = Some(wait_tid.clone());
             let _ = self
                 .evt_tx
-                .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                    turn_id: wait_tid,
-                    source: claude_bg_waiting_source_label(&self.bg_bash_tasks),
+                .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                    turn_id: Some(wait_tid),
+                    waiting_on,
                 }))
                 .await;
         } else {
@@ -3560,13 +3575,15 @@ async fn run_claude_actor(
             &mut bg_tool_uses,
         );
         if active_turn_id.is_none() {
-            if !bg_bash_tasks.is_empty() {
+            let empty_declared = HashMap::new();
+            let waiting_on = claude_waiting_summary(&bg_bash_tasks, &empty_declared);
+            if !waiting_on.is_empty() {
                 let wait_tid = format!("bgwait_{}", Uuid::new_v4().simple());
                 if cfg.persisted_bg_wait {
                     let _ = evt_tx
-                        .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                            turn_id: wait_tid.clone(),
-                            source: claude_bg_waiting_source_label(&bg_bash_tasks),
+                        .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                            turn_id: Some(wait_tid.clone()),
+                            waiting_on,
                         }))
                         .await;
                 }
@@ -8270,8 +8287,14 @@ mod tests {
                     );
                 }
                 DriverEvent::StatusChanged(
-                    ref st @ AgentStatus::AutonomousWakeup { ref turn_id, .. },
-                ) if st.is_background_waiting() && !st.is_foreground_busy() => {
+                    ref st @ AgentStatus::Waiting {
+                        turn_id: Some(ref turn_id),
+                        waiting_on,
+                    },
+                ) if st.is_waiting()
+                    && !st.is_foreground_busy()
+                    && waiting_on.background_tasks == 1 =>
+                {
                     assert!(turn_id.starts_with("bgwait_"));
                     break;
                 }
@@ -8313,7 +8336,7 @@ mod tests {
                 .expect("bgwait 2")
                 .expect("ev");
             if let DriverEvent::StatusChanged(ref st) = ev
-                && st.is_background_waiting()
+                && st.is_waiting()
             {
                 break;
             }
@@ -9149,6 +9172,84 @@ mod tests {
                     true
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn claude_waiting_summary_preserves_mixed_timers_bg_tasks_and_subagents() {
+        let mut bg = HashMap::new();
+        bg.insert(
+            "t1".to_string(),
+            (
+                "call_timer".to_string(),
+                ToolCallDetail::Generic {
+                    tool_name: "CronCreate".to_string(),
+                    arguments_json: "{}".to_string(),
+                },
+                BackgroundTaskInfo {
+                    task_id: Some("t1".to_string()),
+                    label: Some("Timer: 2m".to_string()),
+                    log_path: None,
+                },
+            ),
+        );
+        bg.insert(
+            "t2".to_string(),
+            (
+                "call_render".to_string(),
+                ToolCallDetail::Shell {
+                    command: "ffmpeg -i a.mp4 out.mp4".to_string(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                BackgroundTaskInfo {
+                    task_id: Some("t2".to_string()),
+                    label: Some("ffmpeg render".to_string()),
+                    log_path: None,
+                },
+            ),
+        );
+        let now = Utc::now();
+        let mut declared = HashMap::new();
+        declared.insert(
+            "sub_running".to_string(),
+            ProviderSubagentDescriptor {
+                subagent_id: "sub_running".to_string(),
+                parent_agent_id: "ag_parent".to_string(),
+                parent_subagent_id: None,
+                title: "Researcher".to_string(),
+                subtitle: None,
+                model: None,
+                status: ProviderSubagentStatus::Running,
+                created_at: now,
+                updated_at: now,
+            },
+        );
+        declared.insert(
+            "sub_done".to_string(),
+            ProviderSubagentDescriptor {
+                subagent_id: "sub_done".to_string(),
+                parent_agent_id: "ag_parent".to_string(),
+                parent_subagent_id: None,
+                title: "Done".to_string(),
+                subtitle: None,
+                model: None,
+                status: ProviderSubagentStatus::Completed,
+                created_at: now,
+                updated_at: now,
+            },
+        );
+
+        let summary = claude_waiting_summary(&bg, &declared);
+        assert_eq!(
+            summary,
+            orbit_protocol::AgentWaitingSummary {
+                timers: 1,
+                subagents: 1,
+                background_tasks: 1,
+                goals: 0,
+            }
         );
     }
 }

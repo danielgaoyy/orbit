@@ -4,11 +4,27 @@ export type { ParsedVoiceRpcError } from "../voice-audio-pcm.ts";
 export type { SessionTier } from "../session-tier.ts";
 export type { PromptDispatchMode } from "../agent-status.ts";
 
+export type ForegroundTurnPhase = "thinking" | "working" | "responding" | "compacting";
+
+export type AgentActivityState =
+  | "idle"
+  | "initializing"
+  | "thinking"
+  | "working"
+  | "awaiting_permission"
+  | "waiting_for_subagent"
+  | "waiting_for_background_task"
+  | "waiting_for_timer"
+  | "waiting_for_goal"
+  | "error"
+  | "closed";
+
 export type AgentStatus =
   | { state: "initializing" }
   | { state: "idle" }
   | { state: "running"; turn_id?: string }
   | { state: "autonomous_wakeup"; turn_id?: string; source?: string }
+  | { state: "waiting"; turn_id?: string | null; waiting_on?: AgentWaitingSummary }
   | { state: "awaiting_permission"; turn_id?: string; request_id?: string }
   | { state: "error"; message?: string; recoverable?: boolean }
   | { state: "closed" };
@@ -1362,6 +1378,8 @@ export interface AgentCardView {
   fast_mode?: boolean;
   mode: SessionMode;
   status?: AgentStatus;
+  activity_state?: AgentActivityState;
+  foreground_phase?: ForegroundTurnPhase | null;
   status_label: string;
   is_running: boolean;
   is_foreground_running?: boolean;

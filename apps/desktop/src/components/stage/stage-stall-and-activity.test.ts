@@ -301,8 +301,9 @@ describe("Stage stall detection and streaming-tail trailing activity", () => {
       assert.doesNotMatch(html, /Interrupt &amp; continue/);
     }
 
-    // Contrast: when the agent is genuinely actively thinking (`Working`) with no waiting label,
-    // TurnStageSection DOES render the trailing thinking disclosure (`Thinking…`).
+    // Contrast: when the agent is genuinely actively working (`Working`) with no waiting label,
+    // TurnStageSection renders `Working…` (NOT false `Thinking…`), while explicit `thinking`
+    // foregroundPhase renders `Thinking…` with the thinking glyph.
     const workingHtml = renderToStaticMarkup(
       createElement(TurnStageSection, {
         turn: settledTimerTurn,
@@ -310,6 +311,8 @@ describe("Stage stall detection and streaming-tail trailing activity", () => {
         isLastTurn: true,
         hasLiveBackgroundTasks: true,
         agentStatusLabel: "Working",
+        agentActivityState: "working",
+        agentForegroundPhase: "working",
         isNetworkOffline: false,
         autoFoldCompleted: true,
         hostId: "local",
@@ -322,7 +325,59 @@ describe("Stage stall detection and streaming-tail trailing activity", () => {
         onPreviewImage: () => {},
       }),
     );
-    assert.match(workingHtml, /Thinking/);
+    assert.match(workingHtml, /Working…/);
+    assert.doesNotMatch(workingHtml, /Thinking…|lucide-brain/);
+
+    const thinkingHtml = renderToStaticMarkup(
+      createElement(TurnStageSection, {
+        turn: settledTimerTurn,
+        isTurnActive: true,
+        isLastTurn: true,
+        hasLiveBackgroundTasks: true,
+        agentStatusLabel: "Thinking",
+        agentActivityState: "thinking",
+        agentForegroundPhase: "thinking",
+        isNetworkOffline: false,
+        autoFoldCompleted: true,
+        hostId: "local",
+        cwd: "/tmp/repo",
+        agentId: "ag_1",
+        thinkingSignature: "",
+        getThinkingDurationMs: () => null,
+        holdViewport: () => {},
+        onRequestRewind: () => {},
+        onPreviewImage: () => {},
+      }),
+    );
+    assert.match(thinkingHtml, /Thinking…/);
+    assert.match(thinkingHtml, /lucide-brain/);
+
+    // Passive waiting_for_subagent / waiting_for_timer via canonical agentActivityState
+    // suppresses trailing Thinking/Working disclosure even without legacy hasLiveBackgroundTasks.
+    for (const passiveState of ["waiting_for_subagent", "waiting_for_timer", "waiting_for_background_task"] as const) {
+      const passiveHtml = renderToStaticMarkup(
+        createElement(TurnStageSection, {
+          turn: settledTimerTurn,
+          isTurnActive: true,
+          isLastTurn: true,
+          hasLiveBackgroundTasks: false,
+          agentStatusLabel: "Waiting",
+          agentActivityState: passiveState,
+          agentForegroundPhase: null,
+          isNetworkOffline: false,
+          autoFoldCompleted: true,
+          hostId: "local",
+          cwd: "/tmp/repo",
+          agentId: "ag_1",
+          thinkingSignature: "",
+          getThinkingDurationMs: () => null,
+          holdViewport: () => {},
+          onRequestRewind: () => {},
+          onPreviewImage: () => {},
+        }),
+      );
+      assert.doesNotMatch(passiveHtml, /Thinking…|Working…|lucide-brain/);
+    }
   });
 
   it("renders CompactingStatusRow without trailing Thinking… on live compaction and hides orphaned compact-live segments when settled", async () => {
@@ -399,7 +454,8 @@ describe("Stage stall detection and streaming-tail trailing activity", () => {
       }),
     );
     assert.match(doneActiveHtml, /Context compacted automatically/i);
-    assert.match(doneActiveHtml, /Thinking/);
+    assert.match(doneActiveHtml, /Working/);
+    assert.doesNotMatch(doneActiveHtml, /Thinking…/);
 
     const orphanedInactiveHtml = renderToStaticMarkup(
       createElement(TurnStageSection, {

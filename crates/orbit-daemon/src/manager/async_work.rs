@@ -50,13 +50,14 @@ impl PendingAsyncWork {
     }
 }
 
-/// Atomic single-lock cache pairing `has_pending_async_work` and structured `waiting_on` per agent
-/// so concurrent writers and WebSocket broadcast readers never observe a torn `(false, Some(...))`
-/// state while preserving valid notification-grace `(true, None)` snapshots.
+/// Atomic single-lock cache pairing `has_pending_async_work`, structured `waiting_on`, and live
+/// `foreground_phase` per agent so concurrent writers and WebSocket broadcast readers never
+/// observe a torn state while preserving valid notification-grace `(true, None)` snapshots.
 #[derive(Debug, Default)]
 pub(super) struct AsyncWorkCache {
     pub(super) pending: std::collections::HashSet<String>,
     pub(super) waiting: HashMap<String, orbit_protocol::AgentWaitingSummary>,
+    pub(super) foreground_phase: HashMap<String, orbit_protocol::ForegroundTurnPhase>,
 }
 
 impl AsyncWorkCache {
@@ -80,8 +81,21 @@ impl AsyncWorkCache {
         pending_changed || waiting_changed
     }
 
+    pub(super) fn sync_foreground_phase(
+        &mut self,
+        agent_id: &str,
+        phase: Option<orbit_protocol::ForegroundTurnPhase>,
+    ) -> bool {
+        match phase {
+            Some(p) => self.foreground_phase.insert(agent_id.to_string(), p) != Some(p),
+            None => self.foreground_phase.remove(agent_id).is_some(),
+        }
+    }
+
     pub(super) fn clear(&mut self, agent_id: &str) -> bool {
-        self.sync(agent_id, false, None)
+        let changed = self.sync(agent_id, false, None);
+        let phase_changed = self.sync_foreground_phase(agent_id, None);
+        changed || phase_changed
     }
 }
 
@@ -247,6 +261,39 @@ impl AgentOrchestrator {
             .sync(agent_id, pending, waiting)
     }
 
+    pub(super) fn sync_foreground_phase(
+        &self,
+        agent_id: &str,
+        phase: Option<orbit_protocol::ForegroundTurnPhase>,
+    ) -> bool {
+        self.async_work_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sync_foreground_phase(agent_id, phase)
+    }
+
+    pub(super) fn cached_raw_foreground_phase(
+        &self,
+        agent_id: &str,
+    ) -> Option<orbit_protocol::ForegroundTurnPhase> {
+        self.async_work_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .foreground_phase
+            .get(agent_id)
+            .copied()
+    }
+
+    pub fn cached_foreground_phase(
+        &self,
+        agent: &AgentSummary,
+    ) -> Option<orbit_protocol::ForegroundTurnPhase> {
+        if agent.archived_at.is_some() || !agent.status.is_foreground_busy() {
+            return None;
+        }
+        self.cached_raw_foreground_phase(&agent.agent_id)
+    }
+
     /// Atomic O(1) snapshot of `(has_pending_async_work, waiting_on)` under a single lock so
     /// unrelated `AgentUpdated` broadcasts (auto-naming, pin, seq bumps) never observe a torn
     /// `(false, Some(...))` pair while still preserving valid grace-window `(true, None)` states.
@@ -277,24 +324,11 @@ impl AgentOrchestrator {
                     .filter(|w| !w.is_empty()),
             )
         };
-        let waiting_on = cached_waiting.or_else(|| {
-            if agent.status.is_background_waiting() {
-                let (timers, background_tasks) = agent.status.provider_waiting_counts();
-                let w = orbit_protocol::AgentWaitingSummary {
-                    timers,
-                    subagents: 0,
-                    background_tasks,
-                    goals: 0,
-                };
-                (!w.is_empty()).then_some(w)
-            } else {
-                None
-            }
-        });
-        let has_pending = agent.status.is_background_waiting()
-            || in_grace
-            || cached_pending
-            || waiting_on.is_some();
+        let status_waiting = agent.status.waiting_summary();
+        let merged = cached_waiting.unwrap_or_default().merge_max(status_waiting);
+        let waiting_on = (!merged.is_empty()).then_some(merged);
+        let has_pending =
+            agent.status.is_waiting() || in_grace || cached_pending || waiting_on.is_some();
         (has_pending, waiting_on)
     }
 
@@ -340,7 +374,7 @@ impl AgentOrchestrator {
         if matches!(status, AgentStatus::Closed | AgentStatus::Error { .. }) {
             return false;
         }
-        if status.is_background_waiting() {
+        if status.is_waiting() {
             return true;
         }
         if store
@@ -423,7 +457,7 @@ impl AgentOrchestrator {
             *steps += 1;
             let active = child.status.is_foreground_busy()
                 || matches!(child.status, AgentStatus::AwaitingPermission { .. })
-                || child.status.is_background_waiting()
+                || child.status.is_waiting()
                 || grace_agents.is_some_and(|ids| ids.contains(&child.agent_id))
                 || Self::node_has_intrinsic_async_work(store, &child.agent_id, &child.status)
                 || Self::has_owned_non_cyclic_finish_subs_inner(
@@ -520,7 +554,7 @@ impl AgentOrchestrator {
             }
             if child.status.is_foreground_busy()
                 || matches!(child.status, AgentStatus::AwaitingPermission { .. })
-                || child.status.is_background_waiting()
+                || child.status.is_waiting()
                 || grace_agents.is_some_and(|ids| ids.contains(&child.agent_id))
             {
                 return true;
@@ -673,7 +707,7 @@ impl AgentOrchestrator {
                 let mut steps = 0usize;
                 let active = child.status.is_foreground_busy()
                     || matches!(child.status, AgentStatus::AwaitingPermission { .. })
-                    || child.status.is_background_waiting()
+                    || child.status.is_waiting()
                     || Self::node_has_intrinsic_async_work(store, &child.agent_id, &child.status)
                     || Self::has_owned_non_cyclic_finish_subs_inner(
                         store,
@@ -725,7 +759,7 @@ impl AgentOrchestrator {
                 }
                 if child.status.is_foreground_busy()
                     || matches!(child.status, AgentStatus::AwaitingPermission { .. })
-                    || child.status.is_background_waiting()
+                    || child.status.is_waiting()
                 {
                     active_ids.insert(child.agent_id);
                     continue;
@@ -782,7 +816,8 @@ impl AgentOrchestrator {
                 .list_open_provider_bg_tasks(agent_id)
                 .unwrap_or_default()
         };
-        let status_bg_waiting = status.is_background_waiting();
+        let status_waiting = status.waiting_summary();
+        let status_bg_waiting = status.is_waiting();
         let provider_background_waiting = status_bg_waiting || !open_bg_tasks.is_empty();
         let active_managed_subagents = Self::has_active_managed_descendants_in_store_with_grace(
             store,
@@ -828,6 +863,8 @@ impl AgentOrchestrator {
             });
 
         // Structured waiting counts (pure real dependencies; strictly excludes grace windows).
+        // Component-wise max reconciles live `AgentStatus::Waiting.waiting_on` with persisted
+        // SQLite rows without double-counting or cross-contaminating subagents/timers/bg tasks.
         let open_bg_timers = open_bg_tasks
             .iter()
             .filter(|(_, kind)| kind == "timer")
@@ -836,23 +873,10 @@ impl AgentOrchestrator {
             .iter()
             .filter(|(_, kind)| kind != "timer")
             .count() as u32;
-        let (prov_timers, prov_bg) = if status_bg_waiting {
-            status.provider_waiting_counts()
-        } else {
-            (0, 0)
-        };
-        let prov_total = prov_timers.saturating_add(prov_bg);
-        let open_bg_total = open_bg_timers.saturating_add(open_bg_non_timer);
-        let (provider_timers, provider_bg_tasks) = if prov_total > open_bg_total {
-            let extra = prov_total - open_bg_total;
-            if prov_bg == 0 && prov_timers > 0 {
-                (open_bg_timers.saturating_add(extra), open_bg_non_timer)
-            } else {
-                (open_bg_timers, open_bg_non_timer.saturating_add(extra))
-            }
-        } else {
-            (open_bg_timers, open_bg_non_timer)
-        };
+        let provider_timers = open_bg_timers.max(status_waiting.timers);
+        let provider_bg_tasks = open_bg_non_timer.max(status_waiting.background_tasks);
+        let provider_subagents = running_provider_subagents_count.max(status_waiting.subagents);
+        let provider_goals = u32::from(active_goal_run).max(status_waiting.goals);
         let managed_and_sub_count = if active_managed_subagents || pending_finish_subscriptions {
             Self::count_active_subagents_without_grace(store, agent_id, self_host_id)
         } else {
@@ -860,9 +884,9 @@ impl AgentOrchestrator {
         };
         let waiting = orbit_protocol::AgentWaitingSummary {
             timers: armed_timers_count.saturating_add(provider_timers),
-            subagents: managed_and_sub_count.saturating_add(running_provider_subagents_count),
+            subagents: managed_and_sub_count.saturating_add(provider_subagents),
             background_tasks: provider_bg_tasks,
-            goals: u32::from(active_goal_run),
+            goals: provider_goals,
         };
 
         PendingAsyncWork {
@@ -1007,6 +1031,14 @@ impl AgentOrchestrator {
             for (aid, pending, waiting_on) in updates {
                 guard.sync(&aid, pending, waiting_on);
             }
+            for ag in &mut agents {
+                ag.foreground_phase = if ag.archived_at.is_none() && ag.status.is_foreground_busy()
+                {
+                    guard.foreground_phase.get(&ag.agent_id).copied()
+                } else {
+                    None
+                };
+            }
             agents
         })
         .await
@@ -1045,6 +1077,8 @@ impl AgentOrchestrator {
         {
             let pending = ag.has_pending_async_work;
             let waiting = ag.waiting_on;
+            let mut ag = ag;
+            ag.foreground_phase = self.cached_foreground_phase(&ag);
             if self.sync_async_work_cache(agent_id, pending, waiting) {
                 let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
             }
@@ -1082,7 +1116,7 @@ impl AgentOrchestrator {
                     let should_defer = !ag.background
                         && ag.attention == AttentionState::None
                         && ((matches!(ag.status, AgentStatus::Idle) && ag.latest_seq > 0)
-                            || ag.status.is_background_waiting());
+                            || ag.status.is_waiting());
                     out.push((ag.agent_id, should_defer, work.waiting_on()));
                 }
                 out

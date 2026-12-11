@@ -517,6 +517,8 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
               isTurnActive={turnActive}
               isLastTurn={isLast}
               agentStatusLabel={turnActive ? agentStatusLabel : null}
+              agentActivityState={turnActive ? agentMeta.activityState : null}
+              agentForegroundPhase={turnActive ? agentMeta.foregroundPhase : null}
               agentForegroundStartedAtMs={turnActive ? agentMeta.foregroundStartedAtMs : null}
               agentParentSource={turn.turn_index === 0 ? agentMeta.parentSource : null}
               hasLiveBackgroundTasks={turnActive && hasLiveBackgroundTasks}

@@ -380,8 +380,90 @@ impl AgentWaitingSummary {
         self.subagents > 0 || self.background_tasks > 0 || self.goals > 0
     }
 
+    /// Component-wise maximum across two waiting summaries (prevents double counting when
+    /// merging provider-reported wait state with persisted SQLite dependency counts).
+    pub const fn merge_max(self, other: Self) -> Self {
+        Self {
+            timers: if self.timers >= other.timers {
+                self.timers
+            } else {
+                other.timers
+            },
+            subagents: if self.subagents >= other.subagents {
+                self.subagents
+            } else {
+                other.subagents
+            },
+            background_tasks: if self.background_tasks >= other.background_tasks {
+                self.background_tasks
+            } else {
+                other.background_tasks
+            },
+            goals: if self.goals >= other.goals {
+                self.goals
+            } else {
+                other.goals
+            },
+        }
+    }
+
+    /// Parse legacy `"waiting:..."` source strings (from pre-refactor SQLite rows or older remote
+    /// daemons) into a structured [`AgentWaitingSummary`].
+    pub fn parse_legacy_waiting_source(source: &str) -> Self {
+        let rest = source
+            .trim()
+            .strip_prefix("waiting:")
+            .unwrap_or(source.trim());
+        let mut timers: u32 = 0;
+        let mut subagents: u32 = 0;
+        let mut background_tasks: u32 = 0;
+        let mut goals: u32 = 0;
+        for part in rest.split([',', '+']) {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let count = trimmed
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.parse::<u32>().ok())
+                .unwrap_or(1)
+                .max(1);
+            if trimmed == "timer"
+                || trimmed == "timers"
+                || trimmed.ends_with(" timer")
+                || trimmed.ends_with(" timers")
+            {
+                timers = timers.saturating_add(count);
+            } else if trimmed == "subagent"
+                || trimmed == "subagents"
+                || trimmed.ends_with(" subagent")
+                || trimmed.ends_with(" subagents")
+            {
+                subagents = subagents.saturating_add(count);
+            } else if trimmed == "goal"
+                || trimmed == "goals"
+                || trimmed.ends_with(" goal")
+                || trimmed.ends_with(" goals")
+            {
+                goals = goals.saturating_add(count);
+            } else {
+                background_tasks = background_tasks.saturating_add(count);
+            }
+        }
+        if timers == 0 && subagents == 0 && background_tasks == 0 && goals == 0 {
+            background_tasks = 1;
+        }
+        Self {
+            timers,
+            subagents,
+            background_tasks,
+            goals,
+        }
+    }
+
     /// Concise English waiting summary (e.g. `"Waiting for 1 timer"`, `"Waiting for 2 subagents"`,
-    /// `"Waiting for 1 timer, 2 subagents"`). Returns `None` when empty.
+    /// `"Waiting for 1 background task, 1 timer"`). Returns `None` when empty.
     pub fn waiting_label(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::with_capacity(4);
         if self.subagents > 0 {
@@ -420,8 +502,114 @@ impl AgentWaitingSummary {
     }
 }
 
+/// Live execution phase within an active foreground turn (`Running` or active `AutonomousWakeup`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForegroundTurnPhase {
+    /// Model is actively reasoning (`assistant_thinking`).
+    Thinking,
+    /// Executing synchronous tools or coordinating foreground turn steps.
+    Working,
+    /// Streaming visible assistant prose (`assistant_message` with `streaming == true`).
+    Responding,
+    /// Compacting session context (`compaction_live`).
+    Compacting,
+}
+
+/// Single canonical, mutually-exclusive high-level activity state for a session.
+///
+/// Enforces strict separation across all layers and clients:
+/// - Stopped / terminal: `Idle`, `Error`, `Closed`
+/// - Interactive human gate: `AwaitingPermission`
+/// - Active foreground execution: `Initializing`, `Thinking`, `Working`
+/// - Passive asynchronous waiting (foreground settled; user/peer prompts dispatch immediately):
+///   `WaitingForSubagent`, `WaitingForBackgroundTask`, `WaitingForTimer`, `WaitingForGoal`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentActivityState {
+    #[default]
+    Idle,
+    Initializing,
+    Thinking,
+    Working,
+    AwaitingPermission,
+    WaitingForSubagent,
+    WaitingForBackgroundTask,
+    WaitingForTimer,
+    WaitingForGoal,
+    Error,
+    Closed,
+}
+
+impl AgentActivityState {
+    pub const fn is_foreground_running(self) -> bool {
+        matches!(self, Self::Initializing | Self::Thinking | Self::Working)
+    }
+
+    pub const fn is_waiting(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForSubagent
+                | Self::WaitingForBackgroundTask
+                | Self::WaitingForTimer
+                | Self::WaitingForGoal
+        )
+    }
+
+    /// True when the session cannot accept a new turn without queueing/steering.
+    pub const fn is_turn_busy(self) -> bool {
+        self.is_foreground_running() || matches!(self, Self::AwaitingPermission)
+    }
+
+    /// True for passive waiting states that represent active compute work (spinner),
+    /// excluding quiet `WaitingForTimer` waits.
+    pub const fn is_active_async_work(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForSubagent | Self::WaitingForBackgroundTask | Self::WaitingForGoal
+        )
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Error | Self::Closed)
+    }
+
+    pub fn canonical_status_label(
+        self,
+        waiting_on: Option<AgentWaitingSummary>,
+        wakeup_source: Option<&str>,
+    ) -> String {
+        match self {
+            Self::Idle => "Idle".to_string(),
+            Self::Initializing => "Starting".to_string(),
+            Self::Thinking => "Thinking".to_string(),
+            Self::Working => match wakeup_source.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(src) => format!("Waking ({src})"),
+                None => "Working".to_string(),
+            },
+            Self::AwaitingPermission => "Needs approval".to_string(),
+            Self::WaitingForSubagent
+            | Self::WaitingForBackgroundTask
+            | Self::WaitingForTimer
+            | Self::WaitingForGoal => {
+                waiting_on
+                    .and_then(|w| w.waiting_label())
+                    .unwrap_or_else(|| match self {
+                        Self::WaitingForSubagent => "Waiting for subagent".to_string(),
+                        Self::WaitingForBackgroundTask => "Waiting for background task".to_string(),
+                        Self::WaitingForTimer => "Waiting for timer".to_string(),
+                        Self::WaitingForGoal => "Waiting for goal".to_string(),
+                        _ => "Waiting".to_string(),
+                    })
+            }
+            Self::Error => "Error".to_string(),
+            Self::Closed => "Closed".to_string(),
+        }
+    }
+}
+
 /// Strict algebraic lifecycle state machine for a managed agent session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AgentStatus {
     Initializing,
@@ -429,10 +617,19 @@ pub enum AgentStatus {
     Running {
         turn_id: String,
     },
-    /// Post-turn autonomous wakeup (e.g. background subagent, timer, or async task completion).
+    /// Actively executing foreground turn triggered autonomously by a completed background task,
+    /// timer, or subagent. Strictly foreground-busy — NEVER used for passive waiting.
     AutonomousWakeup {
         turn_id: String,
         source: String,
+    },
+    /// Foreground turn has settled (talkable immediately; user/peer prompts dispatch directly),
+    /// while the provider runtime passively waits on asynchronous background dependencies.
+    Waiting {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        #[serde(default)]
+        waiting_on: AgentWaitingSummary,
     },
     /// Blocked on interactive tool approval or clarifying question from the user.
     AwaitingPermission {
@@ -446,92 +643,169 @@ pub enum AgentStatus {
     Closed,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum AgentStatusWire {
+    Initializing,
+    Idle,
+    Running {
+        turn_id: String,
+    },
+    AutonomousWakeup {
+        turn_id: String,
+        source: String,
+    },
+    Waiting {
+        #[serde(default)]
+        turn_id: Option<String>,
+        #[serde(default)]
+        waiting_on: AgentWaitingSummary,
+    },
+    AwaitingPermission {
+        turn_id: String,
+        request_id: String,
+    },
+    Error {
+        message: String,
+        recoverable: bool,
+    },
+    Closed,
+}
+
+impl<'de> serde::Deserialize<'de> for AgentStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = AgentStatusWire::deserialize(deserializer)?;
+        Ok(match wire {
+            AgentStatusWire::Initializing => Self::Initializing,
+            AgentStatusWire::Idle => Self::Idle,
+            AgentStatusWire::Running { turn_id } => Self::Running { turn_id },
+            AgentStatusWire::AutonomousWakeup { turn_id, source } => {
+                if source.trim().starts_with("waiting:") {
+                    Self::Waiting {
+                        turn_id: (!turn_id.trim().is_empty()).then_some(turn_id),
+                        waiting_on: AgentWaitingSummary::parse_legacy_waiting_source(&source),
+                    }
+                } else {
+                    Self::AutonomousWakeup { turn_id, source }
+                }
+            }
+            AgentStatusWire::Waiting {
+                turn_id,
+                waiting_on,
+            } => Self::Waiting {
+                turn_id: turn_id.filter(|s| !s.trim().is_empty()),
+                waiting_on,
+            },
+            AgentStatusWire::AwaitingPermission {
+                turn_id,
+                request_id,
+            } => Self::AwaitingPermission {
+                turn_id,
+                request_id,
+            },
+            AgentStatusWire::Error {
+                message,
+                recoverable,
+            } => Self::Error {
+                message,
+                recoverable,
+            },
+            AgentStatusWire::Closed => Self::Closed,
+        })
+    }
+}
+
 impl AgentStatus {
-    /// Returns `true` when the foreground turn has completed and the session is only
-    /// keeping track of asynchronous background tasks or timers (ready for new user prompts immediately).
-    pub fn is_background_waiting(&self) -> bool {
+    /// Returns `true` when the foreground turn has settled and the provider runtime is passively
+    /// waiting on asynchronous background dependencies (ready for new user/peer prompts immediately).
+    pub const fn is_waiting(&self) -> bool {
+        matches!(self, AgentStatus::Waiting { .. })
+    }
+
+    /// Returns the structured provider-reported waiting dependencies when in `AgentStatus::Waiting`,
+    /// or an empty summary otherwise.
+    pub const fn waiting_summary(&self) -> AgentWaitingSummary {
+        match self {
+            AgentStatus::Waiting { waiting_on, .. } => *waiting_on,
+            _ => AgentWaitingSummary {
+                timers: 0,
+                subagents: 0,
+                background_tasks: 0,
+                goals: 0,
+            },
+        }
+    }
+
+    /// Returns `true` when the provider is passively waiting exclusively on timers/schedules
+    /// rather than active non-daemon shell tasks or running subagents.
+    pub const fn is_timer_only_waiting(&self) -> bool {
         matches!(
             self,
-            AgentStatus::AutonomousWakeup { source, .. }
-                if source.trim().starts_with("waiting:")
+            AgentStatus::Waiting { waiting_on, .. } if waiting_on.is_timer_only()
         )
     }
 
-    /// Returns `true` when `is_background_waiting()` represents exclusively timer/schedule waits
-    /// (e.g. `"waiting:1 timer"`, `"waiting:2 timers"`) rather than active non-daemon shell/task
-    /// execution.
-    pub fn is_timer_only_waiting(&self) -> bool {
-        let AgentStatus::AutonomousWakeup { source, .. } = self else {
-            return false;
-        };
-        let Some(rest) = source.trim().strip_prefix("waiting:") else {
-            return false;
-        };
-        let lower = rest.trim().to_ascii_lowercase();
-        lower == "timer"
-            || lower == "timers"
-            || lower.ends_with(" timer")
-            || lower.ends_with(" timers")
-    }
-
-    /// Returns `true` when `is_background_waiting()` represents active non-daemon background work
-    /// (e.g. a running build/test command) rather than a quiet timer wait.
-    pub fn is_non_timer_background_waiting(&self) -> bool {
-        self.is_background_waiting() && !self.is_timer_only_waiting()
-    }
-
     /// Returns `true` when a foreground turn or active autonomous wakeup is actively executing.
-    pub fn is_foreground_busy(&self) -> bool {
-        match self {
-            AgentStatus::Initializing | AgentStatus::Running { .. } => true,
-            AgentStatus::AutonomousWakeup { source, .. } => !source.trim().starts_with("waiting:"),
-            AgentStatus::Idle
-            | AgentStatus::AwaitingPermission { .. }
-            | AgentStatus::Error { .. }
-            | AgentStatus::Closed => false,
-        }
+    pub const fn is_foreground_busy(&self) -> bool {
+        matches!(
+            self,
+            AgentStatus::Initializing
+                | AgentStatus::Running { .. }
+                | AgentStatus::AutonomousWakeup { .. }
+        )
     }
 
-    /// Extracts provider-reported waiting counts from legacy `"waiting:..."` status strings
-    /// (`AutonomousWakeup { source: "waiting:..." }`) so callers have a single parser.
-    pub fn provider_waiting_counts(&self) -> (u32, u32) {
-        let AgentStatus::AutonomousWakeup { source, .. } = self else {
-            return (0, 0);
-        };
-        let Some(rest) = source.trim().strip_prefix("waiting:") else {
-            return (0, 0);
-        };
-        let mut timers: u32 = 0;
-        let mut bg_tasks: u32 = 0;
-        for part in rest.split([',', '+']) {
-            let trimmed = part.trim().to_ascii_lowercase();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let count = trimmed
-                .split_whitespace()
-                .next()
-                .and_then(|tok| tok.parse::<u32>().ok())
-                .unwrap_or(1)
-                .max(1);
-            if trimmed == "timer"
-                || trimmed == "timers"
-                || trimmed.ends_with(" timer")
-                || trimmed.ends_with(" timers")
-            {
-                timers = timers.saturating_add(count);
-            } else {
-                bg_tasks = bg_tasks.saturating_add(count);
-            }
+    /// Optional active wakeup source label (only populated during active `AutonomousWakeup`).
+    pub fn active_wakeup_source(&self) -> Option<&str> {
+        match self {
+            AgentStatus::AutonomousWakeup { source, .. } => Some(source.as_str()),
+            _ => None,
         }
-        if timers == 0 && bg_tasks == 0 {
-            if self.is_timer_only_waiting() {
-                timers = 1;
-            } else {
-                bg_tasks = 1;
-            }
+    }
+}
+
+/// Single authoritative SSOT resolver mapping protocol status, live foreground phase, and
+/// structured async waiting dependencies into a mutually-exclusive [`AgentActivityState`].
+pub fn resolve_agent_activity_state(
+    status: &AgentStatus,
+    foreground_phase: Option<ForegroundTurnPhase>,
+    waiting_on: Option<AgentWaitingSummary>,
+    archived: bool,
+) -> AgentActivityState {
+    match status {
+        AgentStatus::Closed => return AgentActivityState::Closed,
+        AgentStatus::Error { .. } => return AgentActivityState::Error,
+        AgentStatus::AwaitingPermission { .. } => return AgentActivityState::AwaitingPermission,
+        AgentStatus::Initializing => return AgentActivityState::Initializing,
+        AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
+            return match foreground_phase {
+                Some(ForegroundTurnPhase::Thinking) => AgentActivityState::Thinking,
+                _ => AgentActivityState::Working,
+            };
         }
-        (timers, bg_tasks)
+        AgentStatus::Idle | AgentStatus::Waiting { .. } => {}
+    }
+    if archived {
+        return AgentActivityState::Idle;
+    }
+    let combined = waiting_on
+        .unwrap_or_default()
+        .merge_max(status.waiting_summary());
+    if combined.subagents > 0 {
+        AgentActivityState::WaitingForSubagent
+    } else if combined.background_tasks > 0 {
+        AgentActivityState::WaitingForBackgroundTask
+    } else if combined.timers > 0 {
+        AgentActivityState::WaitingForTimer
+    } else if combined.goals > 0 {
+        AgentActivityState::WaitingForGoal
+    } else if matches!(status, AgentStatus::Waiting { .. }) {
+        AgentActivityState::WaitingForBackgroundTask
+    } else {
+        AgentActivityState::Idle
     }
 }
 
@@ -742,12 +1016,26 @@ pub struct AgentSummary {
     /// (populated only while foreground is actively busy; `None` when idle/waiting/closed/error).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_started_at_ms: Option<i64>,
+    /// Daemon-authoritative live phase within the currently executing foreground turn
+    /// (`Thinking`, `Working`, `Responding`, `Compacting`). `None` when foreground is not busy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_phase: Option<ForegroundTurnPhase>,
 }
 
 impl AgentSummary {
     /// Extract the isolated [`MeshScope`] assigned to this agent via reserved labels.
     pub fn mesh_scope(&self) -> Option<MeshScope> {
         MeshScope::from_labels(&self.labels)
+    }
+
+    /// Resolve the canonical mutually-exclusive [`AgentActivityState`] for this summary.
+    pub fn activity_state(&self) -> AgentActivityState {
+        resolve_agent_activity_state(
+            &self.status,
+            self.foreground_phase,
+            self.waiting_on,
+            self.archived_at.is_some(),
+        )
     }
 }
 

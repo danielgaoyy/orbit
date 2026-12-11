@@ -4220,6 +4220,7 @@ mod tests {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                 },
                 None,
             )

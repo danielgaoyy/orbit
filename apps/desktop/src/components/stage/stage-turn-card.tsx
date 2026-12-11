@@ -11,12 +11,15 @@ import { ContextBanner } from "@/components/ui/context-banner";
 import { useLiveSecondClock } from "@/lib/live-clock";
 import {
   orbitIpc,
+  type AgentActivityState,
   type ArtifactSummary,
+  type ForegroundTurnPhase,
   type PromptBadge,
   type RichBlockView,
   type StageTurnView,
   type TimelineItemView,
 } from "@/lib/orbit-ipc";
+import { isAgentActivityWaiting } from "@/lib/agent-status";
 import {
   type ResolvedSubagentItem,
   type SubagentNameMatcher,
@@ -484,6 +487,8 @@ export const TurnStageSection = memo(function TurnStageSection({
   isTurnActive,
   isLastTurn,
   agentStatusLabel = null,
+  agentActivityState = null,
+  agentForegroundPhase = null,
   agentForegroundStartedAtMs,
   agentParentSource,
   hasLiveBackgroundTasks = false,
@@ -517,6 +522,8 @@ export const TurnStageSection = memo(function TurnStageSection({
   isTurnActive: boolean;
   isLastTurn?: boolean;
   agentStatusLabel?: string | null;
+  agentActivityState?: AgentActivityState | null;
+  agentForegroundPhase?: ForegroundTurnPhase | null;
   agentForegroundStartedAtMs?: number | null;
   agentParentSource?: PromptSourceMeta | null;
   hasLiveBackgroundTasks?: boolean;
@@ -606,21 +613,22 @@ export const TurnStageSection = memo(function TurnStageSection({
   }, [rawSegments, turn.display_segments, turn.live_segments, turn.agent_message, hostId, hasPlanSteps, isPersonalAgentSession]);
 
   const isWaitingOnlyOnBackgroundTasks =
-    hasLiveBackgroundTasks &&
-    ((lastRawSeg?.kind === "wakeup" &&
-      (isWaitingWakeupLabel(lastRawSeg.label) || /background task/i.test(lastRawSeg.label))) ||
-      (Boolean(
-        agentStatusLabel &&
-          (isWaitingWakeupLabel(agentStatusLabel) ||
-            /background task|\btimers?\b/i.test(agentStatusLabel)),
-      ) &&
-        (lastRawSeg === null ||
-          lastRawSeg.kind === "wakeup" ||
-          lastRawSeg.kind === "notice" ||
-          lastRawSeg.kind === "agent_message" ||
-          (lastRawSeg.kind === "assistant_message" &&
-            lastRawSeg.item.item_type === "assistant_message" &&
-            !lastRawSeg.item.streaming))));
+    isAgentActivityWaiting(agentActivityState) ||
+    (hasLiveBackgroundTasks &&
+      ((lastRawSeg?.kind === "wakeup" &&
+        (isWaitingWakeupLabel(lastRawSeg.label) || /background task/i.test(lastRawSeg.label))) ||
+        (Boolean(
+          agentStatusLabel &&
+            (isWaitingWakeupLabel(agentStatusLabel) ||
+              /background task|\btimers?\b/i.test(agentStatusLabel)),
+        ) &&
+          (lastRawSeg === null ||
+            lastRawSeg.kind === "wakeup" ||
+            lastRawSeg.kind === "notice" ||
+            lastRawSeg.kind === "agent_message" ||
+            (lastRawSeg.kind === "assistant_message" &&
+              lastRawSeg.item.item_type === "assistant_message" &&
+              !lastRawSeg.item.streaming)))));
 
   const stepGroupSplits = useMemo(() => {
     const map = new Map<string, ReturnType<typeof splitStepGroupChronologically>>();
@@ -1185,22 +1193,29 @@ export const TurnStageSection = memo(function TurnStageSection({
             )}
 
             {needsTrailingActivity && (() => {
+              const isLiveThinkingPhase =
+                agentForegroundPhase === "thinking" || agentActivityState === "thinking";
               const trailingLabel =
-                lastRawSeg === null
-                  ? t("stage.working")
-                  : lastRawSeg.kind === "wakeup" &&
-                      !isHiddenWakeupLabel(lastRawSeg.label) &&
-                      lastRawSeg.label.trim()
-                    ? ensureEllipsis(lastRawSeg.label)
-                    : agentStatusLabel &&
-                        /waking/i.test(agentStatusLabel) &&
-                        !/background[_\s]task/i.test(agentStatusLabel)
-                      ? ensureEllipsis(agentStatusLabel)
-                      : t("stage.thinkingPending");
+                agentForegroundPhase === "compacting"
+                  ? t("stage.compacting")
+                  : isLiveThinkingPhase
+                    ? t("stage.thinkingPending")
+                    : lastRawSeg === null
+                      ? t("stage.working")
+                      : lastRawSeg.kind === "wakeup" &&
+                          !isHiddenWakeupLabel(lastRawSeg.label) &&
+                          lastRawSeg.label.trim()
+                        ? ensureEllipsis(lastRawSeg.label)
+                        : agentStatusLabel &&
+                            /waking/i.test(agentStatusLabel) &&
+                            !/background[_\s]task/i.test(agentStatusLabel)
+                          ? ensureEllipsis(agentStatusLabel)
+                          : t("stage.working");
               return (
                 <TurnActivityDisclosure
                   items={EMPTY_TIMELINE_ITEMS}
                   isWorkActive
+                  isThinkingPhase={isLiveThinkingPhase}
                   liveLabel={trailingLabel}
                   liveDetail={null}
                   settledLabel=""
@@ -1268,6 +1283,9 @@ export const TurnStageSection = memo(function TurnStageSection({
   prev.isLastTurn === next.isLastTurn &&
   prev.isPersonalAgentSession === next.isPersonalAgentSession &&
   prev.agentStatusLabel === next.agentStatusLabel &&
+  prev.agentActivityState === next.agentActivityState &&
+  prev.agentForegroundPhase === next.agentForegroundPhase &&
+  prev.agentForegroundStartedAtMs === next.agentForegroundStartedAtMs &&
   prev.hasLiveBackgroundTasks === next.hasLiveBackgroundTasks &&
   prev.hasPlanSteps === next.hasPlanSteps &&
   prev.isNetworkOffline === next.isNetworkOffline &&

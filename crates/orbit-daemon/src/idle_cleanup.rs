@@ -126,6 +126,7 @@ impl IdleRuntimeCleanup {
                     AgentStatus::Initializing
                     | AgentStatus::Running { .. }
                     | AgentStatus::AutonomousWakeup { .. }
+                    | AgentStatus::Waiting { .. }
                     | AgentStatus::AwaitingPermission { .. } => return false,
                 }
             }

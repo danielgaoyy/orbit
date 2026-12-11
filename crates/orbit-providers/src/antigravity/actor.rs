@@ -92,8 +92,8 @@ pub(super) struct AgyActorState {
     pub(super) live_checkpoint_probe: AgyLiveCheckpointProbe,
     pub(super) wakeup_tools: WakeupToolRegistry,
     pub(super) bg_tracker: BackgroundTaskTracker,
-    pub(super) autonomous_waiting_source: Option<String>,
-    pub(super) last_foreground_wait_label: Option<String>,
+    pub(super) autonomous_waiting_summary: Option<orbit_protocol::AgentWaitingSummary>,
+    pub(super) last_foreground_wait_summary: Option<orbit_protocol::AgentWaitingSummary>,
     pub(super) autonomous_turn_id: Option<String>,
     pub(super) autonomous_wakeup_source: Option<String>,
     pub(super) foreground_bg_wait: bool,
@@ -162,8 +162,8 @@ impl AgyActorState {
             self.autonomous_turn_id = None;
             self.autonomous_wakeup_source = None;
         }
-        self.autonomous_waiting_source = None;
-        self.last_foreground_wait_label = None;
+        self.autonomous_waiting_summary = None;
+        self.last_foreground_wait_summary = None;
         self.last_acp_update_at = None;
         self.transcript_monitor.reset_foreground_settle_state();
     }
@@ -304,7 +304,7 @@ impl AgyActorState {
                     .await;
             }
         }
-        self.autonomous_waiting_source = None;
+        self.autonomous_waiting_summary = None;
         self.transcript_monitor.clear_wakeup_idle_settled();
         self.transcript_monitor.clear_committed_planner_texts();
         self.transcript_monitor.reset_foreground_settle_state();
@@ -410,7 +410,7 @@ impl AgyActorState {
         if self.autonomous_turn_id.take().is_some() {
             self.transcript_monitor.sync_silent();
         }
-        self.autonomous_waiting_source = None;
+        self.autonomous_waiting_summary = None;
         self.transcript_monitor.clear_wakeup_idle_settled();
         self.transcript_monitor.clear_committed_planner_texts();
         self.transcript_monitor.reset_foreground_settle_state();
@@ -1368,7 +1368,7 @@ impl AgyActorState {
                 .await;
                 if self.autonomous_turn_id.take().is_some() || had_active_wakeup {
                     self.autonomous_wakeup_source = None;
-                    self.autonomous_waiting_source = None;
+                    self.autonomous_waiting_summary = None;
                     self.transcript_monitor.sync_silent();
                     if !had_active_rpc {
                         let _ = self
@@ -2616,20 +2616,23 @@ impl AgyActorState {
                     recoverable: true,
                 }))
                 .await;
-        } else if !self.user_interrupted && !was_cancelled && self.bg_tracker.has_blocking_tasks() {
+        } else if !self.user_interrupted
+            && !was_cancelled
+            && !self.active_waiting_summary().is_empty()
+        {
             let wait_tid = format!("bgwait_{}", uuid::Uuid::new_v4().simple());
-            let label = self.bg_tracker.waiting_source_label();
+            let waiting_on = self.active_waiting_summary();
             self.autonomous_turn_id = Some(wait_tid.clone());
-            self.autonomous_waiting_source = Some(label.clone());
+            self.autonomous_waiting_summary = Some(waiting_on);
             let _ = self
                 .evt_tx
-                .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                    turn_id: wait_tid,
-                    source: label,
+                .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                    turn_id: Some(wait_tid),
+                    waiting_on,
                 }))
                 .await;
         } else {
-            self.autonomous_waiting_source = None;
+            self.autonomous_waiting_summary = None;
             let _ = self
                 .evt_tx
                 .send(DriverEvent::StatusChanged(AgentStatus::Idle))
@@ -3379,21 +3382,27 @@ pub(super) async fn run_agy_actor_with_readiness(
             .send(DriverEvent::ReconcileBackgroundTasks(stale_settlements))
             .await;
     }
-    let has_blocking_bg = bg_tracker.has_blocking_tasks();
-    let autonomous_waiting_source =
-        (is_reattached && has_blocking_bg).then(|| bg_tracker.waiting_source_label());
-    let mut last_foreground_wait_label: Option<String> = None;
+    let running_reattach_subagents = subagent_monitors
+        .values()
+        .filter(|entry| entry.desc.status == orbit_protocol::ProviderSubagentStatus::Running)
+        .count() as u32;
+    let initial_waiting_summary = {
+        let mut s = bg_tracker.blocking_waiting_summary();
+        s.subagents = running_reattach_subagents;
+        s
+    };
+    let has_blocking_bg = !initial_waiting_summary.is_empty();
+    let autonomous_waiting_summary =
+        (is_reattached && has_blocking_bg).then_some(initial_waiting_summary);
+    let mut last_foreground_wait_summary: Option<orbit_protocol::AgentWaitingSummary> = None;
     let autonomous_turn_id = if is_reattached && has_blocking_bg {
         let wait_tid = format!("bgwait_{}", uuid::Uuid::new_v4().simple());
         if cfg.persisted_bg_wait || reconciled_stale {
-            let label = autonomous_waiting_source
-                .clone()
-                .unwrap_or_else(|| bg_tracker.waiting_source_label());
-            last_foreground_wait_label = Some(label.clone());
+            last_foreground_wait_summary = Some(initial_waiting_summary);
             let _ = evt_tx
-                .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                    turn_id: wait_tid.clone(),
-                    source: label,
+                .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                    turn_id: Some(wait_tid.clone()),
+                    waiting_on: initial_waiting_summary,
                 }))
                 .await;
         }
@@ -3511,8 +3520,8 @@ pub(super) async fn run_agy_actor_with_readiness(
         live_checkpoint_probe,
         wakeup_tools,
         bg_tracker,
-        autonomous_waiting_source,
-        last_foreground_wait_label,
+        autonomous_waiting_summary,
+        last_foreground_wait_summary,
         autonomous_turn_id,
         autonomous_wakeup_source: None,
         foreground_bg_wait,

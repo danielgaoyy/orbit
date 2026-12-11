@@ -947,6 +947,7 @@ fn rewind_agent_wire_roundtrip() {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }),
         to_before_seq: 42,
         events: Vec::new(),
@@ -1116,6 +1117,7 @@ fn fork_agent_wire_roundtrip_and_legacy_compat() {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }),
         workspace: Some(Box::new(WorkspaceSummary {
             workspace_id: "ws_wt".into(),
@@ -3631,4 +3633,181 @@ fn legacy_wire_messages_and_summaries_deserialize_with_safe_defaults() {
     assert_eq!(legacy_agent.agent_id, "ag_1");
     assert!(!legacy_agent.has_pending_async_work);
     assert!(legacy_agent.waiting_on.is_none());
+    assert!(legacy_agent.foreground_phase.is_none());
+    assert_eq!(legacy_agent.activity_state(), AgentActivityState::Idle);
+}
+
+#[test]
+fn agent_status_waiting_migrates_legacy_autonomous_wakeup_waiting_sources() {
+    let legacy_timer: AgentStatus = serde_json::from_str(
+        r#"{"state":"autonomous_wakeup","turn_id":"bgwait_1","source":"waiting:1 timer"}"#,
+    )
+    .expect("legacy timer waiting");
+    assert!(legacy_timer.is_waiting());
+    assert!(!legacy_timer.is_foreground_busy());
+    assert!(legacy_timer.is_timer_only_waiting());
+    assert_eq!(
+        legacy_timer.waiting_summary(),
+        AgentWaitingSummary {
+            timers: 1,
+            subagents: 0,
+            background_tasks: 0,
+            goals: 0,
+        }
+    );
+
+    let legacy_mixed: AgentStatus = serde_json::from_str(
+        r#"{"state":"autonomous_wakeup","turn_id":"bgwait_2","source":"waiting:1 background task, 2 timers, 3 subagents"}"#,
+    )
+    .expect("legacy mixed waiting");
+    assert_eq!(
+        legacy_mixed,
+        AgentStatus::Waiting {
+            turn_id: Some("bgwait_2".into()),
+            waiting_on: AgentWaitingSummary {
+                timers: 2,
+                subagents: 3,
+                background_tasks: 1,
+                goals: 0,
+            },
+        }
+    );
+
+    let active_wakeup: AgentStatus = serde_json::from_str(
+        r#"{"state":"autonomous_wakeup","turn_id":"wakeup_1","source":"background_task"}"#,
+    )
+    .expect("active wakeup");
+    assert!(active_wakeup.is_foreground_busy());
+    assert!(!active_wakeup.is_waiting());
+    assert_eq!(
+        active_wakeup.active_wakeup_source(),
+        Some("background_task")
+    );
+
+    let native_waiting = AgentStatus::Waiting {
+        turn_id: Some("bgwait_3".into()),
+        waiting_on: AgentWaitingSummary {
+            timers: 1,
+            subagents: 2,
+            background_tasks: 0,
+            goals: 0,
+        },
+    };
+    let encoded = serde_json::to_string(&native_waiting).expect("serialize waiting");
+    assert!(encoded.contains(r#""state":"waiting""#));
+    let decoded: AgentStatus = serde_json::from_str(&encoded).expect("deserialize waiting");
+    assert_eq!(decoded, native_waiting);
+}
+
+#[test]
+fn resolve_agent_activity_state_enforces_strict_orthogonality() {
+    let running = AgentStatus::Running {
+        turn_id: "t1".into(),
+    };
+    assert_eq!(
+        resolve_agent_activity_state(&running, Some(ForegroundTurnPhase::Thinking), None, false),
+        AgentActivityState::Thinking
+    );
+    assert_eq!(
+        resolve_agent_activity_state(&running, Some(ForegroundTurnPhase::Working), None, false),
+        AgentActivityState::Working
+    );
+    assert_eq!(
+        resolve_agent_activity_state(&running, Some(ForegroundTurnPhase::Responding), None, false),
+        AgentActivityState::Working
+    );
+    assert_eq!(
+        resolve_agent_activity_state(&running, None, None, false),
+        AgentActivityState::Working
+    );
+
+    let active_wakeup = AgentStatus::AutonomousWakeup {
+        turn_id: "w1".into(),
+        source: "background_task".into(),
+    };
+    assert_eq!(
+        resolve_agent_activity_state(
+            &active_wakeup,
+            Some(ForegroundTurnPhase::Thinking),
+            None,
+            false
+        ),
+        AgentActivityState::Thinking
+    );
+    assert_eq!(
+        resolve_agent_activity_state(&active_wakeup, None, None, false),
+        AgentActivityState::Working
+    );
+
+    let waiting_sub = AgentStatus::Waiting {
+        turn_id: Some("bgwait_1".into()),
+        waiting_on: AgentWaitingSummary {
+            timers: 1,
+            subagents: 2,
+            background_tasks: 1,
+            goals: 0,
+        },
+    };
+    assert_eq!(
+        resolve_agent_activity_state(&waiting_sub, None, None, false),
+        AgentActivityState::WaitingForSubagent
+    );
+
+    let waiting_bg = AgentStatus::Waiting {
+        turn_id: Some("bgwait_2".into()),
+        waiting_on: AgentWaitingSummary {
+            timers: 1,
+            subagents: 0,
+            background_tasks: 1,
+            goals: 0,
+        },
+    };
+    assert_eq!(
+        resolve_agent_activity_state(&waiting_bg, None, None, false),
+        AgentActivityState::WaitingForBackgroundTask
+    );
+
+    let waiting_timer = AgentStatus::Waiting {
+        turn_id: Some("bgwait_3".into()),
+        waiting_on: AgentWaitingSummary {
+            timers: 1,
+            subagents: 0,
+            background_tasks: 0,
+            goals: 0,
+        },
+    };
+    assert_eq!(
+        resolve_agent_activity_state(&waiting_timer, None, None, false),
+        AgentActivityState::WaitingForTimer
+    );
+
+    assert_eq!(
+        resolve_agent_activity_state(
+            &AgentStatus::Idle,
+            None,
+            Some(AgentWaitingSummary {
+                timers: 0,
+                subagents: 0,
+                background_tasks: 0,
+                goals: 1,
+            }),
+            false
+        ),
+        AgentActivityState::WaitingForGoal
+    );
+
+    assert_eq!(
+        resolve_agent_activity_state(
+            &AgentStatus::Closed,
+            Some(ForegroundTurnPhase::Thinking),
+            Some(AgentWaitingSummary {
+                timers: 2,
+                subagents: 3,
+                background_tasks: 1,
+                goals: 1,
+            }),
+            false
+        ),
+        AgentActivityState::Closed
+    );
 }

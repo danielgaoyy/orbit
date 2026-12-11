@@ -1095,6 +1095,52 @@ while True:
     if kv.get("SPAWN_CODEX_PROMPT"):
         mcp_call("create_agent", {"provider": "codex", "cwd": CWD, "initial_prompt": kv["SPAWN_CODEX_PROMPT"], "notify_on_finish": True, "mode": "accept_edits"})
 
+    if kv.get("OPEN_RPC_FAILED_THEN_LONG_TIMER_FILE"):
+        s_fail, s0, s1, s2 = STEP_SEQ, STEP_SEQ + 1, STEP_SEQ + 2, STEP_SEQ + 3
+        STEP_SEQ += 4
+        # 1. Earlier 30s schedule fails ("Wait cancelled")
+        emit_update({"sessionUpdate": "tool_call", "toolCallId": f"call_sched_30s_{s_fail}", "title": "Run schedule", "status": "in_progress", "rawInput": {"DurationSeconds": 30, "Prompt": "short check"}})
+        emit_update({"sessionUpdate": "tool_call_update", "toolCallId": f"call_sched_30s_{s_fail}", "title": "Run schedule", "status": "failed", "rawOutput": {"error": "Wait cancelled"}})
+        # 2. 40m timer task-s1 writes to transcript 60ms BEFORE ACP delivers call_sched_40m
+        timer_tid = f"{SESSION_ID}/task-{s1}"
+        append_transcript(SESSION_ID, [
+            {"step_index": s0, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "", "tool_calls": [{"id": f"tp_sched_40m_{s0}", "name": "schedule", "args": {"DurationSeconds": 2400, "Prompt": "40m watchdog"}}]},
+            {"step_index": s1, "type": "GENERIC", "status": "RUNNING", "content": f"Tool is running as a background task with task id: {timer_tid}\nTask Description: Timer: 40m, Prompt: 40m watchdog"},
+        ])
+        time.sleep(0.06)
+        emit_update({"sessionUpdate": "tool_call", "toolCallId": f"call_sched_40m_{s0}", "title": "Run schedule", "status": "in_progress", "rawInput": {"DurationSeconds": 2400, "Prompt": "40m watchdog"}})
+        emit_chunk("agent_message_chunk", "WATCHDOG_40M_ARMED")
+        append_transcript(SESSION_ID, [{"step_index": s2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "WATCHDOG_40M_ARMED"}])
+        if wait_for_file(kv["OPEN_RPC_FAILED_THEN_LONG_TIMER_FILE"], rid, allow_steer=True):
+            continue
+        emit_result(rid, "end_turn")
+        continue
+
+    if kv.get("OPEN_RPC_SUBAGENT_WAIT_FILE"):
+        sub_w = kv.get("SUBAGENT_WAIT_ID", f"sub_wait_{SESSION_ID}")
+        s0, s1, s2 = STEP_SEQ, STEP_SEQ + 1, STEP_SEQ + 2
+        STEP_SEQ += 3
+        created_txt = f'Created the following subagent: {{"conversationId": "{sub_w}"}}'
+        append_transcript(sub_w, [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "RUNNING", "thinking": "Working on delegated task", "content": ""},
+        ])
+        emit_update({
+            "sessionUpdate": "tool_call", "toolCallId": f"call_sub_wait_{s0}", "title": "Invoke subagent", "status": "completed",
+            "rawInput": {"Role": "P22 Native Worker", "TypeName": "self", "Prompt": "Investigate"},
+            "rawOutput": {"conversationId": sub_w},
+            "content": [{"type": "content", "content": {"type": "text", "text": created_txt}}],
+        })
+        append_transcript(SESSION_ID, [
+            {"step_index": s0, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "", "tool_calls": [{"id": f"call_sub_wait_{s0}", "name": "invoke_subagent", "args": {"Role": "P22 Native Worker", "TypeName": "self", "Prompt": "Investigate"}}]},
+            {"step_index": s1, "type": "GENERIC", "status": "DONE", "content": created_txt},
+        ])
+        emit_chunk("agent_message_chunk", "NATIVE_SUBAGENT_DISPATCHED")
+        append_transcript(SESSION_ID, [{"step_index": s2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "NATIVE_SUBAGENT_DISPATCHED"}])
+        if wait_for_file(kv["OPEN_RPC_SUBAGENT_WAIT_FILE"], rid, allow_steer=True):
+            continue
+        emit_result(rid, "end_turn")
+        continue
+
     if kv.get("OPEN_RPC_WAKE_FILE"):
         s0, s1, s2 = STEP_SEQ, STEP_SEQ + 1, STEP_SEQ + 2
         STEP_SEQ += 3

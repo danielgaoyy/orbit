@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use orbit_protocol::{
-    AgentStatus, BackgroundTaskInfo, ProviderSubagentStatus, ToolCallDetail, ToolCallStatus,
+    AgentStatus, AgentWaitingSummary, BackgroundTaskInfo, ProviderSubagentStatus, ToolCallDetail,
+    ToolCallStatus,
 };
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -90,6 +91,7 @@ pub(super) async fn apply_foreground_bg_deltas_with_mode(
                 log_path,
                 expires_at,
                 command,
+                schedule_spec,
                 ..
             } => {
                 if bg_tracker.is_finished(&task_id) {
@@ -106,6 +108,7 @@ pub(super) async fn apply_foreground_bg_deltas_with_mode(
                         wakeup_tools.find_matching_call_id_for_bg_task(
                             description.as_deref(),
                             command.as_deref(),
+                            schedule_spec.as_ref(),
                         )
                     });
                 if reconcile_in_place_only {
@@ -134,6 +137,7 @@ pub(super) async fn apply_foreground_bg_deltas_with_mode(
                         task_id,
                         description,
                         command,
+                        schedule_spec,
                         log_path,
                         bg_info,
                         expires_at,
@@ -337,6 +341,7 @@ pub(super) async fn materialize_due_unbound_bg_tasks(
             created_at: None,
             is_recurring: false,
             command: item.command,
+            schedule_spec: item.schedule_spec,
         })
         .collect();
     apply_foreground_bg_deltas_with_mode(
@@ -373,6 +378,19 @@ impl super::actor::AgyActorState {
         .await;
     }
 
+    /// Authoritative structured breakdown of all provider-owned asynchronous wait dependencies
+    /// currently keeping this Antigravity session passively alive (blocking background commands,
+    /// armed timers/crons, and running native `invoke_subagent` monitors).
+    pub(super) fn active_waiting_summary(&self) -> AgentWaitingSummary {
+        let mut summary = self.bg_tracker.blocking_waiting_summary();
+        summary.subagents = self
+            .subagent_monitors
+            .values()
+            .filter(|entry| entry.desc.status == ProviderSubagentStatus::Running)
+            .count() as u32;
+        summary
+    }
+
     pub(super) async fn wake_from_foreground_bg_wait(
         &mut self,
         emit_running: bool,
@@ -383,8 +401,8 @@ impl super::actor::AgyActorState {
         }
         self.foreground_bg_wait = false;
         self.autonomous_turn_id = None;
-        self.last_foreground_wait_label = None;
-        self.autonomous_waiting_source = None;
+        self.last_foreground_wait_summary = None;
+        self.autonomous_waiting_summary = None;
         if reset_transcript_settle {
             self.transcript_monitor.reset_foreground_settle_state();
         }
@@ -441,21 +459,39 @@ impl super::actor::AgyActorState {
                 }))
                 .await;
         } else if let Some(ref wake_tid) = self.autonomous_turn_id {
-            let source = if wake_tid.starts_with("bgwait_") {
-                self.bg_tracker.waiting_source_label()
+            if wake_tid.starts_with("bgwait_") {
+                let waiting_on = self.active_waiting_summary();
+                if waiting_on.is_empty() {
+                    self.autonomous_turn_id = None;
+                    self.autonomous_waiting_summary = None;
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                        .await;
+                } else {
+                    self.autonomous_waiting_summary = Some(waiting_on);
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                            turn_id: Some(wake_tid.clone()),
+                            waiting_on,
+                        }))
+                        .await;
+                }
             } else {
-                self.autonomous_wakeup_source
+                let source = self
+                    .autonomous_wakeup_source
                     .as_deref()
                     .unwrap_or("background_task")
-                    .to_string()
-            };
-            let _ = self
-                .evt_tx
-                .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                    turn_id: wake_tid.clone(),
-                    source,
-                }))
-                .await;
+                    .to_string();
+                let _ = self
+                    .evt_tx
+                    .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
+                        turn_id: wake_tid.clone(),
+                        source,
+                    }))
+                    .await;
+            }
         }
     }
 
@@ -494,14 +530,18 @@ impl super::actor::AgyActorState {
         if let Some(d) = self.transcript_monitor.next_deadline(now) {
             push_deadline(d);
         }
-        if self.active_turn_id.is_some()
-            && !self.foreground_bg_wait
-            && self.bg_tracker.has_blocking_tasks()
-            && let Some(d) = self
-                .transcript_monitor
-                .next_foreground_bg_wait_deadline(self.last_acp_update_at)
+        let waiting_summary = self.active_waiting_summary();
+        if self.active_turn_id.is_some() && !self.foreground_bg_wait && !waiting_summary.is_empty()
         {
-            push_deadline(d);
+            let has_open_non_bg = self
+                .wakeup_tools
+                .has_open_non_bg_tools(&self.bg_tracker.active_call_ids());
+            if let Some(d) = self
+                .transcript_monitor
+                .next_foreground_bg_wait_deadline(self.last_acp_update_at, has_open_non_bg)
+            {
+                push_deadline(d);
+            }
         }
         for entry in self.subagent_monitors.values() {
             if let Some(d) = entry.monitor.next_deadline(now) {
@@ -550,7 +590,7 @@ impl super::actor::AgyActorState {
 
     async fn ensure_autonomous_wakeup_status(&mut self) {
         if self.active_turn_id.is_none() && self.autonomous_turn_id.is_none() {
-            self.autonomous_waiting_source = None;
+            self.autonomous_waiting_summary = None;
             let tid = format!("wakeup_{}", uuid::Uuid::new_v4().simple());
             self.autonomous_turn_id = Some(tid.clone());
             self.autonomous_wakeup_source = Some("background_task".into());
@@ -608,6 +648,7 @@ impl super::actor::AgyActorState {
                         self.wakeup_tools.find_matching_call_id_for_bg_task(
                             description.as_deref(),
                             command.as_deref(),
+                            None,
                         )
                     });
                 if let Some(ref cid) = canon_cid {
@@ -935,10 +976,10 @@ impl super::actor::AgyActorState {
                     &self.evt_tx,
                 )
                 .await;
+                let waiting_summary = self.active_waiting_summary();
                 if self.foreground_bg_wait {
-                    if had_wakeup_activity || !self.bg_tracker.has_blocking_tasks() {
-                        self.wake_from_foreground_bg_wait(true, !had_wakeup_activity)
-                            .await;
+                    if had_wakeup_activity {
+                        self.wake_from_foreground_bg_wait(true, false).await;
                     } else if allow_queued_drain
                         && self.pending_perms.is_empty()
                         && self.pending_elicits.is_empty()
@@ -952,64 +993,109 @@ impl super::actor::AgyActorState {
                     {
                         self.dispatch_concurrent_prompt_from_bg_wait(next_q, true)
                             .await?;
-                    } else if let Some(ref wait_tid) = self.autonomous_turn_id {
-                        let label = self.bg_tracker.waiting_source_label();
-                        if self.last_foreground_wait_label.as_deref() != Some(label.as_str()) {
-                            self.last_foreground_wait_label = Some(label.clone());
-                            self.autonomous_waiting_source = Some(label.clone());
+                    } else if waiting_summary.is_empty() {
+                        // All tracked timers/bg tasks/subagents settled without a wakeup step:
+                        // converge cleanly to `Idle` while keeping `foreground_bg_wait = true` so
+                        // any late ACP activity still wakes to `Running` and user/peer prompts
+                        // dispatch immediately without queueing.
+                        if self.last_foreground_wait_summary.take().is_some()
+                            || self.autonomous_turn_id.take().is_some()
+                        {
+                            self.autonomous_waiting_summary = None;
                             let _ = self
                                 .evt_tx
-                                .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                                    turn_id: wait_tid.clone(),
-                                    source: label,
-                                }))
+                                .send(DriverEvent::StatusChanged(AgentStatus::Idle))
                                 .await;
                         }
+                    } else if self.last_foreground_wait_summary != Some(waiting_summary) {
+                        let wait_tid = self
+                            .autonomous_turn_id
+                            .clone()
+                            .filter(|t| t.starts_with("bgwait_"))
+                            .unwrap_or_else(|| format!("bgwait_{}", uuid::Uuid::new_v4().simple()));
+                        self.autonomous_turn_id = Some(wait_tid.clone());
+                        self.last_foreground_wait_summary = Some(waiting_summary);
+                        self.autonomous_waiting_summary = Some(waiting_summary);
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                                turn_id: Some(wait_tid),
+                                waiting_on: waiting_summary,
+                            }))
+                            .await;
                     }
-                } else if self.bg_tracker.has_blocking_tasks()
+                } else if !waiting_summary.is_empty()
                     && self.pending_perms.is_empty()
                     && self.pending_elicits.is_empty()
                     && self.core.pending_interrupt_replacement.is_none()
-                    && self.transcript_monitor.foreground_bg_wait_ready(
-                        Instant::now(),
-                        self.last_acp_update_at,
-                        self.wakeup_tools
-                            .has_open_non_bg_tools(&self.bg_tracker.active_call_ids()),
-                    )
                 {
-                    finalize_agy_stream_segments(&mut self.seg_state, &self.evt_tx).await;
-                    self.seg_state.latest_msg_text = None;
-                    self.transcript_monitor
-                        .emit_pending_usage(&self.evt_tx)
-                        .await;
-                    let tid_opt = self.active_turn_id.clone();
-                    self.core
-                        .emit_settled_active_turn(tid_opt.as_deref(), &self.evt_tx)
-                        .await;
-                    if allow_queued_drain
-                        && self.core.uncertain_prompts.is_empty()
-                        && let Some(next_q) = self
-                            .core
-                            .pending_human_steers
-                            .pop_front()
-                            .or_else(|| self.core.pending_prompts.pop_front())
-                    {
-                        self.dispatch_concurrent_prompt_from_bg_wait(next_q, true)
-                            .await?;
-                    } else {
-                        self.foreground_bg_wait = true;
-                        let wait_tid = format!("bgwait_{}", uuid::Uuid::new_v4().simple());
-                        let label = self.bg_tracker.waiting_source_label();
-                        self.autonomous_turn_id = Some(wait_tid.clone());
-                        self.last_foreground_wait_label = Some(label.clone());
-                        self.autonomous_waiting_source = Some(label.clone());
-                        let _ = self
-                            .evt_tx
-                            .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                                turn_id: wait_tid,
-                                source: label,
-                            }))
+                    let now = Instant::now();
+                    let active_bg_calls = self.bg_tracker.active_call_ids();
+                    let has_open_non_bg = self.wakeup_tools.has_open_non_bg_tools(&active_bg_calls);
+                    let stale_open_tools_ready = has_open_non_bg
+                        && self
+                            .transcript_monitor
+                            .foreground_bg_wait_stale_open_tools_ready(
+                                now,
+                                self.last_acp_update_at,
+                            );
+                    if stale_open_tools_ready {
+                        let settlements: Vec<(String, ToolCallStatus)> = self
+                            .wakeup_tools
+                            .settle_open_tools(&active_bg_calls)
+                            .into_iter()
+                            .map(|(cid, _, _)| {
+                                self.core.tool_cache.complete(&cid);
+                                (cid, ToolCallStatus::Completed)
+                            })
+                            .collect();
+                        if !settlements.is_empty() {
+                            let _ = self
+                                .evt_tx
+                                .send(DriverEvent::ReconcileBackgroundTasks(settlements))
+                                .await;
+                        }
+                    }
+                    let ready = stale_open_tools_ready
+                        || self.transcript_monitor.foreground_bg_wait_ready(
+                            now,
+                            self.last_acp_update_at,
+                            has_open_non_bg,
+                        );
+                    if ready {
+                        finalize_agy_stream_segments(&mut self.seg_state, &self.evt_tx).await;
+                        self.seg_state.latest_msg_text = None;
+                        self.transcript_monitor
+                            .emit_pending_usage(&self.evt_tx)
                             .await;
+                        let tid_opt = self.active_turn_id.clone();
+                        self.core
+                            .emit_settled_active_turn(tid_opt.as_deref(), &self.evt_tx)
+                            .await;
+                        if allow_queued_drain
+                            && self.core.uncertain_prompts.is_empty()
+                            && let Some(next_q) = self
+                                .core
+                                .pending_human_steers
+                                .pop_front()
+                                .or_else(|| self.core.pending_prompts.pop_front())
+                        {
+                            self.dispatch_concurrent_prompt_from_bg_wait(next_q, true)
+                                .await?;
+                        } else {
+                            self.foreground_bg_wait = true;
+                            let wait_tid = format!("bgwait_{}", uuid::Uuid::new_v4().simple());
+                            self.autonomous_turn_id = Some(wait_tid.clone());
+                            self.last_foreground_wait_summary = Some(waiting_summary);
+                            self.autonomous_waiting_summary = Some(waiting_summary);
+                            let _ = self
+                                .evt_tx
+                                .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                                    turn_id: Some(wait_tid),
+                                    waiting_on: waiting_summary,
+                                }))
+                                .await;
+                        }
                     }
                 }
             } else {
@@ -1022,7 +1108,7 @@ impl super::actor::AgyActorState {
                     match wake_ev {
                         WakeupStep::Started { source } => {
                             self.pending_self_heal = None;
-                            self.autonomous_waiting_source = None;
+                            self.autonomous_waiting_summary = None;
                             self.wakeup_tools.begin_turn();
                             self.wakeup_tools.mark_wakeup_generation();
                             let tid = format!("wakeup_{}", uuid::Uuid::new_v4().simple());
@@ -1045,7 +1131,7 @@ impl super::actor::AgyActorState {
                             );
                             self.autonomous_turn_id = None;
                             self.autonomous_wakeup_source = None;
-                            self.autonomous_waiting_source = None;
+                            self.autonomous_waiting_summary = None;
                             self.pending_perms.clear();
                             self.pending_plan_mode_switches.clear();
                             self.pending_elicits.clear();
@@ -1075,43 +1161,39 @@ impl super::actor::AgyActorState {
                             self.transcript_monitor
                                 .emit_pending_usage(&self.evt_tx)
                                 .await;
+                            let waiting_summary = self.active_waiting_summary();
                             if allow_queued_drain
                                 && self.core.uncertain_prompts.is_empty()
                                 && let Some(next_q) = self.core.pop_next_queued_prompt()
                             {
                                 self.autonomous_turn_id = None;
-                                self.autonomous_waiting_source = None;
+                                self.autonomous_waiting_summary = None;
                                 self.dispatch_queued_prompt(next_q, true, true, true)
                                     .await?;
                                 break;
-                            } else if !self.user_interrupted && self.bg_tracker.has_blocking_tasks()
-                            {
-                                let label = self.bg_tracker.waiting_source_label();
+                            } else if !self.user_interrupted && !waiting_summary.is_empty() {
                                 let keep_existing = self
                                     .autonomous_turn_id
                                     .as_deref()
                                     .is_some_and(|tid| tid.starts_with("bgwait_"))
-                                    && self.autonomous_waiting_source.as_deref()
-                                        == Some(label.as_str());
+                                    && self.autonomous_waiting_summary == Some(waiting_summary);
                                 if !keep_existing {
                                     let wait_tid =
                                         format!("bgwait_{}", uuid::Uuid::new_v4().simple());
                                     self.autonomous_turn_id = Some(wait_tid.clone());
-                                    self.autonomous_waiting_source = Some(label.clone());
+                                    self.autonomous_waiting_summary = Some(waiting_summary);
                                     let _ = self
                                         .evt_tx
-                                        .send(DriverEvent::StatusChanged(
-                                            AgentStatus::AutonomousWakeup {
-                                                turn_id: wait_tid,
-                                                source: label,
-                                            },
-                                        ))
+                                        .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                                            turn_id: Some(wait_tid),
+                                            waiting_on: waiting_summary,
+                                        }))
                                         .await;
                                 }
                             } else if self.pending_self_heal.is_none()
                                 && self.autonomous_turn_id.take().is_some()
                             {
-                                self.autonomous_waiting_source = None;
+                                self.autonomous_waiting_summary = None;
                                 let _ = self
                                     .evt_tx
                                     .send(DriverEvent::StatusChanged(AgentStatus::Idle))
@@ -1149,37 +1231,40 @@ impl super::actor::AgyActorState {
                         .await;
                 }
 
-                if reap_and_settle_expired_timers(
+                let reaped_timers = reap_and_settle_expired_timers(
                     &mut self.bg_tracker,
                     &mut self.wakeup_tools,
                     &self.evt_tx,
                 )
-                .await
-                    && !self.transcript_monitor.in_wakeup
-                {
-                    if !self.bg_tracker.has_blocking_tasks()
+                .await;
+                let in_passive_bgwait = self
+                    .autonomous_turn_id
+                    .as_deref()
+                    .is_some_and(|tid| tid.starts_with("bgwait_"));
+                if (reaped_timers || in_passive_bgwait) && !self.transcript_monitor.in_wakeup {
+                    let waiting_summary = self.active_waiting_summary();
+                    if waiting_summary.is_empty()
                         && self.pending_self_heal.is_none()
                         && self.autonomous_turn_id.take().is_some()
                     {
-                        self.autonomous_waiting_source = None;
+                        self.autonomous_waiting_summary = None;
                         let _ = self
                             .evt_tx
                             .send(DriverEvent::StatusChanged(AgentStatus::Idle))
                             .await;
-                    } else if self.bg_tracker.has_blocking_tasks()
+                    } else if !waiting_summary.is_empty()
                         && let Some(ref wait_tid) = self.autonomous_turn_id
+                        && wait_tid.starts_with("bgwait_")
+                        && self.autonomous_waiting_summary != Some(waiting_summary)
                     {
-                        let label = self.bg_tracker.waiting_source_label();
-                        if self.autonomous_waiting_source.as_deref() != Some(label.as_str()) {
-                            self.autonomous_waiting_source = Some(label.clone());
-                            let _ = self
-                                .evt_tx
-                                .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                                    turn_id: wait_tid.clone(),
-                                    source: label,
-                                }))
-                                .await;
-                        }
+                        self.autonomous_waiting_summary = Some(waiting_summary);
+                        let _ = self
+                            .evt_tx
+                            .send(DriverEvent::StatusChanged(AgentStatus::Waiting {
+                                turn_id: Some(wait_tid.clone()),
+                                waiting_on: waiting_summary,
+                            }))
+                            .await;
                     }
                 }
 
@@ -1255,10 +1340,10 @@ impl super::actor::AgyActorState {
                                 ),
                             })
                             .await;
-                        if !self.bg_tracker.has_blocking_tasks()
+                        if self.active_waiting_summary().is_empty()
                             && self.autonomous_turn_id.take().is_some()
                         {
-                            self.autonomous_waiting_source = None;
+                            self.autonomous_waiting_summary = None;
                             let _ = self
                                 .evt_tx
                                 .send(DriverEvent::StatusChanged(AgentStatus::Idle))

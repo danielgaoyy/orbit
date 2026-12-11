@@ -564,14 +564,7 @@ pub(super) fn dirty_index_for_event<E: std::borrow::Borrow<TimelineEvent>>(
 }
 
 pub(super) fn agent_status_is_foreground_running(status: &AgentStatus) -> bool {
-    match status {
-        AgentStatus::Initializing | AgentStatus::Running { .. } => true,
-        AgentStatus::AutonomousWakeup { source, .. } => !source.trim().starts_with("waiting:"),
-        AgentStatus::Idle
-        | AgentStatus::AwaitingPermission { .. }
-        | AgentStatus::Error { .. }
-        | AgentStatus::Closed => false,
-    }
+    status.is_foreground_busy() || matches!(status, AgentStatus::Initializing)
 }
 
 pub(super) fn merge_monotonic_opt_utc(
@@ -618,6 +611,7 @@ pub(super) fn agent_stage_meta_unchanged(prev: &AgentSummary, next: &AgentSummar
         && prev.has_pending_async_work == next.has_pending_async_work
         && prev.waiting_on == next.waiting_on
         && prev.foreground_started_at_ms == next.foreground_started_at_ms
+        && prev.foreground_phase == next.foreground_phase
         && prev.queued_prompts.len() == next.queued_prompts.len()
         && prev
             .queued_prompts

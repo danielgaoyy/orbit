@@ -59,6 +59,7 @@ import uniffi.orbit_ffi_uniffi.ConnectedHostSummary
 import uniffi.orbit_ffi_uniffi.ConversationSearchHit
 import uniffi.orbit_ffi_uniffi.DagStepSpec
 import uniffi.orbit_ffi_uniffi.FfiActiveTurnSendBehavior
+import uniffi.orbit_ffi_uniffi.FfiAgentActivityState
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiAgentStage
 import uniffi.orbit_ffi_uniffi.FfiAgentStageDelta
@@ -1031,6 +1032,20 @@ object OrbitFormatters {
 }
 
 fun FfiAgentCard.isBackgroundWaiting(): Boolean {
+    when (this.activityState) {
+        FfiAgentActivityState.WAITING_FOR_BACKGROUND_TASK,
+        FfiAgentActivityState.WAITING_FOR_TIMER -> return true
+        FfiAgentActivityState.WAITING_FOR_SUBAGENT,
+        FfiAgentActivityState.WAITING_FOR_GOAL,
+        FfiAgentActivityState.INITIALIZING,
+        FfiAgentActivityState.THINKING,
+        FfiAgentActivityState.WORKING,
+        FfiAgentActivityState.AWAITING_PERMISSION,
+        FfiAgentActivityState.IDLE,
+        FfiAgentActivityState.ERROR,
+        FfiAgentActivityState.CLOSED -> return false
+        null -> {}
+    }
     if (this.isBackgroundWaiting) return true
     if (this.isForegroundRunning) return false
     if (hasBackgroundTasks) return true
@@ -1041,14 +1056,37 @@ fun FfiAgentCard.isBackgroundWaiting(): Boolean {
 }
 
 fun FfiAgentCard.isForegroundRunning(): Boolean {
+    when (this.activityState) {
+        FfiAgentActivityState.INITIALIZING,
+        FfiAgentActivityState.THINKING,
+        FfiAgentActivityState.WORKING -> return true
+        FfiAgentActivityState.IDLE,
+        FfiAgentActivityState.AWAITING_PERMISSION,
+        FfiAgentActivityState.WAITING_FOR_SUBAGENT,
+        FfiAgentActivityState.WAITING_FOR_BACKGROUND_TASK,
+        FfiAgentActivityState.WAITING_FOR_TIMER,
+        FfiAgentActivityState.WAITING_FOR_GOAL,
+        FfiAgentActivityState.ERROR,
+        FfiAgentActivityState.CLOSED -> return false
+        null -> {}
+    }
     if (this.isForegroundRunning) return true
     if (this.isBackgroundWaiting) return false
     return isRunning && !isBackgroundWaiting()
 }
 
-fun FfiAgentCard.isTimerWaiting(): Boolean = !isForegroundRunning() && hasArmedTimers
+fun FfiAgentCard.isTimerWaiting(): Boolean =
+    this.activityState == FfiAgentActivityState.WAITING_FOR_TIMER ||
+        (!isForegroundRunning() && hasArmedTimers)
 
 fun FfiAgentCard.isAsyncWorkRunning(): Boolean {
+    when (this.activityState) {
+        FfiAgentActivityState.WAITING_FOR_SUBAGENT,
+        FfiAgentActivityState.WAITING_FOR_BACKGROUND_TASK,
+        FfiAgentActivityState.WAITING_FOR_GOAL -> return true
+        FfiAgentActivityState.WAITING_FOR_TIMER -> return false
+        else -> {}
+    }
     val w = waitingOn
     if (w != null) {
         if (w.subagents > 0u || w.backgroundTasks > 0u || w.goals > 0u) return true
@@ -1060,6 +1098,10 @@ fun FfiAgentCard.isAsyncWorkRunning(): Boolean {
 
 fun FfiAgentCard.isSessionInFlight(): Boolean =
     isForegroundRunning() ||
+        this.activityState == FfiAgentActivityState.WAITING_FOR_SUBAGENT ||
+        this.activityState == FfiAgentActivityState.WAITING_FOR_BACKGROUND_TASK ||
+        this.activityState == FfiAgentActivityState.WAITING_FOR_TIMER ||
+        this.activityState == FfiAgentActivityState.WAITING_FOR_GOAL ||
         hasRunningSubagents ||
         hasBackgroundTasks ||
         hasArmedTimers ||

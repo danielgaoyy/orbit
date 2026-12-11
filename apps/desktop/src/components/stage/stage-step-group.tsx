@@ -780,6 +780,7 @@ function usePersistedDisclosure(args: {
 export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
   items,
   isWorkActive,
+  isThinkingPhase,
   isTrailingLatest = false,
   liveLabel,
   settledLabel,
@@ -806,6 +807,7 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
 }: {
   items: TimelineItemView[];
   isWorkActive: boolean;
+  isThinkingPhase?: boolean;
   isTrailingLatest?: boolean;
   liveLabel: string;
   liveDetail?: string | null;
@@ -936,11 +938,23 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
     }
   }
   const ActiveToolIcon = activeLiveTool ? resolveLiveToolCallIcon(activeLiveTool) : null;
+  const tailItemIsThinking =
+    items.length > 0 && items[items.length - 1]?.item_type === "assistant_thinking";
+  const showThinkingGlyph =
+    isThinkingPhase !== undefined
+      ? isThinkingPhase
+      : tailItemIsThinking || activeLabel === t("stage.thinkingPending");
   const line = (
     <TraceLine status={isWorkActive ? "running" : hasFailure ? "error" : undefined} className="text-[13px]">
       {isWorkActive ? (
         <TraceIcon>
-          {ActiveToolIcon ? <ActiveToolIcon /> : <ThinkingGlyph active />}
+          {ActiveToolIcon ? (
+            <ActiveToolIcon />
+          ) : showThinkingGlyph ? (
+            <ThinkingGlyph active />
+          ) : (
+            <OrbitSpinner className="size-[13px]" />
+          )}
         </TraceIcon>
       ) : thoughtOnly ? (
         <TraceIcon>

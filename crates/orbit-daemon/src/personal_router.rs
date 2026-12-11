@@ -1830,6 +1830,7 @@ fn format_compact_agent_status(status: &AgentStatus) -> String {
         AgentStatus::Idle => "idle".to_string(),
         AgentStatus::Running { .. } => "running".to_string(),
         AgentStatus::AutonomousWakeup { .. } => "wakeup".to_string(),
+        AgentStatus::Waiting { .. } => "waiting".to_string(),
         AgentStatus::AwaitingPermission { .. } => "awaiting_permission".to_string(),
         AgentStatus::Error { message, .. } => format!("error({})", compact_inline(message, 40)),
         AgentStatus::Closed => "closed".to_string(),

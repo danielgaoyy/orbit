@@ -194,9 +194,10 @@ export function mapManagedStatus(
     }
   }
   const isWakeupWaiting =
-    state === "autonomous_wakeup" &&
-    typeof agent.status?.source === "string" &&
-    agent.status.source.trim().startsWith("waiting:");
+    state === "waiting" ||
+    (state === "autonomous_wakeup" &&
+      typeof agent.status?.source === "string" &&
+      agent.status.source.trim().startsWith("waiting:"));
   const isStructuredNonForeground = state === "idle" || isWakeupWaiting;
   if (
     (!isStructuredNonForeground &&

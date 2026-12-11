@@ -119,8 +119,9 @@ export interface CustomSessionModeDto {
 
 export interface AgentStatusDto {
   state: string;
-  turn_id?: string;
+  turn_id?: string | null;
   source?: string;
+  waiting_on?: AgentWaitingSummaryDto;
   request_id?: string;
   message?: string;
   recoverable?: boolean;
@@ -153,6 +154,8 @@ export interface AgentCardDto {
   fast_mode?: boolean;
   mode: string | CustomSessionModeDto;
   status: AgentStatusDto;
+  activity_state?: string;
+  foreground_phase?: string | null;
   status_label: string;
   is_running: boolean;
   is_foreground_running?: boolean;
@@ -2376,8 +2379,14 @@ export function formatAgentStatusLabel(agent: AgentCardDto): string {
   if (agent.status.state === 'initializing') {
     return 'Starting';
   }
+  if (agent.activity_state === 'thinking') {
+    return 'Thinking';
+  }
   if (agent.status.state === 'running') {
     return 'Working';
+  }
+  if (agent.status.state === 'waiting') {
+    return agent.status_label.trim().length > 0 ? agent.status_label : 'Waiting';
   }
   if (agent.status.state === 'autonomous_wakeup') {
     return 'Background';

@@ -2240,25 +2240,27 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
         .filter_map(|key| bg_task_map.remove(&key))
         .collect();
 
-    // Only emit the status-label wakeup/waiting fallback when no structured background task item
-    // is already surfaced for the session.
+    // Only emit the synthetic wakeup/waiting fallback when no structured background task item
+    // is already surfaced for the session. NEVER synthesize a fake background task card for
+    // `WaitingForSubagent` or `WaitingForGoal` (subagents have their own dedicated section).
     if background_tasks.is_empty()
         && let Some(cur) = current_agent
-        && (cur.is_running || cur.has_background_tasks || cur.is_background_waiting)
     {
-        let trimmed = cur.status_label.trim_start();
+        let act = cur.effective_activity_state();
         let is_waiting_bg = cur.has_background_tasks
-            || cur.is_background_waiting
-            || contains_ascii_case_insensitive(trimmed, "background task");
-        let is_waking = starts_with_ignore_ascii_case(trimmed, "waking")
-            && trimmed["waking".len()..].trim_start().starts_with('(');
-        if is_waiting_bg || is_waking {
+            || act == orbit_protocol::AgentActivityState::WaitingForBackgroundTask;
+        let is_waiting_timer =
+            !is_waiting_bg && act == orbit_protocol::AgentActivityState::WaitingForTimer;
+        let is_waking = cur.status.active_wakeup_source().is_some();
+        if is_waiting_bg || is_waiting_timer || is_waking {
             background_tasks.push(SessionBackgroundTaskView {
                 id: format!("wakeup:{}", cur.agent_id),
                 kind: SessionBackgroundTaskKind::Wakeup,
                 title: cur.status_label.clone(),
                 subtitle: if is_waiting_bg {
                     "Waiting for background task".to_string()
+                } else if is_waiting_timer {
+                    "Waiting for timer".to_string()
                 } else {
                     "Autonomous background wakeup".to_string()
                 },
@@ -2281,8 +2283,9 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
     });
 
     let parent_foreground_settled = current_agent.is_some_and(|a| {
-        !a.is_foreground_running
-            && !(a.is_running && !a.is_background_waiting && !a.has_background_tasks)
+        let act = a.effective_activity_state();
+        !act.is_foreground_running()
+            && act != orbit_protocol::AgentActivityState::AwaitingPermission
             && !a.is_awaiting_permission
     });
     if parent_foreground_settled {

@@ -103,7 +103,7 @@ pub struct SessionLaunchConfig {
     pub fallback_handoff_context: Option<String>,
     /// Previously persisted `Running` background task tool calls for reconciliation on startup.
     pub persisted_running_bg_tasks: Vec<PersistedBackgroundTask>,
-    /// True when the persisted `AgentStatus` in SQLite was `AutonomousWakeup { source: "waiting:..." }`.
+    /// True when the persisted `AgentStatus` in SQLite was `AgentStatus::Waiting { .. }`.
     pub persisted_bg_wait: bool,
     /// True when the persisted `AgentStatus` in SQLite was `Initializing` (so reattaching a
     /// surviving idle shim transitions cleanly out of `Initializing` back to `Idle`).
@@ -505,7 +505,7 @@ pub struct ReattachPersistenceContext {
     /// Durable pre-write RPC binding & watermark persistence handle (`R34-01` / `R35-01` / `R35-02`).
     pub rpc_binding_store: Option<RpcBindingStoreHandle>,
     /// `true` when the persisted `agents.status` at cold-reattach boot is foreground-settled
-    /// (`Idle`, `Closed`, `Error`, or `AutonomousWakeup { waiting:* }`).
+    /// (`Idle`, `Closed`, `Error`, or `Waiting`).
     /// Prevents shim-only historical `DispatchedPromptRecord` entries from resurrecting as live
     /// `Running` at boot when no new frames exist (`reattach_latest_seq <= boot_seq`).
     pub persisted_status_settled_at_boot: bool,

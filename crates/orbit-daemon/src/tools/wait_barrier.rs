@@ -539,7 +539,9 @@ async fn evaluate_target(
 
     match &ag.status {
         AgentStatus::Initializing => {}
-        AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
+        AgentStatus::Running { .. }
+        | AgentStatus::AutonomousWakeup { .. }
+        | AgentStatus::Waiting { .. } => {
             state.saw_active = true;
         }
         AgentStatus::AwaitingPermission { request_id, .. } => {
@@ -650,6 +652,7 @@ fn mark_active_status(states: &mut [WaitTargetState], agent_id: &str, status: &A
         status,
         AgentStatus::Running { .. }
             | AgentStatus::AutonomousWakeup { .. }
+            | AgentStatus::Waiting { .. }
             | AgentStatus::AwaitingPermission { .. }
     ) && let Some(st) = states.iter_mut().find(|s| s.spec.agent_id == agent_id)
     {

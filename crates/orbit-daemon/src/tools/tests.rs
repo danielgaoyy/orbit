@@ -627,6 +627,7 @@ async fn workspace_board_cas_conflict_and_caller_core_pack_default() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -777,6 +778,7 @@ async fn mcp_execute_tool_enforces_pre_tool_use_block_updated_input_and_fires_po
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -960,6 +962,7 @@ async fn mcp_updated_input_fails_closed_on_malformed_type_and_ignores_untrusted_
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -1325,6 +1328,7 @@ async fn recommend_permission_enforces_worker_ownership_and_broadcasts_recommend
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }
     };
 
@@ -1623,6 +1627,7 @@ async fn personal_router_can_use_orbit_memory_in_host_personal_scope() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     rt.store.upsert_agent(&router, None).expect("upsert router");
 
@@ -1742,6 +1747,7 @@ fn resolve_spawned_session_mode_inherits_parent_mode_with_expected_precedence() 
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }
     };
 
@@ -2009,6 +2015,7 @@ async fn mcp_create_agent_spawn_peer_and_schedule_inherit_full_access_from_paren
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -2274,6 +2281,7 @@ async fn mcp_authority_ceilings_ownership_explicit_ask_and_schedule_inheritance(
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }
     };
 
@@ -2650,6 +2658,7 @@ fn ownership_helpers_require_matching_host_id_and_agent_id_pairs() {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
 
     // Local record whose parent is `ag_shared` on ANOTHER host (`host_remote`):
@@ -2757,6 +2766,7 @@ fn personal_router_authority_ceiling_allows_account_baseline_without_full_access
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }
     };
 
@@ -2934,6 +2944,7 @@ async fn subagent_depth_guard_enforces_limit_and_allows_unlimited_zero() {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                 },
                 None,
             )

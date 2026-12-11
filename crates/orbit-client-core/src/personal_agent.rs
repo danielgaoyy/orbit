@@ -1032,16 +1032,7 @@ fn parent_agent_key<'a>(
 }
 
 fn is_foreground_running(agent: &AgentCardView) -> bool {
-    !agent.has_background_tasks
-        && (agent.status.is_foreground_busy()
-            || (agent.is_running
-                && !matches!(
-                    agent.status,
-                    AgentStatus::Idle
-                        | AgentStatus::Closed
-                        | AgentStatus::Error { .. }
-                        | AgentStatus::AwaitingPermission { .. }
-                )))
+    agent.effective_activity_state().is_foreground_running()
 }
 
 fn is_agent_errored(agent: &AgentCardView) -> bool {
@@ -1195,28 +1186,16 @@ mod tests {
             .expect("valid test timestamp");
         let is_running = matches!(
             status,
-            AgentStatus::Initializing | AgentStatus::Running { .. }
+            AgentStatus::Initializing
+                | AgentStatus::Running { .. }
+                | AgentStatus::AutonomousWakeup { .. }
         );
-        let has_background_tasks = matches!(
-            &status,
-            AgentStatus::AutonomousWakeup { source, .. } if source.starts_with("waiting:")
-        );
+        let has_background_tasks = matches!(status, AgentStatus::Waiting { .. });
         let is_awaiting_permission = matches!(status, AgentStatus::AwaitingPermission { .. });
-        let status_label = match &status {
-            AgentStatus::Idle => "Idle".into(),
-            AgentStatus::Running { .. } => "Working".into(),
-            AgentStatus::AwaitingPermission { .. } => "Needs approval".into(),
-            AgentStatus::Error { .. } => "Error".into(),
-            AgentStatus::AutonomousWakeup { source, .. } => {
-                if let Some(rest) = source.strip_prefix("waiting:") {
-                    format!("Waiting for {}", rest.trim())
-                } else {
-                    format!("Waking ({source})")
-                }
-            }
-            AgentStatus::Initializing => "Starting".into(),
-            AgentStatus::Closed => "Closed".into(),
-        };
+        let activity_state =
+            orbit_protocol::resolve_agent_activity_state(&status, None, None, false);
+        let status_label =
+            activity_state.canonical_status_label(None, status.active_wakeup_source());
         AgentCardView {
             agent_id: agent_id.into(),
             workspace_id: "ws_1".into(),
@@ -1229,6 +1208,8 @@ mod tests {
             fast_mode: false,
             mode: SessionMode::Auto,
             status,
+            activity_state,
+            foreground_phase: None,
             status_label,
             is_running,
             is_foreground_running: is_running && !has_background_tasks,
@@ -1704,9 +1685,12 @@ mod tests {
         let mut waiting_worker = make_agent(
             "ag_bg_wait",
             "Waiting worker",
-            AgentStatus::AutonomousWakeup {
-                turn_id: "t_wait".into(),
-                source: "waiting:CI job".into(),
+            AgentStatus::Waiting {
+                turn_id: Some("t_wait".into()),
+                waiting_on: orbit_protocol::AgentWaitingSummary {
+                    background_tasks: 1,
+                    ..Default::default()
+                },
             },
             now_ms - 8_000,
         );

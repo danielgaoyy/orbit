@@ -108,6 +108,7 @@ fn sqlite_wal_timeline_cursor_catchup_and_coalescing() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             Some("session_abc"),
         )
@@ -224,6 +225,7 @@ fn orchestration_tables_soft_archive_detach_and_receipts() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store.upsert_agent(&parent, Some("ref_p")).expect("parent");
 
@@ -443,6 +445,7 @@ fn rewind_timeline_truncates_events_checkpoints_and_clears_persistence_ref() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             Some("prov_sess_1"),
         )
@@ -613,6 +616,7 @@ fn purge_legacy_client_timeline_events_preserves_replica_rows() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -715,6 +719,7 @@ fn budgeted_timeline_pagination_and_replica_cursor_reset() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -947,6 +952,7 @@ fn queued_prompts_persist_hydrate_fifo_pop_and_clear_on_archive() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -1127,6 +1133,7 @@ fn running_background_tool_calls_list_and_settle_in_place_bump_epoch() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             Some("sess_bg"),
         )
@@ -1297,6 +1304,7 @@ fn shim_cursor_max_turn_segment_step_and_recent_timeline() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 labels: Default::default(),
                 latest_seq: 0,
                 timeline_epoch: 0,
@@ -1514,6 +1522,7 @@ fn clone_timeline_events_up_to_truncates_strictly_and_syncs_fts5() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     store
@@ -1714,6 +1723,7 @@ fn clone_timeline_events_up_to_normalizes_inflight_events_and_tracks_full_tail()
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store
         .upsert_agent(&mk_ag("ag_live_src"), None)
@@ -2055,6 +2065,7 @@ fn fast_mode_migration_idempotency_and_crud_persistence() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store.upsert_agent(&ag, None).expect("upsert agent");
     let loaded = store.get_agent("ag_fast").expect("get").expect("some");
@@ -2200,6 +2211,7 @@ fn update_agent_fields_preserves_unrelated_runtime_columns() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store
         .upsert_agent(&ag, Some("native_sess_atomic"))
@@ -2312,6 +2324,7 @@ fn acp_agent_id_roundtrip_agents_replica_and_profiles() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     store
@@ -2435,6 +2448,7 @@ fn provider_subagent_events_dedupe_historical_replay_and_coalesce_thinking_heart
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -2842,6 +2856,7 @@ fn latest_assistant_message_reads_newest_past_500_events() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -3112,6 +3127,7 @@ fn late_assistant_finalization_after_user_prompt_updates_pre_prompt_row_in_place
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -3376,6 +3392,7 @@ fn store_with_tail_agent() -> OrbitStore {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -3609,6 +3626,7 @@ fn agent_message_delivery_updates_patch_original_row_preserving_seq() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 mode: SessionMode::AcceptEdits,
                 status: AgentStatus::Idle,
                 parent_agent_id: None,
@@ -3804,6 +3822,7 @@ fn restore_queued_prompt_preserves_original_sort_order_and_created_at() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -4133,6 +4152,7 @@ fn n22_01_and_r22_06_partial_index_benchmark_and_atomic_ambiguity() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -4409,6 +4429,7 @@ fn r23_02_get_resolved_permission_decision_reads_table_and_timeline_fallback() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -4538,6 +4559,7 @@ fn r35_01_02_shim_rpc_id_watermarks_survive_pruning_and_rollback_on_trigger_reje
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -4819,6 +4841,7 @@ fn r37_01_02_control_operations_atomic_persist_settle_and_reconcile() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -5161,6 +5184,7 @@ fn r39_01_02_03_04_store_supersede_resend_dead_exit_and_0600_handoff() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -5503,6 +5527,7 @@ fn r40_04_05_cross_instance_field_version_and_fail_closed_spill_handoff() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -5748,6 +5773,7 @@ fn r41_03_04_05_legacy_op_seq_migration_reclaim_tracking_and_sealed_handoff() {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -5930,6 +5956,7 @@ fn r41_03_04_05_legacy_op_seq_migration_reclaim_tracking_and_sealed_handoff() {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -6134,6 +6161,7 @@ fn r42_02_03_legacy_settled_upgrade_and_atomic_self_sealed_handoff() {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                     model: model.map(ToOwned::to_owned),
                     effort: None,
                     fast_mode: false,
@@ -6564,6 +6592,7 @@ fn r43_01_02_same_value_reselect_replay_and_legacy_seal_handoff_migration() {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                     model: model.map(ToOwned::to_owned),
                     effort: None,
                     fast_mode: false,
@@ -6980,6 +7009,7 @@ fn r44_01_02_03_04_monotonic_ts_six_tuple_prefix_count_and_seal_first_cleanup() 
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                     model: model.map(ToOwned::to_owned),
                     effort: None,
                     fast_mode: false,
@@ -7448,6 +7478,7 @@ fn unresolved_timeline_gates_tracks_open_and_resolved_requests() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store.upsert_agent(&ag, None).expect("ag");
 
@@ -7639,6 +7670,7 @@ fn last_human_prompt_at_is_monotonic_isolated_from_noise_and_backfills_legacy_on
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     let mut ag_live = mk_agent("ag_live");
@@ -7905,6 +7937,7 @@ fn replica_agents_preserve_monotonic_last_human_prompt_at_across_stale_writes_an
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store
         .upsert_replica_agents("host_a", std::slice::from_ref(&ag))
@@ -8012,6 +8045,7 @@ fn enqueue_agent_prompt_dedups_already_persisted_user_prompt_message_id() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store.upsert_agent(&ag, None).expect("upsert");
     let ev = store
@@ -8121,6 +8155,7 @@ fn legacy_human_prompt_backfill_excludes_synthetic_resume_plan_and_subagent_init
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     store
@@ -8309,6 +8344,7 @@ fn rewind_agent_timeline_clamps_read_seq_and_resets_attention_at_zero() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store.upsert_agent(&summary, None).expect("upsert agent");
 
@@ -8802,6 +8838,7 @@ fn remove_queued_prompt_and_cancel_unverified_dispatch_deletes_unsent_and_protec
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -8926,6 +8963,7 @@ fn make_ssot_test_agent(agent_id: &str, workspace_id: &str, status: AgentStatus)
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     }
 }
 
@@ -9292,10 +9330,13 @@ fn session_state_ssot_infer_reattach_ignores_streaming_before_settled_status() {
         "stale streaming:true before StatusChanged(Idle) MUST NOT infer an active turn"
     );
 
-    // Also check background waiting (`waiting:1 timer`) counts as foreground-settled.
-    let waiting_status = AgentStatus::AutonomousWakeup {
-        turn_id: "bg_1".into(),
-        source: "waiting:1 timer".into(),
+    // Also check first-class Waiting (1 timer) counts as foreground-settled.
+    let waiting_status = AgentStatus::Waiting {
+        turn_id: Some("bg_1".into()),
+        waiting_on: orbit_protocol::AgentWaitingSummary {
+            timers: 1,
+            ..Default::default()
+        },
     };
     store
         .append_timeline_event_deduped_with_shim_source(
@@ -9664,6 +9705,7 @@ fn wal_read_pool_allows_concurrent_reads_while_write_lock_held() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -9933,6 +9975,7 @@ fn multi_host_replica_events_and_cursors_isolate_colliding_agent_ids_and_migrate
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     store
@@ -10260,6 +10303,7 @@ fn list_replica_agents_propagates_authoritative_fast_mode_false_and_error_propag
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store
         .upsert_single_replica_agent("host_fm", &ag)

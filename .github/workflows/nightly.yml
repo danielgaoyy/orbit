@@ -81,6 +81,9 @@ jobs:
     name: Nightly iOS Chaos Perf & Ghosting UI Suite (Strict Gates)
     runs-on: macos-latest
     timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -90,7 +93,15 @@ jobs:
         with:
           shared-key: "orbit-rust-ios-sim"
           save-if: false
-      - name: Build Simulator XCFramework & Boot Simulator
+      - name: Build Simulator XCFramework & Generate Xcode Project
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim
+          cd apps/ios && xcodegen generate
+      - name: Boot Simulator & Run OrbitMobileChaosUITests with strict latency/hang gates
+        env:
+          TEST_RUNNER_ORBIT_STRICT_GATES: "1"
         run: |
           set -euo pipefail
           SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
@@ -105,15 +116,7 @@ jobs:
                       sys.exit(0)
           sys.exit(1)
           ')"
-          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
           xcrun simctl boot "$SIM_UDID" || true
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim
-          cd apps/ios && xcodegen generate
-      - name: Run OrbitMobileChaosUITests with strict latency/hang gates
-        env:
-          TEST_RUNNER_ORBIT_STRICT_GATES: "1"
-        run: |
           xcrun simctl bootstatus "$SIM_UDID" -b
           xcodebuild \
             -project apps/ios/OrbitMobile.xcodeproj \

@@ -16,8 +16,6 @@ permissions:
 env:
   ORBIT_GITHUB_CLIENT_ID: ${{ vars.ORBIT_GITHUB_CLIENT_ID }}
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
-  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -55,6 +53,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
@@ -89,7 +89,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         if: needs.detect-changes.outputs.rust_core == 'true'
         with:
-          tool: cargo-nextest,mold
+          tool: mold
       - uses: Swatinem/rust-cache@v2
         if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true'
         with:
@@ -112,12 +112,12 @@ jobs:
       - name: Check WASM ViewModel crate (wasm32-unknown-unknown)
         if: needs.detect-changes.outputs.rust_core == 'true'
         run: cargo check -p orbit-client-wasm --target wasm32-unknown-unknown
-      - name: Unit tests & HarmonyOS daemon path tests (cargo-nextest)
+      - name: Unit tests & HarmonyOS daemon path tests (--test-threads=12)
         if: needs.detect-changes.outputs.rust_core == 'true'
         run: |
           start_ts=$(date +%s)
-          TMPDIR=/tmp cargo nextest run --workspace --lib --bins --no-fail-fast --status-level slow --final-status-level slow
-          TMPDIR=/tmp cargo nextest run -p orbit-ffi-ohos --test pr6_real_daemon_paths --no-fail-fast
+          TMPDIR=/tmp cargo test --workspace --lib --bins -- --test-threads=12
+          TMPDIR=/tmp cargo test -p orbit-ffi-ohos --test pr6_real_daemon_paths -- --test-threads=4
           end_ts=$(date +%s)
           echo "Rust unit + pr6_real_daemon_paths finished in $((end_ts - start_ts))s" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify UniFFI Swift & Kotlin bindings stay synchronized
@@ -130,6 +130,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     strategy:
@@ -228,6 +230,9 @@ jobs:
     if: needs.detect-changes.outputs.tauri_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: macos-latest
     timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -254,7 +259,10 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
       - name: Exclude build paths from Windows Defender real-time scanning
         shell: pwsh
@@ -285,7 +293,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           cargo clippy --workspace --lib --bins -- -D warnings
-          cargo test --workspace --lib --bins -- --skip live_devbox_ssh_one_click_e2e
+          cargo test --workspace --lib --bins -- --test-threads=12 --skip live_devbox_ssh_one_click_e2e
           cargo test -p orbit-cli --test e2e_pitfall_regressions
       - name: Check Tauri Windows crate
         shell: bash
@@ -300,7 +308,10 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -308,7 +319,7 @@ jobs:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "orbit-rust-ios-device"
+          shared-key: "orbit-rust-ios"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Device-Only OrbitCoreFFI.xcframework & Generate Xcode Project
         run: |
@@ -334,7 +345,10 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -344,7 +358,13 @@ jobs:
         with:
           shared-key: "orbit-rust-ios-sim"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build Simulator-Only OrbitCoreFFI.xcframework (ci-sim profile) & Boot Simulator
+      - name: Build Simulator-Only OrbitCoreFFI.xcframework (ci-sim profile) & Generate Xcode Project
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim
+          cd apps/ios && xcodegen generate
+      - name: Boot Simulator, Run OrbitMobileLogicTests & Multi-Mode Launch Smoke
         run: |
           set -euo pipefail
           SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
@@ -359,15 +379,8 @@ jobs:
                       sys.exit(0)
           sys.exit(1)
           ')"
-          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
-          echo "Booting iOS Simulator $SIM_UDID in background..."
+          echo "Selected Simulator UDID: $SIM_UDID"
           xcrun simctl boot "$SIM_UDID" || true
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim
-          cd apps/ios && xcodegen generate
-      - name: Run OrbitMobileLogicTests & Multi-Mode Simulator Launch Smoke
-        run: |
-          set -euo pipefail
           xcrun simctl bootstatus "$SIM_UDID" -b
 
           xcodebuild \

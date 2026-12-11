@@ -765,8 +765,8 @@ struct AdaptiveWorkspaceShell: View {
                 isGitRepo: isGitRepo,
                 moveAgentId: moveAgentId
             )
-        case let .worktreeHandoff(workspaceId):
-            WorktreeHandoffSheet(store: store, workspaceId: workspaceId, hostId: store.selectedHostId)
+        case let .worktreeHandoff(hostId, workspaceId):
+            WorktreeHandoffSheet(store: store, workspaceId: workspaceId, hostId: hostId ?? store.selectedHostId)
         case .globalSearch:
             GlobalSearchSheet(store: store)
         case .personalRouter:
@@ -774,6 +774,7 @@ struct AdaptiveWorkspaceShell: View {
         case .personalAgentBriefing:
             PersonalAgentBriefingRailView(
                 store: store,
+                dismissOnNavigate: true,
                 onClose: { store.activeSheet = nil }
             )
             .background(palette.canvas.ignoresSafeArea())
@@ -3429,6 +3430,7 @@ private struct OrbitRenameAlertModifier: ViewModifier {
 
 private struct PersonalAgentBriefingRailView: View {
     @ObservedObject var store: OrbitIosStore
+    var dismissOnNavigate: Bool = false
     let onClose: () -> Void
 
     @Environment(\.orbitPalette) private var palette
@@ -4273,6 +4275,7 @@ private struct PersonalAgentBriefingRailView: View {
                             Button {
                                 OrbitHaptics.trigger(.selection)
                                 store.selectHost(host.hostId)
+                                if dismissOnNavigate { onClose() }
                             } label: {
                                 HStack(spacing: 5) {
                                     Circle()
@@ -4473,6 +4476,9 @@ private struct PersonalAgentBriefingRailView: View {
         OrbitHaptics.trigger(.selection)
         store.selectAgent(hostId: hostId, agentId: agentId)
         store.markAgentReadOnCore(hostId: hostId, agentId: agentId)
+        if dismissOnNavigate {
+            onClose()
+        }
     }
 
     private func loadBriefing(showSpinner: Bool) async {

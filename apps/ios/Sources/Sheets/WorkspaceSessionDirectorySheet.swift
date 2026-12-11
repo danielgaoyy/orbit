@@ -322,7 +322,7 @@ struct WorkspaceSessionDirectorySheet: View {
                     ) {
                         OrbitHaptics.trigger(.selection)
                         dismiss()
-                        store.presentSheetSafely(.worktreeHandoff(workspaceId: workspaceId))
+                        store.presentSheetSafely(.worktreeHandoff(hostId: hostId, workspaceId: workspaceId))
                     }
                 }
 

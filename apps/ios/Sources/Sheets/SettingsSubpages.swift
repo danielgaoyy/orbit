@@ -2210,31 +2210,32 @@ struct OrbitSettingsAgentsModelsPage: View {
             ?? resolved.models.first(where: { $0.isDefault })?.id
             ?? resolved.models.first?.id
         let defaultEffort = resolved.configuredDefaultEffort
-        if store.selectedAgentId != nil && store.activeAgent == nil {
-            store.selectedProvider = catalog.provider
-            store.selectedModel = defaultModel
-            store.selectedEffort = defaultEffort
-        } else {
-            store.applyModelSelection(provider: catalog.provider, modelId: defaultModel, effort: defaultEffort)
-        }
+        store.setHostDefaultComposerSelection(
+            hostId: hostId,
+            provider: catalog.provider,
+            modelId: defaultModel,
+            effort: defaultEffort
+        )
     }
 
     private func selectDefaultModel(_ modelId: String) {
         OrbitHaptics.trigger(.selection)
-        if store.selectedAgentId != nil && store.activeAgent == nil {
-            store.selectedModel = modelId
-        } else {
-            store.applyModelSelection(provider: store.selectedProvider, modelId: modelId, effort: store.selectedEffort)
-        }
+        store.setHostDefaultComposerSelection(
+            hostId: hostId,
+            provider: store.selectedProvider,
+            modelId: modelId,
+            effort: store.selectedEffort
+        )
     }
 
     private func selectDefaultEffort(_ effort: FfiReasoningEffort) {
         OrbitHaptics.trigger(.selection)
-        if store.selectedAgentId != nil && store.activeAgent == nil {
-            store.selectedEffort = effort
-        } else {
-            store.applyModelSelection(provider: store.selectedProvider, modelId: store.selectedModel, effort: effort)
-        }
+        store.setHostDefaultComposerSelection(
+            hostId: hostId,
+            provider: store.selectedProvider,
+            modelId: store.selectedModel,
+            effort: effort
+        )
     }
 
     @MainActor

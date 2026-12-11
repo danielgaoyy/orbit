@@ -401,7 +401,9 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
     if (spawning || !activeMember) return;
     setSpawning(true);
     try {
-      const peerLabel = activeMember.effectiveTitle;
+      const peerRef =
+        activeMember.agent.handle?.trim().replace(/^@+/, "") ||
+        activeMember.effectiveTitle;
       if (preset === "reviewer") {
         await orbitActions.spawnWorkspacePeer(
           {
@@ -411,7 +413,7 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
             provider: pickAlternateProvider(activeMember.agent.provider, availableProviders),
             mode: "plan",
             handle: "reviewer",
-            initial_prompt: `Review the work in this group (coordinate with @${peerLabel} via workspace_board_read / read_peer_context). Inspect code changes for correctness, edge cases, and test coverage, and write a concise review verdict to BOARD.md.`,
+            initial_prompt: `Review the work in this group (coordinate with @${peerRef} via workspace_board_read / read_peer_context). Inspect code changes for correctness, edge cases, and test coverage, and write a concise review verdict to BOARD.md.`,
           },
           { openInSplit: true },
         );
@@ -426,7 +428,7 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
             mode: inheritCollaboratorMode(activeMember.agent.mode, draftMode),
             worktree_branch: "auto",
             handle: "worker",
-            initial_prompt: `Join this group in an isolated worktree. Start by reading the shared notes (workspace_board_read) and peer context (@${peerLabel}) so you understand the goal and avoid duplicating work, then report readiness.`,
+            initial_prompt: `Join this group in an isolated worktree. Start by reading the shared notes (workspace_board_read) and peer context (@${peerRef}) so you understand the goal and avoid duplicating work, then report readiness.`,
           },
           { openInSplit: true },
         );
@@ -1141,11 +1143,13 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
                               >
                                 <HighlightedTitle text={member.effectiveTitle} indices={indices} />
                               </span>
-                              {semanticHandle && (
-                                <span className="text-ink-faint shrink-0 font-mono text-[11px] leading-none">
-                                  @{semanticHandle}
-                                </span>
-                              )}
+                              {semanticHandle &&
+                                semanticHandle.toLowerCase() !==
+                                  member.effectiveTitle.trim().toLowerCase() && (
+                                  <span className="text-ink-faint shrink-0 font-mono text-[11px] leading-none">
+                                    @{semanticHandle}
+                                  </span>
+                                )}
                             </span>
 
                             {/* Line 2: Actionable progress / task_summary / branch */}

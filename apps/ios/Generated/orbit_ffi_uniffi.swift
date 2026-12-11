@@ -5612,13 +5612,15 @@ public struct FfiAcpAgentAvailability: Equatable, Hashable {
     public var spec: FfiAcpAgentSpec
     public var installed: Bool
     public var resolvedPath: String?
+    public var availableModels: [FfiProviderModelSpec]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(spec: FfiAcpAgentSpec, installed: Bool, resolvedPath: String?) {
+    public init(spec: FfiAcpAgentSpec, installed: Bool, resolvedPath: String?, availableModels: [FfiProviderModelSpec]) {
         self.spec = spec
         self.installed = installed
         self.resolvedPath = resolvedPath
+        self.availableModels = availableModels
     }
 
     
@@ -5639,7 +5641,8 @@ public struct FfiConverterTypeFfiAcpAgentAvailability: FfiConverterRustBuffer {
             try FfiAcpAgentAvailability(
                 spec: FfiConverterTypeFfiAcpAgentSpec.read(from: &buf), 
                 installed: FfiConverterBool.read(from: &buf), 
-                resolvedPath: FfiConverterOptionString.read(from: &buf)
+                resolvedPath: FfiConverterOptionString.read(from: &buf), 
+                availableModels: FfiConverterSequenceTypeFfiProviderModelSpec.read(from: &buf)
         )
     }
 
@@ -5647,6 +5650,7 @@ public struct FfiConverterTypeFfiAcpAgentAvailability: FfiConverterRustBuffer {
         FfiConverterTypeFfiAcpAgentSpec.write(value.spec, into: &buf)
         FfiConverterBool.write(value.installed, into: &buf)
         FfiConverterOptionString.write(value.resolvedPath, into: &buf)
+        FfiConverterSequenceTypeFfiProviderModelSpec.write(value.availableModels, into: &buf)
     }
 }
 

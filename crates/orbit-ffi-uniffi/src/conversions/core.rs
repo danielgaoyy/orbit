@@ -34,7 +34,16 @@ ffi_bi_enum!(AcpAgentSource <=> FfiAcpAgentSource { BuiltinCatalog, RemoteRegist
 ffi_bi_struct!(AcpAgentSpec <=> FfiAcpAgentSpec {
     id, name, description, command, args, env, install_hint, homepage, version, source, enabled
 });
-ffi_from_struct!(AcpAgentAvailability => FfiAcpAgentAvailability { spec, installed, resolved_path });
+impl From<AcpAgentAvailability> for FfiAcpAgentAvailability {
+    fn from(v: AcpAgentAvailability) -> Self {
+        Self {
+            spec: v.spec.into(),
+            installed: v.installed,
+            resolved_path: v.resolved_path,
+            available_models: v.available_models.into_iter().map(Into::into).collect(),
+        }
+    }
+}
 ffi_from_struct!(AcpProbeResult => FfiAcpProbeResult {
     agent_id, ok, protocol_version, server_name, server_version,
     capabilities_summary, auth_methods, latency_ms, error

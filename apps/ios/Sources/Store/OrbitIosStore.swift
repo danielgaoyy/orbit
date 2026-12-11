@@ -21,7 +21,7 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
     case archivedThreads
     case spawnPeer(workspaceId: String, hostId: String? = nil)
     case createWorkspace(hostId: String? = nil, projectRoot: String, projectName: String, isGitRepo: Bool, moveAgentId: String?)
-    case worktreeHandoff(workspaceId: String)
+    case worktreeHandoff(hostId: String? = nil, workspaceId: String)
     case globalSearch
     case personalRouter
     case personalAgentBriefing
@@ -45,7 +45,7 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
         case .archivedThreads: return "archivedThreads"
         case let .spawnPeer(wsId, hid): return "spawnPeer:\(hid ?? ""):\(wsId)"
         case let .createWorkspace(hid, root, _, _, moveId): return "createWorkspace:\(hid ?? ""):\(root):\(moveId ?? "")"
-        case let .worktreeHandoff(wsId): return "worktreeHandoff:\(wsId)"
+        case let .worktreeHandoff(hid, wsId): return "worktreeHandoff:\(hid ?? ""):\(wsId)"
         case .globalSearch: return "globalSearch"
         case .personalRouter: return "personalRouter"
         case .personalAgentBriefing: return "personalAgentBriefing"
@@ -1681,6 +1681,8 @@ public final class OrbitIosStore: ObservableObject {
         if !scheduleRunsCache.isEmpty { scheduleRunsCache = [:] }
         if isGitRepoCache.count > 32 { isGitRepoCache = [:] }
         if !gitReposInspectionCache.isEmpty { gitReposInspectionCache = [:] }
+        if !failedUploadPayloadsByContextId.isEmpty { failedUploadPayloadsByContextId = [:] }
+        if !composerUploadStates.isEmpty { composerUploadStates = [:] }
     }
 
     // MARK: - Computed Helpers
@@ -1740,7 +1742,7 @@ public final class OrbitIosStore: ObservableObject {
         if let stage = agentStage,
            stage.hostId == selectedHostId,
            (stage.agent == nil || stage.agent?.agentId == selectedAgentId),
-           (!stage.pendingPermissions.isEmpty || !stage.pendingQuestions.isEmpty) {
+           (!stage.pendingPermissions.isEmpty || !stage.pendingQuestions.isEmpty || stageState.pendingPlanApproval != nil) {
             return true
         }
         return false
@@ -2517,7 +2519,7 @@ public final class OrbitIosStore: ObservableObject {
         guard selectedHostId != nil, canSubmitComposerWithAttachments else { return false }
         let hasText = !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasAttachments = !attachedContexts.isEmpty || !quotedDiffSnippets.isEmpty
-        if slashDirective == .review || slashDirective == .compact {
+        if slashDirective == .review || slashDirective == .compact || slashDirective == .goal {
             return true
         }
         return hasText || hasAttachments
@@ -4135,6 +4137,9 @@ public final class OrbitIosStore: ObservableObject {
         OrbitPerfProbe.shared.record(event: "select_host", detail: ["host_id": hostId])
         #endif
         didConsumeInitialSelection = true
+        isShowingGlobalOverview = false
+        isShowingPersonalAgentSetup = false
+        isDrawerOpen = false
         let changed = selectedHostId != hostId
         if changed {
             saveCurrentComposerDraft()
@@ -4146,6 +4151,9 @@ public final class OrbitIosStore: ObservableObject {
             agentStageScopeKey = nil
             activeStageLoadError = nil
             isStageHydrating = false
+            activeWorkspaceFilePath = nil
+            workspaceFilesList = []
+            isPadDiffInspectorVisible = false
             resetActiveSessionOccupancyState(clearInsights: true)
             activeCwd = "~"
             activeExtraDirs = []
@@ -4154,7 +4162,11 @@ public final class OrbitIosStore: ObservableObject {
             draftWorktreeRepoPath = nil
             gitReview = nil
             terminalScreen = nil
-            if !hasUserCustomizedDraftModel {
+            if let saved = draftSelectionsByHostProvider[draftModelKey(for: selectedProvider, hostId: hostId)] {
+                selectedModel = saved.model
+                selectedEffort = saved.effort
+                hasSyncedLiveCatalogDefault = true
+            } else {
                 hasSyncedLiveCatalogDefault = false
                 selectedModel = nil
                 selectedEffort = nil
@@ -4894,6 +4906,14 @@ public final class OrbitIosStore: ObservableObject {
         if canIncremental, let current = self.agentStage {
             var mergedTurns = Array(current.turns.prefix(Int(delta.replaceFromTurnIndex)))
             mergedTurns.append(contentsOf: delta.changedTurns)
+            // Keep an optimistic just-submitted turn if an in-flight pre-send delta arrived before
+            // the server echoed the new user prompt.
+            if let trailingOpt = current.turns.last,
+               trailingOpt.key.hasPrefix("opt-turn-"),
+               delta.latestSeq < trailingOpt.anchorSeq,
+               !mergedTurns.contains(where: { $0.key == trailingOpt.key }) {
+                mergedTurns.append(trailingOpt)
+            }
             let reuseAux = delta.auxUnchanged && delta.auxRevision == stageState.auxRevision
             stage = FfiAgentStage(
                 revision: delta.revision,
@@ -4904,7 +4924,7 @@ public final class OrbitIosStore: ObservableObject {
                 pendingQuestions: reuseAux ? current.pendingQuestions : delta.pendingQuestions,
                 sessionTurnDiffs: reuseAux ? current.sessionTurnDiffs : delta.sessionTurnDiffs,
                 insights: reuseAux ? current.insights : delta.insights,
-                latestSeq: delta.latestSeq
+                latestSeq: max(delta.latestSeq, mergedTurns.last?.anchorSeq ?? delta.latestSeq)
             )
         } else {
             stage = FfiAgentStage(
@@ -5061,6 +5081,9 @@ public final class OrbitIosStore: ObservableObject {
         let clean = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean != selectedHostId else { return }
         didConsumeInitialSelection = true
+        isShowingGlobalOverview = false
+        isShowingPersonalAgentSetup = false
+        isDrawerOpen = false
         saveCurrentComposerDraft()
         flushPersistedComposerDraftsNow()
         postSwitchWorkTask?.cancel()
@@ -5076,6 +5099,9 @@ public final class OrbitIosStore: ObservableObject {
         agentStageScopeKey = nil
         activeStageLoadError = nil
         isStageHydrating = false
+        activeWorkspaceFilePath = nil
+        workspaceFilesList = []
+        isPadDiffInspectorVisible = false
         resetActiveSessionOccupancyState(clearInsights: true)
         activeExtraDirs = []
         draftUseWorktree = UserDefaults.standard.bool(forKey: Self.draftUseWorktreeDefaultsKey)
@@ -5087,7 +5113,11 @@ public final class OrbitIosStore: ObservableObject {
         currentHostDetail = hostDetailsByHostId[clean]
         gitReview = nil
         terminalScreen = nil
-        if !hasUserCustomizedDraftModel {
+        if let saved = draftSelectionsByHostProvider[draftModelKey(for: selectedProvider, hostId: clean)] {
+            selectedModel = saved.model
+            selectedEffort = saved.effort
+            hasSyncedLiveCatalogDefault = true
+        } else {
             hasSyncedLiveCatalogDefault = false
             selectedModel = nil
             selectedEffort = nil
@@ -5342,11 +5372,19 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         if selectedAgentId == agentId && hid == selectedHostId {
+            saveCurrentComposerDraft()
+            flushPersistedComposerDraftsNow()
             selectedAgentId = nil
             UserDefaults.standard.removeObject(forKey: Self.lastSelectedAgentIdDefaultsKey)
             agentStage = nil
             agentStageHostId = nil
             agentStageScopeKey = nil
+            activeStageLoadError = nil
+            isStageHydrating = false
+            activeWorkspaceFilePath = nil
+            isPadDiffInspectorVisible = false
+            resetActiveSessionOccupancyState(clearInsights: true)
+            restoreComposerDraftForCurrentScope()
         }
         pendingArchiveUndoDismissTask?.cancel()
         pendingArchiveUndo = OrbitPendingArchiveUndo(hostId: hid, agentId: agentId, title: title)
@@ -5883,6 +5921,40 @@ public final class OrbitIosStore: ObservableObject {
         )
     }
 
+    /// Update host-scoped Default Composer preferences from Settings without ever mutating
+    /// or restarting an open live conversation (and respecting the Settings target `hostId`).
+    public func setHostDefaultComposerSelection(
+        hostId: String,
+        provider: FfiProviderKind,
+        modelId: String?,
+        effort: FfiReasoningEffort?
+    ) {
+        let hostCatalog = detail(forHostId: hostId)?.providerCatalogs
+            .first(where: { $0.provider == provider })
+            ?? catalog(for: provider)
+        let spec = modelId.flatMap { id in
+            hostCatalog.models.first(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame })
+        }
+            ?? hostCatalog.models.first(where: { $0.isDefault })
+            ?? hostCatalog.models.first
+        let resolvedModel = spec?.id ?? modelId
+        let resolvedEffort = resolveSupportedEffortForModel(
+            spec: spec,
+            desired: effort,
+            catalogDefault: hostCatalog.configuredDefaultEffort
+        )
+        draftSelectionsByHostProvider[draftModelKey(for: provider, hostId: hostId)] = (resolvedModel, resolvedEffort)
+        if hostId == selectedHostId && isDraftNewSession {
+            hasUserCustomizedDraftModel = true
+            selectedProvider = provider
+            selectedModel = resolvedModel
+            selectedEffort = resolvedEffort
+            scheduleRefreshResolvedModelSelection()
+            publishLiveComposerDraft(immediate: true)
+        }
+        hapticLight()
+    }
+
     public func applyModelSelection(
         provider: FfiProviderKind,
         modelId: String?,
@@ -6205,10 +6277,20 @@ public final class OrbitIosStore: ObservableObject {
                 guard let self else { return }
                 self.composerUploadStates[contextId] = .uploaded
                 self.failedUploadPayloadsByContextId.removeValue(forKey: contextId)
-                guard let idx = self.attachedContexts.firstIndex(where: { $0.id == contextId }) else {
-                    return
+                let completedItem = buildCompletedItem(staged)
+                if let idx = self.attachedContexts.firstIndex(where: { $0.id == contextId }) {
+                    self.attachedContexts[idx] = completedItem
+                } else {
+                    // User switched threads mid-upload: patch the saved draft so returning to it
+                    // does not leave Send permanently blocked on a spinning upload chip.
+                    for (scopeKey, var draft) in self.composerDraftsByScope {
+                        if let idx = draft.attachedContexts.firstIndex(where: { $0.id == contextId }) {
+                            draft.attachedContexts[idx] = completedItem
+                            self.composerDraftsByScope[scopeKey] = draft
+                            break
+                        }
+                    }
                 }
-                self.attachedContexts[idx] = buildCompletedItem(staged)
             } catch {
                 let errorDetail: String
                 if case let FfiOrbitError.Core(detail) = error {
@@ -6226,10 +6308,10 @@ public final class OrbitIosStore: ObservableObject {
                     data: data,
                     completedItem: buildCompletedItem
                 )
-                if let idx = self.attachedContexts.firstIndex(where: { $0.id == contextId }) {
-                    switch self.attachedContexts[idx] {
+                let clearUploading: (ComposerContextItem) -> ComposerContextItem = { item in
+                    switch item {
                     case let .stagedImage(id, fname, remotePath, previewData, sizeBytes, _):
-                        self.attachedContexts[idx] = .stagedImage(
+                        return .stagedImage(
                             id: id,
                             filename: fname,
                             remotePath: remotePath,
@@ -6238,7 +6320,7 @@ public final class OrbitIosStore: ObservableObject {
                             isUploading: false
                         )
                     case let .stagedFile(id, fname, remotePath, sizeBytes, _):
-                        self.attachedContexts[idx] = .stagedFile(
+                        return .stagedFile(
                             id: id,
                             filename: fname,
                             remotePath: remotePath,
@@ -6246,11 +6328,26 @@ public final class OrbitIosStore: ObservableObject {
                             isUploading: false
                         )
                     default:
-                        break
+                        return item
                     }
                 }
-                self.hapticWarning()
-                self.showToast(OrbitL10n.fmt("Upload failed (tap chip to retry): %@", errorDetail))
+                var updatedActive = false
+                if let idx = self.attachedContexts.firstIndex(where: { $0.id == contextId }) {
+                    self.attachedContexts[idx] = clearUploading(self.attachedContexts[idx])
+                    updatedActive = true
+                } else {
+                    for (scopeKey, var draft) in self.composerDraftsByScope {
+                        if let idx = draft.attachedContexts.firstIndex(where: { $0.id == contextId }) {
+                            draft.attachedContexts[idx] = clearUploading(draft.attachedContexts[idx])
+                            self.composerDraftsByScope[scopeKey] = draft
+                            break
+                        }
+                    }
+                }
+                if updatedActive {
+                    self.hapticWarning()
+                    self.showToast(OrbitL10n.fmt("Upload failed (tap chip to retry): %@", errorDetail))
+                }
             }
         }
     }
@@ -6428,6 +6525,7 @@ public final class OrbitIosStore: ObservableObject {
             || OrbitComposerLogic.matchesLeadingSlashCommand(draftText, command: "/compact")
         if isActiveAgentTurnBusy,
            selectedAgentId != nil,
+           !isActiveAgentPersonalAgent,
            (isActiveAgentAwaitingDecision || composerState.busySubmitMode != .steer || isCompactCommand) {
             enqueueComposerPrompt(skipGoalReplaceConfirm: skipGoalReplaceConfirm)
             return
@@ -6439,6 +6537,7 @@ public final class OrbitIosStore: ObservableObject {
         attachedContexts.removeAll()
         registeredInlineMentions.removeAll()
         quotedDiffSnippets.removeAll()
+        stageState.userPromptSubmittedVersion &+= 1
         hapticLight()
 
         dispatchPromptInputs(
@@ -7028,7 +7127,7 @@ public final class OrbitIosStore: ObservableObject {
         )
     }
 
-    private func dispatchPromptInputs(
+    func dispatchPromptInputs(
         hostId hid: String,
         agentId: String?,
         rawInput: String,
@@ -7235,6 +7334,15 @@ public final class OrbitIosStore: ObservableObject {
                                 self.reloadAgentStage(hostId: hid, agentId: newId)
                             } else {
                                 self.isStageHydrating = false
+                                // Restore cleared draft when session creation fails so the prompt is never lost.
+                                if self.selectedHostId == hid && self.selectedAgentId == nil && self.composerText.isEmpty {
+                                    self.composerText = rawInput
+                                    self.slashDirective = explicitDirective
+                                    self.attachedContexts = contexts
+                                    self.quotedDiffSnippets = quotes
+                                }
+                                self.hapticWarning()
+                                self.showToast(OrbitL10n.tr("Could not start session — check host connection"), isWarning: true)
                             }
                         }
                     }
@@ -10931,7 +11039,9 @@ public final class OrbitIosStore: ObservableObject {
               let json = String(data: data, encoding: .utf8) else {
             return
         }
-        try? core.cloudSyncUpdatePreferencesJson(patchJson: json)
+        coreWriteQueue.async {
+            try? core.cloudSyncUpdatePreferencesJson(patchJson: json)
+        }
     }
 
     public func setCloudAutoSync(_ enabled: Bool) {

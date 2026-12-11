@@ -170,8 +170,30 @@ fun ModelSelectorSheet(
     }
 
     var selectedProvider by remember(currentProvider) { mutableStateOf(currentProvider) }
-    val catalog = remember(hostDetail, selectedProvider) {
-        OrbitFormatters.catalogFor(hostDetail, selectedProvider)
+    val catalog = remember(hostDetail, selectedProvider, resolvedStore) {
+        if (selectedProvider == FfiProviderKind.ACP) {
+            val activeAcpId = resolvedStore?.state?.value?.let { st ->
+                if (!st.isNewSessionDraft) {
+                    hostDetail?.agents?.firstOrNull { it.agentId == st.selectedAgentId }?.acpAgentId
+                } else {
+                    null
+                }
+            }
+            val acpAgents = hostDetail?.acpAgents.orEmpty()
+            val matchedModels = activeAcpId?.takeIf { it.isNotBlank() }?.let { id ->
+                acpAgents.firstOrNull { it.spec.id == id }?.availableModels
+            }?.takeIf { it.isNotEmpty() }
+                ?: acpAgents.firstOrNull { it.installed && it.availableModels.isNotEmpty() }?.availableModels
+                ?: emptyList()
+            uniffi.orbit_ffi_uniffi.FfiProviderModelCatalog(
+                provider = FfiProviderKind.ACP,
+                models = matchedModels,
+                configuredDefaultModel = null,
+                configuredDefaultEffort = null,
+            )
+        } else {
+            OrbitFormatters.catalogFor(hostDetail, selectedProvider)
+        }
     }
     var selectedModelId by remember(selectedProvider, currentModel, catalog) {
         mutableStateOf(

@@ -83,6 +83,8 @@ public final class OrbitStageStreamState: ObservableObject {
     /// can compensate scroll offsets cleanly without mistaking tail streaming updates for prepends.
     @Published public internal(set) var prependCommitVersion: UInt64 = 0
     @Published public internal(set) var lastPrependAddedTurnCount: Int = 0
+    /// Monotonic counter incremented when the user submits a prompt so Stage scrolls to bottom cleanly.
+    @Published public internal(set) var userPromptSubmittedVersion: UInt64 = 0
 
     private var olderTurnsLoadGeneration: UInt64 = 0
     private var isRestoringCachedSnapshot = false
@@ -171,10 +173,7 @@ public final class OrbitStageStreamState: ObservableObject {
         cachedSessionOrder.append(scopeKey)
 
         lastFlattenedTurns = snap.stage.turns
-        lastFlattenedOptions = snap.flattenedOptions
-        if let opts = snap.flattenedOptions {
-            projectionOptions = opts
-        }
+        lastFlattenedOptions = nil
         cachedTurnSlices = []
         cachedFirstStepBearingTurnKey = nil
         pendingIncrementalReplaceFromTurnIndex = nil

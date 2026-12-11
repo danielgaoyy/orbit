@@ -314,9 +314,11 @@ export struct WorkspaceBoardSheet {
             ListItem() {
               OrbitAgentListItem({
                 variant: 'card',
-                title: (peer.handle !== undefined && peer.handle !== null && peer.handle.length > 0)
-                  ? `@${peer.handle} · ${peer.title.trim().length > 0 ? peer.title : peer.provider_label}`
-                  : (peer.title.trim().length > 0 ? peer.title : peer.provider_label),
+                title: peer.title.trim().length > 0
+                  ? peer.title.trim()
+                  : ((peer.handle !== undefined && peer.handle !== null && peer.handle.trim().length > 0)
+                    ? `@${peer.handle.trim().replace(/^@+/, '')}`
+                    : peer.provider_label),
                 status: mapAgentCardToListStatus(peer),
                 avatarSeedKey: peer.agent_id,
                 provider: peer.provider,

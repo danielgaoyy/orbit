@@ -1313,6 +1313,7 @@ fn acp_wire_messages_roundtrip() {
                 spec: spec.clone(),
                 installed: true,
                 resolved_path: Some("/usr/local/bin/opencode".into()),
+                available_models: Vec::new(),
             }],
             warning: Some("offline fallback".into()),
         },

@@ -266,6 +266,7 @@ pub(crate) struct OpenedAcpSession {
     pub(crate) current_model: Option<String>,
     pub(crate) available_modes: Vec<String>,
     pub(crate) config_options: Vec<AcpConfigOptionMeta>,
+    pub(crate) available_models: Vec<orbit_protocol::ProviderModelSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +355,119 @@ pub(crate) fn prepend_handoff_context(ctx: Option<String>, prompt: &str) -> Stri
         return prompt.to_string();
     }
     format!("{ctx}\n\n{prompt}")
+}
+
+/// Parse ACP session-discovered models from `result.models.availableModels` (used by Hermes ACP
+/// and standard ACP servers) with fallback to `result.configOptions` entries carrying
+/// `category == "model"`.
+pub(crate) fn parse_available_models(
+    val: &Value,
+    current_model: Option<&str>,
+) -> Vec<orbit_protocol::ProviderModelSpec> {
+    let mut out: Vec<orbit_protocol::ProviderModelSpec> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(arr) = val
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let Some(id) = item
+                .get("modelId")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let label = item
+                .get("name")
+                .or_else(|| item.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            out.push(orbit_protocol::ProviderModelSpec {
+                id: id.to_string(),
+                label,
+                description,
+                is_default: current_model.is_some_and(|cur| cur == id),
+                default_effort: None,
+                thinking_options: Vec::new(),
+                supports_fast_mode: false,
+            });
+        }
+    }
+
+    if out.is_empty()
+        && let Some(arr) = val.get("configOptions").and_then(Value::as_array)
+    {
+        for item in arr {
+            let is_model_opt = item
+                .get("category")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                || item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("model"));
+            if !is_model_opt {
+                continue;
+            }
+            if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                for opt in opts {
+                    let Some(id) = opt
+                        .get("value")
+                        .or_else(|| opt.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                    let label = opt
+                        .get("name")
+                        .or_else(|| opt.get("label"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(id)
+                        .to_string();
+                    let description = opt
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    out.push(orbit_protocol::ProviderModelSpec {
+                        id: id.to_string(),
+                        label,
+                        description,
+                        is_default: current_model.is_some_and(|cur| cur == id),
+                        default_effort: None,
+                        thinking_options: Vec::new(),
+                        supports_fast_mode: false,
+                    });
+                }
+            }
+        }
+    }
+
+    out
 }
 
 pub(crate) fn parse_config_options(val: &Value) -> Vec<AcpConfigOptionMeta> {
@@ -954,14 +1068,17 @@ pub(crate) async fn open_acp_session(
         .map(ToOwned::to_owned)
         .or_else(|| requested_model.map(ToOwned::to_owned));
 
+    let available_models = parse_available_models(&sess_val, current_model.as_deref());
+
     // Apply requested model if supplied (R35-02: MUST reserve + persist `shim_rpc_bindings` BEFORE
     // writing to shim stdin; propagate persistence/transport failures immediately!)
+    // Always skip redundant `session/set_model` when the session is already on `requested_model`
+    // (critical for Hermes ACP where `session/set_model` runs synchronous cold network validation).
     let boot_req_model = requested_model.map(str::trim).filter(|s| {
         !s.is_empty()
+            && current_model.as_deref() != Some(*s)
             && (!dialect.skip_default_auto_model()
-                || (!s.eq_ignore_ascii_case("default")
-                    && !s.eq_ignore_ascii_case("auto")
-                    && current_model.as_deref() != Some(*s)))
+                || (!s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto")))
     });
     if let Some(req_model) = boot_req_model {
         let rx = send_acp_control_req(
@@ -1068,6 +1185,7 @@ pub(crate) async fn open_acp_session(
         current_model,
         available_modes,
         config_options,
+        available_models,
     })
 }
 

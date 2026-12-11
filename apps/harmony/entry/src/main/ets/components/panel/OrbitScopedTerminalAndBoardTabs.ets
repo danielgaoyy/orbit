@@ -2018,12 +2018,15 @@ export struct OrbitScopedBoardTabView {
   }
 
   private resolvePeerTitle(peer: AgentCardDto): string {
-    const cleanHandle = (peer.handle ?? '').trim().replace(/^@+/, '');
     const cleanTitle = peer.title.trim();
-    if (cleanHandle.length > 0) {
-      return cleanTitle.length > 0 ? `@${cleanHandle} · ${cleanTitle}` : `@${cleanHandle}`;
+    if (cleanTitle.length > 0) {
+      return cleanTitle;
     }
-    return cleanTitle.length > 0 ? cleanTitle : peer.provider_label;
+    const cleanHandle = (peer.handle ?? '').trim().replace(/^@+/, '');
+    if (cleanHandle.length > 0) {
+      return `@${cleanHandle}`;
+    }
+    return peer.provider_label;
   }
 
   private resolvePeerAliasesMeta(peer: AgentCardDto): string {

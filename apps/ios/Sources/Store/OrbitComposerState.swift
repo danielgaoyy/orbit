@@ -793,6 +793,7 @@ extension OrbitIosStore {
         )
 
         // Clear draft immediately for responsive UI; retain full snapshot for lossless rollback on error.
+        stageState.userPromptSubmittedVersion &+= 1
         if !composerText.isEmpty { composerText = "" }
         if slashDirective != nil { slashDirective = nil }
         if !attachedContexts.isEmpty { attachedContexts.removeAll() }

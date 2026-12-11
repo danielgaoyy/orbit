@@ -324,6 +324,7 @@ pub(super) async fn execute_tool_inner_collab(
                     let last_reply = rt.store.last_assistant_message_text(&p.agent_id).ok().flatten().map(|s| truncate_chars(&s, 280));
                     json!({
                         "agent_id": p.agent_id, "handle": handle, "is_self": is_self, "title": p.title,
+                        "task_summary": p.task_summary,
                         "provider": p.provider, "model": p.model, "mode": p.mode, "status": p.status, "cwd": p.cwd,
                         "worktree_branch": p.labels.get("orbit.worktree_branch"),
                         "is_worktree_isolated": p.labels.contains_key("orbit.worktree_source_cwd"),
@@ -436,7 +437,8 @@ pub(super) async fn execute_tool_inner_collab(
             let last_summary = rt.store.last_assistant_message_text(&peer.agent_id)?.map(|s| truncate_chars(&s, 2000));
             Ok(json!({
                 "workspace_id": ws_id, "agent_id": peer.agent_id, "handle": peer.handle.as_deref().unwrap_or("peer"),
-                "title": peer.title, "provider": peer.provider, "cwd": peer.cwd, "status": peer.status,
+                "title": peer.title, "task_summary": peer.task_summary,
+                "provider": peer.provider, "cwd": peer.cwd, "status": peer.status,
                 "edited_files": edited_files, "last_summary": last_summary, "recent_entries": entries,
             }))
         }

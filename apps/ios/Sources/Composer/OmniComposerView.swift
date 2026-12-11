@@ -130,7 +130,11 @@ struct OmniComposerView: View {
     }
 
     private var isComposerModalPresented: Bool {
-        isCameraPickerPresented || isExtraDirsSheetPresented || isGoalEditorPresented
+        isCameraPickerPresented
+            || isExtraDirsSheetPresented
+            || isGoalEditorPresented
+            || isPhotosPickerPresented
+            || isFileImporterPresented
     }
 
     private var effectiveBusyDeliveryBehavior: OrbitComposerDeliveryBehavior {
@@ -184,6 +188,8 @@ struct OmniComposerView: View {
         let draftScopeKey: String
         let activeCwd: String
         let workspaceId: String?
+        let workspaceFilesCount: Int
+        let hasGitReview: Bool
 
         func sameScope(as other: MentionCacheKey) -> Bool {
             draftScopeKey == other.draftScopeKey
@@ -195,7 +201,9 @@ struct OmniComposerView: View {
     private func mentionKey(query: String) -> MentionCacheKey {
         MentionCacheKey(
             query: query, draftScopeKey: store.composerDraftScopeKey,
-            activeCwd: store.activeCwd, workspaceId: store.composerWorkspaceId
+            activeCwd: store.activeCwd, workspaceId: store.composerWorkspaceId,
+            workspaceFilesCount: store.workspaceFilesList.count,
+            hasGitReview: store.gitReview != nil
         )
     }
 
@@ -672,6 +680,9 @@ struct OmniComposerView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background || phase == .inactive {
+                if voiceController.isRecording {
+                    voiceController.stopRecording(discard: false)
+                }
                 resetQueueDragState()
                 composer.flushSqliteDraftNow(store: store)
             }
@@ -684,7 +695,7 @@ struct OmniComposerView: View {
             promoteTrailingSpaceSlashDirectiveIfNeeded(in: newText)
         }
         .onChange(
-            of: "\(composer.text.utf16.count):\(composer.text.hashValue):\(cursorUtf16Offset):\(store.activeCwd):\(store.composerWorkspaceId ?? "")"
+            of: "\(composer.text.utf16.count):\(composer.text.hashValue):\(cursorUtf16Offset):\(store.activeCwd):\(store.composerWorkspaceId ?? ""):\(store.workspaceFilesList.count):\(store.gitReview != nil ? 1 : 0)"
         ) { _ in
             refreshAutocompleteCache()
         }

@@ -10101,6 +10101,8 @@ data class FfiAcpAgentAvailability (
     var `installed`: kotlin.Boolean
     , 
     var `resolvedPath`: kotlin.String?
+    , 
+    var `availableModels`: List<FfiProviderModelSpec>
     
 ){
     
@@ -10120,19 +10122,22 @@ public object FfiConverterTypeFfiAcpAgentAvailability: FfiConverterRustBuffer<Ff
             FfiConverterTypeFfiAcpAgentSpec.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeFfiProviderModelSpec.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiAcpAgentAvailability) = (
             FfiConverterTypeFfiAcpAgentSpec.allocationSize(value.`spec`) +
             FfiConverterBoolean.allocationSize(value.`installed`) +
-            FfiConverterOptionalString.allocationSize(value.`resolvedPath`)
+            FfiConverterOptionalString.allocationSize(value.`resolvedPath`) +
+            FfiConverterSequenceTypeFfiProviderModelSpec.allocationSize(value.`availableModels`)
     )
 
     override fun write(value: FfiAcpAgentAvailability, buf: ByteBuffer) {
             FfiConverterTypeFfiAcpAgentSpec.write(value.`spec`, buf)
             FfiConverterBoolean.write(value.`installed`, buf)
             FfiConverterOptionalString.write(value.`resolvedPath`, buf)
+            FfiConverterSequenceTypeFfiProviderModelSpec.write(value.`availableModels`, buf)
     }
 }
 

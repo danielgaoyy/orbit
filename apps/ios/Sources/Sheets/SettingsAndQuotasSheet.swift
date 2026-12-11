@@ -1426,7 +1426,7 @@ struct SettingsAndQuotasSheet: View {
     private func destinationView(for dest: OrbitSettingsDestination) -> some View {
         switch dest {
         case let .general(focusKey):
-            OrbitSettingsGeneralPage(store: store, focusKey: focusKey)
+            OrbitSettingsGeneralPage(store: store, composerState: store.composerState, focusKey: focusKey)
         case let .appearance(focusKey):
             OrbitSettingsAppearancePage(store: store, appearanceRaw: $appearanceRaw, focusKey: focusKey)
         case let .notifications(focusKey):
@@ -1545,6 +1545,7 @@ struct SettingsAndQuotasSheet: View {
 
 struct OrbitSettingsGeneralPage: View {
     @ObservedObject var store: OrbitIosStore
+    @ObservedObject var composerState: OrbitComposerState
     let focusKey: String?
 
     private static let defaultSendBehaviorDefaultsKey = "orbit.ios.defaultSendBehavior"

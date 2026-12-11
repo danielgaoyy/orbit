@@ -377,8 +377,9 @@ pub(crate) fn build_compact_unified_diff(
 pub use acp_registry::{
     ACP_PROBE_TIMEOUT, DEFAULT_ACP_REGISTRY_URL, MAX_REMOTE_REGISTRY_BYTES, PersistedAcpRegistry,
     acp_registry_path, builtin_acp_catalog, delete_custom_acp_agent, get_acp_agent_spec,
-    has_any_installed_acp_agent, list_acp_agents, load_persisted_acp_registry, merged_acp_specs,
-    parse_remote_registry_json, probe_acp_agent, refresh_acp_registry, resolve_acp_agent_command,
+    has_any_installed_acp_agent, list_acp_agents, load_acp_models_cache,
+    load_persisted_acp_registry, merged_acp_specs, parse_remote_registry_json, probe_acp_agent,
+    probe_acp_agent_models, refresh_acp_registry, resolve_acp_agent_command, save_acp_agent_models,
     save_persisted_acp_registry, upsert_custom_acp_agent, validate_acp_agent_spec,
     validate_remote_registry_url,
 };

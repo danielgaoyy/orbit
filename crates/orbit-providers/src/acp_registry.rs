@@ -10,7 +10,9 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use orbit_protocol::{AcpAgentAvailability, AcpAgentSource, AcpAgentSpec, AcpProbeResult};
+use orbit_protocol::{
+    AcpAgentAvailability, AcpAgentSource, AcpAgentSpec, AcpProbeResult, ProviderModelSpec,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -915,16 +917,75 @@ pub fn get_acp_agent_spec(home_dir: &Path, agent_id: &str) -> Option<AcpAgentSpe
         .find(|s| s.id == clean)
 }
 
+const ACP_MODELS_CACHE_FILE: &str = "acp_models_cache.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedAcpModelsCache {
+    #[serde(default)]
+    by_agent_id: BTreeMap<String, Vec<ProviderModelSpec>>,
+}
+
+static ACP_MODELS_CACHE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+pub fn load_acp_models_cache(home_dir: &Path) -> BTreeMap<String, Vec<ProviderModelSpec>> {
+    let path = home_dir.join(ACP_MODELS_CACHE_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<PersistedAcpModelsCache>(&raw)
+        .map(|c| c.by_agent_id)
+        .unwrap_or_default()
+}
+
+pub fn save_acp_agent_models(
+    home_dir: &Path,
+    acp_agent_id: &str,
+    models: &[ProviderModelSpec],
+) -> Result<(), String> {
+    let clean_id = acp_agent_id.trim();
+    if clean_id.is_empty() || models.is_empty() {
+        return Ok(());
+    }
+    let _guard = ACP_MODELS_CACHE_LOCK
+        .lock()
+        .map_err(|_| "acp models cache lock poisoned".to_string())?;
+    let mut map = load_acp_models_cache(home_dir);
+    if map.get(clean_id).is_some_and(|existing| existing == models) {
+        return Ok(());
+    }
+    map.insert(clean_id.to_string(), models.to_vec());
+    let payload = PersistedAcpModelsCache { by_agent_id: map };
+    let serialized = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("failed to serialize ACP models cache: {e}"))?;
+    if let Err(e) = std::fs::create_dir_all(home_dir) {
+        return Err(format!("failed to create orbit home dir: {e}"));
+    }
+    let path = home_dir.join(ACP_MODELS_CACHE_FILE);
+    let tmp = home_dir.join(format!(".{ACP_MODELS_CACHE_FILE}.tmp"));
+    std::fs::write(&tmp, serialized.as_bytes())
+        .map_err(|e| format!("failed to write ACP models cache: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("failed to commit ACP models cache: {e}"))?;
+    Ok(())
+}
+
 /// List all known ACP agents with live host binary availability resolution.
 /// Sorted with installed agents first (custom before catalog, then alphabetical).
 pub fn list_acp_agents(home_dir: &Path) -> Vec<AcpAgentAvailability> {
+    let cached_models = load_acp_models_cache(home_dir);
     let mut items: Vec<AcpAgentAvailability> = merged_acp_specs(home_dir)
         .into_iter()
         .map(|spec| {
             let resolved = resolve_acp_agent_command(&spec.command);
+            let available_models = cached_models.get(&spec.id).cloned().unwrap_or_default();
             AcpAgentAvailability {
                 installed: resolved.is_some(),
                 resolved_path: resolved.map(|p| p.to_string_lossy().to_string()),
+                available_models,
                 spec,
             }
         })
@@ -1713,6 +1774,164 @@ pub async fn probe_acp_agent(spec: &AcpAgentSpec, cwd: Option<&Path>) -> AcpProb
                 error: Some(full_err),
             }
         }
+    }
+}
+
+/// Spawn an ACP agent briefly to run `initialize` + `session/new` and discover its live
+/// `models.availableModels` (or model `configOptions`) catalog, then cleanly terminate the
+/// child process group. Safe to run in the background when the local cache is empty.
+pub async fn probe_acp_agent_models(
+    spec: &AcpAgentSpec,
+    cwd: Option<&Path>,
+) -> Result<Vec<ProviderModelSpec>, String> {
+    validate_acp_agent_spec(spec)?;
+    let cmd_str = spec.command.clone();
+    let resolved = tokio::task::spawn_blocking(move || resolve_acp_agent_command(&cmd_str))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| format!("Executable `{}` not found on PATH", spec.command))?;
+
+    let mut cmd = Command::new(&resolved);
+    cmd.args(&spec.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
+    }
+    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    cmd.env("NO_COLOR", "1");
+    if spec.source != AcpAgentSource::RemoteRegistry {
+        for (k, v) in &spec.env {
+            if !is_blocked_acp_env_key(k) {
+                cmd.env(k, v);
+            }
+        }
+    }
+    let effective_cwd = cwd
+        .filter(|d| d.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    cmd.current_dir(&effective_cwd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn `{}`: {e}", resolved.display()))?;
+    let Some(mut stdin) = child.stdin.take() else {
+        kill_process_group_and_reap(&mut child).await;
+        return Err("Failed to capture child stdin".to_string());
+    };
+    let Some(stdout) = child.stdout.take() else {
+        kill_process_group_and_reap(&mut child).await;
+        return Err("Failed to capture child stdout".to_string());
+    };
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": crate::acp_callbacks::acp_client_capabilities(),
+            "clientInfo": {
+                "name": "orbit",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    let session_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+            "cwd": effective_cwd.to_string_lossy(),
+            "mcpServers": []
+        }
+    });
+
+    let probe_timeout = Duration::from_secs(12);
+    let outcome = tokio::time::timeout(probe_timeout, async {
+        let mut wire = init_req.to_string();
+        wire.push('\n');
+        stdin
+            .write_all(wire.as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing ACP initialize: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing ACP initialize: {e}"))?;
+
+        let bounded_stdout = stdout.take(MAX_PROBE_STDOUT_BYTES as u64);
+        let mut reader = BufReader::new(bounded_stdout).lines();
+        let mut sent_session_new = false;
+        while let Some(line) = reader
+            .next_line()
+            .await
+            .map_err(|e| format!("Failed reading ACP stdout: {e}"))?
+        {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let id = val.get("id");
+            if !sent_session_new && id.is_some_and(|v| v == &json!(1) || v == &json!("1")) {
+                if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+                    return Err(format!("ACP initialize error: {err}"));
+                }
+                let mut sess_wire = session_req.to_string();
+                sess_wire.push('\n');
+                stdin
+                    .write_all(sess_wire.as_bytes())
+                    .await
+                    .map_err(|e| format!("Failed writing ACP session/new: {e}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|e| format!("Failed flushing ACP session/new: {e}"))?;
+                sent_session_new = true;
+                continue;
+            }
+            if sent_session_new && id.is_some_and(|v| v == &json!(2) || v == &json!("2")) {
+                if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+                    return Err(format!("ACP session/new error: {err}"));
+                }
+                let res = val.get("result").cloned().unwrap_or(Value::Null);
+                let current_model = res
+                    .pointer("/models/currentModelId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                return Ok(crate::acp::protocol::parse_available_models(
+                    &res,
+                    current_model,
+                ));
+            }
+        }
+        Err("ACP agent exited before responding to session/new".to_string())
+    })
+    .await;
+
+    drop(stdin);
+    kill_process_group_and_reap(&mut child).await;
+
+    match outcome {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "ACP model discovery timed out after {}s",
+            probe_timeout.as_secs()
+        )),
     }
 }
 

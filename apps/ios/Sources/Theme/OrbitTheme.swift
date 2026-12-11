@@ -2042,18 +2042,33 @@ public enum OrbitFormatters {
         taskSummary: String?,
         agentId: String
     ) -> String {
+        let genericTitles: Set<String> = [
+            "new thread",
+            "new session",
+            "new conversation",
+            "conversation",
+            "新会话",
+            "新对话",
+            "新しい会話",
+            "新しいセッション",
+        ]
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty,
+           !genericTitles.contains(cleanTitle.lowercased()),
+           !isGenericHarnessHandle(cleanTitle) {
+            return cleanTitle.count > 26 ? String(cleanTitle.prefix(25)) + "…" : cleanTitle
+        }
         if let rawHandle = handle?.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "@")),
            !rawHandle.isEmpty,
            !isGenericHarnessHandle(rawHandle) {
             return rawHandle
         }
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanTitle.isEmpty, cleanTitle.lowercased() != "new conversation" {
-            return cleanTitle.count > 26 ? String(cleanTitle.prefix(25)) + "…" : cleanTitle
-        }
         if let summary = taskSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
             return summary.count > 26 ? String(summary.prefix(25)) + "…" : summary
+        }
+        if !cleanTitle.isEmpty {
+            return cleanTitle.count > 26 ? String(cleanTitle.prefix(25)) + "…" : cleanTitle
         }
         if let rawHandle = handle?.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "@")),

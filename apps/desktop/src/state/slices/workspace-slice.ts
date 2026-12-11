@@ -3370,7 +3370,12 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       const peer = detail?.agents.find((a) => a.agent_id === peerAgentId);
       const tabId = `tab:peer:${hostId}::${peerAgentId}`;
       const resolvedTitle =
-        title ?? (peer?.handle ? `@${peer.handle}` : peer?.title ?? "Peer");
+        title ??
+        (peer?.title?.trim()
+          ? peer.title.trim()
+          : peer?.handle
+            ? `@${peer.handle}`
+            : "Peer");
       setState((s) => {
         const ownerScope = resolveCurrentTabScope(s);
         const ownerHostId = ownerScope.hostId ?? s.selectedHostId ?? undefined;

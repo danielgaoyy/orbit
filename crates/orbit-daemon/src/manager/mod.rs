@@ -222,7 +222,6 @@ pub enum DaemonBroadcast {
         draft: orbit_protocol::ComposerDraftState,
     },
     OrchestrationConfigUpdated(OrchestrationConfig),
-    QaVerificationUpdated(orbit_protocol::QaVerdictRecord),
     AccountSlotsUpdated,
     ConversationFailoverUpdated(orbit_protocol::ConversationFailoverState),
     AccountLoginSessionUpdated(orbit_protocol::AccountLoginSession),

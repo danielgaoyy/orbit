@@ -19,8 +19,8 @@ use std::sync::Arc;
 use orbit_protocol::{
     CURRENT_TASK_ROUTING_POLICY_VERSION, EffectiveTaskRouteView, ModelRouteOverride, PinStrictness,
     ProjectRoutePin, ProviderKind, ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot,
-    QaVerificationMode, ReasoningEffort, SessionMode, TaskRole, TaskRoleRule, TaskRouteDecision,
-    TaskRouteReason, TaskRouteTarget, TaskRoutingPolicy, TaskRoutingPreset, TaskRoutingTier,
+    ReasoningEffort, SessionMode, TaskRole, TaskRoleRule, TaskRouteDecision, TaskRouteReason,
+    TaskRouteTarget, TaskRoutingPolicy, TaskRoutingPreset, TaskRoutingTier,
 };
 use orbit_providers::{ProviderAuthStatus, ProviderReadinessInfo};
 use serde::{Deserialize, Serialize};
@@ -141,18 +141,6 @@ fn normalize_policy(mut policy: TaskRoutingPolicy) -> TaskRoutingPolicy {
         && policy.preset != TaskRoutingPreset::Custom;
     if policy.version < CURRENT_TASK_ROUTING_POLICY_VERSION {
         policy.version = CURRENT_TASK_ROUTING_POLICY_VERSION;
-    }
-    if !(0.0..=1.0).contains(&policy.qa_self_recall_floor) {
-        policy.qa_self_recall_floor = 0.60;
-    }
-    if policy.qa_budget.max_tool_calls == 0 {
-        policy.qa_budget.max_tool_calls = 20;
-    }
-    if policy.qa_budget.wall_clock_secs == 0 {
-        policy.qa_budget.wall_clock_secs = 90;
-    }
-    if policy.qa_budget.max_verdict_tokens == 0 {
-        policy.qa_budget.max_verdict_tokens = 2000;
     }
 
     if needs_v2_defaults_migration {
@@ -1008,7 +996,6 @@ pub fn resolve_task_route_with_policy(
             resolved_mode: Some(mode),
             resolved_account_slot_id: input.parent_slot_id.map(ToOwned::to_owned),
             fan_out_targets,
-            verification_mode: None,
             blocked_reason: None,
             reason: TaskRouteReason::FallbackUnknownRole,
             reason_detail: "Unknown custom task role smoothly fell back to parent channel"
@@ -1048,15 +1035,6 @@ pub fn resolve_task_route_with_policy(
             .and_then(|c| c.best_slot_id.clone())
             .or_else(|| input.parent_slot_id.map(ToOwned::to_owned));
         let family = provider_model_family(provider, model.as_deref());
-        let ver_mode = compute_verification_mode(
-            &role,
-            parent_family,
-            Some(provider),
-            Some(family),
-            input.parent_provider,
-            input.parent_slot_id,
-            slot_id.as_deref(),
-        );
         return TaskRouteDecision {
             role,
             resolved_provider: Some(provider),
@@ -1072,7 +1050,6 @@ pub fn resolve_task_route_with_policy(
                 account_slot_id: slot_id,
                 model_family: family.to_string(),
             }],
-            verification_mode: ver_mode,
             blocked_reason: None,
             reason: TaskRouteReason::ExplicitOverride,
             reason_detail: format!("Explicit provider override `{}` applied", provider.slug()),
@@ -1096,15 +1073,6 @@ pub fn resolve_task_route_with_policy(
                 .clone()
                 .or_else(|| cand.best_slot_id.clone());
             let family = provider_model_family(pin.provider, model.as_deref());
-            let ver_mode = compute_verification_mode(
-                &role,
-                parent_family,
-                Some(pin.provider),
-                Some(family),
-                input.parent_provider,
-                input.parent_slot_id,
-                slot_id.as_deref(),
-            );
             return TaskRouteDecision {
                 role,
                 resolved_provider: Some(pin.provider),
@@ -1120,7 +1088,6 @@ pub fn resolve_task_route_with_policy(
                     account_slot_id: slot_id,
                     model_family: family.to_string(),
                 }],
-                verification_mode: ver_mode,
                 blocked_reason: None,
                 reason: TaskRouteReason::ProjectPinApplied,
                 reason_detail: format!("Workspace pin applied for `{}`", pin.provider.slug()),
@@ -1136,7 +1103,6 @@ pub fn resolve_task_route_with_policy(
                 resolved_mode: Some(resolved_mode),
                 resolved_account_slot_id: None,
                 fan_out_targets: Vec::new(),
-                verification_mode: None,
                 blocked_reason: Some(format!(
                     "Pinned provider `{}` is unavailable or exhausted under strict_pin",
                     pin.provider.display_name()
@@ -1157,17 +1123,6 @@ pub fn resolve_task_route_with_policy(
 
     // 3. Disabled router or rule -> transparent parent passthrough.
     if !policy.enabled || !rule.enabled || ready_candidates.is_empty() {
-        let ver_mode = input.parent_provider.and_then(|p| {
-            compute_verification_mode(
-                &role,
-                parent_family,
-                Some(p),
-                parent_family,
-                input.parent_provider,
-                input.parent_slot_id,
-                input.parent_slot_id,
-            )
-        });
         let targets = input
             .parent_provider
             .map(|p| {
@@ -1189,7 +1144,6 @@ pub fn resolve_task_route_with_policy(
             resolved_mode: Some(resolved_mode),
             resolved_account_slot_id: input.parent_slot_id.map(ToOwned::to_owned),
             fan_out_targets: targets,
-            verification_mode: ver_mode,
             blocked_reason: None,
             reason: if soft_pin_degraded {
                 TaskRouteReason::SoftPinDegraded
@@ -1359,16 +1313,6 @@ pub fn resolve_task_route_with_policy(
         });
     }
 
-    let ver_mode = compute_verification_mode(
-        &role,
-        parent_family,
-        Some(selected.provider),
-        Some(selected_family),
-        input.parent_provider,
-        input.parent_slot_id,
-        selected.best_slot_id.as_deref(),
-    );
-
     let reason = if soft_pin_degraded {
         TaskRouteReason::SoftPinDegraded
     } else if tier_override_candidate.is_some() {
@@ -1426,41 +1370,10 @@ pub fn resolve_task_route_with_policy(
         resolved_mode: Some(resolved_mode),
         resolved_account_slot_id: selected.best_slot_id.clone(),
         fan_out_targets,
-        verification_mode: ver_mode,
         blocked_reason: None,
         reason,
         reason_detail,
         classifier_confidence: confidence,
-    }
-}
-
-fn compute_verification_mode(
-    role: &TaskRole,
-    parent_family: Option<&str>,
-    selected_provider: Option<ProviderKind>,
-    selected_family: Option<&str>,
-    parent_provider: Option<ProviderKind>,
-    parent_slot: Option<&str>,
-    selected_slot: Option<&str>,
-) -> Option<QaVerificationMode> {
-    if !matches!(role, TaskRole::QaVerify | TaskRole::Proofread) {
-        return None;
-    }
-    match (parent_family, selected_family) {
-        (Some(pf), Some(sf)) if pf != sf => Some(QaVerificationMode::DistinctFamily),
-        (Some(_), Some(_)) => {
-            let same_provider = parent_provider == selected_provider;
-            let distinct_explicit_slots = match (parent_slot, selected_slot) {
-                (Some(p), Some(s)) => p != s,
-                _ => false,
-            };
-            if same_provider && !distinct_explicit_slots {
-                Some(QaVerificationMode::SelfCheck)
-            } else {
-                Some(QaVerificationMode::SameFamily)
-            }
-        }
-        _ => Some(QaVerificationMode::SelfCheck),
     }
 }
 
@@ -1741,7 +1654,7 @@ mod tests {
         assert_eq!(pi_decision.resolved_provider, Some(ProviderKind::Pi));
         assert_eq!(pi_decision.resolved_model, None);
 
-        // Layer 1 QA mode -> SelfCheck when only 1 account exists.
+        // Layer 1 QA role falls back cleanly to same family when only 1 account exists.
         let single_qa = resolve_task_route_with_policy(
             &policy,
             &RoutingResolutionInput {
@@ -1761,10 +1674,8 @@ mod tests {
                 account_slots: &[],
             },
         );
-        assert_eq!(
-            single_qa.verification_mode,
-            Some(QaVerificationMode::SelfCheck)
-        );
+        assert_eq!(single_qa.resolved_provider, Some(ProviderKind::ClaudeCode));
+        assert_eq!(single_qa.reason, TaskRouteReason::FallbackSameFamily);
 
         // Layer 2: Multi-account pick picks spare slot with highest remaining %
         let slots = vec![
@@ -1813,10 +1724,6 @@ mod tests {
         assert_eq!(
             qa_distinct.resolved_account_slot_id.as_deref(),
             Some("slot_2")
-        );
-        assert_eq!(
-            qa_distinct.verification_mode,
-            Some(QaVerificationMode::DistinctFamily)
         );
         assert_eq!(qa_distinct.reason, TaskRouteReason::DistinctFamilySelected);
 
@@ -2150,8 +2057,8 @@ mod tests {
             Some("gpt-6.2-astra")
         );
         assert_eq!(
-            qa_after_claude.verification_mode,
-            Some(QaVerificationMode::DistinctFamily)
+            qa_after_claude.reason,
+            TaskRouteReason::DistinctFamilySelected
         );
 
         let qa_after_codex = resolve(
@@ -2169,8 +2076,8 @@ mod tests {
             Some("gemini-4-neon")
         );
         assert_eq!(
-            qa_after_codex.verification_mode,
-            Some(QaVerificationMode::DistinctFamily)
+            qa_after_codex.reason,
+            TaskRouteReason::DistinctFamilySelected
         );
 
         // Proofread: rigorous GPT when Gemini Neon authored the doc; switches to Gemini Neon when Codex authored it.

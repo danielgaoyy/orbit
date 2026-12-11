@@ -124,15 +124,6 @@ macro_rules! ffi_from_json {
     };
 }
 
-macro_rules! ffi_from_opt_json {
-    ($opt:expr, $ty:ty, $label:expr) => {
-        match $opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(ffi_from_json!(raw, $ty, $label)?),
-            None => None,
-        }
-    };
-}
-
 pub(crate) fn ffi_err(e: impl std::fmt::Display) -> crate::FfiOrbitError {
     crate::FfiOrbitError::Core {
         detail: e.to_string(),

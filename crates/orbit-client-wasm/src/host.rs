@@ -227,7 +227,6 @@ impl WasmHost {
                 h.conditional_timers.retain(|t| t.agent_id != agent_id);
                 h.pending_permissions.retain(|p| p.agent_id != agent_id);
                 h.goal_runs.retain(|g| g.agent_id != agent_id);
-                h.qa_verdicts_by_agent.remove(&agent_id);
                 h.active_failovers.retain(|f| f.agent_id != agent_id);
                 self.timelines.remove(&agent_id);
                 self.stage_cache.borrow_mut().remove(&agent_id);
@@ -336,15 +335,6 @@ impl WasmHost {
                 h.effective_task_routes = effective_routes;
                 h.routing_ready_provider_count = ready_provider_count;
                 h.routing_distinct_family_count = distinct_family_count;
-            }
-            QaVerificationSnapshot {
-                agent_id, verdict, ..
-            } => {
-                if let Some(v) = verdict {
-                    h.qa_verdicts_by_agent.insert(agent_id, *v);
-                } else {
-                    h.qa_verdicts_by_agent.remove(&agent_id);
-                }
             }
             AccountSlotsSnapshot {
                 slots,
@@ -1045,25 +1035,6 @@ mod tests {
         send(
             &mut host,
             json!({
-                "op": "qa_verification_snapshot",
-                "request_id": "00000000-0000-0000-0000-000000000003",
-                "agent_id": "ag_del",
-                "verdict": {
-                    "verification_id": "qa_1",
-                    "agent_id": "ag_del",
-                    "workspace_cwd": "/tmp/repo",
-                    "revision": "abc123",
-                    "status": "pass",
-                    "phase": "completed",
-                    "authoritative_mode": "distinct_family",
-                    "created_at": "2026-12-09T09:00:00Z",
-                    "updated_at": "2026-12-09T09:00:01Z"
-                }
-            }),
-        );
-        send(
-            &mut host,
-            json!({
                 "op": "conversation_failover_updated",
                 "state": {
                     "agent_id": "ag_del",
@@ -1102,7 +1073,6 @@ mod tests {
         assert_eq!(host.detail.host.pending_approval_count, 1);
         assert_eq!(host.detail.goal_runs.len(), 1);
         assert_eq!(host.detail.goal_runs[0].agent_id, "ag_keep");
-        assert!(!host.detail.qa_verdicts_by_agent.contains_key("ag_del"));
         assert!(host.detail.active_failovers.is_empty());
         assert!(!host.timelines.contains_key("ag_del"));
         assert!(!host.stage_cache.borrow().contains_key("ag_del"));

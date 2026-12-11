@@ -1,9 +1,5 @@
-use super::{
-    OhosCoreFacade, from_json_ctx, normalize_required_id, opt_trimmed, validate_required_path,
-};
-use crate::dto::{
-    OhosCreateAccountSlotPayload, OhosResolveTaskRoutePayload, OhosRunQaVerificationPayload,
-};
+use super::{OhosCoreFacade, from_json_ctx, normalize_required_id, opt_trimmed};
+use crate::dto::{OhosCreateAccountSlotPayload, OhosResolveTaskRoutePayload};
 use orbit_protocol::{
     AccountFailoverPolicy, FailoverReconcileAction, ProviderKind, TaskRole, TaskRoutingPolicy,
 };
@@ -49,32 +45,6 @@ impl OhosCoreFacade {
             req.parent_model.filter(|s| !s.trim().is_empty()),
             req.parent_account_slot_id.filter(|s| !s.trim().is_empty()),
         ))
-    }
-
-    pub fn run_qa_verification_json(&self, req_json: &str) -> Result<String, String> {
-        let req: OhosRunQaVerificationPayload =
-            from_json_ctx(req_json, "run_qa_verification payload")?;
-        let host_id = normalize_required_id(&req.host_id, "host_id")?;
-        let agent_id = normalize_required_id(&req.agent_id, "agent_id")?;
-        let workspace_cwd = validate_required_path(&req.workspace_cwd, "workspace_cwd")?;
-        self.rpc_json(self.inner.run_qa_verification_on_host(
-            &host_id,
-            &agent_id,
-            &workspace_cwd,
-            req.criteria_override,
-            req.budget_override,
-            req.deterministic_only,
-        ))
-    }
-
-    pub fn get_qa_verification_json(
-        &self,
-        host_id: &str,
-        agent_id: &str,
-    ) -> Result<String, String> {
-        let host_id = normalize_required_id(host_id, "host_id")?;
-        let agent_id = normalize_required_id(agent_id, "agent_id")?;
-        self.rpc_json(self.inner.get_qa_verification_on_host(&host_id, &agent_id))
     }
 
     pub fn list_account_slots_json(&self, host_id: &str) -> Result<String, String> {

@@ -15,7 +15,7 @@ import {
 import { mergeAgentPendingPermissions } from "@/components/side-panel/subagent-tab";
 import { DecisionDock } from "@/components/stage/stage-approval-dock";
 import { PlanReviewCard } from "@/components/stage/plan-review-card";
-import { StageQaFailoverDock } from "@/components/stage/stage-qa-failover-dock";
+import { StageFailoverDock } from "@/components/stage/stage-failover-dock";
 import {
   StageActivityWave,
   summarizeActiveSubagents,
@@ -395,12 +395,11 @@ export const AgentStagePane = memo(function AgentStagePane({
         </div>
       </ConversationViewport>
 
-      {/* Failover & QA Verdict Surface (matches Main Stage) */}
+      {/* Quota Failover Surface (matches Main Stage) */}
       <div className="bg-surface-base relative z-20 shrink-0">
-        <StageQaFailoverDock
+        <StageFailoverDock
           hostId={hostId}
           agentId={agentId}
-          cwd={cwd}
           provider={agent?.provider}
           compact
         />

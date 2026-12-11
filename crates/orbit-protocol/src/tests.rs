@@ -3397,15 +3397,6 @@ fn wire_message_response_request_id_categorizes_responses_requests_and_streams()
         .response_request_id(),
         Some(req_id)
     );
-    assert_eq!(
-        WireMessage::QaVerificationSnapshot {
-            request_id: Some(req_id),
-            agent_id: "ag_1".into(),
-            verdict: None,
-        }
-        .response_request_id(),
-        Some(req_id)
-    );
 
     // SideQuestion streaming: intermediate events/deltas return None; terminal Done returns Some
     assert_eq!(

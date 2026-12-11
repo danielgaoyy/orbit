@@ -89,7 +89,7 @@ import {
 const LazyRewindTurnDialog = lazy(() =>
   import("./rewind-turn-dialog").then((m) => ({ default: m.RewindTurnDialog })),
 );
-import { StageQaFailoverDock } from "./stage-qa-failover-dock";
+import { StageFailoverDock } from "./stage-failover-dock";
 import { TurnStageSection } from "./stage-turn-card";
 import { VirtualizedTurnList, type TurnJump } from "./virtualized-turn-list";
 
@@ -1775,10 +1775,9 @@ export function StreamStage() {
           }}
         >
           <div style={stagePushStyle}>
-            <StageQaFailoverDock
+            <StageFailoverDock
               hostId={selectedHostId}
               agentId={selectedAgentId}
-              cwd={effectiveCwd}
               provider={currentAgent?.provider}
             />
             {pendingPlanApproval && (

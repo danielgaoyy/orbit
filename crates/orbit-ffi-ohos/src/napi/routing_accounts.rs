@@ -34,24 +34,6 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn run_qa_verification_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
-            facade.run_qa_verification_json(&req_json)
-        })
-    }
-
-    #[napi]
-    pub fn get_qa_verification_json(
-        &self,
-        host_id: String,
-        agent_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
-            facade.get_qa_verification_json(&host_id, &agent_id)
-        })
-    }
-
-    #[napi]
     pub fn list_account_slots_json(&self, host_id: String) -> AsyncTask<MobileRpcTask<String>> {
         run_mobile_job(&self.facade, move |facade| {
             facade.list_account_slots_json(&host_id)

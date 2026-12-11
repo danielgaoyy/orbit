@@ -783,7 +783,6 @@ pub(super) struct HostMemoryState {
     pub(super) account_failover_policy: AccountFailoverPolicy,
     pub(super) active_failovers: Vec<ConversationFailoverState>,
     pub(super) active_account_logins: Vec<AccountLoginSession>,
-    pub(super) qa_verdicts_by_agent: HashMap<String, QaVerdictRecord>,
 }
 
 /// Recompute transient `mesh_label` fallbacks across all paired hosts using only `connected_hosts`
@@ -1130,7 +1129,6 @@ impl HostMemoryState {
             account_failover_policy: AccountFailoverPolicy::default(),
             active_failovers: Vec::new(),
             active_account_logins: Vec::new(),
-            qa_verdicts_by_agent: HashMap::new(),
         }
     }
 
@@ -1510,7 +1508,6 @@ impl HostMemoryState {
         const MAX_REPLACED_OPTIMISTIC_AGENTS: usize = 256;
         const MAX_CANCELLED_OPTIMISTIC_REQS: usize = 256;
         const MAX_SYNCED_COMPOSER_DRAFTS: usize = 128;
-        const MAX_QA_VERDICTS_PER_HOST: usize = 128;
 
         if self.stage_cache.len() > MAX_CACHED_STAGES_PER_HOST {
             let mut idx = 0;
@@ -1782,39 +1779,6 @@ impl HostMemoryState {
                 self.synced_composer_drafts.remove(&k);
                 self.composer_draft_client_seq.remove(&k);
                 self.last_sent_composer_draft.remove(&k);
-            }
-        }
-
-        if self.qa_verdicts_by_agent.len() > MAX_QA_VERDICTS_PER_HOST {
-            let mut to_remove = self.qa_verdicts_by_agent.len() - MAX_QA_VERDICTS_PER_HOST;
-            let mut victims: Vec<String> = self
-                .qa_verdicts_by_agent
-                .keys()
-                .filter(|id| {
-                    id.as_str() != keep_agent_id
-                        && self.active_timeline_agent_id.as_deref() != Some(id.as_str())
-                        && !self.agents.contains_key(id.as_str())
-                })
-                .cloned()
-                .collect();
-            for k in victims.drain(..) {
-                if to_remove == 0 {
-                    break;
-                }
-                self.qa_verdicts_by_agent.remove(&k);
-                to_remove -= 1;
-            }
-            if to_remove > 0 {
-                let fallback: Vec<String> = self
-                    .qa_verdicts_by_agent
-                    .keys()
-                    .filter(|id| id.as_str() != keep_agent_id)
-                    .take(to_remove)
-                    .cloned()
-                    .collect();
-                for k in fallback {
-                    self.qa_verdicts_by_agent.remove(&k);
-                }
             }
         }
 

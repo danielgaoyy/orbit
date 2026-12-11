@@ -462,8 +462,6 @@ pub struct HostDetailView {
     pub active_failovers: Vec<ConversationFailoverState>,
     #[serde(default)]
     pub active_account_logins: Vec<AccountLoginSession>,
-    #[serde(default)]
-    pub qa_verdicts_by_agent: HashMap<String, QaVerdictRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -279,8 +279,6 @@ export class OrbitHarmonyCore {
   getTaskRoutingPolicyJson(hostId: string): Promise<string>;
   updateTaskRoutingPolicyJson(hostId: string, policyJson: string): Promise<string>;
   resolveTaskRouteJson(reqJson: string): Promise<string>;
-  runQaVerificationJson(reqJson: string): Promise<string>;
-  getQaVerificationJson(hostId: string, agentId: string): Promise<string>;
   listAccountSlotsJson(hostId: string): Promise<string>;
   createAccountSlotJson(reqJson: string): Promise<string>;
   deleteAccountSlotJson(hostId: string, provider: string, slotId: string): Promise<string>;

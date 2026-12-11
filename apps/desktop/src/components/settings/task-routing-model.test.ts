@@ -44,15 +44,6 @@ function makePolicy(overrides: Partial<TaskRoutingPolicy> = {}): TaskRoutingPoli
       makeRule("perf_audit", ["claude_code"]),
     ],
     project_pins: [],
-    qa_self_recall_floor: 0.6,
-    qa_budget: {
-      max_tool_calls: 20,
-      wall_clock_secs: 90,
-      max_verdict_tokens: 2000,
-      small_diff_budget_tokens: 12000,
-      large_diff_budget_tokens: 40000,
-      chunk_large_diffs: true,
-    },
     ...overrides,
   };
 }

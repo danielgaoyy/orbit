@@ -20,7 +20,6 @@ pub enum FfiSlashDirective {
     Plan,
     Goal,
     Review,
-    Verify,
     Compact,
     Orbit,
     OrbitHandoff,

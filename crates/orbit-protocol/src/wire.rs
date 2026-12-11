@@ -3160,26 +3160,6 @@ pub enum WireMessage {
         request_id: Uuid,
         decision: Box<TaskRouteDecision>,
     },
-    RunQaVerification {
-        request_id: Uuid,
-        agent_id: String,
-        workspace_cwd: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        criteria_override: Option<Vec<QaCheckCriterion>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        budget_override: Option<QaBudget>,
-        #[serde(default)]
-        deterministic_only: bool,
-    },
-    GetQaVerification {
-        request_id: Uuid,
-        agent_id: String,
-    },
-    QaVerificationSnapshot {
-        request_id: Option<Uuid>,
-        agent_id: String,
-        verdict: Option<Box<QaVerdictRecord>>,
-    },
 
     // Same-Harness Multi-Account Slots (<= 3 per provider) & Seamless Failover
     ListAccountSlots {
@@ -3479,7 +3459,6 @@ impl WireMessage {
             | Self::QuotaReport { request_id, .. }
             | Self::ArtifactUpdated { request_id, .. }
             | Self::ArtifactDeleted { request_id, .. }
-            | Self::QaVerificationSnapshot { request_id, .. }
             | Self::AccountSlotsSnapshot { request_id, .. }
             | Self::ConversationFailoverUpdated { request_id, .. }
             | Self::AccountLoginSessionUpdated { request_id, .. }
@@ -3794,8 +3773,6 @@ impl WireMessage {
             | Self::GetTaskRoutingPolicy { .. }
             | Self::UpdateTaskRoutingPolicy { .. }
             | Self::ResolveTaskRoute { .. }
-            | Self::RunQaVerification { .. }
-            | Self::GetQaVerification { .. }
             | Self::ListAccountSlots { .. }
             | Self::CreateAccountSlot { .. }
             | Self::DeleteAccountSlot { .. }

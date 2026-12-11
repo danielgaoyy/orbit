@@ -2,11 +2,9 @@
 //! End-to-End Integration Tests for:
 //! 1. Zero-config 10-role Task Auto-Routing (`GetTaskRoutingPolicy`, `UpdateTaskRoutingPolicy`,
 //!    `ResolveTaskRoute`, and unknown custom role smooth fallback).
-//! 2. Hardened Verification / QA Subagent (`RunQaVerification`, `GetQaVerification`, real
-//!    sandboxed command artifacts, daemon-authoritative `mode`, and `Stale` invalidation).
-//! 3. Same-Harness Multi-Account Slots (<= 3 per provider, monotonic non-reused `slot_N` IDs,
+//! 2. Same-Harness Multi-Account Slots (<= 3 per provider, monotonic non-reused `slot_N` IDs,
 //!    honest Antigravity personal-OAuth capability rejection + GCP ADC support).
-//! 4. Seamless in-place same-`agent_id` Codex failover (`slot_1` -> `slot_3` Tier-1 rollout
+//! 3. Seamless in-place same-`agent_id` Codex failover (`slot_1` -> `slot_3` Tier-1 rollout
 //!    transfer + timeline divider + concurrent sibling session preservation on `slot_1` +
 //!    blocked prompt replay + `DeliveryUncertain` reconcile recovery).
 
@@ -15,17 +13,15 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    connect_direct_daemon, create_agent_rpc_result, create_workspace_rpc_result,
-    default_create_agent_request, default_create_workspace_request, ensure_mock_codex_installed,
-    init_git_repo_with_files, new_temp_dir, wait_until_sync,
+    connect_direct_daemon, create_agent_rpc_result, default_create_agent_request,
+    ensure_mock_codex_installed, init_git_repo_with_files, new_temp_dir, wait_until_sync,
 };
 use orbit_client_core::HostSessionHandle;
 use orbit_daemon::spawn_embedded_daemon;
 use orbit_protocol::{
     AccountFailoverMode, AccountFailoverPolicy, AccountIsolationKind, AccountSlotAuthState,
-    AgentStatus, ConversationFailoverStatus, FailoverReconcileAction, ProviderKind,
-    QaCheckCriterion, QaVerdictStatus, TaskRole, TaskRouteReason, TaskRoutingPreset,
-    TimelinePayload, WireMessage,
+    AgentStatus, ConversationFailoverStatus, FailoverReconcileAction, ProviderKind, TaskRole,
+    TaskRouteReason, TaskRoutingPreset, TimelinePayload, WireMessage,
 };
 use uuid::Uuid;
 
@@ -47,7 +43,7 @@ async fn create_codex_agent(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_task_routing_and_qa_gate_over_websocket() {
+async fn e2e_task_routing_over_websocket() {
     ensure_mock_codex_installed();
     let home = new_temp_dir("oe_route_qa_home");
     let repo = new_temp_dir("oe_route_qa_repo");
@@ -128,102 +124,6 @@ async fn e2e_task_routing_and_qa_gate_over_websocket() {
         panic!("expected TaskRouteResolved");
     };
     assert_eq!(decision.reason, TaskRouteReason::FallbackUnknownRole);
-
-    // Register repo as an authorized workspace before running QA verification.
-    let mut ws_req =
-        default_create_workspace_request(repo.to_string_lossy(), Some("QA E2E Repo".into()));
-    ws_req.is_curated = Some(true);
-    create_workspace_rpc_result(&client, ws_req, Duration::from_secs(10))
-        .await
-        .expect("create qa workspace");
-
-    // 2. Run hardened QA verification with real sandbox command artifact + stale detection.
-    let req_qa = Uuid::new_v4();
-    let qa_resp = client
-        .request(
-            WireMessage::RunQaVerification {
-                request_id: req_qa,
-                agent_id: "ag_qa_e2e".into(),
-                workspace_cwd: repo.to_string_lossy().to_string(),
-                criteria_override: Some(vec![QaCheckCriterion {
-                    id: "c_echo".into(),
-                    title: "Repo check".into(),
-                    command_hint: Some("test -f main.rs && echo PASS_QA".into()),
-                    required: true,
-                }]),
-                budget_override: None,
-                deterministic_only: false,
-            },
-            Duration::from_secs(15),
-            |w| {
-                matches!(
-                    w,
-                    WireMessage::QaVerificationSnapshot {
-                        request_id: Some(rid),
-                        verdict: Some(v),
-                        ..
-                    } if *rid == req_qa && v.phase == orbit_protocol::QaStagePhase::Completed
-                )
-            },
-        )
-        .await
-        .expect("run qa");
-    let WireMessage::QaVerificationSnapshot {
-        verdict: Some(v), ..
-    } = qa_resp
-    else {
-        panic!("expected finished QaVerificationSnapshot");
-    };
-    assert_eq!(v.status, QaVerdictStatus::Pass);
-    assert_eq!(v.artifacts.len(), 1);
-    assert!(v.artifacts[0].artifact_id.starts_with("qa_art_"));
-
-    // Mutate file -> GetQaVerification must mark verdict Stale automatically.
-    std::fs::write(
-        repo.join("main.rs"),
-        "fn main() { println!(\"changed\"); }\n",
-    )
-    .expect("mutate");
-    let req_get = Uuid::new_v4();
-    let get_resp = client
-        .request(
-            WireMessage::GetQaVerification {
-                request_id: req_get,
-                agent_id: "ag_qa_e2e".into(),
-            },
-            Duration::from_secs(10),
-            |w| matches!(w, WireMessage::QaVerificationSnapshot { request_id: Some(rid), .. } if *rid == req_get),
-        )
-        .await
-        .expect("get qa");
-    let WireMessage::QaVerificationSnapshot {
-        verdict: Some(stale_v),
-        ..
-    } = get_resp
-    else {
-        panic!("expected stale verdict");
-    };
-    assert_eq!(stale_v.status, QaVerdictStatus::Stale);
-
-    // Unregistered directory must be rejected by QA workspace authorization.
-    let outside = new_temp_dir("oe_route_qa_unregistered");
-    let req_unauth = Uuid::new_v4();
-    let unauth_resp = client
-        .request(
-            WireMessage::RunQaVerification {
-                request_id: req_unauth,
-                agent_id: "ag_qa_e2e".into(),
-                workspace_cwd: outside.to_string_lossy().to_string(),
-                criteria_override: None,
-                budget_override: None,
-                deterministic_only: false,
-            },
-            Duration::from_secs(10),
-            |w| matches!(w, WireMessage::RpcError { request_id: Some(rid), .. } if *rid == req_unauth),
-        )
-        .await
-        .expect("unauthorized QA workspace must return RpcError");
-    assert!(matches!(unauth_resp, WireMessage::RpcError { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

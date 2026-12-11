@@ -31,10 +31,9 @@ use orbit_protocol::{
     ManagedSkillRecord, McpProbeResult, McpResourceContent, McpToolCallOutcome, MonitorKind,
     MonitorWatchRecord, OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig,
     PermissionRuleRecord, PersonalAgentActivityEntry, PersonalRouterConfig, PrimaryRouterSelection,
-    ProviderKind, QaBudget, QaCheckCriterion, QaVerdictRecord, RouterHostCapabilities,
-    RouterStatusSnapshot, ScheduleRunRecord, ScheduleTarget, SessionMode, SkillWriteScope,
-    TaskRoutingPolicy, TimerCondition, UpsertPermissionRuleInput, UsageInsightsSnapshot,
-    VoiceApprovalSafety, VoiceConfig, VoiceConfigState, VoiceSpeechResult,
+    ProviderKind, RouterHostCapabilities, RouterStatusSnapshot, ScheduleRunRecord, ScheduleTarget,
+    SessionMode, SkillWriteScope, TaskRoutingPolicy, TimerCondition, UpsertPermissionRuleInput,
+    UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig, VoiceConfigState, VoiceSpeechResult,
     VoiceTranscriptionResult, WorkflowRunRecord,
 };
 use tauri::{AppHandle, State};
@@ -222,28 +221,13 @@ core_async! {
     fire_conditional_timer_now(host_id: String, timer_id: String) -> ConditionalTimerRecord
         => |c| c.fire_conditional_timer_now_on_host(&host_id, &timer_id);
 
-    // --- Usage Insights, Task Routing, QA & Account Slots ---
+    // --- Usage Insights, Task Routing & Account Slots ---
     get_usage_insights(host_id: String, days: Option<u32>) -> UsageInsightsSnapshot
         => |c| c.get_usage_insights_on_host(&host_id, days.unwrap_or(7));
     get_task_routing_policy(host_id: String) -> TaskRoutingPolicySnapshotView
         => |c| c.get_task_routing_policy_on_host(&host_id);
     update_task_routing_policy(host_id: String, policy: TaskRoutingPolicy) -> TaskRoutingPolicySnapshotView
         => |c| c.update_task_routing_policy_on_host(&host_id, policy);
-    run_qa_verification(
-        host_id: String,
-        agent_id: String,
-        workspace_cwd: String,
-        criteria_override: Option<Vec<QaCheckCriterion>>,
-        budget_override: Option<QaBudget>,
-        deterministic_only: Option<bool>
-    ) -> QaVerdictRecord => |c| c.run_qa_verification_on_host(
-        &host_id,
-        &agent_id,
-        &workspace_cwd,
-        criteria_override,
-        budget_override,
-        deterministic_only.unwrap_or(false),
-    );
     list_account_slots(host_id: String) -> AccountSlotsSnapshotView
         => |c| c.list_account_slots_on_host(&host_id);
     create_account_slot(

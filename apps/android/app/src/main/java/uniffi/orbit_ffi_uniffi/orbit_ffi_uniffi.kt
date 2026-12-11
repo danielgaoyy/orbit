@@ -889,8 +889,6 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_primary_router_selection(
     ): Int
-    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_qa_verification_json(
-    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_side_question_thread_json(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_task_routing_policy_json(
@@ -1040,8 +1038,6 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rewind_agent(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rewind_agent_request(
-    ): Int
-    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_run_qa_verification_json(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_run_schedule_once(
     ): Int
@@ -1529,8 +1525,6 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_primary_router_selection(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_qa_verification_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_side_question_thread_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_task_routing_policy_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1680,8 +1674,6 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rewind_agent(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`toBeforeSeq`: Long,`restoreFiles`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rewind_agent_request(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_run_qa_verification_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`workspaceCwd`: RustBuffer.ByValue,`criteriaJson`: RustBuffer.ByValue,`budgetJson`: RustBuffer.ByValue,`deterministicOnly`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_run_schedule_once(`ptr`: Long,`hostId`: RustBuffer.ByValue,`scheduleId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -2362,9 +2354,6 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_primary_router_selection() and 0xFFFF) != 6566) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_qa_verification_json() and 0xFFFF) != 51535) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_side_question_thread_json() and 0xFFFF) != 35420) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2588,9 +2577,6 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rewind_agent_request() and 0xFFFF) != 56124) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_run_qa_verification_json() and 0xFFFF) != 14295) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_run_schedule_once() and 0xFFFF) != 9369) {
@@ -4072,8 +4058,6 @@ public interface OrbitMobileCoreInterface {
     
     fun `getPrimaryRouterSelection`(): FfiPrimaryRouterSelection?
     
-    fun `getQaVerificationJson`(`hostId`: kotlin.String, `agentId`: kotlin.String): kotlin.String
-    
     fun `getSideQuestionThreadJson`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `cwd`: kotlin.String): kotlin.String?
     
     fun `getTaskRoutingPolicyJson`(`hostId`: kotlin.String): kotlin.String
@@ -4223,8 +4207,6 @@ public interface OrbitMobileCoreInterface {
     fun `rewindAgent`(`hostId`: kotlin.String, `agentId`: kotlin.String, `toBeforeSeq`: kotlin.ULong, `restoreFiles`: kotlin.Boolean): FfiRewindAgentResult
     
     fun `rewindAgentRequest`(`req`: FfiRewindAgentRequest): FfiRewindAgentResult
-    
-    fun `runQaVerificationJson`(`hostId`: kotlin.String, `agentId`: kotlin.String, `workspaceCwd`: kotlin.String, `criteriaJson`: kotlin.String?, `budgetJson`: kotlin.String?, `deterministicOnly`: kotlin.Boolean): kotlin.String
     
     fun `runScheduleOnce`(`hostId`: kotlin.String, `scheduleId`: kotlin.String)
     
@@ -5757,22 +5739,6 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
 
     
-    @Throws(FfiOrbitException::class)override fun `getQaVerificationJson`(`hostId`: kotlin.String, `agentId`: kotlin.String): kotlin.String {
-            return FfiConverterString.lift(
-    callWithHandle {
-    uniffiRustCallWithError(FfiOrbitException) { _status ->
-    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_qa_verification_json(
-        it,
-        
-        FfiConverterString.lower(`hostId`),
-        FfiConverterString.lower(`agentId`),_status)
-}
-    }
-    )
-    }
-    
-
-    
     @Throws(FfiOrbitException::class)override fun `getSideQuestionThreadJson`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `cwd`: kotlin.String): kotlin.String? {
             return FfiConverterOptionalString.lift(
     callWithHandle {
@@ -6900,26 +6866,6 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         it,
         
         FfiConverterTypeFfiRewindAgentRequest.lower(`req`),_status)
-}
-    }
-    )
-    }
-    
-
-    
-    @Throws(FfiOrbitException::class)override fun `runQaVerificationJson`(`hostId`: kotlin.String, `agentId`: kotlin.String, `workspaceCwd`: kotlin.String, `criteriaJson`: kotlin.String?, `budgetJson`: kotlin.String?, `deterministicOnly`: kotlin.Boolean): kotlin.String {
-            return FfiConverterString.lift(
-    callWithHandle {
-    uniffiRustCallWithError(FfiOrbitException) { _status ->
-    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_run_qa_verification_json(
-        it,
-        
-        FfiConverterString.lower(`hostId`),
-        FfiConverterString.lower(`agentId`),
-        FfiConverterString.lower(`workspaceCwd`),
-        FfiConverterOptionalString.lower(`criteriaJson`),
-        FfiConverterOptionalString.lower(`budgetJson`),
-        FfiConverterBoolean.lower(`deterministicOnly`),_status)
 }
     }
     )
@@ -29005,7 +28951,6 @@ enum class FfiSlashDirective {
     PLAN,
     GOAL,
     REVIEW,
-    VERIFY,
     COMPACT,
     ORBIT,
     ORBIT_HANDOFF,

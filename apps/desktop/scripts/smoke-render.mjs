@@ -380,7 +380,6 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             },
             active_failovers: [],
             active_account_logins: [],
-            qa_verdicts_by_agent: {},
           };
         case "get_fleet_sidebar": {
           const smokeConv = {
@@ -542,22 +541,11 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
               preset: "auto_zero_config",
               role_rules: [],
               project_pins: [],
-              qa_self_recall_floor: 0.6,
-              qa_budget: {
-                max_tool_calls: 20,
-                wall_clock_secs: 90,
-                max_verdict_tokens: 2000,
-                small_diff_budget_tokens: 12000,
-                large_diff_budget_tokens: 40000,
-                chunk_large_diffs: true,
-              },
             },
             effective_routes: [],
             ready_provider_count: 0,
             distinct_family_count: 0,
           };
-        case "get_qa_verification":
-          return null;
         case "upsert_permission_rule":
           return {
             id: args.rule?.id ?? "pr_smoke_1",

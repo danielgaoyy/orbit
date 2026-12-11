@@ -478,7 +478,6 @@ pub fn run() {
             automations::get_usage_insights,
             automations::get_task_routing_policy,
             automations::update_task_routing_policy,
-            automations::run_qa_verification,
             automations::list_account_slots,
             automations::create_account_slot,
             automations::delete_account_slot,

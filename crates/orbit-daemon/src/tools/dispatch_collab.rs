@@ -295,20 +295,6 @@ pub(super) async fn execute_tool_inner_collab(
             }))
         }
 
-        "run_qa_verification" => {
-            let target_agent_id = opt_str(args, "agent_id")
-                .or_else(|| ctx.caller_id.map(ToOwned::to_owned))
-                .ok_or_else(|| anyhow::anyhow!("`agent_id` is required for run_qa_verification"))?;
-            let cwd = opt_str(args, "cwd")
-                .or_else(|| ctx.caller.map(|c| c.cwd.clone()))
-                .ok_or_else(|| anyhow::anyhow!("`cwd` is required for run_qa_verification"))?;
-            let verdict = rt
-                .run_qa_verification_for_agent(&target_agent_id, &cwd, None, None, bool_or(args, "deterministic_only", false))
-                .await
-                .map_err(anyhow::Error::msg)?;
-            Ok(serde_json::to_value(verdict)?)
-        }
-
         // ==================== MISSION WORKSPACE COLLABORATION ====================
         "workspace_peers" => {
             let ws_id = opt_str(args, "workspace_id")

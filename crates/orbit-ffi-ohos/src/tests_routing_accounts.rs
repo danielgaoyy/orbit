@@ -1,16 +1,8 @@
 use crate::OhosCoreFacade;
 
 #[test]
-fn routing_and_account_facade_validates_inputs_and_slash_verify() {
+fn routing_and_account_facade_validates_inputs() {
     let facade = OhosCoreFacade::open_in_memory().expect("open facade");
-
-    let verify_cmds = facade
-        .slash_commands_json(Some("harmony"), Some("verify"))
-        .expect("slash commands json");
-    assert!(
-        verify_cmds.contains("\"/verify\""),
-        "expected /verify in HarmonyOS slash catalog: {verify_cmds}"
-    );
 
     assert!(facade.get_task_routing_policy_json("").is_err());
     assert!(
@@ -19,8 +11,6 @@ fn routing_and_account_facade_validates_inputs_and_slash_verify() {
             .is_err()
     );
     assert!(facade.resolve_task_route_json("{").is_err());
-    assert!(facade.run_qa_verification_json("{").is_err());
-    assert!(facade.get_qa_verification_json("", "ag_1").is_err());
     assert!(facade.list_account_slots_json("   ").is_err());
     assert!(facade.create_account_slot_json("{").is_err());
     assert!(

@@ -1532,7 +1532,6 @@ export interface HostDetailView {
   account_failover_policy?: AccountFailoverPolicy;
   active_failovers?: ConversationFailoverState[];
   active_account_logins?: AccountLoginSession[];
-  qa_verdicts_by_agent?: Record<string, QaVerdictRecord>;
 }
 
 export type CanonicalTaskRole =
@@ -1578,15 +1577,6 @@ export interface ProjectRoutePin {
   strictness: PinStrictness;
 }
 
-export interface QaBudget {
-  max_tool_calls: number;
-  wall_clock_secs: number;
-  max_verdict_tokens: number;
-  small_diff_budget_tokens: number;
-  large_diff_budget_tokens: number;
-  chunk_large_diffs: boolean;
-}
-
 export interface ModelRouteOverride {
   provider: ProviderKind;
   model: string | null;
@@ -1601,15 +1591,7 @@ export interface TaskRoutingPolicy {
   executor_model?: ModelRouteOverride | null;
   role_rules: TaskRoleRule[];
   project_pins: ProjectRoutePin[];
-  qa_self_recall_floor: number;
-  qa_budget: QaBudget;
 }
-
-export type QaVerificationMode =
-  | "distinct_family"
-  | "same_family"
-  | "self_check"
-  | "deterministic_only";
 
 export type TaskRouteReason =
   | "matched_multi_sub_rule"
@@ -1642,72 +1624,6 @@ export interface TaskRoutingPolicySnapshotView {
   effective_routes: EffectiveTaskRouteView[];
   ready_provider_count: number;
   distinct_family_count: number;
-}
-
-export type QaVerdictStatus = "pass" | "fail" | "inconclusive" | "stale";
-
-export type QaStagePhase =
-  | "reading_diff"
-  | "deriving_checks"
-  | "running_checks"
-  | "rendering_verdict"
-  | "completed";
-
-export interface QaCheckCriterion {
-  id: string;
-  title: string;
-  command_hint: string | null;
-  required: boolean;
-}
-
-export interface QaArtifactEvidence {
-  artifact_id: string;
-  command: string;
-  exit_code: number;
-  stdout_excerpt: string;
-  stderr_excerpt: string;
-  recorded_at: string;
-  revision: string;
-}
-
-export interface QaCheckResult {
-  criterion_id: string;
-  status: QaVerdictStatus;
-  artifact_id: string;
-  summary: string;
-}
-
-export interface QaFinding {
-  severity: string;
-  criterion_id: string;
-  file_path: string | null;
-  line: number | null;
-  message: string;
-  suggested_fix: string | null;
-}
-
-export interface QaVerdictRecord {
-  verification_id: string;
-  agent_id: string;
-  workspace_cwd: string;
-  revision: string;
-  status: QaVerdictStatus;
-  phase: QaStagePhase;
-  authoritative_mode: QaVerificationMode;
-  implementer_provider: ProviderKind | null;
-  verifier_provider: ProviderKind | null;
-  verifier_model: string | null;
-  verifier_account_slot_id: string | null;
-  criteria: QaCheckCriterion[];
-  checks: QaCheckResult[];
-  artifacts: QaArtifactEvidence[];
-  findings: QaFinding[];
-  budget: QaBudget;
-  tool_calls_used: number;
-  elapsed_ms: number;
-  inconclusive_reason: string | null;
-  created_at: string;
-  updated_at: string;
 }
 
 export type AccountIsolationKind =
@@ -3521,7 +3437,6 @@ export type SlashDirective =
   | "plan"
   | "goal"
   | "review"
-  | "verify"
   | "compact"
   | "orbit"
   | "orbit-handoff"

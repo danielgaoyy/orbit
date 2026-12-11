@@ -351,7 +351,6 @@ pub(super) fn resolve_composite_dispatch(name: &str, args: &Value) -> anyhow::Re
                 "recommend_permission" | "recommend_to_permission" => "recommend_permission",
                 "list_projects" | "projects" => "list_projects", "inspect_project_context" | "project_context" => "inspect_project_context",
                 "resolve_task_route" => "resolve_task_route", "get_task_routing_policy" => "get_task_routing_policy",
-                "run_qa_verification" => "run_qa_verification",
             },
             "orbit_browser" => {
                 "open" => "browser_open", "snapshot" => "browser_snapshot", "screenshot" => "browser_screenshot",
@@ -829,10 +828,10 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "orbit_control",
-            "Inspect profiles/providers/models/hosts/projects, handle permissions, or resolve task routes & run QA.",
+            "Inspect profiles/providers/models/hosts/projects, handle permissions, or resolve task routes.",
             req: ["action"], strict: false, s: ["provider", "agent_id", "task_type", "prompt", "request_id", "reason", "mesh_id"],
             x: {
-                "action": en(&["list_profiles", "list_providers", "list_models", "list_hosts", "list_projects", "inspect_project_context", "list_pending_permissions", "respond_permission", "recommend_permission", "resolve_task_route", "get_task_routing_policy", "run_qa_verification"]),
+                "action": en(&["list_profiles", "list_providers", "list_models", "list_hosts", "list_projects", "inspect_project_context", "list_pending_permissions", "respond_permission", "recommend_permission", "resolve_task_route", "get_task_routing_policy"]),
                 "cwd": sd("Project path for `inspect_project_context`."),
                 "decision": en(&["allow", "deny"]),
                 "host_id": sd("Target host ID (or `all` for `list_projects`)."),

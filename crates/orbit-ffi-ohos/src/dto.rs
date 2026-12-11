@@ -237,19 +237,6 @@ pub(crate) struct OhosResolveTaskRoutePayload {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct OhosRunQaVerificationPayload {
-    pub(crate) host_id: String,
-    pub(crate) agent_id: String,
-    pub(crate) workspace_cwd: String,
-    #[serde(default)]
-    pub(crate) criteria_override: Option<Vec<orbit_protocol::QaCheckCriterion>>,
-    #[serde(default)]
-    pub(crate) budget_override: Option<orbit_protocol::QaBudget>,
-    #[serde(default)]
-    pub(crate) deterministic_only: bool,
-}
-
-#[derive(Debug, Deserialize)]
 pub(crate) struct OhosCreateAccountSlotPayload {
     pub(crate) host_id: String,
     pub(crate) provider: String,

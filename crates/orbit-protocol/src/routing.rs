@@ -1,7 +1,5 @@
-//! Wire & configuration contracts for 10-role zero-config Task Auto-Routing
-//! and the hardened Verification / QA Subagent gate.
+//! Wire & configuration contracts for 10-role zero-config Task Auto-Routing.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{ProviderKind, ReasoningEffort, SessionMode};
@@ -238,30 +236,6 @@ fn routing_default_one_u8() -> u8 {
     1
 }
 
-fn routing_default_self_recall_floor() -> f32 {
-    0.60
-}
-
-fn routing_default_max_tool_calls() -> u32 {
-    20
-}
-
-fn routing_default_wall_clock_secs() -> u64 {
-    90
-}
-
-fn routing_default_max_verdict_tokens() -> u32 {
-    2000
-}
-
-fn routing_default_small_diff_budget() -> u32 {
-    12_000
-}
-
-fn routing_default_large_diff_budget() -> u32 {
-    40_000
-}
-
 /// Rule configuring how a specific [`TaskRole`] selects providers, models, and isolation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRoleRule {
@@ -385,47 +359,6 @@ pub struct ProjectRoutePin {
     pub strictness: PinStrictness,
 }
 
-/// Execution budget for Verification / QA subagents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QaBudget {
-    #[serde(default = "routing_default_max_tool_calls")]
-    pub max_tool_calls: u32,
-    #[serde(default = "routing_default_wall_clock_secs")]
-    pub wall_clock_secs: u64,
-    #[serde(default = "routing_default_max_verdict_tokens")]
-    pub max_verdict_tokens: u32,
-    #[serde(default = "routing_default_small_diff_budget")]
-    pub small_diff_budget_tokens: u32,
-    #[serde(default = "routing_default_large_diff_budget")]
-    pub large_diff_budget_tokens: u32,
-    #[serde(default = "routing_default_true")]
-    pub chunk_large_diffs: bool,
-}
-
-impl Default for QaBudget {
-    fn default() -> Self {
-        Self {
-            max_tool_calls: routing_default_max_tool_calls(),
-            wall_clock_secs: routing_default_wall_clock_secs(),
-            max_verdict_tokens: routing_default_max_verdict_tokens(),
-            small_diff_budget_tokens: routing_default_small_diff_budget(),
-            large_diff_budget_tokens: routing_default_large_diff_budget(),
-            chunk_large_diffs: true,
-        }
-    }
-}
-
-impl QaBudget {
-    /// Choose diff input budget based on diff size.
-    pub fn adaptive_diff_budget(&self, changed_lines: usize) -> u32 {
-        if changed_lines <= 250 {
-            self.small_diff_budget_tokens
-        } else {
-            self.large_diff_budget_tokens
-        }
-    }
-}
-
 /// Explicit `(provider, model, effort)` pin applied to a routing tier (Orchestrator or Executor).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRouteOverride {
@@ -436,7 +369,7 @@ pub struct ModelRouteOverride {
     pub effort: Option<ReasoningEffort>,
 }
 
-/// Host-wide persistent policy for Task Auto-Routing & QA Verification.
+/// Host-wide persistent policy for Task Auto-Routing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskRoutingPolicy {
     #[serde(default = "routing_default_version")]
@@ -453,10 +386,6 @@ pub struct TaskRoutingPolicy {
     pub role_rules: Vec<TaskRoleRule>,
     #[serde(default)]
     pub project_pins: Vec<ProjectRoutePin>,
-    #[serde(default = "routing_default_self_recall_floor")]
-    pub qa_self_recall_floor: f32,
-    #[serde(default)]
-    pub qa_budget: QaBudget,
 }
 
 impl Default for TaskRoutingPolicy {
@@ -479,21 +408,8 @@ impl TaskRoutingPolicy {
                 .map(TaskRoleRule::default_for)
                 .collect(),
             project_pins: Vec::new(),
-            qa_self_recall_floor: routing_default_self_recall_floor(),
-            qa_budget: QaBudget::default(),
         }
     }
-}
-
-/// Server-authoritative independence classification for QA verification.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QaVerificationMode {
-    DistinctFamily,
-    SameFamily,
-    #[default]
-    SelfCheck,
-    DeterministicOnly,
 }
 
 /// Single resolved dispatch target (used directly or as part of `frontier` fan-out).
@@ -543,8 +459,6 @@ pub struct TaskRouteDecision {
     #[serde(default)]
     pub fan_out_targets: Vec<TaskRouteTarget>,
     #[serde(default)]
-    pub verification_mode: Option<QaVerificationMode>,
-    #[serde(default)]
     pub blocked_reason: Option<String>,
     pub reason: TaskRouteReason,
     pub reason_detail: String,
@@ -573,114 +487,6 @@ pub struct EffectiveTaskRouteView {
     pub prefer_distinct_family: bool,
     pub reason: TaskRouteReason,
     pub reason_detail: String,
-}
-
-/// Verdict status of a QA run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QaVerdictStatus {
-    Pass,
-    Fail,
-    #[default]
-    Inconclusive,
-    Stale,
-}
-
-/// Real-time QA execution phase shown inside the Stage card / subagent track.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QaStagePhase {
-    #[default]
-    ReadingDiff,
-    DerivingChecks,
-    RunningChecks,
-    RenderingVerdict,
-    Completed,
-}
-
-/// Single check criterion checked by a QA run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QaCheckCriterion {
-    pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub command_hint: Option<String>,
-    #[serde(default = "routing_default_true")]
-    pub required: bool,
-}
-
-/// Daemon-sandboxed command execution receipt bound to a workspace revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QaArtifactEvidence {
-    pub artifact_id: String,
-    pub command: String,
-    pub exit_code: i32,
-    pub stdout_excerpt: String,
-    pub stderr_excerpt: String,
-    pub recorded_at: DateTime<Utc>,
-    pub revision: String,
-}
-
-/// Structured result of verifying one criterion backed by a daemon-registered artifact ID.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QaCheckResult {
-    pub criterion_id: String,
-    pub status: QaVerdictStatus,
-    pub artifact_id: String,
-    pub summary: String,
-}
-
-/// Concrete defect finding surfaced on `Fail` verdicts for one-click jump/fix actions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QaFinding {
-    pub severity: String,
-    pub criterion_id: String,
-    #[serde(default)]
-    pub file_path: Option<String>,
-    #[serde(default)]
-    pub line: Option<u32>,
-    pub message: String,
-    #[serde(default)]
-    pub suggested_fix: Option<String>,
-}
-
-/// Full revision-bound QA verdict record stored in daemon & projected to clients.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QaVerdictRecord {
-    pub verification_id: String,
-    pub agent_id: String,
-    pub workspace_cwd: String,
-    pub revision: String,
-    pub status: QaVerdictStatus,
-    pub phase: QaStagePhase,
-    /// Server-injected authoritative independence mode; worker claims cannot overwrite this.
-    pub authoritative_mode: QaVerificationMode,
-    #[serde(default)]
-    pub implementer_provider: Option<ProviderKind>,
-    #[serde(default)]
-    pub verifier_provider: Option<ProviderKind>,
-    #[serde(default)]
-    pub verifier_model: Option<String>,
-    #[serde(default)]
-    pub verifier_account_slot_id: Option<String>,
-    #[serde(default)]
-    pub criteria: Vec<QaCheckCriterion>,
-    #[serde(default)]
-    pub checks: Vec<QaCheckResult>,
-    #[serde(default)]
-    pub artifacts: Vec<QaArtifactEvidence>,
-    #[serde(default)]
-    pub findings: Vec<QaFinding>,
-    #[serde(default)]
-    pub budget: QaBudget,
-    #[serde(default)]
-    pub tool_calls_used: u32,
-    #[serde(default)]
-    pub elapsed_ms: u64,
-    #[serde(default)]
-    pub inconclusive_reason: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
 }
 
 #[cfg(test)]
@@ -720,11 +526,6 @@ mod tests {
         let policy = TaskRoutingPolicy::default_for_10_roles();
         assert_eq!(policy.version, CURRENT_TASK_ROUTING_POLICY_VERSION);
         assert_eq!(policy.role_rules.len(), 10);
-        assert_eq!(policy.qa_budget.max_tool_calls, 20);
-        assert_eq!(policy.qa_budget.wall_clock_secs, 90);
-        assert_eq!(policy.qa_budget.max_verdict_tokens, 2000);
-        assert_eq!(policy.qa_budget.adaptive_diff_budget(80), 12_000);
-        assert_eq!(policy.qa_budget.adaptive_diff_budget(900), 40_000);
 
         let rule_for = |role: TaskRole| -> &TaskRoleRule {
             policy

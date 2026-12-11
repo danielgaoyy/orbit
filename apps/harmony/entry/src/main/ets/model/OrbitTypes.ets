@@ -844,7 +844,6 @@ export interface HostDetailDto {
   account_failover_policy?: AccountFailoverPolicyDto;
   active_failovers?: ConversationFailoverStateDto[];
   active_account_logins?: AccountLoginSessionDto[];
-  qa_verdicts_by_agent?: Record<string, QaVerdictRecordDto>;
 }
 
 export interface PromptBadgeDto {
@@ -4628,15 +4627,6 @@ export interface ProjectRoutePinDto {
   strictness: string;
 }
 
-export interface QaBudgetDto {
-  max_tool_calls: number;
-  wall_clock_secs: number;
-  max_verdict_tokens: number;
-  small_diff_budget_tokens: number;
-  large_diff_budget_tokens: number;
-  chunk_large_diffs: boolean;
-}
-
 export interface ModelRouteOverrideDto {
   provider: string;
   model?: string | null;
@@ -4651,8 +4641,6 @@ export interface TaskRoutingPolicyDto {
   executor_model?: ModelRouteOverrideDto | null;
   role_rules: TaskRoleRuleDto[];
   project_pins: ProjectRoutePinDto[];
-  qa_self_recall_floor: number;
-  qa_budget: QaBudgetDto;
 }
 
 export interface EffectiveTaskRouteDto {
@@ -4667,63 +4655,6 @@ export interface EffectiveTaskRouteDto {
   prefer_distinct_family: boolean;
   reason: string;
   reason_detail: string;
-}
-
-export interface QaCheckCriterionDto {
-  id: string;
-  title: string;
-  command_hint?: string | null;
-  required: boolean;
-}
-
-export interface QaArtifactEvidenceDto {
-  artifact_id: string;
-  command: string;
-  exit_code: number;
-  stdout_excerpt: string;
-  stderr_excerpt: string;
-  recorded_at: string;
-  revision: string;
-}
-
-export interface QaCheckResultDto {
-  criterion_id: string;
-  status: string;
-  artifact_id: string;
-  summary: string;
-}
-
-export interface QaFindingDto {
-  severity: string;
-  criterion_id: string;
-  file_path?: string | null;
-  line?: number | null;
-  message: string;
-  suggested_fix?: string | null;
-}
-
-export interface QaVerdictRecordDto {
-  verification_id: string;
-  agent_id: string;
-  workspace_cwd: string;
-  revision: string;
-  status: string;
-  phase: string;
-  authoritative_mode: string;
-  implementer_provider?: string | null;
-  verifier_provider?: string | null;
-  verifier_model?: string | null;
-  verifier_account_slot_id?: string | null;
-  criteria: QaCheckCriterionDto[];
-  checks: QaCheckResultDto[];
-  artifacts: QaArtifactEvidenceDto[];
-  findings: QaFindingDto[];
-  budget: QaBudgetDto;
-  tool_calls_used: number;
-  elapsed_ms: number;
-  inconclusive_reason?: string | null;
-  created_at: string;
-  updated_at: string;
 }
 
 export interface ProviderAccountSlotDto {

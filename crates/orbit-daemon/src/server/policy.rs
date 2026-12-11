@@ -412,8 +412,6 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::GetTaskRoutingPolicy { request_id, .. }
         | WireMessage::UpdateTaskRoutingPolicy { request_id, .. }
         | WireMessage::ResolveTaskRoute { request_id, .. }
-        | WireMessage::RunQaVerification { request_id, .. }
-        | WireMessage::GetQaVerification { request_id, .. }
         | WireMessage::ListAccountSlots { request_id, .. }
         | WireMessage::CreateAccountSlot { request_id, .. }
         | WireMessage::DeleteAccountSlot { request_id, .. }
@@ -744,7 +742,6 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::FleetVaultChanged { .. }
         | WireMessage::TaskRoutingPolicySnapshot { .. }
         | WireMessage::TaskRouteResolved { .. }
-        | WireMessage::QaVerificationSnapshot { .. }
         | WireMessage::AccountSlotsSnapshot { .. }
         | WireMessage::AccountSlotCreated { .. }
         | WireMessage::ConversationAccountSwitched { .. }

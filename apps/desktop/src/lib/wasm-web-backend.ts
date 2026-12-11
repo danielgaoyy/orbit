@@ -1330,14 +1330,6 @@ export class WasmWebBackend implements OrbitTransportBackend {
           workspace_cwd: a.workspaceCwd ?? null, parent_provider: a.parentProvider ?? null,
           parent_model: a.parentModel ?? null, parent_account_slot_id: a.parentAccountSlotId ?? null,
         }, 15000)).decision;
-      case "run_qa_verification":
-        return (await this.rpc(h, cmd, {
-          agent_id: agent, workspace_cwd: String(a.workspaceCwd ?? ""),
-          criteria_override: a.criteriaOverride ?? null, budget_override: a.budgetOverride ?? null,
-          deterministic_only: Boolean(a.deterministicOnly),
-        }, 120000)).verdict;
-      case "get_qa_verification":
-        return (await this.rpc(h, cmd, { agent_id: agent }, 15000)).verdict ?? null;
       case "list_account_slots":
         return this.pickAccountSlots(await this.rpc(h, cmd, {}, 15000));
       case "create_account_slot": {

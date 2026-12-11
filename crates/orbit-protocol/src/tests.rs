@@ -45,6 +45,29 @@ fn legacy_hello_defaults_to_zstd_and_browser_wire_has_a_distinct_tag() -> Result
 }
 
 #[test]
+fn wire_message_non_generic_json_codecs_match_serde_json_byte_for_byte()
+-> Result<(), serde_json::Error> {
+    let msg = WireMessage::Hello {
+        client_id: "cli_1".into(),
+        client_name: "Orbit CLI".into(),
+        protocol_version: PROTOCOL_VERSION,
+        supports_zstd: true,
+        mesh_id: Some("fleet_abc".into()),
+        mesh_hosts: Some(vec!["host_1".into()]),
+    };
+    let via_helper_vec = msg.to_json_vec()?;
+    let via_helper_str = msg.to_json_string()?;
+    assert_eq!(via_helper_vec, serde_json::to_vec(&msg)?);
+    assert_eq!(via_helper_str, serde_json::to_string(&msg)?);
+
+    let decoded_slice = WireMessage::from_json_slice(&via_helper_vec)?;
+    let decoded_str = WireMessage::from_json_str(&via_helper_str)?;
+    assert_eq!(decoded_slice.to_json_string()?, via_helper_str);
+    assert_eq!(decoded_str.to_json_string()?, via_helper_str);
+    Ok(())
+}
+
+#[test]
 fn fim_default_wire_is_opt_in_and_accepts_uncorrelated_clients() -> Result<(), serde_json::Error> {
     let msg = serde_json::from_str::<WireMessage>(r#"{"op":"get_fim_config"}"#)?;
     assert_eq!(

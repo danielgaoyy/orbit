@@ -3786,6 +3786,34 @@ impl WireMessage {
         }
     }
 
+    /// Single-monomorphization JSON byte encoder (`#[inline(never)]`) so downstream crates do not
+    /// duplicate `WireMessage::serialize` across every crate and codegen unit.
+    #[inline(never)]
+    pub fn to_json_vec(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+
+    /// Single-monomorphization JSON string encoder built on [`Self::to_json_vec`].
+    #[inline(never)]
+    pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
+        let bytes = self.to_json_vec()?;
+        String::from_utf8(bytes)
+            .map_err(|e| serde::ser::Error::custom(format!("non-utf8 wire JSON output: {e}")))
+    }
+
+    /// Single-monomorphization JSON byte decoder (`#[inline(never)]`) so downstream crates do not
+    /// duplicate `WireMessage::deserialize` across every crate and codegen unit.
+    #[inline(never)]
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(bytes)
+    }
+
+    /// Single-monomorphization JSON string decoder built on [`Self::from_json_slice`].
+    #[inline(never)]
+    pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        Self::from_json_slice(raw.as_bytes())
+    }
+
     pub fn encode_e2ee(&self, compressed: bool) -> Result<Vec<u8>, ProtocolError> {
         let mut frame = Vec::new();
         if compressed {
@@ -3798,8 +3826,10 @@ impl WireMessage {
             #[cfg(not(all(feature = "zstd-compression", not(target_arch = "wasm32"))))]
             return Err(ProtocolError::UnsupportedWireFrame(E2EE_FRAME_WIRE));
         }
+        let json = self.to_json_vec()?;
+        frame.reserve(1 + json.len());
         frame.push(E2EE_FRAME_WIRE_JSON);
-        serde_json::to_writer(&mut frame, self)?;
+        frame.extend_from_slice(&json);
         Ok(frame)
     }
 
@@ -3807,7 +3837,7 @@ impl WireMessage {
         let (&kind, body) = frame.split_first().ok_or(ProtocolError::EmptyWireFrame)?;
         match kind {
             E2EE_FRAME_WIRE_JSON if body.len() <= MAX_ZSTD_WIRE_DECODE_BYTES => {
-                Ok(serde_json::from_slice(body)?)
+                Ok(Self::from_json_slice(body)?)
             }
             E2EE_FRAME_WIRE_JSON => Err(ProtocolError::WireFrameTooLarge),
             #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
@@ -3819,7 +3849,7 @@ impl WireMessage {
     /// Encode message as Zstd-compressed JSON bytes for cross-border / mobile bandwidth efficiency.
     #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
     pub fn encode_zstd(&self, level: i32) -> Result<Vec<u8>, ProtocolError> {
-        let json = serde_json::to_vec(self)?;
+        let json = self.to_json_vec()?;
         Ok(zstd::encode_all(json.as_slice(), level)?)
     }
 
@@ -3841,7 +3871,7 @@ impl WireMessage {
                 ),
             )));
         }
-        Ok(serde_json::from_slice(&decompressed)?)
+        Ok(Self::from_json_slice(&decompressed)?)
     }
 }
 

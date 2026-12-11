@@ -749,7 +749,7 @@ async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, au
     let reader_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = stream.next().await {
             match msg {
-                AxumWsMsg::Text(txt) => match serde_json::from_str::<WireMessage>(&txt) {
+                AxumWsMsg::Text(txt) => match WireMessage::from_json_str(&txt) {
                     Ok(wire) => {
                         if in_tx
                             .send(SessionFrame::Wire {

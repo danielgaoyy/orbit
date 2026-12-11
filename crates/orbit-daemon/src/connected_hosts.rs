@@ -1484,14 +1484,14 @@ async fn connect_direct_peer(
     };
     tokio::time::timeout(
         Duration::from_secs(5),
-        sink.send(TungMsg::Text(serde_json::to_string(&hello)?.into())),
+        sink.send(TungMsg::Text(hello.to_json_string()?.into())),
     )
     .await??;
 
     let host_info = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = stream.next().await {
             let decoded = match msg {
-                TungMsg::Text(t) => serde_json::from_str::<WireMessage>(&t).ok(),
+                TungMsg::Text(t) => WireMessage::from_json_str(&t).ok(),
                 TungMsg::Binary(b) if !b.is_empty() && b[0] == DIRECT_BIN_ZSTD_WIRE => {
                     WireMessage::decode_zstd(&b[1..]).ok()
                 }
@@ -1531,7 +1531,7 @@ async fn connect_direct_peer(
                     match item {
                         Some(Ok(msg)) => {
                             let decoded = match msg {
-                                TungMsg::Text(t) => serde_json::from_str::<WireMessage>(&t).ok(),
+                                TungMsg::Text(t) => WireMessage::from_json_str(&t).ok(),
                                 TungMsg::Binary(b) if !b.is_empty() && b[0] == DIRECT_BIN_ZSTD_WIRE => {
                                     WireMessage::decode_zstd(&b[1..]).ok()
                                 }

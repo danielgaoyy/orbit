@@ -40,8 +40,8 @@ unsafe_code = "deny"
 unwrap_used = "warn"
 
 [profile.release]
-opt-level = 2
-lto = false
+opt-level = "s"
+lto = "thin"
 codegen-units = 16
 strip = "symbols"
 panic = "abort"

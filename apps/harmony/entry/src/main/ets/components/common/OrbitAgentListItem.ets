@@ -5,6 +5,10 @@ import { OrbitIcon, OrbitSpinner } from './OrbitCommonControls';
 import { OrbitProviderBrandIcon } from '../composer/ModelPickerSheet';
 import { OrbitSubagentAvatar } from './OrbitSubagentAvatar';
 import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  shouldSuppressDrawerSwipeClick
+} from '../shell/DrawerGestureLogic';
+import {
   OrbitAgentListItemVariant,
   isAgentListItemActiveStatus,
   resolveAgentListStatusResource
@@ -336,7 +340,7 @@ export struct OrbitAgentListItem {
   }
 
   private handleItemClick(): void {
-    if (!this.interactive) {
+    if (!this.interactive || shouldSuppressDrawerSwipeClick()) {
       return;
     }
     if (this.triggerHaptic) {
@@ -625,7 +629,7 @@ export struct OrbitAgentListItem {
         .accessibilitySelected(this.isSelected)
         .onClick((): void => {
           this.handleItemClick();
-        })
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       } else {
         Row({ space: OrbitTokens.SPACE_SM }) {
           this.renderRowInner()
@@ -680,7 +684,7 @@ export struct OrbitAgentListItem {
           .accessibilitySelected(this.isSelected)
           .onClick((): void => {
             this.handleItemClick();
-          })
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         } else {
           Row({ space: OrbitTokens.SPACE_SM }) {
             this.renderRowInner()

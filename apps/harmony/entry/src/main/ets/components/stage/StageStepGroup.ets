@@ -19,6 +19,10 @@ import {
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
+import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe
+} from '../shell/DrawerGestureLogic';
 import { RichMarkdownView } from './RichMarkdownView';
 import { StageAgentMessageCard } from './StageAgentMessageCard';
 import {
@@ -805,8 +809,10 @@ export struct StageStepGroup {
                   : $r('app.string.a11y_state_collapsed')
               )
               .onClick((): void => {
-                this.onToggleStepsExpanded(!this.effectiveExpanded);
-              })
+                guardClickAgainstDrawerSwipe((): void => {
+                  this.onToggleStepsExpanded(!this.effectiveExpanded);
+                });
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
             } else {
               Row({ space: OrbitTokens.SPACE_SM }) {
                 this.renderSummaryHeaderContent()
@@ -882,9 +888,11 @@ export struct StageStepGroup {
                   .accessibilityText(this.revealEarlierAccessibilityLabel)
                   .accessibilityStateDescription($r('app.string.a11y_state_collapsed'))
                   .onClick((): void => {
-                    this.onRevealEarlier();
-                    this.store.triggerHapticPreset('selection');
-                  })
+                    guardClickAgainstDrawerSwipe((): void => {
+                      this.onRevealEarlier();
+                      this.store.triggerHapticPreset('selection');
+                    });
+                  }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
                 } else if (this.canHideEarlierSteps) {
                   Row({ space: OrbitTokens.SPACE_SM }) {
                     Stack({ alignContent: Alignment.Center }) {
@@ -918,9 +926,11 @@ export struct StageStepGroup {
                   .accessibilityText($r('app.string.stage_hide_earlier_steps'))
                   .accessibilityStateDescription($r('app.string.a11y_state_expanded'))
                   .onClick((): void => {
-                    this.onHideEarlier();
-                    this.store.triggerHapticPreset('selection');
-                  })
+                    guardClickAgainstDrawerSwipe((): void => {
+                      this.onHideEarlier();
+                      this.store.triggerHapticPreset('selection');
+                    });
+                  }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
                 }
 
                 ForEach(

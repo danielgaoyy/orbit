@@ -94,10 +94,12 @@ it("renders no empty wrapper, hides stale settled plans on fresh mount, and rend
     // Already-settled historical plan on fresh mount stays hidden so old tasks never haunt the composer.
     const settled = [step("a", "skipped")];
     assert.equal(render(settled, false, false, "historical-settled"), "");
-    // While still running in the foreground, a completed plan remains visible until the turn ends.
+    // While still running in the foreground, a newly completed plan collapses immediately to a
+    // single-line completed pill and exposes its manual dismiss button without hiding on a timer.
     const liveSettled = render(settled, false, true, "live-settled");
+    assert.match(liveSettled, /<button\b[^>]*aria-expanded="false"/);
     assert.match(liveSettled, /aria-valuenow="1"/);
-    assert.doesNotMatch(liveSettled, /aria-label="Dismiss finished plan"/);
+    assert.match(liveSettled, /aria-label="Dismiss finished plan"/);
 
     // Incomplete plan from an earlier turn stays visible without a false "(paused)" tag
     // while a continuation turn is actively running, and shows "(paused)" when stopped.
@@ -242,30 +244,43 @@ it("finds the plan's source turn across new prompts, history gaps and incrementa
   assert.equal(update([step("a", "in_progress", 12)], true, collapsed, source).open, false);
 });
 
-it("marks live completion for auto-dismiss once foreground stops, hides immediately on next turn, and hides stale settled plans on fresh mount", () => {
+it("collapses immediately upon settling (even during foreground), stays visible across idle without timers, and retires on next turn", () => {
   // Fresh mount on an already-completed historical plan starts hidden immediately.
   const staleMount = update([step("a", "completed", 5)], false, null, 1, 1);
   assert.equal(staleMount.dismissed, true);
 
-  // Live transition: active -> completed while running -> idle marks settledLive for timed auto-dismiss.
+  // Live transition: active -> completed/skipped while still streaming foreground summary
+  // collapses immediately to a single line and stays visible (never auto-dismisses on a timer).
   const active = update([step("a", "in_progress"), step("b", "pending")], true, null, 1, 1);
   const done = [step("a", "completed", 5), step("b", "skipped", 5)];
-  assert.equal(describePlan(done, true, 1)?.canDismiss, false);
+  assert.equal(describePlan(done, true, 1)?.canDismiss, true);
   const stillRunning = update(done, true, active, 1, 1);
-  assert.equal(stillRunning.open, true);
-  assert.equal(stillRunning.settledLive, false);
+  assert.equal(stillRunning.open, false);
+  assert.equal(stillRunning.autoCollapsed, true);
+  assert.equal(stillRunning.dismissed, false);
+
+  // Settling into idle preserves the quiet single-line completed pill.
   const idle = update(done, false, stillRunning, 1, 1);
   assert.equal(idle.open, false);
+  assert.equal(idle.autoCollapsed, true);
   assert.equal(idle.dismissed, false);
-  assert.equal(idle.settledLive, true);
   assert.equal(describePlan(done, false, 1)?.canDismiss, true);
 
-  // Manual inspect keeps it open and stops live auto-dismiss.
-  const reopened = { ...idle, open: true, settledLive: false };
+  // Manual expand -> collapse keeps it visible (collapsing never deletes the shelf).
+  const reopened = { ...idle, open: true };
   assert.strictEqual(update(done, false, reopened, 1, 1), reopened);
+  const recollapsed = { ...reopened, open: false };
+  assert.strictEqual(update(done, false, recollapsed, 1, 1), recollapsed);
+  assert.equal(recollapsed.dismissed, false);
+
+  // Reopening an existing step after settling re-expands cleanly.
+  const reopenedStep = [step("a", "completed", 5), step("b", "in_progress", 6)];
+  const reExpanded = update(reopenedStep, true, recollapsed, 1, 1);
+  assert.equal(reExpanded.open, true);
+  assert.equal(reExpanded.autoCollapsed, false);
 
   // Starting a brand-new turn (anchor_seq 10) retires the completed plan immediately.
-  const nextTurn = update(done, true, idle, 1, 10);
+  const nextTurn = update(done, true, recollapsed, 1, 10);
   assert.equal(nextTurn.dismissed, true);
 });
 
@@ -273,7 +288,7 @@ it("reappears cleanly when a new todo list arrives after dismissal or completion
   const active = update([step("a", "in_progress", 2)], true, null, 1, 1);
   const done = [step("a", "completed", 5)];
   const settled = update(done, false, active, 1, 1);
-  const dismissed = { ...settled, dismissed: true, settledLive: false };
+  const dismissed = { ...settled, dismissed: true };
 
   // Replaying identical settled plan stays hidden.
   assert.equal(update(done, false, dismissed, 1, 1).dismissed, true);
@@ -309,24 +324,28 @@ it("reappears cleanly when a new todo list arrives after dismissal or completion
 });
 
 it("never flickers or resurrects a settled plan across optimistic send (anchor_seq 0) and HostChanged/TimelineChanged ordering", () => {
-  // 1. Plan completes live in Turn 1 (anchor_seq = 10), then auto-dismisses.
+  // 1. Plan completes live in Turn 1 (anchor_seq = 10) while still streaming -> collapses immediately
+  //    to a dismissible single line and stays visible when foreground becomes idle.
   const active = update([step("a", "in_progress", 20)], true, null, 10, 10);
   const done = [step("a", "completed", 50)];
-  const settled = update(done, false, active, 10, 10);
+  const settledWhileStreaming = update(done, true, active, 10, 10);
+  assert.equal(settledWhileStreaming.open, false);
+  assert.equal(settledWhileStreaming.autoCollapsed, true);
+  assert.equal(settledWhileStreaming.dismissed, false);
+  const settled = update(done, false, settledWhileStreaming, 10, 10);
   assert.equal(settled.open, false);
-  assert.equal(settled.settledLive, true);
   assert.equal(settled.dismissed, false);
 
-  // Brief foreground status blip (false -> true -> false) must NOT strand settledLive = false.
+  // Brief foreground status blip (false -> true -> false) keeps the collapsed completed pill stable.
   const blipRunning = update(done, true, settled, 10, 10);
   assert.equal(blipRunning.open, false);
   assert.equal(blipRunning.dismissed, false);
   const blipIdle = update(done, false, blipRunning, 10, 10);
-  assert.equal(blipIdle.settledLive, true);
+  assert.equal(blipIdle.open, false);
   assert.equal(blipIdle.dismissed, false);
 
-  // Auto-dismissed after dwell.
-  const dismissed = { ...blipIdle, dismissed: true, settledLive: false };
+  // User manually clicks dismiss (×).
+  const dismissed = { ...blipIdle, dismissed: true };
 
   // 2a. User sends next message: HostChanged flips running=true BEFORE TimelineChanged adds Turn 2.
   const afterHostChanged = update(done, true, dismissed, 10, 10);
@@ -346,7 +365,7 @@ it("never flickers or resurrects a settled plan across optimistic send (anchor_s
   const afterAckTurn = update(done, true, afterOptimisticTurn, 10, 55);
   assert.equal(afterAckTurn.dismissed, true);
 
-  // 3. Even if the user sends a follow-up BEFORE the 2.8s dwell finishes, optimistic Turn 2
+  // 3. Even if the user sends a follow-up while the completed pill is still visible, optimistic Turn 2
   //    retires the completed plan immediately on anchor_seq = 0 (no hide -> show -> hide flicker).
   const retiredOnOptimistic = update(done, true, settled, 10, 0);
   assert.equal(retiredOnOptimistic.dismissed, true);
@@ -467,28 +486,24 @@ it("resolves all four plan activity modes and only marks paused when genuinely s
   assert.equal(stoppedPlan?.headline?.state, "paused");
   assert.equal(stoppedPlan?.canDismiss, true);
 
-  // 5. Once ALL steps are settled (completed/skipped), an armed timer or background wait
-  //    (background_active) or awaiting_decision must allow dismissal & normal auto-dismiss.
+  // 5. Once ALL steps are settled (completed/skipped), finished plans allow immediate dismissal
+  //    even while foreground streaming finishes, and have no timer auto-dismiss.
   const settledSteps = [step("a", "completed", 2), step("b", "completed", 2), step("c", "skipped", 2)];
   const settledDuringTimer = describePlan(settledSteps, "background_active", 1);
   assert.equal(settledDuringTimer?.allSettled, true);
   assert.equal(settledDuringTimer?.canDismiss, true);
-  assert.equal(settledDuringTimer?.shouldAutoDismiss, true);
 
   const settledDuringDecision = describePlan(settledSteps, "awaiting_decision", 1);
   assert.equal(settledDuringDecision?.canDismiss, true);
-  assert.equal(settledDuringDecision?.shouldAutoDismiss, true);
 
-  // Foreground streaming still holds a just-settled plan until the foreground turn ends.
+  // Foreground streaming also collapses immediately and exposes manual dismiss without waiting for idle.
   const settledDuringForeground = describePlan(settledSteps, "foreground", 1);
-  assert.equal(settledDuringForeground?.canDismiss, false);
-  assert.equal(settledDuringForeground?.shouldAutoDismiss, false);
+  assert.equal(settledDuringForeground?.canDismiss, true);
 
-  // Live transition: active -> all completed + foreground ends with armed timer remaining
-  // collapses cleanly and arms settledLive auto-dismiss.
+  // Live transition: active -> all completed collapses immediately to collapsed single-line pill.
   const liveActive = reconcilePlanShelf(null, describePlan(steps, "foreground", 1), 1);
   const liveSettledTimer = reconcilePlanShelf(liveActive, settledDuringTimer, 1);
   assert.equal(liveSettledTimer?.open, false);
-  assert.equal(liveSettledTimer?.settledLive, true);
+  assert.equal(liveSettledTimer?.autoCollapsed, true);
   assert.equal(liveSettledTimer?.dismissed, false);
 });

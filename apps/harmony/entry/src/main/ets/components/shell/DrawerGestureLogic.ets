@@ -26,6 +26,8 @@ export const ORBIT_COMPACT_DRAWER_OPEN_PAN_TAG: string = 'orbit_compact_drawer_o
 export const ORBIT_COMPACT_DRAWER_CLOSE_PAN_TAG: string = 'orbit_compact_drawer_close_pan';
 export const ORBIT_HSCROLL_BEGIN_EPSILON_VP: number = 0.5;
 export const ORBIT_HSCROLL_DELTA_EPSILON_VP: number = 0.25;
+export const ORBIT_CLICK_DISTANCE_THRESHOLD_VP: number = 10;
+export const ORBIT_DRAWER_SWIPE_CLICK_SUPPRESS_MS: number = 260;
 
 export type OrbitDrawerSwipeKind = 'open_right' | 'close_left';
 
@@ -216,17 +218,35 @@ export class OrbitDrawerHorizontalScrollArbiter {
   private activeTouchBlocksOpen: boolean = false;
   private activeTouchScrolledHorizontally: boolean = false;
   private drawerSwipeActive: boolean = false;
+  private suppressClickUntilMs: number = 0;
   private readonly activeHScrollFingerIds: Set<number> = new Set<number>();
   private readonly blockingFingerIds: Set<number> = new Set<number>();
   private hasUntrackedHScrollTouch: boolean = false;
   private hasUntrackedBlockingTouch: boolean = false;
 
-  public setDrawerSwipeActive(active: boolean): void {
+  public setDrawerSwipeActive(active: boolean, nowMs: number = Date.now()): void {
+    const wasActive: boolean = this.drawerSwipeActive;
     this.drawerSwipeActive = active;
+    if (active) {
+      this.suppressClickUntilMs = 0;
+    } else if (wasActive) {
+      this.suppressClickUntilMs = nowMs + ORBIT_DRAWER_SWIPE_CLICK_SUPPRESS_MS;
+    }
   }
 
   public isDrawerSwipeActive(): boolean {
     return this.drawerSwipeActive;
+  }
+
+  public shouldSuppressDrawerSwipeClick(nowMs: number = Date.now()): boolean {
+    if (this.drawerSwipeActive) {
+      return true;
+    }
+    if (this.suppressClickUntilMs > nowMs) {
+      return true;
+    }
+    this.suppressClickUntilMs = 0;
+    return false;
   }
 
   public onHorizontalScrollTouchDown(
@@ -371,6 +391,7 @@ export class OrbitDrawerHorizontalScrollArbiter {
   public reset(): void {
     this.onHostTouchEnd();
     this.drawerSwipeActive = false;
+    this.suppressClickUntilMs = 0;
   }
 
   public notifySheetDismissed(): void {
@@ -399,6 +420,17 @@ export function resetOrbitDrawerHorizontalScrollArbiter(): void {
 
 export function notifyOrbitDrawerSheetDismissed(): void {
   orbitDrawerHorizontalScrollArbiter.notifySheetDismissed();
+}
+
+export function shouldSuppressDrawerSwipeClick(nowMs: number = Date.now()): boolean {
+  return orbitDrawerHorizontalScrollArbiter.shouldSuppressDrawerSwipeClick(nowMs);
+}
+
+export function guardClickAgainstDrawerSwipe(action: () => void): void {
+  if (shouldSuppressDrawerSwipeClick()) {
+    return;
+  }
+  action();
 }
 
 function countActiveTouchPoints(touches: TouchObject[]): number {

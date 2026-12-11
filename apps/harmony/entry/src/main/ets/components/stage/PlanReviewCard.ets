@@ -22,6 +22,11 @@ import {
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import { OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe,
+  shouldSuppressDrawerSwipeClick
+} from '../shell/DrawerGestureLogic';
 import { RichMarkdownView } from './RichMarkdownView';
 
 const PLAN_NARROW_ACTION_THRESHOLD_VP: number = 460;
@@ -327,8 +332,10 @@ export struct PlanReviewCard {
     .opacity(this.isResolving ? 0.65 : 1)
     .enabled(!this.isResolving)
     .onClick((): void => {
-      this.submitActiveResolution('approve_and_build', null);
-    })
+      guardClickAgainstDrawerSwipe((): void => {
+        this.submitActiveResolution('approve_and_build', null);
+      });
+    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 
   @Builder
@@ -358,8 +365,10 @@ export struct PlanReviewCard {
     .opacity(this.isResolving ? 0.65 : 1)
     .enabled(!this.isResolving)
     .onClick((): void => {
-      this.requestPlanChanges();
-    })
+      guardClickAgainstDrawerSwipe((): void => {
+        this.requestPlanChanges();
+      });
+    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 
   @Builder
@@ -388,8 +397,10 @@ export struct PlanReviewCard {
     .opacity(this.isResolving ? 0.65 : 1)
     .enabled(!this.isResolving)
     .onClick((): void => {
-      this.requestDismissPlan();
-    })
+      guardClickAgainstDrawerSwipe((): void => {
+        this.requestDismissPlan();
+      });
+    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 
   @Builder
@@ -468,7 +479,7 @@ export struct PlanReviewCard {
           .enabled(!this.isResolving)
           .accessibilitySelected(this.isEditingPlan)
           .onClick((): void => {
-            if (this.isResolving) {
+            if (this.isResolving || shouldSuppressDrawerSwipeClick()) {
               return;
             }
             this.store.triggerHapticPreset('selection');
@@ -486,7 +497,7 @@ export struct PlanReviewCard {
                 this.isEditingPlan = !this.isEditingPlan;
               }
             );
-          })
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)

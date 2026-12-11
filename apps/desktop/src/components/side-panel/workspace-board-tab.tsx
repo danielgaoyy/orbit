@@ -46,7 +46,7 @@ import {
   getActiveWorkspaceConflicts,
   normalizeConflictFilePath,
 } from "@/lib/workspace-navigation";
-import { MarkdownBlocksView } from "@/components/markdown-blocks";
+import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
 import { createScopeLruCache } from "@/components/side-panel/side-panel-primitives";
 import { AgentListItem } from "@/components/ui/agent-list-item";
 import { Button } from "@/components/ui/button";
@@ -1185,7 +1185,9 @@ export const WorkspaceBoardTab = memo(function WorkspaceBoardTab({
                     </div>
                     <div className="text-[12.5px] leading-relaxed">
                       {blocks.length > 0 ? (
-                        <MarkdownBlocksView blocks={blocks} compact />
+                        <MarkdownLinkProvider hostId={hostId} cwd={rootCwd || undefined}>
+                          <MarkdownBlocksView blocks={blocks} compact />
+                        </MarkdownLinkProvider>
                       ) : (
                         <div className="text-foreground/85 whitespace-pre-wrap text-[12.5px] leading-relaxed">
                           {stripRawMarkdownNoise(sec.markdown)}

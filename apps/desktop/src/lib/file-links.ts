@@ -541,3 +541,92 @@ export function prefetchOrbitLink(
     intent: opts?.intent,
   });
 }
+
+export interface CrossHostRootEntry {
+  hostId: string;
+  roots: readonly string[];
+}
+
+export interface CrossHostFileTarget {
+  hostId: string;
+  cwd: string;
+  path: string;
+}
+
+function normalizeAbsoluteHostPath(raw: string): {
+  cleanPath: string;
+  matchKey: string;
+} | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("~")) return null;
+  const slash = trimmed.replace(/\\/g, "/");
+  const isWinDrive = /^[a-zA-Z]:[\\/]/.test(slash);
+  const isUnc = slash.startsWith("//") && slash.length > 2;
+  const isPosix = slash.startsWith("/") && !isUnc;
+  if (!isWinDrive && !isUnc && !isPosix) return null;
+
+  const segments = slash.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  if (segments.some((seg) => seg === "..")) return null;
+  // Require at least 2 segments (e.g. /Users/alice or C:/repo) so bare /Users, /home, or C:/ never over-matches.
+  if (segments.length < 2) return null;
+
+  const cleanPath = isWinDrive
+    ? segments.join("/")
+    : isUnc
+      ? `//${segments.join("/")}`
+      : `/${segments.join("/")}`;
+
+  return {
+    cleanPath,
+    matchKey: isWinDrive || isUnc ? cleanPath.toLowerCase() : cleanPath,
+  };
+}
+
+/**
+ * Resolves an absolute path against known workspaces/projects/agents across all hosts
+ * when a markdown link omits or mismatches the owning host. Returns a target only when
+ * strictly one distinct host matches so ambiguous paths (e.g. `/tmp/foo.txt`) never misroute.
+ */
+export function resolveUniqueCrossHostFileTarget(
+  rawPath: string,
+  hostEntries: readonly CrossHostRootEntry[],
+  excludeHostId?: string | null,
+): CrossHostFileTarget | null {
+  const target = normalizeAbsoluteHostPath(rawPath);
+  if (!target) return null;
+
+  const matchesByHost = new Map<string, { rawRoot: string; matchKeyLen: number }>();
+
+  for (const entry of hostEntries) {
+    if (!entry.hostId || (excludeHostId && entry.hostId === excludeHostId)) {
+      continue;
+    }
+    for (const candidateRoot of entry.roots) {
+      const root = normalizeAbsoluteHostPath(candidateRoot);
+      if (!root) continue;
+      if (
+        target.matchKey !== root.matchKey &&
+        !target.matchKey.startsWith(`${root.matchKey}/`)
+      ) {
+        continue;
+      }
+      const prev = matchesByHost.get(entry.hostId);
+      if (!prev || root.matchKey.length > prev.matchKeyLen) {
+        matchesByHost.set(entry.hostId, {
+          rawRoot: root.cleanPath,
+          matchKeyLen: root.matchKey.length,
+        });
+      }
+    }
+  }
+
+  if (matchesByHost.size !== 1) {
+    return null;
+  }
+  const [matched] = matchesByHost.entries();
+  return {
+    hostId: matched[0],
+    cwd: matched[1].rawRoot,
+    path: target.cleanPath,
+  };
+}

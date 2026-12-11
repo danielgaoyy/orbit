@@ -18,7 +18,7 @@ import {
 import { useI18n } from "@/lib/i18n";
 import type { ResolvedSubagentItem } from "@/lib/subagents";
 import type { SubagentCharacterSpec } from "@/lib/subagent-avatar";
-import { MarkdownBlocksView } from "@/components/markdown-blocks";
+import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   isDirectAgentPromptBubble,
@@ -250,6 +250,23 @@ export const AgentMessageCard = memo(function AgentMessageCard({
   }, [sessionSubagents, senderId, senderHostId, effectiveSourceTitle]);
   const senderLabel = effectiveSourceTitle || sender?.title || senderId || t("approval.subagent");
   const targetHost = perm?.child_host_id || sender?.childHostId || item.display_source_host_id || item.source_host_id || hostId;
+  const targetAgentId = perm?.child_agent_id || (sender ? sender.childAgentId : senderId ?? null);
+  const effectiveLinkCwd = useOrbitSelector((s) => {
+    if (targetHost && targetAgentId) {
+      const childCwd = s.hostDetails[targetHost]?.agents.find(
+        (a) => a.agent_id === targetAgentId,
+      )?.cwd;
+      if (childCwd) return childCwd;
+    }
+    if (targetHost === hostId) {
+      if (agentId) {
+        const selfCwd = s.hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId)?.cwd;
+        if (selfCwd) return selfCwd;
+      }
+      return s.selectedWorkspaceCwd || "~";
+    }
+    return "~";
+  });
   const isStillPending = useOrbitSelector((s) => {
     if (!perm) return false;
     const pending = s.hostDetails[targetHost]?.pending_permissions;
@@ -275,7 +292,9 @@ export const AgentMessageCard = memo(function AgentMessageCard({
   const precomputedBlocks =
     body && item.blocks.length > 0 && body === item.text.trim() ? item.blocks : null;
   const detail = body ? (
-    <LazyMarkdownMessageBody text={body} precomputedBlocks={precomputedBlocks} />
+    <MarkdownLinkProvider hostId={targetHost} cwd={effectiveLinkCwd}>
+      <LazyMarkdownMessageBody text={body} precomputedBlocks={precomputedBlocks} />
+    </MarkdownLinkProvider>
   ) : undefined;
 
   if (isTimelineAgentMessageHidden(item) || isDirectAgentPromptBubble(item)) {

@@ -19,6 +19,8 @@ import {
 } from '../../theme/OrbitTokens';
 import { OrbitCopyIconButton, OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe,
   handleOrbitHorizontalDidScroll,
   handleOrbitHorizontalScrollTouch,
   handleOrbitHorizontalWillScroll
@@ -1067,8 +1069,10 @@ export struct StageToolRow {
             : undefined
         )
         .onClick((): void => {
-          this.handleRowTap();
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            this.handleRowTap();
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       } else {
         Row({ space: OrbitTokens.SPACE_SM }) {
           this.renderDescriptorRowContent()
@@ -1102,8 +1106,10 @@ export struct StageToolRow {
             : $r('app.string.a11y_state_collapsed')
         )
         .onClick((): void => {
-          this.handleRowTap();
-        })
+          guardClickAgainstDrawerSwipe((): void => {
+            this.handleRowTap();
+          });
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       } else {
         Row({ space: OrbitTokens.SPACE_SM }) {
           this.renderFallbackRowContent()
@@ -1139,8 +1145,10 @@ export struct StageToolRow {
       .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       .responseRegion(CAPSULE_PILL_HIT_REGIONS)
       .onClick((): void => {
-        this.openSubagentTarget();
-      })
+        guardClickAgainstDrawerSwipe((): void => {
+          this.openSubagentTarget();
+        });
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 
   @Builder
@@ -1179,9 +1187,11 @@ export struct StageToolRow {
           .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
           .responseRegion(CAPSULE_PILL_HIT_REGIONS)
           .onClick((): void => {
-            this.showFullSnippet = !this.showFullSnippet;
-            this.store.triggerHapticPreset('selection');
-          })
+            guardClickAgainstDrawerSwipe((): void => {
+              this.showFullSnippet = !this.showFullSnippet;
+              this.store.triggerHapticPreset('selection');
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
       .width('100%')
       .padding({
@@ -1319,11 +1329,13 @@ export struct StageToolRow {
               .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
               .responseRegion(CAPSULE_PILL_HIT_REGIONS)
               .onClick((): void => {
-                const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
-                if (openPath !== null) {
-                  this.openFileTarget(openPath);
-                }
-              })
+                guardClickAgainstDrawerSwipe((): void => {
+                  const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
+                  if (openPath !== null) {
+                    this.openFileTarget(openPath);
+                  }
+                });
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           }
           if (this.isSubagentStep) {
             this.renderOpenSubagentButton()
@@ -1352,8 +1364,10 @@ export struct StageToolRow {
             })
             .responseRegion(CAPSULE_PILL_HIT_REGIONS)
             .onClick((): void => {
-              this.openDiffTarget();
-            })
+              guardClickAgainstDrawerSwipe((): void => {
+                this.openDiffTarget();
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
         .width('100%')
         .padding({
@@ -1399,11 +1413,13 @@ export struct StageToolRow {
                 .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
                 .responseRegion(CAPSULE_PILL_HIT_REGIONS)
                 .onClick((): void => {
-                  const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
-                  if (openPath !== null) {
-                    this.openFileTarget(openPath);
-                  }
-                })
+                  guardClickAgainstDrawerSwipe((): void => {
+                    const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
+                    if (openPath !== null) {
+                      this.openFileTarget(openPath);
+                    }
+                  });
+                }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
             }
             if (this.isSubagentStep) {
               this.renderOpenSubagentButton()

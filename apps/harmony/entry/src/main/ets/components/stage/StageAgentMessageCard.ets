@@ -1,4 +1,4 @@
-import { RichBlockDto, resolveScopedCwd } from '../../model/OrbitTypes';
+import { RichBlockDto, nonBlankPath, resolveScopedCwd } from '../../model/OrbitTypes';
 import {
   OrbitRichBlockModel,
   OrbitTimelineItemModel,
@@ -13,6 +13,10 @@ import {
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import { OrbitIcon } from '../common/OrbitCommonControls';
+import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe
+} from '../shell/DrawerGestureLogic';
 import { RichMarkdownView } from './RichMarkdownView';
 import {
   resolveAgentVisibility,
@@ -361,6 +365,24 @@ export struct StageAgentMessageCard {
     .alignItems(VerticalAlign.Center)
   }
 
+  private get reportLinkHostId(): string {
+    return this.resolvedSourceHostId.length > 0
+      ? this.resolvedSourceHostId
+      : this.effectiveHostId;
+  }
+
+  private get reportLinkCwd(): string {
+    const linkHost = this.reportLinkHostId;
+    const sid = this.resolvedSourceAgentId;
+    if (linkHost.length > 0 && sid.length > 0) {
+      const card = this.store.findAgentCardOnHost(linkHost, sid);
+      if (card !== null && nonBlankPath(card.cwd).length > 0) {
+        return card.cwd;
+      }
+    }
+    return linkHost === this.effectiveHostId ? this.effectiveCwd : '~';
+  }
+
   @Builder
   private renderBodyContent(): void {
     if (this.effectiveModelBlocks.length > 0 || this.displayBodyText.length > 0) {
@@ -368,8 +390,8 @@ export struct StageAgentMessageCard {
         modelBlocks: this.effectiveModelBlocks,
         fallbackText: this.displayBodyText,
         turnIndex: this.turnIndex,
-        hostId: this.effectiveHostId,
-        cwd: this.effectiveCwd
+        hostId: this.reportLinkHostId,
+        cwd: this.reportLinkCwd
       })
     }
   }
@@ -413,8 +435,10 @@ export struct StageAgentMessageCard {
           .accessibilityText($r('app.string.stage_from_source', this.sourceLabelText))
           .accessibilityDescription($r('app.string.action_open'))
           .onClick((): void => {
-            this.navigateToSourceAgent();
-          })
+            guardClickAgainstDrawerSwipe((): void => {
+              this.navigateToSourceAgent();
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
           Column() {
             this.renderBodyContent()

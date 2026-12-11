@@ -2563,14 +2563,120 @@ fn resolve_local_git_common_dir(start: &Path, stop_root: Option<&Path>) -> Optio
     }
 }
 
+fn is_sensitive_local_secret_filename(lower_name: &str) -> bool {
+    if matches!(
+        lower_name,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | "host-keypair.json"
+            | "mcp-token"
+            | "pairing-secret"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "credentials.json"
+            | ".envrc"
+    ) {
+        return true;
+    }
+    if lower_name == ".env" || lower_name.starts_with(".env.") {
+        let is_template = matches!(
+            lower_name,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        );
+        if !is_template {
+            return true;
+        }
+    }
+    lower_name.ends_with(".pem")
+        || lower_name.ends_with(".key")
+        || lower_name.ends_with(".p12")
+        || lower_name.ends_with(".pfx")
+        || lower_name.ends_with(".p8")
+        || lower_name.ends_with(".jks")
+}
+
+pub(crate) fn is_sensitive_local_read_only_path(canonical: &Path) -> bool {
+    let norm = canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if norm == "/etc/shadow" || norm == "/etc/sudoers" {
+        return true;
+    }
+    let home = resolve_user_home();
+    if let Some(ref h) = home {
+        let canon_home = fs::canonicalize(h).unwrap_or_else(|_| h.clone());
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".config/gh",
+            ".config/gcloud",
+            ".config/op",
+            ".azure",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            ".docker/config.json",
+        ] {
+            let blocked = canon_home.join(rel);
+            if canonical == blocked || canonical.starts_with(&blocked) {
+                return true;
+            }
+        }
+    }
+    if let Some(oh) = resolve_orbit_home_dir() {
+        let canon_oh = fs::canonicalize(&oh).unwrap_or(oh);
+        if canonical == canon_oh || canonical.starts_with(&canon_oh) {
+            let wt = canon_oh.join("worktrees");
+            let att = canon_oh.join("attachments");
+            let in_safe_orbit_subdir = canonical.starts_with(&wt) || canonical.starts_with(&att);
+            if !in_safe_orbit_subdir {
+                return true;
+            }
+        }
+    }
+    if let Some(name) = canonical.file_name().and_then(|s| s.to_str()) {
+        let lower_name = name.to_ascii_lowercase();
+        if is_sensitive_local_secret_filename(&lower_name) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_same_repo_local_worktree_file(
     canonical_cwd: &Path,
     canonical_target: &Path,
     worktree_roots: &ManagedLocalWorktreeRoots,
 ) -> bool {
+    if is_sensitive_local_read_only_path(canonical_target) {
+        return false;
+    }
     let Some(cwd_common) = resolve_local_git_common_dir(canonical_cwd, None) else {
         return false;
     };
+    if canonical_target.starts_with(&cwd_common)
+        || canonical_target.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(seg)
+                    if seg.to_string_lossy().eq_ignore_ascii_case(".git")
+            )
+        })
+    {
+        return false;
+    }
     for wt_root in worktree_roots.all_roots() {
         let Ok(canon_wt_root) = fs::canonicalize(wt_root) else {
             continue;
@@ -2584,6 +2690,17 @@ fn is_same_repo_local_worktree_file(
         {
             return true;
         }
+    }
+    // Bidirectional: allow worktree sessions to read files in the same repo's primary checkout
+    // or another linked worktree sharing the exact same canonical `.git` common dir.
+    let is_primary_checkout_target = cwd_common
+        .parent()
+        .is_some_and(|primary_root| canonical_target.starts_with(primary_root));
+    if (is_primary_checkout_target || canonical_cwd != canonical_target)
+        && let Some(target_common) = resolve_local_git_common_dir(canonical_target, None)
+        && target_common == cwd_common
+    {
+        return true;
     }
     false
 }
@@ -2691,26 +2808,107 @@ fn open_validated_local_regular_file(
     Ok((file, fmeta))
 }
 
+fn resolve_local_registered_root_file_if_allowed(
+    trimmed: &str,
+    allow_agent_log_roots: bool,
+    extra_allowed_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    use std::path::Component;
+
+    if !allow_agent_log_roots || extra_allowed_roots.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        resolve_user_home()?.join(rest)
+    } else {
+        let p = Path::new(trimmed);
+        if !p.is_absolute() {
+            return None;
+        }
+        p.to_path_buf()
+    };
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let canonical = fs::canonicalize(&candidate).ok()?;
+    if is_sensitive_local_read_only_path(&canonical) {
+        return None;
+    }
+    let canon_home = resolve_user_home().and_then(|h| fs::canonicalize(h).ok());
+    let canon_orbit_home = resolve_orbit_home_dir().and_then(|oh| fs::canonicalize(oh).ok());
+    for root in extra_allowed_roots {
+        let Ok(canon_root) = fs::canonicalize(root) else {
+            continue;
+        };
+        if canon_root.parent().is_none()
+            || canon_home.as_ref().is_some_and(|ch| canon_root == *ch)
+            || canon_orbit_home
+                .as_ref()
+                .is_some_and(|oh| canon_root == *oh)
+        {
+            continue;
+        }
+        if canonical.starts_with(&canon_root) && !is_local_path_inside_git(&canon_root, &canonical)
+        {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
 fn resolve_allowed_local_file_path(
     cwd: Option<&str>,
     raw_path: &str,
     allow_agent_log_roots: bool,
 ) -> Result<PathBuf, String> {
+    resolve_allowed_local_file_path_with_extra_roots(cwd, raw_path, allow_agent_log_roots, &[])
+}
+
+fn resolve_allowed_local_file_path_with_extra_roots(
+    cwd: Option<&str>,
+    raw_path: &str,
+    allow_agent_log_roots: bool,
+    extra_allowed_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
     let home = resolve_user_home();
     let worktree_roots = ManagedLocalWorktreeRoots::from_env(home.as_deref());
-    resolve_allowed_local_file_path_with_roots(
+    resolve_allowed_local_file_path_with_roots_and_extra(
         cwd,
         raw_path,
         allow_agent_log_roots,
         &worktree_roots,
+        extra_allowed_roots,
     )
 }
 
+#[allow(dead_code)]
 fn resolve_allowed_local_file_path_with_roots(
     cwd: Option<&str>,
     raw_path: &str,
     allow_agent_log_roots: bool,
     worktree_roots: &ManagedLocalWorktreeRoots,
+) -> Result<PathBuf, String> {
+    resolve_allowed_local_file_path_with_roots_and_extra(
+        cwd,
+        raw_path,
+        allow_agent_log_roots,
+        worktree_roots,
+        &[],
+    )
+}
+
+fn resolve_allowed_local_file_path_with_roots_and_extra(
+    cwd: Option<&str>,
+    raw_path: &str,
+    allow_agent_log_roots: bool,
+    worktree_roots: &ManagedLocalWorktreeRoots,
+    extra_allowed_roots: &[PathBuf],
 ) -> Result<PathBuf, String> {
     use std::path::Component;
 
@@ -2762,6 +2960,13 @@ fn resolve_allowed_local_file_path_with_roots(
     }
 
     let Some(raw_cwd) = cwd else {
+        if let Some(reg_path) = resolve_local_registered_root_file_if_allowed(
+            trimmed,
+            allow_agent_log_roots,
+            extra_allowed_roots,
+        ) {
+            return Ok(reg_path);
+        }
         return Err(format!(
             "Access denied: `{trimmed}` is outside the allowed attachments directory"
         ));
@@ -2779,13 +2984,27 @@ fn resolve_allowed_local_file_path_with_roots(
     } else {
         PathBuf::from(raw_cwd.trim())
     };
-    let canonical_cwd = fs::canonicalize(&resolved_cwd)
-        .map_err(|e| format!("Workspace directory unavailable: {e}"))?;
+    let canonical_cwd = match fs::canonicalize(&resolved_cwd) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(reg_path) = resolve_local_registered_root_file_if_allowed(
+                trimmed,
+                allow_agent_log_roots,
+                extra_allowed_roots,
+            ) {
+                return Ok(reg_path);
+            }
+            return Err(format!("Workspace directory unavailable: {e}"));
+        }
+    };
     if !allow_agent_log_roots && canonical_cwd.parent().is_none() {
         return Err("Refusing to open external files from filesystem root".into());
     }
 
-    let candidate = if let Some(rest) = trimmed.strip_prefix("~/") {
+    let candidate = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
         resolve_user_home()
             .map(|h| h.join(rest))
             .ok_or_else(|| "Cannot resolve home directory".to_string())?
@@ -2820,7 +3039,13 @@ fn resolve_allowed_local_file_path_with_roots(
     let allowed = canon.starts_with(&canonical_cwd)
         || is_in_managed_root(&canon)
         || (allow_agent_log_roots
-            && is_same_repo_local_worktree_file(&canonical_cwd, &canon, worktree_roots));
+            && is_same_repo_local_worktree_file(&canonical_cwd, &canon, worktree_roots))
+        || resolve_local_registered_root_file_if_allowed(
+            trimmed,
+            allow_agent_log_roots,
+            extra_allowed_roots,
+        )
+        .is_some_and(|reg| reg == canon);
     if !allowed {
         return Err(format!(
             "Access denied: `{trimmed}` is outside the workspace directory"
@@ -2954,6 +3179,29 @@ pub fn read_local_workspace_file_chunk_with_writable(
     expected_etag: Option<&str>,
     allow_writable: bool,
 ) -> Result<LocalFileReadPayload, String> {
+    read_local_workspace_file_chunk_with_roots(
+        cwd,
+        raw_path,
+        offset_bytes,
+        max_bytes,
+        expected_etag,
+        allow_writable,
+        &[],
+    )
+}
+
+/// Local filesystem reader supporting bounded chunked text continuation (`offset_bytes`),
+/// full-file SHA-256 `expected_etag` verification, and read-only reads into registered local
+/// project roots (`extra_allowed_roots`) for absolute or `~/` file paths.
+pub fn read_local_workspace_file_chunk_with_roots(
+    cwd: &str,
+    raw_path: &str,
+    offset_bytes: Option<u64>,
+    max_bytes: Option<u64>,
+    expected_etag: Option<&str>,
+    allow_writable: bool,
+    extra_allowed_roots: &[PathBuf],
+) -> Result<LocalFileReadPayload, String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
     use std::io::{Read, Seek, SeekFrom};
 
@@ -2964,7 +3212,12 @@ pub fn read_local_workspace_file_chunk_with_writable(
     const LOCAL_MEDIA_MAX_READ_BYTES: u64 = 25 * 1024 * 1024;
 
     let trimmed = raw_path.trim();
-    let canonical = resolve_allowed_local_file_path(Some(cwd), trimmed, true)?;
+    let canonical = resolve_allowed_local_file_path_with_extra_roots(
+        Some(cwd),
+        trimmed,
+        true,
+        extra_allowed_roots,
+    )?;
     let (mut file, meta) = open_validated_local_regular_file(&canonical, trimmed)?;
 
     let size_bytes = meta.len();
@@ -3878,5 +4131,137 @@ mod tests {
 
         let with_port = build_ssh_remote_upgrade_script("danielgaoyy/orbit", Some(6870));
         assert!(with_port.contains("orbit daemon up --port 6870 >/dev/null;"));
+    }
+
+    #[test]
+    fn local_bidirectional_worktree_and_extra_roots_enforce_readonly_and_block_secrets() {
+        let root =
+            std::env::temp_dir().join(format!("orbit_local_bidir_wt_{}", uuid::Uuid::new_v4()));
+        let repo_a = root.join("repo_a");
+        let wt_a = root.join("wt_a");
+        let repo_b = root.join("repo_b");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(repo_a.join("src")).expect("mkdir repo_a");
+        std::fs::create_dir_all(repo_b.join("src")).expect("mkdir repo_b");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let init_repo = |dir: &std::path::Path| {
+            let run = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .expect("run git");
+                assert!(status.success(), "git {:?} failed", args);
+            };
+            run(&["init", "-b", "main"]);
+            run(&["config", "user.email", "test@orbit.local"]);
+            run(&["config", "user.name", "Orbit Test"]);
+            run(&["add", "."]);
+            run(&["commit", "-m", "init"]);
+        };
+
+        std::fs::write(repo_a.join("README.md"), "# Local Repo A\n").expect("write a");
+        init_repo(&repo_a);
+        std::fs::write(repo_a.join(".env"), "LOCAL_SECRET=1\n").expect("write a env");
+
+        std::fs::write(repo_b.join("notes.md"), "local notes\n").expect("write b");
+        init_repo(&repo_b);
+        std::fs::write(repo_b.join(".env"), "OTHER_SECRET=1\n").expect("write b env");
+        std::fs::write(repo_b.join("credentials.json"), "{}\n").expect("write b creds");
+        std::fs::write(outside.join("secret.txt"), "unregistered\n").expect("write outside");
+
+        let wt_status = std::process::Command::new("git")
+            .args(["worktree", "add", "-b", "feat-local"])
+            .arg(&wt_a)
+            .current_dir(&repo_a)
+            .status()
+            .expect("git worktree add");
+        assert!(wt_status.success(), "git worktree add failed");
+
+        let wt_str = wt_a.to_string_lossy().to_string();
+        let primary_ok = read_local_workspace_file_chunk_with_roots(
+            &wt_str,
+            &repo_a.join("README.md").to_string_lossy(),
+            None,
+            None,
+            None,
+            true,
+            &[],
+        )
+        .expect("local worktree -> primary checkout read must succeed");
+        assert_eq!(primary_ok.content, "# Local Repo A\n");
+        assert!(
+            !primary_ok.writable,
+            "local worktree -> primary read must be read-only"
+        );
+
+        assert!(
+            read_local_workspace_file_chunk_with_roots(
+                &wt_str,
+                &repo_a.join(".env").to_string_lossy(),
+                None,
+                None,
+                None,
+                true,
+                &[],
+            )
+            .is_err(),
+            "local worktree read of primary .env must be denied"
+        );
+        assert!(
+            read_local_workspace_file_chunk_with_roots(
+                &wt_str,
+                &repo_b.join("notes.md").to_string_lossy(),
+                None,
+                None,
+                None,
+                true,
+                &[],
+            )
+            .is_err(),
+            "unrelated local repo must be denied without extra_allowed_roots"
+        );
+
+        let extra_roots = vec![repo_b.clone()];
+        let extra_ok = read_local_workspace_file_chunk_with_roots(
+            &wt_str,
+            &repo_b.join("notes.md").to_string_lossy(),
+            None,
+            None,
+            None,
+            true,
+            &extra_roots,
+        )
+        .expect("extra local root read must succeed");
+        assert_eq!(extra_ok.content, "local notes\n");
+        assert!(
+            !extra_ok.writable,
+            "extra local root read must be read-only"
+        );
+
+        for denied in [
+            repo_b.join(".env"),
+            repo_b.join("credentials.json"),
+            repo_b.join(".git/config"),
+            outside.join("secret.txt"),
+        ] {
+            assert!(
+                read_local_workspace_file_chunk_with_roots(
+                    &wt_str,
+                    &denied.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    true,
+                    &extra_roots,
+                )
+                .is_err(),
+                "sensitive/unregistered local path {} must be denied",
+                denied.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

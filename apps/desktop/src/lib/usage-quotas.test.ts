@@ -236,4 +236,29 @@ describe("quota window parsing, grouping & stacked layout parity", () => {
     assert.match(src, /forecastByKey\.get\(\s*`\$\{q\.provider\}::\$\{q\.account_slot_id \?\? ""\}::\$\{parsed\.rawLabel\}`/);
     assert.match(src, /forecastByKey\.get\(`\$\{q\.provider\}::::\$\{parsed\.rawLabel\}`\)/);
   });
+
+  it("orders Gemini Models before Claude & GPT Models regardless of backend emission order", () => {
+    const rawReversed = [
+      { label: "Claude and GPT models · Weekly Limit Remaining", used_percent: 10, resets_at: null },
+      { label: "Gemini Models · Weekly Limit Remaining", used_percent: 42, resets_at: null },
+    ];
+    const groups = groupQuotaWindows("antigravity", rawReversed);
+    assert.equal(groups.length, 2);
+    assert.equal(groups[0].group, "Gemini Models");
+    assert.equal(groups[1].group, "Claude & GPT Models");
+  });
+
+  it("renders side-by-side 2-column quota groups and non-overflowing spend values in HostUsageSection", () => {
+    const src = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), "../components/settings/host-usage-section.tsx"),
+      "utf8",
+    );
+    assert.match(src, /data-slot=\{windowGroups\.length >= 2 \? "quota-group-grid" : undefined\}/);
+    assert.match(src, /@lg:grid-cols-2/);
+    assert.doesNotMatch(src, /\bw-\[68px\]/);
+    assert.match(src, /data-slot="usage-breakdown-value"/);
+    assert.match(src, /minWidth:\s*`\$\{breakdownValueMinWidthCh\}ch`/);
+    assert.match(src, /data-slot="usage-breakdown-value"[\s\S]{0,160}whitespace-nowrap/);
+    assert.match(src, /minimumFractionDigits:\s*2,\s*maximumFractionDigits:\s*2/);
+  });
 });

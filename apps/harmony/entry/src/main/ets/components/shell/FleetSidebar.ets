@@ -17,6 +17,7 @@ import {
   computeOrbitFleetHealth
 } from '../../model/stores/OrbitFleetStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
+import { ORBIT_CLICK_DISTANCE_THRESHOLD_VP } from './DrawerGestureLogic';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
@@ -586,7 +587,7 @@ struct OrbitSidebarProjectRow {
         }
         dismissHarmonyKeyboard(this.getUIContext());
         this.store.startNewSessionDraft(this.projectGroup.primary_cwd, this.projectGroup.host_id);
-      })
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
     }
     .width('100%')
     .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
@@ -619,7 +620,7 @@ struct OrbitSidebarProjectRow {
           this.store.toggleProjectCollapsed(this.projectGroup.id);
         }
       );
-    })
+    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
     .priorityGesture(
       LongPressGesture({ repeat: false, duration: OrbitTokens.LONG_PRESS_DURATION_MS })
         .onAction((): void => {
@@ -687,7 +688,7 @@ struct OrbitSidebarMoreRow {
             }
           );
         }
-      })
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
     }
     .width('100%')
     .padding({ left: OrbitTokens.SPACE_MD })
@@ -1510,7 +1511,7 @@ export struct FleetSidebar {
         }
         dismissHarmonyKeyboard(this.getUIContext());
         this.store.openAutomationsSheet();
-      })
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
       // 2. Personal Agent row (matches Desktop top global nav order)
       Row({ space: OrbitTokens.SPACE_SM }) {
@@ -1593,7 +1594,7 @@ export struct FleetSidebar {
         }
         dismissHarmonyKeyboard(this.getUIContext());
         this.store.openPersonalAgentHome();
-      })
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
       Divider()
         .strokeWidth(OrbitTokens.HAIRLINE)
@@ -1690,7 +1691,7 @@ export struct FleetSidebar {
             dismissHarmonyKeyboard(this.getUIContext());
             this.store.openHostSettings('pair_host');
           }
-        })
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
     }
     .width('100%')
@@ -1735,7 +1736,7 @@ export struct FleetSidebar {
             if (this.store.sidebarSearchQuery.length > 0) {
               this.store.setSidebarSearchQuery('');
             }
-          })
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       } else if (this.store.sidebarThreadFilter !== 'all') {
         Button($r('app.string.sidebar_showAllConversations'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface))
@@ -1752,7 +1753,7 @@ export struct FleetSidebar {
               return;
             }
             this.store.setSidebarThreadFilter('all');
-          })
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
       }
     }
     .width('100%')
@@ -1856,7 +1857,7 @@ export struct FleetSidebar {
                 }
                 this.store.triggerHapticPreset('action');
                 this.store.discoverAndPairLocalDaemon();
-              })
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
             Button($r('app.string.sidebar_pairRemoteHost'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(
@@ -1870,7 +1871,7 @@ export struct FleetSidebar {
                 }
                 this.store.triggerHapticPreset('selection');
                 this.store.scanQrAndPair(this.getUIContext().getHostContext());
-              })
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           }
           .width('100%')
           .padding(OrbitTokens.SPACE_LG)
@@ -2085,7 +2086,7 @@ export struct FleetSidebar {
           }
           dismissHarmonyKeyboard(this.getUIContext());
           this.store.openHostSettings();
-        })
+        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
         if (this.fleetHealth.showPill) {
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
@@ -2127,7 +2128,7 @@ export struct FleetSidebar {
             }
             dismissHarmonyKeyboard(this.getUIContext());
             this.store.openHostSettings('hosts');
-          })
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         } else if (this.store.hosts.length === 0) {
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
             Row({ space: 6 }) {
@@ -2169,7 +2170,7 @@ export struct FleetSidebar {
             }
             dismissHarmonyKeyboard(this.getUIContext());
             this.store.openHostSettings('pair_host');
-          })
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
 
         if (this.store.hosts.length > 0) {

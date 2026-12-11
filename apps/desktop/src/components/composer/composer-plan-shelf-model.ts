@@ -54,9 +54,6 @@ export type PlanRowState =
   | "skipped"
   | "failed";
 
-/** Brief completion dwell before a finished todo list auto-dismisses cleanly. */
-export const PLAN_AUTO_DISMISS_MS = 2800;
-
 export const traceStatus = {
   pending: "pending",
   waiting: "pending",
@@ -168,11 +165,9 @@ export function describePlan(
     (inProgressCarryIdx >= 0 ? rows[inProgressCarryIdx] : undefined) ??
     rows.find((row) => row.state === "pending");
   const allSettled = done === rows.length;
-  // Once every step is completed/skipped, only active foreground streaming holds the finished
-  // plan open briefly until the turn ends; background timers/subagents or pending approvals
-  // must NOT trap an already-settled todo list above the composer.
-  const blocksDismiss =
-    !isFromPreviousTurn && (allSettled ? mode === "foreground" : mode !== "stopped");
+  // Finished plans are always dismissible and collapse immediately; only unfinished active plans
+  // block dismissal until completed, stopped, or superseded by a later turn.
+  const blocksDismiss = !isFromPreviousTurn && !allSettled && mode !== "stopped";
   return {
     rows,
     skipped,
@@ -181,8 +176,8 @@ export function describePlan(
     headline,
     hasFailure: !!failed,
     isFromPreviousTurn,
+    activityMode: mode,
     canDismiss: !blocksDismiss,
-    shouldAutoDismiss: allSettled && !blocksDismiss,
     signature: JSON.stringify(steps.map(({ id, title }) => [id, title])),
     version: JSON.stringify(
       steps.map(({ id, title, status, active_form }) => [id, title, status, active_form]),
@@ -202,8 +197,6 @@ export interface PlanShelfPreference {
   open: boolean;
   autoCollapsed: boolean;
   dismissed: boolean;
-  /** True only when the user watched this plan settle live during this mount/session. */
-  settledLive: boolean;
 }
 
 export function reconcilePlanShelf(
@@ -226,7 +219,8 @@ export function reconcilePlanShelf(
     // Opening a historical/reloaded session whose plan is ALREADY 100% settled
     // (or left settled in an earlier turn) should not haunt the composer.
     const startHidden =
-      plan.shouldAutoDismiss && (!previous || plan.isFromPreviousTurn);
+      plan.allSettled &&
+      (plan.isFromPreviousTurn || (!previous && plan.activityMode === "stopped"));
     return {
       signature: plan.signature,
       version: plan.version,
@@ -234,32 +228,25 @@ export function reconcilePlanShelf(
       latestSeq: plan.latestSeq,
       sourceTurn,
       open: !plan.allSettled,
-      autoCollapsed: plan.shouldAutoDismiss,
+      autoCollapsed: plan.allSettled,
       dismissed: startHidden,
-      settledLive: plan.shouldAutoDismiss && !startHidden,
     };
   }
   let open = previous.open;
-  if (plan.shouldAutoDismiss && !previous.autoCollapsed) open = false;
+  if (plan.allSettled && !previous.autoCollapsed) open = false;
   if (!plan.allSettled && previous.autoCollapsed) open = true;
-  const autoCollapsed =
-    plan.shouldAutoDismiss || (plan.allSettled && previous.autoCollapsed);
+  const autoCollapsed = plan.allSettled;
   // If a newer turn started without updating a previously settled plan, retire it immediately.
   const retiredByNextTurn = plan.allSettled && plan.isFromPreviousTurn;
-  // A settled plan that was already dismissed (auto-dismissed, manually closed, or hidden on
-  // fresh mount) must never resurrect if `isForegroundRunning` flips true before the next
-  // turn's timeline arrives (e.g. `HostChanged` preceding `TimelineChanged` on prompt submit).
+  // A settled plan that was already dismissed (manually closed or hidden on fresh mount) must never
+  // resurrect if `isForegroundRunning` flips true before the next turn's timeline arrives
+  // (e.g. `HostChanged` preceding `TimelineChanged` on prompt submit).
   const keepDismissed =
     previous.dismissed &&
     previous.version === plan.version &&
     previous.latestSeq === plan.latestSeq &&
     (plan.canDismiss || plan.allSettled);
   const dismissed = retiredByNextTurn || keepDismissed;
-  // Keep a collapsed, visible settled plan eligible for timed auto-dismiss even across
-  // transient `isForegroundRunning` blips; manual expand (`open: true`) pauses auto-dismiss.
-  const justSettledLive =
-    plan.shouldAutoDismiss && (!previous.autoCollapsed || previous.settledLive || !open);
-  const settledLive = !dismissed && justSettledLive;
   const knownTurn = sourceTurn ?? previous.sourceTurn;
 
   if (
@@ -269,8 +256,7 @@ export function reconcilePlanShelf(
     previous.sourceTurn === knownTurn &&
     previous.open === open &&
     previous.autoCollapsed === autoCollapsed &&
-    previous.dismissed === dismissed &&
-    previous.settledLive === settledLive
+    previous.dismissed === dismissed
   )
     return previous;
   return {
@@ -282,7 +268,6 @@ export function reconcilePlanShelf(
     open,
     autoCollapsed,
     dismissed,
-    settledLive,
   };
 }
 

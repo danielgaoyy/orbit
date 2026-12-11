@@ -989,7 +989,7 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
         ) : (
           <ScrollArea className="min-h-0 flex-1" viewportClassName="p-4 select-text">
             {markdownBlocks.length > 0 ? (
-              <MarkdownLinkProvider cwd={cwd}>
+              <MarkdownLinkProvider hostId={hostId} cwd={cwd}>
                 <MarkdownBlocksView blocks={markdownBlocks} />
               </MarkdownLinkProvider>
             ) : (

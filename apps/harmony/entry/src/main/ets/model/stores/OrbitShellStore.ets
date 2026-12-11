@@ -747,8 +747,11 @@ export class OrbitShellStore {
   private suppressSidebarTapUntilMs: number = 0;
 
   public setCompactDrawerSwipeActive(active: boolean): void {
+    const wasActive: boolean = this.compactDrawerSwipeActive;
     this.compactDrawerSwipeActive = active;
-    if (!active) {
+    if (active) {
+      this.suppressSidebarTapUntilMs = 0;
+    } else if (wasActive) {
       this.suppressSidebarTapUntilMs = Date.now() + 260;
     }
   }

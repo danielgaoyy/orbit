@@ -5,12 +5,14 @@ import { KeyCode } from '@kit.InputKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import {
   ComposerAttachmentItem,
+  HarmonyPlanShelfState,
   MentionCandidateDto,
   PromptBadgeDto,
   QueuedPromptItem,
   QuotedDiffSnippet,
   SessionPlanStepDto,
   SlashCommandDto,
+  evaluatePlanShelfState,
   formatModeLabel,
   isHostConnectionOnline,
   normalizeModeSlug,
@@ -133,14 +135,6 @@ interface QueuedPromptRowModel {
   hiddenOtherCount: number;
 }
 
-interface PlanShelfSummary {
-  completed: number;
-  total: number;
-  hasFailed: boolean;
-  hasRunning: boolean;
-  allCompleted: boolean;
-}
-
 export function resolveComposerOuterBottomPaddingVp(
   keyboardHeightVp: number,
   safeBottomVp: number
@@ -158,6 +152,10 @@ export struct OmniComposer {
 
   @Local dismissedTriggerToken: string = '';
   @Local planShelfExpanded: boolean = false;
+  @Local private planShelfDismissedKey: string = '';
+  @Local private planShelfAutoCollapsedKey: string = '';
+  private lastPlanShelfSessionKey: string = '';
+  private observedLivePlanSessions: Set<string> = new Set<string>();
   @Local caretOffset: number = 0;
   @Local debouncedMentionCandidates: MentionCandidateDto[] = [];
   @Local private mentionSearching: boolean = false;
@@ -205,6 +203,7 @@ export struct OmniComposer {
       hasUnconsumedSelection: false
     };
     this.syncComposerOverlayToStore();
+    this.syncPlanShelfLifecycle(true);
   }
 
   aboutToDisappear(): void {
@@ -343,6 +342,12 @@ export struct OmniComposer {
     if (!this.isActiveTurnBusy) {
       this.clearInterruptPending();
     }
+    this.syncPlanShelfLifecycle(false);
+  }
+
+  @Monitor('store.stagePlanSteps')
+  onStagePlanStepsChanged(_mon: IMonitor): void {
+    this.syncPlanShelfLifecycle(false);
   }
 
   @Monitor('rightAction', 'store.activeTurnSendBehavior')
@@ -360,6 +365,7 @@ export struct OmniComposer {
       this.clearInterruptPending();
     }
     this.syncComposerOverlayToStore();
+    this.syncPlanShelfLifecycle(true);
   }
 
   @Monitor('store.workspaceFiles')
@@ -417,6 +423,7 @@ export struct OmniComposer {
   )
   onComposerOverlayStateChanged(_mon: IMonitor): void {
     this.syncComposerOverlayToStore();
+    this.syncPlanShelfLifecycle(true);
   }
 
   @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId', 'store.activeCwd')
@@ -443,6 +450,7 @@ export struct OmniComposer {
     } catch (_err) {
       // Attachment strip scroller may not be attached when no chips are shown.
     }
+    this.syncPlanShelfLifecycle(true);
     const scopeText = this.store.composerText;
     this.lastSyncedTextSnapshot = scopeText;
     const len = scopeText.length;
@@ -456,6 +464,7 @@ export struct OmniComposer {
       hasUnconsumedSelection: false
     };
     this.syncComposerOverlayToStore();
+    this.syncPlanShelfLifecycle(true);
   }
 
   private clearMentionDebounceTimer(): void {
@@ -2507,29 +2516,63 @@ export struct OmniComposer {
     }
   }
 
-  @Computed
-  get planShelfSummary(): PlanShelfSummary {
-    const steps = this.store.stagePlanSteps;
-    let completed = 0;
-    let hasFailed = false;
-    let hasRunning = false;
-    for (let i = 0; i < steps.length; i++) {
-      const status = steps[i].status;
-      if (status === 'completed') {
-        completed += 1;
-      } else if (status === 'failed') {
-        hasFailed = true;
-      } else if (status === 'in_progress') {
-        hasRunning = true;
-      }
+  private latestStageTurnAnchorSeq(): number | null {
+    const turns = this.store.stageTurns;
+    if (turns.length === 0) {
+      return null;
     }
-    return {
-      completed: completed,
-      total: steps.length,
-      hasFailed: hasFailed,
-      hasRunning: hasRunning,
-      allCompleted: steps.length > 0 && completed === steps.length
-    };
+    return turns[turns.length - 1].anchorSeq;
+  }
+
+  private activePlanSessionKey(): string {
+    return `${this.fleetStore.selectedHostId}::${this.store.selectedAgentId}`;
+  }
+
+  private syncPlanShelfLifecycle(isScopeSwitch: boolean): void {
+    const sessionKey = this.activePlanSessionKey();
+    if (isScopeSwitch || this.lastPlanShelfSessionKey !== sessionKey) {
+      this.lastPlanShelfSessionKey = sessionKey;
+      this.planShelfExpanded = false;
+      this.planShelfAutoCollapsedKey = '';
+      this.planShelfDismissedKey = '';
+    }
+    const st = evaluatePlanShelfState(
+      this.store.stagePlanSteps,
+      this.latestStageTurnAnchorSeq(),
+      this.isActiveTurnBusy,
+      '',
+      this.hasActiveApprovalGate
+    );
+    if (st.total === 0) {
+      return;
+    }
+    if ((!st.allSettled || this.isActiveTurnBusy) && !st.isFromPreviousTurn) {
+      this.observedLivePlanSessions.add(sessionKey);
+    }
+    if (st.allSettled && !st.isFromPreviousTurn) {
+      if (!this.isActiveTurnBusy && !this.observedLivePlanSessions.has(sessionKey)) {
+        this.planShelfDismissedKey = st.versionKey;
+        this.planShelfAutoCollapsedKey = st.versionKey;
+        return;
+      }
+      if (this.planShelfAutoCollapsedKey !== st.versionKey) {
+        this.planShelfAutoCollapsedKey = st.versionKey;
+        this.planShelfExpanded = false;
+      }
+    } else if (!st.allSettled && this.planShelfAutoCollapsedKey.length > 0) {
+      this.planShelfAutoCollapsedKey = '';
+    }
+  }
+
+  @Computed
+  get planShelfSummary(): HarmonyPlanShelfState {
+    return evaluatePlanShelfState(
+      this.store.stagePlanSteps,
+      this.latestStageTurnAnchorSeq(),
+      this.isActiveTurnBusy,
+      this.planShelfDismissedKey,
+      this.hasActiveApprovalGate
+    );
   }
 
   private formatVoiceClock(sec: number): string {
@@ -2572,93 +2615,120 @@ export struct OmniComposer {
 
   @Builder
   private renderPlanProgressShelf() {
-    if (this.planShelfSummary.total > 0 && !this.hasActiveApprovalGate) {
+    if (this.planShelfSummary.visible) {
       Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          if (this.planShelfSummary.hasFailed) {
-            SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
-              .fontSize(14)
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            if (this.planShelfSummary.hasFailed) {
+              SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+                .fontSize(14)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.statusDanger])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .flexShrink(0)
+            } else if (this.planShelfSummary.allSettled) {
+              SymbolGlyph($r('sys.symbol.checkmark_circle'))
+                .fontSize(14)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.statusDirect])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .flexShrink(0)
+            } else if (this.planShelfSummary.hasRunning && !this.planShelfExpanded) {
+              OrbitSpinner({
+                spinnerSize: 13,
+                tone: 'secondary'
+              })
+            } else {
+              SymbolGlyph($r('sys.symbol.list_checkmark'))
+                .fontSize(14)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.iconSecondary])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .flexShrink(0)
+            }
+
+            Text($r('app.string.composer_plan_progress'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            Text(`${this.planShelfSummary.done}/${this.planShelfSummary.total}`)
+              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+              .fontFeature('"tnum" 1')
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+              .flexShrink(0)
+
+            SymbolGlyph($r('sys.symbol.chevron_down'))
+              .fontSize(12)
               .minFontScale(1)
               .maxFontScale(1)
-              .fontColor([ORBIT_COLOR.statusDanger])
+              .fontColor([ORBIT_COLOR.fgMuted])
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
               .flexShrink(0)
-          } else if (this.planShelfSummary.allCompleted) {
-            SymbolGlyph($r('sys.symbol.checkmark_circle'))
-              .fontSize(14)
-              .minFontScale(1)
-              .maxFontScale(1)
-              .fontColor([ORBIT_COLOR.statusDirect])
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-              .flexShrink(0)
-          } else if (this.planShelfSummary.hasRunning && !this.planShelfExpanded) {
-            OrbitSpinner({
-              spinnerSize: 13,
-              tone: 'secondary'
-            })
-          } else {
-            SymbolGlyph($r('sys.symbol.list_checkmark'))
-              .fontSize(14)
-              .minFontScale(1)
-              .maxFontScale(1)
-              .fontColor([ORBIT_COLOR.iconSecondary])
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-              .flexShrink(0)
+              .rotate({ angle: this.planShelfExpanded ? 180 : 0 })
+              .animation(
+                OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.store.shellStore.reducedMotion)
+              )
           }
+          .layoutWeight(1)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: this.planShelfSummary.canDismiss ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
+          .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityStateDescription(
+            this.planShelfExpanded
+              ? $r('app.string.a11y_state_expanded')
+              : $r('app.string.a11y_state_collapsed')
+          )
+          .onClick((): void => {
+            OrbitTheme.animateDisclosure(
+              this.getUIContext(),
+              this.store.shellStore.reducedMotion,
+              (): void => {
+                this.planShelfExpanded = !this.planShelfExpanded;
+              }
+            );
+            this.store.triggerHapticPreset('selection');
+          })
 
-          Text($r('app.string.composer_plan_progress'))
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-
-          Text(`${this.planShelfSummary.completed}/${this.planShelfSummary.total}`)
-            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted, FontWeight.Medium))
-            .fontFeature('"tnum" 1')
-            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            .maxLines(1)
-            .flexShrink(0)
-
-          SymbolGlyph($r('sys.symbol.chevron_down'))
-            .fontSize(12)
-            .minFontScale(1)
-            .maxFontScale(1)
-            .fontColor([ORBIT_COLOR.fgMuted])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .flexShrink(0)
-            .rotate({ angle: this.planShelfExpanded ? 180 : 0 })
-            .animation(
-              OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.store.shellStore.reducedMotion)
-            )
+          if (this.planShelfSummary.canDismiss) {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              SymbolGlyph($r('sys.symbol.xmark'))
+                .fontSize(12)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.fgMuted])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .accessibilityLevel('no')
+            }
+            .width(28)
+            .height(28)
+            .padding(0)
+            .margin({ right: OrbitTokens.SPACE_XS })
+            .backgroundColor(Color.Transparent)
+            .accessibilityText($r('app.string.plan_dismiss'))
+            .onClick((): void => {
+              this.planShelfDismissedKey = this.planShelfSummary.versionKey;
+              this.planShelfExpanded = false;
+              this.store.triggerHapticPreset('selection');
+            })
+          }
         }
         .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-        .padding({
-          left: OrbitTokens.SPACE_MD,
-          right: OrbitTokens.SPACE_MD,
-          top: OrbitTokens.SPACE_SM,
-          bottom: OrbitTokens.SPACE_SM
-        })
         .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
         .hoverEffect(HoverEffect.Highlight)
         .alignItems(VerticalAlign.Center)
-        .accessibilityGroup(true)
-        .accessibilityRole(AccessibilityRoleType.BUTTON)
-        .accessibilityStateDescription(
-          this.planShelfExpanded
-            ? $r('app.string.a11y_state_expanded')
-            : $r('app.string.a11y_state_collapsed')
-        )
-        .onClick((): void => {
-          OrbitTheme.animateDisclosure(
-            this.getUIContext(),
-            this.store.shellStore.reducedMotion,
-            (): void => {
-              this.planShelfExpanded = !this.planShelfExpanded;
-            }
-          );
-          this.store.triggerHapticPreset('selection');
-        })
 
         if (this.planShelfExpanded) {
           Scroll() {
@@ -2695,7 +2765,7 @@ export struct OmniComposer {
                     )
                       .attributeModifier(
                         orbitTextMeta(
-                          ri.item.status === 'completed'
+                          ri.item.status === 'completed' || ri.item.status === 'skipped'
                             ? ORBIT_COLOR.fgMuted
                             : ORBIT_COLOR.fgPrimary,
                           ri.item.status === 'in_progress' ? FontWeight.Medium : FontWeight.Normal

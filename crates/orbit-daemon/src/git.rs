@@ -748,12 +748,115 @@ fn resolve_git_common_dir(start: &Path, stop_root: Option<&Path>) -> Option<Path
     }
 }
 
-/// Verify that `canonical_target` lives inside a managed worktree root AND belongs to the exact
-/// same Git repository (identical canonicalized Git common dir) as `canonical_cwd`.
+fn is_sensitive_secret_filename(lower_name: &str) -> bool {
+    if matches!(
+        lower_name,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | "host-keypair.json"
+            | "mcp-token"
+            | "pairing-secret"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "credentials.json"
+            | ".envrc"
+    ) {
+        return true;
+    }
+    if lower_name == ".env" || lower_name.starts_with(".env.") {
+        let is_template = matches!(
+            lower_name,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        );
+        if !is_template {
+            return true;
+        }
+    }
+    lower_name.ends_with(".pem")
+        || lower_name.ends_with(".key")
+        || lower_name.ends_with(".p12")
+        || lower_name.ends_with(".pfx")
+        || lower_name.ends_with(".p8")
+        || lower_name.ends_with(".jks")
+}
+
+/// Block read-only access outside the active workspace to OS/cloud/Orbit credential stores,
+/// `.env` secrets, and private keys, while permitting files strictly inside `$ORBIT_HOME/worktrees`
+/// or `$ORBIT_HOME/attachments`.
+fn is_sensitive_read_only_path(canonical: &Path, home: Option<&Path>) -> bool {
+    let norm = canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if norm == "/etc/shadow" || norm == "/etc/sudoers" {
+        return true;
+    }
+    if let Some(h) = home {
+        let canon_home = crate::platform::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf());
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".config/gh",
+            ".config/gcloud",
+            ".config/op",
+            ".azure",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            ".docker/config.json",
+        ] {
+            let blocked = canon_home.join(rel);
+            if canonical == blocked || canonical.starts_with(&blocked) {
+                return true;
+            }
+        }
+    }
+    let orbit_home = std::env::var_os("ORBIT_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| home.map(|h| h.join(".orbit")));
+    if let Some(oh) = orbit_home {
+        let canon_oh = crate::platform::canonicalize_clean(&oh).unwrap_or(oh);
+        if canonical == canon_oh || canonical.starts_with(&canon_oh) {
+            let wt = canon_oh.join("worktrees");
+            let att = canon_oh.join("attachments");
+            let in_safe_orbit_subdir = canonical.starts_with(&wt) || canonical.starts_with(&att);
+            if !in_safe_orbit_subdir {
+                return true;
+            }
+        }
+    }
+    if let Some(name) = canonical.file_name().and_then(|s| s.to_str()) {
+        let lower_name = name.to_ascii_lowercase();
+        if is_sensitive_secret_filename(&lower_name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify that `canonical_target` belongs to the exact same Git repository (identical
+/// canonicalized Git common dir) as `canonical_cwd`:
+/// - Primary workspace / worktree -> managed Orbit or Antigravity worktree of the same repo
+/// - Managed or linked worktree -> primary checkout or sibling worktree of the same repo
+///
+/// Never permits reading `.git` internals, nested submodules, or other repositories' worktrees.
 fn is_same_repo_worktree_file(
     canonical_cwd: &Path,
     canonical_target: &Path,
     worktree_roots: &ManagedWorktreeRoots,
+    home: Option<&Path>,
 ) -> bool {
     let Ok(raw_canon_cwd) = std::fs::canonicalize(canonical_cwd) else {
         return false;
@@ -761,9 +864,17 @@ fn is_same_repo_worktree_file(
     let Ok(raw_canon_target) = std::fs::canonicalize(canonical_target) else {
         return false;
     };
+    if is_sensitive_read_only_path(&raw_canon_target, home) {
+        return false;
+    }
     let Some(cwd_common) = resolve_git_common_dir(&raw_canon_cwd, None) else {
         return false;
     };
+    if raw_canon_target.starts_with(&cwd_common)
+        || is_path_inside_git(&raw_canon_target, &raw_canon_target)
+    {
+        return false;
+    }
     for wt_root in worktree_roots.all_roots() {
         let Ok(canon_wt_root) = std::fs::canonicalize(wt_root) else {
             continue;
@@ -776,6 +887,17 @@ fn is_same_repo_worktree_file(
         {
             return true;
         }
+    }
+    // Bidirectional: allow worktree sessions to read files in the same repo's primary checkout
+    // or another linked worktree sharing the exact same canonical `.git` common dir.
+    let is_primary_checkout_target = cwd_common
+        .parent()
+        .is_some_and(|primary_root| raw_canon_target.starts_with(primary_root));
+    if (is_primary_checkout_target || raw_canon_cwd != raw_canon_target)
+        && let Some(target_common) = resolve_git_common_dir(&raw_canon_target, None)
+        && target_common == cwd_common
+    {
+        return true;
     }
     false
 }
@@ -952,14 +1074,73 @@ async fn resolve_managed_artifact_file_if_allowed(
     None
 }
 
+async fn resolve_registered_root_file_if_allowed(
+    trimmed: &str,
+    allow_managed_artifacts: bool,
+    extra_allowed_roots: &[PathBuf],
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if !allow_managed_artifacts || extra_allowed_roots.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        home?.join(rest)
+    } else {
+        let p = Path::new(trimmed);
+        if !p.is_absolute() {
+            return None;
+        }
+        p.to_path_buf()
+    };
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let canonical = crate::platform::canonicalize_clean_async(&candidate)
+        .await
+        .ok()?;
+    if is_sensitive_read_only_path(&canonical, home) {
+        return None;
+    }
+    let canon_home =
+        home.map(|h| crate::platform::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf()));
+    let orbit_home = std::env::var_os("ORBIT_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| home.map(|h| h.join(".orbit")))
+        .map(|oh| crate::platform::canonicalize_clean(&oh).unwrap_or(oh));
+    for root in extra_allowed_roots {
+        let Ok(canon_root) = crate::platform::canonicalize_clean_async(root).await else {
+            continue;
+        };
+        if crate::platform::is_filesystem_root_path(&canon_root)
+            || canon_home.as_ref().is_some_and(|ch| canon_root == *ch)
+            || orbit_home.as_ref().is_some_and(|oh| canon_root == *oh)
+        {
+            continue;
+        }
+        if canonical.starts_with(&canon_root) && !is_path_inside_git(&canon_root, &canonical) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
 /// Resolve a canonical file path strictly contained inside `cwd` (or an explicitly allowed
-/// read-only agent artifact/log root or same-repository managed worktree when
-/// `allow_managed_artifacts` is true), blocking path-traversal and symlink escapes.
+/// read-only agent artifact/log root, same-repository managed worktree/primary checkout, or
+/// registered project root on this host when `allow_managed_artifacts` is true), blocking
+/// path-traversal, credential stores, and symlink escapes.
 async fn resolve_contained_file_path(
     cwd: &Path,
     raw_path: &str,
     allow_managed_artifacts: bool,
     extra_attachments_dir: Option<&Path>,
+    extra_allowed_roots: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let home = crate::platform::resolve_user_home_dir();
     let worktree_roots = ManagedWorktreeRoots::from_env(home.as_deref());
@@ -969,6 +1150,7 @@ async fn resolve_contained_file_path(
         allow_managed_artifacts,
         extra_attachments_dir,
         &worktree_roots,
+        extra_allowed_roots,
     )
     .await
 }
@@ -979,6 +1161,7 @@ async fn resolve_contained_file_path_with_roots(
     allow_managed_artifacts: bool,
     extra_attachments_dir: Option<&Path>,
     worktree_roots: &ManagedWorktreeRoots,
+    extra_allowed_roots: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -995,15 +1178,29 @@ async fn resolve_contained_file_path_with_roots(
         return Ok(artifact_path);
     }
 
-    let canonical_cwd = crate::platform::canonicalize_clean_async(cwd)
-        .await
-        .map_err(|e| format!("Workspace directory unavailable: {e}"))?;
+    let home = crate::platform::resolve_user_home_dir();
+    let canonical_cwd = match crate::platform::canonicalize_clean_async(cwd).await {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(reg_path) = resolve_registered_root_file_if_allowed(
+                trimmed,
+                allow_managed_artifacts,
+                extra_allowed_roots,
+                home.as_deref(),
+            )
+            .await
+            {
+                return Ok(reg_path);
+            }
+            return Err(format!("Workspace directory unavailable: {e}"));
+        }
+    };
 
     let candidate = if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix(r"~\"))
     {
-        crate::platform::resolve_user_home_dir()
+        home.as_deref()
             .map(|h| h.join(rest))
             .ok_or_else(|| "Cannot resolve home directory".to_string())?
     } else {
@@ -1048,8 +1245,18 @@ async fn resolve_contained_file_path_with_roots(
                 return Ok(canonical);
             }
         }
-        if is_same_repo_worktree_file(&canonical_cwd, &canonical, worktree_roots) {
+        if is_same_repo_worktree_file(&canonical_cwd, &canonical, worktree_roots, home.as_deref()) {
             return Ok(canonical);
+        }
+        if let Some(reg_path) = resolve_registered_root_file_if_allowed(
+            trimmed,
+            allow_managed_artifacts,
+            extra_allowed_roots,
+            home.as_deref(),
+        )
+        .await
+        {
+            return Ok(reg_path);
         }
     }
 
@@ -1164,8 +1371,39 @@ pub async fn read_workspace_file_chunk_with_attachments_dir(
     expected_etag: Option<&str>,
     extra_attachments_dir: Option<&Path>,
 ) -> Result<WorkspaceFilePayload, String> {
+    read_workspace_file_chunk_with_roots(
+        cwd,
+        raw_path,
+        offset_bytes,
+        max_bytes,
+        expected_etag,
+        extra_attachments_dir,
+        &[],
+    )
+    .await
+}
+
+/// Read a single workspace file or bounded UTF-8 text chunk safely on the host, also permitting
+/// read-only access into explicit host-authorized project roots (`extra_allowed_roots`) for
+/// absolute or `~/` file paths while strictly blocking sensitive credential directories.
+pub async fn read_workspace_file_chunk_with_roots(
+    cwd: &Path,
+    raw_path: &str,
+    offset_bytes: Option<u64>,
+    max_bytes: Option<u64>,
+    expected_etag: Option<&str>,
+    extra_attachments_dir: Option<&Path>,
+    extra_allowed_roots: &[PathBuf],
+) -> Result<WorkspaceFilePayload, String> {
     let trimmed = raw_path.trim();
-    let canonical = resolve_contained_file_path(cwd, trimmed, true, extra_attachments_dir).await?;
+    let canonical = resolve_contained_file_path(
+        cwd,
+        trimmed,
+        true,
+        extra_attachments_dir,
+        extra_allowed_roots,
+    )
+    .await?;
     let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
 
     let size_bytes = meta.len();
@@ -2943,7 +3181,7 @@ mod tests {
         // (a) Same-repo live Antigravity and Orbit worktree files are allowed and strictly read-only
         let agy_raw = agy_live_file.to_string_lossy().to_string();
         let resolved_agy =
-            resolve_contained_file_path_with_roots(&ws, &agy_raw, true, None, &roots)
+            resolve_contained_file_path_with_roots(&ws, &agy_raw, true, None, &roots, &[])
                 .await
                 .expect("same-repo live agy worktree file must resolve");
         assert_eq!(resolved_agy, canon_agy_live);
@@ -2955,7 +3193,7 @@ mod tests {
 
         let orbit_raw = orbit_live_file.to_string_lossy().to_string();
         let resolved_orbit =
-            resolve_contained_file_path_with_roots(&ws, &orbit_raw, true, None, &roots)
+            resolve_contained_file_path_with_roots(&ws, &orbit_raw, true, None, &roots, &[])
                 .await
                 .expect("same-repo live orbit worktree file must resolve");
         assert_eq!(resolved_orbit, canon_orbit_live);
@@ -2973,6 +3211,7 @@ mod tests {
                 true,
                 None,
                 &roots,
+                &[],
             )
             .await
             .is_err(),
@@ -2985,6 +3224,7 @@ mod tests {
                 true,
                 None,
                 &roots,
+                &[],
             )
             .await
             .is_err(),
@@ -2999,7 +3239,7 @@ mod tests {
             .join("lib.rs");
         let deleted_agy_raw = deleted_agy_path.to_string_lossy().to_string();
         let fallback_agy =
-            resolve_contained_file_path_with_roots(&ws, &deleted_agy_raw, true, None, &roots)
+            resolve_contained_file_path_with_roots(&ws, &deleted_agy_raw, true, None, &roots, &[])
                 .await
                 .expect("deleted agy worktree must fall back to primary cwd");
         assert_eq!(fallback_agy, canon_primary);
@@ -3014,10 +3254,16 @@ mod tests {
             .join("src")
             .join("lib.rs");
         let deleted_orbit_raw = deleted_orbit_path.to_string_lossy().to_string();
-        let fallback_orbit =
-            resolve_contained_file_path_with_roots(&ws, &deleted_orbit_raw, true, None, &roots)
-                .await
-                .expect("deleted orbit worktree must fall back to primary cwd");
+        let fallback_orbit = resolve_contained_file_path_with_roots(
+            &ws,
+            &deleted_orbit_raw,
+            true,
+            None,
+            &roots,
+            &[],
+        )
+        .await
+        .expect("deleted orbit worktree must fall back to primary cwd");
         assert_eq!(fallback_orbit, canon_primary);
 
         // (c) Traversal, outside-root escapes, and symlink opens remain strictly denied
@@ -3026,7 +3272,7 @@ mod tests {
             agy_wt_root.display()
         );
         assert!(
-            resolve_contained_file_path_with_roots(&ws, &traversal_agy, true, None, &roots)
+            resolve_contained_file_path_with_roots(&ws, &traversal_agy, true, None, &roots, &[])
                 .await
                 .is_err(),
             "parent-dir traversal inside worktree path must be denied"
@@ -3038,13 +3284,14 @@ mod tests {
                 true,
                 None,
                 &roots,
+                &[],
             )
             .await
             .is_err(),
             "outside secret file must remain denied"
         );
         assert!(
-            resolve_contained_file_path_with_roots(&ws, &agy_raw, false, None, &roots)
+            resolve_contained_file_path_with_roots(&ws, &agy_raw, false, None, &roots, &[])
                 .await
                 .is_err(),
             "worktree read must be denied when allow_managed_artifacts is false"
@@ -4040,5 +4287,206 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bidirectional_worktree_and_extra_roots_enforce_readonly_and_block_secrets() {
+        let root = std::env::temp_dir().join(format!("orbit_bidir_wt_{}", uuid::Uuid::new_v4()));
+        let repo_a = root.join("repo_a");
+        let wt_a = root.join("wt_a");
+        let wt_a_sib = root.join("wt_a_sib");
+        let repo_b = root.join("repo_b");
+        let outside = root.join("outside");
+        tokio::fs::create_dir_all(repo_a.join("src"))
+            .await
+            .expect("mkdir repo_a");
+        tokio::fs::create_dir_all(repo_b.join("src"))
+            .await
+            .expect("mkdir repo_b");
+        tokio::fs::create_dir_all(&outside)
+            .await
+            .expect("mkdir outside");
+
+        let init_repo = |dir: &std::path::Path| {
+            let run = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .expect("run git");
+                assert!(status.success(), "git {:?} failed", args);
+            };
+            run(&["init", "-b", "main"]);
+            run(&["config", "user.email", "test@orbit.local"]);
+            run(&["config", "user.name", "Orbit Test"]);
+            run(&["add", "."]);
+            run(&["commit", "-m", "init"]);
+        };
+
+        tokio::fs::write(repo_a.join("README.md"), "# Repo A\n")
+            .await
+            .expect("write a readme");
+        tokio::fs::write(repo_a.join("src/main.rs"), "fn main() {}\n")
+            .await
+            .expect("write a main");
+        init_repo(&repo_a);
+        // Secret files inside primary checkout (untracked)
+        tokio::fs::write(repo_a.join(".env"), "API_KEY=secret\n")
+            .await
+            .expect("write a env");
+
+        tokio::fs::write(repo_b.join("normal.txt"), "repo B content\n")
+            .await
+            .expect("write b normal");
+        init_repo(&repo_b);
+        tokio::fs::write(repo_b.join(".env"), "DB_PASS=secret\n")
+            .await
+            .expect("write b env");
+        tokio::fs::write(repo_b.join("id_rsa"), "PRIVATE KEY\n")
+            .await
+            .expect("write b key");
+        tokio::fs::write(repo_b.join("credentials.json"), "{\"token\":1}\n")
+            .await
+            .expect("write b creds");
+        tokio::fs::write(outside.join("secret.txt"), "unregistered\n")
+            .await
+            .expect("write outside");
+
+        // Create two linked worktrees from repo_a
+        for (wt_path, branch) in [(&wt_a, "feat-a"), (&wt_a_sib, "feat-sib")] {
+            let status = std::process::Command::new("git")
+                .args(["worktree", "add", "-b", branch])
+                .arg(wt_path)
+                .current_dir(&repo_a)
+                .status()
+                .expect("git worktree add");
+            assert!(status.success(), "git worktree add failed");
+        }
+
+        // 1. Bidirectional worktree: cwd inside linked wt_a can read primary checkout & sibling worktree read-only
+        let primary_readme = read_workspace_file_chunk_with_roots(
+            &wt_a,
+            &repo_a.join("README.md").to_string_lossy(),
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("worktree -> primary checkout read must succeed");
+        assert_eq!(primary_readme.content, "# Repo A\n");
+        assert!(
+            !primary_readme.writable,
+            "worktree -> primary checkout must be read-only"
+        );
+
+        let sib_main = read_workspace_file_chunk_with_roots(
+            &wt_a,
+            &wt_a_sib.join("src/main.rs").to_string_lossy(),
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("worktree -> sibling worktree read must succeed");
+        assert_eq!(sib_main.content, "fn main() {}\n");
+        assert!(
+            !sib_main.writable,
+            "worktree -> sibling worktree must be read-only"
+        );
+
+        // Primary checkout sensitive files stay blocked when reading from linked worktree
+        assert!(
+            read_workspace_file_chunk_with_roots(
+                &wt_a,
+                &repo_a.join(".env").to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                &[]
+            )
+            .await
+            .is_err(),
+            "worktree read of primary .env must be denied"
+        );
+        assert!(
+            read_workspace_file_chunk_with_roots(
+                &wt_a,
+                &repo_a.join(".git/config").to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .await
+            .is_err(),
+            "worktree read of .git/config must be denied"
+        );
+
+        // Cross-repo denied without extra_allowed_roots
+        assert!(
+            read_workspace_file_chunk_with_roots(
+                &wt_a,
+                &repo_b.join("normal.txt").to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .await
+            .is_err(),
+            "unrelated repo must be denied without extra_allowed_roots"
+        );
+
+        // 2. Extra registered host roots allow normal files read-only while blocking secrets
+        let extra_roots = vec![repo_b.clone()];
+        let extra_ok = read_workspace_file_chunk_with_roots(
+            &wt_a,
+            &repo_b.join("normal.txt").to_string_lossy(),
+            None,
+            None,
+            None,
+            None,
+            &extra_roots,
+        )
+        .await
+        .expect("extra registered project file must be readable");
+        assert_eq!(extra_ok.content, "repo B content\n");
+        assert!(
+            !extra_ok.writable,
+            "extra registered root read must be read-only"
+        );
+
+        for denied_path in [
+            repo_b.join(".env"),
+            repo_b.join("id_rsa"),
+            repo_b.join("credentials.json"),
+            repo_b.join(".git/config"),
+            outside.join("secret.txt"),
+        ] {
+            assert!(
+                read_workspace_file_chunk_with_roots(
+                    &wt_a,
+                    &denied_path.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &extra_roots,
+                )
+                .await
+                .is_err(),
+                "sensitive or unregistered path {} must be denied",
+                denied_path.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

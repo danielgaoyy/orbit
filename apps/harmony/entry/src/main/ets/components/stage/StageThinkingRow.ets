@@ -11,6 +11,10 @@ import {
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
+import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe
+} from '../shell/DrawerGestureLogic';
 import { formatElapsedDurationSec } from './StageFoldLogic';
 import { TRACE_CHILD_ROW_MIN_HEIGHT_VP, TRACE_ICON_SLOT_VP } from './StageToolRow';
 
@@ -312,8 +316,10 @@ export struct StageThinkingRow {
               : $r('app.string.a11y_state_collapsed')
           )
           .onClick((): void => {
-            this.toggleExpanded();
-          })
+            guardClickAgainstDrawerSwipe((): void => {
+              this.toggleExpanded();
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         } else {
           Row({ space: OrbitTokens.SPACE_SM }) {
             this.renderHeaderContent()

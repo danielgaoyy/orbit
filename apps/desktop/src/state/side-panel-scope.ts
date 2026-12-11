@@ -383,6 +383,34 @@ export function resolveCurrentTabScope(
   };
 }
 
+/**
+ * Resolves file-link / file-prefetch default target from the currently viewed session itself
+ * (without climbing `resolveRootAgentTarget` back to the parent host for cross-host sessions).
+ */
+export function resolveActiveFileTargetScope(
+  s: Pick<
+    OrbitUiState,
+    "selectedHostId" | "selectedAgentId" | "isDraftNewSession" | "selectedWorkspaceCwd" | "hostDetails"
+  >,
+): { hostId: string | undefined; agentId: string | null; cwd: string } {
+  const hostId = s.selectedHostId ?? undefined;
+  if (!hostId || s.isDraftNewSession || !s.selectedAgentId) {
+    return {
+      hostId,
+      agentId: null,
+      cwd: s.selectedWorkspaceCwd || "~",
+    };
+  }
+  const agentCard = s.hostDetails[hostId]?.agents.find(
+    (a) => a.agent_id === s.selectedAgentId,
+  );
+  return {
+    hostId,
+    agentId: s.selectedAgentId,
+    cwd: agentCard?.cwd || s.selectedWorkspaceCwd || "~",
+  };
+}
+
 export function pushClosedSidePanelTab(
   closedTabs: readonly SidePanelTab[],
   tab: SidePanelTab,

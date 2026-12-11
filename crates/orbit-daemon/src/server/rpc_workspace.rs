@@ -667,20 +667,43 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
             expected_etag,
         } => {
             let attachments_dir = runtime.attachments.attachments_dir().to_path_buf();
+            let store = Arc::clone(&runtime.store);
             ctx.spawn_res(
                 request_id,
                 "read_file_failed",
                 async move {
-                    git::read_workspace_file_chunk_with_attachments_dir(
+                    let trimmed_path = path.trim();
+                    let needs_host_roots = std::path::Path::new(trimmed_path).is_absolute()
+                        || trimmed_path.starts_with("~/")
+                        || trimmed_path.starts_with(r"~\");
+                    let extra_allowed_roots = if needs_host_roots {
+                        tokio::task::spawn_blocking(move || {
+                            crate::server::upgrade::collect_authorized_host_roots_sync(&store)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let res = git::read_workspace_file_chunk_with_roots(
                         &expand_host_path(&cwd),
                         &path,
                         offset_bytes,
                         max_bytes,
                         expected_etag.as_deref(),
                         Some(&attachments_dir),
+                        &extra_allowed_roots,
                     )
-                    .await
-                    .map(|f| (cwd, path, f))
+                    .await;
+                    if let Err(ref err) = res {
+                        tracing::warn!(
+                            cwd = %cwd,
+                            path = %path,
+                            error = %err,
+                            "ReadWorkspaceFile failed"
+                        );
+                    }
+                    res.map(|f| (cwd, path, f))
                 },
                 move |(cwd, path, f)| {
                     WireMessage::WorkspaceFileContentResponse(Box::new(

@@ -71,6 +71,10 @@ import {
   resolveStepGroupReuseId,
   resolveTurnMetaReuseId
 } from './StageRowViews';
+import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  guardClickAgainstDrawerSwipe
+} from '../shell/DrawerGestureLogic';
 
 const USER_UPWARD_BREAK_VP: number = 8;
 const JUMP_BTN_SHOW_DISTANCE_VP: number = 64;
@@ -339,8 +343,10 @@ struct StageActivityWaveRow {
       }
     )
     .onClick((): void => {
-      this.onAction();
-    })
+      guardClickAgainstDrawerSwipe((): void => {
+        this.onAction();
+      });
+    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 }
 
@@ -2043,8 +2049,10 @@ export struct StreamStage {
             .borderRadius(OrbitTokens.RADIUS_MD)
             .accessibilityText($r('app.string.settings_scan_qr_code'))
             .onClick((): void => {
-              this.store.scanQrAndPair(this.getUIContext().getHostContext());
-            })
+              guardClickAgainstDrawerSwipe((): void => {
+                this.store.scanQrAndPair(this.getUIContext().getHostContext());
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
           Row({ space: OrbitTokens.SPACE_SM }) {
             TextInput({ placeholder: $r('app.string.stage_pair_uri_placeholder'), text: this.manualPairUri })
@@ -2075,12 +2083,14 @@ export struct StreamStage {
               .accessibilityText($r('app.string.settings_pair_host_submit'))
               .borderRadius(OrbitTokens.RADIUS_MD)
               .onClick((): void => {
-                dismissHarmonyKeyboard(this.getUIContext());
-                if (this.manualPairUri.trim().length > 0) {
-                  this.store.pairHost(this.manualPairUri.trim());
-                  this.manualPairUri = '';
-                }
-              })
+                guardClickAgainstDrawerSwipe((): void => {
+                  dismissHarmonyKeyboard(this.getUIContext());
+                  if (this.manualPairUri.trim().length > 0) {
+                    this.store.pairHost(this.manualPairUri.trim());
+                    this.manualPairUri = '';
+                  }
+                });
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           }
           .width('100%')
 
@@ -2088,8 +2098,10 @@ export struct StreamStage {
             .attributeModifier(orbitButtonSubhead(ORBIT_COLOR.fgSecondary, Color.Transparent))
             .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
             .onClick((): void => {
-              this.store.discoverAndPairLocalDaemon();
-            })
+              guardClickAgainstDrawerSwipe((): void => {
+                this.store.discoverAndPairLocalDaemon();
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
         .constraintSize({ maxWidth: 460 })
         .width('100%')
@@ -2804,8 +2816,10 @@ export struct StreamStage {
       .accessibilityText(this.activityWaveSummary.label as Resource)
       .transition(resolveJumpToLatestTransition(this.shellStore.reducedMotion))
       .onClick((): void => {
-        this.openAwaitingSubagentApproval();
-      })
+        guardClickAgainstDrawerSwipe((): void => {
+          this.openAwaitingSubagentApproval();
+        });
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
     }
   }
 
@@ -3340,9 +3354,11 @@ export struct StreamStage {
               .backgroundColor(Color.Transparent)
               .accessibilityText($r('app.string.stage_load_older'))
               .onClick((): void => {
-                this.triggerLoadOlderPreservingAnchor(true);
-                this.store.triggerHapticPreset('selection');
-              })
+                guardClickAgainstDrawerSwipe((): void => {
+                  this.triggerLoadOlderPreservingAnchor(true);
+                  this.store.triggerHapticPreset('selection');
+                });
+              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
             }
           }
           .position({

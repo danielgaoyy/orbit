@@ -4163,7 +4163,7 @@ public final class OrbitIosStore: ObservableObject {
             gitReview = nil
             terminalScreen = nil
             if let saved = draftSelectionsByHostProvider[draftModelKey(hostId: hostId, for: selectedProvider)] {
-                selectedModel = saved.model
+                selectedModel = saved.modelId
                 selectedEffort = saved.effort
                 hasSyncedLiveCatalogDefault = true
             } else {
@@ -5114,7 +5114,7 @@ public final class OrbitIosStore: ObservableObject {
         gitReview = nil
         terminalScreen = nil
         if let saved = draftSelectionsByHostProvider[draftModelKey(hostId: clean, for: selectedProvider)] {
-            selectedModel = saved.model
+            selectedModel = saved.modelId
             selectedEffort = saved.effort
             hasSyncedLiveCatalogDefault = true
         } else {

@@ -9,7 +9,7 @@ import {
 import {
   countTrailingUnrecoveredFailures,
   filterVisibleDisplaySegments,
-  isTurnStalled,
+  isLiveCompactionSegment,
   resolveEffectiveWorkDurationMs,
   resolveTurnFooterModel
 } from '../../components/stage/StageFoldLogic';
@@ -49,7 +49,7 @@ export type OrbitStageRowKind =
   | 'notice_divider'
   | 'turn_meta';
 
-export type OrbitNoticeDividerSubKind = 'notice' | 'compaction' | 'wakeup' | 'working' | 'stall';
+export type OrbitNoticeDividerSubKind = 'notice' | 'compaction' | 'compacting' | 'wakeup' | 'working';
 
 function timelineItemRefsEqual(
   a: OrbitTimelineItemModel[],
@@ -352,33 +352,6 @@ function resolveTurnEffectiveWorkedDurationMs(turn: OrbitStageTurnModel): number
   return segWorkSum >= 1000 ? segWorkSum : 0;
 }
 
-function shouldShowTurnLevelStallBanner(turn: OrbitStageTurnModel, isTurnActive: boolean): boolean {
-  if (
-    !isTurnStalled(
-      isTurnActive,
-      turn.latestActivityMs > 0 ? turn.latestActivityMs : null,
-      turn.latestVisibleProgressMs > 0 ? turn.latestVisibleProgressMs : null
-    )
-  ) {
-    return false;
-  }
-  const segs = turn.displaySegments;
-  for (let i = segs.length - 1; i >= 0; i--) {
-    const seg = segs[i];
-    if (seg.kind === 'step_group' && seg.items.length > 0) {
-      const last = seg.items[seg.items.length - 1];
-      if (
-        last.itemType === 'tool_call' &&
-        (last.status === 'running' || (last.stepDescriptor !== null && last.stepDescriptor.is_running))
-      ) {
-        return false;
-      }
-      break;
-    }
-  }
-  return true;
-}
-
 function isSegmentGroupActive(
   visibleSegs: OrbitLiveSegmentModel[],
   seg: OrbitLiveSegmentModel,
@@ -664,11 +637,21 @@ export function projectTurnToStageRows(
           nRow.noticeMessage = seg.item.rawText;
           pushRow(nRow, false);
         } else if (seg.kind === 'compaction') {
-          const cRow = new OrbitStageRow(`seg:${seg.segKey}`, 'notice_divider', turn);
-          cRow.segment = seg;
-          cRow.dividerSubKind = 'compaction';
-          cRow.dividerLabel = seg.label;
-          pushRow(cRow, false);
+          if (isLiveCompactionSegment(seg.segKey, seg.label)) {
+            if (opts.isTurnActive) {
+              const cRow = new OrbitStageRow(`seg:${seg.segKey}`, 'notice_divider', turn);
+              cRow.segment = seg;
+              cRow.dividerSubKind = 'compacting';
+              cRow.dividerLabel = seg.label;
+              pushRow(cRow, false);
+            }
+          } else {
+            const cRow = new OrbitStageRow(`seg:${seg.segKey}`, 'notice_divider', turn);
+            cRow.segment = seg;
+            cRow.dividerSubKind = 'compaction';
+            cRow.dividerLabel = seg.label;
+            pushRow(cRow, false);
+          }
         } else if (seg.kind === 'wakeup') {
           const wRow = new OrbitStageRow(`seg:${seg.segKey}`, 'notice_divider', turn);
           wRow.segment = seg;
@@ -684,12 +667,6 @@ export function projectTurnToStageRows(
       workRow.dividerSubKind = 'working';
       workRow.dividerLabel = turn.workSummaryLiveLabel;
       pushRow(workRow, false);
-    }
-
-    if (shouldShowTurnLevelStallBanner(turn, opts.isTurnActive)) {
-      const stallRow = new OrbitStageRow(`${turn.turnKey}:stall`, 'notice_divider', turn);
-      stallRow.dividerSubKind = 'stall';
-      pushRow(stallRow, false);
     }
   } else {
     // Legacy fallback body when no display_segments exist on an older payload

@@ -1637,6 +1637,30 @@ struct OrbitSettingsGeneralPage: View {
                     title: OrbitL10n.tr("Steer"),
                     subtitle: OrbitL10n.tr("Inject guidance mid-turn where supported")
                 )
+                Toggle(isOn: Binding(
+                    get: { store.composerState.enterToSend },
+                    set: { enabled in
+                        OrbitHaptics.trigger(.selection)
+                        store.composerState.setEnterToSend(enabled)
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(OrbitL10n.tr("Return Key Sends Message"))
+                            .font(OrbitTypography.subhead(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                        Text(OrbitL10n.tr("Use the keyboard's bottom-right key to send prompts"))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .tint(palette.primary)
+                .padding(.vertical, 10)
+                .frame(minHeight: 52)
+                .listRowInsets(rowInsets)
+                .listRowBackground(
+                    OrbitSettingsListFocusBackground(key: "send_behavior", activeFocusKey: focusKey)
+                )
+                .listRowSeparatorTint(palette.hairline)
             } header: {
                 sectionHeader(OrbitL10n.tr("Default Send Behavior While Running"))
             }

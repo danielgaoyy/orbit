@@ -89,6 +89,7 @@ pub(super) struct AgyActorState {
     pub(super) busy_retry_counts: HashMap<String, u32>,
     pub(super) subagent_monitors: HashMap<String, AgySubagentMonitorEntry>,
     pub(super) transcript_monitor: AgyTranscriptMonitor,
+    pub(super) live_checkpoint_probe: AgyLiveCheckpointProbe,
     pub(super) wakeup_tools: WakeupToolRegistry,
     pub(super) bg_tracker: BackgroundTaskTracker,
     pub(super) autonomous_waiting_source: Option<String>,
@@ -260,6 +261,8 @@ impl AgyActorState {
             self.agy_data_dir.join("brain").join(&self.session_id),
             &self.session_id,
         );
+        self.live_checkpoint_probe =
+            AgyLiveCheckpointProbe::new(&self.agy_data_dir, &self.session_id);
         self.transcript_monitor.sync_silent();
         self.transcript_monitor.discard_historical_usage();
         self.replay_filter.clear_all();
@@ -3255,6 +3258,7 @@ pub(super) async fn run_agy_actor_with_readiness(
             }
             BgTaskDelta::SubagentMessaged { .. }
             | BgTaskDelta::WakeupActivity
+            | BgTaskDelta::Compacting { .. }
             | BgTaskDelta::Compacted { .. } => {}
         }
     }
@@ -3466,6 +3470,7 @@ pub(super) async fn run_agy_actor_with_readiness(
         }
     }
 
+    let live_checkpoint_probe = AgyLiveCheckpointProbe::new(&agy_data_dir, &session_id);
     let mut state = AgyActorState {
         pending_handoff_context: cfg.fallback_handoff_context.clone(),
         mode: cfg.mode.clone(),
@@ -3503,6 +3508,7 @@ pub(super) async fn run_agy_actor_with_readiness(
         busy_retry_counts: HashMap::new(),
         subagent_monitors,
         transcript_monitor,
+        live_checkpoint_probe,
         wakeup_tools,
         bg_tracker,
         autonomous_waiting_source,

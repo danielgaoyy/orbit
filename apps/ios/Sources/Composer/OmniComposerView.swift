@@ -1806,6 +1806,7 @@ struct OmniComposerView: View {
                     customMaxHeight: verticalSizeClass == .compact ? 64 : nil,
                     cursorIsUtf16: true,
                     isAutocompleteActive: isAutocompleteVisible,
+                    enterToSend: composer.enterToSend,
                     onBackspaceAtStart: {
                         guard composer.slashDirective != nil else { return false }
                         composer.slashDirective = nil
@@ -1847,6 +1848,9 @@ struct OmniComposerView: View {
                     },
                     onAutocompleteDismiss: {
                         dismissAutocompletePanel()
+                    },
+                    onSubmit: {
+                        handleKeyboardSubmit()
                     }
                 )
             }
@@ -2302,6 +2306,19 @@ struct OmniComposerView: View {
     private func submitBusyDraft(_ behavior: OrbitComposerDeliveryBehavior) {
         guard checkAttachmentSubmission(), store.canSubmitComposer else { return }
         store.submitComposerWithDeliveryBehavior(behavior)
+    }
+
+    private func handleKeyboardSubmit() {
+        switch rightAction {
+        case .sendBusy:
+            submitBusyDraft(effectiveBusyDeliveryBehavior)
+        case .sendIdle:
+            guard checkAttachmentSubmission(), store.canSubmitComposer else { return }
+            store.submitComposer()
+            composer.clearSqliteDraftNow(store: store)
+        case .voiceStop, .stop, .voiceIdle:
+            break
+        }
     }
 
     private func selectDeliveryBehavior(_ behavior: OrbitComposerDeliveryBehavior) {

@@ -202,12 +202,6 @@ const CAPSULE_PILL_HIT_REGIONS: Array<Rectangle> = [
   { x: 0, y: -OrbitTokens.SPACE_XS, width: '100%', height: OrbitTokens.HIT_COMPACT }
 ];
 
-// Matches turn-level stall action pill (`StageRowViews.ets`: 36vp `CONTROL_SM` -> >=40vp).
-const STALL_ACTION_HIT_REGIONS: Array<Rectangle> = [
-  { x: 0, y: 0, width: '100%', height: '100%' },
-  { x: 0, y: -2, width: '100%', height: OrbitTokens.HIT_COMPACT }
-];
-
 function isFilePathStepKind(kind: string): boolean {
   return (
     kind === 'file_read' ||
@@ -398,7 +392,6 @@ export struct StageToolRow {
   @Param hostId: string = '';
   @Param agentId: string = '';
   @Param cwd: string = '';
-  @Param allowInterrupt: boolean = true;
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
 
@@ -1525,64 +1518,6 @@ export struct StageToolRow {
           this.renderExpandedToolDetail()
         }
         .width('100%')
-        .margin({ bottom: OrbitTokens.SPACE_XS })
-        .alignItems(HorizontalAlign.Start)
-      }
-
-      if (this.item.showStallBanner) {
-        Column({ space: OrbitTokens.SPACE_SM }) {
-          Row({ space: OrbitTokens.SPACE_SM }) {
-            StageToolStepGlyph({
-              spec: STAGE_ALERT_ICON_SPEC,
-              iconSize: 13,
-              iconColor: ORBIT_COLOR.statusWarning,
-              slotSize: TRACE_ICON_SLOT_VP,
-              slotHeight: OrbitTokens.LINE_HEIGHT_META
-            })
-            Text($r('app.string.stage_stalled_hint'))
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
-              .lineHeight(OrbitTokens.LINE_HEIGHT_META)
-              .maxLines(3)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Top)
-
-          if (this.allowInterrupt) {
-            Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
-              )
-              .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
-              .padding({
-                left: OrbitTokens.SPACE_MD,
-                right: OrbitTokens.SPACE_MD,
-                top: OrbitTokens.SPACE_XS,
-                bottom: OrbitTokens.SPACE_XS
-              })
-              .responseRegion(STALL_ACTION_HIT_REGIONS)
-              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
-              .hoverEffect(HoverEffect.Highlight)
-              .onClick((): void => {
-                this.store.triggerHapticPreset('selection');
-                this.store.interruptAndContinueCurrentAgent(
-                  this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
-                  this.agentId.trim().length > 0 ? this.agentId.trim() : undefined
-                );
-              })
-          }
-        }
-        .width('100%')
-        .padding({
-          left: OrbitTokens.SPACE_MD,
-          right: OrbitTokens.SPACE_MD,
-          top: OrbitTokens.SPACE_SM,
-          bottom: OrbitTokens.SPACE_SM
-        })
-        .backgroundColor(ORBIT_COLOR.statusWarningSoft)
-        .borderRadius(OrbitTokens.RADIUS_SM)
-        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
         .margin({ bottom: OrbitTokens.SPACE_XS })
         .alignItems(HorizontalAlign.Start)
       }

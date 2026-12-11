@@ -270,6 +270,7 @@ struct OrbitCrewMemberRow {
             .onChange((val: string): void => {
               this.onSteerDraftChange(val);
             })
+            .enterKeyType(EnterKeyType.Send)
             .onSubmit((): void => {
               this.onSubmitSteer();
             })

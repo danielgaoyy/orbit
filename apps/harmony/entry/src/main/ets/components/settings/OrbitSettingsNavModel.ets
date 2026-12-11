@@ -223,6 +223,20 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
     keywords: 'send behavior queue steer interrupt composer running 排队 引导 中断 发送行为 キュー ステア 中断 送信'
   },
   {
+    id: 'pref_enter_to_send',
+    group: 'preferences',
+    destination: 'general',
+    focusKey: 'send_behavior',
+    requiresHost: false,
+    titleEn: 'Return Key Sends Message',
+    titleZh: '键盘回车键发送',
+    titleJa: '改行キーで送信',
+    groupEn: 'Preferences',
+    groupZh: '偏好设置',
+    groupJa: '環境設定',
+    keywords: 'enter return newline key send keyboard composer 换行 回车 发送 键盘 改行 キー 送信'
+  },
+  {
     id: 'pref_default_permission_mode',
     group: 'preferences',
     destination: 'general',

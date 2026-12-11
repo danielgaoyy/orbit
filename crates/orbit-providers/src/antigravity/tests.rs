@@ -16073,3 +16073,151 @@ fn agy_model_lacks_effort_is_protocol_driven_for_orchestrator() {
         &empty
     ));
 }
+
+#[tokio::test]
+async fn live_checkpoint_probe_detects_in_progress_db_checkpoint_and_dedups() {
+    let tmp = std::env::temp_dir().join(format!(
+        "orbit_agy_db_ckpt_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let conv_dir = tmp.join("conversations");
+    std::fs::create_dir_all(&conv_dir).expect("mkdir conv_dir");
+    let sess_id = "sess_ckpt_probe";
+
+    let mut probe = AgyLiveCheckpointProbe::new(&tmp, sess_id);
+    // Missing DB returns None cleanly.
+    assert_eq!(probe.poll_new_in_progress_checkpoint_async(0).await, None);
+
+    let db_path = conv_dir.join(format!("{sess_id}.db"));
+    let conn = rusqlite::Connection::open(&db_path).expect("open temp sqlite");
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .expect("set WAL");
+    conn.execute_batch(
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL);",
+    )
+    .expect("create steps table");
+
+    // Insert in-progress CHECKPOINT (step_type=23, status=2 RUNNING).
+    conn.execute(
+        "INSERT INTO steps (idx, step_type, status) VALUES (10, 23, 2)",
+        [],
+    )
+    .expect("insert RUNNING checkpoint");
+    assert_eq!(
+        probe.poll_new_in_progress_checkpoint_async(0).await,
+        Some(10)
+    );
+    // Second poll with identical DB/WAL state and already-emitted step must return None.
+    assert_eq!(probe.poll_new_in_progress_checkpoint_async(0).await, None);
+
+    // Updating the same row to DONE (status=3) yields None.
+    conn.execute("UPDATE steps SET status = 3 WHERE idx = 10", [])
+        .expect("update DONE checkpoint");
+    assert_eq!(probe.poll_new_in_progress_checkpoint_async(0).await, None);
+
+    // Row already covered by `max_seen_step` yields None even if GENERATING (status=8).
+    conn.execute(
+        "INSERT INTO steps (idx, step_type, status) VALUES (20, 23, 8)",
+        [],
+    )
+    .expect("insert <= max_seen checkpoint");
+    assert_eq!(probe.poll_new_in_progress_checkpoint_async(20).await, None);
+
+    // New row above `max_seen_step` with GENERATING (status=8) returns Some(25).
+    conn.execute(
+        "INSERT INTO steps (idx, step_type, status) VALUES (25, 23, 8)",
+        [],
+    )
+    .expect("insert new GENERATING checkpoint");
+    assert_eq!(
+        probe.poll_new_in_progress_checkpoint_async(20).await,
+        Some(25)
+    );
+
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn transcript_monitor_emits_compaction_live_on_in_progress_checkpoint_then_compacted_on_done() {
+    let tmp = std::env::temp_dir().join(format!(
+        "orbit_agy_ckpt_live_done_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let logs = tmp.join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).expect("mkdir logs");
+    let transcript = logs.join("transcript_full.jsonl");
+
+    // 1. Write CHECKPOINT in RUNNING state
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 30,
+                "type": "CHECKPOINT",
+                "status": "RUNNING"
+            })
+        ),
+    )
+    .expect("write RUNNING checkpoint");
+
+    // Foreground silent mode emits BgTaskDelta::Compacting
+    let mut fg_mon = AgyTranscriptMonitor::from_brain_dir_with_session(tmp.clone(), "sess_fg_live");
+    let fg_deltas_1 = fg_mon.poll_foreground_bg_deltas();
+    assert!(
+        fg_deltas_1
+            .iter()
+            .any(|d| matches!(d, BgTaskDelta::Compacting { step_idx: 30 })),
+        "foreground monitor must emit BgTaskDelta::Compacting on RUNNING checkpoint, got {fg_deltas_1:?}"
+    );
+    // Repeated poll while unchanged must NOT duplicate BgTaskDelta::Compacting
+    assert!(fg_mon.poll_foreground_bg_deltas().is_empty());
+
+    // Post-turn wakeup mode emits WakeupStep::Notice { level: "compaction_live" }
+    let mut wake_mon = AgyTranscriptMonitor::from_brain_dir_subagent(tmp.clone(), "sess_wake_live");
+    let wake_steps_1 = wake_mon.poll_post_turn_wakeup();
+    assert!(wake_steps_1.iter().any(|s| matches!(
+        s,
+        WakeupStep::Notice { level, message, .. }
+            if level == "compaction_live" && message == "Compacting context…"
+    )));
+    assert!(wake_mon.poll_post_turn_wakeup().is_empty());
+
+    // 2. Rewrite CHECKPOINT to DONE with token counts
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 30,
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "input_tokens": 1200,
+                "output_tokens": 350,
+                "cache_read_tokens": 400
+            })
+        ),
+    )
+    .expect("rewrite DONE checkpoint");
+
+    let fg_deltas_2 = fg_mon.poll_foreground_bg_deltas();
+    assert!(
+        fg_deltas_2
+            .iter()
+            .any(|d| matches!(d, BgTaskDelta::Compacted { manual: false }))
+    );
+    let fg_usage = fg_mon.pending_usage.clone();
+    assert_eq!(fg_usage.input_tokens, 1200);
+    assert_eq!(fg_usage.output_tokens, 350);
+    assert_eq!(fg_usage.cache_read_tokens, 400);
+
+    let wake_steps_2 = wake_mon.poll_post_turn_wakeup();
+    assert!(wake_steps_2.iter().any(|s| matches!(
+        s,
+        WakeupStep::Notice { level, message, .. }
+            if level == "compaction" && message == "Context compacted automatically"
+    )));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

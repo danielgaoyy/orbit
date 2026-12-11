@@ -3821,6 +3821,14 @@
       "value": "デフォルト権限モード"
     },
     {
+      "name": "settings_general_enter_to_send",
+      "value": "改行キーで送信"
+    },
+    {
+      "name": "settings_general_enter_to_send_desc",
+      "value": "キーボード右下の改行キーを送信ボタンとして使います"
+    },
+    {
       "name": "settings_general_language_hint",
       "value": "変更は保存され、対応画面に即時反映されます。"
     },
@@ -5325,10 +5333,6 @@
       "value": "サイズ超過"
     },
     {
-      "name": "stage_interrupt_and_continue",
-      "value": "中断して続行"
-    },
-    {
       "name": "stage_interrupt_and_deliver",
       "value": "中断して配信"
     },
@@ -5455,10 +5459,6 @@
     {
       "name": "stage_show_more",
       "value": "もっと見る"
-    },
-    {
-      "name": "stage_stalled_hint",
-      "value": "90秒以上進捗がありません"
     },
     {
       "name": "stage_table_dimensions",

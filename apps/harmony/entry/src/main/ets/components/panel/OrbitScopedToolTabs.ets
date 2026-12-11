@@ -460,6 +460,7 @@ export struct OrbitScopedSideQuestionTabView {
               val
             );
           })
+          .enterKeyType(EnterKeyType.Send)
           .onSubmit(() => {
             this.submitQuestion();
           })

@@ -52,7 +52,8 @@ import {
   detectActiveTriggerAtCaret,
   reconcileComposerCaretOnChange,
   reconcileComposerCaretOnSelection,
-  resolveHarmonyComposerRightAction
+  resolveHarmonyComposerRightAction,
+  shouldSubmitOnComposerEnterKey
 } from './ComposerDispatchLogic';
 import {
   handleOrbitHorizontalDidScroll,
@@ -890,6 +891,26 @@ export struct OmniComposer {
       undefined,
       this.store.composerHasVoiceOrigin
     );
+  }
+
+  private handleComposerKeyboardSubmit(event?: SubmitEvent): void {
+    if (Date.now() - this.lastSubmitAtMs < 180) {
+      return;
+    }
+    if (this.store.isStagingAttachment) {
+      this.dispatchWithBehavior(this.store.activeTurnSendBehavior);
+      if (event !== undefined) {
+        event.keepEditableState();
+      }
+      return;
+    }
+    if (!this.canSend()) {
+      if (event !== undefined) {
+        event.keepEditableState();
+      }
+      return;
+    }
+    this.dispatchWithBehavior(this.store.activeTurnSendBehavior);
   }
 
   private queryCtrlPressed(event: KeyEvent): boolean {
@@ -2867,6 +2888,7 @@ export struct OmniComposer {
               bottom: OrbitTokens.SPACE_SM
             })
             .enableKeyboardOnFocus(false)
+            .enterKeyType(this.store.enterToSend ? EnterKeyType.Send : EnterKeyType.NEW_LINE)
             .onFocus((): void => {
               this.store.shellStore.setTextInputFocused(true);
             })
@@ -2905,6 +2927,12 @@ export struct OmniComposer {
             })
             .onKeyEvent((event: KeyEvent): void => {
               this.handleTextAreaKeyEvent(event);
+            })
+            .onSubmit((enterKey: EnterKeyType, event?: SubmitEvent): void => {
+              if (!shouldSubmitOnComposerEnterKey(enterKey)) {
+                return;
+              }
+              this.handleComposerKeyboardSubmit(event);
             })
         }
         .width('100%')

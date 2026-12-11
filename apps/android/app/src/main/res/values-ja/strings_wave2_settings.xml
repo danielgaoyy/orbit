@@ -69,6 +69,8 @@
     <string name="w2_settings_send_steer_desc">対応プロバイダーではターン途中で指示を注入</string>
     <string name="w2_settings_send_interrupt">中断して送信</string>
     <string name="w2_settings_send_interrupt_desc">実行を即座に停止して新しいプロンプトを送信</string>
+    <string name="w2_settings_enter_to_send">改行キーで送信</string>
+    <string name="w2_settings_enter_to_send_desc">キーボード右下の改行キーを送信ボタンとして使います</string>
     <string name="w2_settings_general_language_section">言語</string>
     <string name="w2_settings_general_language_row">アプリの言語</string>
     <string name="w2_settings_general_language_hint">システム言語または Android のアプリ別言語設定に従います。</string>

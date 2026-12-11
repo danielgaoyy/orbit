@@ -221,6 +221,7 @@ sealed interface StageDisplayRow {
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
         val label: String,
+        val isLive: Boolean = false,
     ) : StageDisplayRow {
         override val contentType: StageRowContentType = StageRowContentType.COMPACTION
     }
@@ -552,6 +553,12 @@ fun resolveTurnForkUpToSeq(turn: FfiStageTurn): ULong? {
     scan(turn.liveSegments)
     turn.displaySegments?.let(::scan)
     return maxSeq.takeIf { it > 0uL }
+}
+
+internal fun isLiveCompactionSegment(key: String, label: String): Boolean {
+    if (key.startsWith("compact-live-")) return true
+    val lower = label.lowercase()
+    return lower.contains("compacting") || lower.contains("compaction requested")
 }
 
 internal fun isAgentMessageDelegatedBubble(msg: FfiTimelineItem.AgentMessage): Boolean =
@@ -1007,6 +1014,7 @@ private fun appendSingleTurnRows(
                 topSpacingDp = nextTopGap(),
                 isTurnActive = isTurnActive,
                 label = "",
+                isLive = isTurnActive && turn.compactions.isEmpty(),
             )
         )
     } else if (userPrompt != null) {
@@ -1178,14 +1186,18 @@ private fun appendSingleTurnRows(
                     }
 
                     is FfiTurnLiveSegment.Compaction -> {
-                        pushRow(
-                            StageDisplayRow.Compaction(
-                                stableKey = "comp:${seg.key}",
-                                topSpacingDp = nextTopGap(),
-                                isTurnActive = isTurnActive,
-                                label = seg.label,
+                        val live = isLiveCompactionSegment(seg.key, seg.label)
+                        if (!live || isTurnActive) {
+                            pushRow(
+                                StageDisplayRow.Compaction(
+                                    stableKey = "comp:${seg.key}",
+                                    topSpacingDp = nextTopGap(),
+                                    isTurnActive = isTurnActive,
+                                    label = seg.label,
+                                    isLive = live && isTurnActive,
+                                )
                             )
-                        )
+                        }
                     }
 
                     is FfiTurnLiveSegment.Wakeup -> {

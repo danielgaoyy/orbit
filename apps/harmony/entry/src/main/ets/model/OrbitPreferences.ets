@@ -19,6 +19,7 @@ const PREFS_NAME: string = 'orbit_harmony_prefs';
 const KEY_THEME_MODE: string = 'orbit.harmony.v2.theme_mode';
 const KEY_APP_LANGUAGE: string = 'orbit.harmony.v2.app_language';
 const KEY_ACTIVE_TURN_SEND_BEHAVIOR: string = 'orbit.harmony.v2.active_turn_send_behavior';
+const KEY_ENTER_TO_SEND: string = 'orbit.harmony.v2.enter_to_send';
 const KEY_STEP_DISPLAY_MODE: string = 'orbit.harmony.v2.step_display_mode';
 const KEY_PINNED_THREADS: string = 'orbit.harmony.v2.pinned_threads_json';
 const KEY_MIGRATED_THREAD_PREFS_V1: string = 'orbit.harmony.v2.migrated_thread_prefs';
@@ -511,6 +512,23 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
   public setActiveTurnSendBehavior(behavior: string): void {
     const normalized = behavior === 'steer' ? 'steer' : 'queue';
     this.writePrefsOnlyStringSync(KEY_ACTIVE_TURN_SEND_BEHAVIOR, normalized, 'active turn send behavior');
+  }
+
+  public getEnterToSend(): boolean {
+    if (this.prefs === null) {
+      return true;
+    }
+    try {
+      const raw = this.prefs.getSync(KEY_ENTER_TO_SEND, 'true');
+      return raw !== 'false';
+    } catch (err) {
+      orbitLogWarn('OrbitPrefs', 'Failed to read enter_to_send preference', err as Object);
+    }
+    return true;
+  }
+
+  public setEnterToSend(enabled: boolean): void {
+    this.writePrefsOnlyStringSync(KEY_ENTER_TO_SEND, enabled ? 'true' : 'false', 'enter to send');
   }
 
   public getSavedStepDisplayMode(): StepDisplayMode | null {

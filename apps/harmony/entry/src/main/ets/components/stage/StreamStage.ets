@@ -2887,8 +2887,7 @@ export struct StreamStage {
                           row: row,
                           hostId: this.store.selectedHostId,
                           agentId: this.store.selectedAgentId,
-                          cwd: this.store.activeCwd,
-                          allowInterrupt: true
+                          cwd: this.store.activeCwd
                         })
                           .reuse({ reuseId: (): string => resolveStepGroupReuseId(row) })
                       } else if (row.kind === 'md_code') {
@@ -2916,10 +2915,7 @@ export struct StreamStage {
                           .reuse({ reuseId: (): string => 'user_prompt' })
                       } else if (row.kind === 'notice_divider') {
                         StageNoticeDividerRow({
-                          row: row,
-                          hostId: this.store.selectedHostId,
-                          agentId: this.store.selectedAgentId,
-                          allowInterrupt: true
+                          row: row
                         })
                           .reuse({ reuseId: (): string => `notice_divider:${row.dividerSubKind}` })
                       } else if (row.kind === 'turn_meta') {

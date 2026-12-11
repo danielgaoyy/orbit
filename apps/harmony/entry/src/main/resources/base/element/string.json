@@ -3821,6 +3821,14 @@
       "value": "Default Permission Mode"
     },
     {
+      "name": "settings_general_enter_to_send",
+      "value": "Return Key Sends Message"
+    },
+    {
+      "name": "settings_general_enter_to_send_desc",
+      "value": "Use the keyboard's bottom-right key to send prompts"
+    },
+    {
       "name": "settings_general_language_hint",
       "value": "Changes apply immediately where supported and persist across restarts."
     },
@@ -5325,10 +5333,6 @@
       "value": "Too large"
     },
     {
-      "name": "stage_interrupt_and_continue",
-      "value": "Interrupt & Continue"
-    },
-    {
       "name": "stage_interrupt_and_deliver",
       "value": "Interrupt & Deliver"
     },
@@ -5455,10 +5459,6 @@
     {
       "name": "stage_show_more",
       "value": "Show more"
-    },
-    {
-      "name": "stage_stalled_hint",
-      "value": "No visible progress for over 90 seconds"
     },
     {
       "name": "stage_table_dimensions",

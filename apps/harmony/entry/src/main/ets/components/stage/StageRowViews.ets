@@ -63,13 +63,6 @@ const FOOTER_ACTION_HIT_REGION: Rectangle = {
 };
 const FOOTER_ACTION_OPTICAL_OUTDENT_VP: number = -(OrbitTokens.CONTROL_SM - 14) / 2;
 
-// Expands 36vp (`CONTROL_SM`) stall action capsule vertically to >=40vp while preserving full
-// 100% bounds when text wraps taller at 1.45x chrome font scale.
-const STALL_ACTION_HIT_REGIONS: Array<Rectangle> = [
-  { x: 0, y: 0, width: '100%', height: '100%' },
-  { x: 0, y: -2, width: '100%', height: OrbitTokens.HIT_COMPACT }
-];
-
 const LOAD_OLDER_PILL_SURFACE_MOD: OrbitSurfaceModifier = orbitSurface(
   ORBIT_COLOR.overlay,
   ORBIT_COLOR.hairline,
@@ -367,7 +360,6 @@ export struct StageStepGroupRow {
   @Param hostId: string = '';
   @Param agentId: string = '';
   @Param cwd: string = '';
-  @Param allowInterrupt: boolean = true;
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
 
@@ -440,7 +432,6 @@ export struct StageStepGroupRow {
         hostId: this.hostId,
         agentId: this.agentId,
         cwd: this.cwd,
-        allowInterrupt: this.allowInterrupt,
         crewHostId: this.crewHostId,
         crewAgentId: this.crewAgentId,
         onToggleStepsExpanded: (nextExpanded: boolean): void => {
@@ -944,11 +935,6 @@ export struct StageMarkdownMediaRow {
 @ComponentV2
 export struct StageNoticeDividerRow {
   @Param @Require row: OrbitStageRow;
-  @Param hostId: string = '';
-  @Param agentId: string = '';
-  @Param allowInterrupt: boolean = true;
-
-  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   build() {
     Column() {
@@ -1124,74 +1110,24 @@ export struct StageNoticeDividerRow {
           .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
           .alignItems(VerticalAlign.Center)
           .accessibilityGroup(true)
-        } else if (this.row.dividerSubKind === 'stall') {
-          Column({ space: OrbitTokens.SPACE_SM }) {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              Stack({ alignContent: Alignment.Center }) {
-                // Zero-width meta-line spacer keeps the alert icon aligned with line 1 at 1.0x–1.45x.
-                Text(' ') // i18n-ignore
-                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
-                  .lineHeight(OrbitTokens.LINE_HEIGHT_META)
-                  .width(0)
-                  .accessibilityLevel('no')
-
-                OrbitIcon({
-                  icon: $r('app.media.ic_lucide_triangle_alert'),
-                  iconSize: 13,
-                  iconColor: ORBIT_COLOR.statusWarning
-                })
-                  .accessibilityLevel('no')
-              }
-              .width(14)
+        } else if (this.row.dividerSubKind === 'compacting') {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_fold_vertical'),
+              iconSize: 13,
+              iconColor: ORBIT_COLOR.fgMuted
+            })
               .flexShrink(0)
               .accessibilityLevel('no')
-
-              Text($r('app.string.stage_stalled_hint'))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
-                .lineHeight(OrbitTokens.LINE_HEIGHT_META)
-                .maxLines(3)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Top)
-            .accessibilityGroup(true)
-
-            if (this.allowInterrupt) {
-              Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(
-                  orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
-                )
-                .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
-                .padding({
-                  left: OrbitTokens.SPACE_MD,
-                  right: OrbitTokens.SPACE_MD,
-                  top: OrbitTokens.SPACE_XS,
-                  bottom: OrbitTokens.SPACE_XS
-                })
-                .responseRegion(STALL_ACTION_HIT_REGIONS)
-                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
-                .hoverEffect(HoverEffect.Highlight)
-                .onClick((): void => {
-                  this.store.triggerHapticPreset('selection');
-                  this.store.interruptAndContinueCurrentAgent(
-                    this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
-                    this.agentId.trim().length > 0 ? this.agentId.trim() : undefined
-                  );
-                })
-            }
+            Text($r('app.string.context_compacting_toast'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(1)
           }
-          .width('100%')
-          .padding({
-            left: OrbitTokens.SPACE_MD,
-            right: OrbitTokens.SPACE_MD,
-            top: OrbitTokens.SPACE_SM,
-            bottom: OrbitTokens.SPACE_SM
-          })
-          .backgroundColor(ORBIT_COLOR.statusWarningSoft)
-          .borderRadius(OrbitTokens.RADIUS_SM)
-          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-          .alignItems(HorizontalAlign.Start)
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
+          .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
         }
       }
       .width('100%')
@@ -1486,7 +1422,6 @@ export struct StageRowItemView {
   @Param allowRewind: boolean = true;
   @Param allowFork: boolean = true;
   @Param canForkWorktree: boolean = false;
-  @Param allowInterrupt: boolean = true;
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
   @Param inSheet: boolean = false;
@@ -1524,7 +1459,6 @@ export struct StageRowItemView {
         hostId: this.hostId,
         agentId: this.agentId,
         cwd: this.cwd,
-        allowInterrupt: this.allowInterrupt,
         crewHostId: this.crewHostId,
         crewAgentId: this.crewAgentId
       })
@@ -1551,10 +1485,7 @@ export struct StageRowItemView {
       StageMarkdownMediaRow({ row: this.row })
     } else if (this.row.kind === 'notice_divider') {
       StageNoticeDividerRow({
-        row: this.row,
-        hostId: this.hostId,
-        agentId: this.agentId,
-        allowInterrupt: this.allowInterrupt
+        row: this.row
       })
         .reuse({ reuseId: (): string => `notice_divider:${this.row.dividerSubKind}` })
     } else if (this.row.kind === 'turn_meta') {
@@ -1587,7 +1518,6 @@ export struct StageScopedRowsList {
   @Param cwd: string = '';
   @Param isGenerating: boolean = false;
   @Param bottomInsetVp: number = OrbitTokens.SPACE_MD;
-  @Param allowInterrupt: boolean = true;
   @Param crewHostId: string = '';
   @Param crewAgentId: string = '';
   @Param inSheet: boolean = false;
@@ -1904,7 +1834,6 @@ export struct StageScopedRowsList {
                       hostId: this.hostId,
                       agentId: this.agentId,
                       cwd: this.cwd,
-                      allowInterrupt: this.allowInterrupt,
                       crewHostId: this.crewHostId,
                       crewAgentId: this.crewAgentId
                     })
@@ -1934,10 +1863,7 @@ export struct StageScopedRowsList {
                       .reuse({ reuseId: (): string => this.isProviderSubagent ? 'user_prompt_directive' : 'user_prompt' })
                   } else if (row.kind === 'notice_divider') {
                     StageNoticeDividerRow({
-                      row: row,
-                      hostId: this.hostId,
-                      agentId: this.agentId,
-                      allowInterrupt: this.allowInterrupt
+                      row: row
                     })
                       .reuse({ reuseId: (): string => `notice_divider:${row.dividerSubKind}` })
                   } else if (row.kind === 'turn_meta') {
@@ -1958,7 +1884,6 @@ export struct StageScopedRowsList {
                       allowRewind: false,
                       allowFork: false,
                       canForkWorktree: false,
-                      allowInterrupt: this.allowInterrupt,
                       crewHostId: this.crewHostId,
                       crewAgentId: this.crewAgentId,
                       inSheet: this.inSheet,

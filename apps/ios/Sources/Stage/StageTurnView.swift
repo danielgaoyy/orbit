@@ -785,7 +785,14 @@ struct StageTurnView: View, Equatable {
     var body: some View {
         Group {
             if turn.isCompactionCommand && turn.liveSegments.isEmpty && turn.terminalReply == nil {
-                compactionDivider(label: OrbitL10n.tr("Context compacted"))
+                if isTurnActive && turn.compactions.isEmpty {
+                    InlineCompactingActivityView(
+                        startedAtMs: turn.startedAtMs,
+                        isHostOnline: isHostOnline
+                    )
+                } else {
+                    compactionDivider(label: OrbitL10n.tr("Context compacted"))
+                }
             } else {
                 VStack(alignment: .leading, spacing: OrbitSpacing.md) {
                     if let promptItem = turn.userPrompt,
@@ -1307,8 +1314,17 @@ struct StageTurnView: View, Equatable {
                         TurnNoticeRow(level: level, message: message, retry: retry)
                     }
 
-                case let .compaction(_, label):
-                    compactionDivider(label: OrbitStageLocalization.localizeCompactionLabel(label))
+                case let .compaction(segKey, label):
+                    if OrbitStageParityLogic.isLiveCompactionSegment(key: segKey, label: label) {
+                        if isTurnActive {
+                            InlineCompactingActivityView(
+                                startedAtMs: turn.trailingActivityStartedAtMs ?? turn.latestActivityMs ?? turn.startedAtMs,
+                                isHostOnline: isHostOnline
+                            )
+                        }
+                    } else {
+                        compactionDivider(label: OrbitStageLocalization.localizeCompactionLabel(label))
+                    }
 
                 case let .wakeup(_, label):
                     compactionDivider(
@@ -1835,6 +1851,37 @@ struct InlineLiveElapsedText: View {
                 }
             }
         }
+    }
+}
+
+struct InlineCompactingActivityView: View {
+    let startedAtMs: Int64?
+    var isHostOnline: Bool = true
+
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            OrbitPulsingSymbolView(
+                systemName: OrbitStageParityLogic.compactionSymbol,
+                isActive: true,
+                color: palette.fgSecondary
+            )
+            .frame(width: 16, alignment: .center)
+            Text(OrbitL10n.tr("Compacting context…"))
+                .font(OrbitTypography.subhead(.regular))
+                .foregroundStyle(palette.fgSecondary)
+                .lineLimit(1)
+            InlineLiveElapsedText(
+                startedAtMs: startedAtMs,
+                latestActivityMs: nil,
+                isHostOnline: isHostOnline
+            )
+            .layoutPriority(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
     }
 }
 

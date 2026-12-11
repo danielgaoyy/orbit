@@ -1611,7 +1611,6 @@ export struct OrbitScopedSubagentTabView {
             bottomInsetVp: this.hasVisibleScopedGateDock
               ? OrbitTokens.SPACE_MD
               : this.resolvedBottomSafeInsetVp(OrbitTokens.SPACE_LG),
-            allowInterrupt: this.effectiveChildAgentId !== null,
             crewHostId: this.effectiveChildAgentId !== null ? this.effectiveHostId : this.directParentHostId,
             crewAgentId: this.effectiveChildAgentId !== null ? this.effectiveChildAgentId : this.directParentAgentId,
             inSheet: this.compactSheetMode,
@@ -2154,6 +2153,7 @@ export struct OrbitScopedPeerTabView {
           .onChange((val: string): void => {
             this.draftMsg = val;
           })
+          .enterKeyType(EnterKeyType.Send)
           .onSubmit((): void => {
             this.sendToPeer();
           })

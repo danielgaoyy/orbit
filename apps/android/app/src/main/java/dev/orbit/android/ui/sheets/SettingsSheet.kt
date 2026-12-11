@@ -2435,15 +2435,20 @@ internal const val ORBIT_SETTINGS_PREFS_NAME = "orbit_android_prefs"
 internal const val KEY_DEFAULT_PERMISSION_MODE = "default_permission_mode_v1"
 internal const val KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS = "default_permission_mode_updated_at_ms_v1"
 internal const val KEY_ACTIVE_TURN_SEND_BEHAVIOR = "active_turn_send_behavior_v1"
+internal const val KEY_ENTER_TO_SEND = "enter_to_send_v1"
 
 private val orbitDefaultPermissionModeState = MutableStateFlow<FfiSessionMode?>(null)
 private val orbitSendBehaviorSlugState = MutableStateFlow<String?>(null)
+private val orbitEnterToSendState = MutableStateFlow<Boolean?>(null)
 
 internal val OrbitDefaultPermissionModeFlow: StateFlow<FfiSessionMode?> =
     orbitDefaultPermissionModeState.asStateFlow()
 
 internal val OrbitSendBehaviorSlugFlow: StateFlow<String?> =
     orbitSendBehaviorSlugState.asStateFlow()
+
+internal val OrbitEnterToSendFlow: StateFlow<Boolean?> =
+    orbitEnterToSendState.asStateFlow()
 
 internal fun normalizeSendBehaviorSlug(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
     "steer" -> "steer"
@@ -2520,6 +2525,18 @@ internal fun saveSendBehaviorSlug(context: Context, slug: String) {
         .putString(KEY_ACTIVE_TURN_SEND_BEHAVIOR, normalized)
         .apply()
     orbitSendBehaviorSlugState.value = normalized
+}
+
+internal fun loadSavedEnterToSend(context: Context): Boolean =
+    context.getSharedPreferences(ORBIT_SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+        .getBoolean(KEY_ENTER_TO_SEND, true)
+
+internal fun saveEnterToSend(context: Context, enabled: Boolean) {
+    context.getSharedPreferences(ORBIT_SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putBoolean(KEY_ENTER_TO_SEND, enabled)
+        .apply()
+    orbitEnterToSendState.value = enabled
 }
 
 internal fun hostConnectionDotColor(

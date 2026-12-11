@@ -252,6 +252,7 @@ export struct SideQuestionSheet {
             .onChange((val: string): void => {
               this.questionDraft = val;
             })
+            .enterKeyType(EnterKeyType.Send)
             .onSubmit((): void => {
               this.submitQuestion();
             })

@@ -324,4 +324,102 @@ describe("Stage stall detection and streaming-tail trailing activity", () => {
     );
     assert.match(workingHtml, /Thinking/);
   });
+
+  it("renders CompactingStatusRow without trailing Thinking… on live compaction and hides orphaned compact-live segments when settled", async () => {
+    const { TurnStageSection } = await server.ssrLoadModule(
+      "/src/components/stage/stage-turn-card.tsx",
+    );
+
+    const now = Date.now();
+    const base = makeStreamingAssistantTurn(now - 5_000, now - 300_000);
+    const liveCompactTurn: StageTurnView = {
+      ...base,
+      has_active_item: true,
+      trailing_activity_started_at_ms: now - 5_000,
+      live_segments: [
+        {
+          kind: "compaction",
+          key: "compact-live-9",
+          label: "Compacting context…",
+        },
+      ],
+    };
+
+    const liveHtml = renderToStaticMarkup(
+      createElement(TurnStageSection, {
+        turn: liveCompactTurn,
+        isTurnActive: true,
+        isLastTurn: true,
+        hasLiveBackgroundTasks: false,
+        agentStatusLabel: "Running",
+        isNetworkOffline: false,
+        autoFoldCompleted: true,
+        hostId: "local",
+        cwd: "/tmp/repo",
+        agentId: "ag_1",
+        thinkingSignature: "",
+        getThinkingDurationMs: () => null,
+        holdViewport: () => {},
+        onRequestRewind: () => {},
+        onPreviewImage: () => {},
+      }),
+    );
+    assert.match(liveHtml, /Compacting context/);
+    assert.match(liveHtml, />5s<\/span>/);
+    assert.doesNotMatch(liveHtml, /Thinking…|Thinking\.\.\./);
+
+    const doneCompactTurn: StageTurnView = {
+      ...base,
+      has_active_item: true,
+      live_segments: [
+        {
+          kind: "compaction",
+          key: "compact-10",
+          label: "Context compacted automatically",
+        },
+      ],
+    };
+    const doneActiveHtml = renderToStaticMarkup(
+      createElement(TurnStageSection, {
+        turn: doneCompactTurn,
+        isTurnActive: true,
+        isLastTurn: true,
+        hasLiveBackgroundTasks: false,
+        agentStatusLabel: "Running",
+        isNetworkOffline: false,
+        autoFoldCompleted: true,
+        hostId: "local",
+        cwd: "/tmp/repo",
+        agentId: "ag_1",
+        thinkingSignature: "",
+        getThinkingDurationMs: () => null,
+        holdViewport: () => {},
+        onRequestRewind: () => {},
+        onPreviewImage: () => {},
+      }),
+    );
+    assert.match(doneActiveHtml, /Context compacted automatically/i);
+    assert.match(doneActiveHtml, /Thinking/);
+
+    const orphanedInactiveHtml = renderToStaticMarkup(
+      createElement(TurnStageSection, {
+        turn: { ...liveCompactTurn, has_active_item: false },
+        isTurnActive: false,
+        isLastTurn: true,
+        hasLiveBackgroundTasks: false,
+        agentStatusLabel: "Idle",
+        isNetworkOffline: false,
+        autoFoldCompleted: true,
+        hostId: "local",
+        cwd: "/tmp/repo",
+        agentId: "ag_1",
+        thinkingSignature: "",
+        getThinkingDurationMs: () => null,
+        holdViewport: () => {},
+        onRequestRewind: () => {},
+        onPreviewImage: () => {},
+      }),
+    );
+    assert.doesNotMatch(orphanedInactiveHtml, /Context compacted|Compacting context/i);
+  });
 });

@@ -2,15 +2,13 @@ import { StepDisplayMode, TurnFoldHintDto } from '../../model/OrbitTypes';
 import {
   OrbitLiveSegmentModel,
   OrbitStageTurnModel,
-  OrbitTimelineItemModel,
-  STAGE_STALL_THRESHOLD_MS
+  OrbitTimelineItemModel
 } from '../../model/viewmodels/OrbitStageModels';
 import {
   isAgentBackgroundWaiting,
   isAgentForegroundRunning
 } from '../composer/ComposerDispatchLogic';
 
-export { STAGE_STALL_THRESHOLD_MS };
 export const STAGE_LONG_STEP_LIST_THRESHOLD: number = 12;
 export const STAGE_RECENT_VISIBLE_STEP_COUNT: number = 8;
 export const STEP_GROUP_AUTO_COLLAPSE_DELAY_MS: number = 300;
@@ -146,15 +144,11 @@ export function shouldAutoExpandToolRow(
   return itemType === 'tool_call' && (status === 'failed' || status === 'denied');
 }
 
-export function isTurnStalled(
-  hasActiveItem: boolean,
-  latestActivityMs: number | null,
-  latestVisibleProgressMs: number | null
-): boolean {
-  if (!hasActiveItem || latestActivityMs === null || latestVisibleProgressMs === null) {
-    return false;
+export function isLiveCompactionSegment(segKey: string, label: string): boolean {
+  if (segKey.startsWith('compact-live-')) {
+    return true;
   }
-  return (latestActivityMs - latestVisibleProgressMs) >= STAGE_STALL_THRESHOLD_MS;
+  return /compacting|compaction requested/i.test(label);
 }
 
 /**

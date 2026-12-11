@@ -240,6 +240,7 @@ public final class OrbitComposerState: ObservableObject {
         }
     }
     @Published public var dismissedGoalIds: [String] = []
+    @Published public var enterToSend: Bool = true
     @Published public var isAutocompleteActive: Bool = false
     public var isFocused: Bool = false {
         didSet {
@@ -248,6 +249,7 @@ public final class OrbitComposerState: ObservableObject {
     }
 
     public static let defaultSendBehaviorDefaultsKey = "orbit.ios.defaultSendBehavior"
+    public static let enterToSendDefaultsKey = "orbit.ios.enterToSend"
 
     private struct DraftSignature: Equatable {
         let textByteCount: Int
@@ -319,6 +321,9 @@ public final class OrbitComposerState: ObservableObject {
     private var lastPersistedSignatureByScope: [String: DraftSignature] = [:]
 
     public init() {
+        if UserDefaults.standard.object(forKey: Self.enterToSendDefaultsKey) != nil {
+            enterToSend = UserDefaults.standard.bool(forKey: Self.enterToSendDefaultsKey)
+        }
         hydrateDefaultDeliveryBehaviorFromDefaults()
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
@@ -363,6 +368,13 @@ public final class OrbitComposerState: ObservableObject {
         if deliveryBehavior != next {
             deliveryBehavior = next
         }
+    }
+
+    public func setEnterToSend(_ enabled: Bool) {
+        if enterToSend != enabled {
+            enterToSend = enabled
+        }
+        UserDefaults.standard.set(enabled, forKey: Self.enterToSendDefaultsKey)
     }
 
     public func requestFocus() {

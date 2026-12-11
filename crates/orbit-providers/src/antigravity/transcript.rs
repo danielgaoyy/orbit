@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use orbit_protocol::{BackgroundTaskInfo, ToolCallDetail, ToolCallStatus};
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -498,6 +499,9 @@ pub(super) enum BgTaskDelta {
         ids: Option<Vec<String>>,
     },
     WakeupActivity,
+    Compacting {
+        step_idx: u64,
+    },
     Compacted {
         manual: bool,
     },
@@ -3031,6 +3035,7 @@ struct TranscriptStepHeader<'a> {
 #[derive(Debug, Clone)]
 pub(super) enum DeferredTailKind {
     InProgressPlanner { step_idx: u64, thinking: String },
+    InProgressCheckpoint,
     InProgressGenericPending,
     IncompleteLine,
 }
@@ -3320,6 +3325,7 @@ pub(super) struct AgyTranscriptMonitor {
     pub(super) observed_model: Option<String>,
     pub(super) pending_usage: AgyTurnUsageAccumulator,
     pub(super) pending_live_context_update: Option<Option<u64>>,
+    pub(super) notified_live_checkpoint_steps: HashSet<u64>,
     #[cfg(test)]
     pub(super) json_parse_count: u64,
 }
@@ -3371,6 +3377,7 @@ impl AgyTranscriptMonitor {
             observed_model: None,
             pending_usage: AgyTurnUsageAccumulator::default(),
             pending_live_context_update: None,
+            notified_live_checkpoint_steps: HashSet::new(),
             #[cfg(test)]
             json_parse_count: 0,
         }
@@ -3388,6 +3395,15 @@ impl AgyTranscriptMonitor {
 
     pub(super) fn max_seen_step(&self) -> u64 {
         self.max_seen_step
+    }
+
+    pub(super) fn mark_live_checkpoint_notified(&mut self, step_idx: u64) -> bool {
+        if self.notified_live_checkpoint_steps.len() >= 64
+            && let Some(&min_step) = self.notified_live_checkpoint_steps.iter().min()
+        {
+            self.notified_live_checkpoint_steps.remove(&min_step);
+        }
+        self.notified_live_checkpoint_steps.insert(step_idx)
     }
 
     pub(super) fn active_path(&self) -> Option<&Path> {
@@ -3885,6 +3901,15 @@ impl AgyTranscriptMonitor {
                 self.foreground_settled_at = None;
                 self.foreground_bg_tool_only_at = None;
             }
+            DeferredTailKind::InProgressCheckpoint => {
+                self.has_unfinished_foreground_step = true;
+                self.foreground_planner_settled = false;
+                self.foreground_settled_at = None;
+                self.foreground_bg_tool_only_at = None;
+                if !silent && self.in_wakeup {
+                    self.last_wakeup_activity_at = Some(Instant::now());
+                }
+            }
             DeferredTailKind::InProgressGenericPending => {
                 self.has_unfinished_foreground_step = true;
                 self.foreground_planner_settled = false;
@@ -4216,6 +4241,14 @@ impl AgyTranscriptMonitor {
                         || s.eq_ignore_ascii_case("WAITING")
                         || s.eq_ignore_ascii_case("WAITING_FOR_USER")
                 }))
+                || (st_type == "CHECKPOINT"
+                    && hdr.status.as_deref().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("PENDING")
+                            || s.eq_ignore_ascii_case("RUNNING")
+                            || s.eq_ignore_ascii_case("GENERATING")
+                            || s.eq_ignore_ascii_case("WAITING")
+                            || s.eq_ignore_ascii_case("QUEUED")
+                    }))
                 || (st_type == "GENERIC"
                     && hdr.status.as_deref().is_some_and(|s| {
                         s.eq_ignore_ascii_case("PENDING")
@@ -4301,6 +4334,33 @@ impl AgyTranscriptMonitor {
                 step_idx,
                 thinking: th.to_string(),
             });
+        }
+
+        if step_type == "CHECKPOINT"
+            && matches!(
+                status.as_str(),
+                "PENDING" | "RUNNING" | "GENERATING" | "WAITING" | "QUEUED"
+            )
+        {
+            if step_idx != u64::MAX && self.mark_live_checkpoint_notified(step_idx) {
+                bg_deltas.push(BgTaskDelta::Compacting { step_idx });
+                if !silent {
+                    self.last_in_progress_heartbeat = Some(Instant::now());
+                    if self.in_wakeup {
+                        self.last_wakeup_activity_at = Some(Instant::now());
+                    }
+                    out.push(WakeupStep::Notice {
+                        level: "compaction_live".into(),
+                        message: "Compacting context…".into(),
+                        dedupe_key: Some(format!("notice:compaction_live:{step_idx}")),
+                    });
+                }
+            }
+            self.has_unfinished_foreground_step = true;
+            self.foreground_planner_settled = false;
+            self.foreground_settled_at = None;
+            self.foreground_bg_tool_only_at = None;
+            return LineStepControl::StopDeferred(DeferredTailKind::InProgressCheckpoint);
         }
 
         if step_type == "GENERIC"
@@ -4816,6 +4876,7 @@ impl AgyTranscriptMonitor {
         }
 
         if step_type == "CHECKPOINT" {
+            self.notified_live_checkpoint_steps.remove(&step_idx);
             if status == "DONE" {
                 let in_toks = step
                     .get("input_tokens")
@@ -5083,5 +5144,112 @@ impl AgyTranscriptMonitor {
         }
 
         LineStepControl::Continue
+    }
+}
+
+const AGY_DB_STEP_TYPE_CHECKPOINT: i64 = 23;
+
+const fn is_agy_db_in_progress_status(status: i64) -> bool {
+    matches!(status, 1 | 2 | 8 | 9 | 11)
+}
+
+type CheckpointFileSig = (u64, Option<SystemTime>);
+type CheckpointDbFingerprint = (Option<CheckpointFileSig>, Option<CheckpointFileSig>);
+
+fn read_checkpoint_file_sig(path: &Path) -> Option<CheckpointFileSig> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn query_latest_in_progress_checkpoint_sync(
+    db_path: &Path,
+    max_seen_step: u64,
+) -> Result<Option<u64>, rusqlite::Error> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(50))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT idx, step_type, status FROM steps ORDER BY idx DESC LIMIT 4")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let idx: i64 = row.get(0)?;
+        let step_type: i64 = row.get(1)?;
+        let status: i64 = row.get(2)?;
+        if step_type == AGY_DB_STEP_TYPE_CHECKPOINT
+            && is_agy_db_in_progress_status(status)
+            && idx >= 0
+            && (idx as u64) > max_seen_step
+        {
+            return Ok(Some(idx as u64));
+        }
+    }
+    Ok(None)
+}
+
+/// Strictly read-only, change-fingerprinted probe of `agy`'s per-conversation SQLite WAL database
+/// (`$AGY_DATA_DIR/conversations/<session_id>.db`) used to surface in-progress auto-compaction
+/// (`CHECKPOINT`, `step_type = 23`) immediately before `transcript_full.jsonl` flushes `DONE`.
+pub(super) struct AgyLiveCheckpointProbe {
+    db_path: PathBuf,
+    wal_path: PathBuf,
+    last_fingerprint: Option<CheckpointDbFingerprint>,
+    emitted_steps: HashSet<u64>,
+}
+
+impl AgyLiveCheckpointProbe {
+    pub(super) fn new(agy_data_dir: &Path, session_id: &str) -> Self {
+        let conv_dir = agy_data_dir.join("conversations");
+        Self {
+            db_path: conv_dir.join(format!("{session_id}.db")),
+            wal_path: conv_dir.join(format!("{session_id}.db-wal")),
+            last_fingerprint: None,
+            emitted_steps: HashSet::new(),
+        }
+    }
+
+    pub(super) fn mark_emitted(&mut self, step_idx: u64) {
+        if self.emitted_steps.len() >= 64
+            && let Some(&min_step) = self.emitted_steps.iter().min()
+        {
+            self.emitted_steps.remove(&min_step);
+        }
+        self.emitted_steps.insert(step_idx);
+    }
+
+    pub(super) async fn poll_new_in_progress_checkpoint_async(
+        &mut self,
+        max_seen_step: u64,
+    ) -> Option<u64> {
+        let db_path = self.db_path.clone();
+        let wal_path = self.wal_path.clone();
+        let prev_fp = self.last_fingerprint;
+        let (next_fp, found) = tokio::task::spawn_blocking(move || {
+            let db_sig = read_checkpoint_file_sig(&db_path);
+            if db_sig.is_none() {
+                return (None, None);
+            }
+            let fp: CheckpointDbFingerprint = (db_sig, read_checkpoint_file_sig(&wal_path));
+            if prev_fp.as_ref() == Some(&fp) {
+                return (Some(fp), None);
+            }
+            match query_latest_in_progress_checkpoint_sync(&db_path, max_seen_step) {
+                Ok(hit) => (Some(fp), hit),
+                Err(_) => (prev_fp, None),
+            }
+        })
+        .await
+        .ok()?;
+
+        self.last_fingerprint = next_fp;
+        if let Some(step_idx) = found
+            && !self.emitted_steps.contains(&step_idx)
+        {
+            self.mark_emitted(step_idx);
+            return Some(step_idx);
+        }
+        None
     }
 }

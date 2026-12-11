@@ -15,6 +15,7 @@ final class OrbitComposerUITextView: UITextView {
     var onAutocompleteMoveDown: (() -> Void)?
     var onAutocompleteConfirm: (() -> Void)?
     var onAutocompleteDismiss: (() -> Void)?
+    var onSubmit: (() -> Void)?
 
     private static let autocompleteKeyCommands: [UIKeyCommand] = {
         let specs: [(String, Selector)] = [
@@ -31,12 +32,32 @@ final class OrbitComposerUITextView: UITextView {
         }
     }()
 
+    private static let submitKeyCommands: [UIKeyCommand] = [
+        UIKeyModifierFlags.command,
+        UIKeyModifierFlags.control,
+    ].map { modifiers in
+        let command = UIKeyCommand(
+            input: "\r",
+            modifierFlags: modifiers,
+            action: #selector(OrbitComposerUITextView.handleKeyboardSubmit)
+        )
+        command.wantsPriorityOverSystemBehavior = true
+        return command
+    }
+
     override var keyCommands: [UIKeyCommand]? {
         let base = super.keyCommands ?? []
-        guard isAutocompleteActive, markedTextRange == nil else {
+        guard markedTextRange == nil else {
             return base
         }
-        return Self.autocompleteKeyCommands + base
+        if isAutocompleteActive {
+            return Self.autocompleteKeyCommands + base
+        }
+        return Self.submitKeyCommands + base
+    }
+
+    @objc private func handleKeyboardSubmit() {
+        onSubmit?()
     }
 
     @objc private func handleAutocompleteUp() {
@@ -104,6 +125,7 @@ struct ComposerTextView: UIViewRepresentable {
     var customMaxHeight: CGFloat? = nil
     var cursorIsUtf16: Bool = false
     var isAutocompleteActive: Bool = false
+    var enterToSend: Bool = true
     let onBackspaceAtStart: () -> Bool
     var onFocusChanged: ((Bool) -> Void)? = nil
     var onPasteImage: ((UIImage) -> Void)? = nil
@@ -112,6 +134,7 @@ struct ComposerTextView: UIViewRepresentable {
     var onAutocompleteMoveDown: (() -> Void)? = nil
     var onAutocompleteConfirm: (() -> Void)? = nil
     var onAutocompleteDismiss: (() -> Void)? = nil
+    var onSubmit: (() -> Void)? = nil
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -183,6 +206,8 @@ struct ComposerTextView: UIViewRepresentable {
         view.textContainer.lineFragmentPadding = 0
         view.isScrollEnabled = false
         view.autocorrectionType = .default
+        view.returnKeyType = enterToSend ? .send : .default
+        view.enablesReturnKeyAutomatically = false
         view.showsVerticalScrollIndicator = false
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.accessibilityLabel = OrbitL10n.tr("Prompt input")
@@ -206,6 +231,7 @@ struct ComposerTextView: UIViewRepresentable {
         view.onAutocompleteMoveDown = onAutocompleteMoveDown
         view.onAutocompleteConfirm = onAutocompleteConfirm
         view.onAutocompleteDismiss = onAutocompleteDismiss
+        view.onSubmit = onSubmit
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
         context.coordinator.lastAppliedCGColor = resolvedCG
         context.coordinator.lastAppliedFontPointSize = activeFont.pointSize
@@ -236,6 +262,15 @@ struct ComposerTextView: UIViewRepresentable {
         uiView.onAutocompleteMoveDown = onAutocompleteMoveDown
         uiView.onAutocompleteConfirm = onAutocompleteConfirm
         uiView.onAutocompleteDismiss = onAutocompleteDismiss
+        uiView.onSubmit = onSubmit
+
+        let targetReturnKeyType: UIReturnKeyType = enterToSend ? .send : .default
+        if uiView.returnKeyType != targetReturnKeyType {
+            uiView.returnKeyType = targetReturnKeyType
+            if uiView.isFirstResponder {
+                uiView.reloadInputViews()
+            }
+        }
 
         let localizedLabel = OrbitL10n.tr("Prompt input")
         if uiView.accessibilityLabel != localizedLabel {
@@ -428,6 +463,26 @@ struct ComposerTextView: UIViewRepresentable {
                     self.lastHandledFocusNonce = self.parent.focusNonce
                 }
             }
+        }
+
+        func textView(
+            _ textView: UITextView,
+            shouldChangeTextIn range: NSRange,
+            replacementText text: String
+        ) -> Bool {
+            guard OrbitComposerLogic.shouldSubmitOnReturnKey(
+                replacementText: text,
+                enterToSend: parent.enterToSend,
+                hasMarkedText: textView.markedTextRange != nil
+            ) else {
+                return true
+            }
+            if parent.isAutocompleteActive, let confirm = parent.onAutocompleteConfirm {
+                confirm()
+                return false
+            }
+            parent.onSubmit?()
+            return false
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {

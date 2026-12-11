@@ -972,6 +972,7 @@ export class OrbitHarmonyStore {
   @Trace public themeMode: string = 'system';
   @Trace public appLanguage: string = 'system';
   @Trace public activeTurnSendBehavior: ActiveTurnSendBehavior = 'queue';
+  @Trace public enterToSend: boolean = true;
   @Trace public stepDisplayMode: StepDisplayMode = 'expand_active';
   @Trace public coalesceExploration: boolean = true;
   @Trace public systemIsDark: boolean = false;
@@ -2809,6 +2810,7 @@ export class OrbitHarmonyStore {
     OrbitDiagramSvgCache.getInstance().init(ctx.cacheDir);
     this.appLanguage = normalizeOrbitAppLanguage(this.prefsStore.getAppLanguage());
     this.activeTurnSendBehavior = this.prefsStore.getActiveTurnSendBehavior();
+    this.enterToSend = this.prefsStore.getEnterToSend();
     this.stepDisplayMode = this.prefsStore.getStepDisplayMode();
     this.coalesceExploration = stepDisplayModeCoalesces(this.stepDisplayMode);
     this.dismissedGoalIds = this.prefsStore.loadDismissedGoalIds();
@@ -3113,6 +3115,12 @@ export class OrbitHarmonyStore {
     const patch: Record<string, Object> = {};
     patch['active_turn_send_behavior'] = normalized;
     this.pushUiPreferencesPatch(patch);
+    this.triggerHaptic('selection');
+  }
+
+  public setEnterToSend(enabled: boolean): void {
+    this.enterToSend = enabled;
+    this.prefsStore.setEnterToSend(enabled);
     this.triggerHaptic('selection');
   }
 

@@ -19,9 +19,6 @@ import {
   TurnLiveSegmentDto
 } from '../OrbitTypes';
 
-/** Unified hard stall threshold (ms) matching Rust `stage::STAGE_STALL_HARD_MS` and Desktop. */
-export const STAGE_STALL_THRESHOLD_MS: number = 90_000;
-
 function fnv1aUpdate(hash: number, str: string): number {
   let h = hash >>> 0;
   for (let i = 0; i < str.length; i++) {
@@ -1297,7 +1294,6 @@ export class OrbitTimelineItemModel {
   @Trace permissionDiffPreview: PermissionDiffPreviewData | null = null;
   @Trace isTrailingFailure: boolean = false;
   @Trace isActiveThinking: boolean = false;
-  @Trace showStallBanner: boolean = false;
   /** Internal monotonic token for zero-Set item deduplication inside `OrbitStageTurnModel.patchFromDto`. */
   lastTurnPatchToken: number = 0;
   /** Set during `patchFromDto` when `seq` or `rawText` changed (settled footer/fork metadata). */
@@ -1847,19 +1843,13 @@ export class OrbitLiveSegmentModel {
    */
   public syncStepItemFlags(
     isGroupActive: boolean,
-    turnLatestActivityMs: number,
-    turnLatestVisibleProgressMs: number
+    _turnLatestActivityMs: number,
+    _turnLatestVisibleProgressMs: number
   ): void {
     const count = this.items.length;
     if (count === 0) {
       return;
     }
-    const latestAct = this.latestActivityMs > 0 ? this.latestActivityMs : turnLatestActivityMs;
-    const stalled =
-      isGroupActive &&
-      latestAct > 0 &&
-      turnLatestVisibleProgressMs > 0 &&
-      (latestAct - turnLatestVisibleProgressMs) >= STAGE_STALL_THRESHOLD_MS;
     let trailingFailureStart: number | null = null;
     if (this.foldHint !== null) {
       trailingFailureStart =
@@ -1896,13 +1886,6 @@ export class OrbitLiveSegmentModel {
       const nextThinking = isGroupActive && it.itemType === 'assistant_thinking' && i === lastIdx;
       if (it.isActiveThinking !== nextThinking) {
         it.isActiveThinking = nextThinking;
-      }
-      const isRunningTool =
-        it.itemType === 'tool_call' &&
-        (it.status === 'running' || (it.stepDescriptor !== null && it.stepDescriptor.is_running));
-      const nextStall = stalled && isRunningTool && i === lastIdx;
-      if (it.showStallBanner !== nextStall) {
-        it.showStallBanner = nextStall;
       }
     }
   }
@@ -2077,17 +2060,6 @@ export class OrbitStageTurnModel {
     }
     const nextLatestAct = dto.latest_activity_ms ?? 0;
     const nextLatestVis = dto.latest_visible_progress_ms ?? 0;
-    const prevStalled =
-      this.latestActivityMs > 0 &&
-      this.latestVisibleProgressMs > 0 &&
-      (this.latestActivityMs - this.latestVisibleProgressMs) >= STAGE_STALL_THRESHOLD_MS;
-    const nextStalled =
-      nextLatestAct > 0 &&
-      nextLatestVis > 0 &&
-      (nextLatestAct - nextLatestVis) >= STAGE_STALL_THRESHOLD_MS;
-    if (prevStalled !== nextStalled) {
-      structureChanged = true;
-    }
     if (this.latestActivityMs !== nextLatestAct) {
       this.latestActivityMs = nextLatestAct;
     }
@@ -2364,9 +2336,6 @@ export class OrbitStageTurnModel {
         }
         if (it.isActiveThinking) {
           it.isActiveThinking = false;
-        }
-        if (it.showStallBanner) {
-          it.showStallBanner = false;
         }
       }
     }

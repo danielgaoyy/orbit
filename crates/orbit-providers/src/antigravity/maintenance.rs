@@ -248,6 +248,14 @@ pub(super) async fn apply_foreground_bg_deltas_with_mode(
                 cancel_agy_subagent_monitors(ids.as_deref(), subagent_monitors, evt_tx).await;
             }
             BgTaskDelta::WakeupActivity => {}
+            BgTaskDelta::Compacting { .. } => {
+                let _ = evt_tx
+                    .send(DriverEvent::Notice {
+                        level: "compaction_live".into(),
+                        message: "Compacting context…".into(),
+                    })
+                    .await;
+            }
             BgTaskDelta::Compacted { manual } => {
                 let _ = evt_tx
                     .send(DriverEvent::Notice {
@@ -877,6 +885,14 @@ impl super::actor::AgyActorState {
                 let had_wakeup_activity = bg_deltas
                     .iter()
                     .any(|d| matches!(d, BgTaskDelta::WakeupActivity));
+                let just_compacted = bg_deltas
+                    .iter()
+                    .any(|d| matches!(d, BgTaskDelta::Compacted { .. }));
+                for delta in &bg_deltas {
+                    if let BgTaskDelta::Compacting { step_idx } = delta {
+                        self.live_checkpoint_probe.mark_emitted(*step_idx);
+                    }
+                }
                 if !bg_deltas.is_empty() {
                     apply_foreground_bg_deltas_with_mode(
                         &self.cfg.agent_id,
@@ -891,6 +907,25 @@ impl super::actor::AgyActorState {
                         &self.evt_tx,
                     )
                     .await;
+                }
+                if !just_compacted
+                    && let Some(cp_step) = self
+                        .live_checkpoint_probe
+                        .poll_new_in_progress_checkpoint_async(
+                            self.transcript_monitor.max_seen_step(),
+                        )
+                        .await
+                    && self
+                        .transcript_monitor
+                        .mark_live_checkpoint_notified(cp_step)
+                {
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::Notice {
+                            level: "compaction_live".into(),
+                            message: "Compacting context…".into(),
+                        })
+                        .await;
                 }
                 self.materialize_due_unbound_bg_tasks_self(false, false)
                     .await;
@@ -982,6 +1017,7 @@ impl super::actor::AgyActorState {
                 self.transcript_monitor
                     .emit_live_context_telemetry(self.current_base_model.as_deref(), &self.evt_tx)
                     .await;
+                let mut wake_compacted = false;
                 for wake_ev in wake_steps {
                     match wake_ev {
                         WakeupStep::Started { source } => {
@@ -1082,8 +1118,35 @@ impl super::actor::AgyActorState {
                                     .await;
                             }
                         }
-                        other => self.apply_common_wakeup_step(other, true).await,
+                        other => {
+                            if let WakeupStep::Notice { level: ref lvl, .. } = other
+                                && lvl == "compaction"
+                            {
+                                wake_compacted = true;
+                            }
+                            self.apply_common_wakeup_step(other, true).await;
+                        }
                     }
+                }
+                if !wake_compacted
+                    && (self.autonomous_turn_id.is_some() || self.transcript_monitor.in_wakeup)
+                    && let Some(cp_step) = self
+                        .live_checkpoint_probe
+                        .poll_new_in_progress_checkpoint_async(
+                            self.transcript_monitor.max_seen_step(),
+                        )
+                        .await
+                    && self
+                        .transcript_monitor
+                        .mark_live_checkpoint_notified(cp_step)
+                {
+                    let _ = self
+                        .evt_tx
+                        .send(DriverEvent::Notice {
+                            level: "compaction_live".into(),
+                            message: "Compacting context…".into(),
+                        })
+                        .await;
                 }
 
                 if reap_and_settle_expired_timers(

@@ -320,8 +320,10 @@ enum OrbitStageLocalization {
                 return .notice
             case let .wakeup(_, label):
                 return .wakeup(label: label)
-            case .compaction:
-                return .compaction
+            case let .compaction(key, label):
+                return OrbitStageParityLogic.isLiveCompactionSegment(key: key, label: label)
+                    ? .liveCompaction
+                    : .compaction
             case .stepGroup:
                 return .stepGroup
             }
@@ -1364,6 +1366,9 @@ enum StageDisplayRowKind: Equatable {
     case compaction(
         label: String
     )
+    case liveCompaction(
+        startedAtMs: Int64?
+    )
     case trailingActivity(
         label: String,
         startedAtMs: Int64?
@@ -1478,6 +1483,9 @@ enum StageDisplayRowKind: Equatable {
 
         case let (.compaction(lLabel), .compaction(rLabel)):
             return lLabel == rLabel
+
+        case let (.liveCompaction(lStart), .liveCompaction(rStart)):
+            return lStart == rStart
 
         case let (.trailingActivity(lLabel, lStart), .trailingActivity(rLabel, rStart)):
             return lStart == rStart && lLabel == rLabel
@@ -1629,7 +1637,7 @@ enum OrbitStageRowBuilder {
                 switch kind {
                 case .prompt, .wakeup, .compaction, .changesBar, .turnFooter:
                     break
-                case .stepGroup, .thinking, .tool, .markdownBlock, .diagram, .agentMessage, .personalAgentReportDetail, .notice, .trailingActivity:
+                case .stepGroup, .thinking, .tool, .markdownBlock, .diagram, .agentMessage, .personalAgentReportDetail, .notice, .liveCompaction, .trailingActivity:
                     emittedAssistantBody = true
                 }
                 appendRow(baseId: baseId, turn: turn, spacing: spacing, kind: kind)
@@ -1649,7 +1657,9 @@ enum OrbitStageRowBuilder {
                     baseId: "compaction::\(turnStableAnchor)",
                     turn: turn,
                     spacing: nextTurnSpacing(.sectionGap),
-                    kind: .compaction(label: OrbitL10n.tr("Context compacted"))
+                    kind: (isTurnActive && turn.compactions.isEmpty)
+                        ? .liveCompaction(startedAtMs: turn.startedAtMs)
+                        : .compaction(label: OrbitL10n.tr("Context compacted"))
                 )
                 slices.append(turnRows)
                 continue
@@ -1947,12 +1957,25 @@ enum OrbitStageRowBuilder {
 
                     case let .compaction(segKey, label):
                         let cleanKey = stableSegmentKey(segKey, fallbackAnchor: turnStableAnchor, index: segIdx, tag: "cmp")
-                        appendTurnRow(
-                            baseId: "compaction::\(cleanKey)",
-                            turn: turn,
-                            spacing: nextTurnSpacing(.sectionGap),
-                            kind: .compaction(label: OrbitStageLocalization.localizeCompactionLabel(label))
-                        )
+                        if OrbitStageParityLogic.isLiveCompactionSegment(key: segKey, label: label) {
+                            if isTurnActive {
+                                appendTurnRow(
+                                    baseId: "compaction::\(cleanKey)",
+                                    turn: turn,
+                                    spacing: nextTurnSpacing(.sectionGap),
+                                    kind: .liveCompaction(
+                                        startedAtMs: turn.trailingActivityStartedAtMs ?? turn.latestActivityMs ?? turn.startedAtMs
+                                    )
+                                )
+                            }
+                        } else {
+                            appendTurnRow(
+                                baseId: "compaction::\(cleanKey)",
+                                turn: turn,
+                                spacing: nextTurnSpacing(.sectionGap),
+                                kind: .compaction(label: OrbitStageLocalization.localizeCompactionLabel(label))
+                            )
+                        }
 
                     case let .wakeup(segKey, label):
                         let cleanKey = stableSegmentKey(segKey, fallbackAnchor: turnStableAnchor, index: segIdx, tag: "wk")
@@ -2481,7 +2504,7 @@ struct StageDisplayRowView: View, Equatable {
                 && lhs.activeCwd == rhs.activeCwd
                 && lhs.selectedHostId == rhs.selectedHostId
                 && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
-        case .trailingActivity:
+        case .trailingActivity, .liveCompaction:
             return lhs.isHostOnline == rhs.isHostOnline
         case .diagram, .notice, .wakeup, .compaction:
             return true
@@ -2776,6 +2799,12 @@ struct StageDisplayRowView: View, Equatable {
                 icon: OrbitStageParityLogic.compactionSymbol
             )
             .equatable()
+
+        case let .liveCompaction(startedAtMs):
+            InlineCompactingActivityView(
+                startedAtMs: startedAtMs,
+                isHostOnline: isHostOnline
+            )
 
         case let .trailingActivity(label, startedAtMs):
             InlineTrailingActivityView(

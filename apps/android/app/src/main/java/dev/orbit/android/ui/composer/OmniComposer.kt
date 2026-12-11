@@ -72,6 +72,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -107,7 +111,9 @@ import dev.orbit.android.store.loadLocalComposerDraft
 import dev.orbit.android.store.saveLocalComposerDraft
 import dev.orbit.android.store.sendPromptWithBehavior
 import dev.orbit.android.ui.sheets.KEY_ACTIVE_TURN_SEND_BEHAVIOR
+import dev.orbit.android.ui.sheets.KEY_ENTER_TO_SEND
 import dev.orbit.android.ui.sheets.ORBIT_SETTINGS_PREFS_NAME
+import dev.orbit.android.ui.sheets.loadSavedEnterToSend
 import dev.orbit.android.ui.sheets.loadSavedSendBehaviorSlug
 import dev.orbit.android.ui.theme.OrbitChromeTokens
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
@@ -703,11 +709,19 @@ fun OmniComposer(
     var activeDeliveryBehavior by remember(activeHostId, activeAgentId) {
         mutableStateOf(parseSavedSendBehavior(context))
     }
+    var enterToSend by remember(context) {
+        mutableStateOf(loadSavedEnterToSend(context))
+    }
     DisposableEffect(context, activeHostId, activeAgentId) {
         val prefs = context.getSharedPreferences(ORBIT_SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == KEY_ACTIVE_TURN_SEND_BEHAVIOR) {
-                activeDeliveryBehavior = parseSavedSendBehavior(context)
+            when (key) {
+                KEY_ACTIVE_TURN_SEND_BEHAVIOR -> {
+                    activeDeliveryBehavior = parseSavedSendBehavior(context)
+                }
+                KEY_ENTER_TO_SEND -> {
+                    enterToSend = loadSavedEnterToSend(context)
+                }
             }
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
@@ -1517,6 +1531,15 @@ fun OmniComposer(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        val dispatchKeyboardSend: () -> Unit = {
+                            if (draft.canSend) {
+                                if (isAgentBusy) {
+                                    dispatchBusyWithBehavior(activeDeliveryBehavior)
+                                } else {
+                                    onSend()
+                                }
+                            }
+                        }
                         BasicTextField(
                             value = draft.text,
                             onValueChange = onTextChange,
@@ -1526,18 +1549,10 @@ fun OmniComposer(
                             maxLines = 5,
                             keyboardOptions = KeyboardOptions(
                                 capitalization = KeyboardCapitalization.Sentences,
-                                imeAction = ImeAction.Default,
+                                imeAction = if (enterToSend) ImeAction.Send else ImeAction.Default,
                             ),
                             keyboardActions = KeyboardActions(
-                                onSend = {
-                                    if (draft.canSend) {
-                                        if (isAgentBusy) {
-                                            dispatchBusyWithBehavior(activeDeliveryBehavior)
-                                        } else {
-                                            onSend()
-                                        }
-                                    }
-                                }
+                                onSend = { dispatchKeyboardSend() }
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1548,6 +1563,15 @@ fun OmniComposer(
                                         draft.activeSlashCommand != null
                                     ) {
                                         onClearSlash()
+                                        true
+                                    } else if (event.type == KeyEventType.KeyDown &&
+                                        (event.key == Key.Enter || event.key == Key.NumPadEnter) &&
+                                        (
+                                            (event.isCtrlPressed || event.isMetaPressed) ||
+                                                (enterToSend && !event.isShiftPressed && !event.isAltPressed)
+                                            )
+                                    ) {
+                                        dispatchKeyboardSend()
                                         true
                                     } else {
                                         false

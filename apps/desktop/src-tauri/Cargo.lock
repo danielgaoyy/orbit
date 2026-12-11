@@ -3298,6 +3298,7 @@ name = "orbit-desktop"
 version = "0.15.10"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "gdk",
  "gtk",

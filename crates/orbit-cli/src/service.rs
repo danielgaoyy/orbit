@@ -1265,49 +1265,6 @@ async fn resolve_latest_release_tag() -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("missing tag_name in GitHub release metadata"))
 }
 
-async fn download_and_verify_release_asset(
-    client: &reqwest::Client,
-    release_base_url: &str,
-    asset_name: &str,
-) -> anyhow::Result<(impl AsRef<[u8]> + std::fmt::Debug + use<>, String)> {
-    let base = release_base_url.trim_end_matches('/');
-    let sums_url = format!("{base}/{}", orbit_crypto::SHA256SUMS_FILENAME);
-    let download_url = format!("{base}/{asset_name}");
-
-    let sums_resp = client
-        .get(&sums_url)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to fetch release checksums {sums_url}: {e}"))?;
-    if !sums_resp.status().is_success() {
-        anyhow::bail!(
-            "failed to fetch release checksums {sums_url} (HTTP {}); refusing unverified upgrade",
-            sums_resp.status()
-        );
-    }
-    let sums_text = sums_resp.text().await?;
-    let expected_sha256 =
-        orbit_crypto::find_expected_sha256(&sums_text, asset_name).map_err(|e| {
-            anyhow::anyhow!("release checksum manifest {sums_url} rejected `{asset_name}`: {e}")
-        })?;
-
-    let bytes = client
-        .get(&download_url)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-
-    let actual_sha256 = orbit_crypto::sha256_hex_bytes(bytes.as_ref());
-    orbit_crypto::verify_sha256_hex(asset_name, &expected_sha256, &actual_sha256)
-        .map_err(|e| anyhow::anyhow!("SHA-256 verification failed for {download_url}: {e}"))?;
-
-    Ok((bytes, actual_sha256))
-}
-
 pub async fn self_upgrade_cli(
     home_dir: &Path,
     force: bool,
@@ -1385,7 +1342,10 @@ pub async fn self_upgrade_cli(
         return Ok(());
     }
 
-    let client = crate::cli::connection::http_client()?;
+    let client = orbit_daemon::build_release_download_client(&format!(
+        "orbit-cli/{}",
+        env!("CARGO_PKG_VERSION")
+    ))?;
 
     let asset_name = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "orbit-cli-linux-x64",
@@ -1395,25 +1355,23 @@ pub async fn self_upgrade_cli(
         (os, arch) => anyhow::bail!("unsupported auto-upgrade platform: {os}/{arch}"),
     };
 
-    let repo = orbit_protocol::configured_github_repo();
-    let release_base_url = format!("https://github.com/{repo}/releases/download/{tag}");
-    println!("Downloading & verifying Orbit {tag} ({asset_name}) from GitHub Releases...");
-    let (bytes, verified_sha256) =
-        download_and_verify_release_asset(client, &release_base_url, asset_name).await?;
-    println!("[✓] Verified SHA-256 checksum for {asset_name} ({verified_sha256})");
-
     let target_exe = fs::canonicalize(std::env::current_exe()?)?;
     let parent_dir = target_exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("cannot resolve executable parent dir"))?;
     let tmp_path = parent_dir.join(format!(".orbit.upgrade.{}.tmp", std::process::id()));
-    fs::write(&tmp_path, &bytes)?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
-    }
+    let repo = orbit_protocol::configured_github_repo();
+    let release_base_url = format!("https://github.com/{repo}/releases/download/{tag}");
+    println!("Downloading & verifying Orbit {tag} ({asset_name}) from GitHub Releases...");
+    let verified_sha256 = orbit_daemon::download_and_verify_release_binary(
+        &client,
+        &release_base_url,
+        asset_name,
+        &tmp_path,
+    )
+    .await?;
+    println!("[✓] Verified SHA-256 checksum for {asset_name} ({verified_sha256})");
 
     if let Err(err) = replace_executable_safely(&tmp_path, &target_exe) {
         let _ = fs::remove_file(&tmp_path);
@@ -1778,27 +1736,30 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .expect("client");
+        let client =
+            orbit_daemon::build_release_download_client("orbit-cli-test/0.0.0").expect("client");
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
 
         // 1. Valid SHA256SUMS.txt + matching binary -> succeeds
-        let (bytes, sha) = download_and_verify_release_asset(
+        let ok_path = tmp_dir.path().join("orbit.ok");
+        let sha = orbit_daemon::download_and_verify_release_binary(
             &client,
             &format!("http://{addr}/ok"),
             "orbit-cli-macos-arm64",
+            &ok_path,
         )
         .await
         .expect("valid sha256 must pass");
-        assert_eq!(bytes.as_ref(), genuine);
+        assert_eq!(fs::read(&ok_path).expect("read ok"), genuine);
         assert_eq!(sha, genuine_sha);
 
         // 2. Tampered binary -> fails with SHA-256 mismatch
-        let err = download_and_verify_release_asset(
+        let tampered_path = tmp_dir.path().join("orbit.tampered");
+        let err = orbit_daemon::download_and_verify_release_binary(
             &client,
             &format!("http://{addr}/tampered"),
             "orbit-cli-macos-arm64",
+            &tampered_path,
         )
         .await
         .expect_err("tampered binary must be rejected");
@@ -1806,12 +1767,15 @@ mod tests {
             err.to_string().contains("SHA-256"),
             "unexpected error: {err}"
         );
+        assert!(!tampered_path.exists());
 
         // 3. Missing SHA256SUMS.txt -> fails cleanly
-        let err = download_and_verify_release_asset(
+        let nosums_path = tmp_dir.path().join("orbit.nosums");
+        let err = orbit_daemon::download_and_verify_release_binary(
             &client,
             &format!("http://{addr}/no-sums"),
             "orbit-cli-macos-arm64",
+            &nosums_path,
         )
         .await
         .expect_err("missing SHA256SUMS.txt must be rejected");
@@ -1819,12 +1783,15 @@ mod tests {
             err.to_string().contains("refusing unverified upgrade"),
             "unexpected error: {err}"
         );
+        assert!(!nosums_path.exists());
 
         // 4. Missing asset entry in SHA256SUMS.txt -> fails cleanly
-        let err = download_and_verify_release_asset(
+        let missing_path = tmp_dir.path().join("orbit.missing");
+        let err = orbit_daemon::download_and_verify_release_binary(
             &client,
             &format!("http://{addr}/missing"),
             "orbit-cli-macos-arm64",
+            &missing_path,
         )
         .await
         .expect_err("missing asset entry must be rejected");
@@ -1832,6 +1799,7 @@ mod tests {
             err.to_string().contains("not found in SHA256SUMS.txt"),
             "unexpected error: {err}"
         );
+        assert!(!missing_path.exists());
 
         server.abort();
     }

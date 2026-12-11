@@ -130,7 +130,7 @@ pub(crate) async fn encode_wire_frame_direct(msg: WireMessage, zstd: bool) -> Op
         b.extend_from_slice(&compressed);
         Some(AxumWsMsg::Binary(b.into()))
     } else {
-        let txt = serde_json::to_string(&msg).ok()?;
+        let txt = msg.to_json_string().ok()?;
         Some(AxumWsMsg::Text(txt.into()))
     }
 }

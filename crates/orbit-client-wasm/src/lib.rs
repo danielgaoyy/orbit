@@ -67,7 +67,7 @@ impl WasmNoiseSession {
         if !matches!(self.state, NoiseState::Transport(_)) {
             return Err(error("handshake incomplete"));
         }
-        let wire: WireMessage = serde_json::from_str(json).map_err(error)?;
+        let wire = WireMessage::from_json_str(json).map_err(error)?;
         let encoded = wire.encode_e2ee(false).map_err(error)?;
         let NoiseState::Transport(chan) = &mut self.state else {
             return Err(error("handshake incomplete"));
@@ -102,7 +102,10 @@ impl WasmNoiseSession {
         if frame.first() != Some(&E2EE_FRAME_WIRE_JSON) {
             return Err(error("expected encrypted JSON frame (0x02)"));
         }
-        serde_json::to_string(&WireMessage::decode_e2ee(&frame).map_err(error)?).map_err(error)
+        WireMessage::decode_e2ee(&frame)
+            .map_err(error)?
+            .to_json_string()
+            .map_err(error)
     }
 }
 

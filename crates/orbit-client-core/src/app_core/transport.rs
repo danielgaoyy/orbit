@@ -1569,7 +1569,7 @@ impl OrbitAppCore {
                     .await;
                     continue;
                 }
-                let msg: WireMessage = match serde_json::from_str(&row.payload_json) {
+                let msg: WireMessage = match WireMessage::from_json_str(&row.payload_json) {
                     Ok(msg) => msg,
                     Err(error) => {
                         tracing::warn!(
@@ -1666,7 +1666,8 @@ impl OrbitAppCore {
                 }
                 return;
             }
-            let result = serde_json::to_string(&msg)
+            let result = msg
+                .to_json_string()
                 .map_err(orbit_store::StoreError::from)
                 .and_then(|json| self.store.enqueue_pending_outbox(host_id, &json));
             if let Err(error) = result {

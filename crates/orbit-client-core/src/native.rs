@@ -816,7 +816,9 @@ async fn connect_direct_with_mesh_and_timeouts(
             .map(ToOwned::to_owned),
         mesh_hosts: None,
     };
-    let hello_json = serde_json::to_string(&hello).map_err(orbit_protocol::ProtocolError::from)?;
+    let hello_json = hello
+        .to_json_string()
+        .map_err(orbit_protocol::ProtocolError::from)?;
     tokio::time::timeout(
         Duration::from_millis(2500),
         sink.send(Message::Text(hello_json.into())),
@@ -842,8 +844,7 @@ async fn connect_direct_with_mesh_and_timeouts(
             })?;
         match next_msg {
             Some(Ok(Message::Text(txt))) => {
-                if let Ok(WireMessage::Welcome { host }) = serde_json::from_str::<WireMessage>(&txt)
-                {
+                if let Ok(WireMessage::Welcome { host }) = WireMessage::from_json_str(&txt) {
                     welcome_host = Some(*host);
                 }
             }
@@ -975,7 +976,7 @@ async fn connect_direct_with_mesh_and_timeouts(
                 timed = tokio::time::timeout(liveness_timeout, stream.next()) => {
                     match timed {
                         Ok(Some(Ok(msg))) => match msg {
-                            Message::Text(txt) => match serde_json::from_str::<WireMessage>(&txt) {
+                            Message::Text(txt) => match WireMessage::from_json_str(&txt) {
                                 Ok(wire) => {
                                     read_bus.deliver_wire(wire);
                                 }

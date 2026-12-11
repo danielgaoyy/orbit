@@ -68,68 +68,99 @@ fi
 RELEASE_BASE="https://github.com/${REPO}/releases/download/${TAG}"
 SUMS_URL="${RELEASE_BASE}/SHA256SUMS.txt"
 URL="${RELEASE_BASE}/${ASSET}"
+GZ_ASSET="${ASSET}.gz"
+GZ_URL="${RELEASE_BASE}/${GZ_ASSET}"
 
 INSTALL_DIR="${HOME}/.local/bin"
 mkdir -p "${INSTALL_DIR}"
 TMP_BIN="$(mktemp "${INSTALL_DIR}/orbit.tmp.XXXXXX")"
+TMP_GZ="$(mktemp "${INSTALL_DIR}/orbit.gz.XXXXXX")"
 TMP_SUMS="$(mktemp "${INSTALL_DIR}/orbit.sha256.XXXXXX")"
-trap 'rm -f "${TMP_BIN}" "${TMP_SUMS}"' EXIT
+trap 'rm -f "${TMP_BIN}" "${TMP_GZ}" "${TMP_SUMS}"' EXIT
+
+lookup_sha256() {
+  target_asset="$1"
+  awk -v asset="${target_asset}" '
+    {
+      sub(/\r$/, "")
+    }
+    /^[[:space:]]*($|#)/ { next }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sp = index(line, " ")
+      tb = index(line, "\t")
+      if (sp == 0 || (tb > 0 && tb < sp)) sep = tb
+      else sep = sp
+      if (sep == 0) next
+      hash = tolower(substr(line, 1, sep - 1))
+      file = substr(line, sep + 1)
+      sub(/^[[:space:]]+/, "", file)
+      sub(/^\*/, "", file)
+      sub(/^\.\//, "", file)
+      if (file == asset) {
+        if (hash !~ /^[0-9a-f]+$/ || length(hash) != 64) {
+          print "Error: malformed SHA-256 digest for " asset > "/dev/stderr"
+          exit 2
+        }
+        if (found != "" && found != hash) {
+          print "Error: conflicting duplicate SHA-256 entries for " asset > "/dev/stderr"
+          exit 3
+        }
+        found = hash
+      }
+    }
+    END {
+      if (found != "") print found
+    }
+  ' "${TMP_SUMS}"
+}
+
+compute_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  else
+    echo "Error: neither sha256sum nor shasum is installed; refusing to install unverified binary." >&2
+    exit 1
+  fi
+}
 
 echo "Fetching SHA-256 checksums for Orbit ${TAG} from ${SUMS_URL} ..."
-curl -fsSLg --proto '=https' --proto-redir '=https' --retry 3 -o "${TMP_SUMS}" "${SUMS_URL}"
+curl -fsSLg --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 --retry 3 -o "${TMP_SUMS}" "${SUMS_URL}"
 
-EXPECTED_SHA256="$(awk -v asset="${ASSET}" '
-  {
-    sub(/\r$/, "")
-  }
-  /^[[:space:]]*($|#)/ { next }
-  {
-    line = $0
-    sub(/^[[:space:]]+/, "", line)
-    sp = index(line, " ")
-    tb = index(line, "\t")
-    if (sp == 0 || (tb > 0 && tb < sp)) sep = tb
-    else sep = sp
-    if (sep == 0) next
-    hash = tolower(substr(line, 1, sep - 1))
-    file = substr(line, sep + 1)
-    sub(/^[[:space:]]+/, "", file)
-    sub(/^\*/, "", file)
-    sub(/^\.\//, "", file)
-    if (file == asset) {
-      if (hash !~ /^[0-9a-f]+$/ || length(hash) != 64) {
-        print "Error: malformed SHA-256 digest for " asset > "/dev/stderr"
-        exit 2
-      }
-      if (found != "" && found != hash) {
-        print "Error: conflicting duplicate SHA-256 entries for " asset > "/dev/stderr"
-        exit 3
-      }
-      found = hash
-    }
-  }
-  END {
-    if (found != "") print found
-  }
-' "${TMP_SUMS}")"
-
+EXPECTED_SHA256="$(lookup_sha256 "${ASSET}")"
 if ! printf '%s' "${EXPECTED_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then
   echo "Error: valid SHA-256 entry for ${ASSET} not found in ${SUMS_URL}" >&2
   exit 1
 fi
 
-echo "Downloading Orbit ${TAG} (${OS}/${ARCH}) from ${URL} ..."
-curl -fsSLg --proto '=https' --proto-redir '=https' --retry 3 -o "${TMP_BIN}" "${URL}"
-
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA256="$(sha256sum "${TMP_BIN}" | awk '{print tolower($1)}')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA256="$(shasum -a 256 "${TMP_BIN}" | awk '{print tolower($1)}')"
-else
-  echo "Error: neither sha256sum nor shasum is installed; refusing to install unverified binary." >&2
-  exit 1
+EXPECTED_GZ_SHA256="$(lookup_sha256 "${GZ_ASSET}" || true)"
+USED_GZ=0
+if command -v gzip >/dev/null 2>&1 && printf '%s' "${EXPECTED_GZ_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "Downloading Orbit ${TAG} (${OS}/${ARCH}, gzip) from ${GZ_URL} ..."
+  if curl -fsSLg --proto '=https' --proto-redir '=https' --connect-timeout 15 --speed-limit 1024 --speed-time 45 --retry 3 -o "${TMP_GZ}" "${GZ_URL}"; then
+    ACTUAL_GZ_SHA256="$(compute_sha256 "${TMP_GZ}")"
+    if [ "${ACTUAL_GZ_SHA256}" != "${EXPECTED_GZ_SHA256}" ]; then
+      echo "Error: SHA-256 checksum mismatch for ${GZ_ASSET}!" >&2
+      echo "  expected: ${EXPECTED_GZ_SHA256}" >&2
+      echo "  actual:   ${ACTUAL_GZ_SHA256}" >&2
+      exit 1
+    fi
+    gzip -dc "${TMP_GZ}" > "${TMP_BIN}"
+    USED_GZ=1
+  else
+    echo "Compressed asset ${GZ_ASSET} unavailable; falling back to ${ASSET} ..." >&2
+  fi
 fi
 
+if [ "${USED_GZ}" != "1" ]; then
+  echo "Downloading Orbit ${TAG} (${OS}/${ARCH}) from ${URL} ..."
+  curl -fsSLg --proto '=https' --proto-redir '=https' --connect-timeout 15 --speed-limit 1024 --speed-time 45 --retry 3 -o "${TMP_BIN}" "${URL}"
+fi
+
+ACTUAL_SHA256="$(compute_sha256 "${TMP_BIN}")"
 if [ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]; then
   echo "Error: SHA-256 checksum mismatch for ${ASSET}!" >&2
   echo "  expected: ${EXPECTED_SHA256}" >&2

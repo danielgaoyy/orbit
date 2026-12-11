@@ -678,9 +678,20 @@ pub async fn cmd_logout(
 
     let desktop_db = home_dir.join("desktop-client.sqlite");
     if desktop_db.is_file()
-        && let Ok(core) = orbit_client_core::app_core::OrbitAppCore::open(&desktop_db, false)
+        && let Ok(store) = orbit_store::OrbitStore::open(&desktop_db)
     {
-        let _ = core.cloud_sync_logout(clear_local_hosts);
+        let prev = orbit_client_core::cloud_sync::load_sync_config_from_store(&store);
+        let cleared = PersistedCloudSyncConfig {
+            github_client_id: prev.github_client_id,
+            auto_sync_enabled: prev.auto_sync_enabled,
+            ..PersistedCloudSyncConfig::default()
+        };
+        let _ = save_sync_config_to_store(&store, &cleared);
+        if clear_local_hosts {
+            for host in store.list_client_hosts().unwrap_or_default() {
+                let _ = store.delete_client_host(&host.host_id);
+            }
+        }
     }
 
     if json_mode {

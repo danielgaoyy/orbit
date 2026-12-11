@@ -167,6 +167,28 @@ pub(crate) fn build_windows_self_upgrade_ps_script(
     script
 }
 
+/// Connect timeout for GitHub Release downloads.
+pub const RELEASE_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-chunk idle read timeout: slow-but-steady downloads stay alive; hung sockets abort promptly.
+pub const RELEASE_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(45);
+/// Total request timeout for fetching the small `SHA256SUMS.txt` manifest.
+pub const RELEASE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Generous overall wall-clock budget for downloading and verifying a release binary (10 min).
+pub const RELEASE_DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+const RELEASE_DOWNLOAD_MAX_ATTEMPTS: usize = 3;
+const MAX_DECOMPRESSED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Build an HTTP client tuned for large GitHub Release binary downloads:
+/// fast connect & per-chunk idle timeouts without a short total-request deadline.
+pub fn build_release_download_client(user_agent: &str) -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(RELEASE_DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(RELEASE_DOWNLOAD_READ_TIMEOUT)
+        .user_agent(user_agent)
+        .build()
+        .map_err(Into::into)
+}
+
 pub(crate) fn daemon_release_asset_name() -> anyhow::Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Ok("orbit-cli-macos-arm64"),
@@ -187,6 +209,7 @@ impl DaemonRuntime {
         target_version: Option<String>,
     ) -> anyhow::Result<()> {
         let _upgrade_guard = self.upgrade_lock.lock().await;
+        let started = std::time::Instant::now();
 
         let asset = daemon_release_asset_name()?;
         let home = crate::platform::resolve_user_home_dir()
@@ -227,10 +250,15 @@ impl DaemonRuntime {
             None => resolve_latest_github_release_tag(&repo).await?,
         };
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(90))
-            .user_agent(format!("orbit-daemon/{}", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        tracing::info!(
+            asset,
+            release_tag = %release_tag,
+            install_path = %install_path.display(),
+            "Starting daemon self-upgrade download"
+        );
+
+        let client =
+            build_release_download_client(&format!("orbit-daemon/{}", env!("CARGO_PKG_VERSION")))?;
 
         let release_base_url = format!("https://github.com/{repo}/releases/download/{release_tag}");
         let verified_sha256 =
@@ -291,7 +319,13 @@ impl DaemonRuntime {
         {
             // Double-fork via subshell `&` and wait on the immediate `sh` wrapper so an active
             // daemon waiting to exit never retains a `<defunct>` zombie `sh` child.
-            let detached_script = format!("({restart_script}) </dev/null >/dev/null 2>&1 &");
+            // Append stdout/stderr to `$ORBIT_HOME/logs/daemon.log` so any `orbit daemon up`
+            // failure remains diagnosable after the RPC ack returns.
+            let logs_dir = self.home_dir.join("logs");
+            let _ = std::fs::create_dir_all(&logs_dir);
+            let restart_log = logs_dir.join("daemon.log");
+            let detached_script =
+                build_detached_restart_shell_script(&restart_script, &restart_log);
             let mut cmd = std::process::Command::new("sh");
             cmd.args(["-c", &detached_script])
                 .stdin(std::process::Stdio::null())
@@ -347,6 +381,7 @@ impl DaemonRuntime {
             sha256 = %verified_sha256,
             port,
             restart_relay,
+            elapsed_ms = started.elapsed().as_millis() as u64,
             "Scheduled self-upgrade hot-restart via `orbit daemon up`"
         );
         Ok(())
@@ -437,82 +472,302 @@ pub(crate) async fn resolve_latest_github_release_tag(repo: &str) -> anyhow::Res
         .ok_or_else(|| anyhow::anyhow!("Missing tag_name in GitHub release metadata"))
 }
 
-/// Fetch `SHA256SUMS.txt` and `asset` from the exact same release base URL, streaming the binary
-/// to `tmp_path` while hashing, and verifying SHA-256 BEFORE marking executable or executing.
-pub(crate) async fn download_and_verify_release_binary(
+fn gzip_staging_path(tmp_path: &Path) -> PathBuf {
+    let mut os = tmp_path.as_os_str().to_os_string();
+    os.push(".gz");
+    PathBuf::from(os)
+}
+
+enum StreamDownloadOutcome {
+    Downloaded { sha256: String, bytes: u64 },
+    NotFound,
+}
+
+async fn fetch_release_checksums_text(
+    client: &reqwest::Client,
+    sums_url: &str,
+) -> anyhow::Result<String> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=RELEASE_DOWNLOAD_MAX_ATTEMPTS {
+        let res = client
+            .get(sums_url)
+            .timeout(RELEASE_MANIFEST_TIMEOUT)
+            .send()
+            .await;
+        match res {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match tokio::time::timeout(RELEASE_MANIFEST_TIMEOUT, resp.text()).await {
+                        Ok(Ok(text)) => return Ok(text),
+                        Ok(Err(e)) => {
+                            last_err = Some(anyhow::anyhow!("Failed to read {sums_url}: {e}"));
+                        }
+                        Err(_) => {
+                            last_err = Some(anyhow::anyhow!(
+                                "Timed out reading checksums from {sums_url}"
+                            ));
+                        }
+                    }
+                } else if status.is_server_error()
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                {
+                    last_err = Some(anyhow::anyhow!(
+                        "Failed to fetch release checksums {sums_url} (HTTP {status}); refusing unverified upgrade"
+                    ));
+                } else {
+                    anyhow::bail!(
+                        "Failed to fetch release checksums {sums_url} (HTTP {status}); refusing unverified upgrade"
+                    );
+                }
+            }
+            Err(e) => {
+                last_err = Some(anyhow::anyhow!(
+                    "Network error downloading checksums {sums_url}: {e}"
+                ));
+            }
+        }
+        if attempt < RELEASE_DOWNLOAD_MAX_ATTEMPTS {
+            tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("Failed to fetch release checksums {sums_url}; refusing unverified upgrade")
+    }))
+}
+
+async fn stream_url_to_file_and_hash(
+    client: &reqwest::Client,
+    url: &str,
+    dst_path: &Path,
+) -> anyhow::Result<StreamDownloadOutcome> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=RELEASE_DOWNLOAD_MAX_ATTEMPTS {
+        let _ = tokio::fs::remove_file(dst_path).await;
+        let attempt_res: anyhow::Result<StreamDownloadOutcome> =
+            tokio::time::timeout(RELEASE_DOWNLOAD_TOTAL_TIMEOUT, async {
+                let mut resp = client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Network error downloading {url}: {e}"))?;
+                let status = resp.status();
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(StreamDownloadOutcome::NotFound);
+                }
+                if !status.is_success() {
+                    anyhow::bail!("HTTP {status} downloading {url}");
+                }
+
+                let mut file = tokio::fs::File::create(dst_path).await?;
+                let mut hasher = orbit_crypto::Sha256Hasher::new();
+                let mut total_bytes: u64 = 0;
+
+                loop {
+                    let chunk = tokio::time::timeout(RELEASE_DOWNLOAD_READ_TIMEOUT, resp.chunk())
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "Download stalled for {}s while streaming {url} (received {total_bytes} bytes)",
+                                RELEASE_DOWNLOAD_READ_TIMEOUT.as_secs()
+                            )
+                        })?
+                        .map_err(|e| anyhow::anyhow!("Stream error downloading {url}: {e}"))?;
+                    match chunk {
+                        Some(bytes) => {
+                            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                            hasher.update(&bytes);
+                            file.write_all(&bytes).await?;
+                        }
+                        None => break,
+                    }
+                }
+                file.flush().await?;
+                drop(file);
+                Ok(StreamDownloadOutcome::Downloaded {
+                    sha256: hasher.finalize_hex(),
+                    bytes: total_bytes,
+                })
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Download exceeded {}s total timeout for {url}",
+                    RELEASE_DOWNLOAD_TOTAL_TIMEOUT.as_secs()
+                )
+            })?;
+
+        match attempt_res {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => {
+                let _ = tokio::fs::remove_file(dst_path).await;
+                let msg = err.to_string();
+                let non_retryable_client_http = msg.starts_with("HTTP 4")
+                    && !msg.starts_with("HTTP 408")
+                    && !msg.starts_with("HTTP 429");
+                if non_retryable_client_http || attempt == RELEASE_DOWNLOAD_MAX_ATTEMPTS {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    url,
+                    attempt,
+                    max_attempts = RELEASE_DOWNLOAD_MAX_ATTEMPTS,
+                    error = %err,
+                    "Release binary download attempt failed; retrying"
+                );
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Failed to download {url}")))
+}
+
+fn decompress_gzip_file_and_hash(gz_path: &Path, dst_path: &Path) -> anyhow::Result<(String, u64)> {
+    use std::io::{Read, Write};
+
+    let gz_file = std::fs::File::open(gz_path)
+        .map_err(|e| anyhow::anyhow!("Failed to open gzip release archive: {e}"))?;
+    let mut decoder = flate2::read::GzDecoder::new(gz_file);
+    let mut dst_file = std::fs::File::create(dst_path)
+        .map_err(|e| anyhow::anyhow!("Failed to create decompressed release binary: {e}"))?;
+    let mut hasher = orbit_crypto::Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_written: u64 = 0;
+
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| anyhow::anyhow!("Failed to decompress gzip release binary: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_written = total_written.saturating_add(n as u64);
+        if total_written > MAX_DECOMPRESSED_BINARY_BYTES {
+            anyhow::bail!(
+                "Decompressed release binary exceeded safety limit ({MAX_DECOMPRESSED_BINARY_BYTES} bytes)"
+            );
+        }
+        hasher.update(&buf[..n]);
+        dst_file
+            .write_all(&buf[..n])
+            .map_err(|e| anyhow::anyhow!("Failed to write decompressed release binary: {e}"))?;
+    }
+    dst_file
+        .flush()
+        .map_err(|e| anyhow::anyhow!("Failed to flush decompressed release binary: {e}"))?;
+    Ok((hasher.finalize_hex(), total_written))
+}
+
+/// Fetch `SHA256SUMS.txt` and `asset` (preferring the `.gz` compressed companion when published in
+/// `SHA256SUMS.txt` and falling back seamlessly to the raw uncompressed asset) from the exact same
+/// release base URL, streaming while hashing, and verifying SHA-256 BEFORE marking executable.
+pub async fn download_and_verify_release_binary(
     client: &reqwest::Client,
     release_base_url: &str,
     asset: &str,
     tmp_path: &Path,
 ) -> anyhow::Result<String> {
-    use tokio::io::AsyncWriteExt;
-
     let base = release_base_url.trim_end_matches('/');
     let sums_url = format!("{base}/{}", orbit_crypto::SHA256SUMS_FILENAME);
     let asset_url = format!("{base}/{asset}");
 
-    let sums_resp = client
-        .get(&sums_url)
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("Network error downloading checksums {sums_url}: {e}"))?;
-    if !sums_resp.status().is_success() {
-        anyhow::bail!(
-            "Failed to fetch release checksums {sums_url} (HTTP {}); refusing unverified upgrade",
-            sums_resp.status()
-        );
-    }
-    let sums_text = sums_resp
-        .text()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to read {sums_url}: {e}"))?;
-    let expected_sha256 = orbit_crypto::find_expected_sha256(&sums_text, asset).map_err(|e| {
-        anyhow::anyhow!("Release checksum manifest {sums_url} rejected `{asset}`: {e}")
-    })?;
+    let sums_text = fetch_release_checksums_text(client, &sums_url).await?;
+    let expected_raw_sha256 =
+        orbit_crypto::find_expected_sha256(&sums_text, asset).map_err(|e| {
+            anyhow::anyhow!("Release checksum manifest {sums_url} rejected `{asset}`: {e}")
+        })?;
 
-    let mut resp = client
-        .get(&asset_url)
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("Network error downloading {asset_url}: {e}"))?;
-    if !resp.status().is_success() {
-        anyhow::bail!("HTTP {} downloading {asset_url}", resp.status());
-    }
+    let gz_asset = format!("{asset}.gz");
+    let expected_gz_sha256 = orbit_crypto::find_expected_sha256(&sums_text, &gz_asset).ok();
 
-    let mut file = tokio::fs::File::create(tmp_path).await?;
-    let mut hasher = orbit_crypto::Sha256Hasher::new();
-    let mut stream_err: Option<anyhow::Error> = None;
-    loop {
-        match resp.chunk().await {
-            Ok(Some(bytes)) => {
-                hasher.update(&bytes);
-                if let Err(e) = file.write_all(&bytes).await {
-                    stream_err = Some(e.into());
-                    break;
+    let mut verified_raw_sha256: Option<String> = None;
+
+    if let Some(expected_gz) = expected_gz_sha256 {
+        let gz_url = format!("{base}/{gz_asset}");
+        let gz_tmp_path = gzip_staging_path(tmp_path);
+        match stream_url_to_file_and_hash(client, &gz_url, &gz_tmp_path).await {
+            Ok(StreamDownloadOutcome::Downloaded {
+                sha256: actual_gz_sha256,
+                bytes: compressed_bytes,
+            }) => {
+                if let Err(err) =
+                    orbit_crypto::verify_sha256_hex(&gz_asset, &expected_gz, &actual_gz_sha256)
+                {
+                    let _ = tokio::fs::remove_file(&gz_tmp_path).await;
+                    anyhow::bail!("SHA-256 verification failed for {gz_url}: {err}");
                 }
+                let gz_src = gz_tmp_path.clone();
+                let dst = tmp_path.to_path_buf();
+                let decomp_res = tokio::task::spawn_blocking(move || {
+                    decompress_gzip_file_and_hash(&gz_src, &dst)
+                })
+                .await;
+                let _ = tokio::fs::remove_file(&gz_tmp_path).await;
+                let (actual_raw_sha256, raw_bytes) = match decomp_res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => {
+                        let _ = tokio::fs::remove_file(tmp_path).await;
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(tmp_path).await;
+                        anyhow::bail!("Gzip decompression task failed: {e}");
+                    }
+                };
+                if let Err(err) =
+                    orbit_crypto::verify_sha256_hex(asset, &expected_raw_sha256, &actual_raw_sha256)
+                {
+                    let _ = tokio::fs::remove_file(tmp_path).await;
+                    anyhow::bail!(
+                        "Decompressed SHA-256 verification failed for {gz_url} -> {asset}: {err}"
+                    );
+                }
+                tracing::info!(
+                    asset = %gz_asset,
+                    compressed_bytes,
+                    raw_bytes,
+                    "Downloaded and double-verified gzipped release binary"
+                );
+                verified_raw_sha256 = Some(actual_raw_sha256);
             }
-            Ok(None) => break,
-            Err(e) => {
-                stream_err = Some(e.into());
-                break;
+            Ok(StreamDownloadOutcome::NotFound) => {
+                let _ = tokio::fs::remove_file(&gz_tmp_path).await;
+                tracing::info!(
+                    asset = %gz_asset,
+                    "Compressed release asset returned 404; falling back to uncompressed binary"
+                );
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&gz_tmp_path).await;
+                return Err(err);
             }
         }
     }
-    if let Some(err) = stream_err {
-        let _ = tokio::fs::remove_file(tmp_path).await;
-        return Err(err);
-    }
-    if let Err(e) = file.flush().await {
-        let _ = tokio::fs::remove_file(tmp_path).await;
-        return Err(e.into());
-    }
-    drop(file);
 
-    let actual_sha256 = hasher.finalize_hex();
-    if let Err(err) = orbit_crypto::verify_sha256_hex(asset, &expected_sha256, &actual_sha256) {
-        let _ = tokio::fs::remove_file(tmp_path).await;
-        anyhow::bail!("SHA-256 verification failed for {asset_url}: {err}");
-    }
+    let actual_sha256 = match verified_raw_sha256 {
+        Some(sha) => sha,
+        None => match stream_url_to_file_and_hash(client, &asset_url, tmp_path).await? {
+            StreamDownloadOutcome::Downloaded {
+                sha256: actual_raw, ..
+            } => {
+                if let Err(err) =
+                    orbit_crypto::verify_sha256_hex(asset, &expected_raw_sha256, &actual_raw)
+                {
+                    let _ = tokio::fs::remove_file(tmp_path).await;
+                    anyhow::bail!("SHA-256 verification failed for {asset_url}: {err}");
+                }
+                actual_raw
+            }
+            StreamDownloadOutcome::NotFound => {
+                let _ = tokio::fs::remove_file(tmp_path).await;
+                anyhow::bail!("HTTP 404 Not Found downloading {asset_url}");
+            }
+        },
+    };
 
     #[cfg(unix)]
     {
@@ -601,11 +856,17 @@ pub(crate) fn build_self_upgrade_restart_script_with_opts(
         .map(|r| format!(" --relay {}", shell_single_quote(r)))
         .unwrap_or_default();
     let relay_suffix = if restart_relay {
-        format!(" && ({sq_bin}{home_flag} relay up >/dev/null 2>&1 || true)")
+        format!(" && ({sq_bin}{home_flag} relay up >/dev/null || true)")
     } else {
         String::new()
     };
     format!("sleep 0.35 && {sq_bin}{home_flag} daemon up{listen_flag}{relay_flag}{relay_suffix}")
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn build_detached_restart_shell_script(restart_script: &str, log_path: &Path) -> String {
+    let sq_log = shell_single_quote(&log_path.to_string_lossy());
+    format!("({restart_script}) </dev/null >>{sq_log} 2>&1 &")
 }
 
 #[cfg(test)]

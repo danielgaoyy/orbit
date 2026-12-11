@@ -76,7 +76,7 @@ TMP_SUMS="$(mktemp "/tmp/orbit-desktop.sha256.XXXXXX")"
 trap 'rm -f "${TMP_DEB}" "${TMP_SUMS}"' EXIT
 
 echo "Fetching SHA-256 checksums for Orbit ${TAG} from ${SUMS_URL} ..."
-curl -fsSLg --proto '=https' --proto-redir '=https' --retry 3 -o "${TMP_SUMS}" "${SUMS_URL}"
+curl -fsSLg --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 --retry 3 -o "${TMP_SUMS}" "${SUMS_URL}"
 
 EXPECTED_SHA256="$(awk -v asset="${ASSET}" '
   {
@@ -119,7 +119,7 @@ if ! printf '%s' "${EXPECTED_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then
 fi
 
 echo "Downloading Orbit Tauri v2 Linux Desktop ${TAG} (${ARCH}) from ${URL} ..."
-curl -fsSLg --proto '=https' --proto-redir '=https' --retry 3 -o "${TMP_DEB}" "${URL}"
+curl -fsSLg --proto '=https' --proto-redir '=https' --connect-timeout 15 --speed-limit 1024 --speed-time 45 --retry 3 -o "${TMP_DEB}" "${URL}"
 
 if command -v sha256sum >/dev/null 2>&1; then
   ACTUAL_SHA256="$(sha256sum "${TMP_DEB}" | awk '{print tolower($1)}')"

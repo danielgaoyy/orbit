@@ -485,7 +485,16 @@ mod self_upgrade_tests {
         let with_relay =
             build_self_upgrade_restart_script(bin, Some(Path::new("/tmp/o home")), 7474, true);
         assert!(with_relay.contains("--home '/tmp/o home' daemon up --port 7474"));
-        assert!(with_relay.contains("relay up >/dev/null 2>&1 || true"));
+        assert!(with_relay.contains("relay up >/dev/null || true"));
+
+        let detached = build_detached_restart_shell_script(
+            &without_relay,
+            Path::new("/tmp/o home/logs/daemon.log"),
+        );
+        assert_eq!(
+            detached,
+            "(sleep 0.35 && '/home/u/.local/bin/orbit' daemon up --port 7474) </dev/null >>'/tmp/o home/logs/daemon.log' 2>&1 &"
+        );
     }
 
     #[test]
@@ -1484,6 +1493,215 @@ mod self_upgrade_tests {
             "unexpected err: {err}"
         );
         assert!(!missing_path.exists());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_release_binary_prefers_gzip_with_double_sha256_and_retries() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const RAW_BYTES: &[u8] = b"genuine-orbit-daemon-release-binary-v0.15.11-gzip-payload";
+        const WRONG_RAW_BYTES: &[u8] = b"mismatched-inner-binary-payload-that-must-fail-raw-sha256";
+        let raw_sha = orbit_crypto::sha256_hex_bytes(RAW_BYTES);
+
+        let gzip_bytes = |input: &[u8]| -> Vec<u8> {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(input).expect("gzip write");
+            enc.finish().expect("gzip finish")
+        };
+
+        let genuine_gz = gzip_bytes(RAW_BYTES);
+        let genuine_gz_sha = orbit_crypto::sha256_hex_bytes(&genuine_gz);
+        let mismatched_inner_gz = gzip_bytes(WRONG_RAW_BYTES);
+        let mismatched_inner_gz_sha = orbit_crypto::sha256_hex_bytes(&mismatched_inner_gz);
+
+        let gz_ok_sums =
+            format!("{raw_sha}  orbit-cli-linux-x64\n{genuine_gz_sha}  orbit-cli-linux-x64.gz\n");
+        let mismatched_inner_sums = format!(
+            "{raw_sha}  orbit-cli-linux-x64\n{mismatched_inner_gz_sha}  orbit-cli-linux-x64.gz\n"
+        );
+
+        let raw_hits_on_gz_ok = Arc::new(AtomicUsize::new(0));
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new()
+            // 1. Both raw and .gz in SHA256SUMS.txt -> must prefer .gz and never hit raw
+            .route(
+                "/gz-ok/SHA256SUMS.txt",
+                get({
+                    let s = gz_ok_sums.clone();
+                    move || async move { s }
+                }),
+            )
+            .route(
+                "/gz-ok/orbit-cli-linux-x64.gz",
+                get({
+                    let data = genuine_gz.clone();
+                    move || async move { data }
+                }),
+            )
+            .route(
+                "/gz-ok/orbit-cli-linux-x64",
+                get({
+                    let hits = Arc::clone(&raw_hits_on_gz_ok);
+                    move || async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        RAW_BYTES
+                    }
+                }),
+            )
+            // 2. Tampered .gz bytes -> rejected before decompression
+            .route(
+                "/gz-tampered/SHA256SUMS.txt",
+                get({
+                    let s = gz_ok_sums.clone();
+                    move || async move { s }
+                }),
+            )
+            .route(
+                "/gz-tampered/orbit-cli-linux-x64.gz",
+                get(|| async { b"not-even-valid-gzip-tampered".to_vec() }),
+            )
+            // 3. Valid .gz SHA-256 whose decompressed bytes fail raw SHA-256
+            .route(
+                "/gz-inner-mismatch/SHA256SUMS.txt",
+                get({
+                    let s = mismatched_inner_sums.clone();
+                    move || async move { s }
+                }),
+            )
+            .route(
+                "/gz-inner-mismatch/orbit-cli-linux-x64.gz",
+                get({
+                    let data = mismatched_inner_gz.clone();
+                    move || async move { data }
+                }),
+            )
+            // 4. .gz listed in manifest but 404 on server -> falls back to raw binary
+            .route(
+                "/gz-404-fallback/SHA256SUMS.txt",
+                get({
+                    let s = gz_ok_sums.clone();
+                    move || async move { s }
+                }),
+            )
+            .route(
+                "/gz-404-fallback/orbit-cli-linux-x64",
+                get(|| async { RAW_BYTES }),
+            )
+            // 5. Transient 503 on first attempt -> retries and succeeds on second attempt
+            .route(
+                "/retry-503/SHA256SUMS.txt",
+                get({
+                    let s = gz_ok_sums.clone();
+                    move || async move { s }
+                }),
+            )
+            .route(
+                "/retry-503/orbit-cli-linux-x64.gz",
+                get({
+                    let hits = Arc::clone(&retry_hits);
+                    let data = genuine_gz.clone();
+                    move || async move {
+                        if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+                        } else {
+                            (axum::http::StatusCode::OK, data)
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gzip release server");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_release_download_client("orbit-test/0.0.0").expect("client");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("orbit_daemon_gz_test_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        // 1. Gzip preferred + double verified
+        let ok_path = tmp_dir.join("orbit.gz.ok");
+        let verified = download_and_verify_release_binary(
+            &client,
+            &format!("http://{addr}/gz-ok"),
+            "orbit-cli-linux-x64",
+            &ok_path,
+        )
+        .await
+        .expect("gzip download must succeed");
+        assert_eq!(verified, raw_sha);
+        assert_eq!(std::fs::read(&ok_path).expect("read ok"), RAW_BYTES);
+        assert_eq!(raw_hits_on_gz_ok.load(Ordering::SeqCst), 0);
+        assert!(
+            !tmp_dir.join("orbit.gz.ok.gz").exists(),
+            "staging .gz file must be cleaned up"
+        );
+
+        // 2. Tampered .gz rejected cleanly
+        let tampered_path = tmp_dir.join("orbit.gz.tampered");
+        let err = download_and_verify_release_binary(
+            &client,
+            &format!("http://{addr}/gz-tampered"),
+            "orbit-cli-linux-x64",
+            &tampered_path,
+        )
+        .await
+        .expect_err("tampered gzip must fail");
+        assert!(err.to_string().contains("SHA-256"), "unexpected err: {err}");
+        assert!(!tampered_path.exists());
+        assert!(!tmp_dir.join("orbit.gz.tampered.gz").exists());
+
+        // 3. Decompressed content mismatch rejected cleanly
+        let mismatch_path = tmp_dir.join("orbit.gz.inner");
+        let err = download_and_verify_release_binary(
+            &client,
+            &format!("http://{addr}/gz-inner-mismatch"),
+            "orbit-cli-linux-x64",
+            &mismatch_path,
+        )
+        .await
+        .expect_err("mismatched decompressed bytes must fail");
+        assert!(
+            err.to_string().contains("Decompressed SHA-256"),
+            "unexpected err: {err}"
+        );
+        assert!(!mismatch_path.exists());
+
+        // 4. 404 on .gz falls back to raw uncompressed asset
+        let fallback_path = tmp_dir.join("orbit.gz.fallback");
+        let verified_fb = download_and_verify_release_binary(
+            &client,
+            &format!("http://{addr}/gz-404-fallback"),
+            "orbit-cli-linux-x64",
+            &fallback_path,
+        )
+        .await
+        .expect("raw fallback must succeed when .gz is 404");
+        assert_eq!(verified_fb, raw_sha);
+        assert_eq!(std::fs::read(&fallback_path).expect("read fb"), RAW_BYTES);
+
+        // 5. Transient 503 retries and succeeds
+        let retry_path = tmp_dir.join("orbit.gz.retry");
+        let verified_retry = download_and_verify_release_binary(
+            &client,
+            &format!("http://{addr}/retry-503"),
+            "orbit-cli-linux-x64",
+            &retry_path,
+        )
+        .await
+        .expect("transient 503 must succeed after retry");
+        assert_eq!(verified_retry, raw_sha);
+        assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(&retry_path).expect("read retry"), RAW_BYTES);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);

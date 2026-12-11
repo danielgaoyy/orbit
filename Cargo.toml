@@ -50,6 +50,7 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa"]
 # Serialization & Compression
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 zstd = "0.13"
 base64 = "0.22"
 
@@ -102,8 +103,8 @@ todo = "warn"
 unwrap_used = "warn"
 
 [profile.release]
-opt-level = 2
-lto = false
+opt-level = "s"
+lto = "thin"
 codegen-units = 16
 strip = "symbols"
 panic = "abort"

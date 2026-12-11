@@ -448,6 +448,12 @@ fn is_allowed_github_release_download_url(url: &reqwest::Url) -> bool {
     )
 }
 
+const RELEASE_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const RELEASE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CLI_DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+const CLI_DOWNLOAD_MAX_ATTEMPTS: usize = 3;
+const MAX_DECOMPRESSED_CLI_BYTES: u64 = 512 * 1024 * 1024;
+
 fn build_github_release_download_client(
     connect_timeout: Duration,
     total_timeout: Option<Duration>,
@@ -464,6 +470,7 @@ fn build_github_release_download_client(
     });
     let mut builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
+        .read_timeout(RELEASE_DOWNLOAD_READ_TIMEOUT)
         .redirect(policy)
         .user_agent(format!("Orbit-Desktop/{CURRENT_APP_VERSION}"));
     if let Some(t) = total_timeout {
@@ -1283,12 +1290,267 @@ pub fn ensure_bundled_sidecar_installed() -> Result<(), String> {
     Ok(())
 }
 
+fn gzip_staging_path(dst_tmp: &Path) -> PathBuf {
+    let mut os = dst_tmp.as_os_str().to_os_string();
+    os.push(".gz");
+    PathBuf::from(os)
+}
+
+enum CliStreamDownload {
+    Downloaded(String),
+    NotFound,
+}
+
+async fn stream_cli_asset_with_retries(
+    client: &reqwest::Client,
+    url: &str,
+    dst_path: &Path,
+) -> Result<CliStreamDownload, String> {
+    let mut last_err = format!("Failed to download {url}");
+    for attempt in 1..=CLI_DOWNLOAD_MAX_ATTEMPTS {
+        let _ = tokio::fs::remove_file(dst_path).await;
+        let attempt_res: Result<CliStreamDownload, String> =
+            tokio::time::timeout(CLI_DOWNLOAD_TOTAL_TIMEOUT, async {
+                let resp = client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Network error fetching {url}: {e}"))?;
+                let status = resp.status();
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(CliStreamDownload::NotFound);
+                }
+                if !status.is_success() {
+                    return Err(format!("HTTP {status} fetching {url}"));
+                }
+
+                let mut file = tokio::fs::File::create(dst_path)
+                    .await
+                    .map_err(|e| format!("Failed to create temp binary: {e}"))?;
+                let mut hasher = orbit_crypto::Sha256Hasher::new();
+                let mut stream = resp.bytes_stream();
+                let mut received: u64 = 0;
+
+                loop {
+                    let next_chunk = tokio::time::timeout(
+                        RELEASE_DOWNLOAD_READ_TIMEOUT,
+                        stream.next(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "Download stalled for {}s fetching {url} (received {received} bytes)",
+                            RELEASE_DOWNLOAD_READ_TIMEOUT.as_secs()
+                        )
+                    })?;
+                    match next_chunk {
+                        Some(Ok(bytes)) => {
+                            received = received.saturating_add(bytes.len() as u64);
+                            hasher.update(&bytes);
+                            file.write_all(&bytes)
+                                .await
+                                .map_err(|e| format!("Failed to write binary: {e}"))?;
+                        }
+                        Some(Err(e)) => {
+                            return Err(format!("Download interrupted: {e}"));
+                        }
+                        None => break,
+                    }
+                }
+                file.flush()
+                    .await
+                    .map_err(|e| format!("Failed to flush binary: {e}"))?;
+                drop(file);
+                Ok(CliStreamDownload::Downloaded(hasher.finalize_hex()))
+            })
+            .await
+            .map_err(|_| {
+                format!(
+                    "Download exceeded {}s total timeout fetching {url}",
+                    CLI_DOWNLOAD_TOTAL_TIMEOUT.as_secs()
+                )
+            })?;
+
+        match attempt_res {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => {
+                let _ = tokio::fs::remove_file(dst_path).await;
+                let non_retryable_client_http = err.starts_with("HTTP 4")
+                    && !err.starts_with("HTTP 408")
+                    && !err.starts_with("HTTP 429");
+                if non_retryable_client_http || attempt == CLI_DOWNLOAD_MAX_ATTEMPTS {
+                    return Err(err);
+                }
+                last_err = err;
+                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn decompress_gzip_cli_and_hash(gz_path: &Path, dst_path: &Path) -> Result<String, String> {
+    use std::io::{Read, Write};
+
+    let gz_file = std::fs::File::open(gz_path)
+        .map_err(|e| format!("Failed to open gzip CLI archive: {e}"))?;
+    let mut decoder = flate2::read::GzDecoder::new(gz_file);
+    let mut dst_file = std::fs::File::create(dst_path)
+        .map_err(|e| format!("Failed to create decompressed CLI binary: {e}"))?;
+    let mut hasher = orbit_crypto::Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_written: u64 = 0;
+
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to decompress gzip CLI binary: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_written = total_written.saturating_add(n as u64);
+        if total_written > MAX_DECOMPRESSED_CLI_BYTES {
+            return Err(format!(
+                "Decompressed CLI binary exceeded safety limit ({MAX_DECOMPRESSED_CLI_BYTES} bytes)"
+            ));
+        }
+        hasher.update(&buf[..n]);
+        dst_file
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Failed to write decompressed CLI binary: {e}"))?;
+    }
+    dst_file
+        .flush()
+        .map_err(|e| format!("Failed to flush decompressed CLI binary: {e}"))?;
+    Ok(hasher.finalize_hex())
+}
+
+async fn download_cli_from_release_base(
+    client: &reqwest::Client,
+    release_base_url: &str,
+    asset: &str,
+    dst_tmp: &Path,
+) -> Result<Option<String>, String> {
+    let base = release_base_url.trim_end_matches('/');
+    let sums_url = format!("{base}/{}", orbit_crypto::SHA256SUMS_FILENAME);
+    let asset_url = format!("{base}/{asset}");
+
+    // Probe whether this release tag exists before failing; never ignore SHA-256 errors
+    // once a release tag is present.
+    let sums_resp = match client
+        .get(&sums_url)
+        .timeout(RELEASE_MANIFEST_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            return Ok(None);
+        }
+        Ok(resp) if !resp.status().is_success() => {
+            return Err(format!(
+                "Failed to fetch release checksums {sums_url} (HTTP {}); refusing unverified daemon sync",
+                resp.status()
+            ));
+        }
+        Ok(resp) => resp,
+        Err(e) => {
+            return Err(format!("Network error fetching {sums_url}: {e}"));
+        }
+    };
+
+    let sums_text = tokio::time::timeout(RELEASE_MANIFEST_TIMEOUT, sums_resp.text())
+        .await
+        .map_err(|_| format!("Timed out reading {sums_url}"))?
+        .map_err(|e| format!("Failed to read {sums_url}: {e}"))?;
+    let expected_sha256 = orbit_crypto::find_expected_sha256(&sums_text, asset)
+        .map_err(|e| format!("Release checksum manifest {sums_url} rejected `{asset}`: {e}"))?;
+
+    let gz_asset = format!("{asset}.gz");
+    let expected_gz_sha256 = orbit_crypto::find_expected_sha256(&sums_text, &gz_asset).ok();
+    let mut verified_raw_sha256: Option<String> = None;
+
+    if let Some(expected_gz) = expected_gz_sha256 {
+        let gz_url = format!("{base}/{gz_asset}");
+        let gz_tmp = gzip_staging_path(dst_tmp);
+        match stream_cli_asset_with_retries(client, &gz_url, &gz_tmp).await {
+            Ok(CliStreamDownload::Downloaded(actual_gz_sha256)) => {
+                if let Err(e) =
+                    orbit_crypto::verify_sha256_hex(&gz_asset, &expected_gz, &actual_gz_sha256)
+                {
+                    let _ = tokio::fs::remove_file(&gz_tmp).await;
+                    return Err(format!("SHA-256 verification failed for {gz_url}: {e}"));
+                }
+                let gz_src = gz_tmp.clone();
+                let dst = dst_tmp.to_path_buf();
+                let decomp = tokio::task::spawn_blocking(move || {
+                    decompress_gzip_cli_and_hash(&gz_src, &dst)
+                })
+                .await;
+                let _ = tokio::fs::remove_file(&gz_tmp).await;
+                let actual_raw_sha256 = match decomp {
+                    Ok(Ok(sha)) => sha,
+                    Ok(Err(e)) => {
+                        let _ = tokio::fs::remove_file(dst_tmp).await;
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(dst_tmp).await;
+                        return Err(format!("Gzip decompression task failed: {e}"));
+                    }
+                };
+                if let Err(e) =
+                    orbit_crypto::verify_sha256_hex(asset, &expected_sha256, &actual_raw_sha256)
+                {
+                    let _ = tokio::fs::remove_file(dst_tmp).await;
+                    return Err(format!(
+                        "Decompressed SHA-256 verification failed for {gz_url} -> {asset}: {e}"
+                    ));
+                }
+                verified_raw_sha256 = Some(actual_raw_sha256);
+            }
+            Ok(CliStreamDownload::NotFound) => {
+                let _ = tokio::fs::remove_file(&gz_tmp).await;
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&gz_tmp).await;
+                return Err(e);
+            }
+        }
+    }
+
+    let actual_sha256 = match verified_raw_sha256 {
+        Some(sha) => sha,
+        None => match stream_cli_asset_with_retries(client, &asset_url, dst_tmp).await? {
+            CliStreamDownload::Downloaded(actual_raw) => {
+                if let Err(e) =
+                    orbit_crypto::verify_sha256_hex(asset, &expected_sha256, &actual_raw)
+                {
+                    let _ = tokio::fs::remove_file(dst_tmp).await;
+                    return Err(format!("SHA-256 verification failed for {asset_url}: {e}"));
+                }
+                actual_raw
+            }
+            CliStreamDownload::NotFound => {
+                let _ = tokio::fs::remove_file(dst_tmp).await;
+                return Err(format!("HTTP 404 Not Found fetching {asset_url}"));
+            }
+        },
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(dst_tmp, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(dst_tmp);
+            return Err(format!("Failed to chmod downloaded binary: {e}"));
+        }
+    }
+    Ok(Some(actual_sha256))
+}
+
 async fn download_orbit_cli_binary(dst_tmp: &Path) -> Result<(), String> {
     let asset = orbit_cli_release_asset_name()?;
-    let client = build_github_release_download_client(
-        Duration::from_secs(15),
-        Some(Duration::from_secs(90)),
-    )?;
+    let client = build_github_release_download_client(Duration::from_secs(15), None)?;
 
     let mut release_tags = vec![normalize_and_validate_release_tag(CURRENT_APP_VERSION)?];
     if let Ok(latest_tag) = resolve_latest_tag_via_web_redirect().await
@@ -1302,93 +1564,21 @@ async fn download_orbit_cli_binary(dst_tmp: &Path) -> Result<(), String> {
     let mut last_err = String::from("Failed to download Orbit daemon binary");
     for tag in release_tags {
         let base = format!("https://github.com/{repo}/releases/download/{tag}");
-        let sums_url = format!("{base}/{}", orbit_crypto::SHA256SUMS_FILENAME);
-        let asset_url = format!("{base}/{asset}");
-
-        // Probe whether this release tag exists before failing; never ignore SHA-256 errors
-        // once a release tag is present.
-        let sums_resp = match client.get(&sums_url).send().await {
-            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
-                last_err = format!("Release checksums not found at {sums_url} (HTTP 404)");
+        match download_cli_from_release_base(&client, &base, asset, dst_tmp).await {
+            Ok(Some(_sha)) => return Ok(()),
+            Ok(None) => {
+                last_err = format!(
+                    "Release checksums not found at {base}/{} (HTTP 404)",
+                    orbit_crypto::SHA256SUMS_FILENAME
+                );
                 continue;
             }
-            Ok(resp) if !resp.status().is_success() => {
-                return Err(format!(
-                    "Failed to fetch release checksums {sums_url} (HTTP {}); refusing unverified daemon sync",
-                    resp.status()
-                ));
-            }
-            Ok(resp) => resp,
-            Err(e) => {
-                last_err = format!("Network error fetching {sums_url}: {e}");
+            Err(e) if e.starts_with("Network error fetching ") && e.contains("SHA256SUMS.txt") => {
+                last_err = e;
                 continue;
             }
-        };
-
-        let sums_text = sums_resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read {sums_url}: {e}"))?;
-        let expected_sha256 = orbit_crypto::find_expected_sha256(&sums_text, asset)
-            .map_err(|e| format!("Release checksum manifest {sums_url} rejected `{asset}`: {e}"))?;
-
-        let resp = client
-            .get(&asset_url)
-            .send()
-            .await
-            .map_err(|e| format!("Network error fetching {asset_url}: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {} fetching {asset_url}", resp.status()));
+            Err(e) => return Err(e),
         }
-
-        let mut file = tokio::fs::File::create(dst_tmp)
-            .await
-            .map_err(|e| format!("Failed to create temp binary: {e}"))?;
-        let mut hasher = orbit_crypto::Sha256Hasher::new();
-        let mut stream = resp.bytes_stream();
-        let mut write_failed: Option<String> = None;
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    hasher.update(&bytes);
-                    if let Err(e) = file.write_all(&bytes).await {
-                        write_failed = Some(format!("Failed to write binary: {e}"));
-                        break;
-                    }
-                }
-                Err(e) => {
-                    write_failed = Some(format!("Download interrupted: {e}"));
-                    break;
-                }
-            }
-        }
-        if let Some(err) = write_failed {
-            let _ = tokio::fs::remove_file(dst_tmp).await;
-            return Err(err);
-        }
-        if let Err(e) = file.flush().await {
-            let _ = tokio::fs::remove_file(dst_tmp).await;
-            return Err(format!("Failed to flush binary: {e}"));
-        }
-        drop(file);
-
-        let actual_sha256 = hasher.finalize_hex();
-        if let Err(e) = orbit_crypto::verify_sha256_hex(asset, &expected_sha256, &actual_sha256) {
-            let _ = tokio::fs::remove_file(dst_tmp).await;
-            return Err(format!("SHA-256 verification failed for {asset_url}: {e}"));
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) =
-                std::fs::set_permissions(dst_tmp, std::fs::Permissions::from_mode(0o755))
-            {
-                let _ = std::fs::remove_file(dst_tmp);
-                return Err(format!("Failed to chmod downloaded binary: {e}"));
-            }
-        }
-        return Ok(());
     }
     Err(last_err)
 }
@@ -1837,6 +2027,131 @@ mod tests {
         .expect_err("missing SHA256SUMS.txt must fail");
         assert!(err.contains("404"), "unexpected error: {err}");
         assert!(!nosums_dest.exists());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn download_cli_from_release_base_prefers_gzip_and_falls_back_to_raw() {
+        use std::io::Write as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let raw_payload = b"genuine-orbit-cli-binary-for-desktop-sidecar-v0.15.11";
+        let raw_sha = orbit_crypto::sha256_hex_bytes(raw_payload);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(raw_payload).expect("gzip write");
+        let gz_payload = enc.finish().expect("gzip finish");
+        let gz_sha = orbit_crypto::sha256_hex_bytes(&gz_payload);
+
+        let sums_with_gz =
+            format!("{raw_sha}  orbit-cli-linux-x64\n{gz_sha}  orbit-cli-linux-x64.gz\n");
+        let sums_raw_only = format!("{raw_sha}  orbit-cli-linux-x64\n");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let sums_with_gz = sums_with_gz.clone();
+                let sums_raw_only = sums_raw_only.clone();
+                let gz_payload = gz_payload.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body): (&str, Vec<u8>) = match path {
+                        "/gz/SHA256SUMS.txt" => ("200 OK", sums_with_gz.into_bytes()),
+                        "/gz/orbit-cli-linux-x64.gz" => ("200 OK", gz_payload),
+                        "/raw/SHA256SUMS.txt" => ("200 OK", sums_raw_only.into_bytes()),
+                        "/raw/orbit-cli-linux-x64" => ("200 OK", raw_payload.to_vec()),
+                        "/tampered/SHA256SUMS.txt" => ("200 OK", sums_with_gz.into_bytes()),
+                        "/tampered/orbit-cli-linux-x64.gz" => ("200 OK", b"tampered-gz".to_vec()),
+                        _ => ("404 Not Found", b"not found".to_vec()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(5))
+            .build()
+            .expect("client");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "orbit_desktop_cli_gz_{}",
+            next_unique_temp_suffix()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        // 1. Gzip path downloads, double-verifies, and cleans staging .gz
+        let gz_dest = tmp_dir.join("orbit.gz-ok");
+        let sha = download_cli_from_release_base(
+            &client,
+            &format!("http://{addr}/gz"),
+            "orbit-cli-linux-x64",
+            &gz_dest,
+        )
+        .await
+        .expect("gz cli download must succeed")
+        .expect("release present");
+        assert_eq!(sha, raw_sha);
+        assert_eq!(std::fs::read(&gz_dest).expect("read"), raw_payload);
+        assert!(!tmp_dir.join("orbit.gz-ok.gz").exists());
+
+        // 2. Raw-only release works seamlessly
+        let raw_dest = tmp_dir.join("orbit.raw-ok");
+        let sha_raw = download_cli_from_release_base(
+            &client,
+            &format!("http://{addr}/raw"),
+            "orbit-cli-linux-x64",
+            &raw_dest,
+        )
+        .await
+        .expect("raw cli download must succeed")
+        .expect("release present");
+        assert_eq!(sha_raw, raw_sha);
+        assert_eq!(std::fs::read(&raw_dest).expect("read"), raw_payload);
+
+        // 3. Tampered .gz rejected cleanly
+        let bad_dest = tmp_dir.join("orbit.bad-gz");
+        let err = download_cli_from_release_base(
+            &client,
+            &format!("http://{addr}/tampered"),
+            "orbit-cli-linux-x64",
+            &bad_dest,
+        )
+        .await
+        .expect_err("tampered .gz must fail");
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+        assert!(!bad_dest.exists());
+
+        // 4. Missing release returns Ok(None) so caller tries fallback tag
+        let missing_dest = tmp_dir.join("orbit.missing");
+        let missing = download_cli_from_release_base(
+            &client,
+            &format!("http://{addr}/missing"),
+            "orbit-cli-linux-x64",
+            &missing_dest,
+        )
+        .await
+        .expect("404 manifest returns Ok(None)");
+        assert!(missing.is_none());
 
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);

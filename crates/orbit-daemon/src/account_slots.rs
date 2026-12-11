@@ -400,9 +400,17 @@ impl AccountSlotsManager {
         }
     }
 
+    pub async fn is_detected_accounts_stale(&self) -> bool {
+        let last = self.last_default_scan_at.read().await;
+        last.is_none_or(|t| {
+            Instant::now().saturating_duration_since(t).as_secs() >= DETECTED_DEFAULTS_TTL_SECS
+        })
+    }
+
     /// Scan host default CLI logins (Antigravity, Codex, Claude Code) and backfill any persisted
     /// isolated slots whose credentials exist on disk. Cached with a 60s TTL unless `force = true`.
-    pub async fn refresh_detected_accounts(&self, force: bool) {
+    /// Returns `true` when any detected account identity or state changed.
+    pub async fn refresh_detected_accounts(&self, force: bool) -> bool {
         {
             let last = self.last_default_scan_at.read().await;
             if !force
@@ -411,7 +419,7 @@ impl AccountSlotsManager {
                         < DETECTED_DEFAULTS_TTL_SECS
                 })
             {
-                return;
+                return false;
             }
         }
         *self.last_default_scan_at.write().await = Some(Instant::now());
@@ -424,6 +432,7 @@ impl AccountSlotsManager {
 
         let quotas = self.last_known_quotas.read().await.clone();
         let now = Utc::now();
+        let mut changed = false;
         {
             let mut map = self.detected_defaults.write().await;
             for (provider, res) in [
@@ -466,6 +475,15 @@ impl AccountSlotsManager {
                         } else {
                             (AccountSlotAuthState::Ready, None)
                         };
+                        let entry_changed = prev.is_none_or(|p| {
+                            p.email != email
+                                || p.principal_hash != p_hash
+                                || p.auth_state != auth_state
+                                || p.cooldown_until != cooldown_until
+                        });
+                        if entry_changed {
+                            changed = true;
+                        }
                         map.insert(
                             provider,
                             DetectedDefaultAccount {
@@ -478,7 +496,9 @@ impl AccountSlotsManager {
                         );
                     }
                     None => {
-                        map.remove(&provider);
+                        if map.remove(&provider).is_some() {
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -509,6 +529,7 @@ impl AccountSlotsManager {
                                 false,
                             )
                             .await;
+                            changed = true;
                         }
                     }
                 }
@@ -529,6 +550,7 @@ impl AccountSlotsManager {
                             false,
                         )
                         .await;
+                        changed = true;
                     }
                 }
                 (ProviderKind::ClaudeCode, _) => {
@@ -548,11 +570,13 @@ impl AccountSlotsManager {
                             false,
                         )
                         .await;
+                        changed = true;
                     }
                 }
                 _ => {}
             }
         }
+        changed
     }
 
     /// Check whether `principal_hash` already belongs to another slot (including `"default"`)

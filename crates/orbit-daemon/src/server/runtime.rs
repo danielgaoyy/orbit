@@ -1106,8 +1106,12 @@ impl DaemonRuntime {
             .await
     }
 
-    pub async fn build_account_slots_snapshot(&self, request_id: Option<Uuid>) -> WireMessage {
-        self.account_slots.refresh_detected_accounts(false).await;
+    /// Build an `AccountSlotsSnapshot` directly from in-memory cached state without spawning
+    /// external CLI probes (safe for WebSocket broadcast loops and latency-sensitive paths).
+    pub async fn build_account_slots_snapshot_cached(
+        &self,
+        request_id: Option<Uuid>,
+    ) -> WireMessage {
         WireMessage::AccountSlotsSnapshot {
             request_id,
             slots: self.account_slots.list_effective_slots().await,
@@ -1115,6 +1119,20 @@ impl DaemonRuntime {
             policy: self.account_slots.get_policy().await,
             active_failovers: self.account_slots.list_active_failovers().await,
         }
+    }
+
+    pub async fn build_account_slots_snapshot(&self, request_id: Option<Uuid>) -> WireMessage {
+        let snapshot = self.build_account_slots_snapshot_cached(request_id).await;
+        if self.account_slots.is_detected_accounts_stale().await {
+            let slots_mgr = Arc::clone(&self.account_slots);
+            let broadcast_tx = self.orchestrator.broadcast_tx.clone();
+            tokio::spawn(async move {
+                if slots_mgr.refresh_detected_accounts(false).await {
+                    let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                }
+            });
+        }
+        snapshot
     }
 
     pub async fn run_qa_verification_for_agent(

@@ -1181,7 +1181,7 @@ async fn run_client_session_loop(
                     }
                     DaemonBroadcast::AccountSlotsUpdated => {
                         if !is_mesh {
-                            Some(runtime.build_account_slots_snapshot(None).await)
+                            Some(runtime.build_account_slots_snapshot_cached(None).await)
                         } else {
                             None
                         }

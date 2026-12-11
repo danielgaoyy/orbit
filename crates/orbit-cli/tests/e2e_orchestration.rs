@@ -497,7 +497,9 @@ async fn scenario_06_idle_runtime_cleanup_veto_and_transparent_resume() {
     {
         let mut cfg = runtime.orch_config.write().await;
         cfg.idle_cleanup_enabled = true;
-        cfg.idle_timeout_secs = 1;
+        // Keep real-time idle timeout well above test setup latency so the background
+        // cleanup ticker cannot race before `sweep_once(future_now)` runs.
+        cfg.idle_timeout_secs = 10;
     }
 
     let client = connect_direct_daemon(addr, &runtime).await;
@@ -519,6 +521,12 @@ async fn scenario_06_idle_runtime_cleanup_veto_and_transparent_resume() {
                 .ok()
                 .flatten()
                 .is_some_and(|a| matches!(a.status, AgentStatus::Idle))
+                && runtime
+                    .store
+                    .get_persistence_ref(&agent.agent_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
         })
         .await
     );

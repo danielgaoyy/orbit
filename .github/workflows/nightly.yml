@@ -1,0 +1,186 @@
+name: Nightly Stress, Security Audit & Cache Hygiene
+
+on:
+  schedule:
+    # Daily at 20:00 UTC (04:00 CST)
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  e2e-stress-cross-env:
+    name: Nightly Multi-Process Cross-Env Stress E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rust-e2e"
+          save-if: false
+      - name: Run 4-process cross-environment stress suite (42 sessions, CAS storm, SIGTERM hot-restart)
+        run: TMPDIR=/tmp cargo test -p orbit-cli --test e2e_stress_cross_env -- --nocapture
+
+  supply-chain-audit:
+    name: Supply-Chain Audit (cargo-deny & npm audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Rust dependency advisories, bans & sources audit
+        run: cargo deny check advisories bans sources
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Desktop production npm audit (high/critical)
+        working-directory: apps/desktop
+        run: npm audit --omit=dev --audit-level=high
+
+  web-wasm-build:
+    name: Web WASM Standalone Build Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rust-unit"
+          save-if: false
+      - name: Build apps/web WASM bundle
+        run: node apps/web/scripts/build.mjs
+
+  ios-chaos-perf-ui:
+    name: Nightly iOS Chaos Perf & Ghosting UI Suite (Strict Gates)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rust-ios-sim"
+          save-if: false
+      - name: Build Simulator XCFramework & Generate Xcode Project
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim
+          cd apps/ios && xcodegen generate
+      - name: Boot Simulator & Run OrbitMobileChaosUITests with strict latency/hang gates
+        env:
+          TEST_RUNNER_ORBIT_STRICT_GATES: "1"
+        run: |
+          set -euo pipefail
+          SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcodebuild \
+            -project apps/ios/OrbitMobile.xcodeproj \
+            -scheme OrbitMobileChaosUITests \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath apps/ios/build/ChaosDerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
+  cache-hygiene:
+    name: Prune Stale PR & Oversized GitHub Actions Caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Prune stale PR caches and keep cache usage under 8.5 GiB
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from datetime import datetime, timedelta, timezone
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          caches = []
+          page = 1
+          while True:
+              raw = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/actions/caches?per_page=100&page={page}"],
+                  text=True,
+              )
+              batch = json.loads(raw).get("actions_caches", [])
+              if not batch:
+                  break
+              caches.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          now = datetime.now(timezone.utc)
+          deleted = 0
+          freed = 0
+          for c in caches:
+              ref = c.get("ref", "")
+              key = c.get("key", "")
+              accessed = datetime.fromisoformat(c["last_accessed_at"].replace("Z", "+00:00"))
+              age = now - accessed
+              # Delete all caches scoped to PR refs older than 12h, or legacy node-cache/gradle duplicates
+              should_delete = (
+                  (ref.startswith("refs/pull/") and age > timedelta(hours=12))
+                  or (key.startswith("node-cache-") and age > timedelta(hours=12))
+                  or (key.startswith("gradle-transforms-") and ref != "refs/heads/main")
+                  or (age > timedelta(days=7))
+              )
+              if should_delete:
+                  subprocess.run(
+                      ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{c['id']}"],
+                      check=False,
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  )
+                  deleted += 1
+                  freed += c.get("size_in_bytes", 0)
+          print(f"Pruned {deleted} stale cache(s), freed {freed / (1024*1024):.1f} MiB (scanned {len(caches)} total).")
+          PY

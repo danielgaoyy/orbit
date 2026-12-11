@@ -483,6 +483,7 @@ fn create_private_update_staging_dir() -> Result<PathBuf, String> {
             orbit_crypto::sha256_hex_bytes(orbit_crypto::generate_vault_salt_b64().as_bytes());
         let dir_name = format!("orbit-update-{}", &rand_hex[..24]);
         let candidate = base.join(dir_name);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -504,6 +505,7 @@ fn create_private_update_staging_dir() -> Result<PathBuf, String> {
 
 fn create_private_subdir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let path = parent.join(name);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

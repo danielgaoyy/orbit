@@ -1559,10 +1559,15 @@ mod tests {
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(child_done));
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
+            let parent_cleared = store
+                .get_agent("ag_parent")
+                .expect("get")
+                .is_some_and(|p| !orch.cached_has_pending_async_work(&p));
             if store.list_finish_subscriptions().expect("list").is_empty()
                 && !delivered.lock().await.is_empty()
+                && parent_cleared
             {
                 break;
             }
@@ -1820,7 +1825,7 @@ mod tests {
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(peer_b_done));
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             if store.list_finish_subscriptions().expect("list").is_empty()
                 && !delivered.lock().await.is_empty()

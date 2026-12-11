@@ -6,38 +6,35 @@
 
 ## 1. CI 与 Release 并行流水线结构
 
-为兼顾高覆盖度与短执行时长，[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) 与 [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 将全量 Rust 校验拆为**单元测试**与 **4 个并行 E2E 分片**：
+为兼顾高覆盖度、快速反馈与 10 GiB 缓存健康，[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)、[`.github/workflows/release.yml`](../../.github/workflows/release.yml)、[`.github/workflows/harmony-ci.yml`](../../.github/workflows/harmony-ci.yml)、[`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) 与 [`.github/workflows/nightly.yml`](../../.github/workflows/nightly.yml) 采用**变更感知分层 + 高速链接/并发单测 + 全产物真包烟测**架构：
 
-1. **`rust-quality-and-unit`**（`Rust Format, Clippy & Unit Tests`）：
-   - `deploy/install.sh` / `deploy/install-desktop-linux.sh` Shell 语法检查（`bash -n` & `sh -n`）
-   - 文档索引与体积防膨胀检查（`bash scripts/check-docs-index.sh`）
-   - Workspace 与 `apps/desktop/src-tauri` 格式检查（`cargo fmt --all -- --check`）
-   - 严格静态检查（`cargo clippy --workspace --all-targets -- -D warnings`）
-   - WASM ViewModel 编译校验（`cargo check -p orbit-client-wasm --target wasm32-unknown-unknown`）
-   - 单元测试与二进制内部测试（`cargo test --workspace --lib --bins`）
-2. **`e2e-regression-matrix`**（4 分片并发执行，共享 `Swatinem/rust-cache@v2` `shared-key: "orbit-rust-e2e"`，固定使用 `TMPDIR=/tmp ... -- --test-threads=4`）：
+1. **`detect-changes`（`scripts/ci-detect-changes.py`）**：
+   - 毫秒级识别变更面（`docs_only`、`version_bump_only`、`release_bump_push`、`rust_core`、`desktop`、`tauri_rust`、`windows_rust`、`ios`、`android`、`bindings_sync`、`web_wasm`）。
+   - **严守 Ruleset 锁定**：6 个 Required Check Job 始终执行并上报绿灯，在纯文档 PR 或纯 15 文件版本号 PR（`chore/release-vX.Y.Z`，且对源码文件做逐行版本号 diff 校验防夹带）下内部短路跳过冗余重编译；非 Required 跨端重型 Job（macOS Tauri / Windows / iOS / Android）按影响路径精准触发；`main` 上的 `chore(release):` push 跳过重型跨端构建，避免与紧随其后的 `release.yml` 争抢 5 个 macOS 并发槽位。
+2. **`rust-quality-and-unit`**（`Rust Format, Clippy & Unit Tests`）：
+   - **全量快速静态与契约门禁（<15s）**：Installer & Release 校验脚本 Shell 语法检查（`bash -n` / `sh -n`）、文档索引治理（`bash scripts/check-docs-index.sh`）、15 文件版本号与 `versionCode` 公式对齐（`node scripts/check-version-sync.mjs`）、Desktop IPC 注册对齐与 React #185 选择器守卫（`node scripts/check-desktop-guards.mjs`）、Android 三语占位符 + HarmonyOS 列表禁 `<Web>` / ≤600 行 / 零本机签名 + iOS `.equatable()` 守卫（`node scripts/check-mobile-guards.mjs`）、HarmonyOS N-API/DTO/i18n/头像检查，以及移动端头像/图标检查（`gen-mobile-avatars.mjs --check`、`gen-android-lucide-icons.mjs --check`）。
+   - **高速 Rust 工具链**：CI Dev/Test Job 启用 `CARGO_PROFILE_DEV_DEBUG=line-tables-only` / `CARGO_PROFILE_TEST_DEBUG=line-tables-only`（不污染移动端 Release 缓存键），Linux 启用 `clang` + `mold` 目标作用域高速链接器，单测使用 `cargo test --workspace --lib --bins -- --test-threads=12`（较默认 4 线程及多进程 nextest 降低 `orbit-daemon` 耗时 2.5–3 倍）并同步执行 `orbit-ffi-ohos --test pr6_real_daemon_paths`，涉及 FFI/Core 变更时自动执行 `bash scripts/sync-bindings.sh --check` 防 Swift/Kotlin 绑定漂移。
+   - 保留 `cargo fmt --all -- --check`、`apps/desktop/src-tauri` fmt、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo check -p orbit-client-wasm --target wasm32-unknown-unknown`。
+3. **`e2e-regression-matrix`**（4 分片并发执行，共享 `Swatinem/rust-cache@v2` `shared-key: "orbit-rust-e2e"` + `mold` 链接，固定 `TMPDIR=/tmp ... -- --test-threads=4`，`ci.yml` 与 `release.yml` 100% 同步）：
    - `Pitfall Regressions`：`-p orbit-cli --test e2e_pitfall_regressions`
    - `Relay E2EE & Isolation`：`-p orbit-cli --test e2e_relay_and_pty --test e2e_multi_user_isolation --test e2e_browser_noise`
-   - `Orchestration & Fleet Mesh`：`-p orbit-cli --test e2e_orchestration --test e2e_scoped_mesh --test e2e_voice`
-     此分片同时验证多用户共享宿主的 Mesh 隔离/Scoped Token 安全边界、插件安装/启停/调用/条件 MCP 目录以及本地离线语音控制面端到端流程。
+   - `Orchestration & Fleet Mesh`：`-p orbit-cli --test e2e_orchestration --test e2e_scoped_mesh --test e2e_voice --test e2e_routing_and_failover`
    - `Workspace Sync & Worktree`：`-p orbit-cli --test e2e_workspace_sync_and_worktree`
-3. **跨端构建与烟测任务**：
-   - `desktop-frontend-build`（`Desktop Frontend Typecheck & Build`）：Node unit tests + `npm run build` + `npm run test:smoke` + `apps/docs` Astro Starlight 双语文档站构建校验
-   - `tauri-rust-check`（macOS）：Tauri crate fmt / clippy / tests
-   - `windows-rust-and-desktop-check`（Windows）：`cargo build -p orbit-cli --bin orbit` + `cargo test --workspace -- --skip live_devbox_ssh_one_click_e2e` + Desktop check
-   - `ios-build-and-simulator-smoke`（macOS）：XCFramework + `xcodegen` + 并行唤醒模拟器与单遍 Simulator `xcodebuild test` + Launch 截图烟测
-   - Android UniFFI & Debug APK build（含 `testDebugUnitTest` + `lintDebug` + `assembleDebug`）
+4. **跨端构建与烟测任务（全部显式配置 `timeout-minutes`）**：
+   - `desktop-frontend-build`（`Desktop Frontend Typecheck & Build`）：PR 仅只读恢复 `~/.npm` 缓存（`main` 才写入，消除 PR 重复 npm 缓存膨胀），执行 `npm test`（覆盖全部 `src/**/*.test.ts`）+ `npm run build` + `npm run test:smoke` + `build-docs-demo.mjs` + `apps/docs` Astro Starlight 构建。
+   - `tauri-rust-check`（macOS）：Tauri crate fmt / clippy / tests（`apps/desktop/src-tauri/Cargo.toml` 精简为 `crate-type = ["rlib"]`，消除无用的移动端 `staticlib`/`cdylib` 3 遍 thin-LTO）。
+   - `windows-rust-and-desktop-check`（Windows）：排除 Windows Defender 对构建目录的实时扫描 + 自动启用预装 `lld-link`，执行 `cargo clippy --workspace --lib --bins -- -D warnings`（清零 Windows 警告）、`cargo test --workspace --lib --bins` + 跨平台 `e2e_pitfall_regressions`（不再浪费时间编译 13 个 `#[cfg(unix)]` 空测试二进制）以及 `src-tauri` crate check。
+   - **iOS 双 Job 并行拆分**（消除原单体 39 分钟瓶颈及 14 分钟冷编 `orbit-cli`）：
+     - `ios-device-release-guard`（macOS）：`--device-only` Release XCFramework + `xcodebuild` Release Device + `check-ios-release-binary.py` Mach-O 弱引用栈提升守卫。
+     - `ios-simulator-tests-and-smoke`（macOS）：`--sim-only --profile ci-sim`（`opt-level = 1, lto = false`）极速 XCFramework + 并行唤醒模拟器 + `OrbitMobileLogicTests` + 基于 `-orbitDemoChat` 与冷启动的全 Sheet 截图烟测。
+   - `android-build-check`（Ubuntu）：`gradle/actions/setup-gradle@v4` 在 PR 开启 `cache-read-only: true`（仅 `main` 写入，防止 2+ GiB `gradle-transforms` 重复缓存撑爆配额），构建双 ABI JNI 库后执行 `verify-release-artifacts.sh elf-16k` 校验 16KB 页对齐，随后运行 `testDebugUnitTest lintDebug assembleDebug`（启用 `org.gradle.parallel=true` & `org.gradle.caching=true`）。
 
-In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight ([`testflight.yml`](../../.github/workflows/testflight.yml))：
+In Release ([`release.yml`](../../.github/workflows/release.yml))、TestFlight ([`testflight.yml`](../../.github/workflows/testflight.yml)) 与 Nightly ([`nightly.yml`](../../.github/workflows/nightly.yml))：
 
-- **全量门禁后置并行**：`release.yml` 中所有跨平台构建任务（Linux/macOS/Windows CLI、`*-desktop-bin` 桌面二进制、Android、iOS、HarmonyOS）与 `rust-quality-and-unit`、`e2e-regression-matrix`、`desktop-frontend-quality` 从 `t = 0` **并发启动**，由最终的 `publish-github-release` 通过 `needs:` 统一拦截——任何质量、E2E 或前端烟测失败均不会创建 GitHub Release。
-- **CLI 与桌面二进制并行编译 + 纯打包拆分（`--no-bundle` / `tauri bundle`）**：
-  - Windows 与 macOS 将 CLI（`orbit-cli`）与 Desktop（`tauri build --no-bundle`）拆到两个独立 Runner 从 `t = 0` 并行冷编，完成后分别流转给轻量的 `tauri bundle`（Windows MSI/NSIS、macOS `.app`/`.dmg` + 公证签名）Job 组装最终安装包。
-  - Linux 桌面端（`x64` / `arm64`）直接复用 `build-host-binaries` 编出的零依赖 musl 静态 `orbit-cli` 作为 sidecar，消除两次重复冷编后再执行 `tauri bundle --bundles deb`。
-  - `publish-github-release` 在计算 `SHA256SUMS.txt` 前清理 `_internal-*` 中间产物，确保公开发布资产清单纯净。
-- **轻量 UniFFI Bindgen 与 Release 精简切片**：独立 `crates/orbit-uniffi-bindgen` 负责生成 Swift/Kotlin 绑定，避免移动构建时重编宿主 debug `orbit-ffi-uniffi`；`release.yml` 与 `testflight.yml` 通过 `./apps/ios/scripts/build-rust-xcframework.sh --device-only` 仅构建真机 `aarch64-apple-ios` 切片，Android Release 通过 `./apps/android/scripts/build-rust-android.sh --arm64-only` 搭配 `-PorbitAndroidAbis=arm64-v8a` 仅打 `arm64-v8a` 真机 APK（`ci.yml` 仍保留 iOS Simulator 与 Android 双 ABI 检查）。
-- **TestFlight Ubuntu 凭据预检**：`testflight.yml` 先在 `ubuntu-latest` 执行 `check-credentials`，缺失 Apple Secrets 时直接跳过，避免空占 `macos-latest` 队列。
-- **统一编译并发与精准缓存治理**：CI/Release/TestFlight 统一设置 `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`（保留 `lto = "thin"`）；仅在 `ci.yml` 与 `release.yml` Profile 匹配的 Rust Job 保留 `Swatinem/rust-cache@v2`（限定 `save-if: ${{ github.ref == 'refs/heads/main' }}`），移除独立 Release/Desktop Job 中跨工作区命中率极低（~1.5%）的本地磁盘 `sccache` 与无效 `rust-cache` 恢复，并在 `build-harmony-hap` 将 `ErBWs/setup-ohos@v2` 设为 `cache: false`，防止每次 `v*` Tag 写入 4.1 GiB SDK 缓存把 `main` Rust 缓存挤出 10 GB 配额。
+- **全量门禁后置并行 + 100% 对齐 CI**：`release.yml` 与 `ci.yml` 共享同一套静态/版本号（含 `--tag` 对齐断言）/单测/4 分片完整 E2E 门禁，与全平台构建从 `t = 0` 并发启动，由 `publish-github-release` 统一通过 `needs:` 兜底拦截。
+- **全平台 Release Rust 依赖缓存 + 精简编译**：在清理 npm/Gradle PR 重复缓存腾出配额后，为 Linux/macOS/Windows CLI、4 端 Tauri 桌面二进制与 HarmonyOS `.so` 全面接入 `Swatinem/rust-cache@v2`（仅 `main` / `v*` 写入，缓存第三方依赖，工作区版本号升级仍精确命中）；HarmonyOS Release 将 `arm64-v8a` 与 `x86_64` `.so` 拆分为 2 个并行 Runner 编译后由 `build-harmony-hap` 组装签名；Linux 桌面端启用 `clang + lld`，Windows 排除 Defender 扫描并启用 `lld-link`。
+- **真产物上线前烟测（`scripts/verify-release-artifacts.sh`）**：每个构建/打包 Job 在上传产物前自动核验——Linux CLI 零 `NEEDED` 动态库（纯静态 musl 红线）+ `--version` / `doctor` 实跑；macOS/Windows CLI `--version` / `doctor` 实跑；Android/HarmonyOS `.so` 16KB ELF 页对齐；`.deb`/`.apk`/`.hap` 包内核心资产完整性；`testflight.yml` 在 `app-store-connect publish` 前解压 IPA 并强制运行 `check-ios-release-binary.py`。
+- **Nightly 压测、安全审计与缓存自动瘦身（`nightly.yml`）**：每日定时跑 4 进程高压混沌套件 `e2e_stress_cross_env`、`cargo-deny` + `npm audit` 供应链安全扫描、`apps/web` 独立 WASM 构建、iOS `OrbitMobileChaosUITests`（`TEST_RUNNER_ORBIT_STRICT_GATES=1`）以及过期 PR/冗余缓存自动清理。
 
 ---
 
@@ -124,4 +121,4 @@ Rust 质量任务通过 `bash scripts/check-ohos-dts-sync.sh --print-count` 核�
 
 [Orbit Patrol’s opt-in workflow](../../.github/workflows/orbit-pr-review.yml.example) runs on read-only pull request events. It builds the reviewer at the trusted base SHA and reads the fork head as Git objects. Download the JSON report from the run artifacts.
 
-The bilingual showcase and documentation site (`apps/docs`, Astro Starlight + Pagefind) is automatically deployed to GitHub Pages via [`.github/workflows/docs-pages.yml`](../../.github/workflows/docs-pages.yml) on `main` pushes touching `apps/docs/**` or `apps/desktop/**` (or via manual `workflow_dispatch`). Before building Astro, both `ci.yml` (`desktop-frontend-build`) and `docs-pages.yml` compile the interactive embedded desktop demo (`apps/desktop/scripts/build-docs-demo.mjs`) into `apps/docs/public/desktop-demo/`, and `docs-pages.yml` resolves `ORBIT_DOCS_SITE` and `ORBIT_DOCS_BASE` from `actions/configure-pages@v5` so it works cleanly under both `/orbit/` and any future root custom domain.
+The bilingual showcase and documentation site (`apps/docs`, Astro Starlight + Pagefind) can be deployed to GitHub Pages manually via `workflow_dispatch` in [`.github/workflows/docs-pages.yml`](../../.github/workflows/docs-pages.yml) (re-enable `push: branches: [main]` once GitHub Pages Actions deployment is enabled in repository Settings). Every PR still validates both the interactive embedded desktop demo (`apps/desktop/scripts/build-docs-demo.mjs`) and the Astro Starlight site build inside `ci.yml` (`desktop-frontend-build`), and `docs-pages.yml` resolves `ORBIT_DOCS_SITE` and `ORBIT_DOCS_BASE` from `actions/configure-pages@v5`.

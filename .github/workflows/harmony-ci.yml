@@ -2,26 +2,50 @@ name: HarmonyOS PR Build
 on:
   pull_request:
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "apps/harmony/**"
       - "crates/orbit-ffi-ohos/**"
       - "crates/orbit-client-core/**"
       - "crates/orbit-protocol/**"
+      - "crates/orbit-store/**"
+      - "crates/orbit-daemon/**"
       - "scripts/check-ohos-dts-sync.sh"
       - "scripts/check-harmony-*"
+      - "scripts/check-mobile-guards.mjs"
       - "scripts/gen-harmony-strings.mjs"
       - "scripts/gen-harmony-avatars.mjs"
       - "apps/desktop/src/lib/subagent-avatar.ts"
       - "apps/desktop/src/lib/i18n/locales/**"
       - ".github/workflows/harmony-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "apps/harmony/**"
+      - "crates/orbit-ffi-ohos/**"
+      - "crates/orbit-client-core/**"
+      - "crates/orbit-protocol/**"
+      - ".github/workflows/harmony-ci.yml"
+
 concurrency:
-  group: harmony-ci-${{ github.event.pull_request.number }}
+  group: harmony-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+
 jobs:
   harmony-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      CARGO_INCREMENTAL: "0"
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Install HarmonyOS Headless Graphics Dependencies
@@ -54,17 +78,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-ohos
-      - name: Contract gates
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rust-ohos-ci"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Contract gates & host replay/daemon path tests
         run: |
           bash scripts/check-ohos-dts-sync.sh --print-count
+          node scripts/check-mobile-guards.mjs
           cargo run -p orbit-ffi-ohos --bin export_dto_fixtures -- --check
           node scripts/check-harmony-dto-contract.mjs
           node scripts/gen-harmony-strings.mjs --check
           bash scripts/check-harmony-i18n.sh
           node scripts/gen-harmony-avatars.mjs --check
           cargo test -p orbit-ffi-ohos --features perf-hooks --test stage_replay
-      - name: Build .so (x86_64 only)
-        run: ./apps/harmony/scripts/build-rust-ohos.sh --arch x86_64
+          cargo test -p orbit-ffi-ohos --test pr6_real_daemon_paths
+      - name: Build .so (x86_64 only) & verify 16KB ELF alignment
+        run: |
+          ./apps/harmony/scripts/build-rust-ohos.sh --arch x86_64
+          bash scripts/verify-release-artifacts.sh elf-16k apps/harmony/entry/libs/x86_64/liborbit_ohos.so
       - name: Build HAP (debug)
         working-directory: apps/harmony
         run: |

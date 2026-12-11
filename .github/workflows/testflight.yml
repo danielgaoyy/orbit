@@ -15,11 +15,14 @@ permissions:
 
 env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
 
 jobs:
   check-credentials:
     name: Check Apple TestFlight Credentials
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       ready: ${{ steps.creds.outputs.ready }}
     env:
@@ -48,6 +51,7 @@ jobs:
     needs: check-credentials
     if: needs.check-credentials.outputs.ready == 'true'
     runs-on: macos-latest
+    timeout-minutes: 30
     env:
       APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
       APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
@@ -75,9 +79,10 @@ jobs:
           sed -i '' "s/CFBundleURLName: dev\.orbit\.app$/CFBundleURLName: ${TARGET_BUNDLE_ID}/g" apps/ios/project.yml
           cd apps/ios && xcodegen generate
 
-      - name: Provision Apple Signing & Upload Archive to TestFlight
+      - name: Provision Apple Signing, Verify Release Mach-O & Upload Archive to TestFlight
         working-directory: apps/ios
         run: |
+          set -euo pipefail
           pip3 install codemagic-cli-tools
           keychain initialize
           app-store-connect fetch-signing-files "$TARGET_BUNDLE_ID" --type IOS_APP_STORE --create
@@ -85,4 +90,12 @@ jobs:
           keychain add-certificates
           xcode-project use-profiles --project OrbitMobile.xcodeproj
           xcode-project build-ipa --project OrbitMobile.xcodeproj --scheme OrbitMobile
-          app-store-connect publish --path "$(ls build/ios/ipa/*.ipa | head -n 1)"
+
+          IPA_PATH="$(ls build/ios/ipa/*.ipa | head -n 1)"
+          VERIFY_DIR="$RUNNER_TEMP/tf-ipa-verify"
+          rm -rf "$VERIFY_DIR"
+          unzip -q "$IPA_PATH" -d "$VERIFY_DIR"
+          python3 scripts/check-ios-release-binary.py "$VERIFY_DIR/Payload/OrbitMobile.app/OrbitMobile"
+          rm -rf "$VERIFY_DIR"
+
+          app-store-connect publish --path "$IPA_PATH"

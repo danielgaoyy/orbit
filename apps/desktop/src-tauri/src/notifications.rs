@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 //! Native OS interactive notifications for Orbit Desktop (macOS, Linux, Windows).
 //!
 //! Safety invariants:

@@ -3523,3 +3523,50 @@ fn task_routing_policy_boxed_wire_variants_preserve_flat_json_and_tier_overrides
         assert_eq!(serde_json::to_value(&decoded).expect("reserialize"), json);
     }
 }
+
+#[test]
+fn legacy_wire_messages_and_summaries_deserialize_with_safe_defaults() {
+    // Regression guard (PR #130 mixed-version fleet compatibility):
+    // Older daemons and older mobile/desktop clients omit newer optional fields.
+    // Every added protocol field MUST carry `#[serde(default)]` so mixed-version
+    // upgrades never fail JSON deserialization.
+    let legacy_hello: WireMessage = serde_json::from_str(
+        r#"{"op":"hello","client_id":"legacy-ios","client_name":"iPhone","protocol_version":1}"#,
+    )
+    .expect("legacy hello");
+    assert!(matches!(legacy_hello, WireMessage::Hello { .. }));
+
+    let legacy_send_prompt: WireMessage = serde_json::from_str(
+        r#"{"op":"send_prompt","request_id":"00000000-0000-0000-0000-000000000001","agent_id":"ag_1","prompt":"hi"}"#,
+    )
+    .expect("legacy send_prompt");
+    assert!(matches!(legacy_send_prompt, WireMessage::SendPrompt { .. }));
+
+    let legacy_subscribe: WireMessage = serde_json::from_str(
+        r#"{"op":"subscribe_timeline","request_id":"00000000-0000-0000-0000-000000000002","agent_id":"ag_1","since_seq":0}"#,
+    )
+    .expect("legacy subscribe_timeline");
+    assert!(matches!(
+        legacy_subscribe,
+        WireMessage::SubscribeTimeline {
+            tail_limit: None,
+            ..
+        }
+    ));
+
+    let legacy_ws: WorkspaceSummary = serde_json::from_str(
+        r#"{"workspace_id":"ws_1","cwd":"/tmp/demo","title":"Demo","is_worktree":false,"git_branch":"main","updated_at":"2026-01-01T00:00:00Z"}"#,
+    )
+    .expect("legacy WorkspaceSummary");
+    assert_eq!(legacy_ws.workspace_id, "ws_1");
+    assert!(!legacy_ws.background);
+    assert!(!legacy_ws.is_curated);
+
+    let legacy_agent: AgentSummary = serde_json::from_str(
+        r#"{"agent_id":"ag_1","workspace_id":"ws_1","provider":"codex","cwd":"/tmp/demo","title":"Legacy","model":null,"status":{"state":"idle"},"mode":"default","parent_agent_id":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","latest_seq":0}"#,
+    )
+    .expect("legacy AgentSummary");
+    assert_eq!(legacy_agent.agent_id, "ag_1");
+    assert!(!legacy_agent.has_pending_async_work);
+    assert!(legacy_agent.waiting_on.is_none());
+}

@@ -24991,11 +24991,13 @@ fn ensure_stage_fresh_and_read_anti_livelock_and_delta_fast_path() {
     // while foreground readers repeatedly read `agent_stage_delta`; verify readers ALWAYS
     // observe monotonically advancing `latest_seq` (never stuck at `v2`).
     let stop = Arc::new(AtomicBool::new(false));
+    let written_seq = Arc::new(std::sync::atomic::AtomicU64::new(3));
     let writer_stop = Arc::clone(&stop);
+    let writer_written = Arc::clone(&written_seq);
     let writer_core = Arc::clone(&core);
     let writer = std::thread::spawn(move || {
         let mut seq = 4u64;
-        while !writer_stop.load(Ordering::Relaxed) && seq <= 120 {
+        while (!writer_stop.load(Ordering::Relaxed) || seq < 12) && seq <= 120 {
             writer_core.handle_inbound_wire_for_gen(
                 host_id,
                 None,
@@ -25014,10 +25016,20 @@ fn ensure_stage_fresh_and_read_anti_livelock_and_delta_fast_path() {
                     }),
                 },
             );
+            writer_written.store(seq, Ordering::Release);
             seq += 1;
             std::thread::yield_now();
         }
     });
+
+    // Ensure the writer thread has actually started producing streaming deltas even under
+    // heavy CI CPU contention before the reader loop finishes and signals stop.
+    let start_wait = std::time::Instant::now();
+    while written_seq.load(Ordering::Acquire) < 4
+        && start_wait.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     let mut max_seen_seq = 3u64;
     for _ in 0..40 {

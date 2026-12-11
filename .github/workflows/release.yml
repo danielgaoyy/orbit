@@ -15,27 +15,74 @@ permissions:
 env:
   ORBIT_GITHUB_CLIENT_ID: ${{ vars.ORBIT_GITHUB_CLIENT_ID }}
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_TERM_COLOR: always
 
 jobs:
   rust-quality-and-unit:
     name: Rust Format, Clippy & Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Release version, governance, shell & cross-platform contract guards
+        run: |
+          bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh
+          sh -n deploy/install.sh deploy/install-desktop-linux.sh
+          bash scripts/check-docs-index.sh
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node scripts/check-version-sync.mjs --tag "${GITHUB_REF}"
+          else
+            node scripts/check-version-sync.mjs
+          fi
+          node scripts/check-desktop-guards.mjs
+          node scripts/check-mobile-guards.mjs
+          bash scripts/check-ohos-dts-sync.sh --print-count
+          node scripts/check-harmony-dto-contract.mjs
+          node scripts/gen-harmony-strings.mjs --check
+          bash scripts/check-harmony-i18n.sh
+          node scripts/gen-harmony-avatars.mjs --check
+          node scripts/gen-mobile-avatars.mjs --check
+          node scripts/gen-android-lucide-icons.mjs --check
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "orbit-rust-unit"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --all -- --check
+      - name: Rust formatting checks (workspace & Tauri desktop crate)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --lib --bins
+      - name: Check WASM ViewModel crate (wasm32-unknown-unknown)
+        run: cargo check -p orbit-client-wasm --target wasm32-unknown-unknown
+      - name: Unit tests & HarmonyOS daemon path tests (--test-threads=12)
+        run: |
+          TMPDIR=/tmp cargo test --workspace --lib --bins -- --test-threads=12
+          TMPDIR=/tmp cargo test -p orbit-ffi-ohos --test pr6_real_daemon_paths -- --test-threads=4
 
   e2e-regression-matrix:
     name: E2E (${{ matrix.label }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     strategy:
       fail-fast: false
       matrix:
@@ -45,16 +92,19 @@ jobs:
             args: "-p orbit-cli --test e2e_pitfall_regressions"
           - suite: relay-security-isolation
             label: "Relay E2EE & Isolation"
-            args: "-p orbit-cli --test e2e_relay_and_pty --test e2e_multi_user_isolation"
+            args: "-p orbit-cli --test e2e_relay_and_pty --test e2e_multi_user_isolation --test e2e_browser_noise"
           - suite: orchestration
             label: "Orchestration & Fleet Mesh"
-            args: "-p orbit-cli --test e2e_orchestration"
+            args: "-p orbit-cli --test e2e_orchestration --test e2e_scoped_mesh --test e2e_voice --test e2e_routing_and_failover"
           - suite: workspace-sync-worktree
             label: "Workspace Sync & Worktree"
             args: "-p orbit-cli --test e2e_workspace_sync_and_worktree"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "orbit-rust-e2e"
@@ -71,23 +121,29 @@ jobs:
   desktop-frontend-quality:
     name: Desktop Frontend Tests, Build & Runtime Smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          restore-keys: |
+            npm-Linux-
       - name: Install, test, build & runtime smoke check Desktop frontend
         working-directory: apps/desktop
         run: |
-          npm ci
+          npm ci --prefer-offline
           npm test
           npm run build
           npm run test:smoke
 
   build-host-binaries:
     name: Build CLI & Daemon (${{ matrix.artifact }})
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -102,19 +158,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install musl-tools on Linux for zero-glibc static binaries
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Build release static-linked single binary
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rel-cli-${{ matrix.artifact }}"
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
+      - name: Build & verify release static-linked single binary
         shell: bash
         run: |
           cargo build --release -p orbit-cli --target ${{ matrix.target }}
           cp target/${{ matrix.target }}/release/orbit ${{ matrix.artifact }}
           chmod +x ${{ matrix.artifact }}
+          EXPECTED_VER="$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          bash scripts/verify-release-artifacts.sh cli-linux "./${{ matrix.artifact }}" "$EXPECTED_VER"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -123,17 +184,24 @@ jobs:
   build-macos-cli:
     name: Build macOS CLI & Daemon (orbit-cli-macos-arm64)
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-      - name: Build release macOS ARM64 CLI & Daemon binary
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rel-cli-macos"
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
+      - name: Build & verify release macOS ARM64 CLI & Daemon binary
         run: |
           cargo build --release -p orbit-cli --target aarch64-apple-darwin
           cp target/aarch64-apple-darwin/release/orbit _internal-orbit-cli-macos-arm64
           chmod +x _internal-orbit-cli-macos-arm64
           codesign --force --identifier "dev.orbit.cli" --sign - _internal-orbit-cli-macos-arm64
+          EXPECTED_VER="$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          bash scripts/verify-release-artifacts.sh cli-native ./_internal-orbit-cli-macos-arm64 "$EXPECTED_VER"
       - uses: actions/upload-artifact@v4
         with:
           name: _internal-orbit-cli-macos-arm64
@@ -142,22 +210,33 @@ jobs:
   build-macos-desktop-bin:
     name: Build macOS Tauri v2 Binary (orbit-desktop)
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-macOS-${{ hashFiles('apps/desktop/package-lock.json') }}
+          restore-keys: |
+            npm-macOS-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rel-desktop-macos"
+          workspaces: |
+            apps/desktop/src-tauri -> target
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
       - name: Build macOS Tauri v2 binary (--no-bundle)
         working-directory: apps/desktop
         env:
           CARGO_INCREMENTAL: "0"
         run: |
-          npm ci
+          npm ci --prefer-offline
           npx tauri build --no-bundle --target aarch64-apple-darwin
           cp src-tauri/target/aarch64-apple-darwin/release/orbit-desktop _internal-orbit-desktop-macos-arm64
       - uses: actions/upload-artifact@v4
@@ -171,6 +250,7 @@ jobs:
       - build-macos-cli
       - build-macos-desktop-bin
     runs-on: macos-latest
+    timeout-minutes: 20
     outputs:
       notarized: ${{ steps.macos-signing.outputs.notarized }}
     steps:
@@ -178,8 +258,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-macOS-${{ hashFiles('apps/desktop/package-lock.json') }}
+          restore-keys: |
+            npm-macOS-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
@@ -282,13 +366,10 @@ jobs:
           chmod 755 src-tauri/target/aarch64-apple-darwin/release/orbit-desktop
 
           mkdir -p dist
-          npm ci
+          npm ci --prefer-offline
           npx tauri bundle --target aarch64-apple-darwin --bundles app,dmg "${TAURI_EXTRA_ARGS[@]}"
 
           APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Orbit.app"
-          # Reuse the Tauri-signed sidecar binary directly from Orbit.app so release assets
-          # inherit Developer ID + Hardened Runtime + timestamp signing (and Apple notarization)
-          # without invoking `security import` with secret passwords in process argv.
           cp "$APP_PATH/Contents/MacOS/orbit" orbit-cli-macos-arm64
           chmod 755 orbit-cli-macos-arm64
           if [ "$SIGNING_MODE" != "developer-id" ]; then
@@ -370,6 +451,7 @@ jobs:
 
   build-linux-desktop-bin:
     name: Build Linux Tauri v2 Binary (${{ matrix.arch }})
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -377,30 +459,46 @@ jobs:
           - os: ubuntu-latest
             arch: x64
             target: x86_64-unknown-linux-gnu
+            rustflags_var: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+            linker_var: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
           - os: ubuntu-24.04-arm
             arch: arm64
             target: aarch64-unknown-linux-gnu
+            rustflags_var: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+            linker_var: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Tauri v2 Linux WebKit2GTK 4.1 dependencies
+      - name: Install Tauri v2 Linux WebKit2GTK 4.1 dependencies & fast lld linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev clang lld
+          echo "${{ matrix.linker_var }}=clang" >> "$GITHUB_ENV"
+          echo "${{ matrix.rustflags_var }}=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          restore-keys: |
+            npm-Linux-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rel-desktop-linux-${{ matrix.arch }}"
+          workspaces: |
+            apps/desktop/src-tauri -> target
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
       - name: Build Tauri v2 Linux binary (--no-bundle)
         working-directory: apps/desktop
         env:
           CARGO_INCREMENTAL: "0"
         run: |
-          npm ci
+          npm ci --prefer-offline
           npx tauri build --no-bundle --target ${{ matrix.target }}
           cp src-tauri/target/${{ matrix.target }}/release/orbit-desktop _internal-orbit-desktop-linux-${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
@@ -413,6 +511,7 @@ jobs:
     needs:
       - build-host-binaries
       - build-linux-desktop-bin
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -437,8 +536,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          restore-keys: |
+            npm-Linux-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -450,7 +553,7 @@ jobs:
         with:
           name: _internal-orbit-desktop-linux-${{ matrix.arch }}
           path: apps/desktop/src-tauri/target/${{ matrix.target }}/release
-      - name: Bundle Tauri v2 Linux .deb Package
+      - name: Bundle & Verify Tauri v2 Linux .deb Package
         working-directory: apps/desktop
         run: |
           set -euo pipefail
@@ -459,9 +562,10 @@ jobs:
           mv "src-tauri/target/${{ matrix.target }}/release/_internal-orbit-desktop-linux-${{ matrix.arch }}" "src-tauri/target/${{ matrix.target }}/release/orbit-desktop"
           chmod +x "src-tauri/target/${{ matrix.target }}/release/orbit-desktop"
           mkdir -p dist
-          npm ci
+          npm ci --prefer-offline
           npx tauri bundle --target ${{ matrix.target }} --bundles deb --config '{"bundle":{"externalBin":["binaries/orbit"]}}'
           cp src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb "../${{ matrix.artifact }}"
+          bash ../../scripts/verify-release-artifacts.sh deb "../${{ matrix.artifact }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -470,16 +574,36 @@ jobs:
   build-windows-cli:
     name: Build Windows CLI & Daemon (orbit-windows-x86_64.exe)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
+      - name: Exclude build paths from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Build release Windows CLI & Daemon binary
+      - name: Configure lld-link on Windows if preinstalled
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path "$llvmBin\lld-link.exe") {
+            "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Enabled lld-link from $llvmBin"
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rel-cli-windows"
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
+      - name: Build & verify release Windows CLI & Daemon binary
         shell: bash
         run: |
           cargo build --release -p orbit-cli --target x86_64-pc-windows-msvc
           cp target/x86_64-pc-windows-msvc/release/orbit.exe orbit-windows-x86_64.exe
+          EXPECTED_VER="$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          bash scripts/verify-release-artifacts.sh cli-native ./orbit-windows-x86_64.exe "$EXPECTED_VER"
       - uses: actions/upload-artifact@v4
         with:
           name: orbit-windows-x86_64.exe
@@ -488,16 +612,31 @@ jobs:
   build-windows-desktop-bin:
     name: Build Windows Tauri v2 Binary (orbit-desktop.exe)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
+      - name: Exclude build paths from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
+          restore-keys: |
+            npm-Windows-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rel-desktop-windows"
+          workspaces: |
+            apps/desktop/src-tauri -> target
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
       - name: Build Windows Tauri v2 binary (--no-bundle)
         working-directory: apps/desktop
         shell: bash
@@ -505,7 +644,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           set -euo pipefail
-          npm ci
+          npm ci --prefer-offline
           npx tauri build --no-bundle --target x86_64-pc-windows-msvc
           cp src-tauri/target/x86_64-pc-windows-msvc/release/orbit-desktop.exe _internal-orbit-desktop-windows-x64.exe
       - uses: actions/upload-artifact@v4
@@ -519,13 +658,22 @@ jobs:
       - build-windows-cli
       - build-windows-desktop-bin
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
+      - name: Exclude build paths from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP -ErrorAction SilentlyContinue
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
+          restore-keys: |
+            npm-Windows-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -545,7 +693,7 @@ jobs:
           mv src-tauri/binaries/orbit-windows-x86_64.exe src-tauri/binaries/orbit-x86_64-pc-windows-msvc.exe
           mv src-tauri/target/x86_64-pc-windows-msvc/release/_internal-orbit-desktop-windows-x64.exe src-tauri/target/x86_64-pc-windows-msvc/release/orbit-desktop.exe
           mkdir -p dist
-          npm ci
+          npm ci --prefer-offline
           npx tauri bundle --target x86_64-pc-windows-msvc --bundles msi,nsis --config '{"bundle":{"externalBin":["binaries/orbit"]}}'
           MSI_FILE="$(find src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi -maxdepth 2 -type f -name '*.msi' | head -n 1)"
           NSIS_FILE="$(find src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -maxdepth 2 -type f -name '*.exe' | head -n 1)"
@@ -567,6 +715,7 @@ jobs:
   build-android-apk:
     name: Build Native Android APK (Jetpack Compose + UniFFI, minSdk 29)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       signed: ${{ steps.android-signing.outputs.signed }}
     steps:
@@ -578,15 +727,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.13"
+          cache-read-only: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "orbit-rust-android"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build Rust UniFFI JNI Libraries (API 29+)
-        run: ./apps/android/scripts/build-rust-android.sh --arm64-only
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
+      - name: Build Rust UniFFI JNI Libraries (API 29+) & Verify 16KB ELF Alignment
+        run: |
+          ./apps/android/scripts/build-rust-android.sh --arm64-only
+          bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/arm64-v8a/liborbit_ffi_uniffi.so
       - name: Probe Android Release Signing Secrets
         id: android-signing
         env:
@@ -602,7 +754,7 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "::warning::Android release signing secrets are not configured; building an unsigned APK (Orbit-Android-unsigned.apk)."
           fi
-      - name: Assemble Release APK (Jetpack Compose Material 3)
+      - name: Assemble & Verify Release APK (Jetpack Compose Material 3)
         working-directory: apps/android
         env:
           SHOULD_SIGN: ${{ steps.android-signing.outputs.signed }}
@@ -628,9 +780,11 @@ jobs:
             fi
             "$APKSIGNER" verify --verbose "$APK_PATH"
             cp "$APK_PATH" Orbit-Android-arm64.apk
+            bash ../../scripts/verify-release-artifacts.sh apk Orbit-Android-arm64.apk arm64-v8a
           else
             gradle assembleRelease --no-daemon -PorbitAndroidAbis=arm64-v8a
             cp app/build/outputs/apk/release/app-release-unsigned.apk Orbit-Android-unsigned.apk
+            bash ../../scripts/verify-release-artifacts.sh apk Orbit-Android-unsigned.apk arm64-v8a
           fi
       - name: Cleanup Temporary Android Signing Materials
         if: always()
@@ -643,6 +797,10 @@ jobs:
   build-ios-ipa:
     name: Build Native iOS App (SwiftUI iOS 16.4+ + UniFFI XCFramework)
     runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -651,7 +809,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "orbit-rust-ios"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
       - name: Build OrbitCoreFFI.xcframework & Generate Xcode Project
         run: |
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
@@ -678,9 +836,53 @@ jobs:
           name: Orbit-iOS-sideload.ipa
           path: apps/ios/Orbit-iOS-sideload.ipa
 
+  build-harmony-so:
+    name: Build HarmonyOS Rust N-API (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            abi: arm64-v8a
+            target: aarch64-unknown-linux-ohos
+          - arch: x86_64
+            abi: x86_64
+            target: x86_64-unknown-linux-ohos
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup HarmonyOS Command Line Tools (API 26)
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: "26.0.0.821"
+          cache: false
+      - name: Configure HarmonyOS NDK Env
+        run: |
+          echo "DEVECO_SDK_HOME=$HOS_SDK_HOME" >> "$GITHUB_ENV"
+          echo "OHOS_NDK_HOME=$HOS_SDK_HOME/default/openharmony" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rel-ohos-${{ matrix.arch }}"
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
+      - name: Build & Verify HarmonyOS Rust N-API Library (${{ matrix.abi }})
+        run: |
+          ./apps/harmony/scripts/build-rust-ohos.sh --arch ${{ matrix.arch }}
+          bash scripts/verify-release-artifacts.sh elf-16k "apps/harmony/entry/libs/${{ matrix.abi }}/liborbit_ohos.so"
+          cp "apps/harmony/entry/libs/${{ matrix.abi }}/liborbit_ohos.so" "_internal-liborbit-ohos-${{ matrix.abi }}.so"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: _internal-ohos-so-${{ matrix.abi }}
+          path: _internal-liborbit-ohos-${{ matrix.abi }}.so
+
   build-harmony-hap:
     name: Build Native HarmonyOS HAP (ArkUI V2 + N-API, API 26)
+    needs: build-harmony-so
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       signed: ${{ steps.harmony-signing.outputs.signed }}
     steps:
@@ -709,11 +911,18 @@ jobs:
           echo "@ohos:registry=https://repo.harmonyos.com/npm/" >> "$HOME/.npmrc"
           ohpm config set registry https://repo.harmonyos.com/ohpm/
           hvigorw --version || true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
         with:
-          targets: aarch64-unknown-linux-ohos,x86_64-unknown-linux-ohos
-      - name: Build Rust N-API Libraries (arm64-v8a + x86_64)
-        run: ./apps/harmony/scripts/build-rust-ohos.sh
+          name: _internal-ohos-so-arm64-v8a
+          path: apps/harmony/entry/libs/arm64-v8a
+      - uses: actions/download-artifact@v4
+        with:
+          name: _internal-ohos-so-x86_64
+          path: apps/harmony/entry/libs/x86_64
+      - name: Place Native N-API Libraries
+        run: |
+          mv apps/harmony/entry/libs/arm64-v8a/_internal-liborbit-ohos-arm64-v8a.so apps/harmony/entry/libs/arm64-v8a/liborbit_ohos.so
+          mv apps/harmony/entry/libs/x86_64/_internal-liborbit-ohos-x86_64.so apps/harmony/entry/libs/x86_64/liborbit_ohos.so
       - name: Probe HarmonyOS Signing Secrets
         id: harmony-signing
         env:
@@ -738,7 +947,7 @@ jobs:
         run: |
           ohpm install --all
           hvigorw assembleHap --mode module -p product=default -p module=entry@default -p buildMode=release --no-daemon --stacktrace
-      - name: Package & Optionally Sign Orbit-HarmonyOS.hap
+      - name: Package, Verify & Optionally Sign Orbit-HarmonyOS.hap
         working-directory: apps/harmony
         env:
           SHOULD_SIGN: ${{ steps.harmony-signing.outputs.signed }}
@@ -786,6 +995,7 @@ jobs:
           else
             cp -f "$UNSIGNED_HAP" "Orbit-HarmonyOS.hap"
           fi
+          bash ../../scripts/verify-release-artifacts.sh hap "Orbit-HarmonyOS.hap"
       - name: Cleanup Temporary HarmonyOS Signing Materials
         if: always()
         run: rm -rf "$RUNNER_TEMP/harmony-sign"
@@ -797,6 +1007,7 @@ jobs:
   publish-github-release:
     name: Publish GitHub Release Assets
     if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 10
     needs:
       - rust-quality-and-unit
       - e2e-regression-matrix

@@ -169,7 +169,6 @@ fn init_desktop_file_logging() {
     }
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_desktop_file_logging();
 

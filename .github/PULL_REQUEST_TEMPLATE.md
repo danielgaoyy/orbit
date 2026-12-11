@@ -25,9 +25,10 @@
 <!-- Check all verifications run locally and summarize any platform-specific notes. -->
 
 - [ ] `cargo fmt --all -- --check` and `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check`
-- [ ] `bash scripts/check-ohos-dts-sync.sh` for the HarmonyOS N-API declarations
+- [ ] `node scripts/check-version-sync.mjs && node scripts/check-desktop-guards.mjs && node scripts/check-mobile-guards.mjs`
+- [ ] `bash scripts/check-ohos-dts-sync.sh` and `bash scripts/sync-bindings.sh --check` (when FFI/Core/DTO changed)
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace` (or targeted crate tests for scoped changes)
-- [ ] Desktop: `node --experimental-strip-types --test "src/**/*.test.ts"`, `npm run build`, `npm run test:smoke`
+- [ ] Desktop: `npm test` (covers all `src/**/*.test.ts`), `npm run build`, `npm run test:smoke`
 - [ ] Tauri Rust: `cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings` & `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`
-- [ ] Installer scripts: `bash -n deploy/install.sh deploy/install-desktop-linux.sh && sh -n deploy/install.sh deploy/install-desktop-linux.sh`
+- [ ] Installer & release verification scripts: `bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh && sh -n deploy/install.sh deploy/install-desktop-linux.sh`

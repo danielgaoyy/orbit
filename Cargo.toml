@@ -106,3 +106,10 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# Fast optimized profile for CI iOS Simulator smoke/unit testing (skips thin-LTO & full debuginfo).
+[profile.ci-sim]
+inherits = "dev"
+opt-level = 1
+debug = false
+incremental = false

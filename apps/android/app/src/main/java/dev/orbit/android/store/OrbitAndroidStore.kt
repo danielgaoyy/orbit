@@ -59,6 +59,7 @@ import uniffi.orbit_ffi_uniffi.ConnectedHostSummary
 import uniffi.orbit_ffi_uniffi.ConversationSearchHit
 import uniffi.orbit_ffi_uniffi.DagStepSpec
 import uniffi.orbit_ffi_uniffi.FfiActiveTurnSendBehavior
+import uniffi.orbit_ffi_uniffi.FfiAgentActivityState
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiAgentStage
 import uniffi.orbit_ffi_uniffi.FfiAgentStageDelta

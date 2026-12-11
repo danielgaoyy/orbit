@@ -11,47 +11,127 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 env:
   ORBIT_GITHUB_CLIENT_ID: ${{ vars.ORBIT_GITHUB_CLIENT_ID }}
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+  CARGO_TERM_COLOR: always
 
 jobs:
-  rust-quality-and-unit:
-    name: Rust Format, Clippy & Unit Tests
+  detect-changes:
+    name: Detect Change Scope
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      version_bump_only: ${{ steps.classify.outputs.version_bump_only }}
+      release_bump_push: ${{ steps.classify.outputs.release_bump_push }}
+      rust_core: ${{ steps.classify.outputs.rust_core }}
+      desktop: ${{ steps.classify.outputs.desktop }}
+      tauri_rust: ${{ steps.classify.outputs.tauri_rust }}
+      windows_rust: ${{ steps.classify.outputs.windows_rust }}
+      ios: ${{ steps.classify.outputs.ios }}
+      android: ${{ steps.classify.outputs.android }}
+      bindings_sync: ${{ steps.classify.outputs.bindings_sync }}
+      web_wasm: ${{ steps.classify.outputs.web_wasm }}
     steps:
       - uses: actions/checkout@v4
-      - name: Installer shell syntax checks
+        with:
+          fetch-depth: 2
+      - name: Classify changed paths
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: python3 scripts/ci-detect-changes.py
+
+  rust-quality-and-unit:
+    name: Rust Format, Clippy & Unit Tests
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Fast static, governance, version & cross-platform contract guards
         run: |
-          bash -n deploy/install.sh deploy/install-desktop-linux.sh
+          bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh
           sh -n deploy/install.sh deploy/install-desktop-linux.sh
-      - name: Documentation index & AGENTS.md governance checks
-        run: |
           bash -n scripts/check-docs-index.sh
           bash scripts/check-docs-index.sh
-      - name: Verify HarmonyOS native declarations
-        run: bash scripts/check-ohos-dts-sync.sh
+          node scripts/check-version-sync.mjs
+          node scripts/check-desktop-guards.mjs
+          node scripts/check-mobile-guards.mjs
+          bash scripts/check-ohos-dts-sync.sh --print-count
+          node scripts/check-harmony-dto-contract.mjs
+          node scripts/gen-harmony-strings.mjs --check
+          bash scripts/check-harmony-i18n.sh
+          node scripts/gen-harmony-avatars.mjs --check
+          node scripts/gen-mobile-avatars.mjs --check
+          node scripts/gen-android-lucide-icons.mjs --check
+      - name: Short-circuit note when no Rust files changed
+        if: needs.detect-changes.outputs.rust_core != 'true' && needs.detect-changes.outputs.version_bump_only != 'true'
+        run: echo "No Rust crates affected (docs_only=${{ needs.detect-changes.outputs.docs_only }}); fast static & contract guards passed." >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true'
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        if: needs.detect-changes.outputs.rust_core == 'true'
+        with:
+          tool: cargo-nextest,mold
       - uses: Swatinem/rust-cache@v2
+        if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true'
         with:
           shared-key: "orbit-rust-unit"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Rust formatting checks (workspace & Tauri desktop crate)
+        if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true'
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Version-bump-only manifest check
+        if: needs.detect-changes.outputs.version_bump_only == 'true' && needs.detect-changes.outputs.rust_core != 'true'
+        run: |
+          cargo metadata --format-version 1 --locked >/dev/null
+          cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-version 1 --locked >/dev/null
+          echo "Pure release version bump verified (--locked metadata + 15-file sync + all static guards); full unit & E2E suites run on release tag." >> "$GITHUB_STEP_SUMMARY"
+      - name: Clippy (--workspace --all-targets -D warnings)
+        if: needs.detect-changes.outputs.rust_core == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Check WASM ViewModel crate (wasm32-unknown-unknown)
+        if: needs.detect-changes.outputs.rust_core == 'true'
         run: cargo check -p orbit-client-wasm --target wasm32-unknown-unknown
-      - run: cargo test --workspace --lib --bins
+      - name: Unit tests & HarmonyOS daemon path tests (cargo-nextest)
+        if: needs.detect-changes.outputs.rust_core == 'true'
+        run: |
+          start_ts=$(date +%s)
+          TMPDIR=/tmp cargo nextest run --workspace --lib --bins --no-fail-fast --status-level slow --final-status-level slow
+          TMPDIR=/tmp cargo nextest run -p orbit-ffi-ohos --test pr6_real_daemon_paths --no-fail-fast
+          end_ts=$(date +%s)
+          echo "Rust unit + pr6_real_daemon_paths finished in $((end_ts - start_ts))s" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify UniFFI Swift & Kotlin bindings stay synchronized
+        if: needs.detect-changes.outputs.bindings_sync == 'true'
+        run: bash scripts/sync-bindings.sh --check
 
   e2e-regression-matrix:
     name: E2E (${{ matrix.label }})
+    needs: detect-changes
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     strategy:
       fail-fast: false
       matrix:
@@ -69,13 +149,24 @@ jobs:
             label: "Workspace Sync & Worktree"
             args: "-p orbit-cli --test e2e_workspace_sync_and_worktree"
     steps:
+      - name: Skip E2E when no Rust files changed
+        if: needs.detect-changes.outputs.rust_core != 'true'
+        run: echo "Skipped E2E shard '${{ matrix.label }}' (no Rust source changes; version_bump_only=${{ needs.detect-changes.outputs.version_bump_only }})." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
+        if: needs.detect-changes.outputs.rust_core == 'true'
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.detect-changes.outputs.rust_core == 'true'
+      - uses: taiki-e/install-action@v2
+        if: needs.detect-changes.outputs.rust_core == 'true'
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@v2
+        if: needs.detect-changes.outputs.rust_core == 'true'
         with:
           shared-key: "orbit-rust-e2e"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run ${{ matrix.label }}
+        if: needs.detect-changes.outputs.rust_core == 'true'
         shell: bash
         run: |
           start_ts=$(date +%s)
@@ -84,9 +175,59 @@ jobs:
           elapsed=$((end_ts - start_ts))
           echo "E2E shard '${{ matrix.label }}' finished in ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
 
+  desktop-frontend-build:
+    name: Desktop Frontend Typecheck & Build
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Skip Desktop build when only non-desktop files changed
+        if: needs.detect-changes.outputs.desktop != 'true'
+        run: echo "Skipped Desktop build (no desktop/docs/web/client-core changes)." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@v4
+        if: needs.detect-changes.outputs.desktop == 'true'
+      - uses: actions/setup-node@v4
+        if: needs.detect-changes.outputs.desktop == 'true'
+        with:
+          node-version: "22"
+      - name: Restore npm cache (read-only on PRs)
+        if: needs.detect-changes.outputs.desktop == 'true' && github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          restore-keys: |
+            npm-Linux-
+      - name: Restore & save npm cache (main only)
+        if: needs.detect-changes.outputs.desktop == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          restore-keys: |
+            npm-Linux-
+      - name: Install, test, build & runtime smoke check Desktop frontend
+        if: needs.detect-changes.outputs.desktop == 'true'
+        working-directory: apps/desktop
+        run: |
+          npm ci --prefer-offline
+          npm test
+          npm run build
+          npm run test:smoke
+          node scripts/build-docs-demo.mjs
+      - name: Build Bilingual Showcase & Docs Site (Astro Starlight)
+        if: needs.detect-changes.outputs.desktop == 'true'
+        working-directory: apps/docs
+        run: |
+          npm ci --prefer-offline
+          npm run build
+
   tauri-rust-check:
     name: Tauri Desktop Rust Clippy & Tests (macOS)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.tauri_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -110,12 +251,28 @@ jobs:
 
   windows-rust-and-desktop-check:
     name: Windows Rust Check, Tests & Tauri Desktop Build
+    needs: detect-changes
+    if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
+      - name: Exclude build paths from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Configure lld-link on Windows if preinstalled
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path "$llvmBin\lld-link.exe") {
+            "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Enabled lld-link from $llvmBin"
+          }
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "orbit-rust-windows-desktop"
@@ -123,68 +280,42 @@ jobs:
             . -> target
             apps/desktop/src-tauri -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
-      - name: Cargo build & tests on Windows
+      - name: Cargo clippy & cross-platform tests on Windows
         env:
           CARGO_INCREMENTAL: "0"
         run: |
-          cargo build -p orbit-cli --bin orbit
-          cargo test --workspace -- --skip live_devbox_ssh_one_click_e2e
-      - name: Build Desktop frontend & check Tauri Windows crate
+          cargo clippy --workspace --lib --bins -- -D warnings
+          cargo test --workspace --lib --bins -- --skip live_devbox_ssh_one_click_e2e
+          cargo test -p orbit-cli --test e2e_pitfall_regressions
+      - name: Check Tauri Windows crate
+        shell: bash
         env:
           CARGO_INCREMENTAL: "0"
         run: |
-          npm --prefix apps/desktop ci
-          npm --prefix apps/desktop test
-          npm --prefix apps/desktop run build
+          mkdir -p apps/desktop/dist
           cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
 
-  desktop-frontend-build:
-    name: Desktop Frontend Typecheck & Build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
-      - name: Install, test, build & runtime smoke check Desktop frontend
-        working-directory: apps/desktop
-        run: |
-          npm ci
-          node --experimental-strip-types --test "src/**/*.test.ts"
-          npm run build
-          npm run test:smoke
-          node scripts/build-docs-demo.mjs
-      - name: Build Bilingual Showcase & Docs Site (Astro Starlight)
-        working-directory: apps/docs
-        run: |
-          npm ci
-          npm run build
-
-  ios-build-and-simulator-smoke:
-    name: Native iOS Build & Simulator Launch Smoke Test
+  ios-device-release-guard:
+    name: Native iOS Device Release Build & Mach-O Guard
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "orbit-rust-ios"
+          shared-key: "orbit-rust-ios-device"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build OrbitCoreFFI.xcframework & Generate Xcode Project
+      - name: Build Device-Only OrbitCoreFFI.xcframework & Generate Xcode Project
         run: |
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          ./apps/ios/scripts/build-rust-xcframework.sh
+          ./apps/ios/scripts/build-rust-xcframework.sh --device-only
           cd apps/ios && xcodegen generate
-      - name: Build iOS Device Target (Release, Unsigned)
+      - name: Build iOS Device Target (Release, Unsigned) & Verify Mach-O Weak-Capture Guard
         working-directory: apps/ios
         run: |
           xcodebuild \
@@ -197,7 +328,23 @@ jobs:
             build
           python3 scripts/check-ios-release-binary.py \
             build/ReleaseDerivedData/Build/Products/Release-iphoneos/OrbitMobile.app/OrbitMobile
-      - name: Build & Launch on iOS Simulator with Live Orbit Daemon
+
+  ios-simulator-tests-and-smoke:
+    name: Native iOS Simulator Logic Tests & Launch Smoke
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rust-ios-sim"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build Simulator-Only OrbitCoreFFI.xcframework (ci-sim profile) & Boot Simulator
         run: |
           set -euo pipefail
           SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
@@ -212,14 +359,15 @@ jobs:
                       sys.exit(0)
           sys.exit(1)
           ')"
-          echo "Selected Simulator UDID: $SIM_UDID"
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+          echo "Booting iOS Simulator $SIM_UDID in background..."
           xcrun simctl boot "$SIM_UDID" || true
-
-          cargo build -p orbit-cli
-          ./target/debug/orbit daemon >/tmp/orbit-daemon.log 2>&1 &
-          DAEMON_PID=$!
-          trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
-          sleep 2
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim
+          cd apps/ios && xcodegen generate
+      - name: Run OrbitMobileLogicTests & Multi-Mode Simulator Launch Smoke
+        run: |
+          set -euo pipefail
           xcrun simctl bootstatus "$SIM_UDID" -b
 
           xcodebuild \
@@ -237,9 +385,6 @@ jobs:
           xcrun simctl install "$SIM_UDID" "$APP_PATH"
           mkdir -p /tmp/ios-sim-screenshots
 
-          PAIR_URI="$(./target/debug/orbit pair 2>/dev/null | grep -oE 'orbit://pair/[^[:space:]]+' | head -n 1 || true)"
-          echo "Local daemon pair URI detected: ${PAIR_URI:+yes}"
-
           SMOKE_START_MARKER="/tmp/orbit-ios-smoke-start"
           touch "$SMOKE_START_MARKER"
 
@@ -255,20 +400,13 @@ jobs:
             fi
           }
 
+          # Exercise all primary sheets against populated demo workspace/stage (no 14m daemon rebuild).
           for mode in stage drawer settings automations sidequestion files; do
             xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
-            if [ -n "$PAIR_URI" ]; then
-              if [ "$mode" = "stage" ]; then
-                LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitPairUri "$PAIR_URI")"
-              else
-                LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitPairUri "$PAIR_URI" -orbitOpenSheet "$mode")"
-              fi
+            if [ "$mode" = "stage" ]; then
+              LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitDemoChat)"
             else
-              if [ "$mode" = "stage" ]; then
-                LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark)"
-              else
-                LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitOpenSheet "$mode")"
-              fi
+              LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitDemoChat -orbitOpenSheet "$mode")"
             fi
             echo "$LAUNCH_OUT"
             APP_PID="$(printf '%s\n' "$LAUNCH_OUT" | awk -F': ' -v bid="$BUNDLE_ID" '$1 == bid {print $2}' | tail -n 1 | tr -d '[:space:]')"
@@ -277,14 +415,18 @@ jobs:
             xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/${mode}.png"
           done
 
-          for demo_theme in dark light; do
+          # Exercise light theme demo + cold unpaired dark startup
+          for label_args in "demo-chat-light:-orbitTheme light -orbitDemoChat" "cold-unpaired:-orbitTheme dark -orbitResetData"; do
+            label="${label_args%%:*}"
+            extra="${label_args#*:}"
             xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
-            LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme "$demo_theme" -orbitDemoChat)"
+            # shellcheck disable=SC2086
+            LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" $extra)"
             echo "$LAUNCH_OUT"
             APP_PID="$(printf '%s\n' "$LAUNCH_OUT" | awk -F': ' -v bid="$BUNDLE_ID" '$1 == bid {print $2}' | tail -n 1 | tr -d '[:space:]')"
             sleep 2
-            assert_ios_app_alive "demo-chat-${demo_theme}" "$APP_PID"
-            xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/demo-chat-${demo_theme}.png"
+            assert_ios_app_alive "$label" "$APP_PID"
+            xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/${label}.png"
           done
 
           if [ -d "$HOME/Library/Logs/DiagnosticReports" ]; then
@@ -309,7 +451,10 @@ jobs:
 
   android-build-check:
     name: Native Android UniFFI & Debug APK Build
+    needs: detect-changes
+    if: needs.detect-changes.outputs.android == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -319,6 +464,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.13"
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
@@ -326,8 +472,11 @@ jobs:
         with:
           shared-key: "orbit-rust-android"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build Rust UniFFI JNI Libraries (API 29+)
-        run: ./apps/android/scripts/build-rust-android.sh
+      - name: Build Rust UniFFI JNI Libraries (API 29+) & Verify 16KB ELF Alignment
+        run: |
+          ./apps/android/scripts/build-rust-android.sh
+          bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/arm64-v8a/liborbit_ffi_uniffi.so
+          bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/x86_64/liborbit_ffi_uniffi.so
       - name: Run Android JVM Unit Tests, Lint & Assemble Debug APK
         working-directory: apps/android
         run: gradle testDebugUnitTest lintDebug assembleDebug --no-daemon

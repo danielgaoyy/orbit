@@ -932,6 +932,7 @@ fn start_detached_pid_service(
 
 /// Check whether a process command line (space- or NUL-separated) matches all expected needles
 /// (e.g. `["orbit"]` or `["cloudflared"]`), guarding against OS PID-reuse hazards.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn cmdline_matches_process(raw_cmdline: &str, expected_needles: &[&str]) -> bool {
     let normalized = raw_cmdline.replace('\0', " ");
     let trimmed = normalized.trim();

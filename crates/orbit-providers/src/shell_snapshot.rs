@@ -65,6 +65,7 @@ const DEFAULT_RC_STAT_THROTTLE: Duration = Duration::from_secs(2);
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum age of orphaned `.tmp` atomic-write artifacts before pruning (5 minutes).
+#[cfg_attr(not(unix), allow(dead_code))]
 const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// Startup files under `$HOME` whose mtimes/sizes are folded into the snapshot fingerprint.
@@ -309,11 +310,15 @@ pub struct ShellSnapshotCache {
     home_dir_override: Option<PathBuf>,
     shell_override: Option<String>,
     ttl: Duration,
+    #[cfg_attr(not(unix), allow(dead_code))]
     probe_timeout: Duration,
+    #[cfg_attr(not(unix), allow(dead_code))]
     failure_backoff: Duration,
     rc_stat_throttle: Duration,
     memory: RwLock<CacheMemoryState>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     refresh_lock: AsyncMutex<()>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     warmup_in_flight: AtomicBool,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -987,6 +992,7 @@ fn save_to_disk_atomic_in(
     Ok(final_path)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn prune_stale_disk_snapshots_in(
     cache_dir: &Path,
     keep_fingerprint: &str,

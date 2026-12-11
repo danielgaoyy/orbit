@@ -1,13 +1,9 @@
 name: Deploy Documentation Site to GitHub Pages
 
+# Note: Triggered manually until GitHub Pages (Settings -> Pages -> Source: GitHub Actions)
+# is enabled on the repository. Re-add `push: branches: [main]` once enabled.
+# Every PR already validates `apps/docs` Astro builds inside `ci.yml` (`desktop-frontend-build`).
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "apps/docs/**"
-      - "apps/desktop/**"
-      - ".github/workflows/docs-pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -23,22 +19,25 @@ jobs:
   build:
     name: Build Astro Starlight Docs
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: |
-            apps/desktop/package-lock.json
-            apps/docs/package-lock.json
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          restore-keys: |
+            npm-Linux-
       - name: Configure GitHub Pages
         id: pages
         uses: actions/configure-pages@v5
       - name: Build Embedded Desktop Web Demo Bundle
         working-directory: apps/desktop
         run: |
-          npm ci
+          npm ci --prefer-offline
           node scripts/build-docs-demo.mjs
       - name: Install & Build Bilingual Docs Site
         working-directory: apps/docs
@@ -46,7 +45,7 @@ jobs:
           ORBIT_DOCS_SITE: ${{ steps.pages.outputs.origin }}
           ORBIT_DOCS_BASE: ${{ steps.pages.outputs.base_path }}
         run: |
-          npm ci
+          npm ci --prefer-offline
           npm run build
           # Disable Jekyll processing so `_astro/` assets are served verbatim
           touch dist/.nojekyll
@@ -61,6 +60,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: build
     steps:
       - name: Deploy to GitHub Pages

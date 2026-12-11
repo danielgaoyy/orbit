@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Deterministic path & change classifier for GitHub Actions CI.
+
+Computes exact scope booleans (`docs_only`, `version_bump_only`, `release_bump_push`,
+`rust_core`, `desktop`, `tauri_rust`, `windows_rust`, `ios`, `android`, `bindings_sync`,
+`web_wasm`) and writes them to `$GITHUB_OUTPUT` (or stdout when run locally).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+VERSION_BUMP_FILES = {
+    "Cargo.toml",
+    "Cargo.lock",
+    "apps/desktop/package.json",
+    "apps/desktop/package-lock.json",
+    "apps/docs/package.json",
+    "apps/docs/package-lock.json",
+    "apps/desktop/src-tauri/Cargo.toml",
+    "apps/desktop/src-tauri/Cargo.lock",
+    "apps/desktop/src-tauri/tauri.conf.json",
+    "apps/desktop/src/components/settings/general-section.tsx",
+    "apps/desktop/src/lib/ipc/client.ts",
+    "apps/desktop/scripts/smoke-render.mjs",
+    "apps/android/app/build.gradle.kts",
+    "apps/harmony/AppScope/app.json5",
+    "apps/ios/project.yml",
+    "apps/ios/Sources/Store/OrbitIosStore.swift",
+}
+
+SENSITIVE_VERSION_FILES = {
+    "Cargo.toml",
+    "apps/desktop/src-tauri/Cargo.toml",
+    "apps/desktop/src/components/settings/general-section.tsx",
+    "apps/desktop/src/lib/ipc/client.ts",
+    "apps/desktop/scripts/smoke-render.mjs",
+    "apps/ios/Sources/Store/OrbitIosStore.swift",
+}
+
+VERSION_LINE_RE = re.compile(
+    r'(version\s*=\s*"\d+\.\d+\.\d+"|daemon_version:\s*"\d+\.\d+\.\d+"|core_version:\s*"\d+\.\d+\.\d+"|'
+    r'return\s+"\d+\.\d+\.\d+"|get_app_version",\s*"\d+\.\d+\.\d+"|normalizeSemver\(storeAppVersion\)\s*\?\?\s*"\d+\.\d+\.\d+"|'
+    r'CFBundleShortVersionString"\]\s+as\?\s+String\s+\?\?\s+"\d+\.\d+\.\d+")'
+)
+
+
+def run_cmd(args: list[str]) -> str:
+    return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL).strip()
+
+
+def matches_any(files: list[str], prefixes: tuple[str, ...], exact: set[str] | None = None) -> bool:
+    exact = exact or set()
+    for f in files:
+        if f in exact:
+            return True
+        if any(f.startswith(p) for p in prefixes):
+            return True
+    return False
+
+
+def is_doc_file(path: str) -> bool:
+    if path.startswith(("docs/", "apps/docs/")):
+        return True
+    if path.endswith(".md") and not path.startswith(".github/"):
+        return True
+    return path in {"LICENSE", "LICENSE-APACHE", "LICENSE-MIT"}
+
+
+def pr_files_via_api(repo: str, pr_number: str) -> tuple[list[str], dict[str, str]]:
+    raw = run_cmd(["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr_number}/files"])
+    # `gh api --paginate` may concatenate multiple JSON arrays if > 30 files; handle both forms.
+    decoder = json.JSONDecoder()
+    idx = 0
+    items: list[dict] = []
+    while idx < len(raw):
+        while idx < len(raw) and raw[idx].isspace():
+            idx += 1
+        if idx >= len(raw):
+            break
+        obj, idx = decoder.raw_decode(raw, idx)
+        if isinstance(obj, list):
+            items.extend(obj)
+    filenames = [it["filename"] for it in items if "filename" in it]
+    patches = {it["filename"]: it.get("patch", "") for it in items if "filename" in it}
+    return filenames, patches
+
+
+def is_pure_version_bump(files: list[str], patches: dict[str, str]) -> bool:
+    if not files or not all(f in VERSION_BUMP_FILES for f in files):
+        return False
+    # Guard against sneaking non-version code changes inside the 6 code/manifest files.
+    for f in files:
+        if f not in SENSITIVE_VERSION_FILES:
+            continue
+        patch = patches.get(f, "")
+        if not patch:
+            return False
+        changed_lines = [
+            line[1:]
+            for line in patch.splitlines()
+            if (line.startswith("+") or line.startswith("-"))
+            and not line.startswith("+++")
+            and not line.startswith("---")
+        ]
+        if not changed_lines:
+            return False
+        if not all(VERSION_LINE_RE.search(line) for line in changed_lines):
+            return False
+    return True
+
+
+def main() -> int:
+    event = os.environ.get("GITHUB_EVENT_NAME", "local")
+    ref = os.environ.get("GITHUB_REF", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    pr_number = os.environ.get("PR_NUMBER", "")
+    commit_msg = os.environ.get("HEAD_COMMIT_MSG", "")
+
+    files: list[str] = []
+    patches: dict[str, str] = {}
+    fallback_all = False
+
+    if len(sys.argv) > 1:
+        files = sys.argv[1:]
+    elif event == "pull_request" and repo and pr_number:
+        try:
+            files, patches = pr_files_via_api(repo, pr_number)
+        except Exception as exc:
+            print(f"[ci-detect-changes] API lookup failed ({exc}); running full matrix.", file=sys.stderr)
+            fallback_all = True
+    elif event == "push":
+        try:
+            out = run_cmd(["git", "diff", "--name-only", "HEAD~1", "HEAD"])
+            files = [line for line in out.splitlines() if line.strip()]
+        except Exception:
+            fallback_all = True
+    else:
+        fallback_all = True
+
+    release_bump_push = (
+        event == "push"
+        and ref == "refs/heads/main"
+        and commit_msg.lstrip().startswith("chore(release):")
+    )
+
+    if fallback_all:
+        outputs = {
+            "docs_only": "false",
+            "version_bump_only": "false",
+            "release_bump_push": "true" if release_bump_push else "false",
+            "rust_core": "false" if release_bump_push else "true",
+            "desktop": "true",
+            "tauri_rust": "false" if release_bump_push else "true",
+            "windows_rust": "false" if release_bump_push else "true",
+            "ios": "false" if release_bump_push else "true",
+            "android": "false" if release_bump_push else "true",
+            "bindings_sync": "false" if release_bump_push else "true",
+            "web_wasm": "false" if release_bump_push else "true",
+        }
+    else:
+        docs_only = event == "pull_request" and bool(files) and all(is_doc_file(f) for f in files)
+        version_bump_only = (
+            event == "pull_request" and not docs_only and is_pure_version_bump(files, patches)
+        )
+        is_main_code_push = event == "push" and ref == "refs/heads/main" and not release_bump_push
+
+        # On non-release pushes to `main`, run full platform checks so main caches stay warm.
+        if is_main_code_push:
+            outputs = {
+                "docs_only": "false",
+                "version_bump_only": "false",
+                "release_bump_push": "false",
+                "rust_core": "true",
+                "desktop": "true",
+                "tauri_rust": "true",
+                "windows_rust": "true",
+                "ios": "true",
+                "android": "true",
+                "bindings_sync": "true",
+                "web_wasm": "true",
+            }
+        elif release_bump_push:
+            # Release tag push follows seconds later and runs full CI + all platform builds.
+            outputs = {
+                "docs_only": "false",
+                "version_bump_only": "true",
+                "release_bump_push": "true",
+                "rust_core": "false",
+                "desktop": "true",
+                "tauri_rust": "false",
+                "windows_rust": "false",
+                "ios": "false",
+                "android": "false",
+                "bindings_sync": "false",
+                "web_wasm": "false",
+            }
+        elif docs_only:
+            outputs = {
+                "docs_only": "true",
+                "version_bump_only": "false",
+                "release_bump_push": "false",
+                "rust_core": "false",
+                "desktop": "true" if matches_any(files, ("apps/docs/",)) else "false",
+                "tauri_rust": "false",
+                "windows_rust": "false",
+                "ios": "false",
+                "android": "false",
+                "bindings_sync": "false",
+                "web_wasm": "false",
+            }
+        elif version_bump_only:
+            outputs = {
+                "docs_only": "false",
+                "version_bump_only": "true",
+                "release_bump_push": "false",
+                "rust_core": "false",
+                "desktop": "true",
+                "tauri_rust": "false",
+                "windows_rust": "false",
+                "ios": "false",
+                "android": "false",
+                "bindings_sync": "false",
+                "web_wasm": "false",
+            }
+        else:
+            ci_touched = matches_any(
+                files,
+                (),
+                {
+                    ".github/workflows/ci.yml",
+                    "scripts/ci-detect-changes.py",
+                },
+            )
+            rust_core = ci_touched or matches_any(
+                files,
+                ("crates/",),
+                {
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    "scripts/sync-bindings.sh",
+                    "scripts/verify-release-artifacts.sh",
+                },
+            )
+            desktop = ci_touched or matches_any(
+                files,
+                (
+                    "apps/desktop/",
+                    "apps/docs/",
+                    "apps/web/",
+                    "crates/orbit-client-core/",
+                    "crates/orbit-client-wasm/",
+                    "crates/orbit-protocol/",
+                ),
+                {
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    "scripts/check-desktop-guards.mjs",
+                    "scripts/check-version-sync.mjs",
+                },
+            )
+            tauri_rust = ci_touched or matches_any(
+                files,
+                (
+                    "apps/desktop/src-tauri/",
+                    "crates/orbit-client-core/",
+                    "crates/orbit-protocol/",
+                    "crates/orbit-crypto/",
+                    "crates/orbit-providers/",
+                    "crates/orbit-store/",
+                ),
+                {"Cargo.toml", "Cargo.lock"},
+            )
+            windows_rust = ci_touched or matches_any(
+                files,
+                ("crates/", "apps/desktop/src-tauri/"),
+                {"Cargo.toml", "Cargo.lock"},
+            )
+            ios = ci_touched or matches_any(
+                files,
+                (
+                    "apps/ios/",
+                    "crates/orbit-ffi-uniffi/",
+                    "crates/orbit-uniffi-bindgen/",
+                    "crates/orbit-client-core/",
+                    "crates/orbit-protocol/",
+                    "crates/orbit-crypto/",
+                    "crates/orbit-store/",
+                    "crates/orbit-relay-transport/",
+                ),
+                {
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    "scripts/sync-bindings.sh",
+                    "scripts/gen-mobile-avatars.mjs",
+                    "scripts/check-mobile-guards.mjs",
+                },
+            )
+            android = ci_touched or matches_any(
+                files,
+                (
+                    "apps/android/",
+                    "crates/orbit-ffi-uniffi/",
+                    "crates/orbit-uniffi-bindgen/",
+                    "crates/orbit-client-core/",
+                    "crates/orbit-protocol/",
+                    "crates/orbit-crypto/",
+                    "crates/orbit-store/",
+                    "crates/orbit-relay-transport/",
+                ),
+                {
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    "scripts/sync-bindings.sh",
+                    "scripts/gen-mobile-avatars.mjs",
+                    "scripts/gen-android-lucide-icons.mjs",
+                    "scripts/check-mobile-guards.mjs",
+                    "scripts/verify-release-artifacts.sh",
+                },
+            )
+            bindings_sync = ci_touched or matches_any(
+                files,
+                (
+                    "crates/orbit-ffi-uniffi/",
+                    "crates/orbit-uniffi-bindgen/",
+                    "crates/orbit-client-core/",
+                    "crates/orbit-protocol/",
+                    "apps/ios/Generated/",
+                    "apps/android/app/src/main/java/uniffi/",
+                ),
+                {"scripts/sync-bindings.sh"},
+            )
+            web_wasm = ci_touched or matches_any(
+                files,
+                (
+                    "apps/web/",
+                    "crates/orbit-client-wasm/",
+                    "crates/orbit-client-core/",
+                    "crates/orbit-protocol/",
+                ),
+            )
+            outputs = {
+                "docs_only": "false",
+                "version_bump_only": "false",
+                "release_bump_push": "false",
+                "rust_core": "true" if rust_core else "false",
+                "desktop": "true" if desktop else "false",
+                "tauri_rust": "true" if tauri_rust else "false",
+                "windows_rust": "true" if windows_rust else "false",
+                "ios": "true" if ios else "false",
+                "android": "true" if android else "false",
+                "bindings_sync": "true" if bindings_sync else "false",
+                "web_wasm": "true" if web_wasm else "false",
+            }
+
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            for k, v in outputs.items():
+                fh.write(f"{k}={v}\n")
+
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write("### CI Change Classification\n\n")
+            fh.write(f"- Changed files analyzed: **{len(files)}**\n")
+            for k, v in outputs.items():
+                fh.write(f"- `{k}`: `{v}`\n")
+
+    print(json.dumps({"file_count": len(files), "outputs": outputs}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

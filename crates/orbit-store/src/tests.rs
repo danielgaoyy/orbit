@@ -10393,3 +10393,85 @@ fn list_replica_agents_propagates_authoritative_fast_mode_false_and_error_propag
         .expect("fts hits");
     assert_eq!(fts_hits.len(), 1);
 }
+
+#[test]
+fn legacy_v09_schema_cold_upgrade_and_idempotent_reopen_succeed() {
+    // Regression guard (PR #125 migration ordering):
+    // Seed a bare minimal v0.9-era SQLite database missing newer columns (such as
+    // `timeline_events.op_seq`, `agents.session_tier`, `workspaces.project_root`,
+    // `client_hosts.mesh_participate`), then open `OrbitStore` TWICE to verify
+    // column migrations execute strictly before partial indexes/backfills and
+    // repeated opens remain idempotent without losing pre-existing rows.
+    let db_path = std::env::temp_dir().join(format!(
+        "orbit_store_legacy_v09_{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE workspaces (
+                workspace_id TEXT PRIMARY KEY,
+                title        TEXT NOT NULL,
+                cwd          TEXT NOT NULL,
+                git_branch   TEXT,
+                is_worktree  INTEGER NOT NULL DEFAULT 0,
+                updated_at   TEXT NOT NULL
+            );
+            CREATE TABLE agents (
+                agent_id        TEXT PRIMARY KEY,
+                workspace_id    TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+                cwd             TEXT NOT NULL,
+                title           TEXT NOT NULL,
+                provider_json   TEXT NOT NULL,
+                model           TEXT,
+                mode_json       TEXT NOT NULL,
+                status_json     TEXT NOT NULL,
+                parent_agent_id TEXT,
+                persistence_ref TEXT,
+                latest_seq      INTEGER NOT NULL DEFAULT 0,
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL
+            );
+            CREATE TABLE timeline_events (
+                seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                epoch        INTEGER NOT NULL,
+                agent_id     TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                turn_id      TEXT,
+                timestamp    TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            INSERT INTO workspaces (workspace_id, title, cwd, git_branch, is_worktree, updated_at)
+                VALUES ('ws_legacy', 'Legacy WS', '/tmp/legacy', 'main', 0, '2026-01-01T00:00:00Z');
+            INSERT INTO agents (agent_id, workspace_id, cwd, title, provider_json, model, mode_json, status_json, parent_agent_id, persistence_ref, latest_seq, created_at, updated_at)
+                VALUES ('ag_legacy', 'ws_legacy', '/tmp/legacy', 'Legacy Agent', '\"codex\"', NULL, '\"default\"', '{\"state\":\"idle\"}', NULL, NULL, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO timeline_events (seq, epoch, agent_id, turn_id, timestamp, payload_json)
+                VALUES (1, 0, 'ag_legacy', 't1', '2026-01-01T00:00:00Z', '{\"type\":\"user_prompt\",\"message_id\":\"m_leg\",\"text\":\"hello legacy\"}');",
+        )
+        .expect("seed minimal legacy schema");
+    }
+
+    // First upgrade pass from legacy schema
+    {
+        let store = OrbitStore::open(&db_path).expect("upgrade legacy v0.9 db");
+        let agents = store.list_agents(None).expect("list agents after upgrade");
+        assert!(
+            agents.iter().any(|a| a.agent_id == "ag_legacy"),
+            "legacy agent row must survive upgrade"
+        );
+        let (events, _) = store
+            .fetch_timeline_since("ag_legacy", 0, 10)
+            .expect("fetch legacy timeline");
+        assert_eq!(events.len(), 1);
+    }
+
+    // Second open must be 100% idempotent
+    let store_reopen = OrbitStore::open(&db_path).expect("idempotent second open");
+    assert_eq!(
+        store_reopen.list_agents(None).expect("reopen list").len(),
+        1
+    );
+    drop(store_reopen);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+}

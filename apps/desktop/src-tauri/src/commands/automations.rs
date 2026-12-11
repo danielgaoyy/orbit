@@ -22,19 +22,20 @@ use orbit_client_core::contract::{
 };
 use orbit_client_core::personal_agent::PersonalAgentBriefingView;
 use orbit_protocol::{
-    AccountFailoverPolicy, AccountIsolationKind, AcpAgentAvailability, AcpAgentSpec,
-    AcpProbeResult, ArtifactDetail, ArtifactSummary, BestOfNCandidateSpec, BrowserActionRequest,
-    BrowserPolicyConfig, BrowserSessionSummary, ConditionalTimerRecord, ConversationFailoverState,
-    DagStepSpec, EventTriggerDelivery, ExternalMcpServerRecord, FailoverReconcileAction,
-    GoalControlAction, GoalRunRecord, GuardianPolicyConfig, HermesBridgeBundle,
-    HookExecutionRecord, HookScope, InstalledPluginView, LifecycleHookRule, ManagedSkillRecord,
-    McpProbeResult, McpResourceContent, McpToolCallOutcome, MonitorKind, MonitorWatchRecord,
-    OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig, PermissionRuleRecord,
-    PersonalAgentActivityEntry, PersonalRouterConfig, PrimaryRouterSelection, ProviderKind,
-    QaBudget, QaCheckCriterion, QaVerdictRecord, RouterHostCapabilities, RouterStatusSnapshot,
-    ScheduleRunRecord, ScheduleTarget, SessionMode, SkillWriteScope, TaskRoutingPolicy,
-    TimerCondition, UpsertPermissionRuleInput, UsageInsightsSnapshot, VoiceApprovalSafety,
-    VoiceConfig, VoiceConfigState, VoiceSpeechResult, VoiceTranscriptionResult, WorkflowRunRecord,
+    AccountFailoverPolicy, AccountIsolationKind, AccountLoginSession, AcpAgentAvailability,
+    AcpAgentSpec, AcpProbeResult, ArtifactDetail, ArtifactSummary, BestOfNCandidateSpec,
+    BrowserActionRequest, BrowserPolicyConfig, BrowserSessionSummary, ConditionalTimerRecord,
+    ConversationFailoverState, DagStepSpec, EventTriggerDelivery, ExternalMcpServerRecord,
+    FailoverReconcileAction, GoalControlAction, GoalRunRecord, GuardianPolicyConfig,
+    HermesBridgeBundle, HookExecutionRecord, HookScope, InstalledPluginView, LifecycleHookRule,
+    ManagedSkillRecord, McpProbeResult, McpResourceContent, McpToolCallOutcome, MonitorKind,
+    MonitorWatchRecord, OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig,
+    PermissionRuleRecord, PersonalAgentActivityEntry, PersonalRouterConfig, PrimaryRouterSelection,
+    ProviderKind, QaBudget, QaCheckCriterion, QaVerdictRecord, RouterHostCapabilities,
+    RouterStatusSnapshot, ScheduleRunRecord, ScheduleTarget, SessionMode, SkillWriteScope,
+    TaskRoutingPolicy, TimerCondition, UpsertPermissionRuleInput, UsageInsightsSnapshot,
+    VoiceApprovalSafety, VoiceConfig, VoiceConfigState, VoiceSpeechResult,
+    VoiceTranscriptionResult, WorkflowRunRecord,
 };
 use tauri::{AppHandle, State};
 
@@ -273,6 +274,30 @@ core_async! {
         agent_id: String,
         action: FailoverReconcileAction
     ) -> ConversationFailoverState => |c| c.reconcile_conversation_failover_on_host(&host_id, &agent_id, action);
+    start_account_slot_login(
+        host_id: String,
+        provider: ProviderKind,
+        slot_id: Option<String>,
+        label: Option<String>,
+        isolation_kind: Option<AccountIsolationKind>,
+        remote_mode: Option<bool>
+    ) -> AccountLoginSession => |c| c.start_account_slot_login_on_host(
+        &host_id,
+        provider,
+        slot_id,
+        label,
+        isolation_kind,
+        remote_mode.unwrap_or(false),
+    );
+    submit_account_slot_login_code(
+        host_id: String,
+        session_id: String,
+        code: String
+    ) -> AccountLoginSession => |c| c.submit_account_slot_login_code_on_host(&host_id, &session_id, &code);
+    cancel_account_slot_login(
+        host_id: String,
+        session_id: String
+    ) -> AccountLoginSession => |c| c.cancel_account_slot_login_on_host(&host_id, &session_id);
 
     // --- Lifecycle Hooks ---
     list_lifecycle_hooks(host_id: String, cwd: Option<String>) -> LifecycleHooksSnapshotView

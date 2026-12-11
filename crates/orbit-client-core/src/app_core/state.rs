@@ -782,6 +782,7 @@ pub(super) struct HostMemoryState {
     pub(super) account_capabilities: Vec<ProviderMultiAccountCapability>,
     pub(super) account_failover_policy: AccountFailoverPolicy,
     pub(super) active_failovers: Vec<ConversationFailoverState>,
+    pub(super) active_account_logins: Vec<AccountLoginSession>,
     pub(super) qa_verdicts_by_agent: HashMap<String, QaVerdictRecord>,
 }
 
@@ -1128,6 +1129,7 @@ impl HostMemoryState {
             account_capabilities: Vec::new(),
             account_failover_policy: AccountFailoverPolicy::default(),
             active_failovers: Vec::new(),
+            active_account_logins: Vec::new(),
             qa_verdicts_by_agent: HashMap::new(),
         }
     }

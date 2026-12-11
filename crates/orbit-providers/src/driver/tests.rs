@@ -1240,6 +1240,36 @@ fn quota_signal_separates_burst_429_entitlement_exhausted_and_auth() {
         None,
     );
     assert_eq!(auth.kind, QuotaSignalKind::AuthRequired);
+
+    // Antigravity ACP emits `⚠ Individual quota reached... Resets in 41h5m50s.` as assistant text.
+    let agy_msg = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 41h5m50s.\n";
+    assert_eq!(
+        super::parse_human_reset_duration_secs(agy_msg),
+        Some(41 * 3600 + 5 * 60 + 50)
+    );
+    let agy_sig = super::is_assistant_quota_exhaustion_message(ProviderKind::Antigravity, agy_msg)
+        .expect("must detect standalone Antigravity quota banner");
+    assert_eq!(agy_sig.kind, QuotaSignalKind::EntitlementExhausted);
+    assert!(agy_sig.resets_at.is_some());
+
+    // Ordinary engineering discussion mentioning the phrase must NEVER false-trigger failover.
+    let prose = format!(
+        "I inspected the codebase and found why the banner says Individual quota reached. {}",
+        "Details about the architecture and tests. ".repeat(20)
+    );
+    assert!(
+        super::is_assistant_quota_exhaustion_message(ProviderKind::Antigravity, &prose).is_none()
+    );
+
+    let parsed_login = crate::parse_agy_login_status_output(
+        "Signed in as daniel.gaoyy@gmail.com (Google OAuth).\n",
+    );
+    assert!(parsed_login.logged_in);
+    assert_eq!(
+        parsed_login.email.as_deref(),
+        Some("daniel.gaoyy@gmail.com")
+    );
+    assert_eq!(parsed_login.auth_method.as_deref(), Some("Google OAuth"));
 }
 
 #[test]

@@ -1,0 +1,447 @@
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  RefreshCw,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
+import { ProviderIcon } from "@/components/ui/provider-icons";
+import { useI18n } from "@/lib/i18n";
+import {
+  type AccountIsolationKind,
+  type AccountLoginSession,
+  type ProviderKind,
+  formatProviderLabel,
+  orbitIpc,
+} from "@/lib/orbit-ipc";
+import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+
+export interface AccountLoginDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  hostId: string;
+  provider: ProviderKind;
+  slotId?: string | null;
+  isolationKind?: AccountIsolationKind | null;
+  /** When provided, automatically switches this conversation to the newly signed-in account. */
+  autoSwitchAgentId?: string | null;
+  /** Whether switching after a mid-turn pause should resume manually. */
+  resumePartialTurn?: boolean;
+  onCompleted?: (session: AccountLoginSession) => void;
+}
+
+const EMPTY_LOGINS: readonly AccountLoginSession[] = [];
+
+export const AccountLoginDialog = memo(function AccountLoginDialog({
+  open,
+  onOpenChange,
+  hostId,
+  provider,
+  slotId = null,
+  isolationKind = null,
+  autoSwitchAgentId = null,
+  resumePartialTurn = false,
+  onCompleted,
+}: AccountLoginDialogProps) {
+  const { t } = useI18n();
+  const isLocalHost = useOrbitSelector((s) => {
+    const h = s.fleet?.hosts.find((item) => item.host_id === hostId);
+    return h ? h.is_local : true;
+  });
+  const activeLogins = useOrbitSelector(
+    (s) => s.hostDetails[hostId]?.active_account_logins ?? EMPTY_LOGINS,
+  );
+
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [localSession, setLocalSession] = useState<AccountLoginSession | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
+  const [codeDraft, setCodeDraft] = useState("");
+  const [submittingCode, setSubmittingCode] = useState(false);
+  const [switchingAfterLogin, setSwitchingAfterLogin] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<"url" | "code" | null>(null);
+
+  const openedUrlRef = useRef<string | null>(null);
+  const handledCompletionRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const liveSession =
+    (sessionId ? activeLogins.find((s) => s.session_id === sessionId) : null) ?? localSession;
+
+  const beginLogin = useCallback(async () => {
+    setStartError(null);
+    setLocalSession(null);
+    setSessionId(null);
+    setCodeDraft("");
+    setSwitchingAfterLogin(false);
+    openedUrlRef.current = null;
+    handledCompletionRef.current = null;
+
+    try {
+      const started = await orbitIpc.startAccountSlotLogin(hostId, provider, {
+        slotId,
+        isolationKind,
+        remoteMode: !isLocalHost,
+      });
+      if (!mountedRef.current) return;
+      if (!started) {
+        setStartError(t("accounts.loginRetry"));
+        return;
+      }
+      setSessionId(started.session_id);
+      setLocalSession(started);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setStartError(String(err));
+    }
+  }, [hostId, isLocalHost, isolationKind, provider, slotId, t]);
+
+  // Auto-start guided login immediately when the dialog opens — zero extra clicks or forms.
+  useEffect(() => {
+    if (!open) {
+      setSessionId(null);
+      setLocalSession(null);
+      setStartError(null);
+      setCodeDraft("");
+      setSwitchingAfterLogin(false);
+      openedUrlRef.current = null;
+      handledCompletionRef.current = null;
+      return;
+    }
+    void beginLogin();
+  }, [open, beginLogin]);
+
+  // Auto-open the browser once as soon as the daemon captures the OAuth URL.
+  useEffect(() => {
+    if (!open || !liveSession?.auth_url) return;
+    if (openedUrlRef.current === liveSession.auth_url) return;
+    openedUrlRef.current = liveSession.auth_url;
+    void orbitIpc.openExternalBrowserUrl(liveSession.auth_url).catch(() => {
+      // User can still click "Open browser sign-in" or copy the link manually.
+    });
+  }, [liveSession?.auth_url, open]);
+
+  // Refresh slots/quotas and optionally auto-switch the exhausted conversation upon completion.
+  useEffect(() => {
+    if (!open || !liveSession || liveSession.status !== "completed") return;
+    if (handledCompletionRef.current === liveSession.session_id) return;
+    handledCompletionRef.current = liveSession.session_id;
+
+    const finish = async () => {
+      const accountLabel = liveSession.account_email ?? liveSession.slot_id;
+      void orbitIpc.listAccountSlots(hostId).catch(() => null);
+      void orbitIpc.refreshQuotas(hostId).catch(() => null);
+
+      if (autoSwitchAgentId) {
+        setSwitchingAfterLogin(true);
+        try {
+          await orbitIpc.switchConversationAccount(
+            hostId,
+            autoSwitchAgentId,
+            liveSession.slot_id,
+            resumePartialTurn,
+          );
+          orbitActions.showToast(t("accounts.switchedToast", { label: accountLabel }));
+          onCompleted?.(liveSession);
+          if (mountedRef.current) {
+            onOpenChange(false);
+          }
+          return;
+        } catch (err) {
+          orbitActions.showToast(String(err));
+        } finally {
+          if (mountedRef.current) {
+            setSwitchingAfterLogin(false);
+          }
+        }
+      }
+      onCompleted?.(liveSession);
+    };
+
+    void finish();
+  }, [autoSwitchAgentId, hostId, liveSession, onCompleted, onOpenChange, open, resumePartialTurn, t]);
+
+  const handleCloseChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!nextOpen && liveSession) {
+        const activeStatus = liveSession.status;
+        if (activeStatus === "starting" || activeStatus === "waiting_for_browser") {
+          void orbitIpc.cancelAccountSlotLogin(hostId, liveSession.session_id).catch(() => null);
+        }
+      }
+      onOpenChange(nextOpen);
+    },
+    [hostId, liveSession, onOpenChange],
+  );
+
+  const handleSubmitCode = useCallback(async () => {
+    const trimmed = codeDraft.trim();
+    if (!trimmed || !liveSession || submittingCode) return;
+    setSubmittingCode(true);
+    try {
+      const updated = await orbitIpc.submitAccountSlotLoginCode(
+        hostId,
+        liveSession.session_id,
+        trimmed,
+      );
+      if (updated && mountedRef.current) {
+        setLocalSession(updated);
+        setCodeDraft("");
+      }
+    } catch (err) {
+      orbitActions.showToast(String(err));
+    } finally {
+      if (mountedRef.current) setSubmittingCode(false);
+    }
+  }, [codeDraft, hostId, liveSession, submittingCode]);
+
+  const copyText = useCallback(
+    async (kind: "url" | "code", value: string) => {
+      try {
+        await navigator.clipboard.writeText(value);
+        setCopiedKey(kind);
+        orbitActions.showToast(
+          kind === "code" ? t("accounts.loginCopiedCode") : t("accounts.loginCopiedLink"),
+        );
+        window.setTimeout(() => {
+          if (mountedRef.current) setCopiedKey((prev) => (prev === kind ? null : prev));
+        }, 1600);
+      } catch {
+        // Ignore clipboard errors in non-secure contexts
+      }
+    },
+    [t],
+  );
+
+  const providerName = formatProviderLabel(provider);
+  const status = liveSession?.status ?? (startError ? "failed" : "starting");
+  const isWaiting = status === "starting" || status === "waiting_for_browser";
+
+  return (
+    <Dialog open={open} onOpenChange={handleCloseChange}>
+      <DialogContent className="max-w-[440px] gap-4 p-5" closeDisabled={switchingAfterLogin}>
+        <DialogHeader className="gap-1 pr-6">
+          <DialogTitle className="flex items-center gap-2 text-[17px]">
+            <ProviderIcon provider={provider} className="size-[17px] shrink-0" />
+            <span>{t("accounts.loginDialogTitle", { provider: providerName })}</span>
+          </DialogTitle>
+          <DialogDescription className="text-[13px] leading-[1.45]">
+            {t("accounts.loginDialogDesc")}
+          </DialogDescription>
+        </DialogHeader>
+
+        {status === "starting" && !liveSession?.auth_url && !liveSession?.device_code && (
+          <div className="bg-surface-recessed border-border-subtle flex items-center gap-2.5 rounded-xl border px-3.5 py-3 text-[13px]">
+            <OrbitSpinner size={14} className="shrink-0" />
+            <span className="text-ink-secondary">{t("accounts.loginStepStarting")}</span>
+          </div>
+        )}
+
+        {isWaiting && (liveSession?.auth_url || liveSession?.device_code) && (
+          <div className="flex flex-col gap-3">
+            <div className="bg-surface-recessed border-border-subtle flex flex-col gap-2 rounded-xl border p-3.5">
+              <div className="flex items-start gap-2">
+                <span className="flex h-[1lh] shrink-0 items-center">
+                  <OrbitSpinner size={13} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-ink-primary text-[13px] font-medium">
+                    {t("accounts.loginStepBrowserTitle")}
+                  </div>
+                  <p className="text-ink-secondary mt-1 text-[12px] leading-[1.45] text-pretty">
+                    {t("accounts.loginStepBrowserTip")}
+                  </p>
+                </div>
+              </div>
+
+              {liveSession?.device_code && (
+                <div className="bg-surface-raised border-border-default mt-1 flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5">
+                  <div className="min-w-0">
+                    <div className="text-ink-muted text-[11px]">
+                      {t("accounts.loginDeviceCodeLabel")}
+                    </div>
+                    <div className="text-ink-primary mt-0.5 font-mono text-[19px] font-semibold tracking-[0.14em] tabular-nums select-all">
+                      {liveSession.device_code}
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => void copyText("code", liveSession.device_code ?? "")}
+                  >
+                    {copiedKey === "code" ? (
+                      <Check data-icon="inline-start" className="text-signal-success" />
+                    ) : (
+                      <Copy data-icon="inline-start" />
+                    )}
+                    {t("accounts.loginCopyCode")}
+                  </Button>
+                </div>
+              )}
+
+              {liveSession?.auth_url && (
+                <div className="mt-1 flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    onClick={() => void orbitIpc.openExternalBrowserUrl(liveSession.auth_url ?? "")}
+                  >
+                    <ExternalLink data-icon="inline-start" />
+                    {t("accounts.loginOpenBrowser")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void copyText("url", liveSession.auth_url ?? "")}
+                  >
+                    {copiedKey === "url" ? (
+                      <Check data-icon="inline-start" className="text-signal-success" />
+                    ) : (
+                      <Copy data-icon="inline-start" />
+                    )}
+                    {t("accounts.loginCopyLink")}
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {liveSession?.needs_code_input && (
+              <form
+                className="flex items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSubmitCode();
+                }}
+              >
+                <Input
+                  value={codeDraft}
+                  onChange={(e) => setCodeDraft(e.target.value)}
+                  placeholder={t("accounts.loginCodePlaceholder")}
+                  className="min-w-0 flex-1 text-[13px]"
+                  autoFocus
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={submittingCode || !codeDraft.trim()}
+                >
+                  {submittingCode && <OrbitSpinner size={12} />}
+                  {t("accounts.loginSubmitCode")}
+                </Button>
+              </form>
+            )}
+
+            <p className="text-ink-muted text-[11px]">{t("accounts.loginWaiting")}</p>
+          </div>
+        )}
+
+        {status === "completed" && (
+          <div className="border-signal-success-border bg-signal-success-bg/60 flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-[13px]">
+            <span className="flex h-[1lh] shrink-0 items-center">
+              {switchingAfterLogin ? (
+                <OrbitSpinner size={14} />
+              ) : (
+                <CheckCircle2 className="text-signal-success size-[15px]" />
+              )}
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-ink-primary font-medium">
+                {liveSession?.account_email
+                  ? t("accounts.loginCompleted", { account: liveSession.account_email })
+                  : t("accounts.loginCompletedGeneric")}
+              </div>
+              {switchingAfterLogin && (
+                <p className="text-ink-secondary mt-0.5 text-[12px]">
+                  {t("accounts.loginSwitchingNow", {
+                    account: liveSession?.account_email ?? liveSession?.slot_id ?? "",
+                  })}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {status === "duplicate_account" && (
+          <div className="border-signal-warning-border bg-signal-warning-bg flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-[13px]">
+            <span className="flex h-[1lh] shrink-0 items-center">
+              <AlertTriangle className="text-signal-warning size-[15px]" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-ink-primary font-medium">
+                {t("accounts.loginDuplicateTitle")}
+              </div>
+              <p className="text-ink-secondary mt-0.5 text-[12px] leading-[1.45] text-pretty">
+                {t("accounts.loginDuplicateDesc", {
+                  account: liveSession?.account_email ?? providerName,
+                })}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {status === "failed" && (
+          <div className="border-signal-danger-border bg-signal-danger-bg flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-[13px]">
+            <span className="flex h-[1lh] shrink-0 items-center">
+              <AlertTriangle className="text-signal-danger size-[15px]" />
+            </span>
+            <div className="text-ink-primary min-w-0 flex-1 text-[13px] leading-[1.45] break-words">
+              {startError ?? liveSession?.error ?? liveSession?.detail ?? t("accounts.loginRetry")}
+            </div>
+          </div>
+        )}
+
+        <DialogFooter className="gap-2">
+          {status === "duplicate_account" && (
+            <Button type="button" size="sm" variant="default" onClick={() => void beginLogin()}>
+              <RefreshCw data-icon="inline-start" />
+              {t("accounts.loginRetryAnother")}
+            </Button>
+          )}
+          {status === "failed" && (
+            <Button type="button" size="sm" variant="default" onClick={() => void beginLogin()}>
+              <RefreshCw data-icon="inline-start" />
+              {t("accounts.loginRetry")}
+            </Button>
+          )}
+          {status === "completed" && !switchingAfterLogin ? (
+            <Button type="button" size="sm" variant="default" onClick={() => onOpenChange(false)}>
+              {t("accounts.loginDone")}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={switchingAfterLogin}
+              onClick={() => handleCloseChange(false)}
+            >
+              {t("common.cancel")}
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+});

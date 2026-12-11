@@ -295,6 +295,17 @@ pub(super) struct AgentSlotState {
     pub(super) pending_initial_prompt: bool,
     /// Agent already persisted provider-reported `DriverEvent::TurnUsage` for the active turn.
     pub(super) turn_usage_recorded: bool,
+    /// True when the active turn emitted an entitlement quota exhaustion signal (e.g. Antigravity
+    /// emitting `⚠ Individual quota reached...` as assistant text before transitioning to `Idle`),
+    /// so `Idle` preserves `blocked_prompt` and failover state for one-click/auto switch & replay.
+    pub(super) turn_hit_quota: bool,
+    /// Bounded snapshot of the most recent short assistant text (`<= 600` bytes) observed during
+    /// the active turn so streaming-only providers that transition straight to `Idle` without a
+    /// `streaming: false` flush still trigger assistant-banner quota detection.
+    pub(super) turn_last_assistant_text: Option<String>,
+    /// Cached `principal_hash` of the host default CLI account observed when this agent's live
+    /// shim booted, enabling external re-login detection (`agy login` / `codex login`).
+    pub(super) started_account_principal_hash: Option<String>,
     /// Last context compaction timestamp & token count.
     pub(super) last_compaction: Option<(std::time::Instant, u64)>,
     /// Most recent provider-reported instantaneous single-call context telemetry.

@@ -6,6 +6,7 @@
 //! - Connects outbound to `orbit relay` and executes `Noise_NKpsk0` E2EE tunnels
 //! - Orchestrates schedules, timers, goals, monitors, triggers, workflows, LSP, browser, and mesh fleet
 
+pub mod account_login;
 pub mod account_slots;
 pub mod artifacts;
 pub mod attachments;

@@ -35,8 +35,10 @@ use crate::driver::{
 };
 
 pub use probes::{
-    antigravity_model_supports_fast_mode, fallback_antigravity_models, probe_antigravity_models,
-    probe_antigravity_quota, resolve_agy_data_dir, set_agy_data_dir_override,
+    AntigravityLoginStatus, antigravity_model_supports_fast_mode, fallback_antigravity_models,
+    parse_agy_login_status_output, probe_antigravity_login_status, probe_antigravity_models,
+    probe_antigravity_quota, probe_antigravity_quota_in_dir, resolve_agy_data_dir,
+    set_agy_data_dir_override,
 };
 
 #[cfg(test)]
@@ -91,6 +93,17 @@ pub async fn spawn_antigravity_session(
     } else {
         let skip_perms = matches!(cfg.mode, SessionMode::FullAccess);
         let mut args = vec!["acp".to_string(), "--stdio".to_string()];
+        if let Some(gemini_dir) = cfg
+            .extra_env
+            .get("ORBIT_AGY_GEMINI_DIR")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            args.push("--gemini-dir".to_string());
+            args.push(gemini_dir.to_string());
+            args.push("--app-data-dir".to_string());
+            args.push("antigravity-cli".to_string());
+        }
         if skip_perms {
             args.push("--dangerously-skip-permissions".to_string());
         }
@@ -101,7 +114,8 @@ pub async fn spawn_antigravity_session(
             args.push(extra.to_string_lossy().to_string());
         }
 
-        let env = build_agy_launch_env(&cfg);
+        let mut env = build_agy_launch_env(&cfg);
+        env.remove("ORBIT_AGY_GEMINI_DIR");
 
         let spec = ShimSpawnSpec {
             sandbox: cfg.sandbox.clone(),

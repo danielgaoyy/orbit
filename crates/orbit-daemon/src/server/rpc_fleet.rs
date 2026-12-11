@@ -1175,6 +1175,76 @@ async fn handle_wire_rpc_fleet_inner(
                 WireMessage::ConversationFailoverUpdated { request_id: Some(request_id), state: Box::new(state) }
             })
         }
+        WireMessage::StartAccountSlotLogin {
+            request_id,
+            provider,
+            slot_id,
+            label,
+            isolation_kind,
+            remote_mode,
+        } => {
+            let rt = Arc::clone(runtime);
+            ctx.spawn_wire(async move {
+                match rt
+                    .account_login
+                    .start_login(
+                        Arc::clone(&rt.account_slots),
+                        rt.orchestrator.broadcast_tx.clone(),
+                        provider,
+                        slot_id,
+                        label,
+                        isolation_kind,
+                        remote_mode,
+                    )
+                    .await
+                {
+                    Ok(session) => WireMessage::AccountLoginSessionUpdated {
+                        request_id: Some(request_id),
+                        session: Box::new(session),
+                    },
+                    Err(e) => rpc_err(request_id, "start_account_slot_login_failed", e),
+                }
+            })
+        }
+        WireMessage::SubmitAccountSlotLoginCode {
+            request_id,
+            session_id,
+            code,
+        } => {
+            let rt = Arc::clone(runtime);
+            ctx.spawn_wire(async move {
+                match rt.account_login.submit_code(&session_id, &code).await {
+                    Ok(session) => WireMessage::AccountLoginSessionUpdated {
+                        request_id: Some(request_id),
+                        session: Box::new(session),
+                    },
+                    Err(e) => rpc_err(request_id, "submit_account_slot_login_code_failed", e),
+                }
+            })
+        }
+        WireMessage::CancelAccountSlotLogin {
+            request_id,
+            session_id,
+        } => {
+            let rt = Arc::clone(runtime);
+            ctx.spawn_wire(async move {
+                match rt
+                    .account_login
+                    .cancel_login(
+                        &rt.account_slots,
+                        &rt.orchestrator.broadcast_tx,
+                        &session_id,
+                    )
+                    .await
+                {
+                    Ok(session) => WireMessage::AccountLoginSessionUpdated {
+                        request_id: Some(request_id),
+                        session: Box::new(session),
+                    },
+                    Err(e) => rpc_err(request_id, "cancel_account_slot_login_failed", e),
+                }
+            })
+        }
         _ => None,
     };
     Ok(reply)

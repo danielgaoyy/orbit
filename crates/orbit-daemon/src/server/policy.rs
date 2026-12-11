@@ -421,6 +421,9 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::SetAccountFailoverPolicy { request_id, .. }
         | WireMessage::SwitchConversationAccount { request_id, .. }
         | WireMessage::ReconcileConversationFailover { request_id, .. }
+        | WireMessage::StartAccountSlotLogin { request_id, .. }
+        | WireMessage::SubmitAccountSlotLoginCode { request_id, .. }
+        | WireMessage::CancelAccountSlotLogin { request_id, .. }
         // Workspace filesystem, scripts, board, worktree handoff, organizer
         | WireMessage::ListDirectory { request_id, .. }
         | WireMessage::RenameWorkspace { request_id, .. }
@@ -746,6 +749,7 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::AccountSlotCreated { .. }
         | WireMessage::ConversationAccountSwitched { .. }
         | WireMessage::ConversationFailoverUpdated { .. }
+        | WireMessage::AccountLoginSessionUpdated { .. }
         | WireMessage::RpcError { .. } => RpcAccessPolicy::ClientOnly,
     }
 }

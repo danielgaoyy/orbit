@@ -225,6 +225,7 @@ pub enum DaemonBroadcast {
     QaVerificationUpdated(orbit_protocol::QaVerdictRecord),
     AccountSlotsUpdated,
     ConversationFailoverUpdated(orbit_protocol::ConversationFailoverState),
+    AccountLoginSessionUpdated(orbit_protocol::AccountLoginSession),
     /// Emitted authoritatively when a top-level foreground session genuinely settles
     /// (turn ended cleanly, not manually interrupted, no queued follow-up, and zero pending
     /// async subagents, finish subscriptions, background waits, timers, or active goals).

@@ -1207,6 +1207,139 @@ pub fn classify_acp_session_update_for_target(
     }
 }
 
+/// Parse compact human reset durations such as `Resets in 41h5m50s`, `resets in 2h 30m`,
+/// `resets in 45m`, or `resets in 1d 17h` into total seconds.
+pub fn parse_human_reset_duration_secs(message: &str) -> Option<u64> {
+    let lower = message.to_ascii_lowercase();
+    let idx = lower.find("resets in ")?;
+    let rest = &lower[idx + "resets in ".len()..];
+    let mut total: u64 = 0;
+    let mut matched_any = false;
+    let mut num_acc: Option<u64> = None;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch.is_ascii_digit() {
+            let d = (bytes[i] - b'0') as u64;
+            num_acc = Some(num_acc.unwrap_or(0).saturating_mul(10).saturating_add(d));
+            i += 1;
+            continue;
+        }
+        if let Some(val) = num_acc.take() {
+            let tail = &rest[i..];
+            if tail.starts_with("days") {
+                total = total.saturating_add(val.saturating_mul(86_400));
+                matched_any = true;
+                i += 4;
+            } else if tail.starts_with("day") {
+                total = total.saturating_add(val.saturating_mul(86_400));
+                matched_any = true;
+                i += 3;
+            } else if ch == 'd' {
+                total = total.saturating_add(val.saturating_mul(86_400));
+                matched_any = true;
+                i += 1;
+            } else if tail.starts_with("hours") {
+                total = total.saturating_add(val.saturating_mul(3_600));
+                matched_any = true;
+                i += 5;
+            } else if tail.starts_with("hour") {
+                total = total.saturating_add(val.saturating_mul(3_600));
+                matched_any = true;
+                i += 4;
+            } else if tail.starts_with("hrs") {
+                total = total.saturating_add(val.saturating_mul(3_600));
+                matched_any = true;
+                i += 3;
+            } else if tail.starts_with("hr") {
+                total = total.saturating_add(val.saturating_mul(3_600));
+                matched_any = true;
+                i += 2;
+            } else if ch == 'h' {
+                total = total.saturating_add(val.saturating_mul(3_600));
+                matched_any = true;
+                i += 1;
+            } else if tail.starts_with("minutes") {
+                total = total.saturating_add(val.saturating_mul(60));
+                matched_any = true;
+                i += 7;
+            } else if tail.starts_with("minute") {
+                total = total.saturating_add(val.saturating_mul(60));
+                matched_any = true;
+                i += 6;
+            } else if tail.starts_with("mins") {
+                total = total.saturating_add(val.saturating_mul(60));
+                matched_any = true;
+                i += 4;
+            } else if tail.starts_with("min") {
+                total = total.saturating_add(val.saturating_mul(60));
+                matched_any = true;
+                i += 3;
+            } else if ch == 'm' {
+                total = total.saturating_add(val.saturating_mul(60));
+                matched_any = true;
+                i += 1;
+            } else if tail.starts_with("seconds") {
+                total = total.saturating_add(val);
+                matched_any = true;
+                i += 7;
+            } else if tail.starts_with("second") {
+                total = total.saturating_add(val);
+                matched_any = true;
+                i += 6;
+            } else if tail.starts_with("secs") {
+                total = total.saturating_add(val);
+                matched_any = true;
+                i += 4;
+            } else if tail.starts_with("sec") {
+                total = total.saturating_add(val);
+                matched_any = true;
+                i += 3;
+            } else if ch == 's' {
+                total = total.saturating_add(val);
+                matched_any = true;
+                i += 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if ch.is_ascii_whitespace() || ch == ',' {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    (matched_any && total > 0).then_some(total)
+}
+
+/// Detect standalone provider quota exhaustion banners emitted inside finalized assistant text
+/// (for example Antigravity ACP emitting `⚠ Individual quota reached. ... Resets in 41h5m50s.`
+/// as normal assistant text followed by `Idle`). Strictly bounded to short standalone notices so
+/// ordinary engineering prose discussing quota errors never false-triggers failover.
+pub fn is_assistant_quota_exhaustion_message(
+    provider: ProviderKind,
+    text: &str,
+) -> Option<QuotaSignal> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 500 {
+        return None;
+    }
+    let looks_like_banner = trimmed.starts_with('⚠')
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("error:")
+        || trimmed.starts_with("Individual quota reached")
+        || trimmed.starts_with("Quota exhausted")
+        || trimmed.starts_with("Usage limit reached")
+        || trimmed.lines().count() <= 3;
+    if !looks_like_banner {
+        return None;
+    }
+    let signal = classify_provider_quota_signal(provider, None, trimmed, None, None);
+    (signal.kind == QuotaSignalKind::EntitlementExhausted).then_some(signal)
+}
+
 /// Authoritative typed classifier separating transient HTTP 429 burst backoff from true
 /// entitlement/quota window depletion and authentication failures.
 pub fn classify_provider_quota_signal(
@@ -1218,6 +1351,12 @@ pub fn classify_provider_quota_signal(
 ) -> QuotaSignal {
     let trimmed = message.trim();
     let lower = trimmed.to_ascii_lowercase();
+    let inferred_reset_secs = parse_human_reset_duration_secs(trimmed);
+    let effective_resets_at = resets_at.or_else(|| {
+        inferred_reset_secs
+            .and_then(|s| chrono::TimeDelta::try_seconds(s as i64))
+            .map(|delta| chrono::Utc::now() + delta)
+    });
 
     let is_auth = matches!(status_code, Some(401 | 403))
         || lower.contains("unauthorized")
@@ -1243,26 +1382,32 @@ pub fn classify_provider_quota_signal(
             kind: QuotaSignalKind::AuthRequired,
             status_code,
             retry_after_secs,
-            resets_at,
+            resets_at: effective_resets_at,
             message: trimmed.to_string(),
         };
     }
 
     let explicit_entitlement_phrase = lower.contains("usage_limit_reached")
         || lower.contains("usage limit reached")
+        || lower.contains("individual quota reached")
+        || lower.contains("quota reached")
+        || lower.contains("quota limit reached")
         || lower.contains("quota exhausted")
         || lower.contains("quota exceeded")
         || lower.contains("out of quota")
         || lower.contains("insufficient_quota")
         || lower.contains("exceeded your current quota")
+        || lower.contains("upgrade your subscription to increase your limits")
         || lower.contains("weekly limit")
         || lower.contains("5-hour limit")
         || lower.contains("5h limit")
+        || lower.contains("hit your limit")
+        || lower.contains("you've reached your")
         || lower.contains("billing hard limit")
         || lower.contains("credits depleted")
         || lower.contains("credit balance is too low");
 
-    let resets_far_ahead = resets_at.is_some_and(|r| {
+    let resets_far_ahead = effective_resets_at.is_some_and(|r| {
         let diff_secs = (r - chrono::Utc::now()).num_seconds();
         diff_secs > 600
     });
@@ -1275,7 +1420,7 @@ pub fn classify_provider_quota_signal(
             kind: QuotaSignalKind::EntitlementExhausted,
             status_code,
             retry_after_secs,
-            resets_at,
+            resets_at: effective_resets_at,
             message: trimmed.to_string(),
         };
     }
@@ -1295,7 +1440,7 @@ pub fn classify_provider_quota_signal(
             kind: QuotaSignalKind::BurstBackoff,
             status_code,
             retry_after_secs,
-            resets_at,
+            resets_at: effective_resets_at,
             message: trimmed.to_string(),
         };
     }
@@ -1304,7 +1449,7 @@ pub fn classify_provider_quota_signal(
         kind: QuotaSignalKind::Unknown,
         status_code,
         retry_after_secs,
-        resets_at,
+        resets_at: effective_resets_at,
         message: trimmed.to_string(),
     }
 }

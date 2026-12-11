@@ -49,6 +49,7 @@ const MENTION_MENU_LISTBOX_ID = "orbit-composer-mention-menu";
 const SLASH_MENU_LISTBOX_ID = "orbit-composer-slash-menu";
 const mentionOptionId = (index: number) => `orbit-mention-opt-${index}`;
 const slashOptionId = (index: number) => `orbit-slash-opt-${index}`;
+import { ComposerAccountPicker } from "@/components/composer/composer-account-picker";
 import { ComposerModePicker } from "@/components/composer/composer-mode-picker";
 import { ComposerModelPicker } from "@/components/composer/composer-model-picker";
 import { ComposerQueueStrip } from "@/components/composer/composer-queue-strip";
@@ -2466,6 +2467,16 @@ const ComposerBottomBar = memo(function ComposerBottomBar({
 
         {/* 2. Isolated Agent + Model + Thinking / Fast Selector */}
         <ComposerModelPicker />
+
+        {/* 3. One-Click Account Switcher & Multi-Account Sign-In */}
+        {!isPersonalAgentSession && (
+          <ComposerAccountPicker
+            hostId={selectedHostId}
+            agentId={selectedAgentId}
+            provider={effectiveProvider}
+            compact={isCompactBar}
+          />
+        )}
       </div>
 
       {/* Right Cluster: Minimalist PA status or Ambient Context Ring + Access Permissions + Stationary Action Circle */}

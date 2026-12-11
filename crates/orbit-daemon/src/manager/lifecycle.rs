@@ -36,7 +36,14 @@ pub(super) fn has_turn_partial_output_or_mutating_tool(store: &OrbitStore, agent
     for ev in events.iter().rev() {
         match &ev.payload {
             TimelinePayload::UserPrompt { .. } => break,
-            TimelinePayload::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+            TimelinePayload::AssistantMessage { text, .. }
+                if !text.trim().is_empty()
+                    && orbit_providers::is_assistant_quota_exhaustion_message(
+                        ProviderKind::Antigravity,
+                        text,
+                    )
+                    .is_none() =>
+            {
                 return true;
             }
             TimelinePayload::ToolCall { detail, .. } => match detail {
@@ -3927,12 +3934,20 @@ impl AgentOrchestrator {
         };
 
         let to_slot_id = target_slot.slot_id.clone();
-        if from_slot_id.as_deref() == Some(to_slot_id.as_str()) {
+        let is_default_credential_reload = to_slot_id == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID
+            && from_slot_id
+                .as_deref()
+                .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
+        if !is_default_credential_reload && from_slot_id.as_deref() == Some(to_slot_id.as_str()) {
             anyhow::bail!("conversation is already running on `{to_slot_id}`");
         }
 
         // 1. Stop ONLY this agent's shim so source SQLite locks flush without evicting siblings.
         let _stopped_gen = self.stop_and_wait_driver(agent_id).await;
+        self.slots.with_state_mut(agent_id, |st| {
+            st.turn_hit_quota = false;
+            st.turn_last_assistant_text = None;
+        });
 
         let aid_pref = agent_id.to_string();
         let pref = self
@@ -3941,11 +3956,26 @@ impl AgentOrchestrator {
             .filter(|s| !s.trim().is_empty());
 
         // 2. Attempt Tier-1 native session migration; fall back cleanly to Tier-2 tail handoff.
-        let (transfer_tier, clear_persistence_ref) = if let (Some(src_id), Some(session_ref)) =
-            (from_slot_id.as_deref(), pref.as_deref())
+        let (transfer_tier, clear_persistence_ref) = if is_default_credential_reload {
+            ("tier2_credential_reload".to_string(), true)
+        } else if let (Some(src_id), Some(session_ref)) = (from_slot_id.as_deref(), pref.as_deref())
         {
-            let src_dir = mgr.slot_dir(summary.provider, src_id);
-            let dst_dir = mgr.slot_dir(summary.provider, &to_slot_id);
+            let src_dir = if src_id == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID {
+                match summary.provider {
+                    ProviderKind::Codex => orbit_providers::resolve_default_codex_home_dir(),
+                    _ => mgr.slot_dir(summary.provider, src_id),
+                }
+            } else {
+                mgr.slot_dir(summary.provider, src_id)
+            };
+            let dst_dir = if to_slot_id == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID {
+                match summary.provider {
+                    ProviderKind::Codex => orbit_providers::resolve_default_codex_home_dir(),
+                    _ => mgr.slot_dir(summary.provider, &to_slot_id),
+                }
+            } else {
+                mgr.slot_dir(summary.provider, &to_slot_id)
+            };
             let cwd_buf = PathBuf::from(&summary.cwd);
             match summary.provider {
                 ProviderKind::Codex => {
@@ -3954,7 +3984,10 @@ impl AgentOrchestrator {
                         Err(_) => ("tier2_tail_handoff".to_string(), true),
                     }
                 }
-                ProviderKind::ClaudeCode => {
+                ProviderKind::ClaudeCode
+                    if src_id != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID
+                        && to_slot_id != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID =>
+                {
                     match orbit_providers::transfer_claude_session(
                         &src_dir,
                         &dst_dir,
@@ -3982,6 +4015,11 @@ impl AgentOrchestrator {
         let to_slot_db = to_slot_id.clone();
         let prov_name = summary.provider.display_name().to_string();
         let slot_label = target_slot.label.clone();
+        let divider_msg = if is_default_credential_reload {
+            format!("─── Reloaded {prov_name} credentials · {slot_label} ───")
+        } else {
+            format!("─── Switched to {prov_name} · {slot_label} ───")
+        };
         let (updated_agent, divider_ev) = self
             .try_store(move |s| -> anyhow::Result<_> {
                 let updated = s.update_agent_account_slot(
@@ -3997,7 +4035,7 @@ impl AgentOrchestrator {
                         None,
                         TimelinePayload::Notice {
                             level: "info".into(),
-                            message: format!("─── Switched to {prov_name} · {slot_label} ───"),
+                            message: divider_msg,
                         },
                     )
                     .ok();
@@ -4023,7 +4061,13 @@ impl AgentOrchestrator {
 
         if let Some(blocked) = mgr.take_blocked_prompt(agent_id).await {
             let aid_h = agent_id.to_string();
-            let handoff_context = if clear_persistence_ref {
+            // Antigravity & ClaudeCode automatically arm `fallback_handoff_context` when booting
+            // with `resume_session_id = None` and `latest_seq > 0`; skip duplicate inline prepend.
+            let handoff_context = if clear_persistence_ref
+                && !matches!(
+                    summary.provider,
+                    ProviderKind::Antigravity | ProviderKind::ClaudeCode
+                ) {
                 self.try_store(move |s| {
                     anyhow::Ok(Self::build_handoff_context_from_store(s, &aid_h))
                 })

@@ -1372,6 +1372,23 @@ export class WasmWebBackend implements OrbitTransportBackend {
         return (await this.rpc(h, cmd, {
           agent_id: agent, action: String(a.action ?? "check_if_delivered"),
         }, 15000)).state;
+      case "start_account_slot_login":
+        return (await this.rpc(h, cmd, {
+          provider: String(a.provider ?? "antigravity"),
+          slot_id: a.slotId ?? null,
+          label: a.label ?? null,
+          isolation_kind: a.isolationKind ?? null,
+          remote_mode: Boolean(a.remoteMode),
+        }, 20000)).session;
+      case "submit_account_slot_login_code":
+        return (await this.rpc(h, cmd, {
+          session_id: String(a.sessionId ?? ""),
+          code: String(a.code ?? ""),
+        }, 15000)).session;
+      case "cancel_account_slot_login":
+        return (await this.rpc(h, cmd, {
+          session_id: String(a.sessionId ?? ""),
+        }, 15000)).session;
       case "get_context_occupancy": {
         if (agent.startsWith("opt_")) {
           return {

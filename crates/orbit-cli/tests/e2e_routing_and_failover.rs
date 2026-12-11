@@ -284,10 +284,11 @@ async fn e2e_three_account_slots_monotonic_switch_preserves_siblings_and_reconci
         WireMessage::RpcError { .. }
     ));
 
-    // Personal OAuth Antigravity rejected honestly; GCP ADC allowed.
+    // Personal OAuth Antigravity (`EnvDir`) is now natively supported alongside GCP ADC.
     assert!(matches!(
-        create_slot(ProviderKind::Antigravity, "Personal".into(), None).await,
-        WireMessage::RpcError { .. }
+        create_slot(ProviderKind::Antigravity, "Personal 2".into(), None).await,
+        WireMessage::AccountSlotCreated { ref slot, .. }
+            if slot.isolation_kind == AccountIsolationKind::EnvDir
     ));
     assert!(matches!(
         create_slot(
@@ -454,4 +455,143 @@ async fn e2e_three_account_slots_monotonic_switch_preserves_siblings_and_reconci
     };
     assert_eq!(state.status, ConversationFailoverStatus::Idle);
     assert_eq!(state.pending_msg_id, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_assistant_quota_banner_zero_spares_triggers_failover_and_default_reload() {
+    ensure_mock_codex_installed();
+    let home = new_temp_dir("oe_default_reload_home");
+    let repo = new_temp_dir("oe_default_reload_repo");
+    init_git_repo_with_files(&repo, "main", &[("main.rs", "fn main() {}\n")], "init");
+
+    let (addr, runtime) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon");
+    let client = connect_direct_daemon(addr, &runtime).await;
+
+    // Create a default-slot conversation with ZERO configured extra slots.
+    let cwd_str = repo.to_string_lossy().to_string();
+    let req = default_create_agent_request(&cwd_str, ProviderKind::Codex, "hello default slot");
+    let agent = create_agent_rpc_result(&client, req, Duration::from_secs(20))
+        .await
+        .expect("create default-slot agent");
+
+    let settled_idle = wait_until_sync(Duration::from_secs(20), || {
+        runtime
+            .store
+            .get_agent(&agent.agent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|a| matches!(a.status, AgentStatus::Idle))
+    })
+    .await;
+    assert!(settled_idle, "default-slot agent must settle Idle");
+
+    // Emit an AGY-style finalized AssistantMessage quota banner followed by AgentStatus::Idle.
+    runtime
+        .orchestrator
+        .send_prompt_with_options(
+            &agent.agent_id,
+            "[MOCK:ASSISTANT_QUOTA_BANNER] ECHO=RELOADED_OK continue task".into(),
+            None,
+            Vec::new(),
+            orbit_protocol::ActiveTurnBehavior::Queue,
+            Some("msg_banner_1".into()),
+        )
+        .await
+        .expect("send banner prompt");
+
+    // Even with 0 extra slots and Idle status, daemon must surface AllExhausted with resets_at
+    // and preserve blocked_prompt so 1-click switch/reload can immediately replay it.
+    let mut observed_state = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline {
+        let ag = runtime.store.get_agent(&agent.agent_id).ok().flatten();
+        let st = runtime
+            .account_slots
+            .get_failover_state(&agent.agent_id)
+            .await;
+        if ag.is_some_and(|a| matches!(a.status, AgentStatus::Idle))
+            && st
+                .as_ref()
+                .is_some_and(|s| s.status == ConversationFailoverStatus::AllExhausted)
+        {
+            observed_state = st;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let state = observed_state.expect("expected AllExhausted failover state on assistant banner");
+    assert!(
+        state.earliest_reset_at.is_some(),
+        "human duration 'Resets in 41h5m50s.' must populate earliest_reset_at"
+    );
+    assert_eq!(
+        state.pending_msg_id.as_deref(),
+        Some("msg_banner_1"),
+        "Idle after quota banner must NOT wipe pending_msg_id / blocked_prompt"
+    );
+
+    // 1-click default credential reload (`"default" -> "default"`) must restart the shim in-place,
+    // bump account_generation, emit reload notice, and replay the blocked prompt cleanly.
+    let req_reload = Uuid::new_v4();
+    let reload_resp = client
+        .request(
+            WireMessage::SwitchConversationAccount {
+                request_id: req_reload,
+                agent_id: agent.agent_id.clone(),
+                target_slot_id: Some(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID.to_string()),
+                resume_partial_turn: false,
+            },
+            Duration::from_secs(25),
+            |w| {
+                matches!(
+                    w,
+                    WireMessage::ConversationAccountSwitched { request_id, .. }
+                        | WireMessage::RpcError { request_id: Some(request_id), .. }
+                        if *request_id == req_reload
+                )
+            },
+        )
+        .await
+        .expect("switch default credential reload rpc");
+    let WireMessage::ConversationAccountSwitched {
+        to_slot_id,
+        generation,
+        transfer_tier,
+        ..
+    } = reload_resp
+    else {
+        panic!("expected ConversationAccountSwitched, got {reload_resp:?}");
+    };
+    assert_eq!(to_slot_id, orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
+    assert_eq!(generation, 1);
+    assert_eq!(transfer_tier, "tier2_credential_reload");
+
+    // Wait for restarted shim to complete the replayed prompt and settle Idle.
+    let replayed_ok = wait_until_sync(Duration::from_secs(20), || {
+        let Some(ag) = runtime.store.get_agent(&agent.agent_id).ok().flatten() else {
+            return false;
+        };
+        if !matches!(ag.status, AgentStatus::Idle) {
+            return false;
+        }
+        let Ok((events, _)) = runtime.store.fetch_timeline_since(&agent.agent_id, 0, 200) else {
+            return false;
+        };
+        let has_reload_notice = events.iter().any(|e| match &e.payload {
+            TimelinePayload::Notice { message, .. } => message.contains("Reloaded"),
+            _ => false,
+        });
+        let has_post_reload_reply = events.iter().any(|e| match &e.payload {
+            TimelinePayload::AssistantMessage { text, .. } => text.contains("REPLY=RELOADED_OK"),
+            _ => false,
+        });
+        has_reload_notice && has_post_reload_reply
+    })
+    .await;
+    assert!(
+        replayed_ok,
+        "restarted default shim must emit Reloaded notice and finish replayed turn"
+    );
 }

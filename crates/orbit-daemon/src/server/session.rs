@@ -1194,6 +1194,12 @@ async fn run_client_session_loop(
                                 state: Box::new(state),
                             })
                     }
+                    DaemonBroadcast::AccountLoginSessionUpdated(session) => {
+                        (!is_mesh).then_some(WireMessage::AccountLoginSessionUpdated {
+                            request_id: None,
+                            session: Box::new(session),
+                        })
+                    }
                 };
                 if let Some(msg) = maybe_msg
                     && out_tx

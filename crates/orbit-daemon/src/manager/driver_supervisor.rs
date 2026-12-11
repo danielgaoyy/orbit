@@ -859,12 +859,20 @@ impl AgentOrchestrator {
                 format!("ws://127.0.0.1:{daemon_port}/ws"),
             );
         }
+        let mut started_account_principal_hash: Option<String> = None;
         if let Some(mgr) = self.account_slots().await {
             let effective_slot = summary
                 .account_slot_id()
                 .map(ToOwned::to_owned)
                 .or(mgr.default_slot_for(summary.provider).await);
-            if let Some(ref sid) = effective_slot {
+            let is_default_slot = effective_slot
+                .as_deref()
+                .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
+            if is_default_slot {
+                if let Some((_, hash)) = mgr.detected_default_identity(summary.provider).await {
+                    started_account_principal_hash = hash;
+                }
+            } else if let Some(ref sid) = effective_slot {
                 let slot_env = mgr.slot_env_for(summary.provider, sid).await;
                 extra_env.extend(slot_env);
             }
@@ -1110,6 +1118,7 @@ impl AgentOrchestrator {
                     st.live_shim_instance = Some((expected_gen, actual_shim_instance_id));
                 }
                 st.driver_readiness = ready_rx.map(|rx| (expected_gen, rx));
+                st.started_account_principal_hash = started_account_principal_hash;
             });
             live_guard.insert(
                 summary.agent_id.clone(),

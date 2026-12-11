@@ -16,12 +16,14 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
     AccountFailoverMode, AccountFailoverPolicy, AccountIsolationKind, AccountSlotAuthState,
-    ConversationFailoverState, ConversationFailoverStatus, FailoverCandidateSummary,
-    FailoverReconcileAction, MAX_ACCOUNT_SLOTS_PER_PROVIDER, ProviderAccountSlot, ProviderKind,
-    ProviderMultiAccountCapability, ProviderQuotaSnapshot, QuotaSignal, QuotaSignalKind,
+    ConversationFailoverState, ConversationFailoverStatus, DEFAULT_ACCOUNT_SLOT_ID,
+    FailoverCandidateSummary, FailoverReconcileAction, MAX_ACCOUNT_SLOTS_PER_PROVIDER,
+    ProviderAccountSlot, ProviderKind, ProviderMultiAccountCapability, ProviderQuotaSnapshot,
+    QuotaSignal, QuotaSignalKind,
 };
 use orbit_providers::{detect_pi_wrapper_override, find_provider_executable};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -29,6 +31,94 @@ use crate::task_router::RoutingSlotAvailability;
 
 pub const ACCOUNTS_CONFIG_FILE: &str = "accounts.json";
 const ACCOUNT_SLOTS_DIR: &str = "account_slots";
+const DETECTED_DEFAULTS_TTL_SECS: u64 = 60;
+
+/// Compute a stable, non-reversible SHA-256 fingerprint for an account email / principal ID.
+pub fn principal_hash_for_identity(raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(7 + 32);
+    hex.push_str("sha256:");
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Prepare an isolated Antigravity Personal Google OAuth slot directory.
+///
+/// Creates `<slot_dir>/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable` so `agy`
+/// (`agy login`, `agy usage`, and `agy acp --gemini-dir <slot_dir>/.gemini`) uses isolated file
+/// token storage (`antigravity-oauth-token`) without touching OS Keyring, while symlinking
+/// non-auth user customizations (`config`, `settings.json`, `skills`, `builtin`, `mcp`, `bin`)
+/// from the host's `~/.gemini` directory.
+pub fn prepare_antigravity_oauth_slot_dir(slot_dir: &Path) -> std::io::Result<()> {
+    ensure_private_dir(slot_dir)?;
+    let gemini_dir = slot_dir.join(".gemini");
+    let app_dir = gemini_dir.join("antigravity-cli");
+    let cache_dir = app_dir.join("cache");
+    ensure_private_dir(&gemini_dir)?;
+    ensure_private_dir(&app_dir)?;
+    ensure_private_dir(&cache_dir)?;
+
+    let marker = cache_dir.join("antigravity-keyring-unavailable");
+    if !marker.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&marker)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&marker, b"")?;
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(real_home) = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+    {
+        let src_gemini = real_home.join(".gemini");
+        if src_gemini != gemini_dir {
+            let links: &[(&str, &str)] = &[
+                ("config", "config"),
+                (
+                    "antigravity-cli/settings.json",
+                    "antigravity-cli/settings.json",
+                ),
+                ("antigravity-cli/skills", "antigravity-cli/skills"),
+                ("antigravity-cli/builtin", "antigravity-cli/builtin"),
+                ("antigravity-cli/mcp", "antigravity-cli/mcp"),
+                ("antigravity-cli/bin", "antigravity-cli/bin"),
+            ];
+            for (src_rel, dst_rel) in links {
+                let src = src_gemini.join(src_rel);
+                let dst = gemini_dir.join(dst_rel);
+                if src.exists() && !dst.exists() && dst.symlink_metadata().is_err() {
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct DetectedDefaultAccount {
+    email: Option<String>,
+    principal_hash: Option<String>,
+    auth_state: AccountSlotAuthState,
+    cooldown_until: Option<DateTime<Utc>>,
+    detected_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedAccountsFile {
@@ -69,6 +159,8 @@ pub enum FailoverDirective {
 pub struct AccountSlotsManager {
     home_dir: PathBuf,
     store_data: Arc<RwLock<PersistedAccountsFile>>,
+    detected_defaults: Arc<RwLock<HashMap<ProviderKind, DetectedDefaultAccount>>>,
+    last_default_scan_at: Arc<RwLock<Option<Instant>>>,
     failover_states: Arc<RwLock<HashMap<String, ConversationFailoverState>>>,
     blocked_prompts: Arc<RwLock<HashMap<String, BlockedPromptRecord>>>,
     in_flight_keys: Arc<RwLock<HashSet<String>>>,
@@ -82,6 +174,8 @@ impl AccountSlotsManager {
         Arc::new(Self {
             home_dir: home_dir.to_path_buf(),
             store_data: Arc::new(RwLock::new(loaded)),
+            detected_defaults: Arc::new(RwLock::new(HashMap::new())),
+            last_default_scan_at: Arc::new(RwLock::new(None)),
             failover_states: Arc::new(RwLock::new(HashMap::new())),
             blocked_prompts: Arc::new(RwLock::new(HashMap::new())),
             in_flight_keys: Arc::new(RwLock::new(HashSet::new())),
@@ -152,22 +246,16 @@ impl AccountSlotsManager {
             },
             ProviderMultiAccountCapability {
                 provider: ProviderKind::Antigravity,
-                supported: false,
-                max_slots: 1,
-                isolation_kind: AccountIsolationKind::SingleHostUnsupported,
+                supported: true,
+                max_slots: MAX_ACCOUNT_SLOTS_PER_PROVIDER as u8,
+                isolation_kind: AccountIsolationKind::EnvDir,
                 supported_isolation_kinds: vec![
+                    AccountIsolationKind::EnvDir,
                     AccountIsolationKind::GcpAdc,
                     AccountIsolationKind::ApiKey,
                 ],
-                reason: Some(
-                    "Personal OAuth Antigravity binds OS Keyring and `agy usage` rejects ACP directory flags; personal OAuth is limited to 1 slot per host, while GCP ADC and GEMINI_API_KEY slots support up to 3 isolated accounts."
-                        .to_string(),
-                ),
-                alternatives: vec![
-                    "GCP Application Default Credentials (AGY_ADC_AUTH)".to_string(),
-                    "GEMINI_API_KEY isolated slots".to_string(),
-                    "Multi-Host Fleet (one Antigravity account per Orbit host)".to_string(),
-                ],
+                reason: None,
+                alternatives: Vec::new(),
             },
             ProviderMultiAccountCapability {
                 provider: ProviderKind::Pi,
@@ -203,6 +291,365 @@ impl AccountSlotsManager {
 
     pub async fn list_slots(&self) -> Vec<ProviderAccountSlot> {
         self.store_data.read().await.slots.clone()
+    }
+
+    /// Return all effective accounts for UI, failover, and routing: auto-detected host default CLI
+    /// logins (`slot_id = "default"`, `is_system_default = true`) combined with all Orbit-managed
+    /// isolated slots (`slot_1`, `slot_2`, ...).
+    pub async fn list_effective_slots(&self) -> Vec<ProviderAccountSlot> {
+        let persisted = self.store_data.read().await.slots.clone();
+        let detected = self.detected_defaults.read().await.clone();
+        let mut out = Vec::with_capacity(persisted.len() + detected.len());
+
+        let provider_order = [
+            ProviderKind::Antigravity,
+            ProviderKind::Codex,
+            ProviderKind::ClaudeCode,
+            ProviderKind::Pi,
+        ];
+        for provider in provider_order {
+            if let Some(det) = detected.get(&provider) {
+                let persisted_has_default = persisted
+                    .iter()
+                    .any(|s| s.provider == provider && s.is_default);
+                let label = det
+                    .email
+                    .clone()
+                    .unwrap_or_else(|| format!("{} (Default)", provider.display_name()));
+                out.push(ProviderAccountSlot {
+                    slot_id: DEFAULT_ACCOUNT_SLOT_ID.to_string(),
+                    provider,
+                    label,
+                    isolation_kind: AccountIsolationKind::EnvDir,
+                    account_email: det.email.clone(),
+                    is_system_default: true,
+                    principal_hash: det.principal_hash.clone(),
+                    is_default: !persisted_has_default,
+                    auth_state: det.auth_state,
+                    cooldown_until: det.cooldown_until,
+                    created_at: det.detected_at,
+                    last_used_at: None,
+                });
+            }
+            for s in persisted.iter().filter(|s| s.provider == provider) {
+                out.push(s.clone());
+            }
+        }
+        for s in persisted
+            .into_iter()
+            .filter(|s| !provider_order.contains(&s.provider))
+        {
+            out.push(s);
+        }
+        out
+    }
+
+    /// Return cached `(email, principal_hash)` for the host's default CLI login of `provider`.
+    pub async fn detected_default_identity(
+        &self,
+        provider: ProviderKind,
+    ) -> Option<(Option<String>, Option<String>)> {
+        self.detected_defaults
+            .read()
+            .await
+            .get(&provider)
+            .map(|d| (d.email.clone(), d.principal_hash.clone()))
+    }
+
+    /// Force-refresh default CLI login detection for a single provider and return its latest
+    /// `(email, principal_hash)` if signed in. Used on quota exhaustion to detect external
+    /// `agy login` / `codex login` / `claude auth login` account changes immediately.
+    pub async fn refresh_default_identity_for(
+        &self,
+        provider: ProviderKind,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let probed = probe_default_account_for(provider).await;
+        let mut map = self.detected_defaults.write().await;
+        match probed {
+            Some((email, principal_key)) => {
+                let p_hash = principal_key
+                    .as_deref()
+                    .or(email.as_deref())
+                    .map(principal_hash_for_identity);
+                let prev = map.get(&provider);
+                let changed = prev.is_some_and(|p| p.principal_hash != p_hash);
+                let prev_detected_at = prev.map_or_else(Utc::now, |p| p.detected_at);
+                let (auth_state, cooldown_until) = if changed {
+                    (AccountSlotAuthState::Ready, None)
+                } else if let Some(p) = prev {
+                    (p.auth_state, p.cooldown_until)
+                } else {
+                    (AccountSlotAuthState::Ready, None)
+                };
+                map.insert(
+                    provider,
+                    DetectedDefaultAccount {
+                        email: email.clone(),
+                        principal_hash: p_hash.clone(),
+                        auth_state,
+                        cooldown_until,
+                        detected_at: prev_detected_at,
+                    },
+                );
+                Some((email, p_hash))
+            }
+            None => {
+                map.remove(&provider);
+                None
+            }
+        }
+    }
+
+    /// Scan host default CLI logins (Antigravity, Codex, Claude Code) and backfill any persisted
+    /// isolated slots whose credentials exist on disk. Cached with a 60s TTL unless `force = true`.
+    pub async fn refresh_detected_accounts(&self, force: bool) {
+        {
+            let last = self.last_default_scan_at.read().await;
+            if !force
+                && last.is_some_and(|t| {
+                    Instant::now().saturating_duration_since(t).as_secs()
+                        < DETECTED_DEFAULTS_TTL_SECS
+                })
+            {
+                return;
+            }
+        }
+        *self.last_default_scan_at.write().await = Some(Instant::now());
+
+        let (agy_res, codex_res, claude_res) = tokio::join!(
+            probe_default_account_for(ProviderKind::Antigravity),
+            probe_default_account_for(ProviderKind::Codex),
+            probe_default_account_for(ProviderKind::ClaudeCode),
+        );
+
+        let quotas = self.last_known_quotas.read().await.clone();
+        let now = Utc::now();
+        {
+            let mut map = self.detected_defaults.write().await;
+            for (provider, res) in [
+                (ProviderKind::Antigravity, agy_res),
+                (ProviderKind::Codex, codex_res),
+                (ProviderKind::ClaudeCode, claude_res),
+            ] {
+                match res {
+                    Some((mut email, principal_key)) => {
+                        if email.is_none() {
+                            email = quotas
+                                .iter()
+                                .find(|q| q.provider == provider && q.account_slot_id.is_none())
+                                .and_then(|q| q.account_label.clone());
+                        }
+                        let p_hash = principal_key
+                            .as_deref()
+                            .or(email.as_deref())
+                            .map(principal_hash_for_identity);
+                        let prev = map.get(&provider);
+                        let prev_detected_at = prev.map_or(now, |p| p.detected_at);
+                        let identity_changed = prev.is_some_and(|p| {
+                            p.principal_hash.is_some() && p.principal_hash != p_hash
+                        });
+                        let quota_snap = quotas
+                            .iter()
+                            .find(|q| q.provider == provider && q.account_slot_id.is_none());
+                        let rem = quota_snap.and_then(min_remaining_percent);
+                        let (auth_state, cooldown_until) = if identity_changed {
+                            (AccountSlotAuthState::Ready, None)
+                        } else if rem.is_some_and(|r| r <= 0.01) {
+                            let reset = quota_snap
+                                .and_then(|q| q.windows.iter().filter_map(|w| w.resets_at).min());
+                            (AccountSlotAuthState::Exhausted, reset)
+                        } else if let Some(p) = prev
+                            && p.auth_state == AccountSlotAuthState::Exhausted
+                            && p.cooldown_until.is_some_and(|u| u > now)
+                        {
+                            (p.auth_state, p.cooldown_until)
+                        } else {
+                            (AccountSlotAuthState::Ready, None)
+                        };
+                        map.insert(
+                            provider,
+                            DetectedDefaultAccount {
+                                email,
+                                principal_hash: p_hash,
+                                auth_state,
+                                cooldown_until,
+                                detected_at: prev_detected_at,
+                            },
+                        );
+                    }
+                    None => {
+                        map.remove(&provider);
+                    }
+                }
+            }
+        }
+
+        // Backfill persisted isolated slots that have credentials on disk without identity metadata.
+        let persisted = self.list_slots().await;
+        for slot in persisted {
+            if slot.account_email.is_some()
+                && slot.auth_state != AccountSlotAuthState::Unauthenticated
+            {
+                continue;
+            }
+            let dir = self.slot_dir(slot.provider, &slot.slot_id);
+            match (slot.provider, slot.isolation_kind) {
+                (ProviderKind::Antigravity, AccountIsolationKind::EnvDir) => {
+                    if let Some(exe) = find_provider_executable(ProviderKind::Antigravity) {
+                        let st =
+                            orbit_providers::probe_antigravity_login_status(&exe, Some(&dir)).await;
+                        if st.logged_in {
+                            let hash = st.email.as_deref().map(principal_hash_for_identity);
+                            self.update_slot_identity(
+                                slot.provider,
+                                &slot.slot_id,
+                                st.email,
+                                hash,
+                                AccountSlotAuthState::Ready,
+                                false,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                (ProviderKind::Codex, _) => {
+                    let id = orbit_providers::detect_codex_account_identity(&dir);
+                    if id.logged_in {
+                        let hash = id
+                            .email
+                            .as_deref()
+                            .or(id.account_id.as_deref())
+                            .map(principal_hash_for_identity);
+                        self.update_slot_identity(
+                            slot.provider,
+                            &slot.slot_id,
+                            id.email,
+                            hash,
+                            AccountSlotAuthState::Ready,
+                            false,
+                        )
+                        .await;
+                    }
+                }
+                (ProviderKind::ClaudeCode, _) => {
+                    let exe = find_provider_executable(ProviderKind::ClaudeCode);
+                    let id =
+                        orbit_providers::detect_claude_account_identity(exe.as_deref(), Some(&dir))
+                            .await;
+                    if id.logged_in {
+                        let email_or_sub = id.email.or(id.subscription_label);
+                        let hash = email_or_sub.as_deref().map(principal_hash_for_identity);
+                        self.update_slot_identity(
+                            slot.provider,
+                            &slot.slot_id,
+                            email_or_sub,
+                            hash,
+                            AccountSlotAuthState::Ready,
+                            false,
+                        )
+                        .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Check whether `principal_hash` already belongs to another slot (including `"default"`)
+    /// for the same `provider`.
+    pub async fn find_duplicate_slot_by_principal(
+        &self,
+        provider: ProviderKind,
+        principal_hash: &str,
+        exclude_slot_id: Option<&str>,
+    ) -> Option<String> {
+        let effective = self.list_effective_slots().await;
+        effective
+            .into_iter()
+            .find(|s| {
+                s.provider == provider
+                    && exclude_slot_id.is_none_or(|ex| ex != s.slot_id)
+                    && s.principal_hash.as_deref() == Some(principal_hash)
+            })
+            .map(|s| s.slot_id)
+    }
+
+    /// Update a persisted slot's verified identity after sign-in or credential detection.
+    pub async fn update_slot_identity(
+        &self,
+        provider: ProviderKind,
+        slot_id: &str,
+        account_email: Option<String>,
+        principal_hash: Option<String>,
+        auth_state: AccountSlotAuthState,
+        replace_auto_label: bool,
+    ) {
+        let mut data = self.store_data.write().await;
+        if let Some(slot) = data
+            .slots
+            .iter_mut()
+            .find(|s| s.provider == provider && s.slot_id == slot_id)
+        {
+            if let Some(ref email) = account_email {
+                if replace_auto_label
+                    || slot
+                        .label
+                        .starts_with(&format!("{} #", provider.display_name()))
+                {
+                    slot.label = email.clone();
+                }
+                slot.account_email = Some(email.clone());
+            }
+            if principal_hash.is_some() {
+                slot.principal_hash = principal_hash;
+            }
+            slot.auth_state = auth_state;
+            if auth_state == AccountSlotAuthState::Ready {
+                slot.cooldown_until = None;
+            }
+            let _ = save_accounts_file_atomic(&self.home_dir, &data);
+        }
+    }
+
+    /// Probe quota immediately for one specific slot (e.g. right after guided login finishes) and
+    /// merge it into `last_known_quotas`.
+    pub async fn probe_single_slot_quota(
+        &self,
+        provider: ProviderKind,
+        slot_id: &str,
+    ) -> Option<ProviderQuotaSnapshot> {
+        let is_default = slot_id == DEFAULT_ACCOUNT_SLOT_ID;
+        let dir = self.slot_dir(provider, slot_id);
+        let snap = match provider {
+            ProviderKind::Antigravity => {
+                let exe = find_provider_executable(ProviderKind::Antigravity)?;
+                if is_default {
+                    orbit_providers::antigravity::probe_antigravity_quota(&exe).await
+                } else {
+                    orbit_providers::probe_antigravity_quota_in_dir(&exe, &dir, slot_id).await
+                }
+            }
+            ProviderKind::Codex => {
+                if is_default {
+                    orbit_providers::codex::probe_codex_quota().await
+                } else {
+                    orbit_providers::probe_codex_quota_in_dir(&dir, Some(slot_id)).await
+                }
+            }
+            ProviderKind::ClaudeCode => {
+                if is_default {
+                    orbit_providers::claude::probe_claude_quota().await
+                } else {
+                    orbit_providers::probe_claude_quota_in_dir(&dir, Some(slot_id)).await
+                }
+            }
+            _ => return None,
+        };
+        let mut quotas = self.last_known_quotas.write().await;
+        let target_key = (!is_default).then_some(slot_id);
+        quotas.retain(|q| !(q.provider == provider && q.account_slot_id.as_deref() == target_key));
+        quotas.push(snap.clone());
+        Some(snap)
     }
 
     pub async fn get_policy(&self) -> AccountFailoverPolicy {
@@ -265,15 +712,21 @@ impl AccountSlotsManager {
         if provider == ProviderKind::Pi {
             ensure_private_dir(&slot_path.join("agent"))?;
             ensure_private_dir(&slot_path.join("sessions"))?;
+        } else if provider == ProviderKind::Antigravity && isolation == AccountIsolationKind::EnvDir
+        {
+            prepare_antigravity_oauth_slot_dir(&slot_path)?;
         }
 
-        let is_default = current_count == 0;
+        let has_detected_default = self.detected_defaults.read().await.contains_key(&provider);
+        let is_default = current_count == 0 && !has_detected_default;
         let now = Utc::now();
         let slot = ProviderAccountSlot {
             slot_id,
             provider,
             label: clean_label,
             isolation_kind: isolation,
+            account_email: None,
+            is_system_default: false,
             principal_hash: None,
             is_default,
             auth_state: AccountSlotAuthState::Unauthenticated,
@@ -287,15 +740,20 @@ impl AccountSlotsManager {
         let (login_cmd, login_hint) = match (provider, isolation) {
             (ProviderKind::Codex, _) => (
                 Some("codex login".to_string()),
-                "Sign in inside the managed Codex slot terminal (credentials stay isolated per slot).".to_string(),
+                "Sign in with ChatGPT for this isolated Codex account slot.".to_string(),
             ),
             (ProviderKind::ClaudeCode, _) => (
-                Some("claude /login".to_string()),
-                "Complete Claude login inside the managed slot terminal.".to_string(),
+                Some("claude auth login".to_string()),
+                "Sign in with Claude for this isolated Claude Code account slot.".to_string(),
+            ),
+            (ProviderKind::Antigravity, AccountIsolationKind::EnvDir) => (
+                Some("agy login".to_string()),
+                "Sign in with Google for this isolated Antigravity account slot.".to_string(),
             ),
             (ProviderKind::Antigravity, AccountIsolationKind::GcpAdc) => (
                 Some("gcloud auth application-default login".to_string()),
-                "Authenticate GCP ADC credentials inside the isolated Antigravity ADC slot.".to_string(),
+                "Authenticate GCP ADC credentials inside the isolated Antigravity ADC slot."
+                    .to_string(),
             ),
             (ProviderKind::Antigravity, AccountIsolationKind::ApiKey) => (
                 None,
@@ -312,6 +770,12 @@ impl AccountSlotsManager {
     }
 
     pub async fn delete_slot(&self, provider: ProviderKind, slot_id: &str) -> anyhow::Result<()> {
+        if slot_id == DEFAULT_ACCOUNT_SLOT_ID {
+            anyhow::bail!(
+                "cannot remove the host's default {} CLI login slot",
+                provider.display_name()
+            );
+        }
         let mut data = self.store_data.write().await;
         let before = data.slots.len();
         let removed_was_default = data
@@ -324,7 +788,9 @@ impl AccountSlotsManager {
         if data.slots.len() == before {
             anyhow::bail!("account slot `{slot_id}` for {} not found", provider.slug());
         }
+        let has_detected_default = self.detected_defaults.read().await.contains_key(&provider);
         if removed_was_default
+            && !has_detected_default
             && let Some(first_remaining) = data.slots.iter_mut().find(|s| s.provider == provider)
         {
             first_remaining.is_default = true;
@@ -340,6 +806,16 @@ impl AccountSlotsManager {
         provider: ProviderKind,
         slot_id: &str,
     ) -> anyhow::Result<()> {
+        if slot_id == DEFAULT_ACCOUNT_SLOT_ID {
+            let mut data = self.store_data.write().await;
+            for s in &mut data.slots {
+                if s.provider == provider {
+                    s.is_default = false;
+                }
+            }
+            save_accounts_file_atomic(&self.home_dir, &data)?;
+            return Ok(());
+        }
         let mut data = self.store_data.write().await;
         let found = data
             .slots
@@ -359,10 +835,19 @@ impl AccountSlotsManager {
 
     pub async fn default_slot_for(&self, provider: ProviderKind) -> Option<String> {
         let data = self.store_data.read().await;
-        data.slots
+        if let Some(explicit) = data
+            .slots
             .iter()
             .find(|s| s.provider == provider && s.is_default)
-            .or_else(|| data.slots.iter().find(|s| s.provider == provider))
+        {
+            return Some(explicit.slot_id.clone());
+        }
+        if self.detected_defaults.read().await.contains_key(&provider) {
+            return Some(DEFAULT_ACCOUNT_SLOT_ID.to_string());
+        }
+        data.slots
+            .iter()
+            .find(|s| s.provider == provider)
             .map(|s| s.slot_id.clone())
     }
 
@@ -371,6 +856,36 @@ impl AccountSlotsManager {
         provider: ProviderKind,
         slot_id: &str,
     ) -> Option<ProviderAccountSlot> {
+        if slot_id == DEFAULT_ACCOUNT_SLOT_ID {
+            let det = self.detected_defaults.read().await.get(&provider).cloned();
+            let persisted_has_default = self
+                .store_data
+                .read()
+                .await
+                .slots
+                .iter()
+                .any(|s| s.provider == provider && s.is_default);
+            let label = det
+                .as_ref()
+                .and_then(|d| d.email.clone())
+                .unwrap_or_else(|| format!("{} (Default)", provider.display_name()));
+            return Some(ProviderAccountSlot {
+                slot_id: DEFAULT_ACCOUNT_SLOT_ID.to_string(),
+                provider,
+                label,
+                isolation_kind: AccountIsolationKind::EnvDir,
+                account_email: det.as_ref().and_then(|d| d.email.clone()),
+                is_system_default: true,
+                principal_hash: det.as_ref().and_then(|d| d.principal_hash.clone()),
+                is_default: !persisted_has_default,
+                auth_state: det
+                    .as_ref()
+                    .map_or(AccountSlotAuthState::Ready, |d| d.auth_state),
+                cooldown_until: det.as_ref().and_then(|d| d.cooldown_until),
+                created_at: det.as_ref().map_or_else(Utc::now, |d| d.detected_at),
+                last_used_at: None,
+            });
+        }
         self.store_data
             .read()
             .await
@@ -387,6 +902,14 @@ impl AccountSlotsManager {
         state: AccountSlotAuthState,
         cooldown_until: Option<DateTime<Utc>>,
     ) {
+        if slot_id == DEFAULT_ACCOUNT_SLOT_ID {
+            let mut map = self.detected_defaults.write().await;
+            if let Some(det) = map.get_mut(&provider) {
+                det.auth_state = state;
+                det.cooldown_until = cooldown_until;
+            }
+            return;
+        }
         let mut data = self.store_data.write().await;
         if let Some(slot) = data
             .slots
@@ -406,6 +929,9 @@ impl AccountSlotsManager {
         provider: ProviderKind,
         slot_id: &str,
     ) -> HashMap<String, String> {
+        if slot_id == DEFAULT_ACCOUNT_SLOT_ID {
+            return HashMap::new();
+        }
         let Some(slot) = self.get_slot(provider, slot_id).await else {
             return HashMap::new();
         };
@@ -429,6 +955,19 @@ impl AccountSlotsManager {
                 env.insert(
                     "ORBIT_PI_SESSION_DIR".to_string(),
                     dir.join("sessions").to_string_lossy().to_string(),
+                );
+            }
+            (ProviderKind::Antigravity, AccountIsolationKind::EnvDir) => {
+                let _ = prepare_antigravity_oauth_slot_dir(&dir);
+                let gemini_dir = dir.join(".gemini");
+                let app_data_dir = gemini_dir.join("antigravity-cli");
+                env.insert(
+                    "ORBIT_AGY_GEMINI_DIR".to_string(),
+                    gemini_dir.to_string_lossy().to_string(),
+                );
+                env.insert(
+                    "ANTIGRAVITY_EXECUTABLE_DATA_DIR".to_string(),
+                    app_data_dir.to_string_lossy().to_string(),
                 );
             }
             (ProviderKind::Antigravity, AccountIsolationKind::GcpAdc) => {
@@ -458,19 +997,17 @@ impl AccountSlotsManager {
         env
     }
 
-    /// Project current slots + latest quota snapshots into `TaskRouter` availability rows.
+    /// Project current effective slots (detected default + isolated slots) + latest quota
+    /// snapshots into `TaskRouter` availability rows.
     pub async fn routing_slot_availability(
         &self,
         quotas: &[ProviderQuotaSnapshot],
     ) -> Vec<RoutingSlotAvailability> {
         let now = Utc::now();
-        let data = self.store_data.read().await;
-        let mut out = Vec::with_capacity(data.slots.len());
-        for slot in &data.slots {
-            let snap = quotas.iter().find(|q| {
-                q.provider == slot.provider
-                    && q.account_slot_id.as_deref() == Some(slot.slot_id.as_str())
-            });
+        let effective = self.list_effective_slots().await;
+        let mut out = Vec::with_capacity(effective.len());
+        for slot in &effective {
+            let snap = find_quota_for_slot(quotas, slot.provider, &slot.slot_id);
             let remaining = snap.and_then(min_remaining_percent);
             let in_cooldown = slot.cooldown_until.is_some_and(|until| until > now);
             let exhausted = remaining.is_some_and(|r| r <= 0.01)
@@ -520,24 +1057,36 @@ impl AccountSlotsManager {
     ) -> Vec<ProviderQuotaSnapshot> {
         let probe_spares = self.should_probe_spares(force_spares).await;
         let slots = self.list_slots().await;
+        let agy_exe = find_provider_executable(ProviderKind::Antigravity);
         let mut out = Vec::new();
         for slot in slots {
             if !slot.is_default && !probe_spares {
                 continue;
             }
             let dir = self.slot_dir(slot.provider, &slot.slot_id);
-            let snap = match slot.provider {
-                ProviderKind::Codex => {
+            let snap = match (slot.provider, slot.isolation_kind) {
+                (ProviderKind::Codex, _) => {
                     orbit_providers::probe_codex_quota_in_dir(&dir, Some(&slot.slot_id)).await
                 }
-                ProviderKind::ClaudeCode => {
+                (ProviderKind::ClaudeCode, _) => {
                     orbit_providers::probe_claude_quota_in_dir(&dir, Some(&slot.slot_id)).await
+                }
+                (ProviderKind::Antigravity, AccountIsolationKind::EnvDir) => {
+                    let Some(ref exe) = agy_exe else {
+                        continue;
+                    };
+                    orbit_providers::probe_antigravity_quota_in_dir(exe, &dir, &slot.slot_id).await
                 }
                 _ => continue,
             };
             let rem = min_remaining_percent(&snap);
             if let Some(err) = snap.error.as_deref() {
-                if err.contains("401") || err.contains("not found") || err.contains("missing") {
+                if err.contains("401")
+                    || err.contains("not found")
+                    || err.contains("missing")
+                    || err.contains("not signed in")
+                    || err.contains("Please sign in")
+                {
                     self.mark_slot_auth_state(
                         slot.provider,
                         &slot.slot_id,
@@ -596,8 +1145,48 @@ impl AccountSlotsManager {
         msg_id: Option<&str>,
         quotas: &[ProviderQuotaSnapshot],
     ) -> (FailoverDirective, ConversationFailoverState) {
+        self.on_quota_signal_with_relogin(
+            agent_id,
+            provider,
+            current_slot_id,
+            signal,
+            had_partial_output_or_mutating_tool,
+            msg_id,
+            quotas,
+            None,
+        )
+        .await
+    }
+
+    /// Extended coordinator that also surfaces external host CLI re-logins (`external_relogin_account`)
+    /// so stale long-lived shims (e.g. `agy acp`) reload immediately with the newly signed-in account.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn on_quota_signal_with_relogin(
+        &self,
+        agent_id: &str,
+        provider: ProviderKind,
+        current_slot_id: Option<&str>,
+        signal: &QuotaSignal,
+        had_partial_output_or_mutating_tool: bool,
+        msg_id: Option<&str>,
+        quotas: &[ProviderQuotaSnapshot],
+        external_relogin_account: Option<String>,
+    ) -> (FailoverDirective, ConversationFailoverState) {
         let policy = self.get_policy().await;
         let now = Utc::now();
+        let effective_current = current_slot_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_ACCOUNT_SLOT_ID);
+
+        let effective_msg_id = match msg_id {
+            Some(id) => Some(id.to_string()),
+            None => self
+                .blocked_prompts
+                .read()
+                .await
+                .get(agent_id)
+                .map(|b| b.msg_id.clone()),
+        };
 
         let mut states = self.failover_states.write().await;
         let prev = states
@@ -606,24 +1195,26 @@ impl AccountSlotsManager {
             .unwrap_or(ConversationFailoverState {
                 agent_id: agent_id.to_string(),
                 provider,
-                current_slot_id: current_slot_id.map(ToOwned::to_owned),
+                current_slot_id: Some(effective_current.to_string()),
                 status: ConversationFailoverStatus::Idle,
                 epoch: 1,
                 generation: 0,
                 burst_retries: 0,
-                pending_msg_id: msg_id.map(ToOwned::to_owned),
+                pending_msg_id: effective_msg_id.clone(),
                 candidates: Vec::new(),
                 earliest_reset_at: signal.resets_at,
                 partial_turn_summary: None,
                 detail: None,
+                default_credential_changed: false,
+                detected_default_account: None,
                 updated_at: now,
             });
 
         let mut next = prev.clone();
-        next.current_slot_id = current_slot_id
-            .map(ToOwned::to_owned)
-            .or(prev.current_slot_id);
-        next.pending_msg_id = msg_id.map(ToOwned::to_owned).or(prev.pending_msg_id);
+        next.current_slot_id = Some(effective_current.to_string());
+        next.pending_msg_id = effective_msg_id.or(prev.pending_msg_id);
+        next.default_credential_changed = external_relogin_account.is_some();
+        next.detected_default_account = external_relogin_account.clone();
         next.updated_at = now;
 
         // S5: Transient Burst 429 vs confirmed EntitlementExhausted separation.
@@ -655,31 +1246,82 @@ impl AccountSlotsManager {
             return (FailoverDirective::EscalateProbe, next);
         }
 
-        // Mark depleted source slot in registry so neither routing nor dynamic advance picks it again.
-        if let Some(src) = current_slot_id {
+        // If the host's default CLI login changed externally (e.g. user ran `agy login` with a new
+        // Google account while this `agy acp` process still cached the old account's token), mark
+        // `"default"` ready and offer / auto-execute an in-place credential reload!
+        if let Some(ref new_account) = external_relogin_account {
             self.mark_slot_auth_state(
                 provider,
-                src,
-                AccountSlotAuthState::Exhausted,
-                signal.resets_at,
+                DEFAULT_ACCOUNT_SLOT_ID,
+                AccountSlotAuthState::Ready,
+                None,
             )
             .await;
+            let default_rem = find_quota_for_slot(quotas, provider, DEFAULT_ACCOUNT_SLOT_ID)
+                .and_then(min_remaining_percent);
+            let reload_candidate = FailoverCandidateSummary {
+                slot_id: DEFAULT_ACCOUNT_SLOT_ID.to_string(),
+                label: new_account.clone(),
+                remaining_percent: default_rem,
+                resets_at: None,
+            };
+            next.candidates = vec![reload_candidate];
+            next.earliest_reset_at = signal.resets_at;
+            next.burst_retries = 0;
+
+            if !had_partial_output_or_mutating_tool
+                && policy.mode == AccountFailoverMode::AutoAfterOptIn
+                && policy.opt_in_confirmed
+            {
+                next.status = ConversationFailoverStatus::Switching;
+                next.detail = Some(format!(
+                    "Detected new sign-in `{new_account}`; reloading session credentials"
+                ));
+                states.insert(agent_id.to_string(), next.clone());
+                return (
+                    FailoverDirective::AutoSwitch {
+                        target_slot_id: DEFAULT_ACCOUNT_SLOT_ID.to_string(),
+                    },
+                    next,
+                );
+            }
+
+            next.status = if had_partial_output_or_mutating_tool {
+                ConversationFailoverStatus::PausedPartialTurn
+            } else {
+                ConversationFailoverStatus::OfferAvailable
+            };
+            next.detail = Some(format!(
+                "Host CLI is now signed in as `{new_account}`; reload this session to use the new account"
+            ));
+            let cands = next.candidates.clone();
+            states.insert(agent_id.to_string(), next.clone());
+            return if had_partial_output_or_mutating_tool {
+                let summary = next.detail.clone().unwrap_or_default();
+                (FailoverDirective::PausedPartialTurn { summary }, next)
+            } else {
+                (FailoverDirective::OfferSwitch { candidates: cands }, next)
+            };
         }
+
+        // Mark depleted source slot in registry so neither routing nor dynamic advance picks it again.
+        self.mark_slot_auth_state(
+            provider,
+            effective_current,
+            AccountSlotAuthState::Exhausted,
+            signal.resets_at,
+        )
+        .await;
 
         let availability = self.routing_slot_availability(quotas).await;
         let data = self.store_data.read().await;
         let mut candidates: Vec<FailoverCandidateSummary> = availability
             .iter()
             .filter(|a| {
-                a.provider == provider && a.ready && current_slot_id != Some(a.slot_id.as_str())
+                a.provider == provider && a.ready && effective_current != a.slot_id.as_str()
             })
             .map(|a| {
-                let resets_at = quotas
-                    .iter()
-                    .find(|q| {
-                        q.provider == provider
-                            && q.account_slot_id.as_deref() == Some(a.slot_id.as_str())
-                    })
+                let resets_at = find_quota_for_slot(quotas, provider, &a.slot_id)
                     .and_then(|q| q.windows.iter().filter_map(|w| w.resets_at).min());
                 FailoverCandidateSummary {
                     slot_id: a.slot_id.clone(),
@@ -693,13 +1335,25 @@ impl AccountSlotsManager {
             b.remaining_percent
                 .unwrap_or(50.0)
                 .total_cmp(&a.remaining_percent.unwrap_or(50.0))
+                .then_with(|| {
+                    let a_is_def = a.slot_id == DEFAULT_ACCOUNT_SLOT_ID;
+                    let b_is_def = b.slot_id == DEFAULT_ACCOUNT_SLOT_ID;
+                    a_is_def.cmp(&b_is_def)
+                })
         });
 
+        let default_cooldown = self
+            .detected_defaults
+            .read()
+            .await
+            .get(&provider)
+            .and_then(|d| d.cooldown_until);
         let earliest_reset_at = data
             .slots
             .iter()
             .filter(|s| s.provider == provider)
             .filter_map(|s| s.cooldown_until)
+            .chain(default_cooldown)
             .chain(signal.resets_at)
             .min();
         drop(data);
@@ -765,6 +1419,11 @@ impl AccountSlotsManager {
                 a.remaining_percent
                     .unwrap_or(50.0)
                     .total_cmp(&b.remaining_percent.unwrap_or(50.0))
+                    .then_with(|| {
+                        let a_is_def = a.slot_id == DEFAULT_ACCOUNT_SLOT_ID;
+                        let b_is_def = b.slot_id == DEFAULT_ACCOUNT_SLOT_ID;
+                        b_is_def.cmp(&a_is_def)
+                    })
             })
             .map(|a| a.slot_id)?;
         self.get_slot(provider, &best_id).await
@@ -801,6 +1460,8 @@ impl AccountSlotsManager {
             earliest_reset_at: None,
             partial_turn_summary: None,
             detail: Some(format!("Switched active slot to `{to_slot_id}`")),
+            default_credential_changed: false,
+            detected_default_account: None,
             updated_at: now,
         };
         states.insert(agent_id.to_string(), next.clone());
@@ -844,6 +1505,8 @@ impl AccountSlotsManager {
             earliest_reset_at: None,
             partial_turn_summary: None,
             detail: Some(reason.to_string()),
+            default_credential_changed: false,
+            detected_default_account: None,
             updated_at: now,
         };
         states.insert(agent_id.to_string(), next.clone());
@@ -876,6 +1539,8 @@ impl AccountSlotsManager {
                 earliest_reset_at: None,
                 partial_turn_summary: None,
                 detail: None,
+                default_credential_changed: false,
+                detected_default_account: None,
                 updated_at: now,
             });
         let mut next = prev.clone();
@@ -911,6 +1576,57 @@ impl AccountSlotsManager {
     }
 }
 
+async fn probe_default_account_for(
+    provider: ProviderKind,
+) -> Option<(Option<String>, Option<String>)> {
+    match provider {
+        ProviderKind::Antigravity => {
+            let exe = find_provider_executable(ProviderKind::Antigravity)?;
+            let st = orbit_providers::probe_antigravity_login_status(&exe, None).await;
+            st.logged_in.then(|| {
+                let key = st.email.clone();
+                (st.email, key)
+            })
+        }
+        ProviderKind::Codex => {
+            let dir = orbit_providers::resolve_default_codex_home_dir();
+            let id = orbit_providers::detect_codex_account_identity(&dir);
+            id.logged_in.then(|| {
+                let key = id.email.clone().or(id.account_id);
+                (id.email, key)
+            })
+        }
+        ProviderKind::ClaudeCode => {
+            let exe = find_provider_executable(ProviderKind::ClaudeCode);
+            let id = orbit_providers::detect_claude_account_identity(exe.as_deref(), None).await;
+            id.logged_in.then(|| {
+                let label = id.email.or(id.subscription_label);
+                let key = label.clone();
+                (label, key)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn find_quota_for_slot<'a>(
+    quotas: &'a [ProviderQuotaSnapshot],
+    provider: ProviderKind,
+    slot_id: &str,
+) -> Option<&'a ProviderQuotaSnapshot> {
+    if slot_id == DEFAULT_ACCOUNT_SLOT_ID {
+        quotas.iter().find(|q| {
+            q.provider == provider
+                && (q.account_slot_id.is_none()
+                    || q.account_slot_id.as_deref() == Some(DEFAULT_ACCOUNT_SLOT_ID))
+        })
+    } else {
+        quotas
+            .iter()
+            .find(|q| q.provider == provider && q.account_slot_id.as_deref() == Some(slot_id))
+    }
+}
+
 fn validate_slot_creation_capability(
     provider: ProviderKind,
     requested_isolation: Option<AccountIsolationKind>,
@@ -926,10 +1642,11 @@ fn validate_slot_creation_capability(
             Ok(AccountIsolationKind::EnvDir)
         }
         ProviderKind::Antigravity => match requested_isolation {
+            None | Some(AccountIsolationKind::EnvDir) => Ok(AccountIsolationKind::EnvDir),
             Some(AccountIsolationKind::GcpAdc) => Ok(AccountIsolationKind::GcpAdc),
             Some(AccountIsolationKind::ApiKey) => Ok(AccountIsolationKind::ApiKey),
             _ => anyhow::bail!(
-                "Personal OAuth Antigravity single-host multi-account slots are unsupported due to OS Keyring & CLI flag restrictions; choose GCP ADC, GEMINI_API_KEY, or Multi-Host Fleet."
+                "Unsupported Antigravity isolation mode; choose Personal Google OAuth, GCP ADC, or GEMINI_API_KEY."
             ),
         },
         ProviderKind::Pi => {
@@ -1058,12 +1775,25 @@ mod tests {
             .expect("s4");
         assert_eq!(s4.slot_id, "slot_4");
 
-        // Personal OAuth Antigravity single-host rejected; GCP ADC & API Key allowed.
+        // Personal OAuth Antigravity (`EnvDir`) is now supported natively via isolated
+        // `.gemini/antigravity-cli/cache/antigravity-keyring-unavailable` + `--gemini-dir`,
+        // alongside GCP ADC & GEMINI_API_KEY.
+        let (agy_personal, _, _) = mgr
+            .create_slot(ProviderKind::Antigravity, "Personal 2".into(), None)
+            .await
+            .expect("agy personal oauth");
+        assert_eq!(agy_personal.isolation_kind, AccountIsolationKind::EnvDir);
         assert!(
-            mgr.create_slot(ProviderKind::Antigravity, "Personal".into(), None)
-                .await
-                .is_err()
+            mgr.slot_dir(ProviderKind::Antigravity, &agy_personal.slot_id)
+                .join(".gemini/antigravity-cli/cache/antigravity-keyring-unavailable")
+                .is_file()
         );
+        let agy_env = mgr
+            .slot_env_for(ProviderKind::Antigravity, &agy_personal.slot_id)
+            .await;
+        assert!(agy_env.contains_key("ORBIT_AGY_GEMINI_DIR"));
+        assert!(agy_env.contains_key("ANTIGRAVITY_EXECUTABLE_DATA_DIR"));
+
         let (agy_adc, _, _) = mgr
             .create_slot(
                 ProviderKind::Antigravity,
@@ -1079,15 +1809,16 @@ mod tests {
             .iter()
             .find(|c| c.provider == ProviderKind::Antigravity)
             .expect("agy capability");
-        assert!(!agy_cap.supported);
-        assert_eq!(agy_cap.max_slots, 1);
-        assert_eq!(
-            agy_cap.isolation_kind,
-            AccountIsolationKind::SingleHostUnsupported
-        );
+        assert!(agy_cap.supported);
+        assert_eq!(agy_cap.max_slots, MAX_ACCOUNT_SLOTS_PER_PROVIDER as u8);
+        assert_eq!(agy_cap.isolation_kind, AccountIsolationKind::EnvDir);
         assert_eq!(
             agy_cap.supported_isolation_kinds,
-            vec![AccountIsolationKind::GcpAdc, AccountIsolationKind::ApiKey]
+            vec![
+                AccountIsolationKind::EnvDir,
+                AccountIsolationKind::GcpAdc,
+                AccountIsolationKind::ApiKey
+            ]
         );
 
         #[cfg(unix)]
@@ -1342,6 +2073,71 @@ mod tests {
             assert_eq!(st.burst_retries, 1);
             mgr.record_turn_succeeded("ag_burst_reset").await;
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quota_signal_emits_all_exhausted_without_extra_slots_and_detects_external_relogin() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit_relogin_fsm_{}", Uuid::new_v4().simple()));
+        let mgr = AccountSlotsManager::open(&dir);
+
+        let exhausted = QuotaSignal {
+            kind: QuotaSignalKind::EntitlementExhausted,
+            status_code: None,
+            retry_after_secs: None,
+            resets_at: Some(Utc::now() + chrono::Duration::hours(41)),
+            message: "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 41h5m50s.".into(),
+        };
+
+        // Case A: Single-account user (0 extra slots) still receives `AllExhausted` + reset ETA.
+        let (dir_single, st_single) = mgr
+            .on_quota_signal(
+                "ag_agy_1",
+                ProviderKind::Antigravity,
+                None,
+                &exhausted,
+                false,
+                Some("m_agy_1"),
+                &[],
+            )
+            .await;
+        assert!(matches!(
+            dir_single,
+            FailoverDirective::AllExhausted {
+                earliest_reset_at: Some(_)
+            }
+        ));
+        assert_eq!(st_single.status, ConversationFailoverStatus::AllExhausted);
+        assert!(st_single.earliest_reset_at.is_some());
+        assert!(!st_single.default_credential_changed);
+
+        // Case B: User externally ran `agy login` to a fresh account while shim cached old token.
+        let (dir_relogin, st_relogin) = mgr
+            .on_quota_signal_with_relogin(
+                "ag_agy_2",
+                ProviderKind::Antigravity,
+                None,
+                &exhausted,
+                false,
+                Some("m_agy_2"),
+                &[],
+                Some("daniel.gaoyy@gmail.com".into()),
+            )
+            .await;
+        assert!(matches!(dir_relogin, FailoverDirective::OfferSwitch { .. }));
+        assert_eq!(
+            st_relogin.status,
+            ConversationFailoverStatus::OfferAvailable
+        );
+        assert!(st_relogin.default_credential_changed);
+        assert_eq!(
+            st_relogin.detected_default_account.as_deref(),
+            Some("daniel.gaoyy@gmail.com")
+        );
+        assert_eq!(st_relogin.candidates.len(), 1);
+        assert_eq!(st_relogin.candidates[0].slot_id, DEFAULT_ACCOUNT_SLOT_ID);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

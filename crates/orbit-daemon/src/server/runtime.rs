@@ -326,6 +326,7 @@ pub struct DaemonRuntime {
     pub im_channels: Arc<ImChannelBridge>,
     pub personal_router: Arc<crate::personal_router::PersonalRouterManager>,
     pub account_slots: Arc<crate::account_slots::AccountSlotsManager>,
+    pub account_login: Arc<crate::account_login::AccountLoginManager>,
     pub task_router: Arc<crate::task_router::TaskRouterManager>,
     pub qa_verifier: Arc<crate::qa_verifier::QaVerifierManager>,
     pub push: Arc<PushManager>,
@@ -679,6 +680,7 @@ impl DaemonRuntime {
             connected_hosts.clone(),
         );
         let account_slots = crate::account_slots::AccountSlotsManager::open(home_dir);
+        let account_login = crate::account_login::AccountLoginManager::new(home_dir);
         let task_router = crate::task_router::TaskRouterManager::open(home_dir);
         let qa_verifier = crate::qa_verifier::QaVerifierManager::with_orbit_home(
             orchestrator.broadcast_tx.clone(),
@@ -796,6 +798,7 @@ impl DaemonRuntime {
             im_channels,
             personal_router,
             account_slots,
+            account_login,
             task_router,
             qa_verifier,
             push,
@@ -998,9 +1001,23 @@ impl DaemonRuntime {
         if !slot_snaps.is_empty() {
             snapshots.extend(slot_snaps);
             self.account_slots.update_cached_quotas(&snapshots).await;
+            self.account_slots
+                .refresh_detected_accounts(force_spares)
+                .await;
+            let _ = self
+                .orchestrator
+                .broadcast_tx
+                .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
             return (snapshots, true);
         }
         self.account_slots.update_cached_quotas(&snapshots).await;
+        if force_spares {
+            self.account_slots.refresh_detected_accounts(true).await;
+            let _ = self
+                .orchestrator
+                .broadcast_tx
+                .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
+        }
         (snapshots, freshly_probed)
     }
 
@@ -1090,9 +1107,10 @@ impl DaemonRuntime {
     }
 
     pub async fn build_account_slots_snapshot(&self, request_id: Option<Uuid>) -> WireMessage {
+        self.account_slots.refresh_detected_accounts(false).await;
         WireMessage::AccountSlotsSnapshot {
             request_id,
-            slots: self.account_slots.list_slots().await,
+            slots: self.account_slots.list_effective_slots().await,
             capabilities: self.account_slots.capabilities(),
             policy: self.account_slots.get_policy().await,
             active_failovers: self.account_slots.list_active_failovers().await,

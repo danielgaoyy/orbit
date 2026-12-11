@@ -675,6 +675,17 @@ while True:
             })
             continue
 
+        if text.strip().startswith("[MOCK:ASSISTANT_QUOTA_BANNER]"):
+            emit({
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "itemId": item_id,
+                    "delta": "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 41h5m50s.",
+                },
+            })
+            emit({"method": "turn/completed", "params": {"turn": {"id": nt, "status": "completed"}}})
+            continue
+
         if CODEX_HOME and "ECHO" not in kv and "SLEEP_MS" not in kv and "PROPOSE_PLAN" not in kv:
             reply = f"CODEX_REPLY slot={os.path.basename(CODEX_HOME)} prompt={text[:80]}"
             write_rollout(tid, text, reply)

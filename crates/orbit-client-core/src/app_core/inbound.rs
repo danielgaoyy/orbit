@@ -3688,6 +3688,23 @@ impl OrbitAppCore {
                         state.pending_rpcs.resolve_with(req_id, || *fstate);
                     }
                 }
+                WireMessage::AccountLoginSessionUpdated {
+                    request_id,
+                    session,
+                } => {
+                    state
+                        .active_account_logins
+                        .retain(|s| s.session_id != session.session_id);
+                    state.active_account_logins.push(*session.clone());
+                    if state.active_account_logins.len() > 8 {
+                        let excess = state.active_account_logins.len() - 8;
+                        state.active_account_logins.drain(0..excess);
+                    }
+                    notify_host = true;
+                    if let Some(req_id) = request_id {
+                        state.pending_rpcs.resolve_with(req_id, || *session);
+                    }
+                }
                 WireMessage::ConditionalTimerCreated { request_id, timer }
                 | WireMessage::ConditionalTimerUpdated { request_id, timer } => {
                     upsert_conditional_timer_record(&mut state.conditional_timers, *timer.clone());

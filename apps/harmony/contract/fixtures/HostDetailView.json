@@ -8,6 +8,7 @@
   },
   "account_slots": [],
   "acp_agents": [],
+  "active_account_logins": [],
   "active_failovers": [],
   "active_terminal_id": null,
   "active_terminal_slot": 0,

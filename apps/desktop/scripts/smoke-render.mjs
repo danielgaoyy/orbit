@@ -379,6 +379,7 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
               spare_probe_interval_secs: 900,
             },
             active_failovers: [],
+            active_account_logins: [],
             qa_verdicts_by_agent: {},
           };
         case "get_fleet_sidebar": {
@@ -501,6 +502,37 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
               spare_probe_interval_secs: 900,
             },
             active_failovers: [],
+          };
+        case "start_account_slot_login":
+          return {
+            session_id: "alogin_smoke",
+            provider: args?.provider ?? "antigravity",
+            slot_id: args?.slotId ?? "slot_1",
+            status: "waiting_for_browser",
+            auth_url: "https://accounts.google.com/o/oauth2/auth?mock=1",
+            device_code: null,
+            needs_code_input: false,
+            account_email: null,
+            duplicate_of_slot_id: null,
+            detail: "Waiting for browser authorization",
+            error: null,
+            updated_at: new Date().toISOString(),
+          };
+        case "submit_account_slot_login_code":
+        case "cancel_account_slot_login":
+          return {
+            session_id: args?.sessionId ?? "alogin_smoke",
+            provider: "antigravity",
+            slot_id: "slot_1",
+            status: cmd === "cancel_account_slot_login" ? "cancelled" : "waiting_for_browser",
+            auth_url: null,
+            device_code: null,
+            needs_code_input: false,
+            account_email: null,
+            duplicate_of_slot_id: null,
+            detail: null,
+            error: null,
+            updated_at: new Date().toISOString(),
           };
         case "get_task_routing_policy":
           return {

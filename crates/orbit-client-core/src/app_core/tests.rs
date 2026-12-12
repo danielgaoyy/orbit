@@ -26202,6 +26202,7 @@ fn send_prompt_rpc_error_rolls_back_optimistic_prompt_and_recovery_turn_stays_or
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
         );
     }

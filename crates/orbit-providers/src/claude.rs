@@ -4344,13 +4344,19 @@ impl ClaudeResultUsageTracker {
         } else if cur_total_cost.is_some() {
             let prev_total_cost = self.prev_total_cost_usd;
             self.prev_total_cost_usd = cur_total_cost;
-            if top_quad.is_non_zero() {
+            let effective_quad = if top_quad.is_non_zero() {
+                top_quad
+            } else {
+                step_usage_sum
+            };
+            if effective_quad.is_non_zero() {
                 let fallback_model = preferred_clean
                     .map(ToOwned::to_owned)
                     .or_else(|| select_dominant_claude_model(val));
                 let reported_window =
                     extract_claude_model_context_window(val, fallback_model.as_deref());
                 let reported_cost_usd = if self.reattached_without_baseline {
+                    self.reattached_without_baseline = false;
                     None
                 } else {
                     match (cur_total_cost, prev_total_cost) {
@@ -4363,7 +4369,7 @@ impl ClaudeResultUsageTracker {
                     Some(ClaudeTurnPrimaryUsage {
                         model: fallback_model,
                         context_window: reported_window,
-                        quad: top_quad,
+                        quad: effective_quad,
                         reported_cost_usd,
                     }),
                     Vec::new(),
@@ -10261,6 +10267,20 @@ mod tests {
         };
         let (p2, _) = tracker.extract_turn_usages(&t2, Some("claude-sonnet-4-6"), q2);
         assert!((p2.expect("p2").reported_cost_usd.expect("c2") - 0.18).abs() < 1e-9);
+
+        let t3 = json!({
+            "type": "result",
+            "total_cost_usd": 0.45,
+            "usage": {
+                "input_tokens": 700,
+                "output_tokens": 140
+            }
+        });
+        let (p3, _) =
+            tracker.extract_turn_usages(&t3, Some("claude-sonnet-4-6"), ClaudeUsageQuad::default());
+        let p3 = p3.expect("p3");
+        assert_eq!(p3.quad.input, 700);
+        assert!((p3.reported_cost_usd.expect("c3") - 0.15).abs() < 1e-9);
     }
 
     #[test]

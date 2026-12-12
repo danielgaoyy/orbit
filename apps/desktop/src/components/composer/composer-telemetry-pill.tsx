@@ -275,15 +275,13 @@ export const ComposerTelemetryPill = memo(function ComposerTelemetryPill({
     return parts.join(" · ");
   }, [stats, totalTokens, costStr, prefs.tokens, prefs.cache, prefs.cost, cacheHitPct, densityTier, t]);
 
-  if (!hostId || !agentId || !snapshot || !stats) {
-    return null;
-  }
-
+  const hasTelemetry = Boolean(hostId && agentId && snapshot && stats);
   const anyTelemetryEnabled =
     prefs.tps || prefs.ttft || prefs.tokens || prefs.cache || prefs.cost;
-  const showTokensPill = Boolean(tokensSummary);
+  const showTokensPill = hasTelemetry && Boolean(tokensSummary);
   const showStatsPill =
-    Boolean(statsSummary) || (!anyTelemetryEnabled && !showTokensPill);
+    hasTelemetry &&
+    (Boolean(statsSummary) || (!anyTelemetryEnabled && !showTokensPill));
 
   useEffect(() => {
     if (activePanel === "stats" && !showStatsPill) {
@@ -293,7 +291,7 @@ export const ComposerTelemetryPill = memo(function ComposerTelemetryPill({
     }
   }, [activePanel, showStatsPill, showTokensPill, handlePanelOpenChange]);
 
-  if (!showStatsPill && !showTokensPill) {
+  if (!stats || (!showStatsPill && !showTokensPill)) {
     return null;
   }
 
